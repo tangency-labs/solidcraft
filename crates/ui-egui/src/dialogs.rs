@@ -10115,6 +10115,11 @@ impl ModeDrafts {
         }
     }
 
+    /// Whether the input `label` is put away with what was picked into it.
+    pub(crate) fn keeps(&self, label: &str) -> bool {
+        self.picks.contains_key(label)
+    }
+
     pub(crate) fn object(&mut self, inputs: &mut Vec<SelInput>, active: &mut usize, label: &'static str, on: bool) {
         self.pick(inputs, active, label, FACES | selection::VERTICES | selection::SNAP_POINTS, on);
     }

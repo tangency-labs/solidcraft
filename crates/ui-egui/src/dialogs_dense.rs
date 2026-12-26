@@ -1478,8 +1478,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 d.extra.remove(FACES_APART);
             }
             // The faces may have a round in front and one behind: a point near one makes it alone. Not
-            // asked where no kernel makes either, but a saved one stays. The faces keep the pick.
-            let near = apart && (had_near || solidcraft_engine::kernel::asks_fillet_between_faces());
+            // asked where no kernel makes either, but a saved one stays, also while Between faces is
+            // off or other faces are picked. The faces keep the pick.
+            let near = apart && (had_near || d.mode_drafts.keeps(FILLET_NEAR) || solidcraft_engine::kernel::asks_fillet_between_faces());
             let active = d.active;
             d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, FILLET_NEAR, fillet_near_input, near);
             if near && !had_near {
@@ -4246,6 +4247,24 @@ mod tests {
         assert_eq!(params["between_faces"], json!(["F2:side", "F3:side"]), "{params}");
         assert_eq!(params["near"], json!([20., -15., 15.]), "{params}");
         assert!(params.get("faces").is_none() && params.get("edges").is_none(), "{params}");
+        // Between faces turned off and on again gives the saved point back.
+        let toggle = json!({"click":{"handle":"dialog:ui.fillet_between_faces"}});
+        h.step(&toggle).unwrap();
+        h.frames_after_preview(4);
+        let off = redefined(&h);
+        assert!(off.get("between_faces").is_none() && off.get("near").is_none(), "{off}");
+        h.step(&toggle).unwrap();
+        h.frames_after_preview(4);
+        assert_eq!(redefined(&h), params);
+        // So does another pair of faces for a while: an edge needs no point.
+        let faces = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        let plate = [Vec3::new(20., -25., 0.), Vec3::new(20., -30., -5.)].map(|p| face_sel(&h.app.session, p).unwrap());
+        h.app.dialog.as_mut().unwrap().inputs[0].items = plate.to_vec();
+        h.frames_after_preview(4);
+        assert!(redefined(&h).get("near").is_none());
+        h.app.dialog.as_mut().unwrap().inputs[0].items = faces;
+        h.frames_after_preview(4);
+        assert_eq!(redefined(&h), params);
     }
 
     /// The kernel's own reason is shown as it is: the advice about edges would hide the one number
