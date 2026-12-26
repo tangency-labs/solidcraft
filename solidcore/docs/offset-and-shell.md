@@ -1351,8 +1351,9 @@ polygon to a circle do at the circle: only in the certified run, and only after 
 gave no wall that passes its checks. No other operation takes them.
 
 The trace can also come to such a point more than once along one branch. An end that two others
-continue is joined to neither, so of the curves that repeat one another (the same ends, the same
-direction at the point, and middles that agree) one is kept before they are joined.
+continue is joined to neither. Where the join leaves such ends over, one is kept of the curves that
+repeat one another (the same ends, the same direction at the point, and middles that agree), and
+they are joined once more.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of

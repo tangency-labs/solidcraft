@@ -18524,7 +18524,8 @@ fn a_loft_from_a_polygon_to_a_circle_thickens_by_the_rules_for_touching_walls() 
         let what = format!("{sides} sides to {radius}, by {t}");
         let sheet = polygon_to_circle(sides, 20.0, radius);
         assert!(sheet.faces_touch_at_edge_end().unwrap(), "{what}");
-        thicken_with(&sheet, t, false, false, ShellRules::TouchingWalls)
+        // the sheet faces inward, so a wall `t` outward is a thickness of -t
+        thicken_with(&sheet, -t, false, false, ShellRules::TouchingWalls)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let report = sheet.check(crate::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{what}: {}", report.text);

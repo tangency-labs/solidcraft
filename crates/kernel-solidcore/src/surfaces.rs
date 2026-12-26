@@ -7625,9 +7625,9 @@ mod tests {
                     .0
                 })
             };
-            let quick = built(crate::Rigor::Fast);
+            let quick = built(crate::rigor::Rigor::Fast);
             assert_eq!(quick.is_ok(), fast, "{what}: {:?}", quick.err());
-            let solid = built(crate::Rigor::Certified).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let solid = built(crate::rigor::Rigor::Certified).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!((solid.validity(), solid.face_count()), (vec![], 4 * sides), "{what}");
             let volume = measure(&solid).unwrap().volume;
             assert!(rel(volume, want) < 2e-5, "{what}: {volume}");
