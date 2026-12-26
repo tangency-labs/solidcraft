@@ -4526,9 +4526,9 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     if out.is_empty() { regions.to_vec() } else { out }
 }
 
-/// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are
-/// mm), far below what a part can hold as a wall, far above the gaps profiles close by
-/// themselves.
+/// How thin a region is a hairline sliver to [`with_slivers_between`] and
+/// [`without_slivers_beside`]: 5 µm (sketch units are mm), far below what a part can hold as a
+/// wall, far above the gaps profiles close by themselves.
 const HAIRLINE_WIDTH: f64 = 0.005;
 
 /// `picked` with each region of `all` that is a hairline sliver lying along them added: one
@@ -4538,28 +4538,76 @@ const HAIRLINE_WIDTH: f64 = 0.005;
 /// slivers, an extrude leaves walls that thin, which the kernel cannot build (#11924). Regions
 /// already picked are not added again.
 pub fn with_slivers_between(all: &[Region2], picked: &[Region2]) -> Vec<Region2> {
-    let length = |l: &Loop2| l.segs.iter().map(Seg2::length).sum::<f64>();
-    let boundary = |rs: &[Region2]| rs.iter().map(|r| length(&r.outer) + r.holes.iter().map(length).sum::<f64>()).sum::<f64>();
     let same = |a: &Region2, b: &Region2| {
         let size = 1.0 + a.area().abs();
         (a.area() - b.area()).abs() <= 1e-9 * size && a.centroid().dist(b.centroid()) <= 1e-9 * size
     };
-    let base = boundary(&merge_regions(picked));
+    let base = boundary_length(&merge_regions(picked));
     let mut out = picked.to_vec();
     for r in all {
-        let own = boundary(std::slice::from_ref(r));
-        if !(own > 0.0 && 2.0 * r.area() / own < HAIRLINE_WIDTH) || picked.iter().any(|q| same(q, r)) {
+        if !is_hairline(r) || picked.iter().any(|q| same(q, r)) {
             continue;
         }
         let mut with = picked.to_vec();
         with.push(r.clone());
         // Merged in, the boundary loses twice what the sliver shares with the picked regions and
         // gains the rest of its own: shared >= 40 % of its own is a loss of at least -20 %.
-        if base - boundary(&merge_regions(&with)) >= -0.2 * own {
+        if base - boundary_length(&merge_regions(&with)) >= -0.2 * boundary_length(std::slice::from_ref(r)) {
             out.push(r.clone());
         }
     }
     out
+}
+
+/// How many hairline slivers [`without_slivers_beside`] looks at; with more, none is left out.
+const MAX_SLIVERS: usize = 1000;
+
+/// `picked` without its hairline slivers (thinner than [`HAIRLINE_WIDTH`]) that lie along the
+/// outside of the others or touch them at points. An outline drawn twice a few thousandths of a
+/// millimetre apart is one large region with such slivers around it. Merged with them its
+/// outline goes from one drawing over to the other and back through slits microns wide, and a
+/// cut with walls like that is refused (#40959). A sliver that others lie on both sides of stays:
+/// left out, it would be a gap that thin. All of `picked` when it is slivers alone.
+pub fn without_slivers_beside(picked: &[Region2]) -> Vec<Region2> {
+    let slivers: Vec<usize> = picked.iter().enumerate().filter(|(_, r)| is_hairline(r)).map(|(i, _)| i).collect();
+    if slivers.is_empty() || slivers.len() == picked.len() || slivers.len() > MAX_SLIVERS {
+        return picked.to_vec();
+    }
+    let boxes: Vec<Aabb2> = picked.iter().map(|r| r.bounds().inflated(HAIRLINE_WIDTH)).collect();
+    let mut kept = vec![true; picked.len()];
+    for i in slivers {
+        let (Some(r), Some(own_box)) = (picked.get(i), boxes.get(i)) else { continue };
+        let mut near: Vec<Region2> = picked
+            .iter()
+            .zip(&boxes)
+            .zip(&kept)
+            .enumerate()
+            .filter(|(k, ((_, b), kept))| *k != i && **kept && b.overlaps(own_box))
+            .map(|(_, ((q, _), _))| q.clone())
+            .collect();
+        let without = boundary_length(&merge_regions(&near));
+        near.push(r.clone());
+        let with = boundary_length(&merge_regions(&near));
+        // A sliver on the outside shares about half its boundary, and the length stays. One
+        // between two others shares nearly all of it, and leaving it out adds as much.
+        if without - with <= 0.2 * boundary_length(std::slice::from_ref(r))
+            && let Some(k) = kept.get_mut(i)
+        {
+            *k = false;
+        }
+    }
+    picked.iter().zip(kept).filter(|(_, kept)| *kept).map(|(r, _)| r.clone()).collect()
+}
+
+/// The length of all loops of `regions`, holes too.
+fn boundary_length(regions: &[Region2]) -> f64 {
+    regions.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(Seg2::length).sum()
+}
+
+/// Whether `r` is thinner than [`HAIRLINE_WIDTH`]: twice its area over its boundary's length.
+fn is_hairline(r: &Region2) -> bool {
+    let own = boundary_length(std::slice::from_ref(r));
+    own > 0.0 && 2.0 * r.area() / own < HAIRLINE_WIDTH
 }
 
 #[cfg(test)]
@@ -5874,6 +5922,60 @@ mod tests {
         // The 0.88 mm² halves are no slivers: picking one sliver takes neither along.
         let one = [slivers[0].clone()];
         assert!(with_slivers_between(&all, &one).iter().all(|r| r.area() < 1e-3));
+    }
+
+    /// #40959: an outline of splines drawn twice, up to 0.008 mm apart, is one large area with
+    /// hairline slivers around it. Those are left out and the large area stays, whatever else is
+    /// picked; slivers picked alone stay too.
+    #[test]
+    fn hairline_slivers_around_an_outline_drawn_twice_are_left_out() {
+        let first = [
+            [(82.141, 1.852), (81.338, 6.917), (62.487, 19.376), (55.079, 19.641)],
+            [(55.079, 19.641), (47.672, 19.906), (32.094, 10.338), (33.161, 3.607)],
+            [(33.161, 3.607), (34.228, -3.124), (54.494, -17.897), (61.068, -18.132)],
+            [(61.068, -18.132), (67.643, -18.367), (82.944, -3.212), (82.141, 1.852)],
+        ];
+        let second = [
+            [(82.14, 1.861), (81.34, 6.919), (62.484, 19.373), (55.085, 19.643)],
+            [(55.085, 19.643), (52.419, 19.738), (48.71, 18.572), (45.103, 16.717)],
+            [(45.103, 16.717), (38.635, 13.404), (32.478, 7.917), (33.158, 3.606)],
+            [(33.158, 3.606), (33.574, 1.001), (36.852, -2.808), (41.109, -6.508)],
+            [(41.109, -6.508), (47.85, -12.376), (57.031, -17.991), (61.063, -18.138)],
+            [(61.063, -18.138), (67.649, -18.37), (82.937, -3.207), (82.14, 1.861)],
+        ];
+        let mut sk = Sketch::new();
+        for controls in first.iter().chain(&second) {
+            let pts = controls.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        let mut picked: Vec<Region2> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
+        let areas = |rs: &[Region2]| rs.iter().map(Region2::area).collect::<Vec<f64>>();
+        assert!(picked.len() > 1, "{:?}", areas(&picked));
+        let large = picked.iter().map(Region2::area).fold(0.0, f64::max);
+        assert!(large > 1200.0, "{:?}", areas(&picked));
+        assert_eq!(areas(&without_slivers_beside(&picked)), [large]);
+        // A strip 0.02 mm wide is no hairline.
+        let strip = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.02), (0.0, 0.02)].map(|(x, y)| Vec2::new(x, y));
+        picked.push(Region2 { outer: Loop2::polygon(&strip), holes: Vec::new() });
+        assert_eq!(without_slivers_beside(&picked).len(), 2);
+        let slivers: Vec<Region2> = picked.iter().filter(|r| is_hairline(r)).cloned().collect();
+        assert_eq!(without_slivers_beside(&slivers).len(), slivers.len());
+    }
+
+    /// A hairline strip between two squares stays, as they would be that far apart without it. One
+    /// along the outside of a square goes.
+    #[test]
+    fn a_hairline_strip_between_two_picked_squares_is_not_left_out() {
+        let strip = |x0: f64, x1: f64| {
+            let corners = [(x0, 0.0), (x1, 0.0), (x1, 10.0), (x0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+            Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }
+        };
+        let picked = [strip(0.0, 10.0), strip(10.0, 10.002), strip(10.002, 20.0), strip(20.0, 20.003)];
+        let left = without_slivers_beside(&picked);
+        assert_eq!(left.len(), 3);
+        assert_eq!(merge_regions(&left).len(), 1);
+        let area: f64 = left.iter().map(Region2::area).sum();
+        assert!((area - 200.0).abs() < 1e-9, "{area}");
     }
 
     fn text_counters_naive(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {

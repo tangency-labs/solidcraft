@@ -753,6 +753,51 @@ fn a_cut_of_regions_split_by_hairline_slivers_takes_the_slivers_along() {
     assert!((removed - 2.650_719).abs() < 1e-3, "{removed}");
 }
 
+/// #40959: a pocket cut with an outline of splines drawn twice, up to 0.008 mm apart. The
+/// sketch finds the area with hairline slivers around it, and the kernel refused the cut with all
+/// of them ("the result of two solids keeps faces that bound no material"). It is made without the
+/// slivers and says so, and so is a boss of the same outline.
+#[test]
+fn a_pocket_of_an_outline_drawn_twice_is_cut_without_the_hairline_slivers() {
+    let first = [
+        [[82.141, 1.852], [81.338, 6.917], [62.487, 19.376], [55.079, 19.641]],
+        [[55.079, 19.641], [47.672, 19.906], [32.094, 10.338], [33.161, 3.607]],
+        [[33.161, 3.607], [34.228, -3.124], [54.494, -17.897], [61.068, -18.132]],
+        [[61.068, -18.132], [67.643, -18.367], [82.944, -3.212], [82.141, 1.852]],
+    ];
+    let second = [
+        [[82.14, 1.861], [81.34, 6.919], [62.484, 19.373], [55.085, 19.643]],
+        [[55.085, 19.643], [52.419, 19.738], [48.71, 18.572], [45.103, 16.717]],
+        [[45.103, 16.717], [38.635, 13.404], [32.478, 7.917], [33.158, 3.606]],
+        [[33.158, 3.606], [33.574, 1.001], [36.852, -2.808], [41.109, -6.508]],
+        [[41.109, -6.508], [47.85, -12.376], [57.031, -17.991], [61.063, -18.138]],
+        [[61.063, -18.138], [67.649, -18.37], [82.937, -3.207], [82.14, 1.861]],
+    ];
+    // The area inside the first drawing, by Green's theorem over each cubic, and the length of
+    // its control polygon, which is longer than the outline.
+    const WEIGHTS: [[f64; 4]; 4] = [[0.0, 6.0, 3.0, 1.0], [-6.0, 0.0, 3.0, 3.0], [-3.0, -3.0, 0.0, 6.0], [-1.0, -3.0, -6.0, 0.0]];
+    let pairs = || (0..4_usize).flat_map(|i| (0..4_usize).map(move |j| (i, j)));
+    let area: f64 = first.iter().map(|c| pairs().map(|(i, j)| WEIGHTS[i][j] * c[i][0] * c[j][1]).sum::<f64>() / 20.0).sum();
+    let around: f64 = first.iter().flat_map(|c| c.windows(2)).map(|w| f64::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1])).sum();
+    let plate = 100.0 * 100.0 * 10.0;
+    for (operation, distance, expected) in [("cut", -4.0, plate - 4.0 * area), ("join", 4.0, plate + 4.0 * area)] {
+        let mut s = crate::session();
+        let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{operation}: {id}: {e}"));
+        run("solid.box", json!({"corner": [10, -50, 0], "length": 100, "width": 100, "height": 10, "operation": "new", "body_name": "Plate"}));
+        run("sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "A"}));
+        for points in first.iter().chain(&second) {
+            run("sketch.spline.control_point", json!({"points": points}));
+        }
+        run("sketch.finish", json!({}));
+        let made = run("solid.extrude", json!({"sketch": "A", "distance": distance, "operation": operation, "profiles": "all"}));
+        assert!(made["warning"].as_str().is_some_and(|w| w.contains("thinner than 0.005 mm")), "{operation}: {made}");
+        let v = volume(&s, "Plate");
+        assert!((v - expected).abs() < 4.0 * 0.008 * around, "{operation}: {v} against {expected}");
+        let body = s.model.state().body("Plate").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{operation}: {:?}", body.validity());
+    }
+}
+
 /// #18039: a 360° revolve cut whose sketch is in the same plane as the body it cuts (a body
 /// revolved a whole turn in that plane) was refused: SMLib's boolean split the two seam edges
 /// the solids of revolution share and left an edge near the seam, which its check refuses ("Face
