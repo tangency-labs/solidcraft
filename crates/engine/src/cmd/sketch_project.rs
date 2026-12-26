@@ -15,8 +15,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
-    IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
-    SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
+    IsoCurveParams, LinkMade, MAX_REFS, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink,
+    SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -1469,13 +1469,16 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         Some(_) => return Err(bad(cmd, "`strict_occurrence_references` must be a boolean")),
     };
     let refs: Vec<Value> = match p.get("refs").or_else(|| p.get("ref")) {
-        Some(Value::Array(a)) => a.iter().take(1000).cloned().collect(),
+        Some(Value::Array(a)) => a.iter().take(MAX_REFS).cloned().collect(),
         Some(v) => vec![v.clone()],
         None => return Err(bad(cmd, "`refs` must list what to project")),
     };
     if refs.is_empty() {
         return Err(bad(cmd, "`refs` is empty"));
     }
+    // A longer list is read only so far: the reply says so.
+    let listed = p.get("refs").or_else(|| p.get("ref")).and_then(Value::as_array).map_or(0, Vec::len);
+    let warning = (listed > MAX_REFS).then(|| format!("only the first {MAX_REFS} of {listed} references were read (ignored: {})", listed - MAX_REFS));
     let construction = match p.get("construction") {
         None => s.project_construction,
         Some(Value::Bool(value)) => *value,
@@ -1535,7 +1538,7 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         }
         Ok((out, present, no_trace.into_iter().map(|(_, named, _)| named).collect::<Vec<String>>()))
     })?;
-    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, created: None, param_warnings: Vec::new() })
+    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, warning, created: None, param_warnings: Vec::new() })
 }
 
 /// `what`, a reference refused as already in `sk`, with the links that show it there, so the

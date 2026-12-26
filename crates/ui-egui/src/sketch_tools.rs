@@ -137,6 +137,8 @@ thread_local! {
     static TOOL: RefCell<Option<(Vec<Vec2>, bool, bool)>> = const { RefCell::new(None) };
     /// The image file a Canvas or Decal tool places.
     static IMAGE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The face a Canvas or Decal click was refused on, when a fixed plane would do.
+    static FIXED_OFFER: RefCell<Option<FixedOffer>> = const { RefCell::new(None) };
     /// The link the Repair Link tool gives a new source.
     static REPAIR: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The tool finished its job with this click and ends.
@@ -495,8 +497,91 @@ pub(crate) fn is_canvas_image(path: &str) -> bool {
 pub(crate) fn start_image_placement(app: &mut SolveApp, command: &str, path: String) {
     app.home.open = false;
     IMAGE.with(|i| *i.borrow_mut() = Some(path));
+    FIXED_OFFER.with(|offer| *offer.borrow_mut() = None);
     app.last_command = solidcraft_engine::find_command(command).map(|spec| (spec.id.into(), spec.label.into()));
     app.tool = crate::tools::Tool::for_command(command);
+}
+
+/// A face the running Canvas or Decal tool was refused on because it can't keep an attachment:
+/// the Sketch panel offers "Use fixed plane" for it, as Create Sketch's window does (#37893).
+struct FixedOffer {
+    cmd: &'static str,
+    /// The face pick as it was sent, and where it was clicked.
+    plane: Value,
+    at: Vec3,
+    /// The design and its model as they were then: the pick's face index is good only for them.
+    design: (String, u64),
+}
+
+fn offer_design(app: &SolveApp) -> (String, u64) {
+    (app.session.document_id.clone(), app.session.model_revision())
+}
+
+/// Whether the running Canvas or Decal tool was refused on a face it can take as a fixed plane.
+pub(crate) fn fixed_plane_offered(app: &SolveApp) -> bool {
+    let Some(tool) = &app.tool else { return false };
+    FIXED_OFFER.with(|offer| offer.borrow().as_ref().is_some_and(|offer| offer.cmd == tool.cmd && offer.design == offer_design(app)))
+}
+
+/// "Use fixed plane": place the image on the refused face's plane as it is now.
+pub(crate) fn place_on_fixed_plane(app: &mut SolveApp) {
+    if !fixed_plane_offered(app) {
+        return;
+    }
+    let Some(FixedOffer { cmd, mut plane, at, .. }) = FIXED_OFFER.with(|offer| offer.borrow_mut().take()) else { return };
+    if let Some(pick) = plane.as_object_mut() {
+        pick.insert("fixed".into(), json!(true));
+    }
+    place_image(app, cmd, plane, at);
+}
+
+/// Place the Canvas or Decal tool's image on `plane` where it was clicked, and end the tool. On a
+/// face that can't keep an attachment the tool stays on and "Use fixed plane" is offered; the offer
+/// stays when it was used and refused, for another try.
+fn place_image(app: &mut SolveApp, cmd: &'static str, mut plane: Value, at: Vec3) {
+    FIXED_OFFER.with(|offer| *offer.borrow_mut() = None);
+    let Some(path) = IMAGE.with(|i| i.borrow().clone()) else { return };
+    // On the plane of the sketch being edited, the image follows a construction rectangle
+    // drawn around it in that sketch (#18405), when the tool's option in the Sketch Palette
+    // asks for it (`sketch_palette`, "Frame the image in the sketch"). The engine
+    // decides whether the image lies on that plane ("auto"); off it, the image is free.
+    // With no sketch open, the image is framed in a new sketch on its own plane (true).
+    let frame = app.preferences.frame_images_in_sketch.then(|| if app.session.active_sketch.is_some() { json!("auto") } else { json!(true) });
+    let on_face = plane.get("face").is_some();
+    let mut p = if cmd == "canvas.decal" {
+        json!({"path": path, "face": if on_face { plane.clone() } else { Value::Null }})
+    } else {
+        json!({"path": path, "plane": plane.clone(), "at": [at.x, at.y, at.z]})
+    };
+    if let (Some(frame), Some(o)) = (frame, p.as_object_mut()) {
+        o.insert("frame".into(), frame);
+    }
+    let used = plane.get("fixed").is_some();
+    let said = app.notice_frame.status_revision;
+    match app.run(cmd, p) {
+        Ok(v) => {
+            IMAGE.with(|i| *i.borrow_mut() = None);
+            app.tool = None;
+            // A framed image is placed and sized by its rectangle's constraints, not the card.
+            if let Some(id) = v.get("canvas").and_then(solidcraft_engine::doc::ids::ObjectId::from_json).filter(|_| v.get("frame").is_none()) {
+                app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
+            }
+        }
+        Err(error) => {
+            if on_face && (used || crate::dialogs::names_fixed_plane(&error)) {
+                if let Some(pick) = plane.as_object_mut() {
+                    pick.remove("fixed");
+                }
+                let design = offer_design(app);
+                FIXED_OFFER.with(|offer| *offer.borrow_mut() = Some(FixedOffer { cmd, plane, at, design }));
+            }
+            // `SolveApp::run` reports what a command refuses, but not that a file operation is in
+            // progress, which it says before the command runs.
+            if app.notice_frame.status_revision == said {
+                app.set_status(error, true);
+            }
+        }
+    }
 }
 
 fn v3(v: &Value) -> Option<Vec3> {
@@ -1669,16 +1754,6 @@ enum Mode {
     Steps,
 }
 
-/// Whether a click with tool `id` acts on `hit`: what is under the pointer lights up only when
-/// the tool takes it, so the hover shows what a click does and lights nothing over a view the
-/// tool draws (Continuity Analysis's seam colours on a face the tool ignores).
-pub fn takes(id: &str, hit: &Hit) -> bool {
-    match id {
-        "inspect.continuity" => matches!(hit, Hit::Edge { .. }),
-        _ => true,
-    }
-}
-
 /// Whether a tool places points on the sketch plane (and so takes snap points, #11229).
 pub fn places_points(t: &Tool) -> bool {
     match t.kind {
@@ -1686,6 +1761,13 @@ pub fn places_points(t: &Tool) -> bool {
         Kind::Ext => matches!(mode(t.cmd), Some(Mode::Points(_))),
         _ => false,
     }
+}
+
+/// Whether a click with tool `id` can take model geometry as such (a face to project, to
+/// intersect or to draw on), not only points and curves of the sketch. A tool with no mode of
+/// its own counts as one that can.
+pub(crate) fn picks_model(id: &str) -> bool {
+    matches!(mode(id), None | Some(Mode::ModelRef | Mode::Steps))
 }
 
 fn mode(id: &str) -> Option<Mode> {
@@ -2132,7 +2214,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
         }
         Mode::ModelRef if cmd == "inspect.continuity" => {
             // The edge measured again, added to the seams shown, and its numbers pinned there.
-            let edge = hits.iter().filter(|h| takes(cmd, h)).find_map(|h| if let Hit::Edge { mid, .. } = h { Some(*mid) } else { None });
+            let edge = hits
+                .iter()
+                .filter(|h| crate::pick_policy::tool_takes(app, cmd, h))
+                .find_map(|h| if let Hit::Edge { mid, .. } = h { Some(*mid) } else { None });
             if let Some(mid) = edge
                 && let Ok(v) = app.run(cmd, json!({"edges": [[mid.x, mid.y, mid.z]], "add": true}))
                 && let Some(seam) = v["bodies"][0]["edges"].get(0)
@@ -2154,7 +2239,6 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             }
         }
         Mode::ModelRef if matches!(cmd, "canvas.insert" | "canvas.decal") => {
-            let Some(path) = IMAGE.with(|i| i.borrow().clone()) else { return };
             let decal = cmd == "canvas.decal";
             // A plane the view shows edge-on can't show the image: at the origin its square is
             // under the cursor too, and the image went onto it out of sight (#4717).
@@ -2191,28 +2275,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 ))
             });
             let Some((plane, at)) = target else { return };
-            // On the plane of the sketch being edited, the image follows a construction rectangle
-            // drawn around it in that sketch (#18405), when the tool's option in the Sketch Palette
-            // asks for it (`sketch_palette`, "Frame the image in the sketch"). The engine
-            // decides whether the image lies on that plane ("auto"); off it, the image is free.
-            // With no sketch open, the image is framed in a new sketch on its own plane (true).
-            let frame = app.preferences.frame_images_in_sketch.then(|| if app.session.active_sketch.is_some() { json!("auto") } else { json!(true) });
-            let mut p = if decal {
-                json!({"path": path, "face": if plane.get("face").is_some() { plane } else { Value::Null }})
-            } else {
-                json!({"path": path, "plane": plane, "at": [at.x, at.y, at.z]})
-            };
-            if let (Some(frame), Some(o)) = (frame, p.as_object_mut()) {
-                o.insert("frame".into(), frame);
-            }
-            if let Ok(v) = app.run(cmd, p) {
-                IMAGE.with(|i| *i.borrow_mut() = None);
-                app.tool = None;
-                // A framed image is placed and sized by its rectangle's constraints, not the card.
-                if let Some(id) = v.get("canvas").and_then(solidcraft_engine::doc::ids::ObjectId::from_json).filter(|_| v.get("frame").is_none()) {
-                    app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
-                }
-            }
+            place_image(app, cmd, plane, at);
         }
         Mode::ModelRef if cmd == "sketch.project" => project_click(app, proj, pos, &hits),
         Mode::ModelRef => {

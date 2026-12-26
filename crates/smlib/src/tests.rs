@@ -245,6 +245,7 @@ const ANSWERING: &[&str] = &[
     "untrim_face",
     "extend_sheet",
     "extend_sheet_measured",
+    "extend_sheet_keeping_splits",
     "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
@@ -272,6 +273,7 @@ const ANSWERING: &[&str] = &[
     "check",
     "check_local",
     "face_flat_corners",
+    "has_trim_pole_at_middle",
     "check_owned",
     "check_stitched",
     "make_cylinder",
@@ -454,6 +456,7 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
@@ -490,6 +493,7 @@ fn every_entry_point_answers() {
     says("check_stitched", a.check_stitched(CheckLevel::All));
     says("check_local", a.check_local(&[0], &[0], CheckLevel::All));
     says("face_flat_corners", a.face_flat_corners(0));
+    says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));

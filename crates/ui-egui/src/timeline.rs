@@ -1189,6 +1189,17 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
     result.import_report.as_deref().map(import_summary)
 }
 
+/// Keep every warning of an open's or an import's `reply` in Messages. The status line has room
+/// for the first one only.
+pub(crate) fn keep_warnings(app: &mut SolveApp, reply: &Value) {
+    use crate::i18n::LocaleNames as _;
+
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    for warning in reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        app.messages.push(&language.diagnostic(warning), false, crate::now_ms());
+    }
+}
+
 /// The status line after an open or an import that warns: the import's summary
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
@@ -2760,6 +2771,7 @@ mod tests {
                 start: None,
                 start_fraction: None,
                 follow_frame: true,
+                even_spacing: false,
                 from_seed: true,
                 skip: Vec::new(),
                 skip_members: Vec::new(),

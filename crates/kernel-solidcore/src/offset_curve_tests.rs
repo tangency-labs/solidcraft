@@ -303,7 +303,7 @@ fn a_named_side_is_the_same_side_on_every_joined_face() {
         };
         let offset = |curves: &[(brep::Curve, [f64; 2])], toward: OffsetToward, flip: bool| {
             let face = face_at(body, Vec3::new(10.0, 0.0, 20.0));
-            offset_on_face_measured(body, face, OffsetFrom::Curves(curves), 3.0, toward, TOL, flip, measure).unwrap()
+            offset_on_face_measured(body, face, OffsetFrom::Curves(curves), 3.0, toward, TOL, flip, measure, true).unwrap()
         };
         let upright = |s: f64| [(brep::Curve::Line { start: at(s, 5.0).into(), end: at(s, 35.0).into() }, [0.0, 1.0])];
         let is_at = |r: &FaceOffset, s: f64| {
@@ -516,13 +516,13 @@ fn an_offset_on_the_face_alone_does_not_run_on_across_a_smooth_edge() {
     let bottom = || OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0));
     let on = offset_on_face(&body, plane, bottom(), 5.0, on_plane, TOL).unwrap();
     assert!((total(&on) - (20.0 + 5.0 * PI)).abs() < 2e-3, "{on:?}");
-    let r = offset_on_face_alone(&body, plane, bottom(), 5.0, on_plane, TOL).unwrap();
+    let r = offset_on_face_alone(&body, plane, bottom(), 5.0, on_plane, TOL, false).unwrap();
     assert_eq!(r.curves.len(), 1, "{r:?}");
     assert!((total(&r) - 20.0).abs() < 1e-9 && !r.clipped && !continued(&r) && r.warnings.is_empty(), "{r:?}");
     assert!(points(&r.curves[0], 16).iter().all(|p| (p.z - 5.0).abs() < 1e-9 && p.y.abs() < 1e-9 && p.x <= 20.0 + 1e-9), "{r:?}");
     let left = || OffsetFrom::Edge(Vec3::new(0.0, 0.0, 5.0));
     assert!(offset_on_face(&body, plane, left(), 25.0, on_plane, TOL).is_ok());
-    let off = offset_on_face_alone(&body, plane, left(), 25.0, on_plane, TOL);
+    let off = offset_on_face_alone(&body, plane, left(), 25.0, on_plane, TOL, false);
     assert!(off.as_ref().is_err_and(|e| e.to_string().contains("runs off the face everywhere")), "{off:?}");
 }
 
@@ -654,7 +654,7 @@ fn a_stop_in_any_part_of_an_offset_comes_back_as_a_stop() {
     let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
     let edge_by = |measure| {
         let from = OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0));
-        offset_on_face_measured(&body, plane, from, 5.0, on_plane, TOL, false, measure)
+        offset_on_face_measured(&body, plane, from, 5.0, on_plane, TOL, false, measure, true)
     };
     let edge = || edge_by(OffsetMeasure::Surface);
     let straight = || edge_by(OffsetMeasure::Straight);
@@ -1280,7 +1280,7 @@ fn an_offset_that_does_not_cross_ends_at_the_faces_edge_at_any_tolerance() {
         let toward = at(180.0, 50.0);
         for (tolerance, measure) in [1e-4, 1e-2].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
             let from = OffsetFrom::Curves(&source);
-            let o = offset_on_face_measured(&body, face_at(&body, toward), from, 80.0 * k, toward, tolerance, false, measure).unwrap();
+            let o = offset_on_face_measured(&body, face_at(&body, toward), from, 80.0 * k, toward, tolerance, false, measure, true).unwrap();
             assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{k} {tolerance} {measure:?}: {o:?}");
             assert!(o.clipped, "{k} {tolerance} {measure:?}: {o:?}");
             let past = 300.0 * k * 1e-6 + 1e-7;
@@ -1322,7 +1322,7 @@ fn an_offset_runs_over_the_split_of_a_face_in_two() {
     let cases = [(20.0, TOL), (30.0, TOL), (20.0, 1e-2), (30.0, 1e-2)];
     for ((distance, tolerance), measure) in cases.into_iter().flat_map(|c| MEASURES.map(|m| (c, m))) {
         let from = OffsetFrom::Edge(Vec3::new(0.0, 10.0, 10.0));
-        let o = offset_on_face_measured(&body, face_at(&body, on), from, distance, on, tolerance, false, measure).unwrap();
+        let o = offset_on_face_measured(&body, face_at(&body, on), from, distance, on, tolerance, false, measure, true).unwrap();
         assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
         let want = [Vec3::new(distance, 0.0, 10.0), Vec3::new(distance, 20.0, 10.0)];
         assert!(same_ends(ends(&o.curves[0]), want[0], want[1], 1e-6), "{o:?}");
@@ -1354,7 +1354,7 @@ fn an_offset_over_a_small_rounded_hole_ends_at_its_rim() {
     let past = f64::sqrt(200.0 * 200.0 + 100.0 * 100.0 + 10.0 * 10.0) * 1e-6 + 1e-7;
     for (tolerance, measure) in [1e-4, 1e-2].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
         let from = OffsetFrom::Edge(Vec3::new(20.0, 0.0, 10.0));
-        let o = offset_on_face_measured(&body, face_at(&body, on), from, 50.0, on, tolerance, false, measure).unwrap();
+        let o = offset_on_face_measured(&body, face_at(&body, on), from, 50.0, on, tolerance, false, measure, true).unwrap();
         assert!(o.clipped && o.curves.len() == 2, "{tolerance}: {o:?}");
         for [a, b] in [[0.0, 101.1], [105.1, 200.0]] {
             let (a, b) = (Vec3::new(a, 50.0, 10.0), Vec3::new(b, 50.0, 10.0));
@@ -1379,7 +1379,7 @@ fn an_offset_does_not_run_straight_over_a_groove_onto_the_same_plane() {
     for measure in MEASURES {
         let offset = |distance: f64| {
             let from = OffsetFrom::Edge(Vec3::new(0.0, 10.0, 20.0));
-            offset_on_face_measured(&body, face_at(&body, on), from, distance, on, 1e-2, false, measure)
+            offset_on_face_measured(&body, face_at(&body, on), from, distance, on, 1e-2, false, measure, true)
         };
         let o = offset(44.0).unwrap();
         assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
@@ -1400,7 +1400,7 @@ fn a_chained_piece_out_of_straight_reach_refuses_the_offset() {
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: 1.5 * PI };
     let body = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 30.0).unwrap();
     let ruling = Vec3::new(10.0, 0.0, 15.0);
-    let e = offset_on_face_measured(&body, 0, OffsetFrom::Edge(ruling), 25.0, Vec3::new(0.0, 10.0, 15.0), TOL, false, OffsetMeasure::Straight)
+    let e = offset_on_face_measured(&body, 0, OffsetFrom::Edge(ruling), 25.0, Vec3::new(0.0, 10.0, 15.0), TOL, false, OffsetMeasure::Straight, true)
         .unwrap_err();
     let trims = KernelError::Invalid("offset curve: a joined face's trims".into());
     let leaving = KernelError::Invalid("offset curve: the offset leaves the surface".into());
@@ -1427,7 +1427,7 @@ fn a_straight_offset_slanting_over_a_smooth_edge_is_square_and_as_far_on_both_fa
     let source = [(brep::Curve::Line { start: start.into(), end: end.into() }, [0.0, 1.0])];
     let toward = Vec3::new(18.0, 0.0, 5.0);
     let from = OffsetFrom::Curves(&source);
-    let o = offset_on_face_measured(&body, face_at(&body, toward), from, 15.0, toward, TOL, false, OffsetMeasure::Straight).unwrap();
+    let o = offset_on_face_measured(&body, face_at(&body, toward), from, 15.0, toward, TOL, false, OffsetMeasure::Straight, true).unwrap();
     assert!(o.curves.len() == 1 && !o.clipped && o.warnings.is_empty(), "{o:?}");
     let [t0, t1] = o.curves[0].1;
     assert!(t0.abs() < 1e-12 && (t1 - 1.0).abs() < 1e-12, "on the source's own parameter: {t0} {t1}");
@@ -1462,7 +1462,7 @@ fn a_straight_offset_across_a_smooth_edge_is_cut_where_its_own_points_leave() {
     let source = [(brep::Curve::Line { start: [5.0, 0.0, 12.0], end: [14.0, 0.0, 24.0] }, [0.0, 1.0])];
     let toward = Vec3::new(19.0, 0.0, 12.0);
     let from = OffsetFrom::Curves(&source);
-    let o = offset_on_face_measured(&body, face_at(&body, toward), from, 15.0, toward, TOL, false, OffsetMeasure::Straight).unwrap();
+    let o = offset_on_face_measured(&body, face_at(&body, toward), from, 15.0, toward, TOL, false, OffsetMeasure::Straight, true).unwrap();
     assert!(o.curves.len() == 1 && o.clipped && o.warnings.is_empty(), "{o:?}");
     let want = Vec3::new(22.99126, 0.45786, 11.0);
     let (a, b) = ends(&o.curves[0]);
@@ -1511,7 +1511,7 @@ fn a_straight_offset_is_cut_where_its_own_points_leave_the_face() {
         let body = trim(&sheet, &slant, on).unwrap();
         assert_eq!(body.record().faces.len(), 1);
         let from = OffsetFrom::Edge(side(1.0));
-        let o = offset_on_face_measured(&body, 0, from, d, on, TOL, false, measure).unwrap();
+        let o = offset_on_face_measured(&body, 0, from, d, on, TOL, false, measure, true).unwrap();
         assert!(o.curves.len() == 1 && o.clipped, "{top} {measure:?} {o:?}");
         let (a, b) = ends(&o.curves[0]);
         let cuts = std::iter::once(at(0.0, z)).chain(passes.map(|angle| at(angle, top)));
@@ -1555,7 +1555,7 @@ fn a_straight_offset_on_a_spline_face_is_square_and_as_far() {
     let curve = brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: control };
     let from = [(curve, [0.1, 0.4])];
     let toward = Vec3::new(on_profile(0.7).x, on_profile(0.7).y, 8.0);
-    let offset = |measure| offset_on_face_measured(&body, 0, OffsetFrom::Curves(&from), 14.0, toward, TOL, false, measure).unwrap();
+    let offset = |measure| offset_on_face_measured(&body, 0, OffsetFrom::Curves(&from), 14.0, toward, TOL, false, measure, true).unwrap();
     // how far off the distance, and out of the plane square to the source, the points are at most
     let off = |o: &FaceOffset| {
         assert!(o.curves.len() == 1 && !o.clipped, "{o:?}");
@@ -1603,19 +1603,19 @@ fn an_offset_on_a_pockets_walls_goes_to_the_side_picked() {
     let source = [(brep::Curve::Line { start: [2.0, 0.0, 10.0], end: [18.0, 0.0, 10.0] }, [0.0, 1.0])];
     for measure in MEASURES {
         let edge = OffsetFrom::Edge(Vec3::new(4.0, 0.0, 0.0));
-        let o = offset_on_face_measured(&body, wall, edge, 8.0, Vec3::new(4.0, 0.0, 2.0), TOL, false, measure).unwrap();
+        let o = offset_on_face_measured(&body, wall, edge, 8.0, Vec3::new(4.0, 0.0, 2.0), TOL, false, measure, true).unwrap();
         assert!(same_ends(ends(&o.curves[0]), Vec3::new(0.0, 0.0, 8.0), Vec3::new(20.0, 0.0, 8.0), 1e-3), "{o:?}");
         let total: f64 = o.curves.iter().map(length).sum();
         assert!((total - (40.0 + 5.0 * PI)).abs() < 2e-3, "{measure:?} {total} {o:?}");
         assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{o:?}");
         let from = OffsetFrom::Curves(&o.curves);
-        let o = offset_on_face_measured(&body, wall, from, 3.0, Vec3::new(10.0, 0.0, 15.0), TOL, false, measure).unwrap();
+        let o = offset_on_face_measured(&body, wall, from, 3.0, Vec3::new(10.0, 0.0, 15.0), TOL, false, measure, true).unwrap();
         let total: f64 = o.curves.iter().map(length).sum();
         assert!((total - (40.0 + 5.0 * PI)).abs() < 4e-3, "{measure:?} {total} {o:?}");
         assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 11.0).abs() < 1e-3)), "{measure:?} {o:?}");
         for (toward, z) in [(15.0, 13.0), (5.0, 7.0)] {
             let from = OffsetFrom::Curves(&source);
-            let o = offset_on_face_measured(&body, wall, from, 3.0, Vec3::new(10.0, 0.0, toward), TOL, false, measure).unwrap();
+            let o = offset_on_face_measured(&body, wall, from, 3.0, Vec3::new(10.0, 0.0, toward), TOL, false, measure, true).unwrap();
             assert_eq!(o.curves.len(), 1, "{o:?}");
             assert!(same_ends(ends(&o.curves[0]), Vec3::new(2.0, 0.0, z), Vec3::new(18.0, 0.0, z), 1e-3), "{measure:?} {o:?}");
         }
@@ -1662,7 +1662,7 @@ fn an_offset_from_a_slanted_side_goes_into_a_pockets_floor() {
         let floor = face_at(body, on);
         for (tolerance, measure) in [TOL, 1e-6].into_iter().flat_map(|t| MEASURES.map(|m| (t, m))) {
             for from in [OffsetFrom::Edge(Vec3::new(3.5, 1.0, 5.0)), OffsetFrom::Curves(&side)] {
-                let o = offset_on_face_measured(body, floor, from, 0.5, on, tolerance, false, measure).unwrap();
+                let o = offset_on_face_measured(body, floor, from, 0.5, on, tolerance, false, measure, true).unwrap();
                 assert_eq!(o.curves.len(), 1, "{o:?}");
                 assert!(o.clipped && same_ends(ends(&o.curves[0]), want[0], want[1], 1e-3), "{tolerance} {o:?}");
                 assert!((length(&o.curves[0]) - (root - 0.25)).abs() < 2e-3, "{tolerance} {o:?}");

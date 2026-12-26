@@ -5986,7 +5986,8 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
     let mut d = edit_joint(&app, id).unwrap();
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
         f.dynamics[0][0] = "12.5".into();
-        f.dynamics[0][2] = "0.1".into();
+        // A decimal comma is a number too, as in the length fields (#1347).
+        f.dynamics[0][2] = "0,1".into();
     }
     for (id, p) in apply_commands(&app, &d).unwrap() {
         app.run(&id, p).unwrap();
@@ -6698,6 +6699,7 @@ fn interference_window_copies_its_results() {
 /// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
+/// Surface Loft and Boundary Surface on edges were refused, or went to another edge (#40102).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -6828,6 +6830,22 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
                     .unwrap()["feature"]
                     .as_u64()
                     .unwrap()
+            }),
+        ),
+        (
+            "surface.loft",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.loft", json!({"sections": [side(20), side(0)]}))(h)
+            }),
+        ),
+        (
+            "surface.boundary",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.boundary", json!({"u": [side(20), side(0)]}))(h)
             }),
         ),
         (

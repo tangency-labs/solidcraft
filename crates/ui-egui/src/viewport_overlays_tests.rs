@@ -473,6 +473,30 @@ fn details_preference_and_analysis_hud_policies_are_independent() {
     }
 }
 
+/// #39158: the Thickness card shows its whole colour key as it opens, the row of the thickest walls
+/// too, in a window with room for it. In a low window it scrolls. It never covers the navigation bar.
+#[test]
+fn the_thickness_card_shows_its_whole_key_where_there_is_room() {
+    for (height, whole) in [(900, true), (420, false)] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1440, "height": height}));
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10})).unwrap();
+        h.app.run("inspect.thickness", json!({})).unwrap();
+        h.frames(3);
+        let effect = h.app.session.status_items().remove(0);
+        let item = crate::viewport_status::presentation(&h.app, &effect).unwrap();
+        h.step(&json!({"click": {"handle": format!("viewport_status:{}:key", item.id)}})).unwrap();
+        h.frames(4);
+        let rows = crate::viewport_details::description(&h.app, &effect).key.len();
+        let last = crate::scenario::rect_of(&format!("details:key:{}", rows - 1)).unwrap();
+        let body = crate::scenario::rect_of("details:body").unwrap();
+        let card = crate::scenario::rect_of("viewport_status:card").unwrap();
+        let bar = h.app.viewport.layout.as_ref().unwrap().navigation;
+        assert_eq!(last.bottom() <= body.bottom() + 1.0, whole, "{height}: the last of {rows} rows {last:?} in {body:?}");
+        assert!(bar.is_positive() && card.bottom() <= bar.top(), "{height}: {card:?} over {bar:?}");
+    }
+}
+
 #[test]
 fn details_findings_and_readout_scroll_inside_with_fixed_caption_and_actions() {
     for theme in ["light", "dark"] {

@@ -30,7 +30,7 @@ use super::{
     same_link_target, session_bodies, stored,
 };
 use crate::params::{bad, str_};
-use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
+use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "component.extract";
@@ -1686,7 +1686,8 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("component").is_some() {
         targets.push(component_key(s, p, "component", cmd)?);
     }
-    for v in p.get("components").and_then(Value::as_array).into_iter().flatten().take(1000) {
+    let listed = p.get("components").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for v in listed.iter().take(MAX_REPLACE) {
         targets.push(component_key(s, &json!({"component": v}), "component", cmd)?);
     }
     targets.dedup();
@@ -1778,6 +1779,11 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().occurrences.retain(|x| x.id != o);
         s.refresh();
     }
+    // A longer list is read only so far: the reply says so.
+    if listed.len() > MAX_REPLACE {
+        let ignored = listed.len() - MAX_REPLACE;
+        warnings.push(format!("only the first {MAX_REPLACE} of {} `components` were read (ignored: {ignored})", listed.len()));
+    }
     reply(cmd, ReplaceWithLinkResult { component: linked, name: lname, replaced, warnings, param_warnings: Vec::new() })
 }
 
@@ -1859,6 +1865,9 @@ pub(crate) fn unlinked(s: &Session) -> Result<Unlinked> {
     let mut t = s.scratch();
     // The links read their files from the design's folder.
     t.path = s.path.clone();
+    // The copy holds its drawings itself: saving it must not rewrite the design's drawing files
+    // to draw the package.
+    t.drawing_files.clear();
     let (mut brought_in, mut not_included, mut notices, mut warnings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Break Link needs the whole timeline built; the marker comes back once every link is broken.
     let mut marker = t.doc.marker.filter(|m| *m < t.doc.features.len());
@@ -3830,6 +3839,25 @@ mod tests {
         let err = s.execute("component.replace_with_link", &json!({"component": "Taller", "with": plate})).unwrap_err().to_string();
         assert!(err.contains("not the same"), "{err}");
         assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `components` list longer than one call reads says how many entries were ignored, and
+    /// leaves what they name alone.
+    #[test]
+    fn components_past_the_limit_are_named_as_ignored() {
+        let dir = folder("replace-limit");
+        let (mut s, plate, _) = assembly();
+        let plate_occ = s.doc.occurrence_of(plate).map(|o| o.id).unwrap();
+        let copy = run(&mut s, "component.paste_new", json!({"component": plate, "occurrence": plate_occ, "translate": [0, 80, 0]}));
+        let copy = copy["component"].as_u64().unwrap();
+        run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
+        let mut list = vec![json!(copy); 1000];
+        list.push(json!("Other"));
+        let out = run(&mut s, "component.replace_with_link", json!({"components": list, "with": plate}));
+        assert!(s.doc.components.iter().all(|c| c.id != copy) && s.doc.components.iter().any(|c| c.name == "Other"));
+        let warning = "only the first 1000 of 1001 `components` were read (ignored: 1)";
+        assert!(out["warnings"].as_array().unwrap().contains(&json!(warning)), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

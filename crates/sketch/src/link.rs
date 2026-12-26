@@ -243,6 +243,10 @@ pub enum LinkSource {
     /// the document evaluates it into `distance` before the link is refreshed
     /// (`Document::apply_text_values`), as a text's. It never says the side: 0 or less is refused.
     /// `measure`: along the face (the default) or in a straight line.
+    /// `across_smooth_edges`: the offset runs on over the edges where the face meets another of its
+    /// body smoothly, and from an `Edge` along the edges continuing it tangentially (#34046). A link
+    /// saved without it came from a release that cut the offset at the face's edge, and keeps the
+    /// cut, so what is built on its curves goes on following (#35317).
     FaceOffset {
         body: String,
         at: Vec3,
@@ -258,6 +262,8 @@ pub enum LinkSource {
         distance_expr: Option<String>,
         #[serde(default, skip_serializing_if = "FaceOffsetMeasure::is_surface")]
         measure: FaceOffsetMeasure,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        across_smooth_edges: bool,
     },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },

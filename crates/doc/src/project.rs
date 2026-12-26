@@ -475,7 +475,7 @@ enum CacheQuery {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
-    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, straight: bool },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, straight: bool, across: bool },
 }
 
 enum CacheQueryRef<'a> {
@@ -489,7 +489,7 @@ enum CacheQueryRef<'a> {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
-    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, straight: bool },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, straight: bool, across: bool },
 }
 
 impl CacheQuery {
@@ -510,9 +510,16 @@ impl CacheQuery {
                 indices.as_slice() == *q_indices && skip_matches(skip, q_skip)
             }
             (
-                Self::FaceOffset { at, edge, distance, tolerance, straight },
-                CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance, straight: q_straight },
-            ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance && straight == q_straight,
+                Self::FaceOffset { at, edge, distance, tolerance, straight, across },
+                CacheQueryRef::FaceOffset {
+                    at: q_at,
+                    edge: q_edge,
+                    distance: q_distance,
+                    tolerance: q_tolerance,
+                    straight: q_straight,
+                    across: q_across,
+                },
+            ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance && straight == q_straight && across == q_across,
             _ => false,
         }
     }
@@ -567,13 +574,14 @@ impl CacheQueryRef<'_> {
                 indices.hash(state);
                 hash_skip(skip, state);
             }
-            Self::FaceOffset { at, edge, distance, tolerance, straight } => {
+            Self::FaceOffset { at, edge, distance, tolerance, straight, across } => {
                 10u8.hash(state);
                 at.hash(state);
                 edge.hash(state);
                 distance.hash(state);
                 tolerance.hash(state);
                 straight.hash(state);
+                across.hash(state);
             }
         }
     }
@@ -590,8 +598,8 @@ impl CacheQueryRef<'_> {
             Self::NamedEdge { index, near } => CacheQuery::NamedEdge { index: *index, near: *near },
             Self::NamedFace { index, at, skip } => CacheQuery::NamedFace { index: *index, at: *at, skip: skip.iter().copied().collect() },
             Self::FaceIndices { indices, skip } => CacheQuery::FaceIndices { indices: indices.to_vec(), skip: skip.iter().copied().collect() },
-            Self::FaceOffset { at, edge, distance, tolerance, straight } => {
-                CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance, straight: *straight }
+            Self::FaceOffset { at, edge, distance, tolerance, straight, across } => {
+                CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance, straight: *straight, across: *across }
             }
         }
     }
@@ -979,7 +987,7 @@ fn cache_lookup<'a>(
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
         // own body changes only with that body. Flip is refused from an edge: never cached, so the
         // refusal is not hidden by an unflipped offset's cached curves.
-        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, measure, .. } => {
+        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, measure, across_smooth_edges, .. } => {
             let LinkSource::Edge { body: of, at: edge } = from.as_ref() else { return None };
             if *flip || (!of.is_empty() && of != body) {
                 return None;
@@ -990,6 +998,7 @@ fn cache_lookup<'a>(
                 distance: distance.to_bits(),
                 tolerance: tolerance.map(f64::to_bits),
                 straight: *measure == solidcraft_sketch::FaceOffsetMeasure::Straight,
+                across: *across_smooth_edges,
             };
             (st.body(body)?, None, query)
         }
@@ -2085,7 +2094,7 @@ pub fn offset_drawn_curve(source: &LinkSource) -> Option<(u64, &str)> {
 }
 
 /// Whether two offset curves' sources pick the same place, word for word: they differ at most in
-/// the distance, the tolerance and the side.
+/// the distance, the tolerance, the side and whether they run on across smooth edges.
 pub fn same_offset_pick(a: &LinkSource, b: &LinkSource) -> bool {
     match (a, b) {
         (LinkSource::FaceOffset { body: ba, at: pa, from: fa, .. }, LinkSource::FaceOffset { body: bb, at: pb, from: fb, .. }) => {
@@ -2186,12 +2195,13 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
     Some(WireCurve { curve, interval })
 }
 
-/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face_measured`]):
+/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face_measured`],
+/// on the face picked alone for a link that stops at its edge):
 /// the source as found again (the face's point moved onto it, the body named), the size of the
 /// face's body, and the kernel's result: its curves, how far they may be from the true offset,
 /// whether they are exact and whether the face's boundary cut them.
 pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side, distance_expr, measure } = src else {
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side, distance_expr, measure, across_smooth_edges } = src else {
         return Err(DocError::Invalid("not an offset curve".into()));
     };
     let measured = match measure {
@@ -2212,13 +2222,16 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
         .ok_or_else(|| DocError::Invalid("an offset curve needs a face of a solid or surface body, not a mesh".into()))?;
     let face = usize::try_from(f).map_err(|_| DocError::Invalid("face index exceeds platform limit".into()))?;
     let tol = tolerance.unwrap_or(solidcraft_sketch::FACE_OFFSET_TOLERANCE);
+    // on over the faces joined smoothly, or cut at the edge of the face picked, as a release did
+    let offset_from = |from: crate::kernel::OffsetFrom<'_>, toward: OffsetToward| {
+        crate::kernel::offset_on_face_measured(&target.body, face, from, *distance, toward, tol, *flip, measured, *across_smooth_edges)
+    };
     let (from, offset) = match from.as_ref() {
         LinkSource::Edge { body: of, at: e } => {
             if !of.is_empty() && *of != target.name {
                 return Err(DocError::Invalid(format!("the edge must be an edge of the face, on {}, not of {of}", target.name)));
             }
-            let r =
-                crate::kernel::offset_on_face_measured(&target.body, face, crate::kernel::OffsetFrom::Edge(*e), *distance, q, tol, *flip, measured)?;
+            let r = offset_from(crate::kernel::OffsetFrom::Edge(*e), OffsetToward::Point(q))?;
             // The edge's point moved onto it, as an edge link's is: the link follows the edge.
             let at = r.edge_at.unwrap_or(*e);
             (LinkSource::Edge { body: target.name.clone(), at }, r)
@@ -2247,16 +2260,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
                 Some(FaceOffsetSide::Right) => OffsetToward::Side(CurveSide::Right),
                 None => OffsetToward::Point(q),
             };
-            let r = crate::kernel::offset_on_face_measured(
-                &target.body,
-                face,
-                crate::kernel::OffsetFrom::Curves(&curves),
-                *distance,
-                toward,
-                tol,
-                *flip,
-                measured,
-            )?;
+            let r = offset_from(crate::kernel::OffsetFrom::Curves(&curves), toward)?;
             (from.as_ref().clone(), r)
         }
         _ => return Err(DocError::Invalid("an offset curve is taken from an edge of the face or a curve of another sketch lying on it".into())),
@@ -2278,6 +2282,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
         side,
         distance_expr: distance_expr.clone(),
         measure: *measure,
+        across_smooth_edges: *across_smooth_edges,
     };
     Ok((found, size, offset))
 }
@@ -2293,6 +2298,14 @@ pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
         && (body.is_empty() || body == old_body)
     {
         *side = *kept;
+    }
+}
+
+/// Have `src`, the new values of the offset curve `old`, run on across smooth edges only if `old`
+/// does: an offset a release cut at its face's edge stays cut through a change of its other values.
+pub fn keep_offset_reach(old: &LinkSource, src: &mut LinkSource) {
+    if let (LinkSource::FaceOffset { across_smooth_edges: kept, .. }, LinkSource::FaceOffset { across_smooth_edges, .. }) = (old, src) {
+        *across_smooth_edges = *kept;
     }
 }
 
@@ -3998,7 +4011,7 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
         .collect();
     let mut warn = Vec::new();
     for (id, source) in texts {
-        match sk.saved_text_source_geometry(&source) {
+        match sk.saved_text_source_geometry_for(&id, &source) {
             Ok((geom, _)) if geom.is_empty() => warn.push(format!("the {} makes no outline", source.describe())),
             Ok((_, Some(note))) if !sk.link_curves(&id).is_empty() => {
                 warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
@@ -4530,7 +4543,7 @@ pub(crate) fn refresh_sketch_links_with(
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
-            let outlines = sk.saved_text_source_geometry_with_missing(&source);
+            let outlines = sk.saved_text_source_geometry_with_missing_for(&l.id, &source);
             // A static text's stored source describes its stored curves, and so does a text whose
             // only expression is a font parameter resolving to the same saved family. Explicit edits
             // generate new curves before recording a new source. Keep the old curve IDs only when
@@ -9299,6 +9312,7 @@ mod projection_cache_tests {
             side: None,
             distance_expr: None,
             measure: Default::default(),
+            across_smooth_edges: true,
         };
         let vals = BTreeMap::new();
         let read = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Include, &source).unwrap();
@@ -9403,6 +9417,7 @@ mod offset_wires_tests {
                 side: None,
                 distance_expr: Some(expr.into()),
                 measure: Default::default(),
+                across_smooth_edges: true,
             };
             sk.add_link_with_wires(LinkKind::Include, source, &[], &[vec![Vec3::ZERO, Vec3::X]]).unwrap();
         }
@@ -9438,6 +9453,7 @@ mod offset_wires_tests {
             side: None,
             distance_expr: None,
             measure: Default::default(),
+            across_smooth_edges: true,
         };
         let of = source.describe_with(&|_| String::new());
         let r = |notes: &[&str]| Resolved { source: source.clone(), notes: notes.iter().map(ToString::to_string).collect(), ..Default::default() };
@@ -9472,6 +9488,7 @@ mod offset_wires_tests {
                 side: None,
                 distance_expr: None,
                 measure: Default::default(),
+                across_smooth_edges: true,
             },
             picked_piece: piece.into(),
             ..Default::default()

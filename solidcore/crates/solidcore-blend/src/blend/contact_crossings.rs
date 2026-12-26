@@ -46,6 +46,7 @@
 //! |----------------------------|--------------------------------------------------------------|
 //! | [`contact_crossings`]      | the edge parameters where a contact crosses such a seam      |
 //! | [`split_at_contact_crossings`] | each edge split at its crossings, the pieces in order    |
+//! | [`split_at_junction_crossings`] | the same, at those by the edges' junctions too          |
 //!
 //! Deviations: none of upstream's; no recursion (the bisection and the Newton steps are
 //! bounded loops, [`BISECTIONS`] and [`NEWTON_STEPS`]).
@@ -202,7 +203,8 @@ impl Side {
 
 /// A box no point of face `f` is outside: its reach box ([`face_reach_box`]), with the surface's
 /// own box where the surface is linear in one direction ([`linear_face_surface_box`]). The reach
-/// box holds such a face by its edges alone, and misses it where it bulges between interior knots.
+/// box holds such a face too where it bulges at an interior knot; the loose box
+/// ([`crate::query::api_queries::face_bounding_box`]) has only its edges and misses the bulge.
 ///
 /// # Errors
 /// Those of the two boxes.
@@ -555,10 +557,50 @@ pub fn split_at_contact_crossings(
     edges: &[EdgeId],
     radii: &[f64],
 ) -> Result<Option<SeamSplit>> {
+    split_at_crossings(k, b, edges, radii, Junctions::Whole)
+}
+
+/// [`split_at_contact_crossings`] at the crossings it leaves to the edges' junctions too
+/// ([`crossings_off_junctions`]). On an edge short beside its round the ball can cross the seam
+/// into the next edge's own face well before their junction, and the edge's rail lies past its
+/// own face from there on (solidcraft#20018). `None` where no edge has such a crossing.
+///
+/// # Errors
+/// As [`split_at_contact_crossings`].
+pub fn split_at_junction_crossings(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+) -> Result<Option<SeamSplit>> {
+    split_at_crossings(k, b, edges, radii, Junctions::Split)
+}
+
+/// What becomes of the crossings [`crossings_off_junctions`] leaves out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Junctions {
+    /// The edge is not split at them.
+    Whole,
+    /// It is, and nothing is split where there is none.
+    Split,
+}
+
+/// The two splits, [`split_at_contact_crossings`] and [`split_at_junction_crossings`].
+///
+/// # Errors
+/// Those of [`contact_crossings`] and of the split.
+fn split_at_crossings(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+    junctions: Junctions,
+) -> Result<Option<SeamSplit>> {
     if edges.len() != radii.len() {
         return Ok(None);
     }
     let mut found = Vec::new();
+    let mut at_a_junction = false;
     let mut rolled_creases: Vec<(EdgeId, f64)> = Vec::new();
     // the body is split only once every edge's crossings are found
     let mut neighbours = Neighbours::default();
@@ -569,7 +611,13 @@ pub fn split_at_contact_crossings(
         // stations' contacts lie past are rolled over all the same
         let (crossings, creases) = crossings_and_roll(k, b, e, r, &mut neighbours)?;
         let crossings = crossings.unwrap_or_default();
-        let ts = crossings_off_junctions(b, e, edges, crossings)?;
+        let all: Vec<f64> = crossings.iter().map(|&(t, _, _)| t).collect();
+        let off = crossings_off_junctions(b, e, edges, crossings)?;
+        at_a_junction |= off.len() < all.len();
+        let ts = match junctions {
+            Junctions::Whole => off,
+            Junctions::Split => all,
+        };
         for (g, turn) in creases {
             if !rolled_creases.iter().any(|&(h, _)| h == g) {
                 rolled_creases.push((g, turn));
@@ -577,7 +625,7 @@ pub fn split_at_contact_crossings(
         }
         found.push(ts);
     }
-    if found.iter().all(Vec::is_empty) {
+    if found.iter().all(Vec::is_empty) || (junctions == Junctions::Split && !at_a_junction) {
         return Ok(None);
     }
     let mut out = Vec::new();
@@ -1045,9 +1093,9 @@ mod tests {
 
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2: it reaches z = 1 at (0.5, 0.5) (the quadratic
-    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0, so its reach box stops
-    /// short of it. The box a side rules faces out by holds that point: a ball touching the
-    /// bulge does not pass the face over.
+    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0, so its loose box stops
+    /// short of it. Its reach box holds that point, and so does the box a side rules faces out
+    /// by: a ball touching the bulge does not pass the face over.
     #[test]
     fn a_side_s_box_holds_a_face_that_bulges_between_its_edges() {
         use crate::geom::extent2d::Extent2d;
@@ -1055,6 +1103,7 @@ mod tests {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::math::CPoint;
         use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::query::api_queries::face_bounding_box;
         use crate::surface::surface::Surface;
         use crate::topology::brep::p2::ArenaNotifyState;
         use crate::topology::brep::p3::new_brep;
@@ -1094,8 +1143,10 @@ mod tests {
         let face =
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
         let top = Extent3d::from_point(Point3::new(0.5, 0.5, 1.0));
+        let loose = face_bounding_box(&k, &b, face, false).unwrap();
+        assert!(loose.min_distance(&top) > 0.5, "{loose:?}");
         let reach = face_reach_box(&k, &b, face).unwrap();
-        assert!(reach.min_distance(&top) > 0.5, "{reach:?}");
+        assert!(reach.min_distance(&top) <= 0.0, "{reach:?}");
         let mut side = Side {
             faces: vec![face],
             steps: vec![0],

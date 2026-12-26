@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
-use super::{WeldBuildRefusal, WeldEdit, WeldNotice, build_weld};
+use super::{BuiltWeld, WeldBuildRefusal, WeldEdit, WeldNotice, build_weld, fillet_picks_closed, sides_left_out};
 use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 use crate::weld_spot::SpotNotice;
@@ -2524,6 +2524,32 @@ fn all_around_a_tube_flush_with_its_plate_welds_both_cross_sides_and_tells_the_f
     assert!(told, "{:?}", got.notices);
 }
 
+/// All around a post with one side flush with the plate's edge, every edge of its foot picked (a
+/// loop by itself, W127): the flush side has no bead, so the weld is not all around and says so, as
+/// 0.69.0 did, with the beads the picks alone give. Away from the edge the same picks say nothing.
+#[test]
+fn all_around_every_edge_of_a_foot_with_a_flush_side_tells_the_side_left_out() {
+    let post = block([-20.0, -20.0, 0.0], [20.0, 20.0, 40.0]);
+    let foot = [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [-20.0, 0.0, 0.0], [0.0, -20.0, 0.0]];
+    let picks: Vec<WeldPick> = foot.iter().map(|&p| edge_pick("post", post.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)).collect();
+    let weld = |plate: &Body, size: f64, all_around: bool| {
+        let s = saved("fillet", &[("a", size)], vec![("line", picks.clone())], |s| (s.face, s.all_around) = ("flat".into(), all_around));
+        assert!(fillet_picks_closed(&s, &[("post", &post), ("plate", plate)]));
+        build_weld(&s, &[("post", &post), ("plate", plate)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let volume = |weld: &BuiltWeld| weld.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let told = |weld: &BuiltWeld| weld.notices.iter().any(|n| matches!(n, WeldNotice::AroundNotBuilt { .. }));
+    let flush = block([-60.0, -20.0, -8.0], [60.0, 60.0, 0.0]);
+    for size in [3.0, 6.0] {
+        let (around, picked) = (weld(&flush, size, true), weld(&flush, size, false));
+        assert!(told(&around), "a{size}: {:?}", around.notices);
+        assert!(!told(&picked) && sides_left_out(&picked.notices), "a{size}: {:?}", picked.notices);
+        assert!((volume(&around) - volume(&picked)).abs() < 1e-6 * volume(&picked), "a{size}: {} {}", volume(&around), volume(&picked));
+    }
+    let free = weld(&block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]), 3.0, true);
+    assert!(!sides_left_out(&free.notices), "{:?}", free.notices);
+}
+
 /// WS6 (weld test guide): all around under a lid laid on a box's four walls, which stand apart at
 /// the notched corners: a bead inside every wall and in the notches, the outer sides (flush with
 /// the lid's edges) told; it laid the picked wall only.
@@ -2667,9 +2693,13 @@ fn a_fillet_s_size_is_taken_up_to_an_edge_a_face_or_a_vertex() {
         assert!(matches!(&r, Err(WeldBuildRefusal::Picks(why)) if why.contains(words)), "{key} {target:?}: {r:?}");
     };
     refused("z1", &plate_edge, "other leg's face");
-    // the plate's back top edge runs across the joint; a point in the air lies on neither face
-    refused("z", &edge("base", &base, [0.0, 20.0, 8.0], 1), "does not run along");
-    refused("z", &vertex([50.0, 0.0, 50.0]), "not on one of the joint's faces");
+    // the plate's back top edge runs across the joint: picked behind the web's face it gives none,
+    // in front of it the leg reaches the place picked (W136)
+    refused("z", &edge("base", &base, [0.0, 20.0, 8.0], 1), "does not lie in front");
+    assert!(near(size_up_to(&s, &parts, "z", &edge("base", &base, [10.0, 20.0, 8.0], 1)), 6.0));
+    // a point in the air: the leg on the face it is nearer to; as near to both it tells none
+    assert!(near(size_up_to(&s, &parts, "z", &vertex([50.0, 0.0, 50.0])), 46.0));
+    refused("z", &vertex([24.0, 0.0, 28.0]), "tells no one leg");
     refused("h", &plate_edge, "z, a, z1 or z2");
     let spot = WeldSettings { weld_type: "spot".into(), ..s.clone() };
     assert!(matches!(size_up_to(&spot, &parts, "z", &plate_edge), Err(WeldBuildRefusal::NotBuiltYet(_))));
@@ -2735,9 +2765,23 @@ fn a_fillet_s_size_is_taken_up_to_a_separate_step_on_the_plate() {
         let a = size_up_to(&s, &parts, "a", target);
         assert!(matches!(a, Ok(v) if (v - 12.0 / 2f64.sqrt()).abs() < 1e-9), "{target:?}: {a:?}");
     }
-    // the step's top edge lies on neither of the joint's faces
+    // the step's top edge, 10 over the plate and 12 off the web: along the plate up to under it
     let top = size_up_to(&s, &parts, "z", &edge("step", along_y(&step, 16.0, 18.0), [16.0, 0.0, 18.0]));
-    assert!(matches!(&top, Err(WeldBuildRefusal::Picks(why)) if why.contains("does not lie on one of the joint's faces")), "{top:?}");
+    assert!(matches!(top, Ok(v) if (v - 12.0).abs() < 1e-9), "{top:?}");
+
+    // W136: a round post of radius 5 on the plate, its near side 8 off the web: its side where the
+    // leg runs into it, wherever up the post it is picked, and its foot circle where it is picked
+    let post = solidcraft_kernel::cylinder([17.0, 0.0, 8.0].into(), UP.into(), 5.0, 30.0).unwrap();
+    let parts = [("web", &web), ("post", &post)];
+    let count = post.topology().face_count();
+    let side = (0..count).find(|&f| post.planar_face(f).is_none()).unwrap();
+    for z in [9.0, 30.0] {
+        let r = size_up_to(&s, &parts, "z", &face("post", side, [12.0, 0.0, z]));
+        assert!(matches!(r, Ok(v) if (v - 8.0).abs() < 1e-6), "{r:?}");
+    }
+    let circle = post.edge_faces_and_points().iter().position(|(_, pts)| pts.len() > 2 && pts.iter().all(|q| (q.z - 8.0).abs() < 1e-9)).unwrap();
+    let r = size_up_to(&s, &parts, "z", &edge("post", circle, [12.0, 0.0, 8.0]));
+    assert!(matches!(r, Ok(v) if (v - 8.0).abs() < 1e-6), "{r:?}");
 }
 
 /// A spot-like weld (`weld_type`, `process`) picked at `points` on the upper sheet's top, with
@@ -4087,7 +4131,7 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     let corners: Vec<_> = told
         .iter()
         .filter_map(|n| match n {
-            WeldNotice::Corner { at, corners, swaps } => Some((*at, *corners == "mitred", *swaps)),
+            WeldNotice::Corner { at, corners, swaps, .. } => Some((*at, *corners == "mitred", *swaps)),
             _ => None,
         })
         .collect();

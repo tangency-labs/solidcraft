@@ -618,9 +618,18 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
 
 /// [`offset_on_face`] on face `face` alone, whatever is joined to it: nothing runs on across a
 /// smooth edge, and an edge's offset is that edge's, not its tangent chain's. For a caller that
-/// lays something on the face picked (a row of spots along one edge of it).
-pub fn offset_on_face_alone(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
-    offset(body, face, from, distance, toward.into(), tolerance, false, OffsetMeasure::Surface, false)
+/// lays something on the face picked (a row of spots along one edge of it), and for an offset curve
+/// that a release cut at the face's edge. `toward` and `flip` are as in [`offset_on_face_to`].
+pub fn offset_on_face_alone(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: impl Into<OffsetToward>,
+    tolerance: f64,
+    flip: bool,
+) -> Result<FaceOffset> {
+    offset(body, face, from, distance, toward.into(), tolerance, flip, OffsetMeasure::Surface, false)
 }
 
 /// [`offset_on_face`], to the side of curves lying on the face that `toward` gives (the side a
@@ -639,7 +648,7 @@ pub fn offset_on_face_to(
     tolerance: f64,
     flip: bool,
 ) -> Result<FaceOffset> {
-    offset_on_face_measured(body, face, from, distance, toward, tolerance, flip, OffsetMeasure::Surface)
+    offset_on_face_measured(body, face, from, distance, toward, tolerance, flip, OffsetMeasure::Surface, true)
 }
 
 /// [`offset_on_face_to`] with the distance measured as `measure` says (#34047): along the face
@@ -647,7 +656,8 @@ pub fn offset_on_face_to(
 /// straight line (each point that far from the source in 3D, on the face: the kernel's
 /// `solidcore::curve::straight_offset`). The source, the side, the faces joined smoothly, the
 /// cut to the outline and the refusals are the same; a straight distance the face does not
-/// reach from the source is refused.
+/// reach from the source is refused. `runs_on`: over the faces joined smoothly, or on the face
+/// picked alone, as [`offset_on_face_alone`].
 #[allow(clippy::too_many_arguments)]
 pub fn offset_on_face_measured(
     body: &Body,
@@ -658,8 +668,9 @@ pub fn offset_on_face_measured(
     tolerance: f64,
     flip: bool,
     measure: OffsetMeasure,
+    runs_on: bool,
 ) -> Result<FaceOffset> {
-    offset(body, face, from, distance, toward.into(), tolerance, flip, measure, true)
+    offset(body, face, from, distance, toward.into(), tolerance, flip, measure, runs_on)
 }
 
 /// The offset of the edge `edge` of face `face` of `body` into the face by `distance` (mm, > 0)
@@ -698,7 +709,7 @@ pub(crate) fn parts_on_face(body: &Body, face: usize, curve: &brep::Curve, range
     Ok(cut(&|_| move |p: Vec3| on.inside_near(p, tolerance), curve, range)?.0)
 }
 
-/// [`offset_on_face_measured`], running on onto the faces joined smoothly where `runs_on`.
+/// [`offset_on_face_measured`], its side already said.
 #[allow(clippy::too_many_arguments)]
 fn offset(
     body: &Body,
