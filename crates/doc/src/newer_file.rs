@@ -147,6 +147,8 @@ pub(crate) fn read(
     open_complexes(&mut upgraded);
     open_complexes(&mut known);
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
+    // A file with a change this build doesn't know can still be from before one it does.
+    format::keep_mesh_centres(&mut doc, version, applied_names);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.
         doc.format = DESIGN.format_string(newer.format);

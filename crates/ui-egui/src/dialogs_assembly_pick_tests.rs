@@ -42,7 +42,7 @@ fn origin(s: &Session, name: Option<&str>, snap: Snap) -> JointOrigin {
 }
 
 fn face_snap(pick: Vec3) -> Snap {
-    Snap::FaceCenter { pick, face: None, x: None }
+    Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false }
 }
 
 fn edge_snap(pick: Vec3) -> Snap {

@@ -154,7 +154,7 @@ fn joint_values_are_acted_on_along_the_axes_the_solver_uses() {
 #[test]
 fn the_faces_a_joint_origin_names_are_listed() {
     let face = |name: &str| Some(name.to_string());
-    let origin = JointOrigin::new(7, Snap::FaceCenter { pick: Vec3::ZERO, face: face("Face 3"), x: None });
+    let origin = JointOrigin::new(7, Snap::FaceCenter { pick: Vec3::ZERO, face: face("Face 3"), x: None, mesh_centre: false });
     let faces = faces_of(&origin, "near");
     assert_eq!(faces.len(), 1);
     assert_eq!((faces[0].side.as_str(), faces[0].occurrence, faces[0].face.as_str(), faces[0].role.as_str()), ("near", 7, "Face 3", "face"));
@@ -165,7 +165,7 @@ fn the_faces_a_joint_origin_names_are_listed() {
     assert_eq!(faces_of(&edge, "near")[0].role, "edge_face");
     // A point names no face, and a face not named gives none.
     assert!(faces_of(&JointOrigin::new(1, Snap::Point { point: Vec3::ZERO, z: None, x: None }), "near").is_empty());
-    assert!(faces_of(&JointOrigin::new(1, Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: None }), "near").is_empty());
+    assert!(faces_of(&JointOrigin::new(1, Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: None, mesh_centre: false }), "near").is_empty());
 }
 
 #[test]

@@ -1154,7 +1154,7 @@ fn a_joint_on_a_merged_face_keeps_the_saved_body() {
     assert!(!said.contains("came out differently"), "{said}");
 
     for (face, at) in [("F5:face:11", [32.25, 20.0, 3.2]), ("F5:face:9", [32.42, 20.0, 3.06])] {
-        let snap = Snap::FaceCenter { pick: Vec3::new(at[0], at[1], at[2]), face: Some(face.into()), x: None };
+        let snap = Snap::FaceCenter { pick: Vec3::new(at[0], at[1], at[2]), face: Some(face.into()), x: None, mesh_centre: false };
         let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None };
         let (a, b) = (JointOrigin::new(0, snap), JointOrigin::new(0, other));
         let (faces, said) = open_rib_with(dir.path(), "joint.sc", |doc, _| {

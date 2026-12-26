@@ -4827,14 +4827,22 @@ impl Body {
         // A body whose mesh is not its own plan's (a mesh body, one another kernel holds, a placed
         // copy, one keeping its meshes) is meshed as [`Body::mesh`] meshes it.
         let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh(&t)? };
-        let mut of_face = vec![Vec::new(); self.face_count()];
-        for (triangle, face) in m.triangle_indices().iter().zip(&m.tri_face) {
-            if let Some(triangles) = of_face.get_mut(*face as usize) {
-                triangles.push(*triangle);
-            }
-        }
-        let centre = |triangles: &Vec<[u32; 3]>| cad_geom::mass::faceted_area_properties(&m.positions, triangles, || false);
-        Ok(of_face.iter().map(|triangles| centre(triangles).map_or(Vec3::ZERO, |(_, centre, _)| centre)).collect())
+        let centres = cad_geom::mass::mesh_face_centres(&m, self.face_count());
+        Ok(centres.into_iter().map(|centre| centre.unwrap_or(Vec3::ZERO)).collect())
+    }
+
+    /// Where builds before #34711 had each face's centre, in face order, for the joint origins they
+    /// saved (#39653): on the export mesh at chord `tol`, its flat faces meshed from their boundary
+    /// alone. Its edges have the points the display mesh of 0.69.0 gave them; the display mesh of
+    /// today ([`Body::mesh_face_centres`]) has more along a thin plate's rim (#33085). For where a
+    /// face is, ask [`Body::faces`]. `None` for a face without triangles.
+    ///
+    /// # Errors
+    /// Where a face can't be meshed, or the evaluation is stopped.
+    pub fn saved_joint_face_centres(&self, tol: f64) -> Result<Vec<Option<Vec3>>> {
+        let faces = FaceModes { planar: PlanarFaces::Compact, curved: CurvedFaces::Chord };
+        let (mesh, _) = self.export_mesh_with(&MeshSpec::chord(tol), faces)?;
+        Ok(cad_geom::mass::mesh_face_centres(&mesh, self.face_count()))
     }
 
     /// Index of the edge closest to `p` (by polyline distance).
