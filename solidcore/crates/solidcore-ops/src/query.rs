@@ -7,7 +7,7 @@
 use solidcore::eval::query as k;
 pub use solidcore::eval::query::AxialExtent;
 use solidcore_convert::{record_vec3, vec3};
-use solidcore_record::brep::{Brep, Loop, Shell};
+use solidcore_record::brep::{Brep, Edge, Loop, Shell};
 use solidcore_record::Vec3;
 
 /// One stretch of an edge on a body's outline ([`Query::outline_stretches`]).
@@ -30,6 +30,31 @@ pub struct Query<'a> {
     inner: k::Query,
 }
 
+/// An edge as the kernel reads it, its curve copied through `solidcore-convert`.
+fn kernel_edge(e: &Edge) -> k::Edge {
+    k::Edge {
+        curve: solidcore_convert::curve(e.parameters()).ok(),
+        interval: e.interval,
+        faces: e.uses.iter().map(|u| u.face as usize).collect(),
+    }
+}
+
+/// How far `edge` reaches along `axis` from `origin`, computed to within `tolerance` mm
+/// ([`k::Query::edge_axial_extent`]): of a record, only this edge is read.
+#[must_use]
+pub fn edge_axial_extent(
+    edge: &Edge,
+    origin: Vec3,
+    axis: Vec3,
+    tolerance: f64,
+) -> Option<AxialExtent> {
+    let one = k::Record {
+        edges: vec![kernel_edge(edge)],
+        faces: Vec::new(),
+    };
+    k::Query::new(one).edge_axial_extent(0, vec3(origin), vec3(axis), tolerance)
+}
+
 /// A record as the kernel reads it: its edges and faces copied through `solidcore-convert`
 /// once, each face told whether its shell reads it along its natural normal. A curve or
 /// surface the conversion refuses (geometry too deep) is one the kernel cannot evaluate, as a
@@ -45,15 +70,7 @@ pub fn kernel_record(record: &Brep) -> k::Record {
             }
         }
     }
-    let edges = record
-        .edges
-        .iter()
-        .map(|e| k::Edge {
-            curve: solidcore_convert::curve(e.parameters()).ok(),
-            interval: e.interval,
-            faces: e.uses.iter().map(|u| u.face as usize).collect(),
-        })
-        .collect();
+    let edges = record.edges.iter().map(kernel_edge).collect();
     let faces = record
         .faces
         .iter()

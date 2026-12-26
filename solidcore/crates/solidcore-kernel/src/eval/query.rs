@@ -80,12 +80,13 @@ enum EdgeTurnAt {
     Smooth,
 }
 
-/// The axial extent of a cylinder face's boundary along its axis, measured from its frame's
-/// origin ([`Query::cylinder_axial_extent`]).
+/// How far edges reach along an axis: a cylinder face's boundary from its frame's origin
+/// ([`Query::cylinder_axial_extent`]), or one edge from a given point
+/// ([`Query::edge_axial_extent`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AxialExtent {
-    /// Minimum and maximum projection along the cylinder's unit axis from its frame's origin
-    /// (`[lo, hi]` with `lo < hi`).
+    /// Minimum and maximum projection along the unit axis from the origin (`[lo, hi]`, with
+    /// `lo < hi` for a cylinder face; an edge square to the axis has `lo == hi`).
     pub range: [f64; 2],
     /// Whether every boundary edge's axial extent met the requested tolerance (not capped by a
     /// subdivision budget).
@@ -1313,9 +1314,40 @@ impl Query {
                 edges.insert(oe.edge);
             }
         }
-        if edges.is_empty() {
+        self.edges_axial_extent(&edges, origin, axis, tolerance)
+            .filter(|e| e.range[0] < e.range[1])
+    }
+
+    /// The axial extent of edge `e` along `axis` (any length) from `origin`, wherever on a closed
+    /// edge its interval starts, computed to within `tolerance` mm as
+    /// [`Query::cylinder_axial_extent`] does. It is what a slanted rim of any round face reaches:
+    /// the highest and lowest point of an ellipse, not its centre. `None` when `e` is out of
+    /// range or cannot be evaluated, `axis` has no direction, or `tolerance` is not finite and
+    /// positive.
+    #[must_use]
+    pub fn edge_axial_extent(
+        &self,
+        e: usize,
+        origin: Vec3,
+        axis: Vec3,
+        tolerance: f64,
+    ) -> Option<AxialExtent> {
+        if !(tolerance.is_finite() && tolerance > 0.0 && origin.is_finite()) {
             return None;
         }
+        self.edges_axial_extent(&BTreeSet::from([e]), origin, axis.normalized()?, tolerance)
+    }
+
+    /// The axial extent of `edges` together along the unit `axis` from `origin`
+    /// ([`Query::cylinder_axial_extent`], [`Query::edge_axial_extent`]). `None` for no edges and
+    /// where one cannot be evaluated.
+    fn edges_axial_extent(
+        &self,
+        edges: &BTreeSet<usize>,
+        origin: Vec3,
+        axis: Vec3,
+        tolerance: f64,
+    ) -> Option<AxialExtent> {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         let mut within_tolerance = true;
@@ -1324,7 +1356,7 @@ impl Query {
 
         // First pass: exact analytic edges and spline endpoints seed `[lo, hi]` so Bézier pieces
         // whose hulls already sit inside `[lo - tolerance, hi + tolerance]` prune immediately.
-        for &e in &edges {
+        for &e in edges {
             let edge = self.record.edges.get(e)?;
             let [t0, t1] = edge.interval;
             if !(t0.is_finite() && t1.is_finite()) {
@@ -1403,7 +1435,7 @@ impl Query {
             within_tolerance &= met;
         }
 
-        (lo.is_finite() && hi.is_finite() && lo < hi).then_some(AxialExtent {
+        (lo.is_finite() && hi.is_finite()).then_some(AxialExtent {
             range: [lo, hi],
             within_tolerance,
         })
@@ -3495,6 +3527,82 @@ mod tests {
             ext.range[0].abs() < 1e-9 && (ext.range[1] - 220.0).abs() <= 1e-5,
             "{ext:?}"
         );
+    }
+
+    /// The cone about z with its apex at the origin and slope `r = k z` (`k = tan 20 deg`), cut by
+    /// the plane `z = 30 + m x` (`m = tan 30 deg`). The rim's highest and lowest points lie in the
+    /// plane y = 0, where `x = k z` and `x = -k z`: `z = 30 / (1 - m k)` and `z = 30 / (1 + m k)`.
+    /// The rim is the ellipse with those two points as the ends of its long axis; its centre is
+    /// their middle (off the cone's axis), and its short half axis `b` is where the cone has
+    /// `x^2 + b^2 = (k z)^2` at the centre. Wherever the closed rim starts, and as an ellipse or
+    /// as the four rational arcs of it, the extent is those two heights.
+    #[test]
+    fn edge_axial_extent_of_a_cones_slanted_rim_does_not_depend_on_where_it_starts() {
+        use crate::math::det;
+        use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+        let k = det::tan(20f64.to_radians());
+        let m = det::tan(30f64.to_radians());
+        let (high, low) = (30. / (1. - m * k), 30. / (1. + m * k));
+        let (top, bottom) = (Vec3::new(k * high, 0., high), Vec3::new(-k * low, 0., low));
+        let centre = (top + bottom) * 0.5;
+        let (long, short) = (
+            0.5 * top.distance(bottom),
+            (k * k * centre.z * centre.z - centre.x * centre.x).sqrt(),
+        );
+        let (x, y) = ((top - centre) * (1. / long), Vec3::new(0., 1., 0.));
+        let extent = |curve: crate::eval::Curve, interval: [f64; 2]| {
+            let q = Query::new(Record {
+                edges: vec![super::Edge {
+                    curve: Some(curve),
+                    interval,
+                    faces: Vec::new(),
+                }],
+                faces: Vec::new(),
+            });
+            q.edge_axial_extent(0, Vec3::new(0., 0., 0.), Vec3::new(0., 0., 2.), 1e-7)
+                .unwrap()
+        };
+        for start in [0f64, 20., 45., 60., 100., 200.] {
+            let t = start.to_radians();
+            let ellipse = crate::eval::Curve::Ellipse {
+                frame: Frame {
+                    origin: [centre.x, centre.y, centre.z],
+                    x_axis: [x.x, x.y, x.z],
+                    y_axis: [y.x, y.y, y.z],
+                },
+                radii: [long, short],
+            };
+            // Four quarter arcs from `t`: their ends on the ellipse, their middle control points
+            // where the tangents at the ends meet, of weight 1 / sqrt 2.
+            let at = |a: f64, r: f64, w: f64| {
+                let (sin, cos) = det::sin_cos(a);
+                let p = centre + x * (long * r * cos) + y * (short * r * sin);
+                [p.x * w, p.y * w, p.z * w, w]
+            };
+            let homogeneous = (0..9)
+                .map(|i| {
+                    let a = t + TAU * f64::from(i) / 8.;
+                    if i % 2 == 0 {
+                        at(a, 1., 1.)
+                    } else {
+                        at(a, 1. / FRAC_1_SQRT_2, FRAC_1_SQRT_2)
+                    }
+                })
+                .collect();
+            let arcs = crate::eval::Curve::RationalSpline {
+                knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+                homogeneous,
+            };
+            for (curve, interval, off) in [(ellipse, [t, t + TAU], 1e-9), (arcs, [0., 4.], 1.1e-7)]
+            {
+                let ext = extent(curve, interval);
+                assert!(ext.within_tolerance, "from {start}: {ext:?}");
+                assert!(
+                    (ext.range[0] - low).abs() < off && (ext.range[1] - high).abs() < off,
+                    "from {start}: {ext:?}, not [{low}, {high}]"
+                );
+            }
+        }
     }
 
     /// When a spline edge hits the halving budget before meeting `tolerance`, the query reports
