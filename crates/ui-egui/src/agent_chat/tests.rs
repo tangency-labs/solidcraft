@@ -7798,8 +7798,10 @@ fn add_agent_takes_a_request_timeout_and_the_state_reports_it() {
     add(&mut app, json!(1200)).unwrap();
     assert_eq!(timeout(&mut app, "slow"), Some(json!(1200)));
     assert_eq!(app.preferences.agents.iter().find(|a| a.id == "slow").unwrap().request_timeout_s, 1200);
-    add(&mut app, json!(99999.7)).unwrap();
-    assert_eq!(timeout(&mut app, "slow"), Some(json!(3600)));
+    add(&mut app, json!(7200)).unwrap();
+    assert_eq!(timeout(&mut app, "slow"), Some(json!(7200)));
+    add(&mut app, json!(999999.7)).unwrap();
+    assert_eq!(timeout(&mut app, "slow"), Some(json!(86400)));
     add(&mut app, json!(-3)).unwrap();
     assert_eq!(timeout(&mut app, "slow"), Some(json!(30)));
     add(&mut app, Value::Null).unwrap();
@@ -13861,6 +13863,242 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
         ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": mut_step["command"], "params": mut_step["params"]})),
     );
     assert_eq!(after["ok"], true, "{after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linked_hierarchy_reservation_allows_checkpoints_in_foreground_and_background() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-linked-checkpoint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plate_path = dir.join("plate.solidcraft");
+    let assy_path = dir.join("assembly.solidcraft");
+    save_box_design(&plate_path, 30.0);
+
+    let mut assy = solidcraft_engine_app::session();
+    assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    assy.doc_mut().name = "MasterAssy".into();
+    assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
+    let assy_doc_id = assy.document_id.clone();
+
+    let (mut app, _script, ctx) = app_with_script();
+    let (mcp_tx, mcp_rx) = channel();
+    app.control_rx = Some(mcp_rx);
+    app.session = assy;
+
+    let mut plate = solidcraft_engine_app::session();
+    plate.execute("doc.open", &json!({"path": plate_path})).unwrap();
+    plate.doc_mut().name = "ChildPlate".into();
+    crate::documents::open_tab(&mut app, plate).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+
+    // User opens an interactive sketch in ChildPlate (tab 1), reserving linked MasterAssy (tab 0).
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(app.session.active_sketch.is_some());
+
+    // Checkpoint commands remain classified as non-read-only (they mutate this tab's session).
+    let (ckpt_req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.checkpoint", "params": {}}));
+    let (restore_req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 0}}));
+    assert!(!crate::control_job::is_read_only_request(&ckpt_req));
+    assert!(!crate::control_job::is_read_only_request(&restore_req));
+
+    // A batch mixing edit.restore_checkpoint with a mutating command stays guarded.
+    let (batch_req, _) = ControlRequest::new(
+        "engine.batch",
+        json!({"commands": [{"command": "edit.checkpoint", "params": {}}, boxed(50.0), {"command": "edit.restore_checkpoint", "params": {"checkpoint": 0}}]}),
+    );
+    assert!(SolveApp::is_mutating_existing_tab(&batch_req));
+
+    let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for control reply");
+            std::thread::yield_now();
+        }
+    };
+
+    let mut_step = boxed(50.0);
+    let initial_features = app.docs.slot(0).unwrap().session.doc.features.len();
+
+    // Seed a checkpoint and an extra edit in background MasterAssy before testing rollback.
+    let bg_ckpt = app.docs.slot_mut(0).unwrap().session.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    app.docs.slot_mut(0).unwrap().session.execute("solid.box", &mut_step["params"]).unwrap();
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features + 1);
+
+    // Background path: normal mutating command and batch remain refused while ChildPlate has an active sketch.
+    let refused_bg = pump(
+        &mut app,
+        ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(refused_bg["ok"], false, "{refused_bg}");
+    assert!(refused_bg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_bg}");
+    let refused_batch_bg = pump(
+        &mut app,
+        ask(
+            &mcp_tx,
+            "engine.batch",
+            json!({
+                "document": assy_doc_id,
+                "commands": [
+                    {"command": "edit.checkpoint", "params": {}},
+                    mut_step.clone(),
+                    {"command": "edit.restore_checkpoint", "params": {"checkpoint": bg_ckpt}},
+                ]
+            }),
+        ),
+    );
+    assert_eq!(refused_batch_bg["ok"], false, "{refused_batch_bg}");
+    assert!(refused_batch_bg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_batch_bg}");
+
+    // Background path: edit.checkpoint (uppercase) succeeds while reserved.
+    let bg_ckpt_upper = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": "EDIT.CHECKPOINT", "params": {}})));
+    assert_eq!(bg_ckpt_upper["ok"], true, "{bg_ckpt_upper}");
+    assert!(bg_ckpt_upper["result"]["checkpoint"].as_u64().is_some(), "{bg_ckpt_upper}");
+
+    // Background path: edit.restore_checkpoint (uppercase) succeeds and restores MasterAssy cleanly.
+    let bg_restored = pump(
+        &mut app,
+        ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": "EDIT.RESTORE_CHECKPOINT", "params": {"checkpoint": bg_ckpt}})),
+    );
+    assert_eq!(bg_restored["ok"], true, "{bg_restored}");
+    assert_eq!(bg_restored["result"]["restored"], true, "{bg_restored}");
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features);
+
+    // Background drain queue: a mutating command queued behind edit.restore_checkpoint in the same frame is still refused.
+    let queued_ckpt = app.docs.slot_mut(0).unwrap().session.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    app.docs.slot_mut(0).unwrap().session.execute("solid.box", &mut_step["params"]).unwrap();
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features + 1);
+    let (queued_restore, queued_restore_rx) =
+        ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": queued_ckpt}}));
+    let (queued_box, queued_box_rx) = ControlRequest::new("engine.execute", json!({"command": mut_step["command"], "params": mut_step["params"]}));
+    {
+        let held = &mut app.docs.slot_mut(0).unwrap().jobs.chat_jobs.held;
+        held.push_back(queued_restore);
+        held.push_back(queued_box);
+    }
+    let queued_restore_reply = pump(&mut app, queued_restore_rx);
+    let queued_box_reply = pump(&mut app, queued_box_rx);
+    assert_eq!(queued_restore_reply["ok"], true, "{queued_restore_reply}");
+    assert_eq!(queued_restore_reply["result"]["restored"], true, "{queued_restore_reply}");
+    assert_eq!(queued_box_reply["ok"], false, "{queued_box_reply}");
+    assert!(queued_box_reply["error"].as_str().unwrap_or_default().contains("Linked design"), "{queued_box_reply}");
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features);
+
+    // Foreground path: switch to MasterAssy (tab 0) while linked background ChildPlate (tab 1) keeps its active sketch.
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.docs.active, 0);
+    assert!(app.docs.slot(1).unwrap().session.active_sketch.is_some());
+
+    let fg_ckpt = app.session.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    app.session.execute("solid.box", &mut_step["params"]).unwrap();
+    assert_eq!(app.session.doc.features.len(), initial_features + 1);
+
+    // Foreground path: normal mutating command and batch remain refused while ChildPlate has an active sketch.
+    let refused_fg = pump(&mut app, ask(&mcp_tx, "engine.execute", mut_step.clone()));
+    assert_eq!(refused_fg["ok"], false, "{refused_fg}");
+    assert!(refused_fg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_fg}");
+    let refused_batch_fg = pump(
+        &mut app,
+        ask(
+            &mcp_tx,
+            "engine.batch",
+            json!({
+                "commands": [
+                    {"command": "edit.checkpoint", "params": {}},
+                    mut_step,
+                    {"command": "edit.restore_checkpoint", "params": {"checkpoint": fg_ckpt}},
+                ]
+            }),
+        ),
+    );
+    assert_eq!(refused_batch_fg["ok"], false, "{refused_batch_fg}");
+    assert!(refused_batch_fg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_batch_fg}");
+
+    // Foreground path: edit.checkpoint (uppercase) succeeds while reserved.
+    let fg_ckpt_upper = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"command": "EDIT.CHECKPOINT", "params": {}})));
+    assert_eq!(fg_ckpt_upper["ok"], true, "{fg_ckpt_upper}");
+    assert!(fg_ckpt_upper["result"]["checkpoint"].as_u64().is_some(), "{fg_ckpt_upper}");
+
+    // Foreground path: edit.restore_checkpoint (uppercase) succeeds and restores MasterAssy cleanly.
+    let fg_restored =
+        pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"command": "EDIT.RESTORE_CHECKPOINT", "params": {"checkpoint": fg_ckpt}})));
+    assert_eq!(fg_restored["ok"], true, "{fg_restored}");
+    assert_eq!(fg_restored["result"]["restored"], true, "{fg_restored}");
+    assert_eq!(app.session.doc.features.len(), initial_features);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_restore_checkpoint_recomputes_linked_reservation_next_frame() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-linked-checkpoint-relink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plate_path = dir.join("plate.solidcraft");
+    let assy_path = dir.join("assembly.solidcraft");
+    save_box_design(&plate_path, 30.0);
+    let plate_path_str = plate_path.to_string_lossy().into_owned();
+
+    let mut assy = solidcraft_engine_app::session();
+    assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    assy.doc_mut().name = "MasterAssy".into();
+    assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
+    let linked_features = assy.doc.features.len();
+    assert!(solidcraft_engine::session_uses_file(&assy, &plate_path_str));
+    // Take checkpoint C0 while linked to plate.solidcraft, then remove the link with undo.
+    let relink_ckpt = assy.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    assy.execute("edit.undo", &json!({})).unwrap();
+    assert!(!solidcraft_engine::session_uses_file(&assy, &plate_path_str));
+
+    let (mut app, _script, ctx) = app_with_script();
+    app.session = assy;
+
+    let mut plate = solidcraft_engine_app::session();
+    plate.execute("doc.open", &json!({"path": plate_path})).unwrap();
+    plate.doc_mut().name = "ChildPlate".into();
+    crate::documents::open_tab(&mut app, plate).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+
+    // User opens an interactive sketch in ChildPlate (active tab 1). MasterAssy (slot 0) is currently unlinked.
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(app.session.active_sketch.is_some());
+    assert!(crate::documents::linked_hierarchy_reserved(&app, app.docs.slot(0).unwrap().tab, None).is_none());
+
+    let mut_step = boxed(50.0);
+    let (restore_req, restore_rx) =
+        ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": relink_ckpt}}));
+    let (box_req, box_rx) = ControlRequest::new("engine.execute", json!({"command": mut_step["command"], "params": mut_step["params"]}));
+    {
+        let held = &mut app.docs.slot_mut(0).unwrap().jobs.chat_jobs.held;
+        held.push_back(restore_req);
+        held.push_back(box_req);
+    }
+
+    // Frame 1: restore runs and brings back the link, then stops draining so stale reservations are never reused.
+    app.drain_background_chat_jobs(&ctx);
+    let restored = restore_rx.try_recv().expect("restore_checkpoint replies on frame 1");
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert_eq!(restored["result"]["restored"], true, "{restored}");
+    assert!(solidcraft_engine::session_uses_file(&app.docs.slot(0).unwrap().session, &plate_path_str));
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), linked_features);
+    assert!(matches!(box_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "queued solid.box must not run on the same frame");
+    assert_eq!(app.docs.slot(0).unwrap().jobs.chat_jobs.held.len(), 1);
+
+    // Frame 2: reservations are recomputed against the restored link, so solid.box is refused.
+    app.drain_background_chat_jobs(&ctx);
+    let refused = box_rx.try_recv().expect("queued solid.box is answered on frame 2");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused}");
+    assert!(app.docs.slot(0).unwrap().jobs.chat_jobs.held.is_empty());
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), linked_features);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

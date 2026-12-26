@@ -2853,6 +2853,12 @@ impl Body {
         if points.is_empty() {
             return Ok(found);
         }
+        // A body another kernel holds answers a point at a time, without a record made of it, and
+        // its error is the answer, as `face_within`'s is. Solidcore's own form of a body the
+        // loopback kernel holds is asked below, all points together.
+        if self.own().is_none() && matches!(self.record, RecordCell::Held(_)) {
+            return points.iter().map(|p| Ok(self.face_within(*p, reach)?.is_some())).collect();
+        }
         let Some(form) = self.ops_body() else { return Ok(found) };
         let (ops, order) = &*form;
         // The underlying result is dense, one Option<f64> per face per point.
@@ -6747,6 +6753,27 @@ impl EdgeCurve {
             EdgeCurveForm::Record { curve, .. } => curve.jet(t).map(|j| j.tangent),
             EdgeCurveForm::Held(c) => Self::held("edge tangent", || c.tangent(t)),
         }
+    }
+
+    /// Points of the edge that its exact box touches, and its least and greatest reach along `way`:
+    /// its two ends, and where it turns back along x, y, z or `way`
+    /// ([`solidcore_ops::eval_curve::ExactCurve::turns_along`]). `None` where they are not known.
+    pub(crate) fn extremes(&self, way: Vec3) -> Option<Vec<Vec3>> {
+        let interval = self.interval();
+        let [a, b] = [interval[0].min(interval[1]), interval[0].max(interval[1])];
+        let read;
+        let curve = match &self.0 {
+            EdgeCurveForm::Record { curve, .. } => curve,
+            EdgeCurveForm::Held(_) => {
+                read = solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(self.exact()?).parameters()).ok()?;
+                &read
+            }
+        };
+        let mut at = vec![a, b];
+        for d in [Vec3::X, Vec3::Y, Vec3::Z, way] {
+            at.extend(curve.turns_along([a, b], d)?);
+        }
+        at.into_iter().map(|t| curve.point(t).filter(|p| p.is_finite())).collect()
     }
 
     /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or
