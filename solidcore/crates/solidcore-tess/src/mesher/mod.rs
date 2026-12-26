@@ -5273,6 +5273,10 @@ fn plan_face_split(
                 return Ok(Planned::Split(sides));
             }
         }
+        // Triangles turned over beside a pole go first: a side split under one leaves it turned.
+        if matches!(purpose, Purpose::Display) {
+            sag::unfold(s, tol, &poles, &fixed, &all, &mut triangles);
+        }
         let mut refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);

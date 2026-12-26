@@ -59,6 +59,13 @@ const MAX_LEVEL: usize = 4096;
 /// Most corner candidates [`coons_best`] chooses four from (8 choose 4 = 70 blends at most).
 const MAX_CANDIDATES: usize = 8;
 
+/// Fewest segments of the transition row beside a side that is a pole. The pole is one point in
+/// space, joined to each of the row's segments, and the face can go all the way round it: a
+/// segment over half of that turn makes a triangle facing the other way (two nodes at the row's
+/// ends left one of 300 degrees). Five segments, two of them the row's ends, leave three to share
+/// the turn, a third of it each, with room for parameters that run unevenly round the pole.
+const POLE_ROW: usize = 5;
+
 /// Like [`coons`] for a loop with more than four corners (a patch of a trimmed face with a
 /// corner cut off, the wing of a butterfly around a hole): every choice of four of its corners
 /// is blended, and the one whose smallest triangle angle (in the metric `scale`) is largest
@@ -258,6 +265,8 @@ pub(crate) fn coons_at(
     for (side, inner, inner_at, flip, (x0, x1), place) in sides {
         let (outer_segs, inner_segs) = (side.nodes.len().saturating_sub(1), inner.len() + 1);
         let mean = ((outer_segs * inner_segs) as f64).sqrt().round() as usize;
+        // A row no coarser than the grid's own is no transition: the pole is joined to the grid.
+        let mean = if side.len == 0.0 { mean.max(POLE_ROW).min(inner_segs) } else { mean };
         if mean == outer_segs || mean == inner_segs || mean < 2 {
             zip(side, &inner, inner_at, flip, &mut tris)?;
             continue;

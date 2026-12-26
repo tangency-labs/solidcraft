@@ -36,7 +36,7 @@ pub(crate) struct Refinement {
 
 impl Refinement {
     pub(crate) fn flip(&mut self, s: &super::poles::Face, tol: f64, poles: &Poles, uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
-        flip_with_pos(s, tol, poles, &self.pos, uv, tris, self.sides.take());
+        flip_with_pos(s, tol, poles, &self.pos, uv, tris, self.sides.take(), None);
     }
 
     /// Whether actual samples on triangles affected by a displaced held node miss the chord
@@ -459,16 +459,61 @@ pub(crate) fn flip(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec
     if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
         return;
     }
-    let pos: Vec<Vec3> = uv
-        .iter()
+    flip_with_pos(s, tol, poles, &positions(s, fixed, uv), uv, tris, None, None);
+}
+
+/// Mend the triangles of a face with a pole that face against the surface, by [`flip`]'s own
+/// flips and no others, before [`refine`] splits their sides. A side into the pole is a straight
+/// line in (u, v) from one end of the pole's collapsed side, but in space it runs along the
+/// parameter line of its other end. A node between the two lies on one side of it in (u, v) and on
+/// the other in space, so its triangle is wound right in (u, v) and turned over in space. A split
+/// of that side stands on the parameter line in space, past the node in (u, v) too, and leaves
+/// triangles that no flip can mend. A face with no such triangle, or no pole, is left as it is.
+pub(crate) fn unfold(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
+    // Asked of the triangles at the pole alone: they are few, and the fold starts at one of them.
+    let pole: Vec<bool> = fixed.iter().zip(uv).map(|(_, q)| poles.at(*q).contains(&true)).collect();
+    if !pole.contains(&true) {
+        return;
+    }
+    let at = |i: u32| fixed.get(i as usize).copied().or_else(|| point_at(s, *uv.get(i as usize)?));
+    let turned = |&[a, b, c]: &[u32; 3]| -> Option<bool> {
+        let (qa, qb, qc) = (*uv.get(a as usize)?, *uv.get(b as usize)?, *uv.get(c as usize)?);
+        let area = (qb[0] - qa[0]) * (qc[1] - qa[1]) - (qb[1] - qa[1]) * (qc[0] - qa[0]);
+        let m = poles.mean(&[qa, qb, qc]);
+        let (_, su, sv) = s.derivs(m[0], m[1]).map(crate::vec::k3)?;
+        let (pa, pb, pc) = (at(a)?, at(b)?, at(c)?);
+        Some((pb - pa).cross(pc - pa).dot(su.cross(sv)) * area < 0.0)
+    };
+    let at_pole = |t: &&[u32; 3]| t.iter().any(|&i| pole.get(i as usize) == Some(&true));
+    let folds: Vec<(u32, u32)> =
+        tris.iter().filter(at_pole).filter(|t| turned(t) == Some(true)).flat_map(|t| (0..3).map(|k| rot3(*t, k))).map(|[a, b, _]| key(a, b)).collect();
+    if !folds.is_empty() {
+        flip_with_pos(s, tol, poles, &positions(s, fixed, uv), uv, tris, None, Some(folds));
+    }
+}
+
+/// Every node's point: the held ones, then the surface's at the node's parameters.
+fn positions(s: &super::poles::Face, fixed: &[Vec3], uv: &[[f64; 2]]) -> Vec<Vec3> {
+    uv.iter()
         .enumerate()
         .map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0)))
-        .collect();
-    flip_with_pos(s, tol, poles, &pos, uv, tris, None);
+        .collect()
 }
 
 /// [`flip`] reusing the evaluated 3D vertex positions `pos` already computed by [`refine`].
-fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]], sides: Option<Sides>) {
+/// `folds`: only the sides of triangles that face against the surface are flipped ([`unfold`]),
+/// starting from these.
+#[allow(clippy::too_many_arguments)] // the face, its triangulation and what is already known of it
+fn flip_with_pos(
+    s: &super::poles::Face,
+    tol: f64,
+    poles: &Poles,
+    pos: &[Vec3],
+    uv: &[[f64; 2]],
+    tris: &mut [[u32; 3]],
+    sides: Option<Sides>,
+    folds: Option<Vec<(u32, u32)>>,
+) {
     if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
         return;
     }
@@ -523,12 +568,13 @@ fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos: &[Vec3], 
             None => TriMetrics { dev: 0.0, dot_n: None, off: Vec3::ZERO.dist(center) },
         }
     };
-    let mut sides = sides.unwrap_or_else(|| triangle_sides(tris));
-    let mut queue: Vec<(u32, u32)> = sides.iter().filter(|(_, ts)| ts.len() == 2).map(|(e, _)| *e).collect();
-    queue.sort_unstable();
-    let mut budget = tris.len().saturating_mul(8);
     // Each triangle's centroid metrics, until it is flipped.
     let mut metrics_of: Vec<Option<TriMetrics>> = vec![None; tris.len()];
+    let mut sides = sides.unwrap_or_else(|| triangle_sides(tris));
+    let only_folds = folds.is_some();
+    let mut queue: Vec<(u32, u32)> = folds.unwrap_or_else(|| sides.iter().filter(|(_, ts)| ts.len() == 2).map(|(e, _)| *e).collect());
+    queue.sort_unstable();
+    let mut budget = tris.len().saturating_mul(8);
     while let Some(e) = queue.pop() {
         if budget == 0 {
             break;
@@ -567,7 +613,7 @@ fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos: &[Vec3], 
         let folded = |m: TriMetrics| m.dot_n.is_some_and(|v| v * sign < 0.0);
         let worse = if folded(ma) || folded(mb) { f64::INFINITY } else { ma.dev.max(mb.dev) };
         let degree = 1f64.to_radians();
-        if worse < degree {
+        if worse < degree || (only_folds && worse.is_finite()) {
             continue;
         }
         let m1 = metrics(n1);

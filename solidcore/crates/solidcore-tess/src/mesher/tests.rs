@@ -2011,3 +2011,55 @@ fn a_face_with_a_pole_meshes_whichever_end_of_u_the_pole_is_at() {
         assert_eq!(open, 3, "to the pole: {to_pole}");
     }
 }
+
+/// The triangles of a ball's face that face its centre `at`, of a body meshed for display with
+/// `t`: corners on the ball (radius `r`), and not on one flat face of the body, whose rim lies on
+/// the ball too.
+fn inward_on_a_ball(body: &solidcore_ops::Body, at: [f64; 3], r: f64, t: &crate::MeshTolerance) -> (usize, usize) {
+    let b = body.to_record().expect("the record").0;
+    let ball = b.faces.iter().position(|f| !matches!(f.surface, brep::Surface::Plane { .. })).expect("the ball's face");
+    let (p, stats) = plan(&b, t, 2.0 * r).expect("planned");
+    assert!(stats.unmeshed.is_empty() && stats.lenient.is_empty(), "{:?} {:?}", stats.unmeshed, stats.lenient);
+    let (m, refused) = p.evaluate();
+    assert!(refused.is_empty(), "{refused:?}");
+    let at = Vec3::new(at[0], at[1], at[2]);
+    let mut on = 0;
+    let mut inward = 0;
+    for (tri, _) in m.triangles.iter().zip(&m.tri_face).filter(|(_, f)| **f as usize == ball) {
+        let [a, b, c] = tri.map(|i| Vec3::from(m.positions[i as usize]) - at);
+        assert!([a, b, c].iter().all(|p| (p.dist(Vec3::ZERO) - r).abs() < 1e-9 * r), "{a:?} {b:?} {c:?}");
+        on += 1;
+        // A ball holds its centre, so a facet facing out has it behind: a · (b × c) > 0.
+        if a.dot(b.cross(c)) <= 0.0 {
+            inward += 1;
+        }
+    }
+    (on, inward)
+}
+
+/// tangency-labs/solidcraft#41336: a ball clipped by a block beside its pole. Its display
+/// triangles all face out. The first two are the report's: the row of nodes nearest the pole had
+/// two nodes, so one triangle at the pole turned 300 degrees round it and faced in. In the others
+/// a node lay between a side into the pole as (u, v) has it and as it runs in space.
+#[test]
+fn a_ball_clipped_beside_its_pole_faces_out_at_the_pole() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, make_box, make_sphere};
+    let x = -1.555_610_05;
+    let ten = Some(10f64.to_radians());
+    let cases = [
+        ([-2.0; 3], [2.0; 3], [x, 0.0, 0.0], 2.0, 0.03, ten),
+        ([-2.0; 3], [2.0; 3], [x, 0.0, 0.0], 1.8, 0.03, ten),
+        ([-0.6, -2.0, -2.0], [2.0, 2.0, 0.9], [0.0; 3], 1.0, 0.02, None),
+        ([-0.6, -2.0, -2.0], [2.0, 2.0, 0.9], [0.0; 3], 1.0, 0.03, Some(30f64.to_radians())),
+        ([-0.8, -2.0, -2.0], [2.0, 2.0, 0.8], [0.0; 3], 1.0, 0.02, None),
+    ];
+    for (lo, hi, at, r, chord, angle) in cases {
+        let block = make_box(lo, [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]).expect("block");
+        let ball = make_sphere(at, r).expect("ball");
+        let part = boolean(block, ball, BooleanOp::Intersect).expect("combined").expect("a body");
+        let (on, inward) = inward_on_a_ball(&part, at, r, &crate::MeshTolerance { chord, angle });
+        assert!(on > 100, "{on} triangles on the ball");
+        assert_eq!(inward, 0, "{lo:?} {hi:?} r {r} chord {chord}: of {on} triangles");
+    }
+}
