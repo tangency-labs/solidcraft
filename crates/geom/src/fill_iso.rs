@@ -2167,14 +2167,7 @@ fn knot_line_ratio(patch: &Patch, d: usize, x: f64, angle_tol: f64) -> SplineRes
     let speed = |t: f64, left: bool| -> SplineResult<Vec3> {
         Ok(across_knot_line(patch, d, x, t, left)?.iter().fold(Vec3::ZERO, |s, (i, j, c)| s + patch.at(*i, *j) * *c))
     };
-    let ratio = |t: f64| -> SplineResult<Option<f64>> {
-        let (a, b) = (speed(t, true)?, speed(t, false)?);
-        let (la, lb) = (a.len(), b.len());
-        if !(la > 0.0 && lb > 0.0) {
-            return Ok(None);
-        }
-        Ok((a.dot(b) / (la * lb) >= angle_tol.det_cos()).then_some(lb / la))
-    };
+    let ratio = |t: f64| -> SplineResult<Option<f64>> { Ok(cad_geom::vec_geom::speed_ratio(speed(t, true)?, speed(t, false)?, angle_tol.det_cos())) };
     Ok(match [ratio(0.0)?, ratio(1.0)?] {
         [Some(a), Some(b)] => Some([a, b]),
         [Some(a), None] | [None, Some(a)] if patch.pole && d == 1 => Some([a, a]),

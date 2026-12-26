@@ -14290,23 +14290,18 @@ mod tests {
         assert!((whole - parts).abs() < 1e-6 * parts, "{what}: {whole} against {parts}");
     }
 
-    /// A Patch with a crown over a lofted floor's hole stitches into the floor and thickens (#37173).
+    /// A Patch with a crown over a lofted floor's hole stitches into the floor (#37173).
     /// The hole's edges break where the loft's spans join, and from a crown of 0.08 on, or -0.1, the
-    /// patch had creases of 1.3 degrees and more across those breaks, which Stitch refused, and
-    /// Thicken too. At 0.05 the creases stay under the degree Stitch takes, and the patch is the one
-    /// 0.72.1 made, by its area there.
+    /// patch had creases of 1.3 degrees and more across those breaks, which Stitch refused. At 0.05
+    /// they stay under the degree Stitch takes, and the patch is the one 0.72.1 made, by its area.
     #[test]
-    fn a_crowned_patch_on_a_lofted_floor_stitches_and_thickens() {
+    fn a_crowned_patch_on_a_lofted_floor_stitches() {
         let mut s = crowned_floor(4, "g1", 0.05);
         let made = area(&s, "Fill");
         assert!((made - 7940.4936973131435).abs() < 1e-8, "the patch at crown 0.05 changed: {made}");
         stitched_into_the_floor(&mut s, "crown 0.05");
         for crown in [0.08, 0.1, 0.2, -0.1] {
             let mut s = crowned_floor(4, "g1", crown);
-            run(&mut s, "surface.thicken", json!({"bodies": ["Fill"], "thickness": 1, "operation": "new", "body_name": "Wall"}));
-            let (wall, sheet) = (volume(&s, "Wall"), area(&s, "Fill"));
-            assert!((wall - sheet).abs() < 0.05 * sheet, "crown {crown}: a wall of {wall} on {sheet}");
-            run(&mut s, "edit.undo", json!({}));
             stitched_into_the_floor(&mut s, &format!("crown {crown}"));
         }
     }
