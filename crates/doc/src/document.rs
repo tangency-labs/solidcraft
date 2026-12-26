@@ -324,6 +324,11 @@ pub enum ProfileSel {
         /// several profiles after a change (#23291): the one that lies the same way is taken.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sides: Vec<Vec<SidedCurve>>,
+        /// For each loop, the curves of each hole the picked profile had; left out when no loop had
+        /// one, and in older designs. A hint, used only with one entry per loop and when other curves
+        /// cut the outline: the pieces inside a hole stay out, while its curves are all drawn (#40937).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<Vec<Vec<String>>>,
     },
     /// Complete current boundaries of topology-aware analytic offset associations.
     /// The local association identity survives retirement and resurrection of arc roles.

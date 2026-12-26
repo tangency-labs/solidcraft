@@ -27248,7 +27248,7 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         });
     }
     for contour in &path.contours {
-        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new() })? {
+        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new() })? {
             found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
             found.regions.push((ss.plane, region));
         }
