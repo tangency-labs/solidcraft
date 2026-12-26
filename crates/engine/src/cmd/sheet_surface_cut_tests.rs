@@ -3462,6 +3462,28 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
     }
 }
 
+/// #39336: a second hole beside another through a bend, sharing its edge in the flat, was left out
+/// without a message, depending on their order. Both are cut in both orders, at the volumes worked
+/// out apart from the kernel.
+#[test]
+fn a_second_hole_beside_another_through_a_bend_is_cut_too() {
+    let hole = |[x, y, r]: [f64; 3]| json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"});
+    let parts = [
+        ([1.0, 0.5, 2.0], [[8.677, 0.657, 1.446], [13.785, 0.429, 5.67]], 8394.1189),
+        ([2.0, 0.44, 3.0], [[22.367, 1.593, 0.709], [24.361, 1.897, 2.592]], 16934.9565),
+        ([0.8, 0.44, 5.0], [[38.315, -0.139, 3.556], [44.362, 0.688, 5.485]], 6572.5128),
+    ];
+    for ([t, k, radius], holes, want) in parts {
+        for order in [holes, [holes[1], holes[0]]] {
+            let mut s = bend_of(t, k, radius);
+            for h in order {
+                run(&mut s, "solid.cylinder", hole(h));
+            }
+            assert!((exact_volume(&s) - want).abs() < 0.01, "{order:?}: {} vs {want}", exact_volume(&s));
+        }
+    }
+}
+
 /// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
 /// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
 /// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the
