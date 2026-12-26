@@ -6,6 +6,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_doc::naming;
 use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
@@ -3949,5 +3950,108 @@ fn a_hole_typed_where_a_partial_revolves_wall_meets_its_end_planes_drills_into_t
         let typed = removed(angle, at, None);
         assert!(into_wall > 1.1, "{angle}: the reference hole removes {into_wall} mm3");
         assert!((typed - into_wall).abs() < 1e-6, "{angle}: a hole typed at {at:?} removes {typed} mm3, along the wall's normal {into_wall} mm3");
+    }
+}
+
+/// A place picked before a change of the design goes by the name of its face: the hole starts
+/// straight across from it on the face as it is then (#41261). The place alone is off the part.
+#[test]
+fn a_hole_made_after_its_face_moved_finds_it_by_name() {
+    // `body`'s face and edge at the points, by name.
+    let named = |s: &Session, body: &str, face: Vec3, edge: Vec3| {
+        let st = s.model.state();
+        let b = st.body(body).unwrap();
+        let (edge, _) = b.body.nearest_edge(edge, 1e-6).unwrap().unwrap();
+        (naming::face_name_at_body(b, face).unwrap(), naming::edge_names(b)[edge].clone())
+    };
+    let start = |s: &Session| match s.doc.features.last().map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Hole { position, .. }) => position.0,
+        other => panic!("a hole: {other:?}"),
+    };
+    let mut s = crate::session();
+    for (name, value) in [("high", "10 mm"), ("long", "40 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"length": "long", "width": 40, "height": "high", "body_name": "Plate"}));
+    let (top, right) = named(&s, "Plate", Vec3::new(20.0, 20.0, 10.0), Vec3::new(40.0, 20.0, 10.0));
+    let place = json!({"point": [20, 20, 10], "face": top, "body": "Plate"});
+    change(&mut s, "high", "14 mm");
+    let refused = s.execute("solid.hole", &json!({"position": [20, 20, 10], "diameter": 6})).unwrap_err().to_string();
+    assert!(refused.contains("is not on a face of a body"), "{refused}");
+    let cut = |deep: f64| 40.0 * 40.0 * 14.0 - std::f64::consts::PI * 9.0 * deep;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    for (hole, deep) in
+        [(json!({"position": place, "diameter": 6}), 14.0), (json!({"position": place, "diameter": 6, "direction": [0, 0, -1], "depth": 5}), 5.0)]
+    {
+        run(&mut s, "solid.hole", hole);
+        assert!(start(&s).dist(Vec3::new(20.0, 20.0, 14.0)) < 1e-9, "{:?}", start(&s));
+        assert!(near(volume(&mut s), cut(deep)), "{} for {}", volume(&mut s), cut(deep));
+        run(&mut s, "edit.undo", json!({}));
+    }
+
+    // Measured from an edge that moves too, and in an edit, whose own hole is not in the way.
+    change(&mut s, "long", "50 mm");
+    let edge = json!({"point": [40, 20, 10], "edge": right, "body": "Plate"});
+    let by_edge = json!({"position": place, "diameter": 6, "references": [{"edge": edge, "distance": 20}], "name": "Hole"});
+    run(&mut s, "solid.hole", by_edge.clone());
+    assert!(start(&s).dist(Vec3::new(30.0, 20.0, 14.0)) < 1e-9, "{:?}", start(&s));
+    change(&mut s, "high", "20 mm");
+    run(&mut s, "timeline.redefine", json!({"feature": "Hole", "command": "solid.hole", "params": by_edge}));
+    assert!(start(&s).dist(Vec3::new(30.0, 20.0, 20.0)) < 1e-9, "{:?}", start(&s));
+
+    // Never sideways: a face that has left the place, one that is gone and a place without its
+    // body are refused, and change nothing.
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    change(&mut s, "long", "15 mm");
+    let before = s.doc.clone();
+    for (position, why) in [
+        (place.clone(), "is not under the hole's place now"),
+        (json!({"point": [20, 20, 10], "face": "F99:top", "body": "Plate"}), "`Plate` has no face `F99:top` now"),
+        (json!({"point": [20, 20, 10], "face": top, "body": "Gone"}), "there is no body `Gone`"),
+        (json!({"point": [20, 20, 10], "face": top}), "it needs `body`"),
+        (edge, "starts at a place on a face"),
+    ] {
+        let refused = s.execute("solid.hole", &json!({"position": position, "diameter": 6})).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert_eq!(*before, *s.doc);
+}
+
+/// On a round wall the hole goes out along the wall's own normal, and drilled to a named face,
+/// edge or corner of another body it ends where that is now.
+#[test]
+fn a_hole_made_after_a_change_follows_a_round_wall_and_what_it_is_drilled_to() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": "20 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "wide", "height": 30, "body_name": "Post"}));
+    let turn = 4f64.to_radians();
+    let out = |r: f64| Vec3::new(r * turn.det_cos(), r * turn.det_sin(), 15.0);
+    let wall = naming::face_name_at_body(s.model.state().body("Post").unwrap(), out(10.0)).unwrap();
+    let at = out(10.0);
+    change(&mut s, "wide", "28 mm");
+    run(&mut s, "solid.hole", json!({"position": {"point": [at.x, at.y, at.z], "face": wall, "body": "Post"}, "diameter": 3, "depth": 5}));
+    let Some(solidcraft_doc::FeatureKind::Hole { position, .. }) = s.doc.features.last().map(|f| &f.kind) else { panic!("a hole") };
+    assert!(position.0.dist(out(14.0)) < 1e-6, "{position:?}");
+
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "low", "expression": "4 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": "low", "corner": [60, 0, 0], "body_name": "Shelf"}));
+    let st = s.model.state();
+    let shelf = st.body("Shelf").unwrap();
+    let (edge, corner) = (Vec3::new(70.0, 0.0, 4.0), Vec3::new(60.0, 0.0, 4.0));
+    let (side, _) = shelf.body.nearest_edge(edge, 1e-6).unwrap().unwrap();
+    let ends = [
+        json!({"point": [70, 10, 4], "face": naming::face_name_at_body(shelf, Vec3::new(70.0, 10.0, 4.0)).unwrap(), "body": "Shelf"}),
+        json!({"point": [70, 0, 4], "edge": naming::edge_names(shelf)[side], "body": "Shelf"}),
+        json!({"point": [60, 0, 4], "vertex": naming::vertex_names(shelf)[naming::vertex_index_at(shelf, corner).unwrap()], "body": "Shelf"}),
+    ];
+    change(&mut s, "low", "8 mm");
+    for to in ends {
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 20], "diameter": 6, "to": to, "targets": ["Plate"]}));
+        // From 20 mm down to 8 mm, beside the shelf of 8 mm.
+        let left = 32_000.0 + 3200.0 - std::f64::consts::PI * 9.0 * 12.0;
+        assert!((volume(&mut s) - left).abs() < 1e-3, "{to}: {} for {left}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
     }
 }
