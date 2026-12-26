@@ -571,7 +571,13 @@ impl Shape {
         }))
     }
 
-    /// The inset by `wall` in the section at `u`. `None` where the strip has none to measure.
+    /// The inset by `wall` in the section at `u`. `None` where the strip has none to measure, and
+    /// where the section passes the second rail by: a rail may end up to about the wall short of it,
+    /// but one further from it than from the first rail's point, in the section, is not across from
+    /// that point. So it is on a cone round a hole, between two lines down its side: square to the
+    /// one, the section misses the other, 67 away round the hole, and measured to its end the cone
+    /// looked closed. Pinned by
+    /// `cube_with_fillet_punctured_by_chamfered_hole_shells_closed_and_open` (solidcore-ops).
     fn inset(
         &self,
         k: &Kernel,
@@ -594,7 +600,11 @@ impl Shape {
             return Ok(None);
         };
         let (r, along) = (q - p, section.along);
-        let Ok(across) = (r - along * along.dot(r)).unitize() else {
+        let wide = r - along * along.dot(r);
+        if (q - section.through).dot(along).abs() > wall.abs() + wide.length() {
+            return Ok(None);
+        }
+        let Ok(across) = wide.unitize() else {
             return Ok(None);
         };
         let at_first = feet(k, b, rail1, t)?;
