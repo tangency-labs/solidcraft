@@ -253,6 +253,41 @@ fn a_flipped_offset_of_a_curve_goes_to_the_other_side_of_the_side_point() {
     assert!(e.to_string().contains("always goes into the face"), "{e}");
 }
 
+/// The side a point picks comes back named by the curve's direction, and asked for by that name
+/// the offset stays on it wherever the curve goes (#37146): the line x = 20 up z on the sheet
+/// y = 0, 5 toward x = 25, is x = 25; the line x = 30, past that point, 5 to the same side is
+/// x = 35, where the point itself would give x = 25. Flip goes to the other side of it.
+#[test]
+fn a_named_side_stays_when_the_curve_moves_past_the_point() {
+    use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
+    let body = plane_strip();
+    let line = |x: f64| [(brep::Curve::Line { start: [x, 0.0, 0.0], end: [x, 0.0, 30.0] }, [0.0, 1.0])];
+    let at = |x: f64, toward: OffsetToward, flip: bool| {
+        let r = offset_on_face_to(&body, 0, OffsetFrom::Curves(&line(x)), 5.0, toward, TOL, flip).unwrap();
+        let p = points(&r.curves[0], 16);
+        assert!(p.iter().all(|q| (q.x - p[0].x).abs() < 1e-9), "{r:?}");
+        (p[0].x, r.side)
+    };
+    let near = |x: f64, want: f64| assert!((x - want).abs() < 1e-9, "{x} is not {want}");
+    let point = OffsetToward::Point(Vec3::new(25.0, 0.0, 15.0));
+    let (x, side) = at(20.0, point, false);
+    near(x, 25.0);
+    let side = side.unwrap();
+    let other = if side == CurveSide::Left { CurveSide::Right } else { CurveSide::Left };
+    assert_eq!(at(30.0, point, false).1, Some(other), "the line has passed the point");
+    near(at(30.0, point, false).0, 25.0);
+    for (toward, flip, x) in [(side, false, 35.0), (side, true, 25.0), (other, false, 25.0), (other, true, 35.0)] {
+        let (got, reported) = at(30.0, OffsetToward::Side(toward), flip);
+        near(got, x);
+        assert_eq!(reported, Some(toward), "the side asked for, before the flip");
+    }
+    // With the point on the line itself the named side still stands; the point alone is refused.
+    near(at(25.0, OffsetToward::Side(side), false).0, 30.0);
+    assert!(offset_on_face_to(&body, 0, OffsetFrom::Curves(&line(25.0)), 5.0, point, TOL, false).is_err());
+    let edge = offset_on_face_to(&body, 0, OffsetFrom::Edge(Vec3::new(0.0, 0.0, 15.0)), 5.0, point, TOL, false).unwrap();
+    assert_eq!(edge.side, None, "an edge's offset goes into the face, whatever the point");
+}
+
 /// A strip 128 × 0.2 whose top edge is split at x = 2: the point (2, 0) on the bottom edge is
 /// 0.2 from the split's vertex but on the bottom edge itself, so the bottom edge is the source.
 /// Offset 0.05 into the strip: the line y = 0.05, 128 long (not y = 0.15 from the top piece).

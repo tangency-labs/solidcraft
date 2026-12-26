@@ -16,8 +16,9 @@ passed already when any of these holds:
   - HEAD is a merge commit whose second parent is on main (an ancestor of BASE): "Merge branch
     'main'", or GitHub's Update branch button;
   - the pull request's own change is the same before and after the merge (equal `git patch-id
-    --verbatim`, whitespace included), so the merge resolved no conflict and brought nothing into
-    the change itself;
+    --verbatim`, whitespace included), or the merge is exactly the one git makes by itself (`git
+    merge-tree` of its two parents, without a conflict, gives HEAD's tree: main changed lines near
+    the change's own). Either way nobody resolved a conflict or added anything in the merge;
   - a ci.yml run of this pull request (by number, or for a fork, where GitHub lists no pull
     request on the run, by head repository and branch) for the change before the merge passed
     with the test shards. When that change was
@@ -26,7 +27,12 @@ passed already when any of these holds:
 
 Then the run needs only the repository checks: the change was tested, and main tests the merged
 result after it lands. Any doubt (an error, an API failure, an unexpected shape) prints
-`carried=` and the full checks run. Reads GH_TOKEN from the environment for the API.
+`carried=` and nothing is carried.
+
+With --full-ci (the label full-ci was added) a pass of another commit counts only where the merge
+tooling can see it too: not for another commit with the same tree, and not for a merge of main on
+which Clippy passed by itself, whose skipped tests then read as tests still due; that one also
+prints `again=<url>`, the pass not used. Reads GH_TOKEN from the environment for the API.
 """
 import argparse
 import json
@@ -38,6 +44,8 @@ import urllib.request
 
 API = "https://api.github.com"
 SHARD_PREFIX = "Native Linux tests"
+# The pull request's lint job, by its whole name: "Native Linux Clippy (queue and main)" is listed too, skipped.
+LINT_JOB = "Native Linux Clippy"
 # Consecutive merges of main followed back to a run whose shards ran.
 MAX_CHAIN = 10
 
@@ -56,6 +64,12 @@ def patch_id(a, b):
     return out.split()[0].decode() if out.split() else ""
 
 
+def automatic_merge(change, merged, head):
+    """Whether HEAD is exactly git's own merge of its two parents: no conflict, nothing added."""
+    p = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", change, merged], capture_output=True, text=True)
+    return p.returncode == 0 and p.stdout.split("\n")[0].strip() == git("rev-parse", f"{head}^{{tree}}").strip()
+
+
 def merge_of_main(base, head):
     """The first parent of HEAD when HEAD only merges main into an unchanged change, else None."""
     parents = git("rev-list", "--parents", "-n", "1", head).split()[1:]
@@ -66,12 +80,14 @@ def merge_of_main(base, head):
         return None
     fork_point = git("merge-base", change, merged).strip()
     before, after = patch_id(fork_point, change), patch_id(merged, head)
-    return change if before and before == after else None
+    if not before:
+        return None
+    return change if before == after or automatic_merge(change, merged, head) else None
 
 
 def merge_chain(base, head):
     """The changes HEAD carries from, nearest first: the first parent of each consecutive merge of
-    main that left the change's own patch as it was (each one equals the next, so all equal HEAD's)."""
+    main that added nothing of its own (see merge_of_main)."""
     chain, cur = [], head
     for _ in range(MAX_CHAIN):
         change = merge_of_main(base, cur)
@@ -96,14 +112,15 @@ def same_pull_request(run, pr, head_repo, head_ref):
     return (run.get("head_repository") or {}).get("full_name") == head_repo and run.get("head_branch") == head_ref
 
 
-def passing_run(repo, sha, token, pr, head_repo, head_ref):
-    """URL of a successful ci.yml run of this pull request at `sha` whose test shards all passed."""
-    runs = get(f"{API}/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=pull_request&status=success&per_page=10", token)
+def passing_run(repo, sha, token, pr, head_repo, head_ref, job="", status="&status=success"):
+    """URL of a successful ci.yml run of this pull request at `sha` whose test shards (or the job named `job`) all passed.
+    With status="" the run itself need not have passed."""
+    runs = get(f"{API}/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=pull_request{status}&per_page=10", token)
     for run in runs.get("workflow_runs", []):
         if not same_pull_request(run, pr, head_repo, head_ref):
             continue
         jobs = get(f"{API}/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", token).get("jobs", [])
-        shards = [j for j in jobs if j.get("name", "").startswith(SHARD_PREFIX)]
+        shards = [j for j in jobs if (j.get("name", "") == job if job else j.get("name", "").startswith(SHARD_PREFIX))]
         if shards and all(j.get("conclusion") == "success" for j in shards):
             return run.get("html_url", "")
     return ""
@@ -165,6 +182,7 @@ def main():
     ap.add_argument("--head-ref", required=True)
     ap.add_argument("--run-id", default="")
     ap.add_argument("--attempt", type=int, default=1)
+    ap.add_argument("--full-ci", action="store_true")
     a = ap.parse_args()
     carried = ""
     try:
@@ -177,7 +195,7 @@ def main():
             carried = passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} already passed: {carried}", file=sys.stderr)
-        if token and not carried:
+        if token and not carried and not a.full_ci:
             sha, carried = same_tree_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} has the tree of {sha}, which passed: {carried}", file=sys.stderr)
@@ -185,6 +203,9 @@ def main():
             carried = passing_run(a.repo, change, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} merges main into {change}, which passed: {carried}", file=sys.stderr)
+                if a.full_ci and passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_JOB, ""):
+                    print(f"again={carried}")
+                    carried = ""
                 break
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
         print(f"not carried ({e})", file=sys.stderr)
