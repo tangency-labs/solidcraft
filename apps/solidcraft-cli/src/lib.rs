@@ -46,6 +46,7 @@
 mod bench_agent;
 mod bench_assistant;
 mod check;
+mod compare;
 mod crashes;
 mod fuzz;
 // The kernel rig's cases and the STEP oracle run and trace the kernel's own calls: a build with no
@@ -146,6 +147,8 @@ define_plugin_usage!(
     "  solidcraft-cli plugin precompile <plugin>    compile an installed plugin into the disk cache\n      (precompile: compiles an installed plugin with the optimizing compiler into the plugin compile cache and returns, so\n       later command-line and headless runs load it from the cache; exits non-zero when the plugin is unknown or there is\n       no cache folder)\n"
 );
 
+/// `compare`'s lines in the usage.
+const USAGE_COMPARE: &str = "  solidcraft-cli compare <a.sc> <b.sc> [--json] [--tolerance MM] [--time-limit SECONDS]\n      (what changed in the shape from design a to design b: each body added, removed or changed, matched by name, then by\n       shape for a renamed body; unchanged bodies are counted. Both designs are evaluated here; nothing is opened for\n       editing. --tolerance: how far a surface may move and still be the same\n       (default 0.1% of the designs' size, kept within 0.001 to 1 mm); --time-limit: stop with an error this long after both files are read (default 300 s);\n       --json prints the bodies, the tolerance and any warnings as JSON)\n";
 /// `crashes`'s lines in the usage.
 const USAGE_CRASHES: &str = "  solidcraft-cli crashes [list [--json] | show <id> | replay <id> | dir | clear [<id>]]\n";
 /// `licences`'s lines in the usage.
@@ -177,6 +180,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "check", usage: USAGE_CHECK, listed: true },
     Command { name: "script", usage: USAGE_SCRIPT, listed: true },
     Command { name: "textconv", usage: USAGE_TEXTCONV, listed: true },
+    Command { name: "compare", usage: USAGE_COMPARE, listed: true },
     Command { name: "export-snapshot", usage: USAGE_EXPORT_SNAPSHOT, listed: true },
     Command { name: "bench-open", usage: USAGE_BENCH_OPEN, listed: true },
     Command { name: "bench-agent", usage: USAGE_BENCH_AGENT, listed: true },
@@ -536,6 +540,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("check") => check::run(&args[1..]),
         Some("script") => cmd_script(&args[1..]),
         Some("textconv") => textconv::run(&args[1..]),
+        Some("compare") => compare::run(&args[1..]),
         Some("export-snapshot") => cmd_export_snapshot(&args[1..]),
         Some("snapshot") => cmd_snapshot(&args[1..]),
         Some("thumbnail") => thumbnail::run(&args[1..]),
