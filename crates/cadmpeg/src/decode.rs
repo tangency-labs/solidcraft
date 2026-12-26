@@ -96,13 +96,35 @@ pub(crate) fn decode_with_fcstd_depth(
 
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
-    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
-        ExchangeError::Unreadable(match e {
-            DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
-            other => format!("{name}: {other}"),
-        })
+    let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
+        DecodeFailure::Codec(codec) => decode_error(name, &id, codec, bytes, &options.policy),
+        other => ExchangeError::Unreadable(format!("{name}: {other}")),
     })?;
     Ok((id, decoded))
+}
+
+pub(crate) fn decode_error(name: &str, id: &str, codec: cadmpeg_core::CodecError, bytes: &[u8], policy: &DecodePolicy) -> ExchangeError {
+    use cadmpeg_core::decode::{LimitScope, ResourceDimension, ResourceFailure};
+    let detail = format!("{name}: could not read this {id} file: {codec}");
+    if let cadmpeg_core::CodecError::ResourceLimit(limit) = codec
+        && limit.dimension == ResourceDimension::RetainedBytes
+        && limit.reason == ResourceFailure::BudgetExceeded
+        && limit.scope == LimitScope::Session
+    {
+        let required = limit.used.saturating_add(limit.additional);
+        // Ask the codec for the allowance with just the policy cap raised. Its other
+        // bound depends on the input length, even when the policy cap was hit first.
+        let mut raised = *policy;
+        raised.limits.max_retained_bytes = required;
+        let arena = DecodeArena::new();
+        if limit.limit == policy.limits.max_retained_bytes
+            && DecodeContext::from_root_bytes(bytes, &arena, &raised).is_ok_and(|(ctx, _)| ctx.retained_bytes_available() >= required)
+        {
+            return ExchangeError::ImportMemory { detail, required };
+        }
+        return ExchangeError::Unreadable(format!("{detail}. The import setting cannot raise the memory allowance for this input size."));
+    }
+    ExchangeError::Unreadable(detail)
 }
 
 /// Mark hidden the shapes of FreeCAD's binders (a `ShapeBinder` or `SubShapeBinder`: a reference
@@ -134,9 +156,11 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
 /// as one component, as before cadmpeg 0.7.2: 0.7.2 makes each Body a definition of its own,
 /// placed in the document by one occurrence. A definition the document places once that holds
 /// only bodies, and that no look, mesh or layer names, gives its bodies to the document, its
-/// placement put on each; anything else stays as cadmpeg read it.
+/// placement put on each, and a drawing view of it shows its first body; anything else stays as
+/// cadmpeg read it.
 pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     use cadmpeg_ir::appearance::AppearanceTarget;
+    use cadmpeg_ir::pmi::PmiTarget;
     use cadmpeg_ir::tessellation::Meshed;
     if ir.native.namespace("fcstd").is_none() {
         return;
@@ -173,6 +197,7 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
             continue;
         }
         let bodies = d.bodies.clone();
+        let first = bodies.first().cloned();
         // Each body placed where the occurrence put it.
         let mut placed_bodies = Vec::with_capacity(bodies.len());
         for id in &bodies {
@@ -201,6 +226,19 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
         }
         ir.model.occurrences.retain(|x| x.id != occurrence);
         ir.model.product_definitions.retain(|d| d.id != definition);
+        // A drawing view, or a note, of the Body shows its solid instead (#37556): one that still
+        // named what is gone here would make the whole model invalid.
+        let shown = ir.model.drawings.iter_mut().filter_map(|d| d.shows_mut()).flatten();
+        for target in shown.chain(ir.model.pmi.iter_mut().flat_map(|a| &mut a.targets)) {
+            let gone = match &target.entity {
+                PmiTarget::Occurrence { occurrence: x } => *x == occurrence,
+                PmiTarget::Product { product: x } => *x == definition,
+                _ => false,
+            };
+            if gone && let Some(body) = &first {
+                target.entity = PmiTarget::Body { body: body.clone() };
+            }
+        }
         for f in &mut ir.design.features {
             // The document's own features name no component.
             if f.component.as_ref() == Some(&definition) {
@@ -208,6 +246,11 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
             }
         }
     }
+}
+
+/// What an import of file `name` says when the file holds drawings: they do not come in.
+pub(crate) fn drawings_note(name: &str, ir: &CadIr) -> Option<String> {
+    (!ir.model.drawings.is_empty()).then(|| format!("{name}: the file's drawings are not imported, only its parts"))
 }
 
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
@@ -241,6 +284,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
+    warnings.extend(drawings_note(name, ir));
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {

@@ -629,7 +629,7 @@
     "measure.spacing_hint": "აირჩიეთ სამი ან მეტი მრგვალი წიბო ან ხვრელი",
     "measure.spacing_none": "ელემენტი: {count}, არც ერთ ხაზზე, არც წრეწირზე",
     "measure.spacing_option": "რამდენიმე ხვრელის ბიჯი",
-    "measure.spacing_pcd": "ცენტრების წრეწირის Ø",
+    "measure.spacing_pcd": "ცენტრების წრეწირის ⌀",
     "measure.spacing_row": "მწკრივი ({count})",
     "measure.spacing_span": "მთლიანი სიგრძე",
     "measure.spacing_uneven": "არათანაბარი ბიჯი",

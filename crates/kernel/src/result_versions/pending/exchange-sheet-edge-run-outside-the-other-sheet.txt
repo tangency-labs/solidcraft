@@ -1,1 +1,0 @@
-exchange: a corner close to where the edges of two sheets on one plane cross stays a point of its own (#38217)

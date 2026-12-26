@@ -189,6 +189,7 @@ impl StraightPreview {
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),
             refused: None,
             warning: None,
+            hole_past_body: None,
             bounds,
             layer: None,
             joints: Vec::new(),

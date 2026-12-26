@@ -137,6 +137,20 @@ pub fn intersections_within(x: &Shape, y: &Shape, tol: f64) -> Vec<Vec2> {
     }
 }
 
+/// Where the copies of two curves that run almost smoothly into each other touch, missing by no
+/// more than `tol` ([`intersections_within`]): only within half the way from their corner to the
+/// far end of either. `first` starts at `starts` and ends at the corner, `second` starts there and
+/// ends at `ends`, and their ends beside the corner are `beside`. Copies whose sources turn back on
+/// themselves there are a gap apart, and can touch by chance far past the ends of short arcs, which
+/// then went almost all the way round.
+pub fn touches_by_corner(first: &Shape, starts: Vec2, beside: (Vec2, Vec2), second: &Shape, ends: Vec2, tol: f64) -> Vec<Vec2> {
+    let corner = (beside.0 + beside.1) * 0.5;
+    let reach = starts.dist(beside.0).min(beside.1.dist(ends)) * 0.5;
+    let mut found = intersections_within(first, second, tol);
+    found.retain(|p| p.dist(corner) < reach);
+    found
+}
+
 /// How close a computed crossing must lie to both bounded curves to count as on them.
 const ON_CURVE: f64 = 1e-4;
 /// Curves considered for a snap, so a hostile sketch cannot stall the pointer.
@@ -156,28 +170,31 @@ fn nearest_crossing_with_extents(x: &Shape, y: &Shape, near: Vec2, infinite: [bo
     if !near.is_finite() {
         return None;
     }
-    let mut best: Option<(f64, Vec2)> = None;
-    let [infinite_x, infinite_y] = infinite;
-    for q in intersections_within(x, y, 1e-6) {
-        if !(q.is_finite() && snap_distance(x, infinite_x, q) <= ON_CURVE && snap_distance(y, infinite_y, q) <= ON_CURVE) {
-            continue;
-        }
-        let d = q.dist(near);
-        if best.is_none_or(|prev| d < prev.0) {
-            best = Some((d, q));
-        }
-    }
-    best.map(|(_, q)| q)
+    crossings_with_extents(x, y, infinite).into_iter().min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
 }
 
-/// The nearest crossing of two lines, circles or arcs of `sk` to `p` within `tol`.
-///
-/// Skips a crossing that already has a sketch point. Curves farther than `tol` from `p`
-/// cannot meet near the cursor and are ignored. Infinite lines use their full support;
-/// ordinary segments and arcs keep their bounds.
-pub fn nearest_curve_intersection(sk: &Sketch, p: Vec2, tol: f64) -> Option<(Vec2, usize, usize)> {
+/// Every crossing of `x` and `y` that lies on both curves. A tangency is one crossing.
+fn crossings_with_extents(x: &Shape, y: &Shape, infinite: [bool; 2]) -> Vec<Vec2> {
+    let [infinite_x, infinite_y] = infinite;
+    let mut out: Vec<Vec2> = Vec::new();
+    for q in intersections_within(x, y, 1e-6) {
+        if q.is_finite()
+            && snap_distance(x, infinite_x, q) <= ON_CURVE
+            && snap_distance(y, infinite_y, q) <= ON_CURVE
+            && !out.iter().any(|p| p.dist(q) <= 1e-9)
+        {
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// The lines, circles and arcs of `sk` within `tol` of `p`: their indices, shapes and whether they
+/// are infinite. Curves farther than that cannot meet near the cursor. Infinite lines use their full
+/// support; ordinary segments and arcs keep their bounds.
+fn curves_near(sk: &Sketch, p: Vec2, tol: f64) -> Vec<(usize, Shape, bool)> {
     if !p.is_finite() || !tol.is_finite() || tol <= 0.0 {
-        return None;
+        return Vec::new();
     }
     let mut candidates: Vec<(usize, Shape, bool)> = Vec::new();
     for (i, curve) in sk.curves.iter().enumerate() {
@@ -189,11 +206,35 @@ pub fn nearest_curve_intersection(sk: &Sketch, p: Vec2, tol: f64) -> Option<(Vec
             candidates.push((i, sh, curve.infinite));
         }
     }
+    candidates
+}
+
+/// Every crossing of two lines, circles or arcs of `sk` within `tol` of `p`, with the two curves'
+/// indices. Skips a crossing that already has a sketch point.
+pub fn curve_intersections_near(sk: &Sketch, p: Vec2, tol: f64) -> Vec<(Vec2, usize, usize)> {
+    let candidates = curves_near(sk, p, tol);
+    let mut out = Vec::new();
+    for (a, (ia, sa, infinite_a)) in candidates.iter().enumerate() {
+        for (ib, sb, infinite_b) in candidates.iter().skip(a + 1) {
+            for q in crossings_with_extents(sa, sb, [*infinite_a, *infinite_b]) {
+                if q.dist(p) <= tol && !sk.points.iter().any(|pt| pt.pos.dist(q) <= ON_CURVE) {
+                    out.push((q, *ia, *ib));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The nearest crossing of two lines, circles or arcs of `sk` to `p` within `tol`.
+///
+/// Skips a crossing that already has a sketch point, and with it the other crossing of the same two
+/// curves: only [`curve_intersections_near`] offers that one.
+pub fn nearest_curve_intersection(sk: &Sketch, p: Vec2, tol: f64) -> Option<(Vec2, usize, usize)> {
+    let candidates = curves_near(sk, p, tol);
     let mut best: Option<(f64, Vec2, usize, usize)> = None;
-    for a in 0..candidates.len() {
-        for b in a + 1..candidates.len() {
-            let Some((ia, sa, infinite_a)) = candidates.get(a) else { continue };
-            let Some((ib, sb, infinite_b)) = candidates.get(b) else { continue };
+    for (a, (ia, sa, infinite_a)) in candidates.iter().enumerate() {
+        for (ib, sb, infinite_b) in candidates.iter().skip(a + 1) {
             let Some(q) = nearest_crossing_with_extents(sa, sb, p, [*infinite_a, *infinite_b]) else { continue };
             let d = q.dist(p);
             if d > tol {
@@ -849,6 +890,34 @@ mod intersection_snap_tests {
         on.add_line(v(0.0, 0.0), v(20.0, 20.0), None, None, None).unwrap();
         let (p, _, _) = nearest_curve_intersection(&on, v(7.0, 7.0), 2.0).expect("on the quarter");
         assert!((p.len() - 10.0).abs() < 1e-6 && p.x > 0.0 && p.y > 0.0, "{p:?}");
+    }
+
+    #[test]
+    fn curve_intersections_near_lists_both_crossings_and_a_tangency_once() {
+        let mut sk = Sketch::new();
+        sk.add_line(v(-10.0, 3.0), v(10.0, 3.0), None, None, None).unwrap();
+        sk.add_circle(v(0.0, 0.0), 5.0, None, None).unwrap();
+        // 3-4-5: the line crosses the circle at x = -4 and x = 4.
+        let mut at: Vec<f64> = curve_intersections_near(&sk, v(0.0, 3.0), 6.0).iter().map(|(p, ..)| p.x).collect();
+        at.sort_by(f64::total_cmp);
+        assert!(matches!(at[..], [a, b] if (a + 4.0).abs() < 1e-9 && (b - 4.0).abs() < 1e-9), "{at:?}");
+        assert_eq!(curve_intersections_near(&sk, v(3.0, 3.0), 2.0).len(), 1, "within the reach only");
+        sk.add_line(v(-10.0, 5.0), v(10.0, 5.0), None, None, None).unwrap();
+        assert_eq!(curve_intersections_near(&sk, v(0.0, 5.0), 1.0).len(), 1, "a tangency is one crossing");
+    }
+
+    /// The snap a drawing tool takes by itself never moves on to a pair's other crossing; the list
+    /// of all crossings has it.
+    #[test]
+    fn nearest_curve_intersection_leaves_out_a_pair_whose_nearest_crossing_has_a_point() {
+        let mut sk = Sketch::new();
+        sk.add_line(v(-10.0, 3.0), v(10.0, 3.0), None, None, None).unwrap();
+        sk.add_circle(v(0.0, 0.0), 5.0, None, None).unwrap();
+        assert!(nearest_curve_intersection(&sk, v(1.0, 3.0), 6.0).is_some());
+        sk.add_point(v(4.0, 3.0), None).unwrap();
+        assert!(nearest_curve_intersection(&sk, v(1.0, 3.0), 6.0).is_none());
+        let all = curve_intersections_near(&sk, v(1.0, 3.0), 6.0);
+        assert!(matches!(all[..], [(q, ..)] if q.dist(v(-4.0, 3.0)) < 1e-9), "{all:?}");
     }
 
     #[test]

@@ -442,6 +442,117 @@ fn face_deletes_read_their_asked_vertices_once() {
     }
 }
 
+/// #38247: rounding every rim edge of a plate of square holes keeps each count below in step with
+/// the edges, not with their square. A `8 n` x `8 n` x 10 plate with `n` x `n` square holes 4 wide through
+/// it, all `4 n^2` edges of their top rims rounded 1 in one call, their corners mitred, for
+/// `n = 4` and `n = 8`. Each count is held to a number for each edge on both plates:
+///
+/// - the stations at which the creases beside the rounds are measured, before anything is built
+///   (each edge of the top face is measured once, and a right angle told by its first station);
+/// - the copies of the body made to ask whether an edge is concave (one for the blend);
+/// - the sections' middles classified against the part (one ray an edge, not one a section);
+/// - the notification records visited, the loops walked and the faces the shell walks visit.
+///
+/// The volume is the closed form: at `x` from a wall the round of radius `r` takes the depth
+/// `h(x) = r - sqrt(r^2 - (r - x)^2)` along the square `4 + 2 x` wide, in all
+/// `16 r^2 (1 - pi/4) + 8 r^3 (5/6 - pi/4)` a hole.
+#[test]
+fn rounds_of_many_rim_edges_take_work_in_step_with_the_edges() {
+    for n in [4, 8] {
+        let (k, refused) = rounded_square_holed_plate(n, 1.0);
+        assert!(refused.is_none(), "{n} x {n}: refused");
+        let work = &k.work_counters;
+        let edges = u64::from(4 * n * n);
+        assert_eq!(work.rollover_body_copies(), 1, "{n} x {n}: body copies");
+        for (what, count, most) in [
+            ("crease stations", work.crease_turn_stations(), 6),
+            ("middles classified", work.band_middles_classified(), 1),
+            ("records visited", work.fillet_record_visits(), 430),
+            ("loops walked", work.loop_walks(), 15),
+            ("shell faces walked", work.shell_traversal_faces(), 8),
+        ] {
+            eprintln!("{n} x {n} holes, {edges} edges: {what} {count}");
+            assert!(count > 0, "{n} x {n}: {what}: none");
+            assert!(
+                count <= most * edges,
+                "{n} x {n}: {what}: {count}, over {most} for each of the {edges} edges"
+            );
+        }
+    }
+}
+
+/// #38247: rounded 2.5, the rounds of two holes 4 apart overlap: refused naming the size at which
+/// they meet, 2, less the fit margin. The meeting is searched for only between bands near enough
+/// to meet, a few for each edge, not between every two edges of the face (`(4 n^2)^2` pairs).
+#[test]
+fn rounds_that_overlap_are_sized_from_the_bands_beside_each() {
+    for n in [4, 8] {
+        let (k, refused) = rounded_square_holed_plate(n, 2.5);
+        let (size, kind, _) = refused.and_then(|r| r.fit).expect("a fit size");
+        assert_eq!(kind, FitKind::Radius);
+        let searched = k.work_counters.band_meet_searches();
+        let edges = u64::from(4 * n * n);
+        eprintln!("{n} x {n} holes, {edges} edges: fit {size}, {searched} pairs searched");
+        assert!((size - 2.0).abs() <= 0.02, "{n} x {n}: fit {size}");
+        assert!(searched > 0, "{n} x {n}: no pair was searched");
+        assert!(
+            searched <= 25 * edges,
+            "{n} x {n}: {searched} pairs searched, over 25 for each of the {edges} edges"
+        );
+    }
+}
+
+/// The kernel, with its work counts of the blend alone, after the rims of the plate of
+/// [`rounds_of_many_rim_edges_take_work_in_step_with_the_edges`] are rounded `r`: the volume
+/// checked, or the refusal.
+fn rounded_square_holed_plate(n: u32, r: f64) -> (Kernel, Option<Refusal>) {
+    use solidcore::blend::blend_corner::TurnChoice;
+    use solidcore::blend::contact_crossings::split_at_contact_crossings;
+    use std::f64::consts::PI;
+    let side = 8.0 * f64::from(n);
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (8.0 * f64::from(i) + 4.0, 8.0 * f64::from(j) + 4.0);
+            let hole = create_box(&mut k, Point3::new(x - 2.0, y - 2.0, -1.0), 4.0, 4.0, 12.0);
+            b = boolean_difference(&mut k, b, hole.unwrap()).unwrap();
+            for (dx, dy) in [(2.0, 0.0), (0.0, 2.0), (-2.0, 0.0), (0.0, -2.0)] {
+                rims.push(Point3::new(x + dx, y + dy, 10.0));
+            }
+        }
+    }
+    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+    k.work_counters.reset();
+    let split = split_at_contact_crossings(&mut k, &mut b, &edges, &vec![r; edges.len()]);
+    assert!(split.unwrap().is_none(), "no round here leaves its faces");
+    let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+    session.set_turns(TurnChoice::Mitre);
+    session
+        .prepare_constant_radius_edges(&mut k, &edges, r, 1, 2, 0.0)
+        .unwrap();
+    if session.do_fillet(&mut k).is_err() {
+        let info = session.error_info();
+        let refusal = Refusal {
+            comment: info.comment.clone(),
+            reason: info.no_room_reason(),
+            fit: session
+                .fit_size()
+                .map(|f| (f.size, f.kind, f.edge.is_some())),
+        };
+        drop(session);
+        return (k, Some(refusal));
+    }
+    drop(session);
+    let holes = f64::from(n * n);
+    let rim = 16.0 * r * r * (1.0 - PI / 4.0) + 8.0 * r * r * r * (5.0 / 6.0 - PI / 4.0);
+    let want = side * side * 10.0 - holes * (160.0 + rim);
+    let v = volume(&k, &mut b);
+    assert!((v - want).abs() <= 1e-7 * want, "{n} x {n}: {v} vs {want}");
+    (k, None)
+}
+
 /// Rolling past (how fillets saved before #30466 build), the bridged block rounded r9 takes all
 /// of the bridge: refused naming where `d(r) = r - sqrt(2 r - 1) = 4`, `r = 5 + 2 sqrt 2`, the
 /// fit that less a thousand edge tolerances of 1e-5 (the fork's 7.8184271464117412).

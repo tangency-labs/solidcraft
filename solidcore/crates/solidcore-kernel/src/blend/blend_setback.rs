@@ -131,6 +131,7 @@ mod convexity;
 mod curved;
 mod face_plane;
 mod graph;
+mod kept;
 mod qp;
 mod saddle;
 mod scale;
@@ -138,6 +139,7 @@ mod spring;
 
 pub use curved::{no_more_concave, round_end_curvature};
 pub use face_plane::{FacePlane, Hom2};
+pub use kept::{keep_curved_fills, KeptFills};
 pub use spring::{spring_curve, SpringCurve, SpringHalf};
 
 pub use scale::{bisect_thousandths, model_rounds, unequal_radii};
@@ -2956,21 +2958,22 @@ fn fill_hole_with(
         }
         stats.curved_fills += 1;
         let margin = probe.as_ref().is_some_and(|p| p.rounding_margin);
-        return curved::graph_g1_curved(
-            &curved::CurvedInput {
-                faces,
-                rounds,
-                jets: &jets,
-                qs: &qs,
-                round: &cycle_round,
-                face: &cycle_face,
-                rev: &cycle_rev,
-                spring_lifts,
-                tol,
-                margin,
-            },
-            stats,
-        );
+        let above: Vec<bool> = rounds.iter().map(|r| r.corner_above).collect();
+        let input = curved::CurvedInput {
+            faces,
+            above: &above,
+            jets: &jets,
+            qs: &qs,
+            round: &cycle_round,
+            face: &cycle_face,
+            rev: &cycle_rev,
+            spring_lifts,
+            tol,
+            margin,
+        };
+        return kept::kept_or(&input, stats, |stats| {
+            curved::graph_g1_curved(&input, stats)
+        });
     }
     if k == 1 {
         return graph::graph_g1(

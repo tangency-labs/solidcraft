@@ -343,6 +343,28 @@ pub(crate) fn cancel(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<State>(id));
 }
 
+/// The centre ball's fill and rim.
+const BALL: Color32 = Color32::from_gray(235);
+const BALL_RIM: Color32 = Color32::from_gray(60);
+
+/// The triad drawn but not live: where it would go, before anything is picked. It takes no
+/// pointer input, so a click goes to the model under it.
+pub(crate) fn paint_preview(painter: &egui::Painter, proj: &Proj, t: &Triad) {
+    let Some(sh) = mm_per_px(proj, t.center).and_then(|mm| shapes(proj, t, mm * LEN_PX)) else { return };
+    let tk = Tokens::get();
+    let col = |i: usize| tk.axes()[i.min(2)].gamma_multiply(0.7);
+    for (i, pts) in &sh.rings {
+        painter.add(Shape::line(pts.clone(), Stroke::new(1.8, col(*i))));
+    }
+    for (i, q) in &sh.planes {
+        painter.extend(projected_polygon(q, col(*i).gamma_multiply(0.35), Stroke::new(1.0, col(*i))));
+    }
+    for (i, a, b, _) in &sh.arrows {
+        arrow(painter, *a, *b, col(*i), false);
+    }
+    painter.circle(sh.ball, 6.0, BALL, Stroke::new(1.5, BALL_RIM));
+}
+
 /// Hit-test before registering the dynamic egui drag widget or changing the camera.
 pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
     mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
@@ -478,11 +500,11 @@ fn show_with(
             arrow(painter, *a, *b, col(Handle::Axis(*i), *i), hot(Handle::Axis(*i)));
         }
     }
-    let bc = if hot(Handle::Ball) { tk.accent } else { Color32::from_gray(235) };
+    let bc = if hot(Handle::Ball) { tk.accent } else { BALL };
     if scale {
         painter.rect_filled(Rect::from_center_size(sh.ball, vec2(12.0, 12.0)), 1.0, bc);
     } else {
-        painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, Color32::from_gray(60)));
+        painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, BALL_RIM));
     }
     // The handle under the press itself, owned as `hovered` is (this layer, inside the view): a
     // press and release in one frame can end with the pointer somewhere else, even off the triad.
