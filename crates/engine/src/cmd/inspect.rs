@@ -725,8 +725,8 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             centroid_sketch: at2(p.centroid),
             curves: solidcraft_sketch::distinct_curves(&p.outer_curves),
             holes: p.hole_curves.iter().map(|h| solidcraft_sketch::distinct_curves(h)).collect(),
-            outer_pieces: p.outer_pieces(sk).into_iter().map(piece_reply).collect(),
-            hole_pieces: p.hole_pieces(sk).into_iter().map(|h| h.into_iter().map(piece_reply).collect()).collect(),
+            outer_pieces: p.outer_pieces(sk).unwrap_or_default().into_iter().map(piece_reply).collect(),
+            hole_pieces: p.hole_pieces(sk).unwrap_or_default().into_iter().map(|h| h.into_iter().map(piece_reply).collect()).collect(),
         })
         .collect();
     // Planar loops the 3D sketch curves close in planes of their own (#741): the plane is given
