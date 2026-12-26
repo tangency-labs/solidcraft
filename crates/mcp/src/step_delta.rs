@@ -138,15 +138,50 @@ fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
     out
 }
 
+/// Newly failing features reported by a command's reply (`failing: [{feature, error}]`), such as
+/// features after the timeline rollback marker that `timeline.delete` checks on the whole history
+/// (#36073).
+fn reply_failing(reply: &Value) -> Vec<String> {
+    let Some(list) = reply["failing"].as_array() else { return Vec::new() };
+    list.iter()
+        .filter_map(|f| {
+            let error = f["error"].as_str().filter(|e| !e.is_empty())?;
+            let feature = match f.get("feature") {
+                None => "a feature",
+                Some(v) => v.as_str().filter(|s| !s.is_empty())?,
+            };
+            Some(format!("{feature} fails: {error}"))
+        })
+        .collect()
+}
+
 /// The delta between `before` and the design as it is now, for a command whose reply is `reply`.
 pub(crate) fn delta(b: &mut dyn Backend, command: &str, before: &Snapshot, reply: &Value) -> Value {
     between(command, before, &Snapshot::take(b), reply)
 }
 
-/// The delta from `before` to `after`, for `command` whose reply is `reply`: the command's own
-/// warnings first, then the measure's notes on the bodies it touched.
+/// The delta from `before` to `after`, for `command` whose reply is `reply`: newly failing
+/// features reported in `reply["failing"]` (such as ones past a rollback marker) are added to
+/// `problems` without duplication, and the command's own warnings come before the measure's notes
+/// on the bodies it touched.
 pub(crate) fn between(command: &str, before: &Snapshot, after: &Snapshot, reply: &Value) -> Value {
     let mut d = before.0.delta(&after.0);
+    let failing = reply_failing(reply);
+    if !failing.is_empty()
+        && let Some(list) = d.get_mut("problems").and_then(Value::as_array_mut)
+    {
+        let mut added = false;
+        for problem in failing {
+            let entry = Value::from(problem);
+            if !list.contains(&entry) {
+                list.push(entry);
+                added = true;
+            }
+        }
+        if added {
+            d["valid"] = json!(false);
+        }
+    }
     let mut warnings = reply_warnings(command, reply);
     if !warnings.is_empty()
         && let Some(list) = d.get_mut("warnings").and_then(Value::as_array_mut)
@@ -219,5 +254,40 @@ mod tests {
         assert_eq!(deltas[4]["valid"], false, "{}", deltas[4]);
         assert!(deltas[4]["problems"][0].as_str().is_some_and(|p| p.starts_with("Hole1 fails")), "{}", deltas[4]);
         assert_eq!(deltas[5]["valid"], true, "{}", deltas[5]);
+    }
+
+    /// A failing feature reported in `reply["failing"]` that is absent from `delta.problems`
+    /// (for example, a post-marker feature checked by `timeline.delete`) is appended and marks the
+    /// delta invalid; malformed entries and empty errors are skipped, and a missing `feature`
+    /// falls back to `"a feature"` (#36073).
+    #[test]
+    fn reply_failing_is_appended_to_problems_and_marks_delta_invalid() {
+        let state = Snapshot(Arc::new(StepState::read(Ok(BTreeMap::new()), Some(BTreeMap::new()))));
+        let reply = json!({"deleted": [1, 2], "failing": [
+            {"feature": "Pat", "error": "missing body"},
+            {"error": "no name"},
+            {"feature": "", "error": "blank feature"},
+            {"feature": 7, "error": "bad feature type"},
+            {"feature": null, "error": "null feature"},
+            {"feature": "Empty", "error": ""},
+            "oops",
+            {"feature": "Pat", "error": "missing body"}
+        ]});
+        let d = between("timeline.delete", &state, &state, &reply);
+        assert_eq!(d["valid"], false, "{d}");
+        assert_eq!(d["problems"], json!(["Pat fails: missing body", "a feature fails: no name"]), "{d}");
+    }
+
+    /// A failing feature already present in `delta.problems` (such as a non-rolled-back delete)
+    /// is not duplicated when `reply["failing"]` reports the same failure (#36073).
+    #[test]
+    fn reply_failing_already_in_delta_problems_is_not_duplicated() {
+        let before = Snapshot(Arc::new(StepState::read(Ok(BTreeMap::new()), Some(BTreeMap::new()))));
+        let failing = BTreeMap::from([(3, Failing { name: "C".into(), error: "missing body Plate".into() })]);
+        let after = Snapshot(Arc::new(StepState::read(Ok(BTreeMap::new()), Some(failing))));
+        let reply = json!({"deleted": [1], "failing": [{"feature": "C", "error": "missing body Plate"}]});
+        let d = between("timeline.delete", &before, &after, &reply);
+        assert_eq!(d["valid"], false, "{d}");
+        assert_eq!(d["problems"], json!(["C fails: missing body Plate"]), "{d}");
     }
 }

@@ -11685,6 +11685,34 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
 }
 
+/// Deleting a sketch behind a rollback marker whose extrude feeds a post-marker pattern leaves
+/// the post-marker feature absent from `StepState::failing`; `timeline.delete` reports it in
+/// `reply.failing`, so `run_script` surfaces it in the step delta and stops with `invalid_step`
+/// (#36073).
+#[test]
+fn run_script_surfaces_post_marker_failure_from_delete_reply() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let source = "sketch.create({ plane: 'XY', name: 'SeedSketch' });\n\
+        sketch.rectangle.two_point({ p0: [0, 0], p1: [10, 10] });\n\
+        sketch.finish({});\n\
+        solid.extrude({ distance: 5, operation: 'new', name: 'SeedExt', body_name: 'Seed' });\n\
+        solid.pattern.rectangular({ bodies: ['Seed'], dir1: [1, 0, 0], count1: 2, spacing1: 40, name: 'Pat' });\n\
+        timeline.rollback({ position: 2 });\n\
+        timeline.delete({ feature: 'SeedSketch' });\n\
+        'not reached'";
+    let r = failed_script(&mut s, json!({"source": source}));
+    assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
+    assert_eq!(r["failed_step"]["line"], 7, "{r}");
+    assert_eq!(r["failed_step"]["command"], "timeline.delete", "{r}");
+    assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    assert_eq!(r["failed_step"]["delta"]["valid"], false, "{r}");
+    assert!(
+        r["failed_step"]["delta"]["problems"].as_array().is_some_and(|p| p.iter().any(|e| e.as_str().is_some_and(|s| s.starts_with("Pat fails: ")))),
+        "{r}"
+    );
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("Pat fails: ")), "{r}");
+}
+
 /// `dry_run` measures every step and then puts the design back, and never writes a file: a command
 /// that reaches files is refused before it runs.
 #[test]
