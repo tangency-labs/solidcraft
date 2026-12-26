@@ -4191,6 +4191,69 @@ fn a_fitting_strip_round_respects_overflow_for_every_fit() {
     }
 }
 
+fn two_stepped_strips() -> Session {
+    let mut s = strip_blank(true);
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["P"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 10}));
+    s
+}
+
+fn both_strips_keep_edges(s: &Session, radius: f64) {
+    let want = rounded_strip_volume(true, radius, true);
+    let state = s.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 2);
+    for b in &state.bodies {
+        let got = b.body.volume_at(1e-9).unwrap();
+        assert!((got - want).abs() < 1e-6, "{} at {radius}: {got} vs {want}", b.name);
+    }
+}
+
+/// A copy uses the source's overflow both at the requested radius and when
+/// replaying the smaller radius Reduce found on the first strip.
+#[test]
+fn a_patterned_strip_round_keeps_edges_at_the_requested_and_fitted_radii() {
+    for (asked, used) in [(7.5, 7.5), (10.0, 8.89)] {
+        let mut s = two_stepped_strips();
+        run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 8]], "radius": asked, "fit": "reduce", "overflow": "keep_edges"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Fillet1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 10}));
+        both_strips_keep_edges(&s, used);
+    }
+}
+
+#[test]
+fn a_single_round_on_two_strips_keeps_edges_on_both_threads() {
+    let mut s = two_stepped_strips();
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 8], [3, 10, 8]], "radius": 7.5, "fit": "reduce", "overflow": "keep_edges"}));
+    both_strips_keep_edges(&s, 7.5);
+}
+
+/// The upright edge at (0, 10) runs from a square into a trapezium.
+/// The two rounds end in a step and build in separate turns at full size.
+#[test]
+fn taper_rolls_past_on_the_first_try_even_in_single_edge_turns() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 10], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "join"}));
+    let scope = solidcraft_kernel::fillet_overflow_scope(solidcraft_kernel::FilletOverflow::KeepEdges);
+    let out = run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 5], [0, 10, 15]], "radius": 2, "fit": "taper", "overflow": "keep_edges"}));
+    assert!(!scope.kept_edges(), "{out}");
+    // Each round removes r² (tan(a/2) - a/2) over 10 mm, for a = 90° and 45°.
+    has_volume(&mut s, 2500.0 - 40.0 * (2f64.sqrt() - 3.0 * PI / 8.0), "both turns");
+}
+
+/// #39728: cutting both adjacent faces in two leaves a single round.
+#[test]
+fn taper_keeps_edges_on_both_pieces_of_a_split_strip_edge() {
+    let mut s = strip_blank(false);
+    for face in [[3, 0, 4], [3, 2, 8]] {
+        run(&mut s, "solid.split_face", json!({"faces": [face], "body": "P", "plane": {"origin": [12, 0, 0], "normal": [1, 0, 0]}}));
+    }
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 0, 8], [20, 0, 8]], "radius": 7.5, "fit": "taper", "overflow": "keep_edges"}));
+    has_volume(&mut s, rounded_strip_volume(false, 7.5, true), "split edge");
+}
+
 /// A wall behind a plate narrowing to 2 mm prevents a 3 mm round from running
 /// through the far edge. Both overflow choices still need a smaller round here.
 #[test]

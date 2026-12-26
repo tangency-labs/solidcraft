@@ -315,17 +315,36 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
     })
 }
 
+/// A line across the faces can divide one round into several picks (#39728).
+/// Ask the same split removal as the constant blend. A tangent chain alone
+/// cannot tell these pieces from two edges running on past a step.
+fn one_split_edge(body: &Body, edges: &[Vec3], radius: f64) -> Result<bool> {
+    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
+    let Some(form) = body.ops_body() else { return Ok(false) };
+    let (ops, order) = &*form;
+    let Some(ids) = picked.iter().map(|&i| order.edges.get(i).copied()).collect::<Option<Vec<_>>>() else { return Ok(false) };
+    crate::watch::under_stop(|| {
+        solidcore_ops::session::run_on("one_split_edge", &[("brep", ops)], |k| {
+            let joined = solidcore_ops::blend::without_splits_at_picks(k, &ops.lock(), &ids, &vec![radius; ids.len()])?;
+            Ok(joined.is_some_and(|(_, picks, _)| picks.len() == 1))
+        })
+    })
+    .map_err(|e| crate::body::ops_failure("checking a split fillet edge", e))
+}
+
 /// A constant fillet of `edges` at `radius`; where that is too large, each edge it doesn't fit
 /// on alone gets a [`taper`], and the rest the constant radius. The result and the taper of each
 /// edge (in `edges`' order; None where the radius is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
+    // Even the first attempt can build a group of one, where creases close
+    // or run on past a step. Keep the same overflow through all later probes.
+    let multiple = edges.len() > 1 && solidcraft_smlib::overflow() != solidcraft_smlib::Overflow::RollPast && !one_split_edge(body, edges, radius)?;
+    let _overflow = multiple.then(|| crate::fillet_overflow_scope(crate::FilletOverflow::RollPast));
     let why = match crate::fillet(body, edges, radius) {
         Err(KernelError::TooLarge(why)) => why,
         other => return other.map(|b| (b, vec![None; edges.len()])),
     };
-    // Match the original multi-edge blend in both the probes and any lone constant round.
-    let _overflow = (edges.len() > 1).then(|| crate::fillet_overflow_scope(crate::FilletOverflow::RollPast));
     let mut tapers = vec![None; edges.len()];
     let mut constant = Vec::new();
     for (p, slot) in edges.iter().zip(tapers.iter_mut()) {
