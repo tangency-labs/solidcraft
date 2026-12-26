@@ -140,6 +140,12 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         if let Some(open) = sk.open_group_now()
             && let Some((free, inside)) = sk.open_contents()
         {
+            if let Some(gid) = seed_groups.first() {
+                return Err(bad(
+                    cmd,
+                    format!("`{gid}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
+            }
             if let Some(id) = cs.iter().find(|&&c| !inside.get(c).copied().unwrap_or(false)).and_then(|&c| sk.curves.get(c)).map(|c| c.id.clone()) {
                 return Err(bad(
                     cmd,

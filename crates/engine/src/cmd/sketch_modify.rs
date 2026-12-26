@@ -7966,10 +7966,11 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
 /// among the moved points alone (a rectangle's sides, a line's typed angle) move with them and
 /// are kept, unless `inside`: a stretch can break those too.
 fn holding(sk: &Sketch, moved: &[usize], inside: bool) -> Vec<(String, &'static str)> {
+    let held = sk.all_held_constraint_ids();
     sk.constraints
         .iter()
         .enumerate()
-        .filter(|(_, c)| !sk.is_held(&c.id))
+        .filter(|(_, c)| !held.contains(c.id.as_str()))
         .filter(|(_, c)| {
             let touched = sk.constraint_points(&c.kind);
             touched.iter().any(|q| moved.contains(q)) && (inside || touched.iter().any(|q| !moved.contains(q)))

@@ -6221,13 +6221,13 @@ fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
         alignment2: PatternAlignment::Right,
         reversed: false,
         reversed2: false,
-        row: crate::pattern::SketchPatternRow {
+        row: Box::new(crate::pattern::SketchPatternRow {
             distance: crate::pattern::PatternDistance::SpacingExtent,
             extent: Some("25 mm".into()),
             spacing_list: Vec::new(),
             copy_at_end: false,
             offsets: vec![0.0, 10.0, 20.0],
-        },
+        }),
         row2: Default::default(),
     };
     sk.patterns.push(SketchPattern {
@@ -6257,13 +6257,13 @@ fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
         alignment2: PatternAlignment::Right,
         reversed: false,
         reversed2: false,
-        row: crate::pattern::SketchPatternRow {
+        row: Box::new(crate::pattern::SketchPatternRow {
             distance: crate::pattern::PatternDistance::CountList,
             extent: None,
             spacing_list: vec!["10 mm".into(), "20 mm".into()],
             copy_at_end: false,
             offsets: vec![0.0, 10.0],
-        },
+        }),
         row2: Default::default(),
     };
     sk.patterns.push(SketchPattern {
@@ -6287,6 +6287,20 @@ fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
     assert_eq!(se_row.extent.as_deref(), Some("50 mm"), "SpacingExtent must scale authored extent 25->50, not occupied span 40");
     let SketchPatternKind::Rectangular { row: cl_row, .. } = &sk.patterns[1].kind else { panic!("rect") };
     assert_eq!(cl_row.spacing_list, vec!["20 mm", "40 mm"], "CountList must preserve and scale the complete authored cycle");
+
+    // `scale_group_lengths` (used by `sketch.scale` and uniform `sketch.transform`) also updates
+    // captured `extent` and `spacing_list` baselines before `sync_group_sources`.
+    let mut scaled_sk = sk.clone();
+    let gid = scaled_sk.groups[0].id.clone();
+    let (ao, ax) = scaled_sk.curves[axis].kind.ends().unwrap();
+    let o_pos = scaled_sk.points[ao].pos;
+    scaled_sk.points[ax].pos = o_pos + (scaled_sk.points[ax].pos - o_pos) * 1.5;
+    scaled_sk.scale_group_lengths(std::slice::from_ref(&gid), 1.5).unwrap();
+    assert!(scaled_sk.sync_group_sources());
+    let SketchPatternKind::Rectangular { row: se_row, .. } = &scaled_sk.patterns[0].kind else { panic!("rect") };
+    assert_eq!(se_row.extent.as_deref(), Some("75 mm"), "scale_group_lengths + sync_group_sources must scale captured extent");
+    let SketchPatternKind::Rectangular { row: cl_row, .. } = &scaled_sk.patterns[1].kind else { panic!("rect") };
+    assert_eq!(cl_row.spacing_list, vec!["30 mm", "60 mm"], "scale_group_lengths + sync_group_sources must scale full spacing list");
 }
 
 /// Circular pattern inside a sketch group (#38115): a free loose center point is adopted into
@@ -6956,6 +6970,11 @@ fn group_patterns_and_patterned_groups_round_trip_and_reject_hostile_data() {
         }),
         ("cycle g0 -> g1 -> g0", |s| {
             let (g0, g1) = (s.groups[0].id.clone(), s.groups[1].id.clone());
+            s.patterns[1].groups.push(g1.clone());
+            if let SketchPatternKind::Rectangular { count, .. } = &mut s.patterns[1].kind {
+                *count = 2;
+            }
+            s.patterns[1].instances.truncate(1);
             s.patterns[1].instances[0].groups.push((g1, g0));
         }),
         ("same copy group in two instances", |s| {
@@ -6966,6 +6985,13 @@ fn group_patterns_and_patterned_groups_round_trip_and_reject_hostile_data() {
             let mut dup = s.patterns[1].clone();
             dup.id = "pat_dup".into();
             s.patterns.push(dup);
+        }),
+        ("cleared instance.groups with declared pat.groups", |s| {
+            s.patterns[1].instances[0].groups.clear();
+        }),
+        ("undeclared seed group in instance.groups", |s| {
+            let g2 = s.groups[2].id.clone();
+            s.patterns[1].instances[0].groups[0].0 = g2;
         }),
     ];
     for &(label, corrupt) in pattern_cases {

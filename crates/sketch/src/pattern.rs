@@ -1258,9 +1258,13 @@ impl Sketch {
                 {
                     return Err(SketchError::Invalid("invalid sketch pattern instance".into()));
                 }
+                let mut mapped_seeds: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
                 for (seed_g, copy_g) in &instance.groups {
                     if !valid_id(seed_g) || !valid_id(copy_g) || seed_g == copy_g {
                         return Err(SketchError::Invalid("invalid sketch pattern instance group".into()));
+                    }
+                    if !pattern.groups.iter().any(|g| g == seed_g) || !mapped_seeds.insert(seed_g.as_str()) {
+                        return Err(SketchError::Invalid("sketch pattern instance group does not match declared seed groups".into()));
                     }
                     let (Some(_), Some(copy)) = (groups_by_id.get(seed_g.as_str()), groups_by_id.get(copy_g.as_str())) else {
                         return Err(SketchError::Invalid("unknown group in sketch pattern instance".into()));
@@ -1269,6 +1273,9 @@ impl Sketch {
                         return Err(SketchError::Invalid("invalid copy group in sketch pattern instance".into()));
                     }
                     copy_edges.entry(seed_g.as_str()).or_default().push(copy_g.as_str());
+                }
+                if mapped_seeds.len() != pattern.groups.len() {
+                    return Err(SketchError::Invalid("incomplete sketch pattern instance group mapping".into()));
                 }
             }
         }

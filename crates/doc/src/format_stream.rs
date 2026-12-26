@@ -2061,7 +2061,8 @@ impl<'de> Visitor<'de> for SketchGroupsSeed<'_, 'de> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         let mut count = 0usize;
-        while seq.next_element_seed(GroupItemSeed { summary: self.summary, error: self.error })?.is_some() {
+        let mut group_patterns = 0usize;
+        while seq.next_element_seed(GroupItemSeed { summary: self.summary, group_patterns: &mut group_patterns, error: self.error })?.is_some() {
             count += 1;
             if count > solidcraft_sketch::CEILING_CURVES && self.summary.size_err.is_none() {
                 self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
@@ -2073,6 +2074,7 @@ impl<'de> Visitor<'de> for SketchGroupsSeed<'_, 'de> {
 
 struct GroupItemSeed<'a, 'de> {
     summary: &'a mut SketchSummary<'de>,
+    group_patterns: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2138,7 +2140,7 @@ impl<'de> Visitor<'de> for GroupItemSeed<'_, 'de> {
                     }
                 }
                 "patterns" => {
-                    map.next_value_seed(GroupPatternsSeed { summary: self.summary, error: self.error })?;
+                    map.next_value_seed(GroupPatternsSeed { summary: self.summary, group_patterns: self.group_patterns, error: self.error })?;
                 }
                 _ => {
                     map.next_value_seed(NumberDepthSeed { noun: "design", depth: 6, error: self.error })?;
@@ -2154,6 +2156,7 @@ impl<'de> Visitor<'de> for GroupItemSeed<'_, 'de> {
 
 struct GroupPatternsSeed<'a, 'de> {
     summary: &'a mut SketchSummary<'de>,
+    group_patterns: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2197,10 +2200,9 @@ impl<'de> Visitor<'de> for GroupPatternsSeed<'_, 'de> {
         NumberDepthSeed { noun: "design", depth: 6, error: self.error }.visit_map(map)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        let mut count = 0usize;
         while seq.next_element_seed(GroupPatternItemSeed { summary: self.summary, error: self.error })?.is_some() {
-            count += 1;
-            if count > solidcraft_sketch::CEILING_CONSTRAINTS && self.summary.size_err.is_none() {
+            *self.group_patterns = self.group_patterns.saturating_add(1);
+            if *self.group_patterns > solidcraft_sketch::CEILING_CONSTRAINTS && self.summary.size_err.is_none() {
                 self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
             }
         }

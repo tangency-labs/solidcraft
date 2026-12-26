@@ -331,6 +331,40 @@ fn valid_text_height(height: f64) -> bool {
     height > 1e-6 && height < 1e5
 }
 
+/// Scale a stored rectangular-pattern length expression (`row.extent` or `row.spacing_list` entry)
+/// by `factor`, scaling literal lengths directly and preserving symbolic expressions.
+fn scale_length_expr(expr: &str, factor: f64) -> Option<String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (factor - 1.0).abs() <= 1e-9 {
+        return Some(expr.to_string());
+    }
+    let mut parts = trimmed.split_whitespace();
+    if let Some(first) = parts.next() {
+        let rest = parts.next();
+        let extra = parts.next();
+        if extra.is_none()
+            && let Ok(val) = first.parse::<f64>()
+        {
+            let unit_ok = rest.is_none_or(|u| matches!(u, "mm" | "cm" | "m" | "in" | "ft" | "um" | "µm"));
+            if unit_ok {
+                let scaled = val * factor;
+                if !(scaled.is_finite() && scaled.abs() <= crate::MAX_COORD) {
+                    return None;
+                }
+                return Some(match rest {
+                    Some(u) => format!("{scaled} {u}"),
+                    None => format!("{scaled}"),
+                });
+            }
+        }
+    }
+    let wrapped = format!("({trimmed}) * {factor}");
+    (wrapped.len() <= 4096).then_some(wrapped)
+}
+
 /// Group `id`'s captured axis length `l` is finite, positive and in range.
 fn check_length(id: &str, l: f64) -> Result<()> {
     if l.is_finite() && l > 0.0 && l < crate::MAX_COORD { Ok(()) } else { Err(SketchError::Invalid(format!("group `{id}` has an invalid length"))) }
@@ -517,6 +551,34 @@ impl Sketch {
                 && pats.contains(pattern.as_str())
             {
                 out.insert(c.id.as_str());
+            }
+        }
+        out
+    }
+
+    /// The ids of all constraints currently held by any closed group (directly in `held` or via a
+    /// carried pattern), collected once to avoid per-constraint rescanning in transforms.
+    pub fn all_held_constraint_ids(&self) -> HashSet<&str> {
+        let mut out: HashSet<&str> = HashSet::new();
+        let mut carried_pats: HashSet<&str> = HashSet::new();
+        for b in self.groups.iter().filter(|b| !b.is_open()) {
+            out.extend(b.held.iter().map(String::as_str));
+            carried_pats.extend(b.patterns.iter().map(|gp| gp.pattern.as_str()));
+        }
+        if !carried_pats.is_empty() {
+            for pat in &self.patterns {
+                if carried_pats.contains(pat.id.as_str()) {
+                    for inst in &pat.instances {
+                        out.extend(inst.constraints.iter().map(String::as_str));
+                    }
+                }
+            }
+            for c in &self.constraints {
+                if let ConstraintKind::PatternSpacing { pattern, .. } = &c.kind
+                    && carried_pats.contains(pattern.as_str())
+                {
+                    out.insert(c.id.as_str());
+                }
             }
         }
         out
@@ -762,37 +824,6 @@ impl Sketch {
                     if !no2.is_empty() && no2.len() == *count2 {
                         row2.offsets = no2;
                     }
-                    let scale_length_expr = |expr: &str, factor: f64| -> Option<String> {
-                        let trimmed = expr.trim();
-                        if trimmed.is_empty() {
-                            return None;
-                        }
-                        if (factor - 1.0).abs() <= 1e-9 {
-                            return Some(expr.to_string());
-                        }
-                        let mut parts = trimmed.split_whitespace();
-                        if let Some(first) = parts.next() {
-                            let rest = parts.next();
-                            let extra = parts.next();
-                            if extra.is_none()
-                                && let Ok(val) = first.parse::<f64>()
-                            {
-                                let unit_ok = rest.is_none_or(|u| matches!(u, "mm" | "cm" | "m" | "in" | "ft" | "um" | "µm"));
-                                if unit_ok {
-                                    let scaled = val * factor;
-                                    if !(scaled.is_finite() && scaled.abs() <= crate::MAX_COORD) {
-                                        return None;
-                                    }
-                                    return Some(match rest {
-                                        Some(u) => format!("{scaled} {u}"),
-                                        None => format!("{scaled}"),
-                                    });
-                                }
-                            }
-                        }
-                        let wrapped = format!("({trimmed}) * {factor}");
-                        (wrapped.len() <= 4096).then_some(wrapped)
-                    };
                     let rescale_row = |row: &mut crate::pattern::SketchPatternRow,
                                        count: usize,
                                        sp: f64,
@@ -1395,10 +1426,47 @@ impl Sketch {
                 }
             }
         }
-        // Every new length and carried text size is checked before any group changes.
+        // Every new length, carried text size and carried pattern expression is checked before
+        // any group changes.
+        let mut scaled_patterns: HashMap<String, Vec<(Option<String>, Option<String>, Vec<String>, Vec<String>)>> = HashMap::new();
         for b in self.groups.iter().filter(|b| effective.contains(&b.id)) {
             let new_len = b.length * factor;
             check_length(&b.id, new_len)?;
+            if !b.patterns.is_empty() {
+                let mut entries = Vec::with_capacity(b.patterns.len());
+                for gp in &b.patterns {
+                    let e1 = match gp.extent.as_deref() {
+                        Some(s) => Some(
+                            scale_length_expr(s, factor)
+                                .ok_or_else(|| SketchError::Invalid(format!("group `{}` pattern extent would be out of range", b.id)))?,
+                        ),
+                        None => None,
+                    };
+                    let e2 = match gp.extent2.as_deref() {
+                        Some(s) => Some(
+                            scale_length_expr(s, factor)
+                                .ok_or_else(|| SketchError::Invalid(format!("group `{}` pattern extent would be out of range", b.id)))?,
+                        ),
+                        None => None,
+                    };
+                    let mut sl1 = Vec::with_capacity(gp.spacing_list.len());
+                    for s in &gp.spacing_list {
+                        sl1.push(
+                            scale_length_expr(s, factor)
+                                .ok_or_else(|| SketchError::Invalid(format!("group `{}` pattern spacing list would be out of range", b.id)))?,
+                        );
+                    }
+                    let mut sl2 = Vec::with_capacity(gp.spacing_list2.len());
+                    for s in &gp.spacing_list2 {
+                        sl2.push(
+                            scale_length_expr(s, factor)
+                                .ok_or_else(|| SketchError::Invalid(format!("group `{}` pattern spacing list would be out of range", b.id)))?,
+                        );
+                    }
+                    entries.push((e1, e2, sl1, sl2));
+                }
+                scaled_patterns.insert(b.id.clone(), entries);
+            }
             if b.texts.is_empty() {
                 continue;
             }
@@ -1417,6 +1485,14 @@ impl Sketch {
         }
         for b in self.groups.iter_mut().filter(|b| effective.contains(&b.id)) {
             b.length *= factor;
+            if let Some(entries) = scaled_patterns.remove(&b.id) {
+                for (gp, (e1, e2, sl1, sl2)) in b.patterns.iter_mut().zip(entries) {
+                    gp.extent = e1;
+                    gp.extent2 = e2;
+                    gp.spacing_list = sl1;
+                    gp.spacing_list2 = sl2;
+                }
+            }
         }
         Ok(())
     }
