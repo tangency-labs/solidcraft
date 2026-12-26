@@ -2258,7 +2258,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
     let shown = |p: &solidcraft_engine::doc::Position| pt(solidcraft_engine::doc::apply_point(frame, p.0));
     let (k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
         FeatureKind::SurfaceMidsurface { .. } => {
-            // The thinnest wall has no box: the options keep it, for Find Pairs and for OK.
+            // The options hold every stored value, for Find Pairs and for OK.
             let (o, ins) = crate::dialogs_midsurface::for_feature(kind)?;
             return Some((Kind::Surface(Surf::Midsurface(o)), ins, kept));
         }
