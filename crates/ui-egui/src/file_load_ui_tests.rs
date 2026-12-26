@@ -1975,6 +1975,56 @@ fn settle_waits_for_the_stand_up_estimate_after_the_bodies_are_meshed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An SVG or DXF that goes into a sketch says each of its warnings once in Messages (#38853). The
+/// web's insert (`insert_path_with`) runs the drawing's command, which says them as it ends, and
+/// said them again after it; the desktop's staged insert says them as it lands.
+#[test]
+fn an_inserted_drawings_warnings_are_said_once_on_the_web_as_on_the_desktop() {
+    let dir = scratch("drawing-warnings");
+    let svg = concat!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20mm\" height=\"20mm\" viewBox=\"0 0 20 20\">",
+        "<rect width=\"5\" height=\"5\"/><image width=\"1\" height=\"1\" href=\"p.png\"/><use href=\"#nothing\"/></svg>"
+    );
+    // A line that climbs from Z 0 to Z 7, and a hatch.
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n7\n\
+               0\nHATCH\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n";
+    let drawings = [
+        ("two.svg", svg, ["1 <image> picture(s) are not outlines", "1 <use> element(s) point at an id"]),
+        ("two.dxf", dxf, ["1 HATCH entities are not read", "the drawing leaves one plane"]),
+    ];
+    for (file, text, warnings) in drawings {
+        let path = dir.join(file);
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        // Every message that names one of the warnings, with how many times in a row it came.
+        let said_once = |w: &Win, how: &str| {
+            let said: Vec<(&str, u32)> =
+                w.app.messages.iter().filter(|m| warnings.iter().any(|x| m.text.contains(x))).map(|m| (m.text.as_str(), m.count)).collect();
+            let texts: std::collections::BTreeSet<&str> = said.iter().map(|(text, _)| *text).collect();
+            assert!(texts.len() == said.len() && said.iter().all(|(_, count)| *count == 1), "{file}, {how}: {said:?}");
+            assert!(said.iter().any(|(text, _)| text.contains("2 warning(s)")), "{file}, {how}: the count of them: {said:?}");
+        };
+
+        let mut web = Win::new();
+        web.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        web.app.insert_path_with(&path, &Default::default(), false).unwrap();
+        said_once(&web, "web insert");
+
+        let mut desktop = Win::new();
+        desktop.app.preferences.ask_import_options = false;
+        desktop.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        desktop.app.insert_path_async(&path);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while desktop.app.file_load.busy() {
+            desktop.frame(vec![]);
+            assert!(std::time::Instant::now() < deadline, "the insert finishes");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        said_once(&desktop, "desktop insert");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An OBJ file with a line that can't be read opens with a warning. The web's open
 /// (`open_path_with`, which reads the file before it returns) says it on the status line as the
 /// desktop's staged open does: before, only the desktop said it.

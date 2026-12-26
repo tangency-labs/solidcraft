@@ -6003,6 +6003,13 @@ impl SolveApp {
         let before: Vec<String> = crate::open_meshing::session_world(&self.session).bodies.iter().map(|b| b.name.clone()).collect();
         let params = self.load_params(path, options);
         let r = self.run(cmd, params)?;
+        // A drawing's warnings were said as its command ended (`command_completed_with_params`):
+        // said again here, Messages would list them twice (#38853).
+        if matches!(cmd, "sketch.insert_svg" | "sketch.insert_dxf") {
+            self.fit_view();
+            stand_up::offer(self, path, &before, Some(&r));
+            return Ok(());
+        }
         self.fit_view();
         stand_up::offer(self, path, &before, Some(&r));
         timeline::keep_warnings(self, &r);
