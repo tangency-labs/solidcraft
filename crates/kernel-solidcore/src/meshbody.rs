@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use solidcore_record::Vec3;
-use solidcraft_geom::Mesh;
+use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::body::{Body, FaceInfo};
 use crate::{KernelError, Result};
