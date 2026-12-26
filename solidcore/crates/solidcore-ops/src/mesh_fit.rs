@@ -5,10 +5,9 @@
 //! kernel's.
 
 use solidcore::mesh_reconstruction::{
-    reconstruct_leaving_strips_open, reconstruct_with_diagnostics,
-    MeshReconstruction as KernelReconstruction, ReconstructionError, MAX_TRIANGLES,
+    convert, MeshReconstruction as KernelReconstruction, ReconstructionError, Strips, MAX_TRIANGLES,
 };
-pub use solidcore::mesh_reconstruction::{ReconstructionKind, FACE_ORDER_VERSION};
+pub use solidcore::mesh_reconstruction::{Overlaps, ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
 use solidcore_convert::vec3;
 use solidcore_record::{brep::Brep, Vec3};
@@ -53,11 +52,29 @@ pub fn reconstruct_mesh(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> Result<MeshReconstruction> {
+    reconstruct_mesh_with(positions, triangles, tolerance, Overlaps::Unite)
+}
+
+/// [`reconstruct_mesh`], with what becomes of parts of the mesh that run through each other.
+///
+/// # Errors
+/// As [`reconstruct_mesh`].
+pub fn reconstruct_mesh_with(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    overlaps: Overlaps,
+) -> Result<MeshReconstruction> {
     check_size((positions, triangles))?;
     let native = native_points(positions);
     let fitted = run("reconstruct mesh", |k| {
-        answered(reconstruct_with_diagnostics(
-            k, &native, triangles, tolerance,
+        answered(convert(
+            k,
+            &native,
+            triangles,
+            tolerance,
+            Strips::Close,
+            overlaps,
         ))
     })??;
     exported(fitted)
@@ -77,10 +94,31 @@ pub fn reconstruct_repaired_mesh(
     given: SourceMesh<'_>,
     tolerance: f64,
 ) -> Result<(MeshReconstruction, ConvertedMesh)> {
+    reconstruct_repaired_mesh_with(repaired, given, tolerance, Overlaps::Unite)
+}
+
+/// [`reconstruct_repaired_mesh`], with what becomes of parts of the mesh that run through each
+/// other.
+///
+/// # Errors
+/// As [`reconstruct_repaired_mesh`].
+pub fn reconstruct_repaired_mesh_with(
+    repaired: SourceMesh<'_>,
+    given: SourceMesh<'_>,
+    tolerance: f64,
+    overlaps: Overlaps,
+) -> Result<(MeshReconstruction, ConvertedMesh)> {
     check_size(repaired)?;
     let native = native_points(repaired.0);
     let (fitted, converted) = run("reconstruct mesh", |k| {
-        let refusal = match reconstruct_leaving_strips_open(k, &native, repaired.1, tolerance) {
+        let refusal = match convert(
+            k,
+            &native,
+            repaired.1,
+            tolerance,
+            Strips::LeaveOpen,
+            overlaps,
+        ) {
             Err(ReconstructionError::Kernel(
                 refusal @ SolidError::MeshTopology { open: 1.., .. },
             )) => refusal,
@@ -95,7 +133,7 @@ pub fn reconstruct_repaired_mesh(
             return Err(refusal);
         }
         let native = native_points(given.0);
-        match reconstruct_with_diagnostics(k, &native, given.1, tolerance) {
+        match convert(k, &native, given.1, tolerance, Strips::Close, overlaps) {
             Ok(fitted) => Ok(Ok((fitted, ConvertedMesh::Given))),
             Err(ReconstructionError::Kernel(stopped @ SolidError::Cancelled { .. })) => {
                 Err(stopped)
