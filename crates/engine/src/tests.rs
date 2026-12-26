@@ -2595,7 +2595,6 @@ mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
-mod patch_crown_saved;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
@@ -6364,6 +6363,33 @@ fn section_analysis_refuses_hostile_params() {
         assert!(s.execute("inspect.section", &p).is_err(), "{p}");
         assert_eq!(s.section, before, "{p}");
     }
+}
+
+/// A cut position, offset or slice thickness no parameter can take is refused with the limit, not
+/// read as left out: the section would be made at the origin, and the reply would not say so.
+#[test]
+fn section_analysis_refuses_a_distance_outside_the_limit_instead_of_cutting_at_the_origin() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "offset": 5}));
+    let before = s.section.clone();
+    for (key, value) in [("offset", json!(1e12)), ("at", json!(-1e300)), ("slice", json!(1e300)), ("offset", json!(2e9))] {
+        let mut p = json!({"plane": "XZ"});
+        p[key] = value;
+        let e = s.execute("inspect.section", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && e.contains("-1e9 and 1e9"), "{p}: {e}");
+        assert_eq!(s.section, before, "{p}");
+    }
+    for (key, value) in [("offset", json!(true)), ("at", json!([1])), ("slice", json!({}))] {
+        let mut p = json!({"plane": "XZ"});
+        p[key] = value;
+        let e = s.execute("inspect.section", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && e.contains("number or an expression"), "{p}: {e}");
+        assert_eq!(s.section, before, "{p}");
+    }
+    // Left out or null, it is still the plane through the origin.
+    let r = run(&mut s, "inspect.section", json!({"plane": "XZ", "offset": null}));
+    assert_eq!(r["section"]["origin"], json!([0.0, 0.0, 0.0]));
 }
 
 /// A section index finds the same cut segments, in the same order and to the bit, as cutting

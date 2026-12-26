@@ -222,9 +222,15 @@ fn run(app: &mut SolveApp, params: &Value, kept: Option<Arc<KeptResults>>) {
             // What was skipped, and what a Delete Face took beyond the faces picked.
             let skipped = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(|s| format!("deleted; {s}"));
             let grown = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
-            let lines: Vec<String> = skipped.into_iter().chain(grown).collect();
+            let mut lines: Vec<String> = skipped.into_iter().chain(grown).collect();
             if !lines.is_empty() {
+                // Beside a released sketch pattern, which offers Undo (#39672).
+                let released = r["released_patterns"].as_array().is_some_and(|patterns| !patterns.is_empty());
+                if released {
+                    lines.insert(0, tr!("sketch.delete_pattern_released").into());
+                }
                 app.set_status(lines.join(" "), false);
+                app.status_undo = released;
             }
         }
         Err(e) => app.set_status(e.replace("selection.delete: ", ""), true),
