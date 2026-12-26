@@ -596,6 +596,91 @@ fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
     );
 }
 
+/// The floor's ring edge of a slotted ball, rounded alone after the slot's rims (#19788).
+///
+/// The rims' rounds end tangent to the ball at that edge's vertices, on a circle that is
+/// curved in the ball's parameters. The new round's rail leaves the ball's face a little
+/// past those vertices, on that circle continued: it was looked for only up to the vertex,
+/// so the round was refused at every radius past 0.018 mm, while the same round made
+/// together with the rims' was built.
+///
+/// `takes` is the volume the round removes, worked out apart from the kernel: the region of
+/// the meridian between the floor, the ball and the rolling ball's circle, turned about z up
+/// to the rim round's own tube (radius 2 about the circle at x = half + 2 on the ball of
+/// radius R - 2) continued under the floor, integrated by Gauss-Legendre quadrature. So a
+/// round that stops at the vertices, or runs past the tube, does not match it.
+#[test]
+fn the_floor_ring_of_a_slotted_ball_rounds_after_its_rims() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let cases = [
+        // the reported ball: the slot's half width leaves its walls 33.75 apart
+        (
+            50.0,
+            16.876_173_756_638_09,
+            22.0,
+            [(0.5, 0.664_161), (2.0, 10.759_331), (3.0, 24.558_624)],
+        ),
+        (
+            25.0,
+            7.5,
+            16.0,
+            [(0.5, 0.163_112), (2.0, 2.689_612), (3.0, 6.240_449)],
+        ),
+    ];
+    for (ball, half, floor, rounds) in cases {
+        let ball: f64 = ball;
+        for (radius, takes) in rounds {
+            let stock = make_sphere([0.0; 3], ball).unwrap();
+            let tool = make_box(
+                [-half, -2.0 * ball, floor],
+                [2.0 * half, 4.0 * ball, 2.0 * ball],
+            )
+            .unwrap();
+            let body = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let seeds = [-half, half].map(|x| {
+                let z = (ball * ball - x * x - 25.0_f64).sqrt();
+                edge_at(&body, [x, 5.0, z])
+            });
+            let rims = tangent_chain(&body, None, &seeds, &[], 2.0_f64.to_radians())
+                .unwrap()
+                .members;
+            blend(&body, Blend::Round, &rims, &[2.0], &[], Corners::Filled).unwrap();
+            let before = volume(&body);
+            let faces = body.counts().unwrap()[0];
+
+            let reach = (ball * ball - floor * floor).sqrt();
+            for (done, y) in [reach, -reach].into_iter().enumerate() {
+                let edge = edge_at(&body, [0.0, y, floor]);
+                let made = blend(
+                    &body,
+                    Blend::Round,
+                    &[edge],
+                    &[radius],
+                    &[],
+                    Corners::Filled,
+                );
+                assert!(
+                    made.is_ok(),
+                    "ball {ball}, radius {radius}, y {y}: {made:?}"
+                );
+                body.check_solid().unwrap();
+                let check = body.check(CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "ball {ball}, radius {radius}: {check:?}");
+                assert_eq!(body.counts().unwrap()[0], faces + done + 1);
+                let taken = before - volume(&body);
+                let expected = takes * (done + 1) as f64;
+                assert!(
+                    (taken - expected).abs() <= 1.0e-4 * expected + 1.0e-4,
+                    "ball {ball}, radius {radius}: took {taken}, by hand {expected}"
+                );
+            }
+        }
+    }
+}
+
 /// The two rails cut a triangle from the meridian of the revolved 35-degree lip (#25319).
 /// Its area times the circumference at its centroid is the volume removed.
 #[test]

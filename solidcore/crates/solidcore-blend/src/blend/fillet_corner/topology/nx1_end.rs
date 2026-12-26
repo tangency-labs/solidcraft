@@ -2810,6 +2810,25 @@ impl FilletCorner {
                 }
                 _ => None,
             };
+            // An end face that is no procedural round is extended as itself below; the seam
+            // runs on as its own curve.
+            let run_on = match (tangent_seam, &continued, &mut *solver) {
+                (Some((edge, eu)), None, SolverObject::ConstantRadius(cr))
+                    if eu1::edge(target, eu)? == Some(edge) =>
+                {
+                    foot::seam_run_on(
+                        k,
+                        target,
+                        cr.as_mut(),
+                        eu,
+                        edge,
+                        vertex,
+                        self.this_approx_tol_3d(),
+                        self.tangency_tol_radians,
+                    )?
+                }
+                _ => None,
+            };
             self.continued_foot = None;
             // Not upstream (#38632): on a chamfer's face that the band ends on within that
             // face's own length, only the sides across it are continued. Another corner's
@@ -2859,6 +2878,10 @@ impl FilletCorner {
                 });
                 held.surface
             } else {
+                if let (Some((edge, eu)), Some((curve, trim))) = (tangent_seam, run_on) {
+                    solver.base_mut().foot_trims.insert(eu, trim);
+                    self.continued_foot = Some(Box::new((edge, curve)));
+                }
                 let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
                 // The other rail can also end inside a circular section
                 // with a separate plane at the opposite end.
