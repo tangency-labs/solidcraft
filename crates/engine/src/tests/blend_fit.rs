@@ -3507,25 +3507,41 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
 
 /// `chamfer-slanted-hole-mouth-0.69.0.sc` was saved by the 0.69.0 release: a 40 x 40 x 20 block
 /// with a radius 6 hole through it, tilted 30 degrees, and a 0.5 mm, 45 degree chamfer round the
-/// hole's oval mouth. No wall there is a plane, so the angle is measured where the wall is
-/// narrowest, wherever the oval's vertices lie (#25530), and is not held along the edge as
-/// beside flat walls (#29740): the design rebuilds as it was saved.
+/// hole's oval mouth, the distance along the top. 0.69.0 measured the angle once, where the wall is narrowest (#25530), and cut
+/// 2.30 mm^3 there. The size is held all round the mouth now (#20162): the design opens as saved and
+/// is said to have come out differently, and Undo shows it rebuilt.
+///
+/// The volume cut is integrated from the part's shape, not read from a build. Round the hole, let
+/// `n` be the direction out from its axis and `m` that direction laid flat. The wall's tangent plane
+/// leans by `k = n_z / |(n_x, n_y)|` from upright, so a chamfer whose distance 0.5 and angle of 45
+/// degrees lie in the two faces' tangent planes has its foot on the wall at the depth
+/// `0.5 / (1 + k)`, and its other foot on the top 0.5 along `m` from where that plane meets the top.
+/// Straight lines join the feet: by the divergence theorem they, the top and the wall hold
+/// 6.332401 mm^3.
 #[cfg(feature = "solidcore")]
 #[test]
-fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved() {
+fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_to_size() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-hole-mouth-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = volume(&mut opened);
+    let saved = 29385.828448752774;
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    let sharp = 40.0 * 40.0 * 20.0 - PI * 36.0 * 20.0 / (PI / 6.0).cos();
+    let want = sharp - 6.332_400_669;
+    assert!((rebuilt - want).abs() <= want * 1e-9, "{rebuilt} vs {want}");
     // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
     run(&mut opened, "timeline.delete", json!({"feature": "Chamfer1"}));
     let point = [3.0, 6.0, 0.0];
     let reply = run(&mut opened, "solid.chamfer", json!({"edges": [point], "distance": 0.5, "angle": "45 deg", "body": "Block"}));
     assert!(reply["warning"].is_null(), "{reply}");
     let fresh = volume(&mut opened);
-    assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+    assert!((fresh - want).abs() <= want * 1e-9, "{fresh} vs {want}");
 }
 
 /// A radius 10 ball cut flat at z = 6, its rim (radius 8) chamfered 8 mm at 70 degrees: the chamfer
