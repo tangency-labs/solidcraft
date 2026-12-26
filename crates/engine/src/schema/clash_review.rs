@@ -131,7 +131,8 @@ impl From<State> for ClashState {
 #[serde(rename_all = "snake_case")]
 pub enum ClashChange {
     /// The overlap is at another place of one of the bodies, also round a centre that stayed, or
-    /// the bodies moved against each other, by more than 0.1 mm (`moved_mm`). The overlap or gap may be another one as well.
+    /// the bodies moved against each other, by more than 0.1 mm (`moved_mm`). The overlap or gap
+    /// may be another one as well.
     Moved,
     /// The shared volume or the gap differs by more than 1 % and by more than the check's
     /// `min_volume` or `tolerance`.

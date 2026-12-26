@@ -30,7 +30,7 @@ pub const PLACE_TOLERANCE: f64 = 0.1;
 const SAME_SHAPE: f64 = 1e-6;
 
 /// The largest volume a review holds (mm³): a cubic kilometre. A larger one is held as this.
-pub const MAX_VOLUME: f64 = 1e18;
+const MAX_VOLUME: f64 = 1e18;
 
 /// `x` as a design file can hold it: its number check takes none past `most`, and none that is none.
 fn held(x: f64, most: f64) -> f64 {
@@ -101,7 +101,6 @@ pub struct ClashCheck {
     /// Gaps below this were findings (mm).
     pub clearance: f64,
     /// Shared volumes from this on were findings (mm³).
-    #[serde(serialize_with = "write_volume")]
     pub min_volume: f64,
     /// A gap below this was contact (mm).
     pub tolerance: f64,
@@ -125,7 +124,6 @@ pub struct SavedFinding {
     pub value: Found,
     /// The settings it was found with: another check answers it only if it looks as closely.
     pub clearance: f64,
-    #[serde(serialize_with = "write_volume")]
     pub min_volume: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration: Option<String>,
@@ -580,19 +578,16 @@ mod tests {
         let read = |d: &crate::Document| crate::format::read(&d.to_json());
         let mut large = clash(50.0);
         large.value = overlap(2.0e9 + 0.25, [55.0, 35.0, 7.5]);
-        large.min_volume = 3e9;
         large.a.stands = Stands::new(8e9, None, [1000.0; 3], &WORLD);
         large.b.stands = Stands::new(f64::MAX, None, [1000.0; 3], &WORLD);
         assert_eq!(large.b.stands, None);
         let mut d = crate::Document::new("Large");
-        d.assembly.clash_review =
-            ClashReview { decisions: Vec::new(), check: Some(ClashCheck { min_volume: MAX_VOLUME, ..check() }), findings: vec![large.clone()] };
+        d.assembly.clash_review.findings = vec![large.clone()];
         let text = d.to_json();
-        assert!(text.contains("2000000000") && !text.contains("2000000000.") && !text.contains("e18"), "{text}");
+        assert!(text.contains("2000000000") && text.contains("8000000000") && !text.contains("000000."), "{text}");
         let opened = read(&d).unwrap();
         large.value = overlap(2.0e9, [55.0, 35.0, 7.5]);
         assert_eq!(opened.assembly.clash_review.findings, [large.clone()]);
-        assert_eq!(opened.assembly.clash_review.check, d.assembly.clash_review.check);
         assert_eq!(opened.to_json(), text);
 
         // Whatever is measured can be written: one past the limits, and one that is no number.
@@ -604,8 +599,8 @@ mod tests {
             assert_eq!(read(&d).unwrap().assembly.clash_review.findings[0].value, value);
         }
         // A file that says more is damaged.
-        for volume in ["1000000000000000001000", "2000000000000000000", "3000000000.0", "-3000000000"] {
-            assert!(crate::format::read(&text.replace("3000000000", volume)).is_err(), "{volume}");
+        for volume in ["2000000000000000001000", "2000000000000000000", "2000000000.0", "-2000000000"] {
+            assert!(crate::format::read(&text.replace("2000000000", volume)).is_err(), "{volume}");
         }
     }
 

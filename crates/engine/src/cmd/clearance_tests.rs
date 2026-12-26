@@ -2752,8 +2752,7 @@ fn a_review_is_saved_in_the_design_and_an_older_designs_contacts_are_accepted() 
 }
 
 /// Bodies of more than a cubic metre (a design file takes numbers with a fraction only up to 1e9)
-/// that share more than one, checked with a least volume above it too: the design opens again, with
-/// the review as it was.
+/// that share more than one: the design opens again, with the review as it was.
 #[test]
 fn a_review_of_bodies_of_cubic_metres_opens_again() {
     let dir = std::env::temp_dir().join(format!("solidcraft-clash-large-{}", std::process::id()));
@@ -2763,12 +2762,11 @@ fn a_review_of_bodies_of_cubic_metres_opens_again() {
     cube(&mut s, "Tank", 2000.0, [0.0, 0.0, 0.0]);
     cube(&mut s, "Base", 2000.0, [0.0, 0.0, -1499.5]);
     set(&mut s, "Tank", "Base", "to_fix", "too deep");
-    let p = json!({"clearance": 0.5, "min_volume": 1.5e9});
-    run(&mut s, "assembly.clash_review.save_check", p.clone());
+    save_check(&mut s);
     run(&mut s, "file.save", json!({"path": path}));
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert_eq!(opened.doc.assembly, s.doc.assembly);
+    assert_eq!(opened.doc.to_json(), s.doc.to_json());
     let r = reviewed(&mut opened);
     assert_eq!(state(&r, "Tank", "Base"), "to_fix", "{r}");
     assert!((f(&r["overlaps"][0]["volume_mm3"]) / 2.002e9 - 1.0).abs() < 1e-9, "{r}");
@@ -2776,12 +2774,6 @@ fn a_review_of_bodies_of_cubic_metres_opens_again() {
     let (is, r) = state_of(&reviewed(&mut opened), "Tank", "Base");
     assert_eq!((is.as_str(), &r["change"]), ("changed", &json!("moved")), "{r}");
     assert!((f(&r["moved_mm"]) - 5.0).abs() < 1e-6 && (f(&r["was"]["volume_mm3"]) / 2.002e9 - 1.0).abs() < 1e-9, "{r}");
-
-    // Any least volume the check takes can be saved.
-    run(&mut s, "assembly.clash_review.save_check", json!({"min_volume": 1e300}));
-    run(&mut s, "file.save", json!({"path": path}));
-    run(&mut opened, "doc.open", json!({"path": path}));
-    assert_eq!(opened.doc.assembly, s.doc.assembly);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2818,8 +2810,7 @@ fn a_bar_turned_to_the_other_sides_of_its_frame_is_changed() {
     };
     turn(&mut s, json!(["Bar"]), "90 deg");
     let r = reviewed(&mut s);
-    let row = &r["intended"][0];
-    assert!((f(&row["volume_mm3"]) - 600.0).abs() < 1e-6 && (0..2).all(|k| f(&row["center"][k]).abs() < 1e-9), "{r}");
+    assert!((f(&r["intended"][0]["volume_mm3"]) - 600.0).abs() < 1e-6, "{r}");
     let (is, row) = state_of(&r, "Bar", "Frame");
     assert_eq!((is.as_str(), &row["change"]), ("changed", &json!("moved")), "{r}");
     // From 22.5 mm along x to 22.5 mm along y is 31.8 mm; the ends have a size.

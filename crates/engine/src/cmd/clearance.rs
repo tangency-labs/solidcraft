@@ -842,11 +842,8 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     }
     // What becomes of the pairs asked for. "Clear" is said only of a pair both of whose boxes are
     // known and far enough apart, or that was measured.
-    let place: HashMap<(usize, usize), usize> = if pairs_asked.is_some_and(|a| !a.is_empty()) {
-        close.iter().enumerate().map(|(k, &(i, j))| ((i.min(j), i.max(j)), k)).collect()
-    } else {
-        HashMap::new()
-    };
+    let place: HashMap<(usize, usize), usize> =
+        if pairs_asked.is_some() { close.iter().enumerate().map(|(k, &(i, j))| ((i.min(j), i.max(j)), k)).collect() } else { HashMap::new() };
     let answer = |[a, b]: &[String; 2]| -> PairAnswer {
         let unmeasured = |why: &str| PairAnswer::Unmeasured(why.to_string());
         let (Some(&i), Some(&j)) = (solid_by_name.get(a.as_str()), solid_by_name.get(b.as_str())) else {
