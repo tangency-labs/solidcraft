@@ -4,6 +4,7 @@
 
 use cad_values::Vec3;
 use solidcraft_engine::doc::SavedSection;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{SectionPlane, SectionShow};
 
 use super::{GpuScene, SolveApp};
