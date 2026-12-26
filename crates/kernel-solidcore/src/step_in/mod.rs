@@ -130,6 +130,17 @@ struct Noted {
     times: usize,
 }
 
+/// What a shape lists that may be a body and gives none ([`Reader::note_lost`]).
+#[derive(Clone, Copy, Default)]
+struct LostItems {
+    /// Entries that lead to nothing that can be read, and the first of them that names an item.
+    missing: usize,
+    first_missing: Option<u64>,
+    /// Solids and surface models of a kind that is not read, and the first of them.
+    unread: usize,
+    first_unread: Option<(u64, &'static str)>,
+}
+
 /// A solid the walk found, converted later.
 struct Planned {
     item: u64,
@@ -471,8 +482,14 @@ struct Reader {
     /// (planned-solid indices).
     read_parts: Vec<(u64, bool, M4, Vec<usize>)>,
     /// The parts the file's values are counted against: each product the walk read with bodies of
-    /// its own, and whether one of them is a solid.
+    /// its own, and whether one of them is a solid. One that has lost all it lists ([`Self::lost`])
+    /// counts as a solid.
     shaped: HashMap<u64, bool>,
+    /// What the shapes the walk read list that may be a body and gave none, at each place: an item
+    /// the file does not hold, or a solid of a kind that is not read.
+    lost: usize,
+    /// The same for each shape once, however often the walk comes to it.
+    lost_items: HashMap<u64, LostItems>,
     /// The walk stopped at [`MAX_BODIES`]: some solids were left out without a trace in the tree.
     bodies_cut: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities as closed surface bodies (`true`)
@@ -537,6 +554,8 @@ impl Reader {
             places: HashMap::new(),
             read_parts: Vec::new(),
             shaped: HashMap::new(),
+            lost: 0,
+            lost_items: HashMap::new(),
             bodies_cut: false,
             closed_surface_models: true,
         }
@@ -1304,6 +1323,57 @@ impl Reader {
                 _ => {}
             }
         }
+        self.note_lost(rep, product);
+    }
+
+    /// Counts what shape `rep` of `product` lists that may be a body and gives none, and says so:
+    /// one warning for all that is missing and one for all of a kind that is not read, however
+    /// many there are.
+    fn note_lost(&mut self, rep: u64, product: &str) {
+        let found = match self.lost_items.get(&rep) {
+            Some(found) => *found,
+            None => {
+                let found = self.lost_items_of(rep);
+                self.lost_items.insert(rep, found);
+                found
+            }
+        };
+        self.lost = self.lost.saturating_add(found.missing).saturating_add(found.unread);
+        if found.missing > 0 {
+            let what = match self.reps.contains_key(&rep) {
+                true => format!("{} item(s) it lists are missing or can't be read", found.missing),
+                false => "it is missing or can't be read".into(),
+            };
+            let text = format!("product '{product}', shape #{rep}: not imported: {what}, so a body may be missing");
+            self.note(IssueKind::NotImported, Some(found.first_missing.unwrap_or(rep)), 0, text);
+        }
+        if let Some((item, kind)) = found.first_unread {
+            let more = if found.unread > 1 { format!(" (and {} more of shape #{rep})", found.unread - 1) } else { String::new() };
+            let text = format!("{}: not imported: a body given as {kind} can't be read yet{more}", self.label(item));
+            self.note(IssueKind::NotImported, Some(item), 0, text);
+        }
+    }
+
+    fn lost_items_of(&self, rep: u64) -> LostItems {
+        let mut found = LostItems::default();
+        let e = self.ex.get(rep);
+        let Some((items, _)) = self.reps.get(&rep) else {
+            // What is linked to a shape can be no shape itself, such as a drawing's model.
+            found.missing = usize::from(e.is_none_or(|e| representation_params(e).is_some()));
+            return found;
+        };
+        found.missing = e.map_or(0, solidcore_step::topology::unread_entries);
+        for &item in items {
+            let e = self.ex.get(item);
+            if e.is_none_or(|e| e.name() == "MAPPED_ITEM" && self.mapped_item(item).is_none()) {
+                found.missing += 1;
+                found.first_missing.get_or_insert(item);
+            } else if let Some(kind) = e.and_then(solidcore_step::topology::unread_item) {
+                found.unread += 1;
+                found.first_unread.get_or_insert((item, kind));
+            }
+        }
+        found
     }
 
     /// Bodies made, and planned ones still to convert (the most a failure can leave out).
@@ -1930,6 +2000,7 @@ impl Reader {
         self.node_items.clear();
         self.node_placed.clear();
         self.walk_owner = Some(pd);
+        let lost = self.lost;
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
@@ -1939,6 +2010,9 @@ impl Reader {
             if items().next().is_some() {
                 let solid = items().any(solidcore_step::validation::is_solid);
                 self.shaped.insert(pd, solid);
+            } else if self.lost > lost && !self.places_parts(pd) {
+                // Nothing says what the missing body was, so nor that it was no solid.
+                self.shaped.insert(pd, true);
             }
         }
         let children = self.children.get(&pd).cloned().unwrap_or_default();

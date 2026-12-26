@@ -95,7 +95,7 @@ impl Reader {
             area: area.len(),
             centre: centre.len(),
             loose_bodies: bodies().filter(|(_, p)| self.batches.get(p.batch).is_some_and(|b| b.owner.is_none())).count(),
-            missing_bodies: bodies().filter(|(i, _)| self.made.get(*i).copied().flatten().is_none()).count(),
+            missing_bodies: bodies().filter(|(i, _)| self.made.get(*i).copied().flatten().is_none()).count().saturating_add(self.lost),
         }
     }
 
@@ -235,7 +235,7 @@ impl Reader {
         (p.get(3).and_then(Param::as_ref_id), p.get(4).and_then(Param::as_ref_id))
     }
 
-    fn places_parts(&self, pd: u64) -> bool {
+    pub(super) fn places_parts(&self, pd: u64) -> bool {
         self.children.get(&pd).is_some_and(|c| !c.is_empty())
     }
 

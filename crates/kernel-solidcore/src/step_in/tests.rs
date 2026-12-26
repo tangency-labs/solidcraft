@@ -12532,6 +12532,45 @@ fn the_report_counts_the_parts_a_file_states_each_value_for() {
     assert_eq!(parts(&listed("#940", "#940=MANIFOLD_SOLID_BREP('',#941);\n")), StatedParts { missing_bodies: 2, ..whole });
 }
 
+/// What a part's shape lists and the file does not hold, or holds as a solid of a kind that is not
+/// read, may be a body: a warning says so, and it counts as missing at both places of the part
+/// (#40826). An entry that is left out, and what is linked to a shape without being one, is none.
+#[test]
+fn what_a_shape_lists_and_gives_no_body_is_missing() {
+    let read = |list: &str, entities: &str| {
+        let text = stating(&two_instance_assembly().replace("(#101,#65)", &format!("(#101,#65{list})")), entities);
+        let import = step_import(&text).unwrap();
+        assert_eq!(import.bodies.len(), 2, "the block at its two places");
+        let lost = import.report.issues.iter().filter(|i| i.kind == IssueKind::NotImported).map(|i| i.detail.clone()).collect::<Vec<_>>();
+        (import.report.stated.unwrap().parts, lost)
+    };
+    let whole = StatedParts { all: 1, with_solids: 1, ..StatedParts::default() };
+    let link = |to: u64| format!("#950=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#{to});\n");
+    for (list, entities) in [("", ""), (",$,*", ""), ("", &*(link(951) + "#951=DRAUGHTING_MODEL('',(),#20);\n"))] {
+        assert_eq!(read(list, entities), (whole, Vec::new()), "{list} {entities}");
+    }
+    let listed = |n: usize| {
+        format!("product 'Block', shape #60: not imported: {n} item(s) it lists are missing or can't be read, so a body may be missing (×2)")
+    };
+    let shape = "product 'Block', shape #951: not imported: it is missing or can't be read, so a body may be missing (×2)";
+    let rod = |more: &str| format!("solid 'Rod': not imported: a body given as CSG_SOLID can't be read yet{more} (×2)");
+    let csg = |id: u64, name: &str| format!("#{id}=CSG_SOLID('{name}',#999);\n");
+    for (list, entities, missing, warning) in [
+        (",#940", "", 2, listed(1)),
+        (",#940,5.,(#101)", "", 6, listed(3)),
+        (",#940", "#940=MAPPED_ITEM('',#941,#65);\n", 2, listed(1)),
+        ("", &*link(951), 2, shape.to_owned()),
+        ("", &*(link(951) + "#951=ADVANCED_BREP_SHAPE_REPRESENTATION('',$,#20);\n"), 2, shape.to_owned()),
+        (",#940", &*csg(940, "Rod"), 2, rod("")),
+        (",#940,#941,#942", &*(csg(940, "Rod") + &csg(941, "Bar") + &csg(942, "Pin")), 6, rod(" (and 2 more of shape #60)")),
+        (",#940", "#940=(GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM('Rod')SOLID_MODEL()SOLID_REPLICA(#101,$));\n", 2, String::new()),
+    ] {
+        let (parts, lost) = read(list, entities);
+        assert_eq!(parts, StatedParts { missing_bodies: missing, ..whole }, "{list} {entities}");
+        assert!(lost.len() == 1 && (warning.is_empty() || lost[0] == warning), "{lost:?}");
+    }
+}
+
 /// An import kept for the next time has its rows, and a report saved before there were any reads as
 /// one that has none.
 #[test]
