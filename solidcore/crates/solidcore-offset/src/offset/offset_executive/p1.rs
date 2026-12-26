@@ -130,7 +130,7 @@ use crate::nurbs::knots::Side;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
-use crate::surface::offset_surface::OffsetSurface;
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -6428,6 +6428,17 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 /// `carries_round`). It reads nothing but its arguments, so a worker making a mate's
 /// intersection ahead makes the same one.
 ///
+/// The offset of a blend with no offset definition of its own (a support that is no plane,
+/// cylinder or the like, a radius law, a smooth section) is an offset surface over the blend. It
+/// is carried on by the blend's definition where that reaches the whole margin, else all of it is
+/// the offset of the net carried on straight from its sides, never the net's own polynomials past
+/// them. A net is what the face ends as in any case
+/// ([`OffsetExecutive::replace_implicit_offsets`]): a margin the definition does not reach was
+/// refused, though the net goes any distance (#37088). How far the definition reaches is known
+/// only by solving and certifying its stations there, which is the extension itself: its refusal
+/// is the answer. The net is not taken always: some shells the definition carries fail the body
+/// check on it.
+///
 /// # Errors
 ///
 /// Those of the extension.
@@ -6449,7 +6460,41 @@ pub(super) fn extension_of(
         }
         _ => base,
     };
-    super::reach::carried_on_by_margin(kernel, base, margin, round)
+    let made = super::reach::carried_on_by_margin(kernel, base, margin, round);
+    if matches!(
+        made,
+        Err(SolidError::ExtendRefused { .. } | SolidError::Unsupported { .. })
+    ) {
+        if let Some(net) = offset_of_blend_net(kernel, base)? {
+            return super::reach::carried_on_by_margin(kernel, &net, margin, round);
+        }
+    }
+    made
+}
+
+/// `surface`, an offset of a procedural blend, as the same offset of the blend's net, over the
+/// same parameters; `None` for any other surface.
+///
+/// # Errors
+///
+/// Those of [`OffsetSurface::new`].
+fn offset_of_blend_net(kernel: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+    let SurfaceKind::OffsetSurface(outer) = surface.kind() else {
+        return Ok(None);
+    };
+    // an offset of an offset lies at the sum of their distances
+    let mut distance = outer.offset_distance();
+    let mut base = outer.base_surface();
+    while let SurfaceKind::OffsetSurface(inner) = base.kind() {
+        distance += inner.offset_distance();
+        base = inner.base_surface();
+    }
+    let SurfaceKind::ProceduralBlend(pb) = base.kind() else {
+        return Ok(None);
+    };
+    let net = Surface::from(pb.net.clone());
+    let offset = OffsetSurface::new(kernel, distance, net, true, SS_UNKNOWN)?;
+    Ok(Some(Surface::from(offset)))
 }
 
 #[cfg(test)]
@@ -7367,6 +7412,61 @@ mod tests {
         let end = |u: f64| made.evaluate_point(&kernel, Vec2::new(u, mid)).unwrap().x;
         assert!(end(grown.max().x) >= 25.0 - 1e-6, "{}", end(grown.max().x));
         assert!(end(grown.min().x) <= -15.0 + 1e-6, "{}", end(grown.min().x));
+    }
+
+    /// The same round, a quarter of the cylinder of radius 2 about the line y = z = 2, moved by
+    /// 0.25 as an offset surface over its definition, as a round on a swept wall is (#37088). Its
+    /// margin of 15 is refused by the definition too, and is the offset of the net: at radius
+    /// 2 - 0.25 or 2 + 0.25 all the way from x = -15 to 25. So is the offset made in two steps.
+    #[test]
+    fn an_offset_rounds_margin_is_its_nets_past_its_supports() {
+        let (kernel, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(pb);
+        let margin = 15.0;
+        let offset = |d: f64, base: Surface| {
+            Surface::from(OffsetSurface::new(&kernel, d, base, true, SS_UNKNOWN).unwrap())
+        };
+        let once = offset(0.25, round.clone());
+        let twice = offset(0.15, offset(0.1, round));
+        for (key, moved) in [(7, once), (8, twice)] {
+            assert!(moved
+                .extended_sides_keeping_parameters(
+                    &kernel,
+                    &BoxSide::ALL,
+                    Continuity::Ruled,
+                    margin
+                )
+                .is_err());
+            let mut executive = executive();
+            let made = executive
+                .get_create_extended_surface(&kernel, key, &moved, margin)
+                .unwrap()
+                .clone();
+            let face = moved.natural_uv_domain_with_nurb(&kernel).unwrap();
+            let grown = made.natural_uv_domain_with_nurb(&kernel).unwrap();
+            let at = |u: f64, v: f64| made.evaluate_point(&kernel, Vec2::new(u, v)).unwrap();
+            for i in 0..=8 {
+                for j in 0..=4 {
+                    let u = grown.evaluate(f64::from(i) / 8.0, 0.5).x;
+                    let v = face.evaluate(0.5, f64::from(j) / 4.0).y;
+                    let p = at(u, v);
+                    let (y, z) = (p.y - 2.0, p.z - 2.0);
+                    let off = ((y * y + z * z).sqrt() - 2.0).abs();
+                    assert!((off - 0.25).abs() <= 1e-6, "{key} ({u}, {v}): {p:?}");
+                }
+            }
+            let mid = 0.5 * (face.min().y + face.max().y);
+            let (low, high) = (at(grown.min().x, mid).x, at(grown.max().x, mid).x);
+            assert!(
+                low <= -15.0 + 1e-6 && high >= 25.0 - 1e-6,
+                "{key}: {low} {high}"
+            );
+            for i in 0..=4 {
+                let uv = face.evaluate(f64::from(i) / 4.0, 0.25);
+                let there = moved.evaluate_point(&kernel, uv).unwrap();
+                assert!(at(uv.x, uv.y).distance(there) <= 1e-6, "{key} {uv:?}");
+            }
+        }
     }
 
     #[test]

@@ -2067,6 +2067,30 @@ fn the_steps_after_a_whole_tunnel_round_build() {
     assert!((volume(&mut s) - 4.105_62).abs() < 1e-4, "shell: {}", volume(&mut s));
 }
 
+/// The shell above with other walls and rounds: past the wall's end the round's surface runs on
+/// off the tunnel's swept arch, and the shell was refused there. The volumes are those of the
+/// same body read from STEP and shelled, where a round is a plain surface; on their meshes
+/// (chord 0.001) every inner point is the wall from the outside within 0.001.
+#[test]
+fn a_shell_after_a_whole_tunnel_round_builds_at_every_wall() {
+    for (radius, walls) in
+        [("0.3", [("0.05", 2.122_535), ("0.15", 5.953_104), ("0.2", 7.668_941)].as_slice()), ("0.2", [("0.1", 4.075_631)].as_slice())]
+    {
+        let (mut s, _) = opened_as_saved("reduced-tunnel-round-shell-wall-0.69.0.sc");
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": "3.675"}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Shell1", "suppressed": true}));
+        run(&mut s, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": radius}}));
+        run(&mut s, "timeline.suppress", json!({"feature": "Shell1", "suppressed": false}));
+        for &(wall, want) in walls {
+            run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": wall}}));
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(failed.is_empty(), "round {radius}, wall {wall}: {failed:?}");
+            let v = volume(&mut s);
+            assert!((v - want).abs() < 1e-4, "round {radius}, wall {wall}: {v} vs {want}");
+        }
+    }
+}
+
 /// `reduced-round-over-{bore,blind-bore}-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 20 x 20
 /// block with a bore of radius 1 along it, `p` in from both faces of an edge asked for 9: 7.828 fits
 /// over the bore at 3, all 9 at 6. The bore touches neither face beside the edge in the blind one,
