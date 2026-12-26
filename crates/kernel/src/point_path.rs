@@ -1061,13 +1061,17 @@ mod past_face_tests {
         assert!(projection_hidden(&bx, top, &under, whole, Vec3::Z, 1e-3).unwrap());
     }
 
-    /// A curved face's continuation is refused by name.
+    /// A curved face's continuation past its edge is refused by name (PF9937): the line on the wall of
+    /// a 10 mm high cylinder runs from z = 5 to 15. One that passes no edge has nothing to continue,
+    /// and is whole.
     #[test]
     fn a_curved_face_is_not_continued() {
         let can = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
-        let line = [Seg2::Line { a: Vec2::new(-2.0, 5.0), b: Vec2::new(2.0, 5.0) }];
         let from = Plane::new(Vec3::new(0.0, -20.0, 0.0), Vec3::X, Vec3::Z).unwrap();
-        let e = project_past_face(&can, Vec3::new(0.0, -5.0, 5.0), &from, &line, Vec3::Y).unwrap_err().to_string();
+        let on = |a: Vec2, b: Vec2| project_past_face(&can, Vec3::new(0.0, -5.0, 5.0), &from, &[Seg2::Line { a, b }], Vec3::Y);
+        let e = on(Vec2::new(0.0, 5.0), Vec2::new(0.0, 15.0)).unwrap_err().to_string();
         assert!(e.contains("not flat"), "{e}");
+        let round = on(Vec2::new(-2.0, 5.0), Vec2::new(2.0, 5.0)).unwrap();
+        assert!(!round.is_empty() && round.iter().all(|p| p.whole.is_some() && !p.cut), "{round:?}");
     }
 }

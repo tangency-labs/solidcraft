@@ -325,7 +325,8 @@ pub fn with_cx<T>(f: impl FnOnce(&mut scx_brep::op::Cx<'_>) -> T) -> T {
     let settings = scx_brep::op::Settings::new().with_budget(limit).with_proofs(proofs());
     let mut scratch = scx_brep::op::Scratch::new();
     let out = f(&mut scx_brep::op::Cx::new(&doc, &settings, &mut scratch, &stop, &scx_brep::op::NoTrace));
-    account(scratch.charged(), limit);
+    // A step that ran out of the work and failed charges nothing: the scratch counts it.
+    account(if scratch.overruns() > 0 { limit } else { scratch.charged() }, limit);
     out
 }
 

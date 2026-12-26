@@ -928,6 +928,24 @@ mod tests {
         doc
     }
 
+    /// A chamfer of the edge of [`refused_join`]'s block farthest from its slit, which it leaves: the
+    /// kernel's check refuses what it makes.
+    fn slit_chamfer() -> crate::FeatureKind {
+        crate::FeatureKind::Chamfer {
+            edges: vec![crate::Position(solidcraft_values::Vec3::new(10.0, 10.0, 5.0))],
+            distance: "2".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: false,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            one_plane: false,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
+        }
+    }
+
     /// What an evaluation leaves to compare by: each feature's id, error and warning, and the
     /// bodies after the last one with their volumes. An import's warning is left out: its own
     /// check of the parts runs on after the import shows and joins the warning when settled,
@@ -987,26 +1005,27 @@ mod tests {
     /// beside it and counts as a running check, and the evaluation that takes its outcome builds
     /// nothing. It ends as the evaluation that waited. An edit made meanwhile stops the second try.
     ///
-    /// Test change (r45, scx PF4969): the box is over a corner of the 10 mm slit block (`refused_join`),
-    /// not at (15, 25, 5), which is clear of it.
+    /// Test change (r45, scx PF4969): the cut is a 2 mm chamfer of the upright edge at (10, 10) of the
+    /// 10 mm slit block (`refused_join`). It leaves the slit, which the check refuses. A box cut
+    /// does not: scx's Boolean leaves the slit out, and the result is sound.
     #[test]
     fn a_windows_second_try_of_a_refused_cut_is_made_beside_it() {
         use super::super::Model;
         kernel::rigor::following_designs(|| {
             let mut doc = refused_join();
             doc.certify_geometry = false;
-            let kind = |operation| crate::FeatureKind::Box {
-                corner: crate::point_expr(solidcraft_values::Vec3::new(5.0, 5.0, 5.0)),
+            doc.add_feature(slit_chamfer(), Some("Cut")).unwrap();
+            // A feature after it: its evaluation goes on whether or not the check has refused.
+            let beside = crate::FeatureKind::Box {
+                corner: crate::point_expr(solidcraft_values::Vec3::new(50.0, 5.0, 5.0)),
                 length: "10".into(),
                 width: "10".into(),
                 height: "10".into(),
-                operation,
+                operation: crate::Operation::NewBody,
                 centred: false,
                 turn: None,
             };
-            doc.add_feature(kind(crate::Operation::Cut), Some("Cut")).unwrap();
-            // A feature after it: its evaluation goes on whether or not the check has refused.
-            doc.add_feature(kind(crate::Operation::NewBody), Some("Beside")).unwrap();
+            doc.add_feature(beside, Some("Beside")).unwrap();
             let doc = Arc::new(doc);
             let mut waited = Model::new();
             waited.evaluate(&doc);
@@ -1050,28 +1069,16 @@ mod tests {
     /// A fast refusal must rebuild the cut exactly once at certified rigor. The
     /// rejected boolean must not satisfy that retry from the target's recipe cache.
     ///
-    /// Test change (r45, scx PF4969): the box is over a corner of the 10 mm slit block (`refused_join`),
-    /// not at (15, 25, 5), which is clear of it.
+    /// Test change (r45, scx PF4969): the cut is a 2 mm chamfer of the upright edge at (10, 10) of the
+    /// 10 mm slit block (`refused_join`). It leaves the slit, which the check refuses. A box cut
+    /// does not: scx's Boolean leaves the slit out, and the result is sound.
     #[test]
     fn a_refused_cut_retries_once_and_still_refuses_the_bad_block() {
         use super::super::Model;
         kernel::rigor::following_designs(|| {
             let mut doc = refused_join();
             doc.certify_geometry = false;
-            let cut = doc
-                .add_feature(
-                    crate::FeatureKind::Box {
-                        corner: crate::point_expr(solidcraft_values::Vec3::new(5.0, 5.0, 5.0)),
-                        length: "10".into(),
-                        width: "10".into(),
-                        height: "10".into(),
-                        operation: crate::Operation::Cut,
-                        centred: false,
-                        turn: None,
-                    },
-                    Some("Cut"),
-                )
-                .unwrap();
+            let cut = doc.add_feature(slit_chamfer(), Some("Cut")).unwrap();
             let mut reference = None;
             for (certified, background) in [(true, false), (false, false), (false, true)] {
                 doc.certify_geometry = certified;

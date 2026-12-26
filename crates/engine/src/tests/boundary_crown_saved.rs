@@ -100,6 +100,9 @@ fn a_crowned_narrow_loop_saved_by_0_70_0_is_kept_as_saved() {
 /// build's shape with the plate's face first; rebuilt, the dome's comes first. The plate holds the
 /// dome's edges, so it was taken for the flat side the dome had been, though the dome lies over its
 /// hole. The shape is the same, so nothing is said and nothing is added to the timeline.
+///
+/// Test change (r45): scx keeps the order the faces were saved in. Which comes first is no part of the
+/// shape, so the rebuild is asked for one flat face and one dome, in any order.
 #[test]
 fn a_dome_in_a_plate_with_its_faces_in_another_order_opens_with_no_message() {
     for name in ["boundary-crown-in-plate-faces-reordered.sc", "boundary-crown-in-plate-faces-reordered-loose.sc"] {
@@ -109,7 +112,9 @@ fn a_dome_in_a_plate_with_its_faces_in_another_order_opens_with_no_message() {
         let shown = area(&mut s);
         let said = s.settle_recheck(true);
         assert!(said.is_empty(), "{name}: {said:?}");
-        assert_eq!(first(&mut s), "spline", "{name}: rebuilt, in another order");
+        let kinds =
+            [0, 1].map(|face| run(&mut s, "inspect.face_kernel_info", json!({"body": "B", "face": face}))["kind"].as_str().unwrap().to_owned());
+        assert!(kinds.contains(&"plane".to_owned()) && kinds.contains(&"spline".to_owned()), "{name}: rebuilt: {kinds:?}");
         let rebuilt = area(&mut s);
         assert!((rebuilt - shown).abs() < 1e-6 * shown, "{name}: {shown} saved, {rebuilt} rebuilt");
         assert_eq!(s.doc.features.len(), 5, "{name}");

@@ -21,6 +21,9 @@ fn measured(s: &mut Session, what: &str) -> (f64, u64) {
 /// from the origin (#38458). The curve they part along now ends otherwise on that circle, and only
 /// the last digits of the body change: opened, it is as it was saved with nothing said, and so it
 /// is when the steps run again.
+///
+/// Test change (r45, behaviour decision 97): the end of that curve has moved by more than the comparison allows. So the
+/// saved body is kept and that is said, and Undo shows the rebuild. Both have the same volume.
 #[test]
 fn two_pipes_0_70_0_saved_parting_from_one_circle_far_out_open_the_same() {
     let mut s = opened("pipes-parting-from-a-circle-far-out-0.70.0.sc");
@@ -28,7 +31,10 @@ fn two_pipes_0_70_0_saved_parting_from_one_circle_far_out_open_the_same() {
     let shown = measured(&mut s, "volume_mm3");
     assert!(same(shown), "shown as 0.70.0 saved it: {shown:?}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
+    assert!(said.contains("Bend came out differently") && said.contains("its edge through"), "{said}");
+    let kept = measured(&mut s, "volume_mm3");
+    assert!(same(kept), "kept as saved: {kept:?}");
+    run(&mut s, "edit.undo", json!({}));
     run(&mut s, "timeline.compute_all", json!({}));
     let now = measured(&mut s, "volume_mm3");
     assert!(same(now), "the rebuild: {now:?}");

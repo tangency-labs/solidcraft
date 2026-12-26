@@ -47,6 +47,13 @@ pub(crate) fn healed(body: &Body) -> Result<Body> {
     Ok(healed.with_face_sources(sources).inherit_regularization_protection(body))
 }
 
+/// `body` with the faces of one surface as one face and the edges of one curve as one edge, as the
+/// local modifiers take it (faces split on purpose stay apart): what two builds of one shape are
+/// told by, wherever each kernel put its seams.
+pub fn one_face_per_surface(body: &Body) -> Result<Body> {
+    healed(body)
+}
+
 #[cfg(test)]
 #[path = "boolean_history_tests.rs"]
 pub(crate) mod tests;

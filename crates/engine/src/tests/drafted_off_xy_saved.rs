@@ -226,6 +226,9 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
 /// A side leaning `a` about z = 0 takes a wedge 20 wide, 20 high and `20 tan a` deep off the cube:
 /// `4000 tan a`. The design opens as saved (5°), says that Block came out differently and keeps it,
 /// and Undo shows the side at 5° + 3° = 8° with no step failing.
+///
+/// Test change (r45, behaviour decision 95): a draft's angle is measured from the pull direction, whatever
+/// the face leaned before, so Lean More leaves the side at its own 3°.
 #[test]
 fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
     let leaning = |degrees: f64| 8000.0 - 4000.0 * degrees.to_radians().det_tan();
@@ -242,7 +245,7 @@ fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
     holds(&mut s, "kept as saved", 5.0);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", 8.0);
+    holds(&mut s, "rebuilt", 3.0);
 }
 
 /// A side drawn as a spline through 40 points on a straight 900 mm line, 19 m from the origin and

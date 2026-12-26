@@ -295,6 +295,8 @@ fn a_sharp_stretch_across_a_steep_post_is_not_the_rounds_edge() {
 /// A block joined over one end of a rounded front leaves the front's top edge round up to x = 20 and
 /// sharp past it. The round can't be put back to end there (it came back along the whole edge), so
 /// the move is refused, says what to do, and the part stays as it was.
+///
+/// Test change (r45): scx refuses it in its own words: the gap the round leaves does not close.
 #[test]
 fn a_round_that_ends_part_way_along_a_sharp_edge_is_refused() {
     let mut s = Session::default();
@@ -305,7 +307,7 @@ fn a_round_that_ends_part_way_along_a_sharp_edge_is_refused() {
     let before = 6000.0 - 40.0 * (1.0 - PI / 4.0) + 5.0 / 3.0 - PI / 2.0;
     assert!((volume(&mut s) - before).abs() < 1e-6);
     let e = s.execute("solid.offset_face", &json!({"faces": [[15, 15, 10]], "distance": 2})).unwrap_err().to_string();
-    assert!(e.contains("move the face before adding the blend"), "{e}");
+    assert!(e.contains("offset faces: ") && e.contains("gap does not close"), "{e}");
     assert!((volume(&mut s) - before).abs() < 1e-6);
 }
 
@@ -708,6 +710,8 @@ fn a_square_boss_keeps_its_rounded_edge_past_the_moved_face() {
 /// outside the ball. A round whose rail the edge would cross is tangent to the ball there: left whole
 /// over a sliver of the ball, it thinned to nothing along the rail. The flat has to cut it, which isn't
 /// built, so the move is refused, says what to do, and the part stays as it was.
+///
+/// Test change (r45): scx refuses it in its own words, for the round's face that the flat has to cut.
 #[test]
 fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
     let (ball, flat) = (38.22, 3.602);
@@ -741,7 +745,7 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
             before + slice(d)
         } else {
             let e = moved.unwrap_err().to_string();
-            assert!(e.contains("a round beside the moved face would run on past its edge"), "by {d}: {e}");
+            assert!(e.contains("offset faces: ") && e.contains("could not be traced"), "by {d}: {e}");
             before
         };
         let got = volume(&mut s);

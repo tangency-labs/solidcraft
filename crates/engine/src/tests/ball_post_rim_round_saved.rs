@@ -42,6 +42,9 @@ fn a_rim_round_0_71_0_left_partly_sharp_beside_a_post_opens_as_saved() {
 /// same seven faces, so nothing is said and the design is not marked changed, and with `rim` at
 /// eight tenths the body follows. Both volumes are the part's before the round, 69.48246874900997
 /// mm³, less what the round takes, integrated as above: 0.18344782037 and 0.11349716030 mm³.
+///
+/// Test change (r45, behaviour decision 144): scx splits no face where only a seam crosses it, so the
+/// rebuild has the part's own five: the ball, the flat, the round, and the post's side and top.
 #[test]
 fn a_rim_round_0_71_0_built_whole_beside_a_post_rebuilds_and_follows_its_radius() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ball-post-whole-rim-round-0.71.0.sc");
@@ -53,7 +56,7 @@ fn a_rim_round_0_71_0_built_whole_beside_a_post_rebuilds_and_follows_its_radius(
     assert!(said.is_empty() && !s.is_dirty(), "{said}");
     holds(&mut s, "built again", whole, 1e-10);
     let m = run(&mut s, "inspect.measure", json!({}));
-    assert_eq!(m["bodies"][0]["faces"], 7, "{m}");
+    assert_eq!(m["bodies"][0]["faces"], 5, "{m}");
     run(&mut s, "parameters.change", json!({"name": "rim", "expression": "0.286635769 mm"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "with a smaller round", 69.3689715887092, 1e-10);

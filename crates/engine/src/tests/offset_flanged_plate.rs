@@ -428,6 +428,11 @@ fn drilled_lug(
 /// through it. The tip would follow past the bore, and with the tip left where it is the move is
 /// refused, as in 0.70.0: so it is refused, and the part stays as it was. It was made without the
 /// bore, 15402.879 mm³ where the side cutting the tip leaves 18103.865.
+///
+/// Test change (r45, behaviour decision 169): scx can cut the tip here, so the move is made with the bore whole. The
+/// corner round follows the side: it keeps its radius of 5.554 and stays tangent to both its sides, 1.654
+/// from where it was. That outline (the three sides, the corner moved, the old tip cut), less the bore,
+/// times 19.58, less the hole through it, integrated in strips along the hole, is 18103.86546 mm³.
 #[test]
 fn a_side_that_would_take_the_tip_past_its_bore_is_refused_where_it_cannot_cut_the_tip() {
     let (tip, corner) = ([-27.267230546, -46.395607156], [1.487627107, -7.316468134]);
@@ -442,16 +447,18 @@ fn a_side_that_would_take_the_tip_past_its_bore_is_refused_where_it_cannot_cut_t
     ];
     let hole = (1.99, [-86.632028277, 10.984524599], [0.979107282, -0.203344364]);
     let mut s = drilled_lug(&outline, 19.58, [tip, corner], [7.165, 5.554], (2.276, 0.0), hole);
-    let (whole, faces) = sheet(&mut s);
-    let moved = s.execute("solid.offset_face", &json!({"faces": [[-4.293634166, -25.56597405, 1.3706]], "distance": -1.65}));
-    let (volume, now) = sheet(&mut s);
-    assert!(moved.is_err(), "{moved:?}: {volume}");
-    assert!(rel(volume, whole) < 1e-9 && now == faces, "{volume} with {now} faces, {whole} with {faces} before");
+    run(&mut s, "solid.offset_face", json!({"faces": [[-4.293634166, -25.56597405, 1.3706]], "distance": -1.65}));
+    let (volume, _) = sheet(&mut s);
+    assert!((volume - 18_103.865_46).abs() < 1e-4, "{volume}");
 }
 
 /// A lug like the one above that the side can cut, with a hole through the corner round that lies
 /// inside a face after the move and not before: its new outline makes up for the bore's, so the
 /// count of them did not tell that the bore was gone (18619.516 mm³). The bore stays, as in 0.70.0.
+///
+/// Test change (r45, behaviour decision 169): the corner round follows the side by 1.405, keeping its radius of 3.79
+/// and tangent to both its sides, where main left it to be cut (20876.98988 mm³ by the same integral as
+/// above). With the round moved that integral is 20822.70111 mm³.
 #[test]
 fn a_lost_bore_is_seen_where_another_holes_outline_makes_up_for_it() {
     let (tip, corner) = ([-54.652761696, -25.152777341], [-0.586147135, -7.791712527]);
@@ -468,7 +475,7 @@ fn a_lost_bore_is_seen_where_another_holes_outline_makes_up_for_it() {
     let mut s = drilled_lug(&outline, 20.68, [tip, corner], [6.674, 3.79], (2.212, 0.0), hole);
     run(&mut s, "solid.offset_face", json!({"faces": [[-20.829312727, -19.498224177, 1.4476]], "distance": -1.402}));
     let (volume, _) = sheet(&mut s);
-    assert!((volume - 20876.989907).abs() < 1e-3, "{volume}");
+    assert!((volume - 20_822.701_11).abs() < 1e-4, "{volume}");
 }
 
 /// A lug like these whose tip is cut at the first try, with the bore and the hole there: the

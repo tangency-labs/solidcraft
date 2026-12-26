@@ -94,13 +94,21 @@ fn deleting_one_of_two_rounds_that_meet_leaves_a_body_a_hole_cuts() {
 /// `delete-face-round-beside-a-round-0.70.0.sc`, saved by SolidCraft 0.70.0 from the design
 /// above, where that edge stopped 0.001 down from the wall's corner. Opened, the rebuild says
 /// the body came out differently and keeps the saved one, and Undo shows the closed one.
+///
+/// Test change (r45, behaviour decision 97): the faces match within what the saved body states and the volumes
+/// do not, so the message says that the rebuild could not be verified, with both volumes.
 #[test]
 fn a_round_deleted_beside_a_round_by_0_70_0_rebuilds_closed() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-round-beside-a-round-0.70.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    assert!(
+        said.contains("Kept M Saved Model")
+            && said.contains("could not be verified against the saved body")
+            && said.contains("Undo shows the rebuild"),
+        "{said}"
+    );
     run(&mut s, "edit.undo", json!({}));
     assert!((volume(&mut s) - rib_volume()).abs() < 1e-3, "{} vs {}", volume(&mut s), rib_volume());
     drill_the_rib(&mut s);

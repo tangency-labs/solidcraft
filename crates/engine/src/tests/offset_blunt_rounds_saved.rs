@@ -115,6 +115,8 @@ fn a_prism_with_large_rounds_offset_by_0_69_0_takes_another_height() {
 /// The plate's section is `120 x 10.1466 + (10.1466 + 6.0341) 3.5278 + 2 x 6.0341 x 1.7892`,
 /// 10 faces with no shell. The design opens as saved, the rebuild says it came out differently
 /// and keeps it, and Undo shows the plate with the Shell refused.
+///
+/// Test change (r45): scx refuses with the wall at which the flat closes, 0.963, the limit given above.
 #[test]
 fn a_shell_beside_a_short_flat_saved_by_0_70_0_is_kept_and_refused_on_undo() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-beside-opening-0.70.0.sc");
@@ -129,7 +131,7 @@ fn a_shell_beside_a_short_flat_saved_by_0_70_0_is_kept_and_refused_on_undo() {
     assert!(rel(kept, saved) < 1e-9 && faces == 19, "kept as saved: {kept}, {faces} faces");
     run(&mut s, "edit.undo", json!({}));
     let refused = s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>().join(" ");
-    assert!(refused.contains("closes to nothing"), "{refused}");
+    assert!(refused.contains("a face between its two neighbours closes") && refused.contains("at most 0.963"), "{refused}");
     let (volume, faces) = prism(&mut s);
     assert!(rel(volume, plate) < 1e-9 && faces == 10, "rebuilt: {volume}, {faces} faces");
 }

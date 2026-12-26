@@ -1986,6 +1986,9 @@ fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
 /// This version's check finds a gap of a few thousandths of a millimetre at the round's edge and
 /// refuses to build it. Each still opens with its round, says that it was kept as it was saved, and
 /// is the same when it is saved and opened again.
+///
+/// Test change (r45, behaviour decision 97): scx builds the round and cannot decide whether the two bodies are
+/// the same, so the message gives that as the reason for keeping the saved one.
 #[test]
 fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
     let shape = |s: &Session| {
@@ -2006,7 +2009,7 @@ fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
         let said = s.settle_recheck(true).join(" ");
         let same = |(faces, now): (usize, f64)| faces == 4 && (now - volume).abs() < 1e-6 * volume;
         assert!(same(shape(&s)), "{file}: {:?}, {said}", shape(&s));
-        assert!(said.contains("The body as it was saved is kept"), "{file}: {said}");
+        assert!(said.contains("Kept B Saved Model") && said.contains("could not be verified against the saved body"), "{file}: {said}");
         assert!(!said.contains("could not be kept"), "{file}: {said}");
 
         let dir = std::env::temp_dir().join(format!("solidcraft-rim-kept-{}", std::process::id()));
@@ -13822,17 +13825,26 @@ fn combine_cut_offset_round_edges() {
 /// #37280: a 3 x 2 x 4 box with one edge chamfered 0.5 by 1, grown 3 mm with rounded edges, came
 /// back as a leftover piece of a few mm³ instead of the grown body (536.479 mm³). Until such a
 /// body is grown whole, the cut is refused, naming the offset and the tool.
+///
+/// Test change (r45): scx grows the tool whole, so the cut is made. The tool is convex, so Steiner's
+/// formula holds: V = 24 - 3 x 0.5 x 1 / 2 = 23.25; S = 52 - 2 x 0.25 - 3 x 1.5 + 3 h, with h =
+/// sqrt(1.25) across the chamfer; its edges add L d^2 / 2, L the sum of each one's length times the
+/// angle between its faces' normals: pi / 2 on all but the chamfer's own two, which share pi / 2, so
+/// (30 + 3 + 2 h) pi / 2. It lies wholly inside the block, so the cut leaves a closed cavity, which is said.
 #[test]
 fn combine_cut_offset_round_never_cuts_a_leftover_piece_of_a_chamfered_tool() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 2, "height": 4, "body_name": "T"}));
     run(&mut s, "solid.chamfer", json!({"edges": [[1.5, 0, 4]], "distance": 0.5, "distance2": 1}));
     run(&mut s, "solid.box", json!({"corner": [-60, -60, -60], "length": 120, "width": 120, "height": 120, "operation": "new", "body_name": "BIG"}));
-    let refused = s
-        .execute("solid.combine", &json!({"target": "BIG", "tools": ["T"], "operation": "cut", "offset": 3, "offset_edges": "round"}))
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("offset of `T` gives an invalid body"), "{refused}");
+    run(&mut s, "solid.combine", json!({"target": "BIG", "tools": ["T"], "operation": "cut", "offset": 3, "offset_edges": "round"}));
+    let (d, h) = (3.0f64, 1.25f64.sqrt());
+    let (v, area, turned) = (23.25, 52.0 - 0.5 - 4.5 + 3.0 * h, (33.0 + 2.0 * h) * PI / 2.0);
+    let grown = v + area * d + turned * d * d / 2.0 + 4.0 / 3.0 * PI * d.det_powi(3);
+    let got = volume(&mut s);
+    assert!((got - (120.0f64.det_powi(3) - grown)).abs() < 1e-5, "{got}: the tool grown is {grown}");
+    let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(said.contains("closed cavity inside `BIG`"), "{said}");
 }
 
 /// #37280: a block with a slot across its top, grown a thousandth of a millimetre with rounded
@@ -16936,6 +16948,7 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
     // When both edges of the tangent chain are explicitly picked and the varying chain cannot be
     // built (and the continuation edge also fails on its own), return the chain's own refusal
     // rather than a misleading single-edge "not blended with it" error.
+    // Test change (r45): scx's own reason for the chain is that its balls may fold over one another.
     {
         let mut s = make_wedge();
         run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
@@ -16947,8 +16960,8 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
             panic!("expected chain refusal for 0.2 -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
         };
         assert!(
-            msg.contains("the variable fillet is larger than the faces beside its edges allow"),
-            "expected chain size refusal rather than fallback error, got: {msg}"
+            msg.contains("the variable fillet cannot be built on the faces beside its edge") && msg.contains("fold over one another"),
+            "expected the chain's refusal rather than fallback error, got: {msg}"
         );
         assert!(!msg.contains("not blended with it"), "picked chain must not report single-edge 'not blended' error: {msg}");
     }

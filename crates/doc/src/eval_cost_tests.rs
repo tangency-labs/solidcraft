@@ -6142,6 +6142,15 @@ fn plate_cut_by(tool_kinds: Vec<FeatureKind>, limit: Option<usize>) -> (f64, usi
 /// [`plate_cut_by`] with tools `make` adds to the design (it may add a sketch first), each a
 /// feature making its own body.
 fn plate_cut_by_made(make: impl FnOnce(&mut Document) -> Vec<FeatureKind>, limit: Option<usize>) -> (f64, usize, Vec<String>, usize) {
+    plate_cut_saying(make, limit, None)
+}
+
+/// [`plate_cut_by_made`] whose cut says what begins with `said`, or nothing.
+fn plate_cut_saying(
+    make: impl FnOnce(&mut Document) -> Vec<FeatureKind>,
+    limit: Option<usize>,
+    said: Option<&str>,
+) -> (f64, usize, Vec<String>, usize) {
     if let Some(limit) = limit {
         super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
     }
@@ -6182,10 +6191,8 @@ fn plate_cut_by_made(make: impl FnOnce(&mut Document) -> Vec<FeatureKind>, limit
     super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
     // A tool may be a Join that keeps two pieces apart, which says so; the cut says nothing.
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
-    // One case leaves the plate touching itself at one point, and only that is said.
-    let touches = "the result touches itself at a single point near (106, 106, 2)";
-    let quiet = |r: &FeatureResult| r.warning.as_deref().is_none_or(|w| w.starts_with(touches));
-    assert!(model.result(drill).is_some_and(quiet), "{:?}", model.result(drill));
+    let warning = model.result(drill).unwrap().warning.as_deref();
+    assert!(warning.is_some() == said.is_some() && warning.unwrap_or_default().starts_with(said.unwrap_or_default()), "{warning:?} for {said:?}");
     let st = model.state();
     assert_eq!(st.bodies.len(), 1);
     let mut names = crate::naming::face_names(&st.bodies[0]).to_vec();
@@ -6276,8 +6283,11 @@ fn tools_that_overlap_or_touch_are_cut_one_by_one() {
 /// tools, or between a tool and the plate, leaves the plate as cuts one tool at a time leave it,
 /// its volume, faces and face names (#23696 reported a line contact read as apart losing a face).
 ///
-/// Test change (r45, D175): two boxes that meet in one vertex, one below z 2 and one above it, leave
-/// the plate touching itself at (106, 106, 2), and the cut says so.
+/// Test change (r45, D175, D32): three cuts say something true, and must say it. Two boxes that meet
+/// in one vertex, one below z 2 and one above it, leave the plate touching itself at (106, 106, 2).
+/// A cylinder of radius 2 that touches a box's face leaves a wall `s² / 4` thick at `s` from the
+/// line of touch, which is under the 1e-5 mm the model tells apart within 0.0063 mm of it: opened,
+/// one place on either side of the line, 1.7e-7 mm³ in all.
 #[test]
 fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     let b = |x: f64, y: f64, z: f64, sx: f64, sy: f64, sz: f64| box_tool(Vec3::new(x, y, z), (sx, sy, sz));
@@ -6298,8 +6308,16 @@ fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     for (name, touching) in cases {
         let mut kinds: Vec<FeatureKind> = diagonal_tools().into_iter().map(|(x, y)| cylinder_tool(x, y)).collect();
         kinds.extend(touching);
-        let (volume, faces, names, _) = plate_cut_by(kinds.clone(), None);
-        let (one_volume, one_faces, one_names, _) = plate_cut_by(kinds, Some(1));
+        let said = match name {
+            "boxes vertex only" => Some("the result touches itself at a single point near (106, 106, 2)"),
+            "cylinder tangent to box face" | "cylinder tangent to box, blind" => {
+                Some("a wall thinner than the model's resolution was opened (2 places)")
+            }
+            _ => None,
+        };
+        let one_by_one = kinds.clone();
+        let (volume, faces, names, _) = plate_cut_saying(move |_| kinds, None, said);
+        let (one_volume, one_faces, one_names, _) = plate_cut_saying(move |_| one_by_one, Some(1), said);
         assert!((volume - one_volume).abs() <= 1e-9 * volume, "{name}: {volume} vs {one_volume}");
         assert_eq!((faces, &names), (one_faces, &one_names), "{name}");
     }

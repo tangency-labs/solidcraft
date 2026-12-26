@@ -33,6 +33,9 @@ fn fixture(name: &str) -> std::path::PathBuf {
 /// refused the join there and saved the two apart, with that error. This build makes it (the boolean
 /// family's pending result version, `boolean-torus-seam-equator-touched-by-cylinder.txt`). The
 /// design opens as saved, the note says both came out differently, and Undo shows them joined.
+///
+/// Test change (r45, behaviour decision 175): where the wall touches an equator the joined body touches itself at one
+/// point, and the join says so.
 #[test]
 fn a_cylinder_touching_both_equators_of_a_torus_refused_by_0_69_0_joins_on_open() {
     let (major, minor, apart) = (7.5_f64, 2.5_f64, 2.5_f64);
@@ -62,11 +65,12 @@ fn a_cylinder_touching_both_equators_of_a_torus_refused_by_0_69_0_joins_on_open(
     apart_as_saved(&opened, "shown as saved");
     assert!(join(&opened).0.is_some_and(|e| e.contains("left open across the cut")), "0.69.0 refused it");
     let said = opened.settle_recheck(true).join(" ");
-    assert_eq!(join(&opened), (None, None), "it builds now, said {said}");
+    let builds = |s: &Session| matches!(join(s), (None, Some(w)) if w.contains("touches itself at a single point"));
+    assert!(builds(&opened), "it builds now: {:?}, said {said}", join(&opened));
     assert!(said.contains("A came out differently") && said.contains("B came out differently"), "{said}");
     apart_as_saved(&opened, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
-    assert_eq!(join(&opened), (None, None), "after Undo");
+    assert!(builds(&opened), "after Undo: {:?}", join(&opened));
     sound_body(&opened, torus + cylinder - shared, "rebuilt");
 }
 

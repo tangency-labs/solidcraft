@@ -49,6 +49,8 @@ fn a_shell_whose_wall_grew_as_little_is_another_shape() {
 
 /// A box 0.0015 mm taller: its top corners are within 0.002 mm of where they were and still on its
 /// sides, but off its top, so it is another shape.
+///
+/// Test change (r45): scx compares faces, so the message names a face that moved, not a corner.
 #[test]
 fn a_box_taller_by_less_than_a_corner_may_slide_is_another_shape() {
     let made = |height: f64| {
@@ -62,7 +64,10 @@ fn a_box_taller_by_less_than_a_corner_may_slide_is_another_shape() {
     };
     assert_eq!(differs(&made(5.0), &made(5.0)), None);
     let said = differs(&made(5.0), &made(5.0015));
-    assert!(matches!(&said, Some(crate::cmd::open_saved_model::Differs::Changed(w)) if w.contains("corner")), "{said:?}");
+    assert!(
+        matches!(&said, Some(crate::cmd::open_saved_model::Differs::Changed(w)) if w.contains("its face through") && w.contains("moved")),
+        "{said:?}"
+    );
 }
 
 /// 0.71.0 put such corners elsewhere along the same edges, and since #39070 they are back where

@@ -388,6 +388,7 @@ pub use body::placed_mesh;
 pub use body::straight_direction;
 pub use body::transformed_plan;
 pub use body::{CurvedFaces, FaceModes, PlanarFaces};
+pub use boolean_record::one_face_per_surface;
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
 pub use boundary_network::BoundaryCurve;

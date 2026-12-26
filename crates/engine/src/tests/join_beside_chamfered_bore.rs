@@ -99,6 +99,10 @@ fn a_box_a_hair_past_a_chamfered_bore_joins_after_another_tool() {
 /// again. The box reaches 0.00002 into the bore, a flat 0.037 wide on the bore's wall: 0.70.0 left
 /// that face out (its volume is 7e-6 less), the join now has it. The shape is the same with its
 /// surface divided into one face more, so the rebuilt body is shown and nothing is said (#37506).
+///
+/// Test change (r45, behaviour decision 97): 0.00002 mm is twice scx's resolution, so the missing face is a measured
+/// difference: the saved body is kept, that is said, and Undo shows the join. It has three faces
+/// more: the flat, and the slivers of the box's top and bottom that stand 0.00002 out of the bore's wall.
 #[test]
 fn joins_beside_a_chamfered_bore_saved_by_0_70_0_compute_again() {
     for (file, volume, faces) in
@@ -112,10 +116,13 @@ fn joins_beside_a_chamfered_bore_saved_by_0_70_0_compute_again() {
         assert!((shown - volume).abs() < 1e-3, "{file} as saved: {shown}");
         assert_eq!(face_count(&mut s), Some(faces), "{file} as saved");
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.is_empty(), "{file}: {said}");
+        assert!(said.contains("T came out differently"), "{file}: {said}");
+        let kept = one_volume(&mut s);
+        assert!((kept - shown).abs() < 1e-9 && face_count(&mut s) == Some(faces), "{file} kept as saved: {kept}");
+        run(&mut s, "edit.undo", json!({}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
         let rebuilt = one_volume(&mut s);
         assert!((rebuilt - volume).abs() < 1e-5, "{file} computed again: {rebuilt}");
-        assert_eq!(face_count(&mut s), Some(faces + 1), "{file} computed again");
+        assert_eq!(face_count(&mut s), Some(faces + 3), "{file} computed again");
     }
 }

@@ -59,15 +59,17 @@ fn holds(s: &mut Session, when: &str, want: f64, faces: u64, splines: u64) {
 
 /// `fillet-ends-on-round-0.70.0.sc` opens as it was saved, with 13 faces, one a spline. The note says
 /// the block came out differently, and Undo shows it with 12 faces, none a spline, and the same volume.
+///
+/// Test change (r45, behaviour decision 97): scx proves the two bodies the same solid, divided otherwise. So the
+/// rebuilt one is shown with nothing said and nothing to undo.
 #[test]
 fn a_fillet_that_ends_on_a_round_saved_by_0_70_0_opens_as_saved_and_rebuilds_with_one_cylinder() {
     let want = block();
     let mut s = opened("fillet-ends-on-round-0.70.0.sc");
     holds(&mut s, "shown as saved", want, 13, 1);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
-    holds(&mut s, "kept as saved", want, 13, 1);
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.is_empty(), "the same solid: {said}");
+    assert!(s.execute("edit.undo", &json!({})).is_err(), "nothing was kept as saved");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", want, 12, 0);
 }
@@ -85,6 +87,8 @@ fn strip(s: &mut Session, when: &str, name: &str, want: f64) {
 /// corner is, and the piece above the fillet. `Fin` is a strip 1 wide on the first and `Stub` on the
 /// second. Both open as they were saved and are said to come out differently; Undo shows both on the
 /// whole line. (A fillet can't be picked there: the faces meet smoothly, and 0.70.0 refused it too.)
+///
+/// Test change (r45, behaviour decision 97): the block is proved the same solid, so only the strips are said.
 #[test]
 fn strips_on_edges_the_spline_face_split_saved_by_0_70_0_open_as_saved() {
     // The line lies `touch` above z = 29, where the fillet of radius 4 is this wide.
@@ -94,9 +98,10 @@ fn strips_on_edges_the_spline_face_split_saved_by_0_70_0_open_as_saved() {
     strip(&mut s, "shown as saved", "Fin", 30.0);
     strip(&mut s, "shown as saved", "Stub", over_fillet);
     let said = s.settle_recheck(true).join(" ");
-    for body in ["Block", "Fin", "Stub"] {
+    for body in ["Fin", "Stub"] {
         assert!(said.contains(&format!("{body} came out differently")), "{body}: {said}");
     }
+    assert!(!said.contains("Block"), "the block is the same solid: {said}");
     strip(&mut s, "kept as saved", "Fin", 30.0);
     strip(&mut s, "kept as saved", "Stub", over_fillet);
     run(&mut s, "edit.undo", json!({}));

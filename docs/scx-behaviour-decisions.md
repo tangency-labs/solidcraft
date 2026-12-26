@@ -211,6 +211,7 @@ Each entry says:
 - **Now:** the fast run's failure is final. Under scx's `Proofs::Defer` only proofs whose answer is a recorded number are skipped. Every proof that picks a branch (split, cross, inside, refuse) runs in both modes, on the same input bodies, and the per-feature check ignores the rigor. So the certified run can only repeat the failure.
 - **Decided:** the coordinator, on the scx proofs contract, 2026-12-10.
 - **Why:** each refusal took twice as long. The sliver-rim round's two fillets refused after 39 s and 66 s, then again, the same way.
+- **Only the kernel's refusal (scx PF5405, 2026-12):** where the feature builds and the per-feature check then refuses its bodies, it is run once more certified, whether the check runs in line, beside the evaluation or beside the window: a decision taken on a sample (decision 35) can leave a body the certified run builds soundly. Tests: `a_fast_round_its_check_refuses_beside_the_evaluation_is_run_again_certified`, `a_refused_cut_retries_once_and_still_refuses_the_bad_block`.
 - **Tracking:** `proofs_cannot_change` in `crates/doc/src/eval.rs`.
 - **Unchecked faces (2026-12-12):** a feature built off whose faces stay Unchecked is not run again certified either: `Body::prove` checks the body under `Proofs::Prove` and reports what held; the feature's result stands as built (decision 8).
 - **Status:** done (the numbers are in the order decided, not by section).

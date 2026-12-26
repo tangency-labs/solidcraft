@@ -45,7 +45,7 @@ pub struct SavedRadii {
 pub struct SavedRound {
     /// The radius it got (mm).
     pub radius: f64,
-    /// The middle of the edge: which of two edges of the same shape this is.
+    /// The middle of the edge by its length: which of two edges of the same shape this is.
     pub at: [f64; 3],
     pub shape: RoundedShape,
 }
@@ -175,13 +175,17 @@ fn read_shapes(body: &Body, picks: &[Vec3], asked: f64) -> kernel::Result<Option
     if body.is_mesh() {
         return Ok(None);
     }
-    let (edges, middles) = (kernel::blend_edges(body, picks)?, kernel::blend_edge_middles(body, picks)?);
+    // One kernel splits a round wall along its seam where another leaves it whole.
+    let joined = kernel::one_face_per_surface(body).unwrap_or_else(|_| body.clone());
+    let body = &joined;
+    let edges = kernel::blend_edges(body, picks)?;
     let (topology, query) = (body.topology(), kernel::query::Query::of(body));
     let Some(boxes) = body.face_boxes() else { return Ok(None) };
     let mut shapes = Vec::with_capacity(edges.len());
     // Each face is measured once, however many of the edges it is near.
     let mut measured: BTreeMap<usize, FaceFacts> = BTreeMap::new();
-    for (&edge, &at) in edges.iter().zip(&middles) {
+    for &edge in &edges {
+        let Some(at) = halfway(body, edge)? else { return Ok(None) };
         let Some([t0, t1]) = query.edge_interval(edge) else { return Ok(None) };
         let (Some((a, _)), Some((b, _))) = (query.edge_at(edge, t0), query.edge_at(edge, t1)) else { return Ok(None) };
         let (a, b) = if at.dist(b) < at.dist(a) { (b, a) } else { (a, b) };
@@ -230,6 +234,16 @@ fn read_shapes(body: &Body, picks: &[Vec3], asked: f64) -> kernel::Result<Option
     Ok(Some(shapes))
 }
 
+/// The point halfway along edge `edge` by its length. The middle of its parameter interval is another
+/// point where the kernel that saved a body wrote the same curve otherwise (an ellipse as a spline).
+fn halfway(body: &Body, edge: usize) -> kernel::Result<Option<Vec3>> {
+    let by_length = body.edge_exact(edge).and_then(|(curve, interval)| kernel::curves::length_and_midpoint(&curve, Some(interval)));
+    match by_length {
+        Some((_, [x, y, z])) => Ok(Some(Vec3::new(x, y, z))),
+        None => kernel::edge_middle(body, edge),
+    }
+}
+
 /// What a face is measured by, whichever edge it is near.
 struct FaceFacts {
     area: f64,
@@ -243,7 +257,7 @@ fn face_facts(body: &Body, face: usize) -> kernel::Result<Option<FaceFacts>> {
     let mut rim = Vec::new();
     for (e, _) in body.topology().face_edge_loops(face).into_iter().flatten().flatten() {
         let Ok(e) = usize::try_from(e) else { return Ok(None) };
-        let Some(middle) = kernel::edge_middle(body, e)? else { return Ok(None) };
+        let Some(middle) = halfway(body, e)? else { return Ok(None) };
         rim.push(middle);
     }
     Ok(Some(FaceFacts { area, centre, rim }))

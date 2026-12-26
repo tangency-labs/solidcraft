@@ -631,8 +631,10 @@ fn sketch_on_face_projects_its_edges_and_follows_edits() {
 /// with a current link, Project of the face again is refused as already shown, and the link
 /// follows the plate when it gets thicker.
 ///
-/// Test change (r45): the hole touches the side x = 20 at (20, 15), where scx parts that side in two,
-/// so the border is the three other sides, the two pieces of this one and the hole.
+/// Test change (r45): the hole touches the side x = 20 at (20, 15), where the wall left between them
+/// is thinner than the model's resolution; scx opens it and says so. The face then has one border:
+/// the three other sides, the two pieces of this one and the hole's arc between them. That is one
+/// profile, the plate, and no closed one is left in the hole.
 #[test]
 fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
     let mut s = Session::default();
@@ -660,7 +662,7 @@ fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
     let sk = evaluated(&s, sketch);
     assert!(!sk.link(&link).unwrap().lost, "{:?}", sk.link(&link));
     let st = s.model.state();
-    assert_eq!(st.sketch(sketch).unwrap().profiles.len(), 2, "the plate around the hole, and the hole");
+    assert_eq!(st.sketch(sketch).unwrap().profiles.len(), 1, "the plate around the opened hole");
 }
 
 /// A plate with a round hole, and a second hole that touches the first (#38026): the model has a

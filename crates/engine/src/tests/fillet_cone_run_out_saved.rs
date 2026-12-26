@@ -115,9 +115,13 @@ fn a_variable_round_with_a_slight_law_corner_saved_by_0_69_0_is_rebuilt_split_th
 /// release CLI gives, 59954.96849 mm³ (the balls' is 59954.95365). It is tested here and not in
 /// `solidcore-ops`: there the call on a plain box refuses it on the build before the law's corners
 /// were read as well.
+///
+/// Test change (r45): the first row has 9 faces. The law dips, so its corner turns outward along the
+/// round: the box's 6, the round's two sides, and between them the ball that stands at the corner, as in
+/// the shelled design below. The second row is left as it was: scx refuses it.
 #[test]
 fn a_variable_round_is_split_at_a_slight_law_corner_or_built_as_0_69_0_built_it() {
-    for (at, middle, want, want_faces) in [(0.3, 1.94916, 59954.97001, 8), (0.999, 2.99854, 59954.96849, 7)] {
+    for (at, middle, want, want_faces) in [(0.3, 1.94916, 59954.97001, 9), (0.999, 2.99854, 59954.96849, 7)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "operation": "new", "body_name": "Part"}));
         run(

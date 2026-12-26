@@ -721,9 +721,13 @@ fn rounds_of_opposite_edges_that_run_into_each_other_meet_in_a_ridge_until_nothi
         let e = fillet(&b, &edges, r).unwrap_err();
         assert!(matches!(e.peeled(), KernelError::TooLarge(_)), "R{r}: {e}");
     }
-    let limit = 35.0 + 600f64.sqrt();
+    // The widest that builds, 59.49, leaves 0.05 mm³ of 24000, a sliver, so Reduce takes the largest
+    // whose rounds stay on both faces beside their edges (#38866): under 30, the width of x = 0 and 40.
+    let (sliver, _) = fillet_removing(&b, &edges, 59.49, FilletTurn::Mitre).unwrap();
+    let left = measure(&sliver).unwrap().volume;
+    assert!(left > 0.0 && left < 0.1, "{left}");
     let (largest, _) = fillet_max(&b, &edges, 70.0, FilletTurn::Mitre).unwrap().unwrap();
-    assert!(largest <= limit && largest > limit - 0.02, "{largest} vs {limit}");
+    assert!(largest < 30.0 && largest > 30.0 - 0.02, "{largest}");
 }
 
 /// [`rounds_of_opposite_edges_that_run_into_each_other_meet_in_a_ridge_until_nothing_is_left`]
@@ -3973,8 +3977,8 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
 /// in the sector is material: `pi r^2` times half its rise over the sector's angle. Built with
 /// that volume or refused, never the sector as it was or another volume.
 ///
-/// Test change (r45): scx refuses the first in its own words, that the two screw walls were not
-/// intersected where they touch.
+/// Test change (r45): scx refuses both in its own words: that the two screw walls were not
+/// intersected where they touch, and that it doesn't intersect such an edge with a surface yet.
 #[test]
 fn a_disc_as_wide_as_a_screwed_groove_never_leaves_the_sector_whole() {
     // the sector's first angle and its angle (degrees), radii and half height; the groove's middle radius, half width
@@ -4010,7 +4014,14 @@ fn a_disc_as_wide_as_a_screwed_groove_never_leaves_the_sector_whole() {
             Err(e) => {
                 let why = e.to_string();
                 assert!(
-                    ["screw-swept wall", "intersection loop is left open", "is neither proved apart nor loop-free"].iter().any(|w| why.contains(w)),
+                    [
+                        "screw-swept wall",
+                        "intersection loop is left open",
+                        "is neither proved apart nor loop-free",
+                        "NURBS geometry is not intersected yet"
+                    ]
+                    .iter()
+                    .any(|w| why.contains(w)),
                     "{case}: {why}"
                 );
             }
