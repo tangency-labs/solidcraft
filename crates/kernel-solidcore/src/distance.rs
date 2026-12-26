@@ -22,7 +22,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use cad_geom::facing::{Core, same_way_round};
+use cad_geom::facing::{Core, same_way_round, stride};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -62,9 +62,6 @@ const MAX_ROUNDS: usize = 400;
 /// than the bodies turns by at most a thousandth of what is left each round from a plane's core,
 /// and is there after one or two from the others, when their axes are parallel.
 const CORE_ROUNDS: usize = 32;
-/// Most times a step along the way the rounds go is doubled in one round of [`stride`]: from the
-/// shortest step that is not yet at rest, `1e-10` of the larger body, to past its whole size.
-const STRIDE_DOUBLINGS: usize = 34;
 /// How far behind a plane its [`Core`] lies, in sizes of the larger body.
 const PLANE_CORE_SIZES: f64 = 1e3;
 
@@ -360,53 +357,10 @@ fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Featur
                 return Some([facing(p), None]);
             }
         }
-        Some([facing(p), stride(a, fa, core, p, hint, size).and_then(facing)])
+        let nearest_on = |p: Vec3, mut hint: Hint| a.project(fa, p, &mut hint).map(|q| (q, hint));
+        Some([facing(p), stride(&core, (p, hint), size, CORE_ROUNDS, nearest_on).and_then(facing)])
     };
     cores_of(b, fb, size).into_iter().flatten().filter_map(from).flatten().flatten().collect()
-}
-
-/// The point of feature `fa` of `a` nearest `core`, from `p`, where [`CORE_ROUNDS`] rounds left it
-/// still moving; `size` is the larger body's. `None` when no point nearer the core is found.
-///
-/// A rod lying along the top of a ring leaves it with the fourth power of the way along it, so a
-/// round moves the point by the third power of the way still to go, and no number of rounds gets
-/// there. Each round here is followed by rounds begun ever further on the same way, twice as far
-/// each time, for as long as they come no further from the core than rounding. Of all the points,
-/// the one nearest the core is kept.
-fn stride(a: &DistanceShape, fa: Feature, core: Core, p: Vec3, hint: Hint, size: f64) -> Option<Vec3> {
-    let round = |from: Vec3, mut hint: Hint| {
-        let on = a.project(fa, core.nearest(from)?, &mut hint)?;
-        let off = core.nearest(on)?.dist(on);
-        off.is_finite().then_some((on, off, hint))
-    };
-    // A short step brings less than the rounding of the distance: it is no reason to stop.
-    let rounding = 8.0 * f64::EPSILON * size.max(p.len());
-    let mut best = (p, core.nearest(p)?.dist(p), hint);
-    for _ in 0..CORE_ROUNDS {
-        let (at, least, near) = best;
-        let Some(next) = round(at, near) else { break };
-        let step = next.0 - at;
-        if step.len() <= 1e-10 * size {
-            break;
-        }
-        let (mut tried, mut ahead) = (next, step);
-        for _ in 0..STRIDE_DOUBLINGS {
-            if tried.1 > best.1 + rounding {
-                break;
-            }
-            if tried.1 < best.1 {
-                best = tried;
-            }
-            let Some(further) = round(at + step + ahead, tried.2) else { break };
-            tried = further;
-            ahead = ahead * 2.0;
-        }
-        if best.1 >= least {
-            break;
-        }
-    }
-    let (at, ..) = best;
-    (at != p).then_some(at)
 }
 
 /// Where the features cross between the pairs `outside` and `inside`, when the bodies lie the

@@ -60,6 +60,69 @@ impl Core {
     }
 }
 
+/// Most times a step is doubled in one round of [`stride`]: from the shortest step that is not
+/// yet at rest, `1e-10` of the larger body, to past its whole size.
+const STRIDE_DOUBLINGS: usize = 34;
+
+/// The point of a feature nearest `core`, from `start`, a point where rounds between the two
+/// still move. `size` is the larger body's, `rounds` the most rounds to take. `project` gives the
+/// feature's point nearest a point and the hint for its next call, from the hint of the call
+/// before. `None` when no point nearer the core is found.
+///
+/// A rod lying along the top of a ring leaves it with the fourth power of the way along it, so a
+/// round moves the point by the third power of the way still to go, and no number of rounds gets
+/// there. Each round here is followed by rounds begun ever further on the same way, twice as far
+/// each time, for as long as they come no further from the core than rounding. Of all the points,
+/// the one nearest the core is kept.
+#[must_use]
+pub fn stride<H: Copy>(
+    core: &Core,
+    start: (Vec3, H),
+    size: f64,
+    rounds: usize,
+    project: impl Fn(Vec3, H) -> Option<(Vec3, H)>,
+) -> Option<Vec3> {
+    let round = |from: Vec3, hint: H| {
+        let (on, hint) = project(core.nearest(from)?, hint)?;
+        let off = core.nearest(on)?.dist(on);
+        off.is_finite().then_some((on, off, hint))
+    };
+    let (p, hint) = start;
+    // A short step brings less than the rounding of the distance: it is no reason to stop.
+    let rounding = 8.0 * f64::EPSILON * size.max(p.len());
+    let mut best = (p, core.nearest(p)?.dist(p), hint);
+    for _ in 0..rounds {
+        let (at, least, near) = best;
+        let Some(next) = round(at, near) else { break };
+        let step = next.0 - at;
+        if step.len() <= 1e-10 * size {
+            break;
+        }
+        let (mut tried, mut ahead) = (next, step);
+        for left in (0..STRIDE_DOUBLINGS).rev() {
+            if tried.1 > best.1 + rounding {
+                break;
+            }
+            if tried.1 < best.1 {
+                best = tried;
+            }
+            if left == 0 {
+                break;
+            }
+            let Some(further) = round(at + step + ahead, tried.2) else {
+                break;
+            };
+            tried = further;
+            ahead = ahead * 2.0;
+        }
+        if best.1 >= least {
+            break;
+        }
+    }
+    let (at, ..) = best;
+    (at != p).then_some(at)
+}
+
 /// Whether the step from `b` to `a` goes the way `gap` does: two features met at `a` and `b` lie
 /// the same way round as where they are `gap` apart. `false` where the points meet.
 #[must_use]
@@ -123,6 +186,39 @@ mod tests {
         let near = ring.nearest(v(3.0, 4.0, 7.0)).unwrap();
         assert!(near.dist(v(6.0, 8.0, 1.0)) < 1e-12, "{near:?}");
         assert_eq!(ring.nearest(v(0.0, 0.0, 7.0)), None);
+    }
+
+    #[test]
+    fn growing_steps_reach_the_top_of_a_ring_along_a_rod() {
+        // A rod of radius 50 whose axis runs along Y, 100 above the ring's middle circle at
+        // (300, 0, 0): the rod's point nearest that circle is its underside there, (300, 0, 50).
+        let ring = Core::Ring {
+            center: v(0.0, 0.0, 0.0),
+            axis: UnitVec3::Z,
+            radius: 300.0,
+        };
+        let on_rod = |p: Vec3, calls: u32| {
+            let axis = v(300.0, p.y, 100.0);
+            UnitVec3::new(p - axis).map(|out| (axis + out * 50.0, calls + 1))
+        };
+        let start = v(300.0, 45.0, 50.0);
+        // Plain rounds are still a tenth of the way off after 32 of them, and more.
+        let mut p = start;
+        for _ in 0..32 {
+            p = on_rod(ring.nearest(p).unwrap(), 0).unwrap().0;
+        }
+        assert!(p.y > 5.0, "{p:?}");
+        let end = stride(&ring, (start, 0), 800.0, 32, on_rod).unwrap();
+        assert!(end.dist(v(300.0, 0.0, 50.0)) < 1.0, "{end:?}");
+        // The rod is 50 from the circle: the gap to a ring of tube radius 50 is 0.
+        let off = ring.nearest(end).unwrap().dist(end);
+        assert!((off - 50.0).abs() < 1e-10, "{off}");
+        // Already there, or where the feature has no nearest point: nothing nearer is found.
+        assert_eq!(
+            stride(&ring, (v(300.0, 0.0, 50.0), 0), 800.0, 32, on_rod),
+            None
+        );
+        assert_eq!(stride(&ring, (start, 0), 800.0, 32, |_, _| None), None);
     }
 
     #[test]
