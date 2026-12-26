@@ -944,7 +944,7 @@ mod tests {
         assert!((time - 1.0 / 3.0).abs() < 1e-12 && (mid - 0.5).abs() < 1e-12);
         assert!(crossing_time(still, [square(-3.0, 1.5), square(3.0, 1.5)]).is_none());
         let (time, mid) = crossing_time(still, [square(0.2, 0.1); 2]).unwrap();
-        assert!((time, mid) == (1.0, 0.5));
+        assert_eq!((time, mid), (1.0, 0.5));
     }
 
     /// Four times the area over the length round: of a rectangle 10 by 0.1, 2 / 10.1; of a wedge 10
@@ -959,7 +959,7 @@ mod tests {
         assert!((width_of(&strip) - 2.0 / 10.1).abs() < 1e-12);
         let wedge = points(&[[0.0, 0.0], [10.0, 0.0], [10.0, 0.1]]);
         assert!((width_of(&wedge) - 0.1).abs() < 1e-3);
-        assert!(width_of(&[]) == 0.0);
+        assert_eq!(width_of(&[]), 0.0);
     }
 
     /// A strip 10 by 0.1 fits through 0.1, however it is turned, with points along its sides too; a
@@ -976,8 +976,8 @@ mod tests {
         assert!((gap_through(&turned(&strip)) - 0.1).abs() < 1e-12);
         let triangle = [[0.0, 0.0], [6.0, 0.0], [3.0, 4.0]];
         assert!((gap_through(&turned(&triangle)) - 4.0).abs() < 1e-12);
-        assert!(gap_through(&[]) == 0.0);
-        assert!(gap_through(&turned(&[[1.0, 1.0], [2.0, 1.0]])) == 0.0);
+        assert_eq!(gap_through(&[]), 0.0);
+        assert_eq!(gap_through(&turned(&[[1.0, 1.0], [2.0, 1.0]])), 0.0);
     }
 
     /// A C 40 by 30 whose two lips, 3 thick and one 1 lower, run 0.05 into each other: the outline
