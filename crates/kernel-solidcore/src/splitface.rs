@@ -1167,20 +1167,29 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 
 /// The regions of a body cut by a tool: for each face (in face order), the region it lies in,
 /// and how many there are. Faces are in one region when they meet at an edge the tool does not
-/// run along; an edge along the tool (a split line) parts them.
+/// run along; an edge along the tool (a split line) parts them. An edge the cut made is along the
+/// tool when it lies within a five hundredth of the body's size of it. An edge the body had
+/// before the cut parts its faces only where it lies on the tool ([`touch_of`]): a short join
+/// beside the cut, or ending on it, is near the tool on a large body without being cut.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false })?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
         .collect::<Result<_>>()?;
-    let tol = (split.size() * 2e-3).max(1e-4);
-    let along = |e: &brep::Edge| -> bool {
+    let near = (split.size() * 2e-3).max(1e-4);
+    let touch = crate::surface_trim::touch_of(split);
+    let along = |e: &brep::Edge, tol: f64| -> bool {
         let Ok(c) = ExactCurve::read(e.parameters()) else { return false };
         let [t0, t1] = e.interval;
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| c.point(t0 + (t1 - t0) * s)).collect();
         at.len() == 3 && fields.iter().any(|g| at.iter().all(|p| g.at(*p).abs() <= tol))
     };
-    regions_where(split, |_, e| Ok(along(e)))
+    let history = split.history();
+    regions_where(split, |k, e| {
+        // Without a history no edge can be told from the cut's.
+        let had = history.and_then(|h| h.edges.get(k)).is_some_and(|p| p.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })));
+        Ok(along(e, if had { touch } else { near }))
+    })
 }
 
 /// The regions of a body: for each face (in face order), the region it lies in, and how many
