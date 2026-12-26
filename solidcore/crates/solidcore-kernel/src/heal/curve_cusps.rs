@@ -2961,17 +2961,15 @@ mod tests {
             })
             .unwrap()
         };
-        // (Greville abscissae of a gentle curve)
-        let at = [
-            0.0,
-            1.0e-6 / 3.0,
-            0.400_001 / 3.0,
-            1.100_001 / 3.0,
-            0.7,
-            0.9,
-            1.0,
-        ];
-        let smooth: Vec<Vec3> = at.iter().map(|&t| Vec3::new(t, 0.1 * t * t, 0.0)).collect();
+        // the parabola (t, t^2 / 10): each control point its blossom at three knots in a row
+        let knots = [0.0, 0.0, 0.0, 1.0e-6, 0.4, 0.7, 1.0, 1.0, 1.0];
+        let smooth: Vec<Vec3> = knots
+            .windows(3)
+            .map(|w| {
+                let (a, b, c) = (w[0], w[1], w[2]);
+                Vec3::new((a + b + c) / 3.0, 0.1 * (a * b + b * c + c * a) / 3.0, 0.0)
+            })
+            .collect();
         let mut off = smooth.clone();
         off[0].y -= 1.0e-7;
         for (points, moved) in [(smooth, 1.0e-12), (off, 1.01e-7)] {
