@@ -599,9 +599,9 @@ pub struct FootLine {
 pub struct Feet {
     /// The lines, those of one face one after another, longest first.
     pub lines: Vec<FootLine>,
-    /// Edges that look to stand inside a face and can't be proved to, record indices: no line is
-    /// given for them.
-    pub unproved: Vec<usize>,
+    /// Edges that look to stand inside a face and can't be proved to, each after that face, record
+    /// indices: no line is given for them.
+    pub unproved: Vec<(usize, usize)>,
 }
 
 /// The lines along which free edges of `body` (`order` its record's) stand inside those of `faces`
@@ -629,9 +629,10 @@ pub fn foot_lines(body: &Body, order: &Order, faces: &[usize], reach: f64) -> Re
             *kept = proof;
         }
         let place = |e: EdgeId| order.edges.iter().position(|o| *o == e);
+        let face = |f: FaceId| order.faces.iter().position(|o| *o == f);
         let lines = found.lines.iter().filter_map(|l| {
             Some(FootLine {
-                face: order.faces.iter().position(|f| *f == l.face)?,
+                face: face(l.face)?,
                 edges: l
                     .edges
                     .iter()
@@ -641,7 +642,11 @@ pub fn foot_lines(body: &Body, order: &Order, faces: &[usize], reach: f64) -> Re
         });
         Ok(Ok(Feet {
             lines: lines.collect(),
-            unproved: found.unproved.iter().filter_map(|&e| place(e)).collect(),
+            unproved: found
+                .unproved
+                .iter()
+                .filter_map(|&(f, e)| Some((face(f)?, place(e)?)))
+                .collect(),
         }))
     })?
 }

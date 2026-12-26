@@ -90,8 +90,8 @@ pub struct FootLine {
 pub struct Feet {
     /// The lines, in the faces' order, those of one face longest first.
     pub lines: Vec<FootLine>,
-    /// Edges that look to stand inside a face and can't be proved to, each once.
-    pub unproved: Vec<EdgeId>,
+    /// Edges that look to stand inside a face and can't be proved to, each after that face.
+    pub unproved: Vec<(FaceId, EdgeId)>,
 }
 
 /// A free edge, sampled.
@@ -152,8 +152,8 @@ pub fn foot_lines(k: &mut Kernel, brep: &mut Brep, faces: &[FaceId], reach: f64)
             {
                 if stands == Stands::Proved {
                     on.push(e);
-                } else if !feet.unproved.contains(&e.id) {
-                    feet.unproved.push(e.id);
+                } else {
+                    feet.unproved.push((face, e.id));
                 }
             }
         }

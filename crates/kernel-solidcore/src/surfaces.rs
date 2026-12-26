@@ -2427,8 +2427,9 @@ fn divided_along_feet(bodies: &[&Body], tol: f64) -> Result<(Vec<Option<Divided>
             let left = cuts.iter().filter(|(face, _)| !was_cut(k, *face)).flat_map(|(_, lines)| lines);
             said.whole.extend(left.filter_map(|(foot, _)| middle(foot.edges.first()?.0)));
         }
-        for at in feet.unproved.iter().filter_map(|e| middle(*e)) {
-            // The edge is asked for again beside each piece of a face.
+        let left = feet.unproved.iter().filter(|(face, _)| !of(*face).is_some_and(|(k, face)| was_cut(k, face)));
+        for at in left.filter_map(|(_, e)| middle(*e)) {
+            // An edge may stand on more than one face, or piece of one.
             if said.left.iter().all(|p| (*p - at).len() > tol) {
                 said.left.push(at);
             }
