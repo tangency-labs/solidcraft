@@ -476,3 +476,85 @@ fn both_rounds_of_a_low_step_in_one_fillet_keep_their_volume_beside_a_hole() {
         assert!((built - expected).abs() < 1e-3, "{h} {r} {w}: {built} against {expected}");
     }
 }
+
+/// The part of `fillet-step-boss-ledge-0.72.0.sc`: a low step, its wall at y 10.197 and 9.7 high over
+/// the floor, with a rib and a boss on the wall. Its two long edges are rounded by 8.849 in one Fillet.
+///
+/// By hand, as in the test above, with the wall's front `y` at each height over the floor: the step's
+/// section along its 30, and the rib and the boss from their ends up to that front.
+fn low_step_with_a_rib_and_a_boss() -> f64 {
+    let (h, r, w) = (9.7_f64, 8.849_f64, 10.197_f64);
+    let axis = w + r - (4.0 * r * r - (2.0 * r - h) * (2.0 * r - h)).sqrt();
+    let front = |z: f64| {
+        if z < h / 2.0 {
+            axis + (r * r - (z - r) * (z - r)).max(0.0).sqrt()
+        } else {
+            let over = (z - (h - r)).max(0.0);
+            w + r - (r * r - over * over).max(0.0).sqrt()
+        }
+    };
+    let steps = 200_000_u32;
+    let sum = |from: f64, to: f64, of: &dyn Fn(f64) -> f64| -> f64 {
+        let step = (to - from) / f64::from(steps);
+        (0..steps).map(|i| of(from + (f64::from(i) + 0.5) * step) * step).sum()
+    };
+    let step = 30.0 * (200.0 + sum(0.0, h, &|z| 20.0 - front(z)));
+    let rib = 0.996 * sum(5.764, 5.764 + 3.174, &|z| (front(z) - 8.951).max(0.0));
+    let (radius, middle) = (0.436_f64, 4.33_f64);
+    let boss = sum(middle - radius, middle + radius, &|z| {
+        let across = 2.0 * (radius * radius - (z - middle) * (z - middle)).max(0.0).sqrt();
+        across * (front(z) - 9.78).max(0.0)
+    });
+    step + rib + boss
+}
+
+/// A low step's two long edges, rounded in one Fillet in either pick order or one after the other,
+/// with a rib and a small boss on the wall (#40605). The boss stands on the top round when the foot
+/// is rounded, and rises through the foot's round. The foot's round was cut off there with a flat
+/// ledge along the whole step, 65 mm³ short, with no message.
+#[test]
+fn a_low_step_is_rounded_round_a_rib_and_a_boss_on_its_wall() {
+    let (top, foot) = (json!([0.31, 10.197, 19.7]), json!([0.31, 10.197, 10]));
+    for fillets in [vec![json!([top, foot])], vec![json!([foot, top])], vec![json!([top]), json!([foot])]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 10.197, 10], "length": 30, "width": 9.803, "height": 9.7, "operation": "join", "targets": ["P"]}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [6.278, 8.951, 15.764], "length": 0.996, "width": 3.746, "height": 3.174, "operation": "join", "targets": ["P"]}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 0.436, "height": 3.417, "base": [27.831, 9.78, 14.33], "axis": [0, 1, 0], "operation": "join", "targets": ["P"]}),
+        );
+        for edges in &fillets {
+            run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 8.849}));
+        }
+        let (built, expected) = (volume(&mut s), low_step_with_a_rib_and_a_boss());
+        assert!((built - expected).abs() < 1e-3, "{fillets:?}: {built} against {expected}");
+    }
+}
+
+/// `fillet-step-boss-ledge-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run --save`): the part
+/// above, its foot and top rounded in one Fillet that came out as 8856.051 mm³. Opened, it is shown as
+/// saved. The rebuild says it came out differently and keeps the saved one. Undo shows the rebuild,
+/// with the volume of the test above.
+#[test]
+fn a_low_step_with_a_boss_0_72_0_rounded_wrong_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-step-boss-ledge-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 8856.051;
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - low_step_with_a_rib_and_a_boss()).abs() < 1e-3, "{}", volume(&mut s));
+}
