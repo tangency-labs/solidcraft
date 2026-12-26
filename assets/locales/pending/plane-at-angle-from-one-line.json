@@ -1,26 +1,26 @@
 {
   "en": {
-    "dialog.angle_plane_base_tip": "Pick a plane or planar face, or leave empty to pass through the axis. At 0°: origin or construction axes use XY aligned to the axis (XZ only if the sine of the angle to vertical is ≤ 1e-6); straight edges require an adjacent flat face along the edge; 2D sketch lines use a plane perpendicular to the sketch."
+    "dialog.angle_plane_base_tip": "Pick a plane or planar face, or leave empty to pass through the axis. At 0°: origin or construction axes use XY aligned to the axis (XZ only if the sine of the angle to vertical is ≤ 10⁻⁶); straight edges require an adjacent flat face along the edge; 2D sketch lines use a plane perpendicular to the sketch."
   },
   "de": {
-    "dialog.angle_plane_base_tip": "Ebene oder ebene Fläche wählen, oder leer lassen, damit die Ebene durch die Achse verläuft. Bei 0°: Ursprungs- oder Konstruktionsachsen verwenden die an der Achse ausgerichtete XY-Ebene (XZ nur, wenn der Sinus des Winkels zur Vertikalen ≤ 1e-6 ist); gerade Kanten benötigen eine angrenzende ebene Fläche entlang der Kante; 2D-Skizzenlinien verwenden eine Ebene senkrecht zur Skizze."
+    "dialog.angle_plane_base_tip": "Ebene oder ebene Fläche wählen, oder leer lassen, damit die Ebene durch die Achse verläuft. Bei 0°: Ursprungs- oder Konstruktionsachsen verwenden die an der Achse ausgerichtete XY-Ebene (XZ nur, wenn der Sinus des Winkels zur Vertikalen ≤ 10⁻⁶ ist); gerade Kanten benötigen eine angrenzende ebene Fläche entlang der Kante; 2D-Skizzenlinien verwenden eine Ebene senkrecht zur Skizze."
   },
   "ja": {
-    "dialog.angle_plane_base_tip": "平面または平らな面を選びます。空欄なら軸を通ります。0° では、原点軸や構築軸は軸に合わせた XY 平面（鉛直方向との角度の正弦が ≤ 1e-6 の場合のみ XZ）を使います。直線エッジにはそのエッジに沿って隣接する平らな面が必要です。2D スケッチの直線はスケッチに垂直な平面を使います。"
+    "dialog.angle_plane_base_tip": "平面または平らな面を選びます。空欄なら軸を通ります。0° では、原点軸や構築軸は軸に合わせた XY 平面（鉛直方向との角度の正弦が ≤ 10⁻⁶ の場合のみ XZ）を使います。直線エッジにはそのエッジに沿って隣接する平らな面が必要です。2D スケッチの直線はスケッチに垂直な平面を使います。"
   },
   "zh": {
-    "dialog.angle_plane_base_tip": "选择平面或平坦的面，留空则穿过所选轴。0° 时：原点轴或构造轴使用对齐该轴的 XY 平面（仅当与竖直方向夹角的正弦 ≤ 1e-6 时使用 XZ）；直边需要沿边相邻的平坦面；二维草图直线使用垂直于草图的平面。"
+    "dialog.angle_plane_base_tip": "选择平面或平坦的面，留空则穿过所选轴。0° 时：原点轴或构造轴使用对齐该轴的 XY 平面（仅当与竖直方向夹角的正弦 ≤ 10⁻⁶ 时使用 XZ）；直边需要沿边相邻的平坦面；二维草图直线使用垂直于草图的平面。"
   },
   "ko": {
-    "dialog.angle_plane_base_tip": "평면이나 평평한 면을 선택합니다. 비워 두면 축을 지납니다. 0°에서 원점 축이나 구성 축은 축에 맞춘 XY 평면을 사용합니다(수직 방향과 이루는 각도의 사인이 ≤ 1e-6일 때만 XZ). 직선 모서리에는 모서리를 따라 인접한 평평한 면이 필요합니다. 2D 스케치 직선은 스케치에 수직인 평면을 사용합니다."
+    "dialog.angle_plane_base_tip": "평면이나 평평한 면을 선택합니다. 비워 두면 축을 지납니다. 0°에서 원점 축이나 구성 축은 축에 맞춘 XY 평면을 사용합니다(수직 방향과 이루는 각도의 사인이 ≤ 10⁻⁶일 때만 XZ). 직선 모서리에는 모서리를 따라 인접한 평평한 면이 필요합니다. 2D 스케치 직선은 스케치에 수직인 평면을 사용합니다."
   },
   "vi": {
-    "dialog.angle_plane_base_tip": "Chọn mặt phẳng hoặc bề mặt phẳng; để trống để đi qua trục. Tại 0°: trục tọa độ hoặc trục dựng hình dùng XY căn theo trục (chỉ dùng XZ khi sin của góc với phương thẳng đứng ≤ 1e-6); cạnh thẳng cần bề mặt phẳng kề dọc theo cạnh; đường thẳng trong bản phác thảo 2D dùng mặt phẳng vuông góc với bản phác thảo."
+    "dialog.angle_plane_base_tip": "Chọn mặt phẳng hoặc bề mặt phẳng; để trống để đi qua trục. Tại 0°: trục tọa độ hoặc trục dựng hình dùng XY căn theo trục (chỉ dùng XZ khi sin của góc với phương thẳng đứng ≤ 10⁻⁶); cạnh thẳng cần bề mặt phẳng kề dọc theo cạnh; đường thẳng trong bản phác thảo 2D dùng mặt phẳng vuông góc với bản phác thảo."
   },
   "ar": {
-    "dialog.angle_plane_base_tip": "اختر مستوى أو وجهًا مستويًا، أو اترك الحقل فارغًا ليمر بالمحور. عند 0°: تستخدم محاور الإحداثيات أو المحاور الإنشائية XY بمحاذاة المحور (ولا تستخدم XZ إلا إذا كان جيب الزاوية مع الاتجاه الرأسي ≤ 1e-6)؛ تتطلب الحواف المستقيمة وجهًا مستويًا مجاورًا على امتداد الحافة؛ وتستخدم خطوط الرسم ثنائي الأبعاد مستوى عموديًا على الرسم."
+    "dialog.angle_plane_base_tip": "اختر مستوى أو وجهًا مستويًا، أو اترك الحقل فارغًا ليمر بالمحور. عند 0°: تستخدم محاور الإحداثيات أو المحاور الإنشائية XY بمحاذاة المحور (ولا تستخدم XZ إلا إذا كان جيب الزاوية مع الاتجاه الرأسي ≤ 10⁻⁶)؛ تتطلب الحواف المستقيمة وجهًا مستويًا مجاورًا على امتداد الحافة؛ وتستخدم خطوط الرسم ثنائي الأبعاد مستوى عموديًا على الرسم."
   },
   "he": {
-    "dialog.angle_plane_base_tip": "בחרו מישור או פאה מישורית, או השאירו ריק כדי לעבור דרך הציר. ב־0°: ציר ראשית או ציר עזר משתמש ב־XY המיושר לציר (XZ רק אם סינוס הזווית לאנך ≤ 1e-6); מקצוע ישר דורש פאה מישורית צמודה לאורכו; קו בסקיצה דו־ממדית משתמש במישור ניצב לסקיצה."
+    "dialog.angle_plane_base_tip": "בחרו מישור או פאה מישורית, או השאירו ריק כדי לעבור דרך הציר. ב־0°: ציר ראשית או ציר עזר משתמש ב־XY המיושר לציר (XZ רק אם סינוס הזווית לאנך ≤ 10⁻⁶); מקצוע ישר דורש פאה מישורית צמודה לאורכו; קו בסקיצה דו־ממדית משתמש במישור ניצב לסקיצה."
   }
 }
