@@ -1053,8 +1053,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, whole_curves, omit_construction } => {
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
-            if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.from.is_some() || extent.symmetric_offset {
-                return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
+            if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.symmetric_offset {
+                return Err(DocError::Invalid("not supported yet: a surface extrude through all, or with symmetric offset".into()));
             }
             // A surface extrude says To Next by its own flag, never the solid extrude's extent one.
             if extent.to_next {
@@ -1066,7 +1066,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if *to_next && extent.to.is_some() {
                 return Err(DocError::Invalid("a surface extrude goes To Next or To Object, not both".into()));
             }
-            let off = extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+            let from = if extent.from.is_some() {
+                sheet_from(doc, vals, f, st, &ss, &sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?, extent)?
+            } else {
+                0.0
+            };
+            let off = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
             // A taper of 0 is the straight sheet, as it is a straight solid extrude.
             let taper = extent.taper.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.filter(|t| *t != 0.0);
             if let Some(taper) = taper {
@@ -1858,6 +1863,40 @@ impl OneCurve<'_> {
     fn joins(&self, s: &Seg2, t: &Seg2) -> bool {
         self.0.find_free_form(s).is_some_and(|id| self.0.find_free_form(t).is_some_and(|other| other == id))
     }
+}
+
+/// The level a surface extrude From Object starts at, found as a solid extrude's is
+/// (`from_object`). A wall starts on a plane parallel to the sketch, so a face or plane at a
+/// slant to it, and a face that is not flat, are refused.
+fn sheet_from(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    ss: &SolvedSketch,
+    chains: &[Vec<Seg2>],
+    extent: &crate::Extent,
+) -> Result<f64> {
+    let regions: Vec<Region2> = chains.iter().map(|c| Region2 { outer: cad_values::Loop2 { segs: c.clone() }, holes: Vec::new() }).collect();
+    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
+    // The face names follow `face_points`: To, then From.
+    let name = f.face_names.get(usize::from(extent.named_picks()[0])).map(String::as_str);
+    let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+    let from = from_object(&ctx, name, extent, &ss.plane, profiles_middle(&ss.plane, &regions), &regions)?;
+    if from.slanted.is_some() {
+        return Err(DocError::Invalid(
+            "not supported yet: a surface extrude from a face or plane at a slant to the sketch; pick one parallel to the sketch or a point".into(),
+        ));
+    }
+    let curved = from.face.filter(|&face| square_face_level(&tst, face, &ss.plane).is_none()).is_some_and(|(bi, fi)| {
+        tst.bodies.get(bi).is_some_and(|b| !matches!(kernel::face_surface(&b.body, fi), Some(kernel::FaceSurface::Plane { .. })))
+    });
+    if curved {
+        return Err(DocError::Invalid(
+            "not supported yet: a surface extrude from a curved face; pick a flat face or plane parallel to the sketch, or a point".into(),
+        ));
+    }
+    Ok(from.level)
 }
 
 /// A surface extrude that ends at the face, vertex or point at `to` (To Object), starting `start`

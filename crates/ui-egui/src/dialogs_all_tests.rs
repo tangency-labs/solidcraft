@@ -994,7 +994,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
         d.op_auto.manual = true;
         super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
     };
-    let cases: [(&str, &str, &str, Set); 16] = [
+    let cases: [(&str, &str, &str, Set); 17] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
         ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
             if let Kind::Extrude { direction, .. } = &mut d.kind {
@@ -1022,6 +1022,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
                 *to_object = true;
             }
         }),
+        ("surface.extrude", "dialog:row:Start", FROM_OBJECT, |d| set_object(&mut d.inputs, &mut d.active, FROM_OBJECT, true)),
         ("construct.plane.at_angle", "dialog:plane_axis_relation", "Pivot", |d| {
             if let Kind::AnglePlane { direction_only, through_axis, .. } = &mut d.kind {
                 (*direction_only, *through_axis) = (true, false);

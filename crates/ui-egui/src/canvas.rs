@@ -249,7 +249,16 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::Sheet(_) => (at, crate::dialogs_sheet::arrow(app, d).or(normal)),
         Kind::Plastic(_) => (at, normal),
         // A surface extrude's profiles stand square to their sketch, as a solid extrude's do.
-        Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => (at, normal),
+        // The arrow starts where the walls do, at the start offset.
+        Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, .. }) => {
+            let offset = if start.trim().is_empty() { 0.0 } else { crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()? };
+            // From Object starts them at the object's level first.
+            let from = normal
+                .and_then(|n| cad_values::Plane::from_normal(at, n))
+                .and_then(|plane| reference_height(app, d, ObjectEnd::From, &plane, at))
+                .unwrap_or(0.0);
+            (normal.map_or(at, |n| at + n * (from + offset)), normal)
+        }
         // The way the first copy goes: Flip turns the arrow round (#8523).
         // A reopened pattern whose first direction is no origin axis keeps it only in `dir1`,
         // as the second keeps `dir2`; a picked direction comes first.

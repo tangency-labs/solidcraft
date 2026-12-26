@@ -2025,6 +2025,112 @@ fn surface_extrude_dialog_takes_a_taper_angle() {
     assert!((width(&h) - 10.0).abs() < 1e-9, "{}", width(&h));
 }
 
+/// Surface Extrude's Start (#36979): an edit keeps the feature's start offset, Profile Plane
+/// drops it, and Offset opens with 5 mm. A 4 mm wall of a line on XY stands from z = offset to
+/// z = offset + 4.
+#[test]
+fn surface_extrude_dialog_keeps_and_changes_the_start_offset() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-3,0],[3,0]],"ids":["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let wall = json!({"sketch":"Base","curves":["l1"],"distance":"4 mm","start_offset":"7 mm","name":"Wall","body_name":"Sheet"});
+    h.app.run("surface.extrude", wall).unwrap();
+    h.frames(4);
+    let saved = |h: &Harness| match h.app.session.doc.features.iter().find(|f| f.name == "Wall").map(|f| &f.kind) {
+        Some(solidcraft_engine::doc::FeatureKind::SurfaceExtrude { extent, .. }) => extent.start_offset.as_ref().map(|s| s.to_string()),
+        _ => panic!("the surface extrude"),
+    };
+    let ends = |h: &Harness| {
+        let bb = solidcraft_engine::kernel::measure(&h.app.session.world_state().unwrap().body("Sheet").unwrap().body).unwrap().bbox;
+        (bb.min.z, bb.max.z)
+    };
+    let edit = |h: &mut Harness| {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+        h.frames(4);
+    };
+    let ok = |h: &mut Harness| {
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    };
+    let start = |h: &mut Harness, choice: &str| {
+        h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+        h.step(&json!({"widget":choice})).unwrap();
+        h.frames(2);
+    };
+    let at = |h: &Harness, low: f64| {
+        let (min, max) = ends(h);
+        assert!((min - low).abs() < 1e-6 && (max - low - 4.0).abs() < 1e-6, "{min} to {max}, wanted from {low}");
+    };
+
+    edit(&mut h);
+    ok(&mut h);
+    assert_eq!(saved(&h).as_deref(), Some("7 mm"));
+    at(&h, 7.0);
+
+    edit(&mut h);
+    start(&mut h, "Profile Plane");
+    assert!(crate::scenario::handle_at("dialog:Offset").is_none());
+    ok(&mut h);
+    assert_eq!(saved(&h), None);
+    at(&h, 0.0);
+
+    edit(&mut h);
+    start(&mut h, "Offset");
+    assert!(crate::scenario::handle_at("dialog:Offset").is_some());
+    ok(&mut h);
+    assert_eq!(saved(&h).as_deref(), Some("5 mm"));
+    at(&h, 5.0);
+}
+
+/// Surface Extrude's Start takes From Object (#36979): an edit keeps the picked face, and the
+/// arrow starts on it. A 4 mm wall from the top of a box 8 mm high stands from z = 8 to 12;
+/// Profile Plane drops the object, and the wall stands from 0 to 4.
+#[test]
+fn surface_extrude_dialog_keeps_the_from_object() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":8,"body_name":"Step"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-3,0],[3,0]],"ids":["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let wall = json!({"sketch":"Base","curves":["l1"],"distance":"4 mm","from":[25,5,8],"name":"Wall","body_name":"Sheet"});
+    h.app.run("surface.extrude", wall).unwrap();
+    h.frames(4);
+    let from = |h: &Harness| match h.app.session.doc.features.iter().find(|f| f.name == "Wall").map(|f| &f.kind) {
+        Some(solidcraft_engine::doc::FeatureKind::SurfaceExtrude { extent, .. }) => extent.from.is_some(),
+        _ => panic!("the surface extrude"),
+    };
+    let at = |h: &Harness, low: f64| {
+        let bb = solidcraft_engine::kernel::measure(&h.app.session.world_state().unwrap().body("Sheet").unwrap().body).unwrap().bbox;
+        assert!((bb.min.z - low).abs() < 1e-6 && (bb.max.z - low - 4.0).abs() < 1e-6, "{} to {}, wanted from {low}", bb.min.z, bb.max.z);
+    };
+    let edit = |h: &mut Harness| {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+        h.frames(4);
+    };
+    let ok = |h: &mut Harness| {
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    };
+
+    edit(&mut h);
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(crate::dialogs::object_on(&dialog.inputs, crate::dialogs::FROM_OBJECT));
+    let arrow = crate::canvas::anchor(&h.app, dialog).unwrap().0;
+    assert!((arrow.z - 8.0).abs() < 1e-6, "{arrow:?}");
+    ok(&mut h);
+    assert!(from(&h));
+    at(&h, 8.0);
+
+    edit(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Start"}})).unwrap();
+    h.step(&json!({"widget":"Profile Plane"})).unwrap();
+    h.frames(2);
+    ok(&mut h);
+    assert!(!from(&h));
+    at(&h, 0.0);
+}
+
 /// Surface Extrude's Extent Type takes To Next (#16537): no pick and no length, OK makes each
 /// wall end at the first body in its way, Flipped runs it the other way, and editing it again
 /// shows To Next with its direction.

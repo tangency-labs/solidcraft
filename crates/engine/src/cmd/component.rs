@@ -2544,7 +2544,12 @@ pub fn pin_picked_placements(s: &Session, kind: &mut FeatureKind) {
 /// before the feature when an edit picks again). Placements are the design's as shown: the
 /// uncaptured moves count, the exploded view does not.
 pub fn pin_picked_placements_in(s: &Session, kind: &mut FeatureKind, own: u64, state: &solidcraft_doc::ModelState) {
-    let FeatureKind::Extrude { extent, .. } = kind else { return };
+    // A surface extrude keeps the placements its From Object was picked at, as a solid one does.
+    let extent = match kind {
+        FeatureKind::Extrude { extent, .. } => extent,
+        FeatureKind::SurfaceExtrude { extent, .. } if extent.from.is_some() => extent,
+        _ => return,
+    };
     extent.picked_placements.clear();
     if (extent.to.is_none() && extent.from.is_none() && extent.to2.is_none()) || s.doc.occurrences.is_empty() {
         return;
@@ -2570,7 +2575,7 @@ fn repin_after_move(s: &mut Session, occurrence: u64) {
         .doc
         .features
         .iter()
-        .filter(|f| matches!(&f.kind, FeatureKind::Extrude { extent, .. }
+        .filter(|f| matches!(&f.kind, FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. }
             if !extent.picked_placements.is_empty() && (f.component == component || extent.picked_placements.iter().any(|p| p.component == component))))
         .map(|f| f.id)
         .collect();

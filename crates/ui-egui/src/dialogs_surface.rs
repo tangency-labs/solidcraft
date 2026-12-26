@@ -19,7 +19,7 @@ use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OPS, op_index};
+use crate::dialogs::{FROM_OBJECT, Kind, OPS, object_on, object_point, op_index};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
@@ -146,6 +146,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             trim_params(p, *trim)
         };
         ; custom {
+            /// `start`: the Start offset from the sketch plane (empty: none), shown while
+            /// `offset_start` (Start is Offset).
             /// `direction`: an index into [`EXTRUDE_SIDES`]; `to_object`: the extent is To Object
             /// (the To Object input holds the pick), with `to_offset` past it (empty: none);
             /// `to_next`: the extent is To Next (each wall runs on until it meets a body).
@@ -159,6 +161,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 to_offset: String,
                 taper: String,
                 taper_present: bool,
+                start: String,
+                offset_start: bool,
             },
             /// `axis`: a stored {origin, dir} axis, used while no axis is picked.
             Revolve {
@@ -752,6 +756,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             to_offset: String::new(),
             taper: "0 deg".into(),
             taper_present: false,
+            start: String::new(),
+            offset_start: false,
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
@@ -781,12 +787,14 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
+/// `opening_offset` is the offset Surface Extrude's Start takes when Offset is first chosen.
 pub(crate) fn rows(
     host: &mut impl ToolBody,
     k: &mut Surf,
     inputs: &mut Vec<SelInput>,
     active: &mut usize,
     drafts: &mut crate::dialogs::ModeDrafts,
+    opening_offset: String,
 ) -> bool {
     let mut enter = false;
     match k {
@@ -913,7 +921,20 @@ pub(crate) fn rows(
             *round = corner == 1;
             render(host, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
         }
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, offset_start } => {
+            let old_start = if object_on(inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
+            let mut start_mode = old_start;
+            render(host, [Field::choice("se_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])]);
+            if start_mode != old_start {
+                *offset_start = start_mode == 1;
+                // The From Object input, the same one Extrude picks its object in.
+                drafts.object(inputs, active, FROM_OBJECT, start_mode == 2);
+                drafts.start_changed(start, old_start, start_mode, opening_offset);
+            }
+            // From Object takes an offset too, as Extrude's does.
+            if start_mode != 0 {
+                enter |= render(host, [Field::expr("start_offset", "Offset", start, "")]);
+            }
             let mut extent = if *to_object {
                 1
             } else if *to_next {
@@ -1556,9 +1577,11 @@ const KEPT_TOOL: &str = "_kept_tool";
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
     let (cmd, mut p) = match k {
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, .. } => {
             need(0, "profiles or curves to extrude")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
+            // Sent empty too: an edit that leaves it out keeps the stored offset.
+            p["start_offset"] = json!(start.trim());
             if *to_next {
                 p["to_next"] = json!(true);
                 p["direction"] = json!(if *direction == 2 { "negative" } else { "positive" });
@@ -1576,6 +1599,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 if extrude_tapers(*direction) && (*taper_present || tapered) {
                     p["taper"] = json!(taper);
                 }
+            }
+            if object_on(inputs, FROM_OBJECT) {
+                p["from"] = object_point(inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
             ("surface.extrude", p)
         }
@@ -2461,6 +2487,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
                 taper_present: extent.taper.is_some(),
+                start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
+                offset_start: extent.start_offset.is_some() && extent.from.is_none(),
             };
             let mut ins = inputs(&k);
             if let Some(input) = ins.first_mut() {
@@ -2471,6 +2499,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 crate::dialogs::set_to_object(&mut ins, &mut active, true);
                 if let Some(input) = ins.iter_mut().find(|i| i.label == "To Object") {
                     input.items = vec![crate::dialogs::face_sel(s, to.0).unwrap_or(Sel::Vertex { body: String::new(), point: to.0 })];
+                }
+            }
+            // From Object comes back as Extrude's does: a plane or construction point as itself,
+            // else the stored point, where it is shown.
+            if let Some(from) = extent.from {
+                let mut active = 0;
+                crate::dialogs::set_object(&mut ins, &mut active, FROM_OBJECT, true);
+                if let Some(input) = ins.iter_mut().find(|i| i.label == FROM_OBJECT) {
+                    let pick = extent.from_ref.as_ref().and_then(|r| crate::dialogs::reference_pick(s, r));
+                    input.items =
+                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(frame, from.0) })];
                 }
             }
             // A symmetric extrude keeps the reading it was made with; a one-sided one made
