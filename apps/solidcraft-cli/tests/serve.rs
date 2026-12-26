@@ -210,6 +210,45 @@ fn the_server_will_not_start_without_a_good_token() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("not on the command line"));
 }
 
+/// The app's files need no token, so the server won't start when designs could be among them.
+#[test]
+fn the_browser_app_and_the_designs_need_separate_folders() {
+    let dir = TempDir::new("overlap");
+    let at = |p: &str| dir.0.join(p);
+    for folder in ["site/designs", "designs/site", "apart"] {
+        std::fs::create_dir_all(at(folder)).unwrap();
+    }
+    for site in ["site", "designs/site", "designs", "apart"] {
+        std::fs::write(at(site).join("index.html"), b"app").unwrap();
+    }
+    let mut cases = vec![("site/designs", "site"), ("designs", "designs/site"), ("designs", "designs")];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(at("site/designs"), at("designs-link")).unwrap();
+        std::os::unix::fs::symlink(at("designs/site"), at("site-link")).unwrap();
+        cases.extend([("designs-link", "site"), ("designs", "site-link")]);
+    }
+    // The bad upload size, judged later, stops a server that would not refuse the folders.
+    let run = |designs: &str, site: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--max-upload", "nonsense", "--dir"])
+            .arg(at(designs))
+            .arg("--web")
+            .arg(at(site))
+            .env("SOLIDCRAFT_SERVE_TOKEN", TOKEN)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for (designs, site) in cases {
+        let err = run(designs, site);
+        assert!(err.contains("one is inside the other"), "--dir {designs} --web {site}: {err}");
+    }
+    let err = run("designs", "apart");
+    assert!(err.contains("--max-upload"), "two separate folders are fine: {err}");
+}
+
 #[test]
 fn files_outside_the_data_folder_are_refused() {
     let s = start("escape", &[]);

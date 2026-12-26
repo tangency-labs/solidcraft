@@ -142,7 +142,7 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--dir FOLDER` | required | The folder served: any existing folder, a git checkout included. Every design the server reads or writes is in it. `--data` is another name for it (the Docker image uses `--data /data`). |
 | `--dir DESIGN.sc` | | Serve the design's folder, and open that design at start: in the browser app, and in every new MCP session. |
 | `--listen ADDR:PORT` | `127.0.0.1:8787` | Where to listen. Loopback unless you say otherwise; a Tailscale address, or `0.0.0.0:8787` in a container. |
-| `--web DIR` | none | The browser app's files (the release's `solidcraft-web-<version>.zip`, unzipped, or `dist/web`). Without it, `/` answers 404 and only the API and MCP are served. |
+| `--web DIR` | none | The browser app's files (the release's `solidcraft-web-<version>.zip`, unzipped, or `dist/web`). Without it, `/` answers 404 and only the API and MCP are served. These files need no token, so this folder and the one served may not be the same or lie inside each other: the server won't start. |
 | `SOLIDCRAFT_SERVE_TOKEN` / `--token-file FILE` | required | The access token (see below). There is no `--token`: arguments are visible to every user in the process list. |
 | `--no-token` | off | No token, for use on this computer only (see the quick start). |
 | `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. |
@@ -372,7 +372,7 @@ is exposed, other web pages open in a token holder's browser, and the contents o
 
 | Threat | Answer |
 | --- | --- |
-| A request without the token | Refused (`401`) before its body is read, on every route but the static files and `health`. |
+| A request without the token | Refused (`401`) before its body is read, on every route but the static files and `health`. The server won't start when the folder of static files and the folder of designs overlap. |
 | Guessing the token | 256 bits from `openssl rand`; at least 32 characters required; digests compared without an early exit; a wait after each refusal. |
 | Sniffing the token or the designs | The server speaks plain HTTP and binds to loopback by default. Reach it through HTTPS (`tailscale serve`, Caddy, nginx); the browser app refuses to send the token over plain HTTP to anything but loopback. |
 | `--no-token` reached from elsewhere | Refused at start with any `--listen` but loopback; then only requests whose `Host` names this computer are served, so a web page that reached it through a DNS name it controls (DNS rebinding) is refused. |
@@ -413,6 +413,7 @@ temporary folder and checks, over real HTTP:
   `0.0.0.0`;
 - a save and load round trip: `PUT`, `GET` the same bytes, `If-Match` with a stale ETag refused;
   an upload over `--max-upload` (`413`) and a chunked body (`411`) write nothing;
+- a `--web` folder that is, holds or lies in the folder served, also through a link, stops the start;
 - a container's setup: `0.0.0.0`, the token from a file, `health` without it, `--max-sessions`, and a
   `screenshot` with no GPU;
 - a reverse proxy that passes `Host` on, and one that rewrites it, with and without `--allow-origin`;

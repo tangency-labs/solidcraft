@@ -20,6 +20,10 @@ impl Site {
         Ok(Site { root })
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// The file for the URL path `path`.
     pub fn get(&self, path: &str) -> Result<Response, HttpError> {
         let not_found = || HttpError::new(404, "no such file");

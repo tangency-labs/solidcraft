@@ -113,6 +113,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let store = files::Store::new(&folder).map_err(|e| format!("serve: {e}"))?;
     let site = one("--web")?.map(|w| web::Site::new(std::path::Path::new(w))).transpose().map_err(|e| format!("serve: {e}"))?;
+    // The app's files need no token, so no design may be among them, nor a client's upload.
+    if let Some(site) = &site
+        && (site.root().starts_with(store.root()) || store.root().starts_with(site.root()))
+    {
+        return Err(format!(
+            "serve: --web {} and --dir {}: one is inside the other, so files would be served without the token; use two separate folders",
+            site.root().display(),
+            store.root().display()
+        ));
+    }
     let number = |name: &str, default: u64, max: u64| -> Result<u64, String> {
         match one(name)? {
             None => Ok(default),
