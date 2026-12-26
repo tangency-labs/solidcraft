@@ -69,6 +69,7 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
+pub(crate) mod cut_face;
 pub mod deferred;
 pub mod delete;
 pub mod design_properties;
@@ -248,6 +249,8 @@ mod prompt_cards_tests;
 mod scale_tests;
 #[cfg(test)]
 mod surface_errors_tests;
+#[cfg(test)]
+mod surface_fullness_tests;
 #[cfg(test)]
 mod timeline_dependents_tests;
 #[cfg(test)]
@@ -688,6 +691,12 @@ pub struct UiState {
     /// Forms: the points picked and dragged are the control cage's own, drawn off the surface,
     /// instead of the points on the surface. A view setting, kept for the session; no Form saves it.
     pub forms_cage: bool,
+    /// Forms, Display → Cage only, an option of `forms_cage`: the cage's faces are drawn, flat, in
+    /// place of the smooth surface, as the triangles the cage editor picks, so what is drawn is what
+    /// is picked (also for what is behind). While an insertion tool, a tool panel or an extrusion
+    /// preview is on, or with Surface chosen, the surface is drawn; the choice stays. A combined
+    /// preview waits while the cage is drawn. Kept for the session; no Form saves it.
+    pub forms_cage_only: bool,
     /// A soft shadow on the ground under the model (seen from above).
     pub ground_shadow: bool,
     /// The world's up axis (Z or Y; #3): the camera, axis view, home view and ground follow it.
@@ -778,6 +787,7 @@ impl Default for UiState {
             last_shaded_style: 0,
             drag_scope: Default::default(),
             forms_cage: false,
+            forms_cage_only: false,
             ground_shadow: true,
             up_axis: Default::default(),
             agent_cursor: Default::default(),
@@ -1250,6 +1260,8 @@ pub struct SolveApp {
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
+    /// A part drag's release computing off the window thread ([`joint_drag::Released`]).
+    pub(crate) released: Option<joint_drag::Released>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
     /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
     pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
@@ -1329,6 +1341,8 @@ pub struct SolveApp {
     /// same number of frames however slowly they run.
     pub status_clock_ms: Option<f64>,
     pub quit_requested: bool,
+    /// The host is closing the app, asked or not ([`SolveApp::force_close`]).
+    close_forced: bool,
     /// How long quitting has waited for queued view memories (`view_memory::quit_may_proceed`).
     quit_wait: std::cell::Cell<view_memory::QuitWait>,
     /// Autosave into the recovery folder (the desktop app turns it on).
@@ -1356,6 +1370,8 @@ pub struct SolveApp {
     pub recovery_discard_all: bool,
     /// The selection's measurement in the view's corner (#7000).
     pub(crate) quick_measure: quick_measure::QuickMeasure,
+    /// Finding a section's cut faces for the picks and the highlight (#6620).
+    pub(crate) cut_faces: cut_face::Finder,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
@@ -1799,6 +1815,7 @@ impl SolveApp {
             deferred_queue: Vec::new(),
             dim_waiting: Vec::new(),
             breaking_links: Vec::new(),
+            released: None,
             rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
@@ -1832,6 +1849,7 @@ impl SolveApp {
             status_sticky_at: None,
             status_clock_ms: None,
             quit_requested: false,
+            close_forced: false,
             quit_wait: std::cell::Cell::new(view_memory::QuitWait::default()),
             autosave: None,
             locks: None,
@@ -1844,6 +1862,7 @@ impl SolveApp {
             reopen_guard_dir: None,
             recovery_discard_all: false,
             quick_measure: Default::default(),
+            cut_faces: Default::default(),
             mesh_units: None,
             revision_dialog: None,
             import_options: None,
@@ -2511,6 +2530,10 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        // A save or a close takes the design with the part where a release still computing puts it.
+        if id.starts_with("file.") || matches!(id, "doc.open" | "document.close") {
+            joint_drag::land(self);
+        }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -2560,6 +2583,10 @@ impl SolveApp {
             };
             if let Some(command) = prototype_command {
                 let result = self.session.execute(command, &params).map_err(|e| e.to_string());
+                if result.is_ok() {
+                    // It told of the edit now taken back or redone, as with the panel's buttons.
+                    self.status = None;
+                }
                 return self.command_completed(command, result);
             }
         }
@@ -2609,6 +2636,8 @@ impl SolveApp {
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
+        library_picks::sync(&mut self.session, &self.preferences);
+        library_places::give(&mut self.session, &self.library_places);
         if id == "timeline.play" {
             let reply = self.session.execute(id, &params).map_err(|e| e.to_string())?;
             let action = serde_json::from_value(reply["action"].clone()).map_err(|e| e.to_string())?;
@@ -2819,6 +2848,9 @@ impl SolveApp {
             {
                 self.set_status(note, false);
             }
+            if matches!(id, "form.prototype.weld" | "form.prototype.unweld" | "form.prototype.tool.apply") && v["symmetry_off"] == true {
+                self.set_status(tr!(self, "forms.symmetry.turned_off").to_owned(), false);
+            }
             // A sketch id can be reused after undo or deletion. Its predecessor's view
             // must never become the starting camera of the newly created sketch.
             if id == "sketch.create"
@@ -2917,6 +2949,17 @@ impl SolveApp {
                 "component.break_link" => {
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
+                    }
+                }
+                // Saved items an edit or a delete took away are not selected: say how many.
+                "named_selection.apply" => {
+                    if let (Some(name), Some(skipped)) = (v.get("selection").and_then(Value::as_str), v.get("skipped").and_then(Value::as_u64))
+                        && skipped > 0
+                    {
+                        use i18n::LocaleNames as _;
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        let status = tr!(language, "ui.named_selection_skipped", name = &language.given_name(name), count = &skipped.to_string());
+                        self.set_localized_status(status, false);
                     }
                 }
                 // What a paste left out (a body transfer) or left attached outside the copy: the
@@ -3099,9 +3142,6 @@ impl SolveApp {
             if id == "view.render_browser" {
                 render_workspace::apply_browser_controls(self, v);
             }
-            if id == "appearance.favorite" {
-                render_workspace::assign::favorite_applied(self, v);
-            }
             if id == "view.render_frame" {
                 render_workspace::shot::apply_frame(self, v);
             }
@@ -3261,14 +3301,17 @@ impl SolveApp {
             Ok(v) if id.starts_with("library.places.") => library_places::command(self, id, &v),
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
-                library_places::adopt(self);
+                library_places::adopt(&self.session, &mut self.library_places);
                 Ok(v)
             }
             // And the user's library picks: a star, and a copy of a library entry.
-            Ok(v) if library_picks::takes(id) => {
-                library_picks::command(self, id, &v);
-                Ok(v)
-            }
+            Ok(v) if library_picks::takes(id) => library_picks::keep(&mut self.preferences, id, &v).map(|starred_look| {
+                if starred_look {
+                    render_workspace::library::favorites_changed(self);
+                }
+                library_picks::sync(&mut self.session, &self.preferences);
+                v
+            }),
             // The view navigator is the app's too.
             Ok(v) if id == "view.navigator" => view_gizmo::command(self, &v),
             // The History timeline bar is a panel of the layout: closing it from its host menu
@@ -3410,6 +3453,7 @@ impl SolveApp {
                     timeline::stop_playback(self);
                     self.menu.props = None;
                     sketch_attachment_ui::clear(self);
+                    stand_up::clear_offer(self);
                     // The old document is already replaced: discard its editor without
                     // applying cancellation hooks (such as restoring its timeline marker).
                     self.dialog = None;
@@ -4193,7 +4237,7 @@ impl SolveApp {
         let moving_placements = id == "solid.move"
             && !self.session.selection.is_empty()
             && self.session.selection.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Occurrence { .. }));
-        if !moving_placements && browser::needs_capture(self, id) && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) {
+        if !moving_placements && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) && browser::asks_capture(self, id) {
             self.tree.capture_prompt = Some(id.to_string());
             return;
         }
@@ -4394,6 +4438,27 @@ impl SolveApp {
         }
         if id == "sketch.edit" {
             self.start_sketch_edit(opener);
+            return;
+        }
+        // Joint Limits and Reach Point used to run with no joint or part, and the engine answered
+        // "`joint` must be an id or name" (#39151).
+        if id == "joint.limits" {
+            self.start_joint_limits(opener);
+            return;
+        }
+        // Reach Point in the window is dragging the part: `joint_drag` runs it on the release.
+        if id == "joint.reach" {
+            self.restore_command_tab();
+            let hint = if self.dialog.is_some() || self.tool.is_some() || sketch_view::active_sketch(self).is_some() {
+                tr!(self, "ui.reach_finish_edit")
+            } else if !dialogs_assembly::any_joint_moves(self) {
+                tr!(self, "ui.joints_none_move")
+            } else if !drag_scope::moves_parts(self) {
+                tr!(self, "ui.reach_enable_drag")
+            } else {
+                tr!(self, "ui.reach_by_dragging")
+            };
+            self.set_status(hint, false);
             return;
         }
         // Edit Feature from a key or command search: the selected feature opens for editing, as
@@ -4843,6 +4908,36 @@ impl SolveApp {
             dialogs::cancel(self);
             self.tool = None;
             self.open_choice_menu(opener, context_menu::Target::EditSketch);
+        }
+    }
+
+    /// Joint Limits started without a joint: Edit Joint opens on the limits of the one picked in
+    /// the Browser or the History, or of the only one that moves; otherwise a list asks which.
+    fn start_joint_limits(&mut self, opener: Option<egui::Rect>) {
+        if let Some(pending) = &mut self.pending_feature_edit {
+            pending.then_start("joint.limits");
+            return;
+        }
+        let movable: Vec<u64> = dialogs_assembly::limit_choices(self).into_iter().map(|(id, _)| id).collect();
+        if movable.is_empty() {
+            self.restore_command_tab();
+            self.set_status(tr!(self, "ui.joints_none_move"), false);
+            return;
+        }
+        let picked: Vec<u64> = movable.iter().copied().filter(|id| self.tree.picked_joints.contains(id)).collect();
+        let joint = match (picked.as_slice(), movable.as_slice()) {
+            ([id], _) => Some(*id),
+            ([], [id]) if self.tree.picked_joints.is_empty() => Some(*id),
+            _ => None,
+        };
+        dialogs::cancel(self);
+        self.tool = None;
+        match joint.and_then(|id| dialogs_assembly::edit_joint_limits(self, id)) {
+            Some(dialog) => {
+                self.view_windows.start_tool_panel(self.docs.current_tab());
+                self.dialog = Some(dialog);
+            }
+            None => self.open_choice_menu(opener, context_menu::Target::JointLimits),
         }
     }
 
@@ -5383,8 +5478,8 @@ impl SolveApp {
             return Vec::new();
         }
         let mut v = self.session.selection.clone();
-        if joint_handles::began_on(self).is_some() {
-            // While dragging a Move handle on the GPU motion table, sub-body highlights
+        if joint_handles::began_on(self).is_some() || joint_drag::released_on(self).is_some() {
+            // While dragging a Move handle on the GPU motion table, or while a release computes, sub-body highlights
             // (face/edge/vertex) would stay at the pre-drag pose and force a CPU world rebuild;
             // highlight their whole body instead so it moves with the GPU motion table.
             for item in &mut v {
@@ -5859,7 +5954,22 @@ impl SolveApp {
     /// Open a chosen file; one whose format has import options (a STEP file, a KiCad board) asks
     /// them first (`import_options`).
     pub fn open_chosen_file(&mut self, path: &str) {
-        self.open_path_async(path);
+        self.open_path_async(&whole_path(path));
+    }
+
+    /// Open the files the system hands over (at launch, from a second launch or a macOS open), each
+    /// with whether it opens read-only. An importer's form that already holds a file keeps it: a
+    /// later file of its kind opens without the form, as in File > Open of several files.
+    pub fn open_handed_files(&mut self, files: impl IntoIterator<Item = (String, bool)>) {
+        self.plugin_menu.keeps_form_file = true;
+        for (path, read_only) in files {
+            if read_only {
+                self.open_chosen_file_read_only(&path);
+            } else {
+                self.open_chosen_file(&path);
+            }
+        }
+        self.plugin_menu.keeps_form_file = false;
     }
 
     /// Open a chosen file read-only (`solidcraft --read-only`): a design's Save then asks for a new
@@ -5870,6 +5980,7 @@ impl SolveApp {
     /// whatever its name (`part.sc.bak`), so it opens read-only too.
     pub fn open_chosen_file_read_only(&mut self, path: &str) {
         use solidcraft_engine::io::formats::{ImportTarget, import_for_path};
+        let path = &whole_path(path);
         let import = import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target);
         let plugin = solidcraft_engine::cmd::runs_plugin_importer(&self.session, "doc.open", &json!({"path": path}));
         if !plugin && import.is_none_or(|target| target == ImportTarget::Design) {
@@ -5961,9 +6072,12 @@ impl SolveApp {
             return;
         }
         let alone = paths.len() == 1;
+        // Dropped together, a second file for one importer's form would replace the first.
+        self.plugin_menu.keeps_form_file = !alone;
         for path in &paths {
             self.drop_one(path, alone);
         }
+        self.plugin_menu.keeps_form_file = false;
         // The Canvas tool holds one picture: of several, the last stays and the others are named.
         let pictures: Vec<String> = paths
             .iter()
@@ -6130,7 +6244,7 @@ impl SolveApp {
         let bounds = viewport::view_bounds(self);
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
-        let shared = self.preferences.navigator_fit;
+        let shared = self.preferences.navigation.navigator_fit;
         self.pending_fit = Some((self.cam, bounds, false, shared));
         self.fit_waits = 0;
         self.cam = if shared { self.navigator_fitted(self.cam) } else { self.fitted(self.cam) };
@@ -6168,12 +6282,19 @@ impl SolveApp {
             if render_workspace::active(self) {
                 return render_workspace::fit_host_product_bounds(self, cam, bounds, layout, &usable);
             }
-            return viewport_layout::fit_host_bounds(cam, bounds, layout, &usable, self.view_fov(), f64::from(self.preferences.home_fit_size));
+            return viewport_layout::fit_host_bounds(
+                cam,
+                bounds,
+                layout,
+                &usable,
+                self.view_fov(),
+                f64::from(self.preferences.navigation.home_fit_size),
+            );
         }
         if render_workspace::active(self) {
             return viewport_layout::fit_product_bounds(cam, bounds, &render_workspace::picture_layout(self, layout));
         }
-        viewport_layout::fit_bounds_sized(cam, bounds, layout, self.view_fov(), f64::from(self.preferences.home_fit_size))
+        viewport_layout::fit_bounds_sized(cam, bounds, layout, self.view_fov(), f64::from(self.preferences.navigation.home_fit_size))
     }
 
     /// `cam` framing the whole model the navigators' way (#10091): looking at the middle of the
@@ -6309,13 +6430,13 @@ impl SolveApp {
             return;
         }
         // Preferences › Navigation: animated (at a chosen speed) or immediate.
-        if !self.preferences.look_at_anim {
+        if !self.preferences.navigation.look_at_anim {
             self.cam = to;
             self.cam_anim = None;
             return;
         }
         let mut anim = CameraAnim::new(self.cam, to, self.now);
-        let speed = f64::from(self.preferences.look_at_speed);
+        let speed = f64::from(self.preferences.navigation.look_at_speed);
         if speed.is_finite() && speed > 0.0 {
             anim.duration /= speed;
         }
@@ -6348,7 +6469,7 @@ impl SolveApp {
     /// navigators' Home, faces, corners, arrows and axes (`navigator_fitted`).
     pub fn animate_to_fitted(&mut self, to: Camera) {
         let Ok(bounds) = solidcraft_engine::view::bounds(&self.session) else { return };
-        let shared = self.preferences.navigator_fit;
+        let shared = self.preferences.navigation.navigator_fit;
         let framed = if shared { self.navigator_fitted(to) } else { self.fitted(to) };
         self.animate_to(framed);
         self.pending_fit = Some((to, bounds, true, shared));
@@ -6413,7 +6534,7 @@ impl SolveApp {
             to.set_view(StandardView::Iso);
         }
         if let Some(bounds) = preview_bounds {
-            let shared = home && self.preferences.navigator_fit;
+            let shared = home && self.preferences.navigation.navigator_fit;
             self.pending_fit = Some((to, bounds, true, shared));
             to = if shared {
                 self.navigator_fitted_bounds(to, &bounds).unwrap_or_else(|| self.fitted_bounds(to, &bounds))
@@ -6423,7 +6544,7 @@ impl SolveApp {
         } else if home {
             // With the navigators' Fit on, Home shares their zoom, so a face clicked after it
             // keeps the zoom (#10091).
-            let shared = self.preferences.navigator_fit;
+            let shared = self.preferences.navigation.navigator_fit;
             self.pending_fit = Some((to, viewport::view_bounds(self), true, shared));
             to = if shared { self.navigator_fitted(to) } else { self.fitted(to) };
         } else {
@@ -6538,7 +6659,7 @@ impl SolveApp {
         ui_kit::set_viewport_half_height(ctx, self.cam.half_height());
         // The orbit's wrap setting covers label drags too; a synthetic drag (control channel,
         // scripts) has no real cursor to move.
-        ui_kit::set_scrub_cursor_wrap(ctx, self.preferences.orbit_cursor_wrap && !self.synthetic_press);
+        ui_kit::set_scrub_cursor_wrap(ctx, self.preferences.navigation.orbit_cursor_wrap && !self.synthetic_press);
         // Tab or Shift+Tab into any text or number box selects its text, app-wide.
         ui_kit::install_keyboard_focus(ctx);
         // A setting the organization's policy sets keeps its value, whatever changed it.
@@ -6622,7 +6743,7 @@ impl SolveApp {
         }
         prefs::apply(self, ctx);
         library_places::sync(self, ctx);
-        library_picks::sync(self);
+        library_picks::sync(&mut self.session, &self.preferences);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
         self.apply_look(ctx);
         self.publish_tab_accent(ctx);
@@ -7163,7 +7284,11 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
-            // The quit waits for its answer, clean view or not.
+            // Quitting waits for an export, then for its answer, clean view or not. The operations
+            // panel is in the clean view too; the card is there for when it can't show the export.
+            if self.quit_waits_for_export() {
+                file_load::show(self, ui.ctx());
+            }
             update::at_quit::show(self, ui.ctx());
             return;
         }
@@ -7314,12 +7439,31 @@ impl SolveApp {
         }
     }
 
-    /// Whether the host can close: queued view preferences have reached disk, or quitting has
+    /// A close nobody chose: the system is stopping, or the graphics device is lost for good.
+    /// It doesn't wait for an export, since unsaved changes have to be kept while there is time,
+    /// nor for an answer about the background programs still at work (`update::at_quit`).
+    pub fn force_close(&mut self) {
+        self.quit_requested = true;
+        self.close_forced = true;
+        update::at_quit::system_quit(self);
+    }
+
+    /// Quitting the person chose waits for an export still to be written. A close the host forces
+    /// doesn't, also one that comes while a chosen quit is waiting.
+    pub(crate) fn quit_waits_for_export(&self) -> bool {
+        self.quit_requested && self.docs.quit_chosen && !self.close_forced && self.file_load.exporting(self.docs.current_tab())
+    }
+
+    /// Whether the host can close: an export the person's quit waits for is on disk (the window stays, with
+    /// its progress and Cancel); queued view preferences have reached disk, or quitting has
     /// waited `view_memory::QUIT_WAIT` (10 s) for them (another process may hold their file); and
     /// what quitting does about the other programs from this installation is decided
     /// (`update::at_quit`).
     pub fn ready_to_quit(&self) -> bool {
-        self.quit_requested && crate::view_memory::quit_may_proceed(&self.quit_wait) && update::at_quit::settled(self)
+        self.quit_requested
+            && !self.quit_waits_for_export()
+            && crate::view_memory::quit_may_proceed(&self.quit_wait)
+            && update::at_quit::settled(self)
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
@@ -8016,6 +8160,17 @@ pub fn command_label(id: &str) -> &str {
     solidcraft_engine_app::find_command(id).map_or(id, |c| c.label)
 }
 
+/// `path` as a whole path. A file named on the command line may be relative to the folder
+/// SolidCraft was started in, while the tab's file is also kept for the recent list, the designs
+/// reopened at the next start and recovery, which are read from any folder.
+fn whole_path(path: &str) -> String {
+    let typed = std::path::Path::new(path);
+    if cfg!(target_arch = "wasm32") || !typed.is_relative() || path.contains("://") {
+        return path.to_string();
+    }
+    std::path::absolute(typed).ok().and_then(|p| p.into_os_string().into_string().ok()).unwrap_or_else(|| path.to_string())
+}
+
 /// Format a file path for user-facing notices and labels.
 ///
 /// Native OS paths are returned unchanged. Browser virtual-filesystem mount
@@ -8133,6 +8288,8 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "component.move_features",
     "component.relink",
     "drawing.sketch.create",
+    "joint.limits",
+    "joint.reach",
     "occurrence.properties",
     "select.filter",
     "select.mode",

@@ -59,6 +59,8 @@ pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+pub(crate) mod annotation_rules;
+mod annotation_zone;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
@@ -185,6 +187,7 @@ pub use drawing_dimension::picked_face_across as drawing_picked_face_across;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
+pub use drawing_dimension::traced_edge as drawing_traced_edge;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
@@ -266,6 +269,7 @@ pub use file::use_import_cache_dir;
 pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
+pub use frame_rotate_member::{lines_to_touch, member_touching};
 pub use gears::gear_diameters;
 #[doc(hidden)]
 pub use inspect::color_param;
@@ -274,6 +278,7 @@ pub use join_pieces::addition;
 pub use joints::FRAME_BUDGET;
 pub use joints::MAX_REACH_JOINTS;
 pub use joints::automatic_joint_name;
+pub use joints::automatic_joint_suffix;
 pub use joints::drive_preview;
 pub use joints::joint_name_for_kind;
 pub use joints::posed_joints;
@@ -364,6 +369,7 @@ pub mod mass_properties;
 mod material_properties;
 mod materials;
 mod measure_exact;
+mod measure_loop;
 mod measure_moments;
 pub(crate) mod measure_sel;
 mod measure_shape;
@@ -388,6 +394,7 @@ mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
 pub(crate) mod piece_names;
+mod round_names;
 pub use piece_names::{KEPT_AS_ONE, STEPS_TO_CHECK};
 mod plugin;
 #[cfg(test)]
@@ -980,10 +987,7 @@ fn family(key: &str) -> &'static [CommandSpec] {
     match FAMILIES.get() {
         Some(families) => families.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(&[]),
         None if cfg!(test) => &[],
-        None => panic!(
-            "solidcraft_engine_app::install() was not called before the first command lookup \
-             (a test binary gets it by listing solidcraft-engine-app under [dev-dependencies] with the `test-support` feature)"
-        ),
+        None => panic!("no command families installed: add `solidcraft_engine_app::install();` as the first line of `main`, or of the test"),
     }
 }
 
@@ -1086,6 +1090,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_zone::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
