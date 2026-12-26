@@ -87,7 +87,8 @@
 //! [`Curve::proved_near`], with an allowance of its own); for two B-splines,
 //! [`certified_hausdorff`](crate::nurbs::crv_deviation::certified_hausdorff) over the run. That
 //! bound cuts both whole curves into their Bézier pieces, so it is asked of [`MAX_PIECES`] control
-//! points at most, the two together. Where neither holds, the tubes decide.
+//! points at most, the two together, and polls the kernel's cancel token as it cuts. Where neither
+//! holds, the tubes decide.
 //!
 //! Deviations: not a port. Curves of other kinds (offset, composite, iso, projected and
 //! curve-on-surface curves, a Hermite curve, a conic without its B-spline) have no hull
@@ -107,6 +108,7 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::crv_deviation::certified_hausdorff_with_poll;
 use crate::nurbs::math::gamma;
 use std::cell::OnceCell;
 
@@ -2235,14 +2237,15 @@ impl Curve {
                     (Some(a), Some(b))
                         if a.cpts().len().saturating_add(b.cpts().len()) <= SPLINE_POINTS =>
                     {
-                        k.check_cancelled(OP)?;
-                        crate::nurbs::crv_deviation::certified_hausdorff(
+                        // a bound that can't be formed proves nothing; a stop is passed on
+                        soft(certified_hausdorff_with_poll(
                             a,
                             [mine.min(), mine.max()],
                             b,
                             [theirs.min(), theirs.max()],
-                        )
-                        .is_ok_and(|bound| bound <= radius)
+                            || k.check_cancelled(OP),
+                        ))?
+                        .is_some_and(|bound| bound <= radius)
                     }
                     _ => false,
                 }
@@ -3009,6 +3012,52 @@ mod tests {
                 matches!(run, Overlap::Unproved(_)),
                 !proved,
                 "{count}: {run:?}"
+            );
+        }
+    }
+
+    /// A stop that comes while two long splines are bounded whole ends the overlap with the stop,
+    /// and is not read as a run that isn't proved. Each spline has 1000 points of degree 3, so
+    /// 997 Bezier pieces, and the bound asks at least once for each of the two's.
+    #[test]
+    fn a_stop_during_the_splines_bound_ends_the_overlap() {
+        use crate::kernel::CancelToken;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::knots::clamped_uniform;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::SolidError;
+        let count = 1000_u32;
+        let points = (0..count).map(|i| {
+            let x = f64::from(i);
+            CPoint::new(x, 0.001 * x * x, 0.0, NOW)
+        });
+        let knots = clamped_uniform(1000, 3).unwrap();
+        let nurb = Nurb::new(points.collect(), 3, knots).unwrap();
+        let curve = || Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, true));
+        let (a, b) = (curve(), curve());
+        let whole = a.natural_interval();
+        let with = |n: u64| {
+            let mut k = Kernel::default();
+            let token = CancelToken::after_polls(n);
+            k.set_cancel_token(token.clone());
+            (k, token)
+        };
+        // the polls of finding the run, which come before the bound's
+        let (k, token) = with(u64::MAX);
+        let found = a.run_with(&k, &whole, &b, &whole, 1e-6).unwrap();
+        assert!(found.is_some());
+        let before = token.polls().unwrap();
+        let (k, token) = with(u64::MAX);
+        let run = a.certified_overlap(&k, &whole, &b, &whole, 1e-6);
+        assert!(matches!(run, Ok(Overlap::Proved(_))), "{run:?}");
+        let polls = token.polls().unwrap();
+        assert!(polls >= before + 2 * 997, "{before}, {polls}");
+        for n in [before + 1, before + 997, polls - 1, polls] {
+            let (k, _) = with(n);
+            let run = a.certified_overlap(&k, &whole, &b, &whole, 1e-6);
+            assert!(
+                run.as_ref().is_err_and(SolidError::is_cancelled),
+                "{n}: {run:?}"
             );
         }
     }
