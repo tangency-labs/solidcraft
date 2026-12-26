@@ -29,7 +29,7 @@ pub const OPFS: &str = disk::OPFS_PREFIX;
 /// Paths written here are handed to the user as downloads.
 pub const DOWNLOADS: &str = disk::DOWNLOADS_PREFIX;
 /// Files brought in from the computer.
-pub const UPLOAD: &str = "/upload/";
+pub const UPLOAD: &str = disk::UPLOAD_PREFIX;
 /// A kept copy includes both the document and its unfinished Form revision.
 pub type KeptRevision = (u64, Option<solidcraft_engine::recovery::FormRevision>);
 
@@ -104,6 +104,10 @@ pub struct Files {
     writing: Cell<bool>,
     /// The paths of the writes queued or under way.
     pending: RefCell<Vec<String>>,
+    /// Files from the computer being read now ([`Reading`]).
+    reading: Cell<usize>,
+    /// [`vfs::changes`] when [`let_go_of_passing`] last looked.
+    passing_checked: Cell<u64>,
 }
 
 pub type SaveOutcome = Result<(), String>;
@@ -299,6 +303,14 @@ pub(crate) async fn write_handle(h: &FileSystemFileHandle, bytes: &[u8]) -> Resu
     result
 }
 
+async fn read_file(name: &str) -> Result<Vec<u8>, String> {
+    if local_only() {
+        let text = local()?.get_item(&crate::channel::key(&format!("{LOCAL_PREFIX}{name}"))).map_err(err)?;
+        return text.map(|text| decode(&text)).ok_or_else(|| "no such file".to_string());
+    }
+    read_handle(&file_handle(&root().await?, name, false).await?).await
+}
+
 async fn remove_file(name: &str) -> Result<(), String> {
     if local_only() {
         let st = local()?;
@@ -366,6 +378,9 @@ async fn read_all() -> Result<Vec<(String, Vec<u8>, f64)>, String> {
 /// Ask the browser to keep the storage (not evict it under pressure), then load every stored
 /// file into the engine's files.
 pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
+    // Checked as a command writes, not in `flush`: by then the command has answered that it wrote,
+    // and the recovery copy waiting in the engine's files is gone (#35267).
+    vfs::set_write_refusal(disk::own_file_refusal);
     files.suppress_recovery_after_leave.set(suppress_recovery_after_leave);
     if let Some(sm) = storage_manager().filter(|sm| has(sm, "persist"))
         && let Ok(p) = sm.persist()
@@ -505,6 +520,44 @@ pub fn flush(files: &Rc<Files>) {
             }
             disk::WriteTo::Memory => {}
         }
+    }
+}
+
+/// Let go of the oldest imports and exports once they fill more than [`disk::PASSING_BYTES`]: the
+/// engine's files are the page's memory, and nothing else removes these until it is reloaded.
+/// Only call this while no import reads or waits for its file. It waits itself while a file from
+/// the computer is being read ([`Reading`]), and does nothing until the engine's files change.
+pub fn let_go_of_passing(files: &Files) {
+    if files.reading.get() > 0 || files.passing_checked.get() == vfs::changes() {
+        return;
+    }
+    let held = [UPLOAD, DOWNLOADS]
+        .into_iter()
+        .flat_map(vfs::list)
+        .filter(|(path, _)| disk::passes_through(path))
+        .map(|(path, bytes)| (vfs::arrived(&path), path, bytes))
+        .collect();
+    for path in disk::passing_to_drop(held, disk::PASSING_BYTES) {
+        let _ = vfs::remove(&path);
+    }
+    files.passing_checked.set(vfs::changes());
+}
+
+/// A file from the computer being read. A glTF file's buffers may arrive before it does, so
+/// [`let_go_of_passing`] waits until every read has ended, in a file or an error.
+struct Reading(Rc<Files>);
+
+impl Reading {
+    fn start(files: &Rc<Files>) -> Self {
+        files.reading.set(files.reading.get().saturating_add(1));
+        Self(files.clone())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.reading.set(self.0.reading.get().saturating_sub(1));
+        self.0.wake();
     }
 }
 
@@ -730,7 +783,19 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
             });
         }
         None => {
+            // A backup this page began may have been replaced since by another tab's: that one is
+            // not this page's to take away. One it recovered or the user gave up goes, whoever
+            // wrote it.
+            let page = files.autosave_owned.get().then(|| files.keep_page.borrow().clone());
             spawn_local(async move {
+                if let Some(page) = page
+                    && read_file(RECOVERY_META).await.is_ok_and(|meta| crate::autosave_of_another_page(&meta, &page))
+                {
+                    files.autosave_owned.set(false);
+                    let _ = finished.send(true);
+                    files.wake();
+                    return;
+                }
                 let mut deleted = true;
                 for name in [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY) {
                     if let Err(error) = remove_file(name).await {
@@ -927,6 +992,7 @@ pub fn pick_from_disk(files: &Rc<Files>, intent: Intent) {
                 let r = async {
                     let p: js_sys::Promise = promise.map_err(err)?.dyn_into().map_err(|_| "no promise".to_string())?;
                     let handles: Array = JsFuture::from(p).await.map_err(err)?.dyn_into().map_err(|_| "no files".to_string())?;
+                    let _reading = Reading::start(&files);
                     for h in handles.iter() {
                         let h: FileSystemFileHandle = h.dyn_into().map_err(|_| "not a file".to_string())?;
                         let bytes = read_handle(&h).await?;
@@ -972,7 +1038,9 @@ fn input_picker(files: &Rc<Files>, intent: Intent) {
         for i in 0..list.length() {
             let Some(f) = list.get(i) else { continue };
             let files = files.clone();
+            let reading = Reading::start(&files);
             spawn_local(async move {
+                let _reading = reading;
                 match blob_bytes(&f).await {
                     Ok(b) => files.arrive(f.name(), b, intent),
                     Err(e) => files.say(format!("{}: {e}", f.name()), true),
@@ -1120,7 +1188,9 @@ pub fn take_drops(files: &Rc<Files>, raw: &mut egui::RawInput, theme: bool) {
     let intent = if theme { Intent::Theme } else { Intent::Insert };
     for f in std::mem::take(&mut raw.dropped_files) {
         let files = files.clone();
+        let reading = Reading::start(&files);
         spawn_local(async move {
+            let _reading = reading;
             let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
             match f.bytes_async().await {
                 Ok(b) => files.arrive(name, b, intent),

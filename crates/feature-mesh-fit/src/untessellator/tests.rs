@@ -44,6 +44,26 @@ fn a_tessellated_cylinder_is_fitted_a_cylinder_and_two_planes() {
     assert_eq!((made.brep.surface_faces(), made.brep.facet_faces(), made.brep.bodies), (3, 0, 1));
 }
 
+/// The mesh's own volume, and a bound on what lies between it and its solid. The prism on a regular n-gon of radius
+/// r has the area n/2 r² sin(2π/n), the cylinder π r². The bound holds the difference and is no looser than ten times
+/// it plus what the tolerance gives over the whole surface, however long the cylinder's facets are.
+#[test]
+fn the_volume_gap_of_a_tessellated_cylinder_bounds_its_facets_error() {
+    let (radius, n, tolerance) = (10.0, 64u32, 0.001);
+    for height in [20.0, 2000.0] {
+        let (positions, triangles) = cylinder(radius, height, n);
+        let made = reconstruct(&positions, &triangles, tolerance).unwrap().brep;
+        let turn = std::f64::consts::TAU / f64::from(n);
+        let prism = 0.5 * f64::from(n) * radius * radius * turn.det_sin() * height;
+        let missing = std::f64::consts::PI * radius * radius * height - prism;
+        assert!((made.mesh_volume - prism).abs() < 1e-9 * prism, "{} against {prism}", made.mesh_volume);
+        let surface = std::f64::consts::TAU * radius * (radius + height);
+        // the tolerance for the solid itself, for how far the fit is off the vertices, and for how far they moved
+        assert!(made.volume_gap > missing, "{} under {missing}", made.volume_gap);
+        assert!(made.volume_gap < 10.0 * missing + 3.0 * made.tolerance * surface, "{} for {missing}", made.volume_gap);
+    }
+}
+
 type Facets = [[[f64; 3]; 3]];
 
 /// The solid of facets painted on surfaces: each part is its facets and the surface they were fitted, at 0.05 mm.

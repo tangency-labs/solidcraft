@@ -153,7 +153,7 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             let probe = e.replace("Thickness", "(1 mm)");
             // The text the rule was saved with in this field stays, given again too (#38118).
             let saved = before.iter().find(|(at, _)| *at == k).map(|(_, old)| old.replace("Thickness", "(1 mm)"));
-            let kept = super::features::SavedValues::keep(saved.as_deref());
+            let kept = super::features::SavedValues::keep(&s.doc, saved.as_deref());
             check_expr(s, &probe, kind, cmd, k)?;
             drop(kept);
             // A bare length is in the design's unit: `0.1` is `0.1 in` in an inch design.

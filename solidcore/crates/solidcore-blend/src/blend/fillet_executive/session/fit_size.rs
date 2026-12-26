@@ -1249,7 +1249,7 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         if on_edge {
             return Ok(None); // a radius law: no single size
         }
-    } else if solver_type == FilletSolverType::ConstDist && base.station_setbacks().is_none() {
+    } else if solver_type == FilletSolverType::ConstDist && base.station_size().is_none() {
         kind = FitKind::Chord; // a ball of any radius, sized by its chord
         max = 20.0 * smos_max(off[0], off[1]);
     } else if let (FilletSolverType::ConstDist, Some([a, b])) =
@@ -1438,9 +1438,10 @@ fn splits_one_surface(k: &Kernel, target: &mut Brep, e: EdgeId) -> Result<bool> 
 }
 
 /// The pieces of edge `e`'s curve from `e` on past its end `at`, `e` first, and the vertex the
-/// last one ends at: at a vertex whose only other edges are one that splits a surface
-/// ([`splits_one_surface`]) and one other, that other edge is `e`'s own curve run on, split only
-/// by the surface's parameterisation.
+/// last one ends at. At a vertex with one other edge, that edge is `e`'s own curve run on between
+/// the same two faces (#37799: a slanted rim is two edges that meet at its highest point). So is
+/// the one other edge at a vertex where the second splits a surface ([`splits_one_surface`]),
+/// split only by the surface's parameterisation.
 ///
 /// # Errors
 /// Those of the topology lookups and the seam test.
@@ -1456,15 +1457,16 @@ fn run_across_splits(
         let last = pieces.last().copied().unwrap_or(e);
         let mut others = crate::topology::vertex::edges(target, at, None)?;
         others.retain(|&x| x != last);
-        let &[a, b] = others.as_slice() else {
-            break;
-        };
-        let next = match (
-            splits_one_surface(k, target, a)?,
-            splits_one_surface(k, target, b)?,
-        ) {
-            (true, false) => b,
-            (false, true) => a,
+        let next = match *others.as_slice() {
+            [a] => a,
+            [a, b] => match (
+                splits_one_surface(k, target, a)?,
+                splits_one_surface(k, target, b)?,
+            ) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => break,
+            },
             _ => break,
         };
         let (start, end) = edge::start_end_vertices(target, next)?;
@@ -1478,8 +1480,8 @@ fn run_across_splits(
     Ok((pieces, at))
 }
 
-/// Edge `e` with every piece its curve runs on into at either end across a split of its faces'
-/// surfaces ([`run_across_splits`]), and the vertices the whole of it ends at (none for a closed
+/// Edge `e` with every piece its curve runs on into at either end ([`run_across_splits`]),
+/// and the vertices the whole of it ends at (none for a closed
 /// edge).
 ///
 /// # Errors
@@ -1848,6 +1850,17 @@ fn rolls_through(
     Ok(contact.map(|on| on.distance(q) <= tol))
 }
 
+/// Where [`bands_meet_at`] looks for two bands' meeting. A place is left out only where none is
+/// there, so the answer is that of both.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MeetingPlaces {
+    /// Abreast of both edges: not where the bands are proved apart
+    /// ([`super::band_reach::BandReach::apart_from`]).
+    pub(super) along: bool,
+    /// Past an end of either edge: not where each edge of the face there is blended too.
+    pub(super) past_an_end: bool,
+}
+
 /// `SmFilletSolver::BandsMeetAt(rOther, lMine, lTheirs, ...)`: the radius at which this
 /// constant ball's rail on its face `mine` first reaches into the band `other` takes off
 /// the same face (its face `theirs`), both blends at that radius. `None` where the two do
@@ -1855,20 +1868,20 @@ fn rolls_through(
 /// Both solvers' radii are their own again after. Not the fork's (#21345): the least of that
 /// and the radius at which the two rails, run on past an end of either edge, meet on the
 /// face's boundary there, which the stations along the edge do not reach, on an edge that none
-/// of the call's `blended` edges is.
+/// of the call's `blended` edges is. Each of the two is looked for where `places` says it may be.
 ///
 /// # Errors
 ///
 /// Those of the section solves, [`ball_through`] and the evaluations; `SM_ERR_NULL_POINTER` without an offset
 /// surface the fit reads ([`SolverFailure::OffsetSurfaceMissing`]).
-pub fn bands_meet_at(
+pub(super) fn bands_meet_at(
     k: &Kernel,
     target: &mut Brep,
     this: &mut SolverObject,
     other: &mut SolverObject,
-    mine: usize,
-    theirs: usize,
+    [mine, theirs]: [usize; 2],
     blended: &[EdgeId],
+    places: MeetingPlaces,
 ) -> Result<Option<f64>> {
     let (rolls, law) = rolls_a_ball(this);
     let (other_rolls, other_law) = rolls_a_ball(other);
@@ -1999,6 +2012,10 @@ pub fn bands_meet_at(
         Ok(smos_min(least, smos_min(f1, f2)))
     };
     let stations = 'stations: {
+        if !places.along {
+            break 'stations None;
+        }
+        k.work_counters.add_band_meet_search();
         let (mut hi, mut lo) = (own, 0.0);
         let least = least_at(target, this, other, hi)?;
         if !(least <= 0.0) {
@@ -2029,7 +2046,11 @@ pub fn bands_meet_at(
         )?
     };
     // the stations lie along the edge: rails that run on past its ends meet beyond them
-    let past = bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?;
+    let past = if places.past_an_end {
+        bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?
+    } else {
+        None
+    };
     Ok(match (stations, past) {
         (Some(s), Some(p)) => Some(smos_min(s, p)),
         (s, p) => s.or(p),
@@ -2085,11 +2106,11 @@ fn bands_meet_past_an_end(
     let search_other = BallSearch::prepare(k, other)?;
     let mut found: Option<f64> = None;
     for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
-        if e == ea || e == eb || blended.contains(&e) {
-            continue;
-        }
         let (p0, p1) = edge::start_end_vertices(target, e)?;
         if ![p0, p1].iter().any(|v| v.is_some() && ends.contains(v)) {
+            continue;
+        }
+        if e == ea || e == eb || blended.contains(&e) {
             continue;
         }
         let Some(curve) = edge::evaluation_curve(target, e)? else {

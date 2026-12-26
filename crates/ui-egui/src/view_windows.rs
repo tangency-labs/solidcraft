@@ -1568,6 +1568,10 @@ fn overlay_bar(app: &mut SolveApp, ui: &mut Ui, id: WindowId, canvas: egui::Rect
 
 fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome, had_dialog: bool, panel_context: PanelContext<'_>) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    // Each drawing of this window asks for its rings again, as the main window's does
+    // ([`crate::refused_part::next_frame`], run in this window's logic).
+    app.viewport.refused_ring_drawn = true;
+    app.viewport.refused_ring_next.clear();
     if is_clean(app) {
         let tab = app.docs.current_tab();
         if app.view_windows.child_tool_owner(tab) == Some(id) {
@@ -1838,6 +1842,7 @@ impl Host {
     fn swap(&mut self, app: &mut SolveApp) {
         self.viewport.gpu = app.viewport.gpu;
         self.viewport.gpu_unavailable = app.viewport.gpu_unavailable;
+        self.viewport.rounded_depth = app.viewport.rounded_depth;
         std::mem::swap(&mut app.viewport, &mut self.viewport);
         std::mem::swap(&mut app.shell, &mut self.shell);
         std::mem::swap(&mut app.window_title, &mut self.title);
@@ -1847,6 +1852,12 @@ impl Host {
         std::mem::swap(&mut app.menu, &mut self.menu);
         std::mem::swap(&mut app.preview, &mut self.preview);
     }
+}
+
+/// The view state of the `i`th view window, the one its own passes swap in (for tests).
+#[cfg(test)]
+pub(crate) fn host_viewport_mut(app: &mut SolveApp, i: usize) -> Option<&mut crate::viewport::ViewportState> {
+    app.view_windows.hosts.get_mut(i).map(|host| &mut host.viewport)
 }
 
 /// Called only after every child has restored its temporary root app state.

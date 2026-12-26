@@ -533,13 +533,15 @@ fn each_status_gives_its_kind() {
         label: None,
         hatches: Vec::new(),
         records: None,
+        left_out: None,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
-    assert!(
-        view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
-            .is_none()
-    );
+    assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
+    // A drawn view that leaves its perforations' holes out (#38911) says so.
+    let left_out = ViewState { status: ViewStatus::Drawn, left_out: Some("40 holes".into()), ..failed };
+    let finding = view_finding(7, &left_out).unwrap();
+    assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "40 holes", object_of(CheckedKind::View, 9)));
     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
     let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
     for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {

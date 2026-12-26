@@ -510,6 +510,12 @@ pub trait Seg2Geom {
         }
         pieces
     }
+    /// The stretch of this line that lies on the line `other`, which may run on past either end of
+    /// it: a cover for [`Seg2Geom::uncovered_by`], which takes only one that lies on the segment all
+    /// along. It runs this line's way between the closest points to the ends of `other`, each within
+    /// `tol` of `other` as drawn, and is longer than `tol`: lines that only cross or touch share
+    /// nothing. `None` unless both are lines.
+    fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2>;
     /// The two halves of the segment (same kind, exact).
     fn split_half(&self) -> (Seg2, Seg2);
     /// Contribution to the loop's signed area (shoelace integral ½∮(x dy − y dx)).
@@ -952,6 +958,18 @@ impl Seg2Geom for Seg2 {
             }
         }
         t
+    }
+    fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2> {
+        let (Seg2::Line { .. }, Seg2::Line { .. }) = (self, other) else {
+            return None;
+        };
+        let (s, e) = (
+            self.closest_param(other.start()),
+            self.closest_param(other.end()),
+        );
+        let (a, b) = (self.point_at(s.min(e)), self.point_at(s.max(e)));
+        let on_other = other.distance_to(a) <= tol && other.distance_to(b) <= tol;
+        (on_other && a.dist(b) > tol).then_some(Seg2::Line { a, b })
     }
     fn split_half(&self) -> (Seg2, Seg2) {
         match *self {
@@ -1706,6 +1724,135 @@ pub enum TextCorner {
     Flat,
 }
 
+/// Where a text cubic's bounding box is largest, of all the ways its plane can lie in space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidestPlacement {
+    /// The box's diagonal there, never less than it is, and a thousandth for the directions the
+    /// search leaves out between its steps. It says how much of a curve to cut; whether the cut
+    /// letter is sound is the kernel's check to say.
+    pub diagonal: f64,
+    /// The direction of the cubic's x axis there, a unit vector.
+    pub x: cad_values::Vec3,
+    /// The direction of its y axis, square to `x`.
+    pub y: cad_values::Vec3,
+}
+
+/// The images of the x and y axes under a turn by `turn` about z, then by `tilt` about x, then by
+/// `about` about z again.
+fn text_plane_axes([turn, tilt, about]: [f64; 3]) -> (cad_values::Vec3, cad_values::Vec3) {
+    let (turn_sin, turn_cos) = det::sin_cos(turn);
+    let (tilt_sin, tilt_cos) = det::sin_cos(tilt);
+    let (about_sin, about_cos) = det::sin_cos(about);
+    let place = |u: f64, v: f64| {
+        let flat = tilt_cos * v;
+        cad_values::Vec3::new(
+            about_cos * u - about_sin * flat,
+            about_sin * u + about_cos * flat,
+            tilt_sin * v,
+        )
+    };
+    (place(turn_cos, turn_sin), place(-turn_sin, turn_cos))
+}
+
+/// The squared diagonal of the box round `samples` in the plane with the axes `x` and `y`.
+fn text_box_diagonal2(samples: &[Vec2], (x, y): (cad_values::Vec3, cad_values::Vec3)) -> f64 {
+    let width = |along_x: f64, along_y: f64| {
+        let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in samples {
+            let at = p.x * along_x + p.y * along_y;
+            least = least.min(at);
+            most = most.max(at);
+        }
+        let width = most - least;
+        width * width
+    };
+    width(x.x, y.x) + width(x.y, y.y) + width(x.z, y.z)
+}
+
+/// Where the box of the cubic `points` is largest, for a cubic that may turn too tightly for the
+/// kernel there; `None` for one that turns widely enough wherever it lies.
+///
+/// The kernel's smallest radius is a share of the diagonal of the curve's box along the world's
+/// axes. That box changes when the text is turned, or its sketch plane leans, and the curve's own
+/// radius does not, so a letter it takes in one direction can be refused in another.
+pub fn cubic_widest_placement(points: [Vec2; 4]) -> Option<WidestPlacement> {
+    use crate::interval::Interval as I;
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let original = points.map(TextHullPoint::point);
+    // The width along an axis is at most the curve's diameter times the length of the axis's
+    // shadow on the plane, and the squares of the three shadows add up to 2. So no box has a
+    // diagonal above the root of 2 times that of any box the curve fits in.
+    let hull = text_hull_box(original);
+    let width = |i: I| I::point(i.hi).sub(I::point(i.lo)).square();
+    let most = width(hull.0).add(width(hull.1)).scale(2.0);
+    if !most.is_finite() || most.lo <= 0.0 {
+        return None;
+    }
+    let threshold = most.scale(1e-8);
+    if text_tight_ranges(original, threshold).is_some_and(|ranges| ranges.is_empty()) {
+        return None;
+    }
+    let [origin, ..] = points;
+    let [p0, p1, p2, p3] = points.map(|p| p - origin);
+    let samples: Vec<Vec2> = (0..=64_u8)
+        .map(|i| {
+            let t = f64::from(i) / 64.0;
+            let s = 1.0 - t;
+            p0 * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + p3 * (t * t * t)
+        })
+        .collect();
+    // Every 15 degrees, then downhill from the best in halved steps.
+    let mut step = TAU / 24.0;
+    let mut best = [0.0; 3];
+    let mut largest = text_box_diagonal2(&samples, text_plane_axes(best));
+    for turn in 0..12_u8 {
+        for tilt in 0..=6_u8 {
+            for about in 0..6_u8 {
+                let angles = [turn, tilt, about].map(|n| f64::from(n) * step);
+                let size = text_box_diagonal2(&samples, text_plane_axes(angles));
+                if size > largest {
+                    (largest, best) = (size, angles);
+                }
+            }
+        }
+    }
+    for _ in 0..10 {
+        step *= 0.5;
+        // Each step is taken at most a few times: the next one is half as long.
+        for _ in 0..4 {
+            let [turn, tilt, about] = best;
+            let before = largest;
+            for angles in [
+                [turn + step, tilt, about],
+                [turn - step, tilt, about],
+                [turn, tilt + step, about],
+                [turn, tilt - step, about],
+                [turn, tilt, about + step],
+                [turn, tilt, about - step],
+            ] {
+                let size = text_box_diagonal2(&samples, text_plane_axes(angles));
+                if size > largest {
+                    (largest, best) = (size, angles);
+                }
+            }
+            if largest <= before {
+                break;
+            }
+        }
+    }
+    let (x, y) = text_plane_axes(best);
+    // Between two samples the curve leaves their chord by at most an eighth of the step squared
+    // times its second derivative, which is at most 6 times the larger second difference of its
+    // control points. A box can be wider by that at both sides, along each axis times the length
+    // of the axis's shadow, and those shadows' squares add up to 2.
+    let bend = (p2 - p1 * 2.0 + p0).len().max((p3 - p2 * 2.0 + p1).len());
+    let past = 6.0 * bend / (8.0 * 64.0 * 64.0);
+    let diagonal = (det::sqrt(largest) + 2.0 * std::f64::consts::SQRT_2 * past) * 1.001;
+    (diagonal.is_finite() && diagonal > 0.0).then_some(WidestPlacement { diagonal, x, y })
+}
+
 /// Replace certified enclosures of sub-minimum-radius portions of a text cubic
 /// by sharp corners. `tolerance` is the caller's text height / 500, in model units.
 /// Points within `join` of each other are one point to the caller: every piece made here has its
@@ -1723,21 +1870,32 @@ pub fn cubic_cleanup_corners(
     others: &[Vec<Seg2>],
     corner: TextCorner,
 ) -> Option<Vec<Seg2>> {
+    let threshold = text_radius_threshold(points.map(TextHullPoint::point));
+    text_cleanup_corners(points, threshold, tolerance, join, others, corner)
+}
+
+/// [`cubic_cleanup_corners`] with the kernel's smallest radius for a box of the given `diagonal`
+/// in place of the cubic's own, as [`cubic_widest_placement`] finds it.
+pub fn cubic_cleanup_corners_for_diagonal(
+    points: [Vec2; 4],
+    diagonal: f64,
+    tolerance: f64,
+    join: f64,
+    others: &[Vec<Seg2>],
+    corner: TextCorner,
+) -> Option<Vec<Seg2>> {
     use crate::interval::Interval as I;
-    if !tolerance.is_finite()
-        || tolerance <= 0.0
-        || !join.is_finite()
-        || join < 0.0
-        || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
-    {
-        return None;
-    }
-    let [first_point, _, _, last_point] = points;
-    let original = points.map(TextHullPoint::point);
-    let threshold = text_radius_threshold(original).square();
-    if !threshold.is_finite() || threshold.lo <= 0.0 {
-        return None;
-    }
+    let threshold = I::point(diagonal).div(I::point(10_000.0));
+    text_cleanup_corners(points, threshold, tolerance, join, others, corner)
+}
+
+/// The stretches of the cubic, by parameter, that turn within the root of `threshold`: each with
+/// whether some of it is proved to. `None` when the work ran out.
+fn text_tight_ranges(
+    original: [TextHullPoint; 4],
+    threshold: crate::interval::Interval,
+) -> Option<Vec<(f64, f64, bool)>> {
+    use crate::interval::Interval as I;
     let mut stack = vec![(0.0, 1.0, 0_u8)];
     let mut ranges: Vec<(f64, f64, bool)> = Vec::new();
     let mut visits = 0;
@@ -1769,6 +1927,34 @@ pub fn cubic_cleanup_corners(
             stack.push((lo, mid, depth + 1));
         }
     }
+    Some(ranges)
+}
+
+/// The work of [`cubic_cleanup_corners`], for the smallest radius `threshold`.
+fn text_cleanup_corners(
+    points: [Vec2; 4],
+    threshold: crate::interval::Interval,
+    tolerance: f64,
+    join: f64,
+    others: &[Vec<Seg2>],
+    corner: TextCorner,
+) -> Option<Vec<Seg2>> {
+    use crate::interval::Interval as I;
+    if !tolerance.is_finite()
+        || tolerance <= 0.0
+        || !join.is_finite()
+        || join < 0.0
+        || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+    {
+        return None;
+    }
+    let [first_point, _, _, last_point] = points;
+    let original = points.map(TextHullPoint::point);
+    let threshold = threshold.square();
+    if !threshold.is_finite() || threshold.lo <= 0.0 {
+        return None;
+    }
+    let ranges = text_tight_ranges(original, threshold)?;
     if ranges.is_empty() || ranges.iter().any(|r| !r.2) {
         return None;
     }
@@ -1993,6 +2179,59 @@ pub fn boundary_area_and_probes(
 mod tests {
     use super::*;
 
+    /// Our own arch, 720 units high: its curve is tightest at its top, where v = (24, 0) and
+    /// a = (0, -5760), so the radius is 0.1. Upright its box is 600 by 720, a diagonal of 937.23,
+    /// and the smallest radius allowed is 0.0937: the curve stays. Turned 45 degrees the box is
+    /// 1020 across and the radius is too small.
+    #[test]
+    fn a_text_curve_is_measured_where_its_box_is_largest() {
+        let arch = [
+            Vec2::ZERO,
+            Vec2::new(584.0, 960.0),
+            Vec2::new(16.0, 960.0),
+            Vec2::new(600.0, 0.0),
+        ];
+        let widest = cubic_widest_placement(arch).unwrap();
+        assert!((1020.0..1030.0).contains(&widest.diagonal), "{widest:?}");
+        assert!((widest.x.dot(widest.x) - 1.0).abs() < 1e-12, "{widest:?}");
+        assert!((widest.y.dot(widest.y) - 1.0).abs() < 1e-12, "{widest:?}");
+        assert!(widest.x.dot(widest.y).abs() < 1e-12, "{widest:?}");
+        for kind in [TextCorner::Pointed, TextCorner::Flat] {
+            assert_eq!(cubic_cleanup_corners(arch, 1.44, 0.01, &[], kind), None);
+            let cut =
+                cubic_cleanup_corners_for_diagonal(arch, widest.diagonal, 1.44, 0.01, &[], kind)
+                    .unwrap();
+            assert_eq!(cut.first().unwrap().start(), arch[0]);
+            assert_eq!(cut.last().unwrap().end(), arch[3]);
+        }
+        // The answer is the same however the letter is turned.
+        for degrees in [15.0_f64, 45.0, 90.0, 200.0] {
+            let (sin, cos) = det::sin_cos(degrees.to_radians());
+            let turned = arch.map(|p| Vec2::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos));
+            let again = cubic_widest_placement(turned).unwrap();
+            assert!(
+                (again.diagonal - widest.diagonal).abs() < 1e-3 * widest.diagonal,
+                "{degrees}: {again:?}"
+            );
+        }
+        // A curve that runs out and back along a line turns at t = 0.2109 and 0.7891, between the
+        // samples. x = 8181 t - 24576 t^2 + 16384 t^3 is 1582.90625 apart there.
+        let back = [0.0, 2727.0, -2738.0, -11.0].map(|x| Vec2::new(x, 0.0));
+        let widest = cubic_widest_placement(back).unwrap();
+        assert!(
+            (1582.90625..1590.0).contains(&widest.diagonal),
+            "{widest:?}"
+        );
+        // A quarter of a circle, near enough, turns nowhere near that tightly.
+        let round = [
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 0.55),
+            Vec2::new(0.55, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        assert_eq!(cubic_widest_placement(round), None);
+    }
+
     #[test]
     fn text_curvature_corners_have_a_certified_height_bound() {
         // Our own narrow arch, monotone in x: at t=1/2, v=(0.015,0)
@@ -2180,6 +2419,95 @@ mod tests {
         let mut invalid = tight;
         invalid[1].x = f64::INFINITY;
         assert!(cubic_cleanup_corners(invalid, 0.024, 1e-4, &[], TextCorner::Pointed).is_none());
+    }
+
+    #[test]
+    fn tangent_draft_preserves_the_lower_arc_and_holes_across_the_plane() {
+        use crate::tangent_draft::{contacts, fill};
+        let r = 10.0;
+        let angle = PI / 6.0;
+        let hole = Loop2::circle(Vec2::ZERO, 2.0).reversed();
+        for seam in [0.0, angle, PI, 1.5 * PI] {
+            let outer = Loop2::circle_from(Vec2::ZERO, r, seam);
+            let lines = contacts(&outer, Vec2::ZERO, r, angle, 1e-9);
+            assert_eq!(lines.len(), 2);
+            let mut section = Region2 {
+                outer,
+                holes: vec![hole.clone()],
+            };
+            fill(&mut section, &lines, 1e-9).unwrap();
+            // From the equator to each contact, a circular sector of angle a
+            // becomes a right triangle of area R² tan(a)/2.
+            let expected = 96.0 * PI + r * r * (det::tan(angle) - angle);
+            assert!((section.area() - expected).abs() < 1e-10);
+            assert_eq!(section.holes.as_slice(), std::slice::from_ref(&hole));
+            assert!((section.bounds().min.y + r).abs() < 1e-10);
+            assert!((section.bounds().max.x - r / det::cos(angle)).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn tangent_draft_meets_the_wall_at_and_near_the_circle_seam() {
+        use crate::tangent_draft::{contacts, fill};
+        let center = Vec2::new(0.0, 10.0);
+        let tol = 1e-9;
+        // At zero draft the vertical walls meet the ends of the upper semicircle.
+        // Moving the seam by 5e-10 radians leaves a 5e-9 mm piece, longer than tol.
+        for seam in [PI, 0.0, PI - 5e-10, PI + 5e-10, 1.5 * PI] {
+            let mut section = solid(Loop2::circle_from(center, 10.0, seam));
+            let lines = contacts(&section.outer, center, 10.0, 0.0, tol);
+            assert_eq!(lines.len(), 2);
+            fill(&mut section, &lines, tol).unwrap();
+            let edges = &section.outer.segs;
+            for (a, b) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+                let gap = a.end().distance(b.start());
+                assert!(gap <= tol, "seam {seam}, gap {gap}");
+            }
+            assert!((section.area() - (200.0 + 50.0 * PI)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn tangent_draft_of_one_corner_stops_at_the_flat_base() {
+        use crate::tangent_draft::{contacts, fill};
+        let c = Vec2::new(4.0, 3.0);
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::ZERO,
+                    b: Vec2::new(6.0, 0.0),
+                },
+                Seg2::Line {
+                    a: Vec2::new(6.0, 0.0),
+                    b: Vec2::new(6.0, 3.0),
+                },
+                Seg2::Arc {
+                    center: c,
+                    radius: 2.0,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: Vec2::new(4.0, 5.0),
+                    b: Vec2::new(0.0, 5.0),
+                },
+                Seg2::Line {
+                    a: Vec2::new(0.0, 5.0),
+                    b: Vec2::ZERO,
+                },
+            ],
+        };
+        let lines = contacts(&outer, c, 2.0, PI / 4.0, 1e-9);
+        assert_eq!(lines.len(), 1);
+        let mut section = Region2 {
+            outer,
+            holes: vec![],
+        };
+        fill(&mut section, &lines, 1e-9).unwrap();
+        let b = section.bounds();
+        assert_eq!(b.min, Vec2::ZERO);
+        assert!((b.max.x - (7.0 + 2.0 * 2.0_f64.sqrt())).abs() < 1e-10);
+        assert_eq!(section.outer.segs.len(), 5);
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
@@ -2621,6 +2949,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The stretch 0 … 10 of the x axis shares with a line on it what the two overlap in, whichever
+    /// way that line runs and however far past either end; with one that crosses or touches it, runs
+    /// beside it or on its line past its end, or with an arc, nothing. What is shared is covered.
+    #[test]
+    fn shared_with_is_the_overlap_of_two_lines() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+        };
+        let base = line((0.0, 0.0), (10.0, 0.0));
+        let tol = 1e-3;
+        for (from, to, want) in [
+            (4.0, 20.0, (4.0, 10.0)),
+            (20.0, 4.0, (4.0, 10.0)),
+            (-5.0, 3.0, (0.0, 3.0)),
+            (-5.0, 20.0, (0.0, 10.0)),
+            (6.0, 2.0, (2.0, 6.0)),
+        ] {
+            // On the axis, and off it by less than the tolerance.
+            for y in [0.0, 5e-4] {
+                let shared = base.shared_with(&line((from, y), (to, y)), tol);
+                let near = shared.is_some_and(|s| {
+                    s.start().dist(Vec2::new(want.0, 0.0)) < 1e-9
+                        && s.end().dist(Vec2::new(want.1, 0.0)) < 1e-9
+                });
+                assert!(near, "{from} to {to} at {y}: {shared:?}");
+                let left: f64 = base
+                    .uncovered_by(&shared.into_iter().collect::<Vec<_>>(), tol)
+                    .iter()
+                    .map(Seg2::length)
+                    .sum();
+                assert!((left - (10.0 - want.1 + want.0)).abs() < 1e-9, "{left}");
+            }
+        }
+        let arc = Seg2::Arc {
+            center: Vec2::new(5.0, 0.0),
+            radius: 5.0,
+            start: 0.0,
+            sweep: PI,
+        };
+        for other in [
+            line((5.0, -3.0), (5.0, 3.0)),
+            line((5.0, 0.0), (5.0, 3.0)),
+            line((0.0, 1.0), (10.0, 1.0)),
+            line((10.0, 0.0), (20.0, 0.0)),
+            line((12.0, 0.0), (20.0, 0.0)),
+            arc,
+        ] {
+            assert_eq!(base.shared_with(&other, tol), None, "{other:?}");
+        }
+        assert_eq!(arc.shared_with(&base, tol), None);
     }
 
     /// The parts of a segment that no cover runs along: a line half covered leaves its other half,

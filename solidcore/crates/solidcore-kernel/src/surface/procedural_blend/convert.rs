@@ -12,7 +12,7 @@
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
 use super::bead::BeadFace;
-use super::chamfer::{ChamferDefinition, ChamferSize};
+use super::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
 use super::record::{
@@ -84,6 +84,12 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
     let d = pb.definition();
     let [s0, s1] = pb.supports();
     let supports = [support_record(k, s0, depth)?, support_record(k, s1, depth)?];
+    if let Some(StationSize::Angle(_)) = d.chamfer.and_then(ChamferDefinition::station_size) {
+        return Err(SolidError::Unsupported {
+            operation: OP_TO,
+            reason: "a chamfer of a distance and an angle held at every station has no record",
+        });
+    }
     let radius = match &d.law {
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
@@ -875,7 +881,7 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
                 None => analytic(SupportKind::Torus, form)?,
             }
         }
-        ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
+        ExactNetKindRecord::Revolution => AnalyticSupport::derive_labelled_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
     };
@@ -1225,7 +1231,8 @@ fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<Co
 
 /// The proof `prove` gives for `record` (`kind` says what it proves; [`proof_key`]), from the
 /// kernel's certificates when it finished that proof before, else proved now and kept. Only
-/// a proof that finished is kept, never a refusal or a cancel.
+/// a proof that finished is kept, never a refusal or a cancel ([`recertify_remembered`] keeps a
+/// procedural blend's refusal apart).
 fn proved_remembered(
     k: &Kernel,
     kind: Proof,
@@ -1249,16 +1256,32 @@ const PROOF_PROCEDURAL: Proof = Proof::ProceduralBlend;
 /// What it proves for an exact round's record.
 const PROOF_EXACT: Proof = Proof::ExactRound;
 
-/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's the kernel's certificates ([`crate::geom::certificates`]) when it
-/// recertified the same `record` (the one `pb` was made from) before.
+/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's certificates
+/// ([`crate::geom::certificates`]) when it recertified the same `record` (the one `pb` was made
+/// from) before. A record it could not prove is not tried again either (#38239): a blend's result is read once to be judged and once
+/// to be kept, and a proof that fails takes the longest, every frame and every level.
 fn recertify_remembered(
     k: &Kernel,
     pb: &ProceduralBlend,
     record: &ProceduralBlendRecord,
 ) -> Result<f64> {
-    proved_remembered(k, PROOF_PROCEDURAL, record, || {
+    let key = proof_key(k, PROOF_PROCEDURAL, record);
+    let rigor = certificates::Rigor::of(k);
+    // (a kernel with "Certify geometry" off proves nothing, so it neither refuses nor asks)
+    let refusal = key.filter(|_| rigor == certificates::Rigor::Proved);
+    certificates::proved_once(k, key, rigor, || {
+        if refusal.is_some_and(|key| certificates::lock(k).refuses(key)) {
+            return Err(SolidError::invalid_input(
+                OP_ADOPT,
+                "the net was not proved within its bound of its definition before",
+            ));
+        }
         k.work_counters.add_blend_recertified();
-        pb.recertify(k)
+        let proved = pb.recertify(k);
+        if let (Some(key), Err(SolidError::InvalidInput { .. })) = (refusal, &proved) {
+            certificates::lock(k).refuse(key);
+        }
+        proved
     })
 }
 
@@ -1299,6 +1322,48 @@ pub fn offset_record_bound(
     let definition = OffsetDefinition::from_record(k, d)?;
     let sheet = surface_of(net)?;
     proved_offset(k, d, &definition, &sheet)
+}
+
+/// The bound to store for an offset face whose definition is `d` and whose net goes to a record
+/// as `net` through arrays that carry a rational net's points divided by their weights: one that
+/// holds for the numbers a reader has. The record, and the net read back from it, are each a
+/// rounding off the net the kernel proved its bound on. The proof on those numbers can come out a
+/// hair above the bound, and the reader then refuses the body (solidcraft#39525: 5.62436e-12 mm
+/// proved against 5.62409e-12 stated). Only a difference the rounding explains is taken: past
+/// that, or where nothing is proved, the stated bound stays, and the reader refuses the net as it
+/// should. A net without weights is carried exactly.
+///
+/// # Errors
+///
+/// A cancel.
+pub fn offset_record_bound_as_read(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    let Some(weights) = &net.weights else {
+        return Ok(d.bound);
+    };
+    let mut read = net.clone();
+    let mut size = 0.0_f64;
+    for (p, &w) in read.points.iter_mut().zip(weights) {
+        for x in p {
+            let divided = *x / w;
+            size = size.max(divided.abs());
+            *x = divided * w;
+        }
+    }
+    // each way there and back moves a coordinate by at most two roundings
+    let rounding = 16.0 * f64::EPSILON * size;
+    let mut bound = d.bound;
+    for net in [net, &read] {
+        match offset_record_bound(k, d, net) {
+            Ok(proved) if proved <= d.bound + rounding => bound = bound.max(proved),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(bound)
 }
 
 /// Give each face of `faces` its definition back: its net is the face's surface as it was

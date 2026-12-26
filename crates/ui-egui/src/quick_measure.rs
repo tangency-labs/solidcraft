@@ -1,6 +1,6 @@
 //! Quick measurement (#7000): what the selection measures, in the view's bottom right corner above
 //! History, so a simple size needs no Measure tool. One item gives the Measure tool's rows (an
-//! edge's length, Ø and R for a round one, a face's area and perimeter, a point's position); two
+//! edge's length, ⌀ and R for a round one, a face's area and perimeter, a point's position); two
 //! give their distance and angle, two edges or sketch curves their total length as well (#6560);
 //! several edges or several faces their count and total length or area. A whole circle picked as
 //! the pieces of its rim is one edge.
@@ -13,6 +13,7 @@
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_ui_text::tr_by_id;
 
 use crate::SolveApp;
@@ -232,7 +233,7 @@ fn triple(v: &Value) -> Option<[f64; 3]> {
     }
 }
 
-/// One measured item's rows, each "label  value": Ø, R and the length of a round one (its
+/// One measured item's rows, each "label  value": ⌀, R and the length of a round one (its
 /// circumference, or an arc's length and angle), a slot's sizes, a straight edge's length, a face's
 /// area and perimeter, a point's position. The Measure tool lists the same.
 pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
@@ -245,7 +246,7 @@ pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> V
     let component = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
     if it.get("diameter").is_some() {
-        lines.push(format!("Ø  {}", mm(&it["diameter"])));
+        lines.push(format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])));
         lines.push(format!("R  {}", mm(&it["radius"])));
         if it.get("circumference").is_some() {
             lines.push(format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])));

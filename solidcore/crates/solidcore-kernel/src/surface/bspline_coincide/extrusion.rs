@@ -7,12 +7,18 @@
 //! parameters only the quadratic terms can differ. A nonzero difference at the
 //! end of the common range therefore proves there is no other intersection.
 //! All equalities and the distance bound use bounded exact rationals.
+//!
+//! A wall read back from a body's record is a plain B-spline surface. [`wall`]
+//! recognises it as an extrusion when its two rows differ by exactly one vector.
 
 use super::ExactRat as R;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::math::Vec3;
-use crate::nurbs::math::{NOW, NOZ};
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::crv_basic::Curve as NurbCurve;
+use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::is_clamped;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 type V = [R; 3];
 
@@ -133,6 +139,54 @@ fn separated(e: &V, a: &End, b: &End, tol: &R) -> Option<bool> {
         outside(e, a, &r, &sub(&b.q, &scaled_q)?, tol)?
             || outside(e, b, &R::one(), &sub(&scaled_q, &b.q)?, tol)?,
     )
+}
+
+/// The profile (the first of the two rows) and the sweep vector of a B-spline
+/// surface that is exactly a polynomial quadratic Bézier extrusion: linear in
+/// one direction, three points in the other, all weights one, and each point of
+/// the second row the first row's moved by the same vector, with no rounding.
+pub(crate) fn wall(surface: &Surface) -> Option<(Curve, Vec3)> {
+    let SurfaceKind::BSpline(b) = surface.kind() else {
+        return None;
+    };
+    if !super::is_exact_bspline_definition(surface) {
+        return None;
+    }
+    let net = b.gw_nurb()?;
+    let (p, q) = net.degrees();
+    let (n, m, _, _) = net.array_sizes();
+    let line = |k: &[f64]| matches!(k, [a, b, c, d] if a == b && c == d && b < c);
+    // Each pair is one point of the profile and its copy at the end of the sweep.
+    let (pairs, knots) = if q == 1 && m == 1 && p == 2 && n == 2 && line(net.v_knots()) {
+        let pair = |i| Some((net.cpt(i, 0).ok()?, net.cpt(i, 1).ok()?));
+        ([pair(0)?, pair(1)?, pair(2)?], net.u_knots())
+    } else if p == 1 && n == 1 && q == 2 && m == 2 && line(net.u_knots()) {
+        let pair = |j| Some((net.cpt(0, j).ok()?, net.cpt(1, j).ok()?));
+        ([pair(0)?, pair(1)?, pair(2)?], net.v_knots())
+    } else {
+        return None;
+    };
+    let unit = |c: &CPoint| c.z != NOZ && (c.w == NOW || c.w == 1.0);
+    if !pairs.iter().all(|(a, b)| unit(a) && unit(b)) {
+        return None;
+    }
+    let step = |(a, b): &(CPoint, CPoint)| sub(&vector(b.x, b.y, b.z)?, &vector(a.x, a.y, a.z)?);
+    let [first, ..] = &pairs;
+    let sweep = Vec3::new(
+        first.1.x - first.0.x,
+        first.1.y - first.0.y,
+        first.1.z - first.0.z,
+    );
+    let exact = vector(sweep.x, sweep.y, sweep.z)?;
+    for pair in &pairs {
+        if !sub(&step(pair)?, &exact)?.iter().all(R::is_zero) {
+            return None;
+        }
+    }
+    let profile = pairs.iter().map(|(a, _)| *a).collect();
+    let profile = NurbCurve::new(profile, 2, knots.to_vec()).ok()?;
+    let profile = BSplineCurve::from_nurb(profile, 3, false);
+    Some((Curve::from(profile), sweep))
 }
 
 /// Unique projected generator intersection at a common tangent endpoint,

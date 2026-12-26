@@ -465,6 +465,11 @@ file.export_face_dxf .point Point3
 file.insert_step .matrix<MoveMatrixExprs> LengthExpr
 file.insert_step .origin Point3
 form.edit_face .face<EditFacePick> Point3
+form.edit_face.move .by PointExpr3
+form.edit_face.move .by<PointExpr3>.x LengthExpr
+form.edit_face.move .by<PointExpr3>.y LengthExpr
+form.edit_face.move .by<PointExpr3>.z LengthExpr
+form.edit_face.move .by<PointExpr3>[] LengthExpr
 form.prototype.make_circular .line<AxisLine>.edge Point3
 form.prototype.make_circular .line<AxisLine>.face Point3
 form.prototype.make_circular .line<AxisLine>.origin PointExpr3
@@ -603,6 +608,9 @@ inspect.section .at LengthExpr
 inspect.section .offset LengthExpr
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
+inspect.section.measure .at LengthExpr
+inspect.section.measure .offset LengthExpr
+inspect.section.measure .plane<Plane>.origin Point3
 inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
@@ -1661,7 +1669,11 @@ surface.chamfer .b<FilletFace>.point Point3
 surface.chamfer .distance LengthExpr
 surface.chamfer .distance2 LengthExpr
 surface.edit_face .face<EditFacePick> Point3
-surface.edit_face .moves<EditMoves>[].by Point3
+surface.edit_face .moves<EditMoves>[].by PointExpr3
+surface.edit_face .moves<EditMoves>[].by<PointExpr3>.x LengthExpr
+surface.edit_face .moves<EditMoves>[].by<PointExpr3>.y LengthExpr
+surface.edit_face .moves<EditMoves>[].by<PointExpr3>.z LengthExpr
+surface.edit_face .moves<EditMoves>[].by<PointExpr3>[] LengthExpr
 surface.extend .distance LengthExpr
 surface.extend .edges[] Point3
 surface.extend .up_to.point Point3
@@ -1681,6 +1693,9 @@ surface.fair .tolerance LengthExpr
 surface.fillet .a<FilletFace>.point Point3
 surface.fillet .b<FilletFace>.point Point3
 surface.fillet .radius LengthExpr
+surface.inset .distance LengthExpr
+surface.inset .keep Point3
+surface.inset .keep[] Point3
 surface.loft .sections[].edges[] Point3
 surface.loft .sections[].profiles<Profiles>[].point Point2
 surface.match .edges[] Point3
@@ -1759,6 +1774,7 @@ surface.tspline.replace .face Point3
 surface.tspline.replace .orders[]<FillEdgeOrder>.edge Point3
 surface.tspline.weight .points[] Point3
 surface.tspline.weight_range .points[] Point3
+surface.unstitch .edges[] Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
 surface.untrim .holes[] Point3

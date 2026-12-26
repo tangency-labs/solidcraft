@@ -9,7 +9,7 @@
 //!    here.
 //! 2. Format (`cargo xtask fmt`, and solidcore/ when it changed).
 //! 3. The quick repository checks of `cargo xtask ci`: assets, lists, skills, layers,
-//!    ui-containers, mesh-decisions; shared, building each shared crate the change can affect on
+//!    ui-containers, mesh-decisions, raw-files; shared, building each shared crate the change can affect on
 //!    its own; licences when a manifest or the lockfile changed, icons when an icon file changed.
 //! 4. `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as `cargo xtask ci`
 //!    runs it (and reusing its build), so a change that breaks a dependent crate still fails.
@@ -140,6 +140,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     step("ui-containers", crate::ui_containers::run(root));
     step("ui-modules", crate::ui_modules::run(root, o.base.as_deref()));
     step("mesh-decisions", crate::mesh_decisions::run(root));
+    step("raw-files", crate::raw_files::run(root, &[]));
     let manifests = paths.iter().any(|p| p == "Cargo.lock" || p == "Cargo.toml" || (p.ends_with("/Cargo.toml") && !p.starts_with("solidcore/")));
     step("shared", crate::shared::check(root, Some(&paths), crate::shared::Tests::Build));
     if manifests {

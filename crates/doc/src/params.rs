@@ -318,7 +318,11 @@ impl Document {
         // A sketch's dimension that would depend on itself through a driven dimension of the same
         // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
         // the parameters: it solves the sketches that do this.
-        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+        // Only a sketch with driven dimensions can: without one, the references of every parameter
+        // are not gathered.
+        if self.features.iter().any(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.driven_dimensions().is_empty()))
+            && let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self))
+        {
             return Err(DocError::Expr(err));
         }
         Ok(())
@@ -497,7 +501,7 @@ impl Document {
 
     /// Whether `n` names an actual parameter row (stored user/model parameter, text parameter,
     /// named feature input or driven dimension), excluding namespace folders.
-    pub(crate) fn has_parameter(&self, n: &str) -> bool {
+    pub fn has_parameter(&self, n: &str) -> bool {
         self.param(n).is_some()
             || self.text_param(n).is_some()
             || self.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
@@ -848,10 +852,10 @@ impl Document {
             *target = normalized.into();
         }
         let (vals, errors) = next.param_values();
-        for (name, error) in errors {
-            if changed.contains(&name) || !before_errors.contains_key(&name) {
-                return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
-            }
+        if let Some(name) = next.param_to_blame(&errors, &before_errors, &changed)
+            && let Some(error) = errors.get(name)
+        {
+            return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
         }
         // A text built from parameters must come to a text, read with this batch's numbers: an unknown
         // name or a circle is refused here as it is for one change (#26038).
@@ -863,6 +867,23 @@ impl Document {
         next.check_driven_timeline()?;
         *self = next;
         Ok(())
+    }
+
+    /// The parameter to name when the change of `changed` is refused: of the `errors` it leaves in
+    /// `changed` or adds to those there were `before`, first one of a changed parameter, and among
+    /// those first one whose own expression is wrong. A parameter that reads a wrong one has an
+    /// error too, and its name may sort first (#37610).
+    fn param_to_blame<'e>(
+        &self,
+        errors: &'e BTreeMap<String, String>,
+        before: &BTreeMap<String, String>,
+        changed: &BTreeSet<String>,
+    ) -> Option<&'e str> {
+        let mut refused = errors.keys().filter(|n| changed.contains(*n) || !before.contains_key(*n)).peekable();
+        refused.peek()?;
+        let exprs: BTreeMap<String, String> = self.param_defs().into_iter().map(|d| (d.name, d.expr)).collect();
+        let reads_a_wrong_one = |n: &String| exprs.get(n).is_some_and(|e| expr::references(e).iter().any(|r| r != n && errors.contains_key(r)));
+        refused.min_by_key(|n| (!changed.contains(*n), reads_a_wrong_one(n))).map(String::as_str)
     }
 
     /// The parameters table (user, sketch dimensions, driven dimensions, feature inputs).
@@ -1109,8 +1130,10 @@ impl Document {
     /// favorite?}]`): existing ones are updated, new ones added, all checked before anything
     /// changes. A `favorite` column or field, which export writes, sets or clears the favourite mark.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
-        let rows: Vec<ImportRow> = if text.trim_start().starts_with('[') {
-            let v: serde_json::Value = serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
+        // An editor may put a byte order mark in front of a JSON list; it is not part of the JSON.
+        let json = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let rows: Vec<ImportRow> = if json.trim_start().starts_with('[') {
+            let v: serde_json::Value = serde_json::from_str(json).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
             v.as_array()
                 .ok_or_else(|| DocError::Invalid("parameters JSON must be a list".into()))?
                 .iter()
@@ -1131,7 +1154,8 @@ impl Document {
                 })
                 .collect::<Result<_>>()?
         } else {
-            let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
+            let text = crate::csv::line_feeds(text.strip_prefix('\u{feff}').unwrap_or(text));
+            let mut records = split_csv(&text, '\n');
             let header_line = records.next().unwrap_or_default();
             let separator = crate::csv::separator(header_line);
             let header = csv_fields(header_line, separator)?;
@@ -2006,6 +2030,8 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
 }
 
 impl ParamUser {
@@ -2026,6 +2052,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
         }
     }
 }
@@ -2098,8 +2125,8 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             n += 1;
         }
     }
-    // An equation curve's variable hides a parameter of its name: such a parameter is not what
-    // its formulas refer to.
+    // An equation curve's variable hides a parameter of its name from its x, y and z: such a
+    // parameter is not what those formulas refer to.
     for (variable, e) in sketch.equation_exprs_mut() {
         if variable == old {
             continue;
@@ -2249,6 +2276,28 @@ impl Document {
             vals.retain(|name, _| !self.reads_driven_out_of_order(name, &index));
         }
         vals
+    }
+
+    /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads
+    /// nothing, worked out from it alone.
+    pub(crate) fn check_constant_param(&self, p: &crate::Param) -> Result<()> {
+        let def = ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() };
+        match expr::eval_def(&def, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                Err(DocError::Expr(msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()))
+            }
+        }
+    }
+
+    /// The values of [`Document::param_values_with`] for a reader of `name` alone: only `name` is
+    /// sure to be among them. Without driven dimensions only what it reads is evaluated.
+    pub fn param_values_for(&self, name: &str, live_driven: Option<&BTreeMap<String, Value>>) -> BTreeMap<String, Value> {
+        if self.has_driven_params() || live_driven.is_some_and(|live| !live.is_empty()) {
+            return self.param_values_with(live_driven).0;
+        }
+        self.param_values_of(&[name])
     }
 
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
@@ -2432,9 +2481,12 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
+                let formulas = sketch.equations.iter().flat_map(|q| q.list().into_iter().filter(move |(what, _)| !q.hides(what, name)));
                 for (what, e) in sketch
                     .text_exprs()
                     .into_iter()
+                    .filter(|(what, _)| !what.starts_with("Curve "))
+                    .chain(formulas)
                     .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
                 {
                     if expr::references(e).iter().any(|r| r == name) {
@@ -2487,7 +2539,13 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                // A text parameter's override names parameters only when it is built from them.
+                let references = match self.text_param(&pk.name) {
+                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
+                    Some(_) => Vec::new(),
+                    None => expr::references(&pk.value),
+                };
+                if pk.name == name || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
@@ -2541,6 +2599,11 @@ impl Document {
                 }
             });
         }
+        for w in &self.welds {
+            for (field, _) in w.settings.expressions.iter().filter(|(_, e)| uses(e)) {
+                out.push(ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
+            }
+        }
         out
     }
 
@@ -2573,6 +2636,20 @@ impl Document {
     /// dimension, favourite and comment that refers to it follows. Returns how many
     /// references were updated.
     pub fn rename_param(&mut self, old: &str, new: &str) -> Result<usize> {
+        // A newer feature input is restored verbatim on save. Renaming a parameter
+        // it uses would leave a dangling reference or silently bind it to a reused name.
+        let references_old = |field: &serde_json::Value| {
+            let mut used = false;
+            solidcraft_format::newer::strings_in(field, &mut |s| {
+                if !used && s.contains(old) {
+                    used = expr::references(s).iter().any(|name| name == old);
+                }
+            });
+            used
+        };
+        if old != new.trim() && self.newer_file.as_ref().is_some_and(|f| f.any_unread_field_in("features", references_old)) {
+            return Err(DocError::Invalid(format!("update SolidCraft before renaming `{old}`: an unread input may use it")));
+        }
         self.rename_param_with(old, new, &|e| expr::rename_reference(e, old, new.trim()))
     }
 
@@ -2908,6 +2985,23 @@ impl Document {
             if r != *e {
                 *e = r;
                 n += 1;
+            }
+        }
+        // Welds sized by expressions (#24180 W35).
+        for w in &mut next.welds {
+            for (field, e) in &mut w.settings.expressions {
+                let r = numeric(e);
+                if r != *e && r.len() > crate::weld::MAX_EXPRESSION_LEN {
+                    return Err(DocError::Invalid(format!(
+                        "renaming `{old}` to `{new}` makes weld W{}'s {field} longer than {} bytes",
+                        w.number,
+                        crate::weld::MAX_EXPRESSION_LEN
+                    )));
+                }
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
         }
         // Canvas planes, and the planes mirrored occurrences are placed across.
@@ -4004,6 +4098,27 @@ pub(crate) mod param_rows_tests {
         assert_eq!(pks[0].value, "width");
         assert_eq!(pks[1].value, "span * 2");
     }
+
+    #[test]
+    fn a_text_study_override_uses_only_the_parameters_it_is_built_from() {
+        let mut doc = Document::new("study-param-users");
+        doc.set_param("A", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "none", None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "REV-A".into() }],
+        });
+        // The text "REV-A" is a text as typed, not parameter `A` taken from `REV`.
+        assert!(doc.param_users("A").is_empty(), "{:?}", doc.param_users("A"));
+        doc.clone().remove_param("A").unwrap();
+        doc.assembly.studies[0].params[0].value = "'REV ' + number(A)".into();
+        assert!(doc.remove_param("A").is_err(), "built from `A`");
+        assert!(doc.remove_param("caption").is_err(), "the study sets it");
+    }
 }
 
 #[cfg(test)]
@@ -4054,6 +4169,42 @@ mod user_group_tests {
         updated.rename_param("servo.width", "servo.length").unwrap();
         model.results[0].warning = Some("Check servo.width.".into());
         assert!(!model.rename_param(&doc, &updated, "servo.width", "servo.length"));
+    }
+
+    /// #37610: a refused change of several parameters names the changed one whose expression is
+    /// wrong, not one that only reads it and sorts first.
+    #[test]
+    fn a_refused_change_of_several_names_the_wrong_one() {
+        let mut d = Document::new("d");
+        for (name, expr, unit) in [
+            ("len", "25", "mm"),
+            ("n", "2", ""),
+            ("area", "len * n", "mm"),
+            ("b", "1", "mm"),
+            ("quotient", "10 mm / n", "mm"),
+            ("c", "quotient * 2", "mm"),
+        ] {
+            d.set_param(name, expr, Some(unit), None).unwrap();
+        }
+        let before = d.clone();
+        let mut refused = |changes: &[(&str, &str)]| {
+            let changes: Vec<(String, String)> = changes.iter().map(|(n, e)| (n.to_string(), e.to_string())).collect();
+            let e = d.change_params_atomic(&changes).unwrap_err().to_string();
+            assert_eq!(d, before, "nothing changes");
+            e
+        };
+        // `area` reads `len` and is not changed.
+        let e = refused(&[("len", "len * n"), ("n", "3")]);
+        assert!(e.contains("parameter `len`: circular reference: len → len (a parameter can't use itself)"), "{e}");
+        // `b` is changed too, but only reads the wrong one.
+        let e = refused(&[("b", "len + 1 mm"), ("len", "nosuch")]);
+        assert!(e.contains("parameter `len`: unknown parameter `nosuch`"), "{e}");
+        // The changed one is right, and what it breaks is named: `quotient`, not `c` that reads it.
+        let e = refused(&[("n", "0")]);
+        assert!(e.contains("parameter `quotient`: "), "{e}");
+        // A loop of two changed ones names the loop.
+        let e = refused(&[("len", "b"), ("b", "len")]);
+        assert!(e.contains("parameter `b`: circular reference: ") && !e.contains("itself"), "{e}");
     }
 
     #[test]

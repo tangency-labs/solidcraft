@@ -7,7 +7,8 @@
 //! | Rust                      | Kinds                                                  |
 //! |---------------------------|--------------------------------------------------------|
 //! | [`normal_angle_interval`] | plane, cylinder, cone, sphere, ring torus, ball patch  |
-//! |                           | B-spline net, extrusion of a B-spline generator        |
+//! |                           | B-spline net, extrusion of a B-spline generator,       |
+//! |                           | surface of revolution                                  |
 //! | [`normal_angle_past`]     | B-spline net, extrusion of a B-spline generator; any   |
 //! |                           | other surface by its interval                          |
 //!
@@ -37,8 +38,9 @@
 //! with the axis, which bounds the angle from any direction (`axial_interval`); the net or
 //! either-sense bound still narrows it.
 //!
-//! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
-//! the generator's net translated by the extrusion vector times the extrusion range's ends,
+//! **Nets** (a B-spline surface; a surface of revolution, through its own rational net, with
+//! `Du x Dv` varying in both parameters; an extrusion of a B-spline generator, through its own
+//! net, the generator's net translated by the extrusion vector times the extrusion range's ends,
 //! in the face's UV parameters whether its generator runs along `u` or, swapped, along `v`).
 //! The face's UV box is proved (`query::face::p1::proved_uv_box`: the certified box
 //! of its trim curves, cut to the surface's natural domain, every strip outside it classified
@@ -50,17 +52,16 @@
 //! a wrong one. An extrusion's net is taken within the rounding of its translated control
 //! points of the extrusion `C(u) + v E` itself (`SurfOfExtrusion::make_nurb`).
 //!
-//! Nothing is proved (`None`) for another surface kind (revolution, offset, blend,
-//! curve-bounded, a STEP wrapper of a net), a net stored as a fitted approximation of a
-//! definition (a swept wall, a Setback or Mixed corner: the net's normals are not the
-//! definition's), an extrusion of another generator, a net whose normal vanishes on the box
-//! (a pole, a collapsed side: no cone holds a zero normal) or is not held in a cone below a
-//! quarter turn by the last split, a face whose box is needed but not proved (no loop, a trim
-//! without a certified box, a periodic trim past the seam), a closed-form cone a quarter turn
-//! or wider with no tighter net bound or axial bound (for example, a large spherical cap), a
-//! ball patch whose net is not certified on its sphere, no candidate point with a normal, a
-//! faceuse of another face or of unknown orientation, a direction of no length, or a
-//! construction the kernel refuses on the way (a refusal is not an error here).
+//! Nothing is proved (`None`) for another surface kind (offset, blend, curve-bounded, a STEP
+//! wrapper of a net), a net stored as a fitted approximation of a definition (a swept wall, a
+//! Setback or Mixed corner: the net's normals are not the definition's), an extrusion of
+//! another generator, a net whose normal vanishes on the box (a pole, a collapsed side: no cone
+//! holds a zero normal) or is not held in a cone below a quarter turn by the last split, a face
+//! whose box is needed but not proved (no loop, a trim without a certified box, a periodic trim past the seam), a closed-form cone a
+//! quarter turn or wider with no tighter net bound or axial bound (for example, a large
+//! spherical cap), a ball patch whose net is not certified on its sphere, no candidate point
+//! with a normal, a faceuse of another face or of unknown orientation, a direction of no length,
+//! or a construction the kernel refuses on the way (a refusal is not an error here).
 //!
 //! What it gives: where the interval's upper end is below a quarter turn, the projection of
 //! the face along the direction is a local diffeomorphism (near each point, the lines along
@@ -289,7 +290,8 @@ fn arc_interval(
         return Ok(None);
     };
     match surface.kind() {
-        SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0 && !surface.net_is_fitted() => {
+        // a cylinder's or a cone's (#35612 QA: a tapered slot's half-cone ends)
+        SurfaceKind::Cone(_) if !surface.net_is_fitted() => {
             cylinder_arc_interval(k, b, f, fu, surface, d)
         }
         _ => Ok(None),
@@ -320,10 +322,12 @@ fn interval(
         SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => {
             net_interval(k, b, f, fu, surface, d)
         }
-        // a revolution's cone holds its normal lines, not one sense: its generator can turn
-        // back inside a ball, so the surface there can be two sheets facing apart, and one
-        // point's outward normal does not decide the sense of the rest
-        SurfaceKind::SurfOfRevolution(_) => Ok(None),
+        // A revolution's ball normal cone holds normal lines, not one sense (its generator can
+        // turn back inside a ball), so it is bounded through its exact rational NURBS net over
+        // the proved UV box.
+        SurfaceKind::SurfOfRevolution(_) => {
+            Ok(net_interval(k, b, f, fu, surface, d)?.filter(|&[lo, hi]| lo > 0.0 || hi < PI))
+        }
         SurfaceKind::Cone(c) => {
             let circle = if surface.net_is_fitted() {
                 None
@@ -590,7 +594,12 @@ fn torus_axial_interval(
 /// less than half a turn, as a circle's parameter turns at most a quarter in each eighth.
 const ARC_STEPS: u32 = 8;
 
-/// [`interval`] of a face on a cylinder that covers less than a whole turn: its outward normals
+/// [`interval`] of a face on a cylinder or a cone that covers less than a whole turn. On a cone
+/// of half angle `alpha` the outward normal is `sigma cos(alpha) (cos(phi) X + sin(phi) Y) + tau
+/// |sin(alpha)| Z` (`Z = X x Y` the axis, `tau` the sign of its axial part, one for the whole
+/// face), so the cosine of its angle to `d` is the cylinder's below times `cos(alpha)` plus `tau
+/// |sin(alpha)| (Z . d)`, a constant: its range over the arc is the cylinder's, scaled and
+/// shifted. For a cylinder (`alpha` zero) the outward normals
 /// are the radial directions over one arc of angles about the axis, `sigma (cos(phi) X + sin(phi)
 /// Y)` (`X`, `Y` the placement's axes, `sigma` the face's sense), so the cosine of their angle to
 /// `d` is `sigma s cos(phi - phi_d)`, `s` the length of `d` square to the axis and `phi_d` its
@@ -621,6 +630,12 @@ fn cylinder_arc_interval(
     if !(rev.planar_generator() && unit(x) && unit(y) && x.dot(y).abs() <= gamma(8)) {
         return Ok(None);
     }
+    // the half angle (radians): zero on a cylinder
+    let alpha = c.semi_angle_deg() * (PI / 180.0);
+    if !(alpha.is_finite() && alpha.abs() < FRAC_PI_2) {
+        return Ok(None);
+    }
+    let z = x.cross(y);
     let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
         return Ok(None);
     };
@@ -701,12 +716,16 @@ fn cylinder_arc_interval(
             continue;
         };
         let sense = n.value.dot(radial / len);
-        if sense.is_finite() && above(sense.abs(), n.bound + gamma(8)) {
-            sigma = Some(sense.signum());
+        let axial = n.value.dot(z);
+        // on a cone, the axial part's sign too (on a cylinder there is none to read)
+        let tau_read =
+            alpha == 0.0 || (axial.is_finite() && above(axial.abs(), n.bound + gamma(8)));
+        if sense.is_finite() && above(sense.abs(), n.bound + gamma(8)) && tau_read {
+            sigma = Some((sense.signum(), axial.signum()));
             break;
         }
     }
-    let Some(sigma) = sigma else {
+    let Some((sigma, tau)) = sigma else {
         return Ok(None);
     };
     let (dx, dy) = (d.dot(x), d.dot(y));
@@ -737,6 +756,17 @@ fn cylinder_arc_interval(
         (s * least, s * most)
     } else {
         (-s * most, -s * least)
+    };
+    // a cone's: scaled by cos(alpha) and shifted by its normals' axial part along d, rounding
+    // and the axis' own error (its length and its square to X and Y, within gamma_8) included;
+    // a cylinder's is left exactly as it was
+    let (cos_lo, cos_hi) = if alpha == 0.0 {
+        (cos_lo, cos_hi)
+    } else {
+        let (ca, sa) = (det::cos(alpha), det::sin(alpha).abs());
+        let shift = tau * sa * z.dot(d);
+        let slack = gamma(16) * (1.0 + d.length()) + gamma(8) * 4.0;
+        (ca * cos_lo + shift - slack, ca * cos_hi + shift + slack)
     };
     let (cos_lo, cos_hi) = ((cos_lo - g).max(-1.0), (cos_hi + g).min(1.0));
     let g = gamma(8);
@@ -1619,6 +1649,15 @@ fn net_sense(
                 None => None,
             }
         }
+        SurfaceKind::SurfOfRevolution(_) => {
+            let base = surface.analytic_base_with_nurb(k)?;
+            match base.gw_nurb() {
+                Some(nurb) if base.form() != BSplineSurfaceForm::Polynomial => {
+                    NetNormals::of(nurb, 0.0, true)?
+                }
+                _ => None,
+            }
+        }
         SurfaceKind::SurfOfExtrusion(e) => extrusion_normals(k, e)?,
         _ => None,
     };
@@ -2132,6 +2171,56 @@ mod tests {
         }
     }
 
+    /// #35612 (QA): a half-cone (radius 2 to 2.5 over a height of 1, so a half angle `alpha =
+    /// atan 0.5`, over the angles -90° to 90°) is bounded by its own normals' arc as a cylinder is:
+    /// seen across its axis (from +x) its outward normals turn from `alpha` (at phi = 0) to a
+    /// quarter turn (its edges), and the other use's from a quarter turn to `pi - alpha`; seen
+    /// along its axis every normal makes one angle, a quarter turn plus `alpha`, or less it. Both
+    /// within rounding, where the closed forms reach past a quarter turn (a tapered slot's ends
+    /// read as undercuts).
+    #[test]
+    fn a_partial_cone_bounds_its_normals_by_their_own_arc() {
+        let mut k = Kernel::default();
+        let alpha = det::atan(0.5);
+        for swap in [false, true] {
+            for (d, want) in [
+                (Vec3::X, [alpha, 0.5 * PI]),
+                (
+                    Vec3::new(0.0, 0.0, 1.0),
+                    [0.5 * PI + alpha, 0.5 * PI + alpha],
+                ),
+            ] {
+                let cone = Cone::new_bounded(
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    2.0,
+                    2.5,
+                    -90.0,
+                    90.0,
+                    1.0,
+                    swap,
+                    false,
+                    false,
+                );
+                let [first, second] = arc_sheet_intervals(&mut k, Surface::from(cone), d, 0.01);
+                let close = |got: [f64; 2], want: [f64; 2]| {
+                    (got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9
+                };
+                let other = [PI - want[1], PI - want[0]];
+                let (lower, upper) = if want[0] <= other[0] {
+                    (want, other)
+                } else {
+                    (other, want)
+                };
+                assert!(
+                    close(first, lower) && close(second, upper),
+                    "{swap} {d:?}: {first:?} {second:?}, want {lower:?} {upper:?}"
+                );
+            }
+        }
+    }
+
     /// A whole turn of a cylinder has no arc to bound its normals by: its normals face every
     /// way square to its axis, so from a direction across the axis their angles run the whole
     /// `0..=pi`, and any bound must hold them all (or prove nothing). Its parameters' two ends
@@ -2492,6 +2581,81 @@ mod tests {
             SurfOfExtrusion::new(k, gen, start, Vec3::new(0.0, 0.0, 1.0), domain, swap).unwrap();
         e.make_nurb(k).unwrap();
         Surface::from(e)
+    }
+
+    /// A revolved B-spline profile bounds its normals in both senses, swapped or not: the
+    /// parabola `r(z) = 2 + a z^2` for `z` in `[-1, 1]` revolved by `60°` about `Z` has meridian
+    /// normal proportional to `(1, 0, -2 a z)` in the generator plane (tilt up to `atan(2 a)`
+    /// from the radial direction). Seen along the sweep bisector `(cos 30°, sin 30°, 0)` every
+    /// outward normal stays within `acos(cos(30°) / sqrt(1 + 4 a^2))`, and seen along `+Z`
+    /// within `[pi/2 - atan(2 a), pi/2 + atan(2 a)]`.
+    #[test]
+    fn a_revolved_b_spline_face_bounds_its_normals_in_both_senses() {
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let mut k = Kernel::default();
+        let a = 0.25;
+        let pw = vec![
+            CPoint::new(2.0 + a, 0.0, -1.0, NOW),
+            CPoint::new(2.0 - a, 0.0, 0.0, NOW),
+            CPoint::new(2.0 + a, 0.0, 1.0, NOW),
+        ];
+        let cur = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(cur, 3, false));
+        let bisector = Vec3::new(det::cos(PI / 6.0), det::sin(PI / 6.0), 0.0);
+        let max_radial = det::acos(det::cos(PI / 6.0) / det::sqrt(1.0 + 4.0 * a * a));
+        let tilt = det::atan(2.0 * a);
+        for swap in [false, true] {
+            let domain = Extent2d::from_bounds(0.0, 0.0, 60.0, 1.0);
+            let mut rev =
+                SurfOfRevolution::new(&k, gen.clone(), Vec3::ZERO, Vec3::X, Vec3::Y, domain, swap)
+                    .unwrap();
+            rev.make_nurb(&k).unwrap();
+            let surface = Surface::from(rev);
+            assert!(matches!(surface.kind(), SurfaceKind::SurfOfRevolution(_)));
+            let [toward, away] = sheet_intervals(&mut k, surface.clone(), bisector, 0.05);
+            assert!(
+                toward[0] == 0.0 && (max_radial..=max_radial + 0.05).contains(&toward[1]),
+                "{swap}: {toward:?} vs {max_radial}"
+            );
+            assert!(
+                (PI - max_radial - 0.05..=PI - max_radial).contains(&away[0]) && away[1] == PI,
+                "{swap}: {away:?}"
+            );
+            let axial = sheet_intervals(&mut k, surface, Vec3::Z, 0.05);
+            for [lo, hi] in axial {
+                assert!(
+                    (0.5 * PI - tilt - 0.05..=0.5 * PI - tilt).contains(&lo),
+                    "{swap}: {lo}"
+                );
+                assert!(
+                    (0.5 * PI + tilt..=0.5 * PI + tilt + 0.05).contains(&hi),
+                    "{swap}: {hi}"
+                );
+            }
+        }
+    }
+
+    /// A revolved B-spline face swept past a quarter turn (0°..120°) turns its normals past 90°
+    /// from `+X`, so its interval must reach past `pi / 2` (never falsely proving a blocking
+    /// face).
+    #[test]
+    fn a_revolved_face_turning_past_ninety_degrees_is_not_bounded_below_a_quarter_turn() {
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let mut k = Kernel::default();
+        let pw = vec![
+            CPoint::new(4.0, 0.0, 0.0, NOW),
+            CPoint::new(5.0, 0.0, 2.0, NOW),
+            CPoint::new(4.0, 0.0, 4.0, NOW),
+        ];
+        let cur = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(cur, 3, false));
+        let domain = Extent2d::from_bounds(0.0, 0.0, 120.0, 1.0);
+        let mut rev =
+            SurfOfRevolution::new(&k, gen, Vec3::ZERO, Vec3::X, Vec3::Y, domain, false).unwrap();
+        rev.make_nurb(&k).unwrap();
+        let [first, second] = sheet_intervals(&mut k, Surface::from(rev), Vec3::X, 0.05);
+        assert!(first[1] > 2.0 * PI / 3.0 - 0.01, "{first:?}");
+        assert!(second[1] > 2.0 * PI / 3.0 - 0.01, "{second:?}");
     }
 
     /// An extruded B-spline profile with and without `swap_uv` (#23138 review: a swapped

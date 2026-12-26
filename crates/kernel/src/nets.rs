@@ -10,9 +10,9 @@ use solidcraft_kernel_api::ControlNets;
 use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
-    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw,
-    GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
-    NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap,
+    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, Falloff, FalloffShape, FieldLock,
+    FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection,
+    NetEdit, NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap, WeightedMove,
 };
 
 use crate::{Which, which};
@@ -145,6 +145,46 @@ pub fn face_field(body: &crate::Body, face: usize, moves: &[PointMove], locks: F
         Which::Stub => {
             let _ = (body, moves, locks);
             Err(NetEditRefused::Net { face, why: NetRefused::NoRecord })
+        }
+    }
+}
+
+/// `field` with each of `moves` added (the moves of an Edit Face that follow an expression), as
+/// [`solidcraft_kernel_api::ControlNets::field_plus`] adds them.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::field_plus`].
+pub fn field_plus(field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.field_plus(field, moves),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (field, moves);
+            Err(NetEditRefused::Unsupported)
+        }
+    }
+}
+
+/// The points a move of `picks` with `falloff` takes on a net, each with its weight, as
+/// [`solidcraft_kernel_api::ControlNets::soft_points`] finds them.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::soft_points`].
+pub fn soft_points(
+    count: [usize; 2],
+    ties: &[Vec<[usize; 2]>],
+    picks: &[[usize; 2]],
+    falloff: Falloff,
+    locks: FieldLocks,
+) -> Result<Vec<([usize; 2], f64)>, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.soft_points(count, ties, picks, falloff, locks),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (count, ties, picks, falloff, locks);
+            Err(NetEditRefused::Unsupported)
         }
     }
 }

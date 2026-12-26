@@ -5,16 +5,19 @@ use solidcraft_sketch::{PatternDistance, SketchPattern, SketchPatternKind, Sketc
 
 use super::*;
 use crate::cmd::{alignment_param, pattern_distance_param, pattern_length_param, pattern_spacing_list_param, reversed_param};
-use crate::schema::sketch_modify::PatternResult;
+use crate::schema::sketch_modify::{LostWithCopy, PatternResult};
 
 pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
     let cmd = if circular { "sketch.pattern.circular" } else { "sketch.pattern.rectangular" };
     let sketch_id = super::sketch_store::target(s, p, cmd).ok();
+    // What was on copies that an edited pattern no longer makes.
+    let mut lost = Vec::new();
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
         if sk.patterns.len() >= solidcraft_sketch::limits::max_constraints() {
             return Err(bad(cmd, "too many sketch patterns"));
         }
         let old_index = str_(p, "pattern").and_then(|id| sk.patterns.iter().position(|x| x.id == id));
+        let edited = old_index.map(|_| sk.clone());
         let mut old = if let Some(id) = str_(p, "pattern") {
             let i = sk.patterns.iter().position(|x| x.id == id).ok_or_else(|| bad(cmd, "unknown sketch pattern"))?;
             Some(sk.patterns.remove(i))
@@ -110,7 +113,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
                 }
             }
         }
-        let _saved = crate::cmd::features::SavedValues::keep(["count", "count2", "spacing", "spacing2", "angle"].into_iter().filter_map(saved));
+        let _saved = crate::cmd::features::SavedValues::keep(doc, ["count", "count2", "spacing", "spacing2", "angle"].into_iter().filter_map(saved));
         for (key, expression) in &expressions {
             let kind = match key.as_str() {
                 "count" | "count2" => solidcraft_doc::expr::Kind::Unitless,
@@ -302,6 +305,9 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             if followed.is_some() { sk.patterns.iter().chain(std::iter::once(&pattern)).cloned().collect() } else { Vec::new() };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
+        if let Some(edited) = &edited {
+            lost = sk.lost_with_pattern_copies(edited);
+        }
         // A pattern that now makes more or fewer copies: a thin extrude that followed its copies
         // follows the ones it makes now, instead of failing on an unknown curve (#30887).
         if let Some(sketch_id) = followed {
@@ -315,7 +321,9 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
     })?;
     let (pattern, center, curves, constraints, dimensions) = out;
     s.doc_mut().prune_model_params();
-    reply(cmd, PatternResult { pattern, center, curves, constraints, dimensions, sketch: info, created: None, param_warnings: Vec::new() })
+    let lost_with_copies = lost.into_iter().map(|(constraint, kind)| LostWithCopy { sketch: None, constraint, kind: kind.to_string() }).collect();
+    let param_warnings = Vec::new();
+    reply(cmd, PatternResult { lost_with_copies, pattern, center, curves, constraints, dimensions, sketch: info, created: None, param_warnings })
 }
 
 /// One spacing dimension for each direction of a rectangular pattern set by count and spacing

@@ -5,6 +5,7 @@
 //! `SmTopologyTraverser` in `source/SMLib`, and `SM_API/SmApiQueries`.
 
 pub mod api_queries;
+pub mod boundary_points;
 pub mod brep;
 pub mod circle_edge;
 pub mod contact;
@@ -47,6 +48,7 @@ pub mod normal;
 pub mod offset_wall;
 pub mod path_plane;
 mod planar_disjoint;
+pub mod plane_touch;
 pub mod point_identity;
 pub mod poly;
 pub mod poly_properties;
