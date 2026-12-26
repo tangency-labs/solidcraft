@@ -15,7 +15,7 @@ use super::chain_edit::{remove_chain, Junction, Section};
 use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused,
+    null, own, refused, OP,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
@@ -180,8 +180,13 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
         }
     }
     // At a mitre each band's third support is the one the band across it does not share
-    // with it. Bands that share both supports, or neither, are no mitre.
+    // with it. Only a mitre of three planes is taken: there the sharp edges are straight, the
+    // three planes meet at one point, and the edge between the other two runs straight on to
+    // it. Any other mitre, and bands that share both supports or neither, are refused as
+    // every join that is not tangent was, and before anything is planned or a support is
+    // named, so a caller with another way for those still takes it.
     for (&id, band) in &bands {
+        k.check_cancelled(OP)?;
         for (next, mitred) in band.adjacent.into_iter().zip(band.mitred) {
             let (Some(next), true) = (next, mitred) else {
                 continue;
@@ -197,6 +202,11 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
             let [face] = rest.as_slice() else {
                 return Err(refused(R::AdjacentEdgesTangent));
             };
+            for f in band.supports.into_iter().chain([*face]) {
+                if !matches!(face_surface(b, f)?.kind(), SurfaceKind::Plane(_)) {
+                    return Err(refused(R::AdjacentEdgesTangent));
+                }
+            }
             third.insert((id, next), *face);
         }
     }
@@ -885,8 +895,7 @@ impl Band {
             offsets: faces,
             ..ExactBlend::default()
         };
-        let flat = faces.iter().all(|q| q.kind == QuadricKind::Plane);
-        if flat {
+        if faces.iter().all(|q| q.kind == QuadricKind::Plane) {
             let [a, b] = faces;
             let PlanesIntersection::Line { point, direction } =
                 intersect_two_planes(a.point, a.dir, b.point, b.dir)?
@@ -929,21 +938,15 @@ impl Band {
             let corner = next.filter(|n| corner_faces.contains_key(n));
             let (origin, normal) = if mitred {
                 // At a mitre the sharp edge runs on to the third support, where the three
-                // meet. Three planes meet at one point, and the straight edge between the
-                // other two runs on to it. Any other mitre is refused as every join that is
-                // not tangent was, so a caller with another way for those still takes it.
+                // meet: a plane, the place it crosses (`delete_group` takes no other mitre).
                 let face = *next
                     .and_then(|n| third.get(&(id, n)))
                     .ok_or_else(|| defect("each band at a mitre has its third support"))?;
                 let plane = face_surface(b, face)?.is_planar(k, tol)?;
-                if !flat || !plane.is_planar {
-                    return Err(refused(R::AdjacentEdgesTangent));
+                if !plane.is_planar {
+                    return Err(defect("a mitre's third support is a plane"));
                 }
-                let normal = plane.normal.unitize()?;
-                if spine.dir.dot(normal).abs() <= EFF_ZERO {
-                    return Err(refused(R::AdjacentEdgesTangent));
-                }
-                (plane.point, normal)
+                (plane.point, plane.normal.unitize()?)
             } else if let Some(c) = corner {
                 // At a corner the sharp edge runs on to the third support, where the three
                 // meet: a plane, the place it crosses.
