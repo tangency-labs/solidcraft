@@ -134,7 +134,6 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
         if !left_on
             && let Some(healed) = heal_with_rounds_off(body, rec, del, &every)?
             && !ends_flat(&healed)
-            && !in_pieces(body, rec, del, &every, &healed)
         {
             return Ok(Some(healed));
         }
@@ -154,16 +153,6 @@ struct Later {
 fn ends_flat(healed: &Body) -> bool {
     let new = |f: usize| healed.history().is_some_and(|h| h.faces.get(f).is_some_and(|p| p.origins.is_empty()));
     (0..healed.face_count()).any(|f| new(f) && matches!(surf_of(healed.record(), f), Some(Surf::Plane { .. })))
-}
-
-/// Whether `healed`, `body` with the selection off and `rounds` put back, has faces to spare: the
-/// selected faces go, and with each the pieces of the later rounds that ran round it, and nothing
-/// comes in their place. More is a strip of a round left beside the face that replaces it, at the
-/// inner corner of an L-shaped pocket, in a body that checks valid.
-fn in_pieces(body: &Body, rec: &Brep, del: &BTreeSet<usize>, rounds: &[Later], healed: &Body) -> bool {
-    let corners: BTreeSet<usize> =
-        del.iter().flat_map(|&by| across(rec, by)).map(|(_, f)| f).filter(|f| rounds.iter().any(|l| l.faces.contains(f))).collect();
-    healed.face_count() + del.len() + corners.len() > body.face_count()
 }
 
 /// The timeline position of the last feature that made one of `faces` of `body`, where
