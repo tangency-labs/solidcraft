@@ -10,7 +10,7 @@
 //!   move inward.
 //! - [`transform_face`]: one support moved rigidly, its neighbours retrimmed on their own
 //!   supports, without rebuilding tangent blends.
-//! - [`thicken`]: a sheet thickened, or moved back by half first.
+//! - [`thicken`]: a sheet thickened to one side or half each way.
 //! - [`offset_sheet`]: every face of a sheet moved onto its surface's offset
 //!   (`SmApiOffsetBrepFull`).
 //! - [`offset_sheet_joined`]: a sheet's faces moved as one sheet, extended or trimmed to meet
@@ -45,7 +45,7 @@ use solidcore::offset::offset_executive::closed_thicken::{
 use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    shell_brep_simple, OffsetOptions, ShellOptions,
+    shell_brep_simple, thicken_symmetric_at_steps, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -1623,8 +1623,10 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
     })
 }
 
-/// The sheet `body` thickened by `thickness` along its normals, or (`symmetric`) moved back by
-/// half first: a closed manifold solid ([`Expect::SOLID`] under the plain call's contract,
+/// The sheet `body` thickened by `thickness` along its normals, or (`symmetric`) half each
+/// way. A symmetric wall starts half a thickness back except at a stepped rim, where
+/// both halves start on the sheet. The result is a closed manifold solid
+/// ([`Expect::SOLID`] under the plain call's contract,
 /// [`finish_closed`]; [`Error::NotSolid`] if not). Its walls are offset surfaces, often with no
 /// NURBS form, so no proof of the volume's sign is asked for.
 ///
@@ -1720,6 +1722,11 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
                 if cone_tip_on_rim(k, b, f)?.is_some() {
                     return Ok(Err(Error::NotSolid));
                 }
+            }
+            match thicken_symmetric_at_steps(k, b, back) {
+                Ok(Some(made)) => return replace_closed(k, b, made, expect),
+                Ok(None) => {}
+                Err(e) => return Ok(Err(status(e, &in_list(b)))),
             }
             match offset_brep_simple(k, b, offset_options(back)) {
                 Ok(moved) => *b = moved,

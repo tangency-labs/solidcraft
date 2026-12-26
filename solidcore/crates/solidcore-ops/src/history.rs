@@ -21,18 +21,29 @@ use solidcore::{Brep, EntityRef};
 
 use crate::body::Body;
 use crate::error::status;
-use crate::provenance::{self, Carried, Provenance};
+use crate::provenance::{self, Carried, Carrier, Provenance};
 use crate::{Order, Result};
 
 /// The operand faces or edges (record indices) an entity came from: the ops tag.
 #[derive(Clone, Debug, PartialEq)]
-struct Operand(Vec<usize>);
+struct Operand(Vec<Carrier>);
 
 impl Operand {
+    fn tag(source: Carrier) -> Attribute {
+        Attribute::application(
+            ids::OPS_HISTORY,
+            Behavior::Copy,
+            Carried(Self(vec![source])),
+        )
+    }
+
     fn joined(&self, other: &Self) -> Self {
         let mut v = self.0.clone();
         v.extend(&other.0);
-        v.sort_unstable();
+        v.sort_unstable_by_key(|c| match c {
+            Carrier::Face(i) => (0, *i),
+            Carrier::Edge(i) => (1, *i),
+        });
         v.dedup();
         Operand(v)
     }
@@ -215,14 +226,13 @@ pub fn recorded_into(
 fn tag(body: &Body, order: &Order) -> Result<()> {
     let mut b = body.lock();
     clear(&mut b)?;
-    let faces = order.faces.iter().map(|&f| EntityRef::Face(f)).enumerate();
-    let edges = order.edges.iter().map(|&e| EntityRef::Edge(e)).enumerate();
-    for (i, e) in faces.chain(edges) {
-        b.add_attribute(
-            e,
-            Attribute::application(ids::OPS_HISTORY, Behavior::Copy, Carried(Operand(vec![i]))),
-        )
-        .map_err(status)?;
+    for (i, &f) in order.faces.iter().enumerate() {
+        b.add_attribute(EntityRef::Face(f), Operand::tag(Carrier::Face(i)))
+            .map_err(status)?;
+    }
+    for (i, &e) in order.edges.iter().enumerate() {
+        b.add_attribute(EntityRef::Edge(e), Operand::tag(Carrier::Edge(i)))
+            .map_err(status)?;
     }
     Ok(())
 }
@@ -238,11 +248,8 @@ pub(crate) fn tag_edges(b: &mut Brep) -> Result<()> {
     clear(b)?;
     let edges: Vec<EdgeId> = b.edge_list().to_vec();
     for (i, e) in edges.into_iter().enumerate() {
-        b.add_attribute(
-            EntityRef::Edge(e),
-            Attribute::application(ids::OPS_HISTORY, Behavior::Copy, Carried(Operand(vec![i]))),
-        )
-        .map_err(status)?;
+        b.add_attribute(EntityRef::Edge(e), Operand::tag(Carrier::Edge(i)))
+            .map_err(status)?;
     }
     Ok(())
 }
@@ -254,7 +261,7 @@ pub(crate) fn untagged_edges(b: &Brep) -> Vec<EdgeId> {
     b.edge_list()
         .iter()
         .copied()
-        .filter(|&e| tags(b, EntityRef::Edge(e)).is_empty())
+        .filter(|&e| edge_tags(b, EntityRef::Edge(e)).is_empty())
         .collect()
 }
 
@@ -280,9 +287,21 @@ pub(crate) fn clear(b: &mut Brep) -> Result<()> {
     Ok(())
 }
 
-/// The operand indices `e` carries.
-fn tags(b: &Brep, e: EntityRef) -> Vec<usize> {
-    provenance::read::<Operand>(b, e).map_or_else(Vec::new, |o| o.0)
+/// An edge tag can also travel to the rim wall it generated. Its index
+/// must never be read as a face index, even when reading plain history.
+fn tags(b: &Brep, e: EntityRef) -> impl Iterator<Item = Carrier> {
+    provenance::read::<Operand>(b, e)
+        .into_iter()
+        .flat_map(|o| o.0)
+}
+
+fn edge_tags(b: &Brep, e: EntityRef) -> Vec<usize> {
+    tags(b, e)
+        .filter_map(|c| match c {
+            Carrier::Edge(i) => Some(i),
+            Carrier::Face(_) => None,
+        })
+        .collect()
 }
 
 /// The offset role face `e` carries, if any.
@@ -302,7 +321,16 @@ fn read(b: &Brep, out: &Order, made: Made<'_>) -> Result<History> {
     for &f in &out.faces {
         let e = EntityRef::Face(f);
         let role = if roles { role(b, e) } else { None };
-        let t = tags(b, e);
+        let t = if role == Some(ids::OFFSET_ROLE_EDGE) {
+            edge_tags(b, e)
+        } else {
+            tags(b, e)
+                .filter_map(|c| match c {
+                    Carrier::Face(i) => Some(i),
+                    Carrier::Edge(_) => None,
+                })
+                .collect()
+        };
         if role.is_none() {
             for &i in &t {
                 *on.entry(i).or_default() += 1;
@@ -319,7 +347,13 @@ fn read(b: &Brep, out: &Order, made: Made<'_>) -> Result<History> {
             },
             Some(ids::OFFSET_ROLE_EDGE) => FaceHistory {
                 change: Change::Generated,
-                origins: along(b, f)?,
+                // A trimmed wall can also border a neighbouring rim edge.
+                // Its own tag identifies the edge that generated it.
+                origins: if t.is_empty() {
+                    along(b, f)?
+                } else {
+                    t.iter().map(|&i| FaceOrigin::AlongEdge(i)).collect()
+                },
             },
             Some(_) => FaceHistory {
                 change: Change::Generated,
@@ -334,7 +368,7 @@ fn read(b: &Brep, out: &Order, made: Made<'_>) -> Result<History> {
     let edges = out
         .edges
         .iter()
-        .map(|&e| tags(b, EntityRef::Edge(e)))
+        .map(|&e| edge_tags(b, EntityRef::Edge(e)))
         .collect();
     Ok(History {
         faces: history,
@@ -361,7 +395,7 @@ fn change(t: &[usize], on: &BTreeMap<usize, usize>, made: Made<'_>) -> Change {
 fn along(b: &Brep, f: solidcore::topology::FaceId) -> Result<Vec<FaceOrigin>> {
     let mut found: BTreeSet<usize> = BTreeSet::new();
     for e in face::edges(b, f, None, false, None).map_err(status)? {
-        found.extend(tags(b, EntityRef::Edge(e)));
+        found.extend(edge_tags(b, EntityRef::Edge(e)));
     }
     Ok(match found.iter().copied().collect::<Vec<_>>()[..] {
         [e] => vec![FaceOrigin::AlongEdge(e)],
