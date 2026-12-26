@@ -1660,7 +1660,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         {
             return self.asm.finish_exterior_facets(item, name, facets);
         }
-        self.asm.finish(item, name, shells, kind)
+        let mut solid = self.asm.finish(item, name, shells, kind)?;
+        name_ball_patches(&mut solid.brep)?;
+        Ok(solid)
     }
 
     /// [`Self::finish`] for one face read on its own: refused where its spline surface, closed as
@@ -1964,6 +1966,26 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         Ok(id)
     }
+}
+
+/// Each rational spline face that is the ball patch where three equal rounds meet, labelled as one
+/// ([`crate::kernel::ball_patch`]). STEP has no such patch, so the writer writes its net alone, and
+/// read back the face no longer knew its sphere (#39921). The net stays the face's NURBS form, so
+/// nothing the finished record was checked for changes. A face the kernel would not read as a ball
+/// patch keeps its spline: one with a loop off the sphere, or an edge with no NURBS form.
+fn name_ball_patches(brep: &mut Brep) -> R<()> {
+    let edges = &brep.edges;
+    for face in &mut brep.faces {
+        if face.nurbs.is_some() || !matches!(face.surface, BSurface::RationalSpline { .. }) {
+            continue;
+        }
+        let uses = face.loops.iter().filter_map(|l| if let brep::Loop::Edges { edges } = l { Some(edges) } else { None }).flatten();
+        let boundary: Vec<&BCurve> = uses.filter_map(|u| edges.get(u.edge as usize)).map(|e| e.nurbs.as_ref().unwrap_or(&e.curve)).collect();
+        if let Some(ball) = crate::kernel::ball_patch(&face.surface, &boundary)? {
+            face.nurbs = Some(std::mem::replace(&mut face.surface, ball));
+        }
+    }
+    Ok(())
 }
 
 fn frame(p: &Placement) -> Frame {

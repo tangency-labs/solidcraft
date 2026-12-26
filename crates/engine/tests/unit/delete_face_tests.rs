@@ -466,6 +466,46 @@ fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
     assert_eq!(s.doc.features.len(), n);
 }
 
+/// #39921: a rounded box written to STEP and read back, one upright round picked alone. Its corner
+/// balls came in as splines, so the ball at the round's top stayed, over a new flat step, with no
+/// message. A box 60 x 40 x 20, its uprights and its top's edges rounded r: off the sharp box are
+/// (1 - pi / 4) r^2 along the rounds, (1 - pi / 6) r^3 at each ball, and, once the round and its
+/// ball are gone, r^3 / 3 at the corner where only the top's rounds meet.
+#[test]
+fn a_round_of_a_rounded_box_read_from_step_takes_its_ball_along() {
+    use std::f64::consts::PI;
+    for r in [5.0, 3.0] {
+        let path = std::env::temp_dir().join(format!("solidcraft-delete-face-ball-{r}-{}.step", std::process::id()));
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "body_name": "Block"}));
+        let edges = [[0, 0, 10], [60, 0, 10], [0, 40, 10], [60, 40, 10], [30, 0, 20], [30, 40, 20], [0, 20, 20], [60, 20, 20]];
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": r, "body": "Block"}));
+        run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "bodies": ["Block"]}));
+        let mut s = crate::session();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+
+        let listed = run(&mut s, "model.faces", json!({"body": "Block"}));
+        let balls = listed["faces"].as_array().into_iter().flatten().filter(|f| f["surface_type"] == "sphere").count();
+        assert_eq!(balls, 4, "r {r}: {listed}");
+        let left = |uprights: f64, top: f64, balls: f64| {
+            let rounds = uprights * (20.0 - r) + top;
+            48_000.0 - r * r * (1.0 - PI / 4.0) * rounds - balls * r * r * r * (1.0 - PI / 6.0)
+        };
+        let top = 2.0 * (60.0 - 2.0 * r) + 2.0 * (40.0 - 2.0 * r);
+        let (v, want) = (volume(&mut s, "Block"), left(4.0, top, 4.0));
+        assert!((v - want).abs() < 1e-8 * want, "r {r}, read: {v}, want {want}");
+
+        let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let made = run(&mut s, "face.delete", json!({"faces": [[d, d, 8]], "body": "Block"}));
+        assert!(made.get("warning").is_none_or(Value::is_null), "{made}");
+        let (v, want) = (volume(&mut s, "Block"), left(3.0, top, 3.0) - r * r * r / 3.0);
+        assert!((v - want).abs() < 1e-8 * want, "r {r}: {v}, want {want}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Block"]}));
+        assert_eq!(measured["bodies"][0]["closed"], json!(true), "{measured}");
+    }
+}
+
 /// #32212: a 40 × 40 × 10 block with its +X and +Y sides split at half height; the upper +X
 /// piece deleted with heal on. The +X side is one face of 400 mm² again, and the +Y side is as
 /// it was: two pieces of 200 mm² divided at z = 5 (they were 300 and 100, the split line's end

@@ -72,6 +72,8 @@ The STEP reader reads its own surfaces of linear extrusion and of revolution, an
 13. Uses the kernel's volume enclosure to turn an inward outer shell outward and an outward cavity inward, then restores canonical order if it turned a shell. After parity repair, every shell's absolute side must be certified. With consistent sides, an inconclusive cavity keeps its orientation, and an inconclusive outer shell keeps the orientation of the whole body. For a body declared as a solid without voids and with consistent sides, the check uses at most 16,384 enclosure cells even when its spline nets are small.
 14. Checks the record's structure (`record_check::validate`) and its geometry against its topology (`record_check::agreement`).
 
+The STEP reader then labels each rational spline face that is the corner of three equal rounds as the ball patch it is (`face_surface::recognise_ball_patch`): STEP has no such surface, so its net is all the file holds. The net stays the face's NURBS form, so its pcurves and all that was checked stand. The label is given only where the kernel certifies the net and the face's edges on the sphere.
+
 The result is a `Solid`: the record, each face's and edge's origin, whether it is a sheet, the notes on what was repaired, and the faces turned over.
 
 ## What it refuses

@@ -13431,6 +13431,47 @@ fn a_cavity_touching_a_face_along_a_line_in_pieces_keeps_the_face() {
     }
 }
 
+/// #39921: a block 40 x 30 x 20 with all its edges rounded 3, written and read back. STEP has its
+/// eight corner balls as rational splines of degree 4 x 2, which came back as bare splines, their
+/// sphere forgotten. Each is read as the ball it is, 3 in from the block's three sides, on the net
+/// the file has. The volume is Steiner's for the 34 x 24 x 14 block grown by 3.
+#[test]
+fn a_rounded_block_s_corner_balls_are_read_back_as_balls() {
+    use solidcore_ops::blend::{Blend, Corners, blend};
+    solidcore_ops::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let block = solidcore_ops::make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+    let edges: Vec<usize> = (0..12).collect();
+    blend(&block, Blend::Round, &edges, &[3.0; 12], &[], Corners::Filled).unwrap();
+    let mut w = Writer::new();
+    crate::write::topology::brep(&mut GeomWriter::new(&mut w), &block.to_record().unwrap().0, "rounded block").unwrap();
+    let text = w.file("rounded block", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF");
+    assert_eq!(text.matches("RATIONAL_B_SPLINE_SURFACE(").count(), 8, "{text}");
+    let s = one_solid_with(&p21::parse(&text).unwrap(), &solidcore_ops::pcurve::KernelTrims);
+    let mut centres = Vec::new();
+    for f in &s.brep.faces {
+        assert!(!matches!(f.surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "{:?}", f.surface);
+        if let BSurface::BallPatch { center, radius } = &f.surface {
+            assert!((radius - 3.0).abs() < 1e-12, "{radius}");
+            let Some(BSurface::RationalSpline { homogeneous, .. }) = &f.nurbs else { panic!("{:?}", f.nurbs) };
+            assert_eq!((homogeneous.len(), homogeneous[0].len()), (5, 3), "the net as written");
+            centres.push(*center);
+        }
+    }
+    assert_eq!(centres.len(), 8);
+    for x in [3.0, 37.0] {
+        for y in [3.0, 27.0] {
+            for z in [3.0, 17.0] {
+                assert!(centres.iter().any(|c| len3(sub3(*c, [x, y, z])) < 1e-12), "({x}, {y}, {z}): {centres:?}");
+            }
+        }
+    }
+    let (volume, report) = volume_and_check(&s);
+    let (a, b, c, r) = (34.0, 24.0, 14.0, 3.0);
+    let want = a * b * c + 2.0 * r * (a * b + b * c + c * a) + PI * r * r * (a + b + c) + 4.0 / 3.0 * PI * r * r * r;
+    assert!((volume - want).abs() < 1e-8 * want, "{volume} vs {want}");
+    assert!(report.is_valid(), "{report}");
+}
+
 /// #35994: a cylinder of radius 15 and height 40 with a hole of radius 4 right across it, as
 /// Open CASCADE writes it: both rims of the hole are splines on both cylinders, whose pcurves
 /// the kernel makes ([`KernelTrims`]). Its sheets were healed first and their trims proved, which

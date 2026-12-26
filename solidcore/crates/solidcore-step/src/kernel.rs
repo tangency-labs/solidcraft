@@ -1023,6 +1023,23 @@ fn on_kernel<T>(what: &'static str, f: impl FnOnce(&solidcore::kernel::Kernel) -
     }
 }
 
+/// The ball patch a rational spline face is, `boundary` the curves of its loops
+/// ([`solidcore::surface::face_surface::recognise_ball_patch`]); `None` for any other surface and
+/// where the kernel cannot read it. Errors as [`on_kernel`].
+pub(crate) fn ball_patch(net: &Surface, boundary: &[&Curve]) -> Result<Option<Surface>, String> {
+    let Surface::RationalSpline { u_knots, v_knots, .. } = net else { return Ok(None) };
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (u_knots.first(), u_knots.last(), v_knots.first(), v_knots.last()) else {
+        return Ok(None);
+    };
+    let (Ok(label), Ok(boundary)) = (c::surface(net), boundary.iter().map(|b| c::curve(b)).collect::<Result<Vec<_>, _>>()) else {
+        return Ok(None);
+    };
+    let found = on_kernel("STEP ball patch recognition", |k| {
+        solidcore::surface::face_surface::recognise_ball_patch(k, &label, [[u0, u1], [v0, v1]], &boundary)
+    })?;
+    Ok(found.and_then(|ball| c::record_surface(ball).ok()))
+}
+
 /// Where a spline record over `domain` is below tangent continuity
 /// ([`solidcore::surface::face_surface::spline_creases`]); `None` for any other surface and where
 /// the kernel cannot read it. Errors as [`on_kernel`].

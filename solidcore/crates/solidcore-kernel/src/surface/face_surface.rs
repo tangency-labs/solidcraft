@@ -36,6 +36,7 @@ use crate::nurbs::srf_tool::p1::PATCH_SNAP_TOL;
 use crate::surface::ball_patch::BallPatch;
 use crate::surface::from_parameters::{from_parameters, square_plane_axis};
 use crate::surface::implicit::{AnalyticSupport, SupportKind};
+use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 
 const OP: &str = "surface::face_surface::face_surface";
@@ -922,6 +923,106 @@ pub fn recognise_revolved(
         return Ok(Some(found));
     }
     recognise_multi_turn_cylinder(k, nurbs, &net, domain, ref_pt, &orientation_flips)
+}
+
+/// The ball a rational spline is the three-sided patch of, as its `Record::BallPatch` label: the
+/// corner where three equal rounds meet, whose net has one side drawn together to a point (its
+/// pole). [`recognise_revolved`] finds no sphere in such a net, which is of degree 4 along the
+/// side across from the pole, where the sphere's recogniser reads arcs of degree 2 (#39921). The
+/// label goes on the net as it is, so a face's (u, v), trims and seams are not touched.
+///
+/// Nothing is fitted. The sphere is the one that touches the net's tangent plane at the pole and
+/// passes through the ends of the side across from it, and it is the label only where the
+/// certificate [`face_surface`] reads a ball patch with stands: the whole net
+/// ([`BallPatch::create_certified`]) and every curve of `boundary` (as [`face_surface`]'s) are on
+/// it, at [`sphere::ON_SPHERE_REL_TOL`]. That certificate allows for the sphere's size, so on a
+/// sphere vast beside the net it holds for any net: a flat one, whose sphere is the rounding of its
+/// height over its tangent plane, or one with a bump in it. So the net must also be off the sphere
+/// of twice the radius that touches it at the pole: one that lies on both shows no radius.
+///
+/// `None` for any other surface, a net with no pole or two, and one that turns half a turn or more
+/// about its pole, which is no corner's: a ball patch is extended as a triangle of its sphere.
+///
+/// # Errors
+///
+/// Those of [`from_parameters`] and [`Surface::side_diameter`].
+pub fn recognise_ball_patch(
+    k: &Kernel,
+    nurbs: &Record,
+    domain: [[f64; 2]; 2],
+    boundary: &[RecordCurve],
+) -> Result<Option<Record>> {
+    let Record::RationalSpline { homogeneous, .. } = nurbs else {
+        return Ok(None);
+    };
+    let (net, _) = spline(k, nurbs, domain)?;
+    let surface = Surface::from(net.copy());
+    let whole = net.natural_uv_domain();
+    let mut pole = None;
+    for side in BoxSide::ALL {
+        if surface.side_diameter(k, &whole, side)?.lower <= 0.0 && pole.replace(side).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some((at, to_centre, radius)) = pole.and_then(|side| ball_at_pole(homogeneous, side))
+    else {
+        return Ok(None);
+    };
+    let centre = at + to_centre;
+    let center = centre.to_array();
+    let proved = boundary
+        .iter()
+        .all(|c| sphere::curve_on_sphere(c, center, radius, sphere::ON_SPHERE_REL_TOL).is_ok())
+        && BallPatch::create_certified(&net, centre, radius).is_ok()
+        && !BallPatch::is_on_sphere(
+            &net,
+            at + to_centre * 2.0,
+            2.0 * radius,
+            sphere::ON_SPHERE_REL_TOL,
+        )?;
+    Ok(proved.then_some(Record::BallPatch { center, radius }))
+}
+
+/// The pole, the way from it to the centre, and the radius of the one sphere a net (`rows`,
+/// homogeneous, `[i along u][j along v]`) whose side `pole` is a point can lie on: tangent at the pole to the net's first legs from it,
+/// and through the ends of the side across. `None` where they fix none, or the net's points are
+/// not all within half a turn about the pole. Whether the net is on it is the caller's to prove.
+fn ball_at_pole(rows: &[Vec<[f64; 4]>], pole: BoxSide) -> Option<(Point3, Vec3, f64)> {
+    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    // the net's lines along the pole's side, from the pole outwards
+    let mut lines: Vec<Vec<Vec3>> = if pole.is_u() {
+        rows.iter()
+            .map(|row| row.iter().map(point).collect())
+            .collect()
+    } else {
+        (0..rows.first()?.len())
+            .map(|j| {
+                rows.iter()
+                    .map(|row| row.get(j).map(point))
+                    .collect::<Option<Vec<Vec3>>>()
+            })
+            .collect::<Option<_>>()?
+    };
+    if pole.is_high() {
+        lines.reverse();
+    }
+    let at = *lines.first()?.first()?;
+    let ends = |line: &[Vec3]| Some((*line.first()? - at, *line.last()? - at));
+    let (first_leg, last_leg) = ends(lines.get(1)?)?;
+    let (_, normal) = first_leg.cross(last_leg).length_and_unit()?;
+    let (start, end) = ends(lines.last()?)?;
+    // a point `d` from the pole is on the sphere of centre `t normal` from it where
+    // `d . d = 2 t (d . normal)`
+    let along = |d: Vec3| d.dot(d) / (2.0 * d.dot(normal));
+    let to_centre = 0.5 * (along(start) + along(end));
+    let flat = |d: Vec3| d - normal * d.dot(normal);
+    let middle = flat(start).length_and_unit()?.1 + flat(end).length_and_unit()?.1;
+    let in_half_turn = lines
+        .iter()
+        .skip(1)
+        .flatten()
+        .all(|p| flat(*p - at).dot(middle) > 0.0);
+    (in_half_turn && to_centre.is_finite()).then(|| (at, normal * to_centre, to_centre.abs()))
 }
 
 /// Recognise a rational B-spline surface as a canonical `Record::PlacedRevolution` (without
