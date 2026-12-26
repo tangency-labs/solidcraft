@@ -11223,7 +11223,7 @@ fn a_ball_of_two_halves_is_kept_on_its_volume_estimate() {
     {
         let mut w = W::default();
         let (south, north) = (w.vertex([c[0], c[1], c[2] - r]), w.vertex([c[0], c[1], c[2] + r]));
-        let mut arc = |w: &mut W, from, to, x: V| {
+        let arc = |w: &mut W, from, to, x: V| {
             let circle = w.circle(c, [0.0, -1.0, 0.0], x, r);
             w.add(format!("EDGE_CURVE('',#{from},#{to},#{circle},.T.)"))
         };
@@ -11253,6 +11253,50 @@ fn a_ball_of_two_halves_is_kept_on_its_volume_estimate() {
         assert!((volume - ball).abs() < 0.01 * ball, "{volume} of {ball}");
         assert!((flux - ball).abs() < 0.01 * ball, "each half's flux is half the ball's volume: {flux} of {ball}");
     }
+}
+
+/// #3058: half a ball of radius 7 with its flat side in two half discs, written inside out and
+/// tilted (the flat side's normal (1, 2, 2) / 3, the sphere's axis -(2, 1, -2) / 3). Without the
+/// line along the sphere's poles the volume estimate came out positive, and the half ball was
+/// kept inside out, with no volume to measure. With it the estimate is the negated volume, so the
+/// half ball is proved inward and turned.
+#[test]
+fn a_tilted_half_ball_written_inside_out_is_turned_outward() {
+    let r = 7.0;
+    let third = |v: V| v.map(|x| x / 3.0);
+    let minus = |v: V| v.map(|x| -x);
+    // the flat side's normal, the poles' line, and square to both
+    let (n, d, y) = (third([1.0, 2.0, 2.0]), third([2.0, 1.0, -2.0]), third([-2.0, 2.0, -1.0]));
+    let from: V = std::array::from_fn(|i| 0.96 * y[i] - 0.28 * n[i]);
+    let o = [0.0; 3];
+    let mut w = W::default();
+    let (top, bottom) = (w.vertex(d.map(|x| r * x)), w.vertex(d.map(|x| -r * x)));
+    let edge = |w: &mut W, curve: u64| w.add(format!("EDGE_CURVE('',#{top},#{bottom},#{curve},.T.)"));
+    let circle = w.circle(o, n, d, r);
+    let one = edge(&mut w, circle);
+    let circle = w.circle(o, minus(n), d, r);
+    let two = edge(&mut w, circle);
+    let (start, along) = (w.pt(d.map(|x| r * x)), w.dir(minus(d)));
+    let along = w.add(format!("VECTOR('',#{along},1.)"));
+    let line = w.add(format!("LINE('',#{start},#{along})"));
+    let line = edge(&mut w, line);
+    let at = w.axis(o, minus(d), from);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{at},{})", real(r)));
+    let (below, above) = (w.plane(o, minus(n), minus(d)), w.plane(o, n, minus(d)));
+    let faces: Vec<u64> = [(sphere, (two, true), (one, false)), (below, (two, false), (line, true)), (above, (one, true), (line, false))]
+        .into_iter()
+        .map(|(surface, first, second)| {
+            let uses = [w.oe(first.0, first.1), w.oe(second.0, second.1)];
+            let bound = w.bound(&uses, true, false);
+            w.face(&[bound], surface, false)
+        })
+        .collect();
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('half ball',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
+    let (volume, half) = (volume_of(&s), 2.0 / 3.0 * PI * r * r * r);
+    assert!((volume - half).abs() < 1e-9 * half, "{volume}, not {half}");
 }
 
 /// #24948 with #21738: a solid the file writes inside out (a cube given through an
