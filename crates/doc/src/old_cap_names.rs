@@ -72,9 +72,9 @@ pub(crate) fn mark(doc: &mut Document) {
 
 impl Document {
     /// Whether an open has names an older build gave to settle: of the pieces joins split bodies
-    /// into, or of the caps of two-sided extrudes.
+    /// into, of the caps of two-sided extrudes, or of the faces of rounds.
     pub fn has_names_to_settle(&self) -> bool {
-        self.pieces_named_before || self.features.iter().any(|f| !f.old_cap_names.is_empty())
+        self.pieces_named_before || self.rounds_named_before || self.features.iter().any(|f| !f.old_cap_names.is_empty())
     }
 }
 

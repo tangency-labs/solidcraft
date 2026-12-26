@@ -1506,8 +1506,15 @@ fn loft_sheet_space_runs_a_closed_sections_points_on_as_the_curve_they_are() {
     round.push(round[0]);
     let one = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(round)] });
     for (what, first) in [("a polyline a side", a_side_each(&uneven, 0.0)), ("one polyline round", one)] {
-        let b = loft_sheet_space_with_rails_joined(&[first, a_side_each(&[0.0, 1.0], 30.0)], &[Vec::new(), Vec::new()], &[], RailFit::Scale, false)
-            .unwrap();
+        let b = loft_sheet_space_with_rails_joined(
+            &[first, a_side_each(&[0.0, 1.0], 30.0)],
+            &[Vec::new(), Vec::new()],
+            &[],
+            RailFit::Scale,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(b.face_count(), 4, "{what}: a wall a side");
         let m = measure(&b).unwrap();
         assert!(close(m.area, 2400.0, 1e-9), "{what}: area {}", m.area);
