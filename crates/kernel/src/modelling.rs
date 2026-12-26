@@ -910,6 +910,24 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     }
 }
 
+/// [`mutual_trim`] as the Mutual Trim tool runs it
+/// (`solidcraft_kernel_solidcore::mutual_trim_noted`): also saying of `a` and of `b` whether a
+/// side of it that heads toward the other could not be extended to it and was left as it was. A
+/// held kernel says neither.
+///
+/// # Errors
+/// As [`mutual_trim`].
+pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body, [bool; 2])> {
+    if let Some(made) = held_mutual_trim(a, b, keep_a, keep_b, extend) {
+        return made.map(|(ta, tb)| (ta, tb, [false; 2]));
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend))
+        }
+    }
+}
+
 /// [`mutual_trim`] made by the kernel the route asks for splits, when it holds both surfaces or
 /// imports the other, each result adopted over its own surface; `None` when no kernel is asked,
 /// or it does not take it (solidcore trims them then).
