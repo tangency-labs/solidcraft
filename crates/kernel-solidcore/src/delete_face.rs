@@ -788,7 +788,8 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 fn delete_faces_plain(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
     let refused = match heal_selection(body, faces) {
-        Ok(healed) => return Ok(cone_past_floor(body, faces, healed)?.inherit_split_lines(&[body])),
+        // (the check last: a cone the plain heal ran through the floor is trimmed first)
+        Ok(healed) => return Ok(clear_of_the_rest(body, cone_past_floor(body, faces, healed)?)?.inherit_split_lines(&[body])),
         Err(e @ KernelError::Internal(_)) => return Err(e),
         Err(e) if stopped() => return Err(e),
         Err(e) => e,
@@ -798,13 +799,13 @@ fn delete_faces_plain(body: &Body, faces: &[usize]) -> Result<Body> {
     let cone_ran = is_cone_unchecked(&refused) || matches!(&refused, KernelError::Invalid(m) if m.ends_with(CONE_OVERLAP));
     if !cone_ran {
         match guard("delete face", || heal_by_cone(body, faces)) {
-            Ok(Some(healed)) => return Ok(healed.inherit_split_lines(&[body])),
+            Ok(Some(healed)) => return Ok(clear_of_the_rest(body, healed)?.inherit_split_lines(&[body])),
             Err(e) if stopped() => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }
     match guard("delete face", || heal_by_flat_cap(body, faces)) {
-        Ok(Some(healed)) => return Ok(healed.inherit_split_lines(&[body])),
+        Ok(Some(healed)) => return Ok(clear_of_the_rest(body, healed)?.inherit_split_lines(&[body])),
         Err(e) if stopped() => return Err(e),
         Ok(None) | Err(_) => {}
     }
@@ -839,6 +840,7 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces_plain(body, faces) {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
+        Err(e) if ends_in_the_gap(&e) => return Err(e),
         Err(e) => e,
     };
     let Ok(rec) = crate::native::shared_brep_record(body) else { return Err(refused) };
@@ -861,7 +863,10 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
                 continue;
             }
             let with: Vec<usize> = del.iter().chain(&added).copied().collect();
-            if let Ok(healed) = heal_selection_with(body, &with, false).and_then(|healed| cone_past_floor(body, &with, healed)) {
+            let healed = heal_selection_with(body, &with, false)
+                .and_then(|healed| cone_past_floor(body, &with, healed))
+                .and_then(|healed| clear_of_the_rest(body, healed));
+            if let Ok(healed) = healed {
                 return Ok(Grown { body: healed.inherit_split_lines(&[body]), added, growth: Some(growth) });
             }
         }
@@ -1194,6 +1199,62 @@ fn loops_of(rec: &Brep, edges: &[usize]) -> Vec<BTreeSet<u32>> {
         groups.push(group);
     }
     groups
+}
+
+/// What the refusal of [`clear_of_the_rest`] says.
+const ENDS_IN_THE_GAP: &str = "ends among the faces taken off";
+
+/// Whether `e` is [`clear_of_the_rest`]'s refusal: the pick is refused then, by no other heal and
+/// no larger pick closed.
+fn ends_in_the_gap(e: &KernelError) -> bool {
+    matches!(e, KernelError::Invalid(m) if m.contains(ENDS_IN_THE_GAP))
+}
+
+/// `healed`, the gap of a selection of `body` closed, unless a face it moved runs into a face of
+/// the body that is not beside the gap: a hole from below that ends inside a deleted boss, which
+/// would go on through the plate's new top with no opening there. SMLib's check compares no face
+/// with another, so it finds nothing wrong with that body. Faces that ran into each other in
+/// `body` already are no reason to refuse.
+fn clear_of_the_rest(body: &Body, healed: Body) -> Result<Body> {
+    let Some(history) = healed.history() else { return Ok(healed) };
+    let was = |f: usize| -> Vec<usize> {
+        let origins = history.faces.get(f).map_or(&[][..], |f| f.origins.as_slice());
+        origins.iter().filter_map(|o| if let FaceOrigin::Face { operand: 0, face } = o { Some(*face) } else { None }).collect()
+    };
+    let moved: Vec<usize> = history.faces.iter().enumerate().filter(|(_, f)| f.change != Change::Kept).map(|(i, _)| i).collect();
+    let runs_into = |b: &Body, faces: &[usize]| {
+        let form = b.ops_body_result("Delete Face's check against the rest of the part", || fail("a mesh has no faces to check"))?;
+        let (operand, order) = &*form;
+        match solidcraft_smlib::stop::token() {
+            Some(token) => solidcore_ops::cancel::within(&token, || operand.faces_run_into(order, faces)),
+            None => operand.faces_run_into(order, faces),
+        }
+        .map_err(|e| KernelError::Failed(format!("Delete Face's check against the rest of the part: {e}")))
+    };
+    let met = match runs_into(&healed, &moved) {
+        Ok(met) if met.is_empty() => return Ok(healed),
+        Ok(met) => met,
+        Err(e) if stopped() => return Err(e),
+        // The heal's own checks have passed: this one failing says nothing against it.
+        Err(e) => {
+            log::warn!("delete_faces: {e}");
+            return Ok(healed);
+        }
+    };
+    let origins: Vec<usize> = met.iter().flat_map(|m| was(m.face)).collect();
+    let before = runs_into(body, &origins)?;
+    let new = met.iter().find(|m| {
+        let (a, b) = (was(m.face), was(m.other));
+        !before.iter().any(|p| (a.contains(&p.face) && b.contains(&p.other)) || (a.contains(&p.other) && b.contains(&p.face)))
+    });
+    let Some(new) = new else { return Ok(healed) };
+    let rec = crate::native::brep_record(body)?;
+    let name = |f: usize| was(f).first().map_or_else(|| "a new face".to_owned(), |f| format!("face {f} ({})", surface_kind(&rec, *f)));
+    Err(fail(format!(
+        "{} {ENDS_IN_THE_GAP}, past {}, which would close the gap. Select it too, with the faces it leads to",
+        name(new.other),
+        name(new.face)
+    )))
 }
 
 /// The join of a body's faces across some of its record edges, as
@@ -5313,6 +5374,57 @@ mod tests {
         assert_eq!(wall.len(), 1, "{wall:?}");
         let outcome = |r: crate::Result<crate::Body>| r.map(|b| (b.face_count(), b.volume_at(1e-3).unwrap())).map_err(|e| e.to_string());
         assert_eq!(outcome(delete_faces(&chamfered, &wall)), outcome(super::heal_selection(&chamfered, &wall)));
+    }
+
+    /// #39189: a hole from below ends inside the boss (radius 16, 4 high) taken off a 100 x 100 x 8
+    /// plate, above the plate's top or level with it, or a ball does: the plate's top would close
+    /// over it, so the pick is refused and the hole's face named, also where the pick may grow.
+    /// The hole's faces picked too, the plain plate comes back, 80000. One that ends in the plate,
+    /// 5 deep and of radius 2, stays as it is: 80000 less 20 pi.
+    #[test]
+    fn a_hole_from_below_that_ends_in_a_deleted_boss_is_refused() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 8.0)).unwrap();
+        let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let hole =
+            |top: f64| boolean(&bossed, &cylinder(Vec3::new(57.0, 50.0, -1.0), Vec3::Z, 2.0, top + 1.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(34.0, 50.0, 10.0), Vec3::new(50.0, 65.5, 12.0)];
+        for top in [10.0, 8.0] {
+            let body = hole(top);
+            let mut faces = picked_faces(&body, &picks);
+            for refused in [delete_faces(&body, &faces).map(|_| ()), super::delete_faces_grown(&body, &faces).map(|_| ())] {
+                let e = refused.unwrap_err().to_string();
+                assert!(e.contains(super::ENDS_IN_THE_GAP), "{top}: {e}");
+            }
+            faces.extend(picked_faces(&body, &[Vec3::new(55.0, 50.0, 4.0), Vec3::new(57.0, 50.0, top)]));
+            let whole = delete_faces(&body, &faces).unwrap();
+            assert!((whole.volume_at(1e-8).unwrap() - 80000.0).abs() < 1e-3, "{top}");
+        }
+        let short = hole(5.0);
+        let v = delete_faces(&short, &picked_faces(&short, &picks)).unwrap().volume_at(1e-8).unwrap();
+        assert!((v - (80000.0 - 20.0 * std::f64::consts::PI)).abs() < 1e-3, "{v}");
+        // a ball-shaped cavity across the plate's top, which no edge runs over
+        let ball = boolean(&bossed, &crate::sphere(Vec3::new(57.0, 50.0, 8.5), 2.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let e = delete_faces(&ball, &picked_faces(&ball, &picks)).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(super::ENDS_IN_THE_GAP), "{e}");
+    }
+
+    /// A hole of radius 2.5 all the way across a 60 x 40 x 10 plate, under a boss (radius 9, 6 high)
+    /// that is taken off. With its axis at 7.5 the hole's highest line lies in the plate's top, which
+    /// closes the gap and only touches it: the boss goes, as where the hole runs lower. What is left
+    /// is the plate less the hole, 24000 - 60 (6.25 pi).
+    #[test]
+    fn a_boss_over_a_hole_that_only_touches_the_plates_top_is_deleted() {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let boss = cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 9.0, 6.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        for z in [7.0, 7.49, 7.5] {
+            let hole = cylinder(Vec3::new(-5.0, 20.0, z), Vec3::X, 2.5, 80.0).unwrap();
+            let body = boolean(&bossed, &hole, BoolOp::Cut).unwrap().unwrap();
+            let faces = picked_faces(&body, &[Vec3::new(39.0, 20.0, 13.0), Vec3::new(30.0, 20.0, 16.0)]);
+            let v = delete_faces(&body, &faces).unwrap_or_else(|e| panic!("{z}: {e}")).volume_at(1e-8).unwrap();
+            assert!((v - (24000.0 - 375.0 * std::f64::consts::PI)).abs() < 1e-3, "{z}: {v}");
+        }
     }
 
     /// Both chamfers of a tube picked (every blend face there is): the refusal does not ask for

@@ -92,6 +92,19 @@ pub struct Crossing {
     pub at: [f64; 3],
 }
 
+/// Two faces of a body that run into each other ([`Body::faces_run_into`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacesMeet {
+    /// The face asked about, by its index in the body's record.
+    pub face: usize,
+    /// The face it runs into, by its index in the body's record.
+    pub other: usize,
+    /// A point inside both, in mm.
+    pub at: [f64; 3],
+}
+
+impl crate::session::Answer for Vec<FacesMeet> {}
+
 /// Why [`Body::check`] could not run.
 enum Refusal {
     /// A test the kernel has not ported (its [`SolidError::Unported`]).
@@ -214,6 +227,41 @@ impl Body {
             .collect();
         read_body("crossing slices", self, |k, b| {
             solidcore::topology::brep::validation::slices::crosses_between(k, b, &planes, count)
+        })
+    }
+
+    /// The faces that the record faces `faces` (`order`, the [`Order`] of this body's record) run
+    /// into, faces sharing no edge with them that they cross or lie on
+    /// ([`solidcore::topology::brep::validation::crossing::faces_run_into`]): for an edit that
+    /// moved `faces` of a sound body without looking at the rest of it. [`Body::check`] compares
+    /// no face with another, so it lets such a body pass.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the record's faces, or naming one the body does not
+    /// have; the kernel's error.
+    pub fn faces_run_into(&self, order: &Order, faces: &[usize]) -> Result<Vec<FacesMeet>> {
+        let mut picked = Vec::new();
+        for &i in faces {
+            let f = crate::order::face(order, i)?;
+            if self.lock().face(f).is_err() {
+                return Err(Error::Argument);
+            }
+            picked.push(f);
+        }
+        read_body("faces running into others", self, |k, b| {
+            let found =
+                solidcore::topology::brep::validation::crossing::faces_run_into(k, b, &picked)?;
+            let index = |f| order.faces.iter().position(|g| *g == f);
+            Ok(found
+                .iter()
+                .filter_map(|m| {
+                    Some(FacesMeet {
+                        face: index(m.face)?,
+                        other: index(m.other)?,
+                        at: [m.at.x, m.at.y, m.at.z],
+                    })
+                })
+                .collect())
         })
     }
 
