@@ -1862,6 +1862,7 @@ pub fn extend(
             Ok(())
         };
         let mut candidates: Vec<Extension> = Vec::new();
+        let mut on_wall = LoopsOnWall::default();
         // Both ends crossing one edge: back along that edge between them, either way round
         // it when it closes on itself (a pin's rim under a bar's bottom), or the one way
         // along it.
@@ -1904,13 +1905,14 @@ pub fn extend(
                             blended,
                             fills_void,
                             (*natural, outer_eus, &boundary),
-                        )?,
+                        )?
+                        .then_some(ext),
                         ExtendSurface::Curved {
                             surface,
                             natural,
                             same_fu_eus,
                         } => {
-                            if let Some(ccw) = takes_off_on_surface(
+                            let found = takes_off_on_surface(
                                 k,
                                 target,
                                 &ext,
@@ -1922,19 +1924,11 @@ pub fn extend(
                                 &boundary,
                                 blended,
                                 fills_void,
-                            )? {
-                                if !ccw {
-                                    reverse_loop(&mut ext.lp);
-                                }
-                                true
-                            } else {
-                                false
-                            }
+                            )?;
+                            on_wall.judge(found, ext)
                         }
                     };
-                    if accepted {
-                        candidates.push(ext);
-                    }
+                    candidates.extend(accepted);
                 }
             }
         }
@@ -2021,13 +2015,14 @@ pub fn extend(
                     blended,
                     fills_void,
                     (*natural, outer_eus, &boundary),
-                )?,
+                )?
+                .then_some(ext),
                 ExtendSurface::Curved {
                     surface,
                     natural,
                     same_fu_eus,
                 } => {
-                    if let Some(ccw) = takes_off_on_surface(
+                    let found = takes_off_on_surface(
                         k,
                         target,
                         &ext,
@@ -2039,19 +2034,14 @@ pub fn extend(
                         &boundary,
                         blended,
                         fills_void,
-                    )? {
-                        if !ccw {
-                            reverse_loop(&mut ext.lp);
-                        }
-                        true
-                    } else {
-                        false
-                    }
+                    )?;
+                    on_wall.judge(found, ext)
                 }
             };
-            if accepted {
-                candidates.push(ext);
-            }
+            candidates.extend(accepted);
+        }
+        if fills_void && candidates.is_empty() {
+            candidates.extend(on_wall.only_piece());
         }
         if candidates.len() != 1 {
             return Ok(ExtendOutcome::Refused(
@@ -2477,13 +2467,74 @@ fn loop_wraps_periodic(
     }
 }
 
+/// What [`takes_off_on_surface`] finds of a loop on a curved wall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopOnWall {
+    /// The loop runs round the wall's axis, so it bounds no piece of the wall.
+    Wraps,
+    /// The loop does not bound the piece looked for, or that cannot be told.
+    No,
+    /// The loop's inside, beside the chain, lies where the blend's side does: `ccw`, whether the
+    /// loop runs anticlockwise seen from the surface's natural normal, and `toward_blended`,
+    /// whether the blended edge lies on that side of the chain too.
+    Beside { ccw: bool, toward_blended: bool },
+}
+
+/// The loops tried to continue a curved wall to one chain, for the one whose side the blended
+/// edge does not tell ([`LoopsOnWall::only_piece`]).
+#[derive(Default)]
+struct LoopsOnWall {
+    tried: usize,
+    wraps: usize,
+    beside: Vec<Extension>,
+}
+
+impl LoopsOnWall {
+    /// The loop that `found` accepts, turned to run anticlockwise. One that only the blended
+    /// edge speaks against is kept aside.
+    fn judge(&mut self, found: LoopOnWall, mut ext: Extension) -> Option<Extension> {
+        self.tried += 1;
+        match found {
+            LoopOnWall::Wraps => self.wraps += 1,
+            LoopOnWall::No => {}
+            LoopOnWall::Beside {
+                ccw,
+                toward_blended,
+            } => {
+                if !ccw {
+                    reverse_loop(&mut ext.lp);
+                }
+                if toward_blended {
+                    return Some(ext);
+                }
+                self.beside.push(ext);
+            }
+        }
+        None
+    }
+
+    /// The one piece of the wall between the chain and the rim, where the blended edge does not
+    /// tell the side. A wall that leans in over the blended edge has that edge past the crease,
+    /// seen from the rim, when the round or chamfer passes the rim by little (#31899).
+    ///
+    /// The two ways round the rim, each closed by the chain, are the two loops tried. One runs
+    /// round the wall's axis and the other does not, so the rim itself runs round the axis. The
+    /// face ends on that rim, so the loop that does not run round the axis cannot hold the face:
+    /// it bounds the piece between the chain and the rim.
+    fn only_piece(mut self) -> Option<Extension> {
+        if self.tried == 2 && self.wraps == 1 {
+            self.beside.pop()
+        } else {
+            None
+        }
+    }
+}
+
 /// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
 /// parent face's `OrientType::Same` boundary edgeuses ([`loop_ccw_outside_face`]), steps onto `surface`
 /// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
-/// and checks that the step lies in the material and on the blended edge's side of the chain.
-///
-/// Returns `Ok(Some(ccw))` when accepted (where `ccw` is `true` if `ext.lp` is already
-/// anticlockwise w.r.t. `surface`'s natural normal), or `Ok(None)` when rejected.
+/// checks that the step lies in the material (in the void for a loop that fills it), and tells
+/// whether the blended edge lies on that side of the chain ([`LoopOnWall`]).
 #[allow(clippy::too_many_arguments)]
 fn takes_off_on_surface(
     k: &Kernel,
@@ -2497,12 +2548,12 @@ fn takes_off_on_surface(
     boundary: &[(EdgeId, usize)],
     blended: &[EdgeId],
     fills_void: bool,
-) -> Result<Option<bool>> {
+) -> Result<LoopOnWall> {
     if loop_wraps_periodic(k, surface, natural, &ext.lp, target.tolerance())? {
-        return Ok(None);
+        return Ok(LoopOnWall::Wraps);
     }
     let Some(ccw) = loop_ccw_outside_face(k, target, same_fu_eus, boundary, &ext.lp)? else {
-        return Ok(None);
+        return Ok(LoopOnWall::No);
     };
     // Probe the chain's longest run so a short end-cap closing edge does not mask the main
     // fillet crease when judging which side of the chain faces the blended edge (#33398).
@@ -2530,7 +2581,7 @@ fn takes_off_on_surface(
     };
     let dropped_p = surface.drop_point::<NoObject>(k, p, natural, &DropPointOptions::default())?;
     if !dropped_p.success {
-        return Ok(None);
+        return Ok(LoopOnWall::No);
     }
     let normal = surface
         .evaluate_normal(k, dropped_p.result_uv, Side::Left, Side::Left)?
@@ -2548,7 +2599,7 @@ fn takes_off_on_surface(
     let tan = if rev { -d1 } else { d1 };
     let len = mid_run.ends[0].distance(mid_run.ends[1]);
     let Ok(inward) = normal.cross(tan).unitize() else {
-        return Ok(None);
+        return Ok(LoopOnWall::No);
     };
     let side = if ccw { 1.0 } else { -1.0 };
     let mut step = 0.01 * len;
@@ -2572,16 +2623,18 @@ fn takes_off_on_surface(
     let dropped_probe =
         surface.drop_point::<NoObject>(k, raw_probe, natural, &DropPointOptions::default())?;
     if !dropped_probe.success {
-        return Ok(None);
+        return Ok(LoopOnWall::No);
     }
     let probe = surface.evaluate_point(k, dropped_probe.result_uv)?;
     let location = material_location(k, target, probe)?;
-    let mut belongs = location
-        == if fills_void {
-            MaterialLocation::Outside
-        } else {
-            MaterialLocation::Inside
-        };
+    let wanted = if fills_void {
+        MaterialLocation::Outside
+    } else {
+        MaterialLocation::Inside
+    };
+    if location != wanted {
+        return Ok(LoopOnWall::No);
+    }
     let mut nearest = BIG_DOUBLE;
     let mut toward = Vec3::UNDEF;
     for &e in blended {
@@ -2610,10 +2663,10 @@ fn takes_off_on_surface(
     }
     let mut off = toward - p;
     off = off - normal * off.dot(normal);
-    if off.dot(inward) * side <= 0.0 {
-        belongs = false;
-    }
-    Ok(belongs.then_some(ccw))
+    Ok(LoopOnWall::Beside {
+        ccw,
+        toward_blended: off.dot(inward) * side > 0.0,
+    })
 }
 
 /// `sm_MakeExtensionFace`: the face on the plane through `ext.at` square to `ext.normal`
