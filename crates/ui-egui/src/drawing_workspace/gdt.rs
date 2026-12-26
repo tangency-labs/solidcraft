@@ -1145,7 +1145,7 @@ mod tests {
             (None, on_size, Characteristic::Position, Feature::DerivedFeatureOfSize),
         ];
         for (chosen, at, characteristic, feature) in cases {
-            h.app.drawing_workspace.gdt = None;
+            // Started again, the tool has forgotten the type chosen before.
             assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
             h.frames(4);
             if let Some(chosen) = chosen {
