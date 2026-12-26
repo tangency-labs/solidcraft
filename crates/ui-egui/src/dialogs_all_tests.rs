@@ -1706,7 +1706,7 @@ fn the_preview_of_a_scale_of_two_parts_is_what_ok_makes() {
         let Kind::Scale { factor, .. } = &mut d.kind else { panic!("not the Scale dialog") };
         *factor = "2".into();
         let commands = apply_commands(&h.app, &d).unwrap();
-        let preview = h.app.session.preview(&preview_commands(&h.app, &d).unwrap()).unwrap();
+        let preview = h.app.session.preview_world(&preview_commands(&h.app, &d).unwrap()).unwrap();
         check(&preview.after, "the preview");
         for (command, params) in commands {
             h.app.run(&command, params).unwrap();
