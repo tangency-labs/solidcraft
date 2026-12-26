@@ -1808,16 +1808,21 @@ enum C2Insert {
 
 fn c2_insert_or_collide(proj_params: &[f64], t: f64, d_scale: f64) -> C2Insert {
     use crate::math::EFF_ZERO_SQRT;
-    let mut index_of_insert = proj_params.len();
-    for (kk, &p) in proj_params.iter().enumerate() {
-        if (t - p).abs() < EFF_ZERO_SQRT * d_scale {
-            return C2Insert::Near(kk);
-        } else if t < p {
-            index_of_insert = kk;
-            break;
+    let window = EFF_ZERO_SQRT * d_scale;
+    let pos = proj_params.partition_point(|&q| q < t);
+    let mut best: Option<(usize, f64)> = None;
+    for kk in pos.checked_sub(1).into_iter().chain(std::iter::once(pos)) {
+        if let Some(&p) = proj_params.get(kk) {
+            let d = (t - p).abs();
+            if d < window && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((kk, d));
+            }
         }
     }
-    C2Insert::At(index_of_insert)
+    match best {
+        Some((kk, _)) => C2Insert::Near(kk),
+        None => C2Insert::At(pos),
+    }
 }
 
 fn c2_curve_speed(k: &Kernel, curve: &Curve, ivl: &Extent1d, param: f64) -> Result<f64> {
@@ -2339,6 +2344,71 @@ mod tests_c2 {
         c2_sort_points(&mut fs, &mut cx, &mut st, 1, &pass).unwrap();
         // Outer true duplicate (refs[2]) replaces refs[1]; inner crossing (refs[0]) is kept.
         assert_eq!(st.tsect_pnts, vec![refs[2], refs[0], refs[3]]);
+
+        // Arrival-order regressions: when multiple distinct crossings occupy the same parameter
+        // window, exact and tolerance-close duplicates of a later crossing must be deduplicated
+        // against that later crossing rather than compared only against the first entry.
+        let mut run = |coords: &[(f64, f64)]| -> Vec<usize> {
+            let edge_curve = Curve::from(
+                BSplineCurve::create_line_segment(
+                    3,
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(500.0, 0.0, 0.0),
+                )
+                .unwrap(),
+            );
+            let mut st = CalcState::new(
+                edge_curve,
+                Extent1d::from_min_max(0.0, 1.0),
+                [Vec3::new(0.0, 0.0, 0.0), Vec3::new(500.0, 0.0, 0.0)],
+                [Vec3::new(500.0, 0.0, 0.0), Vec3::new(500.0, 0.0, 0.0)],
+                [plane(), plane()],
+                FilletGeomId(0),
+                false,
+            );
+            let refs: Vec<TsRef> = coords
+                .iter()
+                .map(|&(u, v)| {
+                    let mut p = TsectPnt::new();
+                    *p.uv_pos_mut(SrfIndex::First) = Point2::new(u, v);
+                    *p.uv_pos_mut(SrfIndex::Second) = Point2::new(u, v);
+                    p.curve_parameter = 0.5;
+                    st.store.alloc(p)
+                })
+                .collect();
+            let pass = SurfPass {
+                uv_curve: uv_line(),
+                all: refs.clone(),
+            };
+            c2_sort_points(&mut fs, &mut cx, &mut st, 1, &pass).unwrap();
+            st.tsect_pnts
+                .iter()
+                .map(|r| refs.iter().position(|x| x == r).unwrap())
+                .collect()
+        };
+        // Exact duplicate of the second crossing in the window around 0.2.
+        assert_eq!(
+            run(&[
+                (0.0, 0.5),
+                (0.2, 0.5),
+                (0.2000006, 0.5),
+                (0.2000006, 0.5),
+                (0.8, 0.5),
+                (1.0, 0.5),
+            ]),
+            vec![0, 1, 2, 4, 5]
+        );
+        // Tolerance-close duplicate (Δt = 1e-8 → 5e-6 mm < dedup_tol = 1e-5) of the later entry.
+        assert_eq!(
+            run(&[
+                (0.0, 0.5),
+                (0.2, 0.5),
+                (0.2 + 1.5e-6, 0.5),
+                (0.2 + 1.49e-6, 0.5),
+                (1.0, 0.5),
+            ]),
+            vec![0, 1, 2, 4]
+        );
     }
 
     #[test]
