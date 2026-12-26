@@ -1339,7 +1339,7 @@ fn a_negative_sketch_angles_tolerance_is_mirrored_with_its_sign_in_step() {
 fn a_sketch_length_of_zero_is_left_out_of_step_and_the_rest_is_written() {
     for offset in ["0 mm", "0.000000000001 mm"] {
         let mut s = Session::default();
-        run(&mut s, "parameters.add", json!({"name": "Offset", "expression": offset}));
+        run(&mut s, "parameters.add", json!({"name": "Offset", "expression": "0 mm"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
         let points = json!([[0, 0], [80, 0], [80, 50], [40, 50], [40, 30], [0, 30]]);
         let ids = json!(["bottom", "right", "top", "step", "ledge", "left"]);
@@ -1350,6 +1350,7 @@ fn a_sketch_length_of_zero_is_left_out_of_step_and_the_rest_is_written() {
         run(&mut s, "sketch.dimension", across);
         run(&mut s, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 10, "tolerance": {"fit": "H7"}}));
         run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "Offset", "expression": offset}));
         run(&mut s, "solid.extrude", json!({"sketch": "Step", "distance": 12}));
         let listed = pmi_listed(&mut s);
         assert_eq!((listed[0].2.as_str(), listed[0].4.len(), listed[1].2.as_str()), ("ok", 2, "ok"), "{listed:?}");
@@ -1501,8 +1502,9 @@ fn a_sketch_dimension_to_a_construction_point_is_on_no_face_but_a_bores_centre_i
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
     let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
     run(&mut s, "sketch.line", outline);
-    run(&mut s, "sketch.point", json!({"point": [80, 20], "id": "mark", "construction": true, "connect": false}));
-    run(&mut s, "sketch.point", json!({"point": [40, 25], "id": "middle", "construction": true, "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [80, 20], "id": "mark", "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [40, 25], "id": "middle", "connect": false}));
+    run(&mut s, "sketch.construction", json!({"points": ["mark", "middle"], "value": true}));
     run(&mut s, "sketch.circle.center", json!({"center": "middle", "radius": 10}));
     for (to, value) in [("mark", 80), ("middle", 40)] {
         let across = json!({"entities": ["bottom.start", to], "type": "horizontal", "value": value, "tolerance": {"plus": 0.1, "minus": 0.1}});
