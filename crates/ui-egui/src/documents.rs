@@ -2729,6 +2729,10 @@ pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bo
         app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
     };
     let Some(index) = index else { return Ok(false) };
+    // The saved model of an open that failed or was cancelled: its tab is about to close (#25342).
+    if tab_for_index(app, index).is_some_and(|tab| crate::file_load::closes_soon(app, tab)) {
+        return Ok(false);
+    }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
     let origin_tab = tool_turn

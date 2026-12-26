@@ -555,7 +555,9 @@ fn update_running_summary(file_load: &FileLoad) {
 
 pub struct FileLoad {
     summary_id: u64,
-    cancelled_preview: Option<u64>,
+    /// Tabs still showing the saved model of an open that ended without its rebuilt design, to be
+    /// closed once tabs can be ([`close_provisional`]).
+    unclosed_previews: Vec<u64>,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
     import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
     /// Home was showing when Open started; read by the next request that begins.
@@ -589,7 +591,7 @@ impl Default for FileLoad {
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
             import_question: None,
-            cancelled_preview: None,
+            unclosed_previews: Vec::new(),
             home_at_start: false,
             refusals: VecDeque::new(),
             queued: VecDeque::new(),
@@ -725,6 +727,7 @@ impl FileLoad {
     pub fn cancel(&mut self) {
         self.cancel_running();
         for w in std::mem::take(&mut self.waiting) {
+            self.unclosed_previews.extend(w.provisional.tab);
             w.request.answer(Err("file operation cancelled".into()));
         }
         for q in std::mem::take(&mut self.queued) {
@@ -761,9 +764,7 @@ impl FileLoad {
         if self.running.as_ref().is_some_and(|r| !r.request.kind.exports())
             && let Some(r) = self.running.take()
         {
-            if r.provisional.tab.is_some() {
-                self.cancelled_preview = r.provisional.tab;
-            }
+            self.unclosed_previews.extend(r.provisional.tab);
             r.request.answer(Err("file operation cancelled".into()));
         }
     }
@@ -2390,7 +2391,7 @@ fn sheet_progress_text(work: Option<(&str, usize, usize)>) -> String {
 }
 
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
-    if let Some(tab) = app.file_load.cancelled_preview.take() {
+    for tab in std::mem::take(&mut app.file_load.unclosed_previews) {
         close_provisional(app, Some(tab));
     }
     if app.file_load.running.as_ref().is_some_and(|r| browser_progress(r).is_some() && r.provisional.tab.is_some_and(|tab| !app.docs.tab_open(tab))) {
@@ -2510,6 +2511,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     run_after_rebuild(app);
     if app.file_load.busy() || !app.file_load.waiting.is_empty() || !app.rebuild_queue.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    } else if !app.file_load.unclosed_previews.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 }
 
@@ -2629,12 +2632,29 @@ fn adopt_preview(app: &mut SolveApp, session: Session) {
     }
 }
 
-/// Close the tab `tab` while it still shows a provisional design: its open did not finish.
+/// The place among the tabs of the tab numbered `tab`, while it shows a provisional design.
+fn provisional_index(app: &SolveApp, tab: u64) -> Option<usize> {
+    if app.docs.current_tab() == tab { app.session.provisional.then_some(app.docs.active) } else { app.docs.provisional_behind(tab) }
+}
+
+/// Whether the tab numbered `tab` waits to be closed ([`close_provisional`]): an open of its file
+/// reads the file again instead of showing this tab, which is about to go.
+pub(crate) fn closes_soon(app: &SolveApp, tab: u64) -> bool {
+    app.file_load.unclosed_previews.contains(&tab) && provisional_index(app, tab).is_some()
+}
+
+/// Close the tab `tab` while it still shows a provisional design: its open did not finish. No tab
+/// closes while a file is picked or saved, nor while "save changes?" is asked or tabs are being
+/// closed one after another, which name the tabs by their places: the tab is kept for [`tick`] to
+/// close after that, as no rebuilt design will take it any more (#25342).
 fn close_provisional(app: &mut SolveApp, tab: Option<u64>) {
     let Some(tab) = tab else { return };
-    let index = if app.docs.current_tab() == tab { app.session.provisional.then_some(app.docs.active) } else { app.docs.provisional_behind(tab) };
-    if let Some(index) = index {
+    let Some(index) = provisional_index(app, tab) else { return };
+    if !app.docs.save_prompt_busy() {
         crate::documents::close(app, index, true);
+    }
+    if provisional_index(app, tab).is_some() && !app.file_load.unclosed_previews.contains(&tab) {
+        app.file_load.unclosed_previews.push(tab);
     }
 }
 
@@ -5533,6 +5553,99 @@ M30
                 assert!(app.pending_fit.is_none(), "the next layout must keep the preview camera");
             }
             assert!(app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new_body"})).is_ok());
+        }
+    }
+
+    /// #25342: an open that fails or is cancelled while no tab can close (a file is picked, a save
+    /// asks about its file, "save changes?" is open for one design or several) still takes the tab
+    /// with the saved model away right after that: the tab does not stay view only with nothing
+    /// rebuilding it. The question stays, and an open of the same file does not show that tab.
+    #[test]
+    fn an_open_that_ends_while_no_tab_can_close_leaves_no_view_only_tab() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let ends = [("failed", false), ("failed", true), ("cancelled", false), ("cancelled", true), ("cancelled once rebuilt", false)];
+        let held_by = ["picker", "changed on disk", "save changes", "save changes to several"];
+        for (held, (end, behind)) in held_by.into_iter().flat_map(|held| ends.map(|end| (held, end))) {
+            // The rebuilt design does not wait for the question about a changed file.
+            if held == "changed on disk" && end == "cancelled once rebuilt" {
+                continue;
+            }
+            let case = format!("{held}, {end}, behind {behind}");
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+            let kept = app.session.doc.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+            app.file_load.running = Some(Running {
+                request: Request::new("part.sc", Kind::Open),
+                base: app.session.doc.clone(),
+                base_revision: app.session.revision,
+                before: Vec::new(),
+                rx,
+                phase: Arc::new(AtomicU8::new(0)),
+                progress: Arc::new(Progress::default()),
+                preview_rx: None,
+                preview: None,
+                partial_rx: None,
+                built: None,
+                provisional: Provisional { rx: Some(stale_rx), tab: None },
+                staged: None,
+                ready: None,
+                sketch: None,
+            });
+            let mut saved = solidcraft_engine_app::session();
+            saved.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            saved.path = Some("part.sc".into());
+            saved.provisional = true;
+            saved.read_only = true;
+            stale_tx.send(saved).unwrap();
+            tick(&mut app, &ctx);
+            assert_eq!(app.docs.count(), 2, "{case}: the saved model is shown in a tab of its own");
+            assert!(app.session.provisional, "{case}");
+            app.run("solid.box", json!({"length": 1, "width": 1, "height": 1, "operation": "new_body"})).unwrap();
+            assert_eq!(app.rebuild_queue.len(), 1, "{case}: the edit waits for the rebuild");
+            if behind {
+                let first = app.docs.active.saturating_sub(1);
+                crate::documents::switch(&mut app, first);
+                assert!(!app.session.provisional, "{case}");
+            }
+            match held {
+                "picker" => app.begin_file_task(std::future::pending::<()>(), |_, _| {}),
+                "changed on disk" => app.disk_prompt = true,
+                "save changes" => crate::documents::close(&mut app, 0, false),
+                _ => crate::documents::close_many(&mut app, vec![0, 1]),
+            }
+            let asks = held.starts_with("save changes");
+            assert_eq!((app.file_picker_busy(), app.docs.save_prompt_busy()), (!asks, asks), "{case}");
+            match end {
+                "failed" => tx.send(Err("the rebuild failed".into())).unwrap(),
+                "cancelled" => app.file_load.cancel_running(),
+                _ => {
+                    let session = solidcraft_engine_app::session();
+                    tx.send(Ok(Made { session, result: Value::Null, thumbnail: false, configurations: None })).unwrap();
+                    tick(&mut app, &ctx);
+                    assert_eq!(app.file_load.waiting.len(), 1, "{case}: the rebuilt design waits to land");
+                    app.file_load.cancel();
+                }
+            }
+            tick(&mut app, &ctx);
+            tick(&mut app, &ctx);
+            assert!(app.file_load.idle(), "{case}: the open is over");
+            assert_eq!(app.docs.count(), 2, "{case}: no tab closes yet");
+            assert_eq!(app.docs.save_prompt_busy(), asks, "{case}: the question is still asked");
+            app.file_picker = None;
+            app.disk_prompt = false;
+            if asks {
+                crate::documents::control(&mut app, &json!({"answer": "cancel"}));
+            }
+            assert!(!crate::documents::reuse_path(&mut app, "part.sc").unwrap(), "{case}: an open does not show the tab about to close");
+            tick(&mut app, &ctx);
+            assert_eq!(app.docs.count(), 1, "{case}: the saved model's tab goes with its open");
+            assert!(!app.session.provisional, "{case}");
+            assert!(Arc::ptr_eq(&kept, &app.session.doc), "{case}: the other design is shown as it was");
+            assert!(app.rebuild_queue.is_empty(), "{case}: what waited for the tab is dropped");
+            assert!(app.file_load.unclosed_previews.is_empty(), "{case}");
         }
     }
 
