@@ -2650,6 +2650,27 @@ fn offset_plane_through_a_point_follows_the_point() {
     assert!(s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 5, "through": {"vertex": [0, 0, 0]}})).is_err());
 }
 
+/// #39319: an offset plane through a construction point moves with that point: when the vertex the
+/// point stands on moves, when the point is put elsewhere, and after saving and opening again.
+#[test]
+fn offset_plane_follows_its_construction_point() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Box"}));
+    let point = run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [40, 30, 20]}, "name": "Corner"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "through": {"construct_point": "Corner"}, "name": "Lid"}));
+    assert!(near(plane(&s, "Lid").origin, Vec3::new(0.0, 0.0, 20.0)), "{:?}", plane(&s, "Lid"));
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "50 mm"}));
+    assert!(near(plane(&s, "Lid").origin, Vec3::new(0.0, 0.0, 50.0)), "{:?}", plane(&s, "Lid"));
+    run(&mut s, "timeline.redefine", json!({"feature": point, "command": "construct.point.vertex", "params": {"point": {"point": [5, 5, 35]}}}));
+    assert!(near(plane(&s, "Lid").origin, Vec3::new(0.0, 0.0, 35.0)), "{:?}", plane(&s, "Lid"));
+    let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    let mut cold = crate::unit::session_with_doc(restored.into());
+    cold.refresh();
+    run(&mut cold, "timeline.redefine", json!({"feature": point, "command": "construct.point.vertex", "params": {"point": {"point": [5, 5, 12]}}}));
+    assert!(near(plane(&cold, "Lid").origin, Vec3::new(0.0, 0.0, 12.0)), "{:?}", plane(&cold, "Lid"));
+}
+
 #[test]
 fn offset_plane_redefine_maps_world_geometry_into_its_owning_component() {
     use solidcraft_doc::{FeatureKind, PlaneRef};
