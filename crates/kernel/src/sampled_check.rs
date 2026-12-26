@@ -354,7 +354,7 @@ impl SampledCheck {
             Owed::ReachSampled | Owed::ExtensionSide | Owed::RuledFarCurve | Owed::RuledCorner | Owed::RunsBack => Self::Extension,
             Owed::ProjectTrim | Owed::ProjectFit => Self::Projected,
             Owed::MorphFit | Owed::EditPairs | Owed::SectorSampled => Self::Reshaped,
-            Owed::VolumeSign | Owed::NoVolumeArea | Owed::PointClass | Owed::SampledRoots | Owed::SolidFacesOut => Self::Inside,
+            Owed::VolumeSign | Owed::NoVolumeArea | Owed::PointClass | Owed::SampledRoots | Owed::SolidFacesOut | Owed::ShellFacing => Self::Inside,
             Owed::SeamRatesSampled | Owed::CreaseTurns | Owed::TangentSampled | Owed::RadialOrderAtPoint | Owed::LensBends | Owed::JoinMatch => {
                 Self::FacesMeet
             }
