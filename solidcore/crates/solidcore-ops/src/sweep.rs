@@ -5633,6 +5633,7 @@ mod tests {
     /// round. Refused through two sections and three; from the comb to itself, smaller in between,
     /// the walls stay apart and it builds.
     #[test]
+    #[allow(clippy::disallowed_methods)] // where the test's own comb starts, not ops geometry
     fn a_loft_of_a_comb_through_a_circle_is_refused_where_its_walls_cross() {
         use std::f64::consts::TAU;
         let mut comb = vec![[-18.0, 0.0], [18.0, 0.0], [18.0, 16.0]];
