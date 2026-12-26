@@ -5316,6 +5316,16 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if worst.check == BallCheck::Regular {
             return Ok(());
         }
+        // (not the fork's, SolidCraft #40882) The ball is refused at its own radius, so a
+        // radius at or past that one bounds nothing: the judge's section may lie anywhere.
+        if worst.ball && !worst.law {
+            if worst.works >= worst.radius {
+                worst.works = 0.0;
+            }
+            if worst.fits >= worst.radius {
+                worst.fits = BIG_DOUBLE;
+            }
+        }
         let g = |x: f64| c_general(x, 0, 7);
         let works = if worst.works > 0.0 {
             format!(": a radius below {} fits", g(worst.works))
