@@ -1252,6 +1252,11 @@ A `ui.drag` from `measure:label` or one of the axis labels moves that label (scr
 while the measured items stay the same; a double-click puts it back). It picks nothing and starts
 no box selection.
 
+With one whole circle picked (a round edge or a sketch circle), the dialog's ⌀ and R rows can be
+chosen (`dialog:list:diameter`, `dialog:list:radius`). The chosen one is drawn on the circle: the
+diameter across it, the radius from the centre to the rim, with its value at `measure:label`.
+Choosing the row again hides it, and none is chosen at first.
+
 The Measure panel's **Spacing of several holes** option (handle `measure:spacing`, off by default)
 lets picks add up past two: three or more round edges or holes then measure as a row or a bolt
 circle (`inspect.measure`'s `spacing`). The view draws each gap between neighbouring centres with
