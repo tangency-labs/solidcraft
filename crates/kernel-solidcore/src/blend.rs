@@ -1074,6 +1074,10 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::build::cylinder(base, axis, radius, height)
     }
 
+    fn turned(&self, plane: &solidcore_record::Plane, region: &solidcore_record::Region2) -> Result<Vec<Body>> {
+        crate::build::revolve(plane, std::slice::from_ref(region), solidcore_record::Vec2::ZERO, solidcore_record::Vec2::Y, std::f64::consts::TAU)
+    }
+
     fn box_solid(&self, min: Vec3, max: Vec3) -> Result<Body> {
         crate::box_solid(min, max)
     }

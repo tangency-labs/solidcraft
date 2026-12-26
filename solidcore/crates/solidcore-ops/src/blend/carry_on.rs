@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use cad_geom::Aabb3;
-use solidcore::blend::carried_face::BehindOther;
+use solidcore::blend::carried_face::{BehindOther, ConeMouth};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use super::{CarriedFace, FillPastRim, Raised, RimBound};
@@ -68,6 +68,11 @@ pub trait CarryOnOps {
         radius: f64,
         height: f64,
     ) -> Result<Self::Body, Self::Error>;
+    /// The solid of `region` turned once round the line through `plane`'s origin along its `y`.
+    ///
+    /// # Errors
+    /// The application's.
+    fn turned(&self, plane: &Plane, region: &Region2) -> Result<Vec<Self::Body>, Self::Error>;
     /// The box with corners `min` and `max`.
     ///
     /// # Errors
@@ -222,6 +227,34 @@ pub struct Carried<B> {
 fn polygon(outline: &[[f64; 2]]) -> Loop2 {
     let points: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
     Loop2::polygon(&points)
+}
+
+/// What a blend is open over above `mouth`, from the height `from` to `to` along its axis, as a
+/// region to be turned about the `y` of its plane: the cone up to where it meets the cylinder, and
+/// the cylinder from there. Under the face, where only what closed the hole is left, it is as wide as
+/// the cylinder.
+fn cone_column(mouth: &ConeMouth, from: f64, to: f64) -> (Plane, Region2) {
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let plane = Plane {
+        origin: v(mouth.foot.x, mouth.foot.y, mouth.foot.z),
+        x: v(mouth.side.x, mouth.side.y, mouth.side.z),
+        y: v(mouth.axis.x, mouth.axis.y, mouth.axis.z),
+    };
+    let [under, meets] = mouth.heights;
+    let from = from.min(under - (meets - under));
+    let to = to.max(meets + (meets - under));
+    let (wide, narrow) = (mouth.radius, mouth.narrow);
+    let outer = polygon(&[
+        [0.0, from],
+        [wide, from],
+        [wide, under],
+        [narrow, under],
+        [wide, meets],
+        [wide, to],
+        [0.0, to],
+    ]);
+    let holes = Vec::new();
+    (plane, Region2 { outer, holes })
 }
 
 fn v(a: [f64; 3]) -> Vec3 {
@@ -533,6 +566,10 @@ fn over_holes<O: CarryOnOps>(
                 leaning = rest;
             }
             columns.extend(leaning);
+        }
+        for cone in &raised.open_cones {
+            let (plane, region) = cone_column(cone, room.below, room.room);
+            columns.extend(ops.turned(&plane, &region).map_err(failed(what))?);
         }
         for column in &columns {
             added = ops

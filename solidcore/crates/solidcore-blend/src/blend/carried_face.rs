@@ -637,6 +637,8 @@ pub struct Raised {
     /// directions of the plane square to the hole's axis it is drawn in, from the slab's origin: a
     /// blend that covers one is open over it along that axis, their cross product.
     pub open_aside: Vec<([Vec3; 2], Region2)>,
+    /// Those of them that lie in part on a cone and in part on the cylinder above it.
+    pub open_cones: Vec<ConeMouth>,
     /// The outlines, square to the face, of what stands beside those holes and covers some of them
     /// ([`leaning_beside_a_foot`]): the blend is not open over these.
     pub aside_feet: Vec<Region2>,
@@ -685,6 +687,10 @@ const BORE_BELOW: f64 = 1e-3;
 /// How far aside, as a share of that depth, a hole's middle may move over the lower half of it and
 /// still run square to the face.
 const BORE_ASIDE: f64 = 0.01;
+
+/// A direction off the slab's own, for the seam of what is turned about a hole's axis: on them it
+/// could lie in a face that cuts it.
+const ODD_TURN: [f64; 2] = [0.83, 0.56];
 
 /// The middle of the box round `outline`.
 fn middle(outline: &Loop2) -> Point2 {
@@ -1078,6 +1084,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             None => None,
             Some(axis) => aside_outline(k, b, piece, rim, axis, tol)?,
         };
+        if let Some(axis) = leans {
+            if let Some(cone) = cone_mouth(k, b, piece, rim, axis, tol)? {
+                out.open_cones.push(cone);
+                continue;
+            }
+        }
         if let Some(aside) = outer {
             out.open_aside.push(aside);
             continue;
@@ -1498,6 +1510,113 @@ fn aside_outline(
     };
     let holes = Vec::new();
     Ok(outer.map(|outer| ([aside.along, aside.across], Region2 { outer, holes })))
+}
+
+/// The mouth of a round hole that leans a little and widens to its mouth (a countersink), where the
+/// face cuts the hole's rim: a part of the mouth lies on the cone and the rest on the cylinder above
+/// it. A blend that covers it is open over the cone up to the cylinder and over the cylinder from
+/// there on; over the whole cylinder it would end in a ledge beside the cone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConeMouth {
+    /// Where the hole's axis meets the plane square to it through the slab's origin.
+    pub foot: Point3,
+    /// A unit direction square to the axis.
+    pub side: Vec3,
+    /// The axis, a unit vector out of the face.
+    pub axis: Vec3,
+    /// The cylinder's radius.
+    pub radius: f64,
+    /// The cone's radius at the lower of `heights`.
+    pub narrow: f64,
+    /// A height along the axis from `foot` that is under the face all round the mouth, and the one
+    /// where the cone meets the cylinder.
+    pub heights: [f64; 2],
+}
+
+/// The [`ConeMouth`] of the hole along `axis` with the mouth `rim` in the face of `c`. `None` where
+/// its walls there are not one cylinder and a cone about the same axis that widens to it.
+fn cone_mouth(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<ConeMouth>> {
+    let near = 10.0 * tol;
+    let mut cylinder: Option<(Point3, f64)> = None;
+    let mut slope: Option<f64> = None;
+    let mut on_cone = Vec::new();
+    for &(e, _) in rim {
+        for wall in edge::faces(b, e, None)? {
+            if wall == c.face {
+                continue;
+            }
+            match wall_support(k, b, wall)? {
+                Some(AnalyticSupport::Cylinder { placement, radius }) => {
+                    let here = placement.origin();
+                    let other = cylinder.is_some_and(|(at, r)| {
+                        (r - radius).abs() > near || (here - at).cross(axis).length() > near
+                    });
+                    if other {
+                        return Ok(None);
+                    }
+                    cylinder = Some((here, radius));
+                }
+                Some(AnalyticSupport::Cone { semi_angle_deg, .. }) => {
+                    slope = Some(crate::math::det::tan(semi_angle_deg.to_radians()).abs());
+                    if let Some(curve) = b.edge(e)?.curve.as_ref() {
+                        let span = edge::interval(b, e)?;
+                        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                            on_cone.push(curve.evaluate_point(k, span.evaluate(part))?);
+                        }
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+    let (Some((at, radius)), Some(slope)) = (cylinder, slope) else {
+        return Ok(None);
+    };
+    let Ok(side) = (c.along * ODD_TURN[0] + c.across * ODD_TURN[1])
+        .cross(axis)
+        .unitize()
+    else {
+        return Ok(None);
+    };
+    let foot = at + axis * (c.origin - at).dot(axis);
+    // how high each point is, and how far from the axis
+    let on_cone: Vec<(f64, f64)> = on_cone
+        .into_iter()
+        .map(|p| ((p - foot).dot(axis), (p - foot).cross(axis).length()))
+        .collect();
+    let Some(&(height, from_axis)) = on_cone.first() else {
+        return Ok(None);
+    };
+    if !(slope > SQUARE) {
+        return Ok(None);
+    }
+    let meets = height + (radius - from_axis) / slope;
+    let same = |&(h, r): &(f64, f64)| (r - radius + (meets - h) * slope).abs() <= near;
+    if !on_cone.iter().all(same) {
+        return Ok(None);
+    }
+    // the face falls by twice this from one side of the mouth to the other
+    let falls = radius * axis.cross(c.along.cross(c.across)).length();
+    let under = meets - 4.0 * falls;
+    let narrow = radius - (meets - under) * slope;
+    if narrow <= near || meets - under <= near {
+        return Ok(None);
+    }
+    Ok(Some(ConeMouth {
+        foot,
+        side,
+        axis,
+        radius,
+        narrow,
+        heights: [under, meets],
+    }))
 }
 
 /// The circle, as its middle and radius, that the edge `e` of the face of `c` lies on seen along the

@@ -10897,6 +10897,8 @@ pub struct Raised {
     pub open: Vec<solidcore_record::Region2>,
     /// The outlines of those that lean a little, each in the plane square to its axis.
     pub open_aside: Vec<(solidcore_record::Plane, solidcore_record::Region2)>,
+    /// Those of them that lie in part on a cone and in part on the cylinder above it.
+    pub open_cones: Vec<solidcore::blend::carried_face::ConeMouth>,
     /// The outlines on the face of what covers some of those: the blend is not open over them.
     pub aside_feet: Vec<solidcore_record::Region2>,
     /// Whether a hole in the face is in neither: a blend that covers it can't be opened over it.
@@ -10994,6 +10996,7 @@ pub fn raised_ordered(
                         (plane, solidcore_convert::record_region2(region))
                     })
                     .collect(),
+                open_cones: raised.open_cones.clone(),
                 aside_feet: raised
                     .aside_feet
                     .iter()
