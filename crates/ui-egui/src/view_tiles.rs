@@ -270,7 +270,9 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.card = !is_ground;
         if is_ground {
             app.viewport.bleed = (!render_ground).then_some(area);
-            let others = cards.iter().map(|(_, body): &(u64, Rect)| Rect::from_min_max(body.min - vec2(0.0, HEADER), body.max));
+            // A point short of them, in the gap: what the views drew is told apart by rectangles that don't touch
+            // (`model_annotations::draw`).
+            let others = cards.iter().map(|(_, body): &(u64, Rect)| Rect::from_min_max(body.min - vec2(0.0, HEADER), body.max).expand(1.0));
             app.viewport.over_picture = (!cards.is_empty()).then(|| up_to_others(area, cell, others));
             app.viewport.window = Some(free);
             with_card_kind(app, id, |app| draw_canvas(app, &mut tile, kind));

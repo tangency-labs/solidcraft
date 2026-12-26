@@ -1375,6 +1375,26 @@ mod tests {
         }
     }
 
+    /// #41118: so does a right-click on a datum's box: neither tile's drawing drops the other's.
+    #[test]
+    fn a_datums_menu_opens_in_each_of_two_tiles() {
+        let mut h = Harness::new();
+        let (plane, _, _) = hole_in_two_tiles(&mut h);
+        let datum = h.app.run(DATUM, json!({"plane": plane, "controls": {"face": [60, 10, 30]}, "at": [50, 30]})).unwrap()["id"].as_u64().unwrap();
+        h.frames(4);
+        let boxes = crate::model_annotations::drawn_rects(datum);
+        assert_eq!(boxes.len(), 2, "its box is kept for each tile");
+        for at in boxes.into_iter().map(|r| r.center()) {
+            assert!(!crate::shell::covered(&h.app, at), "no panel lies over the box: {at:?}");
+            h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+            h.frames(2);
+            assert!(h.app.menu.target == crate::context_menu::Target::Annotation { id: datum }, "{at:?}");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.app.menu.target = Default::default();
+            h.frames(4);
+        }
+    }
+
     /// #41118: the value drags in either tile, one undo step a drag.
     #[test]
     fn a_dimensions_value_drags_in_each_of_two_tiles() {
@@ -1397,7 +1417,8 @@ mod tests {
     }
 
     /// #41118: the shown tile draws nothing over the other one. A dimension whose value, seen in the
-    /// shown tile, would lie in the middle of the other is painted nowhere there.
+    /// shown tile, would lie in the middle of the other is painted nowhere there; one whose value lies
+    /// in the shown tile is painted where it is looked for.
     #[test]
     fn a_tiles_dimensions_are_not_drawn_over_the_other_tile() {
         let mut h = Harness::new();
@@ -1407,12 +1428,18 @@ mod tests {
         // Where the top view has x = 0 and x = 10 on screen: the x that lies in the other tile's middle.
         let points = h.call("ui.worldToScreen", json!({"points": [[0, 20, 0], [10, 20, 0]]}))["result"].clone();
         let x_of = |i: usize| points[i][0].as_f64().unwrap();
-        let x = (f64::from(card.center().x) - x_of(0)) / (x_of(1) - x_of(0)) * 10.0;
-        let edge = json!([{"edge": [80, 20, 30], "body": "Box"}]);
-        h.app.run(DIMENSION, json!({"sketch": plane, "entities": edge, "text_at": [x, 20]})).unwrap();
-        h.frames(4);
-        let at = h.call("ui.worldToScreen", json!({"points": [[x, 20, 0]]}))["result"][0].clone();
-        let at = Pos2::new(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+        // A dimension of the edge at `edge_x`, its value where screen x is `screen_x`: where that is.
+        let mut dimension = |edge_x: f64, screen_x: f32| {
+            let x = (f64::from(screen_x) - x_of(0)) / (x_of(1) - x_of(0)) * 10.0;
+            let edge = json!([{"edge": [edge_x, 20, 30], "body": "Box"}]);
+            h.app.run(DIMENSION, json!({"sketch": plane, "entities": edge, "text_at": [x, 20]})).unwrap();
+            h.frames(4);
+            let at = h.call("ui.worldToScreen", json!({"points": [[x, 20, 0]]}))["result"][0].clone();
+            Pos2::new(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32)
+        };
+        let inside = dimension(0.0, shown.center().x + shown.width() * 0.25);
+        let at = dimension(80.0, card.center().x);
+        assert!(shown.shrink(40.0).contains(inside), "it lies in the shown tile: {inside:?}, {shown:?}");
         assert!(card.shrink(40.0).contains(at), "seen in the shown tile, it lies over the other: {at:?}, {card:?}");
         let seen = |value: &str, tile: egui::Rect| {
             let painted = |clip: &egui::Rect, shape: &egui::Shape| {
@@ -1421,7 +1448,9 @@ mod tests {
             };
             h.shapes.iter().filter(|s| painted(&s.clip_rect, &s.shape)).count()
         };
-        assert_eq!(seen("40.00", egui::Rect::from_center_size(at, egui::vec2(60.0, 40.0))), 0, "nothing of it over the other tile");
+        let round = |at: Pos2| egui::Rect::from_center_size(at, egui::vec2(60.0, 40.0));
+        assert_eq!(seen("40.00", round(inside)), 1, "the value in the shown tile shows");
+        assert_eq!(seen("40.00", round(at)), 0, "nothing of it over the other tile");
         assert_eq!(seen("8.00", shown), 1, "the hole's own value still shows");
         assert!(crate::dim_view::model_text_in_tiles(plane, &hole).len() == 2, "in both tiles");
     }

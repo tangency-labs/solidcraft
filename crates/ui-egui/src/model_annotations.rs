@@ -343,6 +343,12 @@ pub(crate) fn drawn_rect(id: u64) -> Option<Rect> {
     DRAWN.with(|d| d.borrow().iter().find(|(_, drawn, _)| *drawn == id).map(|(_, _, rect)| *rect))
 }
 
+/// Where frame or datum `id`'s box was drawn last (screen), in each tile that shows it.
+#[cfg(test)]
+pub(crate) fn drawn_rects(id: u64) -> Vec<Rect> {
+    DRAWN.with(|d| d.borrow().iter().filter(|(_, drawn, _)| *drawn == id).map(|(_, _, rect)| *rect).collect())
+}
+
 /// The frame or datum whose box is drawn under `at` (screen), the top one where boxes overlap.
 pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> {
     if app.session.doc.annotations.planes.is_empty() || crate::sketch_view::active_sketch(app).is_some() {
