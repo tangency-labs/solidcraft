@@ -98,6 +98,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
+use crate::surface::surface::p1::NormalizeJacobian;
 use crate::surface::surface::p2::{drop_vectors, TsectCurveType, B_SPLINE_SURFACE_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
@@ -2172,7 +2173,8 @@ fn surface_local_point_solve_normalize(
 
 /// `surface.LocalSurfaceSolve(domain, other, other_domain, SM_SO_NORMALIZE, tol, NULL,
 /// NULL, guess, other_guess, found, sol)`: the solution's start parameters `[u0, v0,
-/// u1, v1]` when found.
+/// u1, v1]` when found. With SMLib's Jacobian entry: the parallel-point step is built on a
+/// solve that stops short of the tangent point ([`NormalizeJacobian`]).
 fn surface_local_surface_solve_normalize(
     k: &Kernel,
     surface: &Surface,
@@ -2184,7 +2186,7 @@ fn surface_local_surface_solve_normalize(
     other_guess: Point2,
 ) -> Result<Option<[f64; 4]>> {
     Ok(surface
-        .local_surface_solve(
+        .local_surface_solve_with(
             k,
             domain,
             other,
@@ -2193,6 +2195,7 @@ fn surface_local_surface_solve_normalize(
             &[],
             guess,
             other_guess,
+            NormalizeJacobian::UpstreamU2,
         )?
         .map(|s| [s.uv.x, s.uv.y, s.other_uv.x, s.other_uv.y]))
 }

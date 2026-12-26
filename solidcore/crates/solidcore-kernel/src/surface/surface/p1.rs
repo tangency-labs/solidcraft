@@ -5037,6 +5037,26 @@ impl<'a> SsiNormalizeEnfo<'a> {
     }
 }
 
+/// Which entry `dF3/du2` of [`SsNormalizeEnfo`]'s minimize, maximize and normalize Jacobian
+/// holds (not upstream, tangency-labs/solidcraft#23814).
+///
+/// [`NormalizeJacobian::Derivative`] is the derivative of the equations, with which Newton
+/// converges as it should. [`NormalizeJacobian::UpstreamU2`] is SMLib's entry, `S2v` where the
+/// derivative has `S2u`: with it the solve converges only linearly and stops short of a
+/// tangent point. Two uses in the surface intersector are built on that behaviour, the
+/// tangent refinement of `local_surface_intersect` and the tracer's parallel-point step: with
+/// the derivative they reach tangent contacts that the boolean and the offset then refuse.
+/// They keep SMLib's entry until they are reworked for a converged tangent point, in an issue
+/// of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NormalizeJacobian {
+    /// The derivative of the equations.
+    #[default]
+    Derivative,
+    /// SMLib's entry, kept for the surface intersector's two uses (see the type's docs).
+    UpstreamU2,
+}
+
 /// Surface/surface normal equations (`SmSSNormalizeENFO`).
 #[derive(Debug, Clone, Copy)]
 pub struct SsNormalizeEnfo<'a> {
@@ -5053,6 +5073,9 @@ pub struct SsNormalizeEnfo<'a> {
     pub opt_vectors: Option<&'a [Vec3]>,
     /// `m_dSquaredTolerance` (not used).
     pub squared_tolerance: f64,
+    /// The Jacobian's entry `dF3/du2` ([`NormalizeJacobian`]); the derivative unless a caller
+    /// asks for SMLib's.
+    pub jacobian: NormalizeJacobian,
 }
 
 impl<'a> SsNormalizeEnfo<'a> {
@@ -5073,7 +5096,15 @@ impl<'a> SsNormalizeEnfo<'a> {
             solver_operation,
             opt_vectors,
             squared_tolerance,
+            jacobian: NormalizeJacobian::Derivative,
         }
+    }
+
+    /// These equations with the Jacobian entry `jacobian` ([`NormalizeJacobian`]).
+    #[must_use]
+    pub const fn with_jacobian(mut self, jacobian: NormalizeJacobian) -> Self {
+        self.jacobian = jacobian;
+        self
     }
 }
 

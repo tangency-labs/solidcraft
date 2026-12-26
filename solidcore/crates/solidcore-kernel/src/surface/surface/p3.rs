@@ -20,6 +20,7 @@
 //! | [`SssIntersectEnfo`] (`EvalNFunctions`)           | `SmSSSIntersectENFO::Evaluate` (struct: `surface.surface_p1`) |
 //! | [`Surface::local_plane_surface_intersect`]        | `SmSurface::LocalPlaneSurfaceIntersect`          |
 //! | [`Surface::local_surface_solve`], [`LocalSurfaceSolution`] | `SmSurface::LocalSurfaceSolve`          |
+//! | [`Surface::local_surface_solve_with`]            | none (picks the Jacobian entry, [`NormalizeJacobian`]) |
 //! | [`Surface::local_surface_surface_intersect`], [`LocalSssSolution`] | `SmSurface::LocalSurfaceSurfaceIntersect` |
 //! | `DropCurveFail::copy` ([`Clone`])                 | `SmDropCurveFail::Copy`                          |
 //! | [`is_point_on_normal`](super::p4::is_point_on_normal), [`SurfaceEval::eval_normal`](super::p2::SurfaceEval) (co-ported in `p4`) | `smsurf_IsPointOnNormal`, `SmSurfaceEval::EvalNormal` |
@@ -121,8 +122,8 @@ use std::sync::Mutex;
 use super::fold_certificate::{FoldCertificate, NotProvedReason};
 use super::p1::{
     crossed_seam_or_pole, evaluate_1st_derivatives, evaluate_2nd_derivatives,
-    evaluate_normal_section as smsurf_evaluate_normal_section, FindPsNormalEnfo, SsNormalizeEnfo,
-    SspIntersectEnfo, SssIntersectEnfo, SurfaceSolveContext, MAX_STEP_RATIO,
+    evaluate_normal_section as smsurf_evaluate_normal_section, FindPsNormalEnfo, NormalizeJacobian,
+    SsNormalizeEnfo, SspIntersectEnfo, SssIntersectEnfo, SurfaceSolveContext, MAX_STEP_RATIO,
 };
 use super::p2::evaluate_geometric as smsurf_evaluate_geometric;
 use super::p2::{GeometricProperties, SurfaceEvaluate};
@@ -2045,6 +2046,38 @@ impl Surface {
         uv_guess: Point2,
         other_uv_guess: Point2,
     ) -> Result<Option<LocalSurfaceSolution>> {
+        self.local_surface_solve_with(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            operation,
+            opt_vectors,
+            uv_guess,
+            other_uv_guess,
+            NormalizeJacobian::Derivative,
+        )
+    }
+
+    /// [`Surface::local_surface_solve`] with the Jacobian entry `jacobian` of its
+    /// equations ([`NormalizeJacobian`]): SMLib's for the surface intersector's two uses
+    /// that are built on it, the derivative for every other.
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::local_surface_solve`].
+    pub fn local_surface_solve_with(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        other: &Surface,
+        other_uv_domain: &Extent2d,
+        operation: SolverOperation,
+        opt_vectors: &[Vec3],
+        uv_guess: Point2,
+        other_uv_guess: Point2,
+        jacobian: NormalizeJacobian,
+    ) -> Result<Option<LocalSurfaceSolution>> {
         let signed = operation == SolverOperation::Signed3dDirectedMinimize;
 
         // for SM_SO_3D_SIGNED_DIRECTED_MINIMIZE call SmSSNormalizeENFO solver: the
@@ -2064,7 +2097,8 @@ impl Surface {
         let periodicities = periodicities.get(..n).unwrap_or(&[]);
 
         let mut equations =
-            SsNormalizeEnfo::new(k, self, other, operation, Some(opt_vectors), EFF_ZERO_SQ);
+            SsNormalizeEnfo::new(k, self, other, operation, Some(opt_vectors), EFF_ZERO_SQ)
+                .with_jacobian(jacobian);
         let mut solver = LocalSolveNd::new(&mut equations, Some(&intervals), Some(periodicities));
         solver.set_boundary_handler(BoundaryHandler::TotalBoundaryHits, 8);
 

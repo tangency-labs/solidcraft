@@ -117,8 +117,8 @@ use crate::surface::surface_point_solve::p3::{BoundedPointSolve, EmptyAnswer};
 use super::p1::get_surface_cache;
 use super::p1::{
     evaluate_1st_derivatives, evaluate_2nd_derivatives, evaluate_directional_derivs,
-    evaluate_normal_section, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo, SsNormalizeEnfo,
-    SsiNormalizeEnfo, SspIntersectEnfo,
+    evaluate_normal_section, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo, NormalizeJacobian,
+    SsNormalizeEnfo, SsiNormalizeEnfo, SspIntersectEnfo,
 };
 use super::p2::{
     convert_to_parameter_delta, evaluate_geometric, LocalSurfaceType, SurfaceEval, SurfaceKind,
@@ -892,7 +892,12 @@ impl EvalNFunctions for SsNormalizeEnfo<'_> {
 
                 jac.set_at(3, 0, -s2v_unit.dot(s1u))?;
                 jac.set_at(3, 1, -s2v_unit.dot(s1v))?;
-                jac.set_at(3, 2, s2v_unit_u.dot(gap) + s2v_unit.dot(s2u))?;
+                // (SMLib's entry, `S2v`, where a caller asks for it: NormalizeJacobian)
+                let s2_u2 = match self.jacobian {
+                    NormalizeJacobian::Derivative => s2u,
+                    NormalizeJacobian::UpstreamU2 => s2v,
+                };
+                jac.set_at(3, 2, s2v_unit_u.dot(gap) + s2v_unit.dot(s2_u2))?;
                 jac.set_at(3, 3, s2v_unit_v.dot(gap) + s2v_unit.dot(s2v))?;
             }
 
