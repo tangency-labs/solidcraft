@@ -388,9 +388,15 @@ fn passes_at_start(outline: &[[f64; 2]], p: &Piece, q: &Piece, tol: f64) -> bool
     }
     let n = outline.len();
     // The first point away from the meeting, back from the point `from` and on from `to`.
-    let point = |i: usize| outline.get(i % n).copied().filter(|to| away(*to));
-    let back = |from: usize| (0..n).find_map(|k| point(from + n - k));
-    let on = |to: usize| (0..n).find_map(|k| point(to + k));
+    let back = |from: usize| {
+        let before = n.saturating_sub(from + 1);
+        let mut round = outline.iter().rev().cycle().skip(before).take(n);
+        round.find(|to| away(**to)).copied()
+    };
+    let on = |to: usize| {
+        let mut round = outline.iter().cycle().skip(to).take(n);
+        round.find(|to| away(**to)).copied()
+    };
     let ways = (back(p.at), on(p.at), back(q.at), on(q.at + 1));
     let (Some(from), Some(to), Some(q_from), Some(q_to)) = ways else {
         return false;
