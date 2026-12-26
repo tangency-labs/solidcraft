@@ -1,0 +1,246 @@
+use super::*;
+use solidcraft_derive::json;
+
+/// `transform-face-floor-past-underside-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli
+/// run --save`): a 60 x 50 x 20 block, a 14 x 10 pocket in it with its floor at z 5, and a
+/// Transform Face that moves the floor 5.5 down, through the underside. 0.69.0 left the pocket
+/// hanging below the block and saved that with no error: 60000 - 14 x 10 x 20.5 = 57130 (#36367).
+/// Opened, it is shown as saved; the rebuild makes the through hole, 60000 - 14 x 10 x 20 = 57200,
+/// says the block came out differently and keeps the saved one, and Undo shows the through hole.
+#[test]
+fn a_pocket_floor_0_69_0_moved_through_the_underside_is_a_through_hole_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-floor-past-underside-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 57130.0) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), 57130.0) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 57200.0) < 1e-9, "the rebuild: {}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// `transform-face-nested-piece-lost-0.69.0.sc`, saved by SolidCraft 0.69.0: the block of
+/// [`a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again`], with no ball, inside the
+/// closed hollow (80 x 70 x 40) of a 120 x 110 x 80 box, joined to it, and a Transform Face that
+/// turns the pocket's floor 3 degrees and moves it 1 down. 0.69.0 lost the block and saved the box
+/// with its hollow filled, 1 056 000 (#37118). Opened, it is shown as saved; the rebuild refuses
+/// the step and keeps the saved body, and Undo shows the box and the block as before the step.
+#[test]
+fn a_block_0_69_0_lost_inside_another_pieces_hollow_is_back_when_the_step_runs_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-nested-piece-lost-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 120.0 * 110.0 * 80.0;
+    assert!(rel(volume(&mut s), filled) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), filled) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let bore = std::f64::consts::PI * 0.91 * 0.91 * 50.0 - 0.627_014_321_55 * 11.39;
+    let whole = filled - 80.0 * 70.0 * 40.0 + 60000.0 - 13.86 * 11.39 * 15.64 - bore;
+    assert!(rel(volume(&mut s), whole) < 1e-9, "the box and the block: {} not {whole}", volume(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("transform face: the face can't be moved by this amount")), "{refused:?}");
+}
+
+/// Offset Face on a pocket's floor that breaks through into a pocket below, on a body with a
+/// separate cube beside the block (#37077): the cube stays wherever it stands. The block is
+/// 60 x 50 x 20 less the 10 x 10 pocket down to z 2 and the 8 x 6 x 3 one from below, which
+/// overlap in 4 x 3 x 1; the cube is 5 a side: 60000 - 1800 - 144 + 12 + 125 = 58193. Where the
+/// two pockets' overlap closed inside the merge, the block's material was taken for the outside,
+/// and the cube at x 80, which no ray from it finds the block from, went with it.
+#[test]
+fn a_pocket_floor_that_breaks_through_keeps_a_separate_piece() {
+    for at in [-20.0, 80.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 50, "height": 20, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [16, 15, 8], "length": 10, "width": 10, "height": 30, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.box", json!({"corner": [22, 12, -1], "length": 8, "width": 6, "height": 4, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.box", json!({"corner": [at, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "join", "targets": ["P"]}));
+        assert!(rel(volume(&mut s), 58781.0) < 1e-9, "before, cube at {at}: {}", volume(&mut s));
+        run(&mut s, "solid.offset_face", json!({"faces": [[18, 22, 8]], "distance": -6, "body": "P"}));
+        assert!(rel(volume(&mut s), 58193.0) < 1e-9, "cube at {at}: {}", volume(&mut s));
+    }
+}
+
+/// Shell 1 mm, open at the top, of a block with a pocket from above and one from below whose walls
+/// meet inside it, and a separate 6 mm cube (#37077): the block was left solid. The block's
+/// inside, 58 x 48 x 19, loses each pocket grown by the wall (`above` and `below`, which share
+/// `both`), and the cube is hollowed to 4 a side.
+#[test]
+fn a_shell_beside_a_separate_piece_hollows_the_block_too() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 50, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 70, 0], "length": 6, "width": 6, "height": 6, "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.box", json!({"corner": [30.64, 17, 11.3], "length": 8.46, "width": 6.23, "height": 40, "operation": "cut", "targets": ["P"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [34.18, 12.46, -5], "length": 7.66, "width": 10.45, "height": 15.49, "operation": "cut", "targets": ["P"]}),
+    );
+    let block = 60000.0 - 8.46 * 6.23 * 8.7 - 7.66 * 10.45 * 10.49;
+    assert!(rel(volume(&mut s), block + 216.0) < 1e-9, "before: {}", volume(&mut s));
+    run(&mut s, "solid.shell", json!({"faces": [[1, 1, 20]], "thickness": 1, "body": "P"}));
+    let (above, below, both) = (10.46 * 8.23 * 9.7, 9.66 * 12.45 * 10.49, 6.92 * 7.91 * 1.19);
+    let want = block - (58.0 * 48.0 * 19.0 - above - below + both) + 216.0 - 64.0;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} not {want}", volume(&mut s));
+}
+
+/// `offset-face-loses-a-piece-0.69.0.sc`, saved by SolidCraft 0.69.0: the part of
+/// [`a_pocket_floor_that_breaks_through_keeps_a_separate_piece`] with its cube at x 80, which
+/// 0.69.0 lost, 58193 - 125 = 58068. It opens as saved, the rebuild says it came out
+/// differently, and Undo shows the part with its cube.
+#[test]
+fn a_piece_0_69_0_lost_beside_a_moved_floor_is_back_after_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-loses-a-piece-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 58068.0) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(rel(volume(&mut s), 58068.0) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 58193.0) < 1e-9, "the rebuild: {}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// `transform-face-hollow-left-0.69.0.sc`, saved by SolidCraft 0.69.0: the block with a pocket, a
+/// bore through the pocket's floor and a ball-shaped hollow of radius 0.45 under it, and a
+/// Transform Face that turns the floor and moves it past the hollow. 0.69.0 lost the block and
+/// saved the hollow, filled, as the part: 4/3 pi 0.45^3 (#36753). Opened, it is shown as saved;
+/// the rebuild refuses the step, says the block came out differently and keeps the saved one, and
+/// Undo shows the block as it was before the step: 60000 less the pocket, 13.86 x 11.39 x 15.64,
+/// the ball, and the bore (radius 0.91 over 50) outside the pocket. Over the pocket's 11.39 the
+/// bore has only the part of its circle that is below z 4.36 or past the wall at x 30.3: the
+/// circle less the piece above 0.33 and before 0.51 of its centre, 0.62701432155.
+#[test]
+fn a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-hollow-left-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 0.45 * 0.45 * 0.45;
+    assert!(rel(volume(&mut s), ball) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), ball) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let bore = std::f64::consts::PI * 0.91 * 0.91 * 50.0 - 0.627_014_321_55 * 11.39;
+    let block = 60000.0 - 13.86 * 11.39 * 15.64 - bore - ball;
+    assert!(rel(volume(&mut s), block) < 1e-9, "the block: {} not {block}", volume(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("the face can't be moved by this amount")), "{refused:?}");
+}
+
+/// `transform-face-leaves-round-0.70.0.sc`, saved by SolidCraft 0.70.0: a 30 x 30 x 10 block, a
+/// boss of radius 3 up to 6 above its top, a fillet of 0.8 round the boss's foot, and a Transform
+/// Face that moves the top 3 up. 0.70.0 left the fillet behind, in a pit 3 deep between the boss
+/// and the circle where the fillet ended, radius 3.8 (#37981). Opened, it is shown as saved; the
+/// rebuild says the block came out differently and keeps the saved one, and Undo shows the fillet
+/// on the moved top: 900 x 13 and the boss's 9 pi x 3 above it, and the fillet, `(1 - pi/4) 0.8^2`
+/// turned about the axis at its centroid, `0.8 (10 - 3 pi) / (12 - 3 pi)` outside the boss.
+#[test]
+fn a_fillet_0_70_0_left_behind_a_moved_top_follows_it_after_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-leaves-round-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let out = 3.0 + 0.8 * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let follows = 11700.0 + 27.0 * PI + (1.0 - PI / 4.0) * 0.64 * 2.0 * PI * out;
+    let pit = 3.0 * PI * (3.8 * 3.8 - 9.0);
+    assert!(rel(volume(&mut s), follows - pit) < 1e-9, "shown as 0.70.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), follows - pit) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), follows) < 1e-9, "the rebuild: {} not {follows}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #37981: only a fillet in an inside corner of a flat face moved straight out follows it. What else
+/// a move beside a round gives is as in 0.70.0, for the designs that hold it. A boss's top moved in
+/// leaves the round on its rim standing, a wall as thick as the round and as high as the move; and
+/// a block's top moved up with a fillet round its boss's foot and a round on an outside edge takes
+/// the fillet along and leaves the round, below a step as wide as the round.
+#[test]
+fn a_round_on_an_outside_edge_stays_where_a_face_moves_beside_it() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 30, "width": 30, "height": 10, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -2], "axis": [0, 0, 1], "radius": 3, "height": 8, "operation": "join", "targets": ["A"]}),
+        );
+        s
+    };
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let centroid = |r: f64| r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    for (r, d) in [(0.8, 0.3), (0.8, 2.0), (1.5, 2.0)] {
+        let mut s = part();
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 6]], "radius": r}));
+        run(&mut s, "solid.transform_face", json!({"face": [0, 0, 6], "translate": [0, 0, -d]}));
+        let wall = PI * (9.0 - (3.0 - r) * (3.0 - r)) * d;
+        let want = 9000.0 + 9.0 * PI * (6.0 - d) - corner(r) * 2.0 * PI * (3.0 - centroid(r)) + wall;
+        assert!(rel(volume(&mut s), want) < 1e-9, "round {r}, top moved in {d}: {} not {want}", volume(&mut s));
+    }
+    let (r, d) = (0.8, 3.0);
+    let mut s = part();
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 0]], "radius": r}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": r}));
+    run(&mut s, "solid.transform_face", json!({"face": [-10, 0, 0], "translate": [0, 0, d]}));
+    let want = 900.0 * (10.0 + d) + 9.0 * PI * (6.0 - d) + corner(r) * (2.0 * PI * (3.0 + centroid(r)) - 30.0) - 30.0 * r * d;
+    assert!(rel(volume(&mut s), want) < 1e-9, "the fillet follows and the round stays: {} not {want}", volume(&mut s));
+}
+
+/// A 20 x 10 x 8 box whose top is given a freeform net with one corner `raised`.
+fn box_with_freeform_top(raised: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 8, "operation": "new", "body_name": "P"}));
+    let moves = json!([{"at": [1, 1], "by": [0, 0, raised]}]);
+    run(&mut s, "surface.edit_face", json!({"face": [10, 5, 8], "body": "P", "moves": moves, "freeform": true}));
+    s
+}
+
+/// Offset Face on a freeform top that is flat within the tolerance (#37916) moves it as a plane:
+/// 2 out makes the box 10 tall, 20 * 10 * 10 = 2000, and 2 in 6 tall, 1200. The top is nowhere
+/// more than the raise off that plane, so the volume is within 200 mm² times it. These were
+/// refused with "moved no face onto its new surface". A corner 1e-5 up is not taken for a plane
+/// and moved before too: its bilinear top adds a quarter of the raise over 200 mm², 0.0005.
+#[test]
+fn a_freeform_top_flat_within_the_tolerance_is_offset_like_a_plane() {
+    for raised in [1e-7, 1e-6] {
+        for (d, want) in [(2.0, 2000.0), (-2.0, 1200.0)] {
+            let mut s = box_with_freeform_top(raised);
+            run(&mut s, "solid.offset_face", json!({"faces": [[10, 5, 8]], "distance": d}));
+            let got = volume(&mut s);
+            assert!((got - want).abs() <= 200.0 * raised + 1e-6, "{raised:e} by {d}: {got} against {want}");
+        }
+    }
+    let mut s = box_with_freeform_top(1e-5);
+    run(&mut s, "solid.offset_face", json!({"faces": [[10, 5, 8]], "distance": 2}));
+    let got = volume(&mut s);
+    assert!((got - 2000.0005).abs() < 1e-5, "{got}");
+}
+
+/// `offset-face-flat-freeform-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save --allow-errors`): the box above with its corner 1e-7 up, and the Offset Face "Taller" by
+/// 2, which 0.69.0 refused. It opens as saved, the box still 8 tall: 1600, and 1e-7 / 4 * 200 =
+/// 5e-6 under the raised corner. The rebuild makes it 10 tall, says it came out differently and
+/// keeps the saved one, and Undo shows the 2000 mm³ box.
+#[test]
+fn a_flat_freeform_face_0_69_0_refused_to_offset_moves_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-flat-freeform-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("moved no face onto its new surface")), "{refused:?}");
+    let saved = 1_600.000_005;
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - 2000.0).abs() <= 2.1e-5, "the rebuild: {}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}

@@ -325,6 +325,11 @@ impl Relations {
                     found.add(id, RelationKind::Body);
                 }
             }
+            // The features whose bodies it works on, picked as features: their bodies are found
+            // again on every rebuild, whatever they are called.
+            for id in &f.participant_features {
+                found.add(id.0, RelationKind::Body);
+            }
             // A join, cut or intersect without participants may change every body of its
             // component, so it comes after each feature that made one.
             if matches!(feature_operation(f), Some(Operation::Join | Operation::Cut | Operation::Intersect))

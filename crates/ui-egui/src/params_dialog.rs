@@ -16,6 +16,7 @@
 //! names come from `parameters.complete`, cached per document revision by [`publish`].
 
 use crate::ui_kit::BackingTooltipExt as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ use crate::ui_kit;
 
 #[path = "params_named.rs"]
 mod redesign;
+pub(crate) use redesign::auto_name;
 
 /// What Import reads. The picker must list them: on macOS, files of a type no filter names
 /// can't be picked (#3216).
@@ -210,13 +212,12 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     read_rows(app, false).0
 }
 
-fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
-    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
-    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
-    // Sketch dimension parameters: the sketch that owns each.
-    let mut owner: std::collections::BTreeMap<String, String> = Default::default();
-    let mut measures = std::collections::BTreeMap::new();
-    for f in &app.session.doc.features {
+/// By parameter name: the sketch that owns each sketch dimension parameter, and what each dimension
+/// with a parameter measures.
+fn sketch_origins(doc: &solidcraft_engine::doc::Document) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut owner = BTreeMap::new();
+    let mut measures = BTreeMap::new();
+    for f in &doc.features {
         if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
             for c in &sketch.constraints {
                 if let Some(p) = &c.param {
@@ -231,6 +232,39 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
             }
         }
     }
+    (owner, measures)
+}
+
+/// Where each parameter a feature or a sketch dimension made comes from, by parameter name: the
+/// feature or sketch, and the input or measure as the Parameters window shows it. A user parameter
+/// has none.
+pub(crate) fn parameter_origins(doc: &solidcraft_engine::doc::Document) -> BTreeMap<String, (String, String)> {
+    let (owner, mut measures) = sketch_origins(doc);
+    let mut origins: BTreeMap<String, (String, String)> = owner
+        .into_iter()
+        .map(|(name, sketch)| {
+            let measure = measures.remove(&name).unwrap_or_default();
+            (name, (sketch, measure))
+        })
+        .collect();
+    for f in &doc.features {
+        if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+            // A dimension on a 3D curve is described only as a dimension.
+            for name in sketch.wire_constraints.iter().filter_map(|c| c.param.as_ref()) {
+                origins.insert(name.clone(), (f.name.clone(), tr!("parameters.redesign.dimension").to_owned()));
+            }
+        }
+        for (name, (input, ..)) in f.param_names.iter().zip(f.kind.inputs()).filter(|(name, _)| !name.is_empty()) {
+            origins.insert(name.clone(), (f.name.clone(), solidcraft_ui_text::tr_label(input).to_owned()));
+        }
+    }
+    origins
+}
+
+fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
+    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
+    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
+    let (owner, mut measures) = sketch_origins(&app.session.doc);
     // The component each sketch or feature belongs to, as the design records it.
     let doc = &app.session.doc;
     let mut component_of: std::collections::HashMap<&str, u64> = Default::default();
@@ -730,7 +764,7 @@ fn sections<'a>(visible: &[&'a Row], sort: ui_kit::Sort) -> Sections<'a> {
     // every frame (#2733).
     let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     let mut indices = std::collections::HashMap::new();
-    for r in visible.iter().copied().filter(|r| !redesign::named(r)) {
+    for r in visible.iter().copied().filter(|r| redesign::in_dimensions(r)) {
         let index = *indices.entry(r.group.as_str()).or_insert_with(|| {
             groups.push((&r.group, Vec::new()));
             groups.len() - 1
@@ -2273,6 +2307,10 @@ pub(crate) fn unit_token(_ctx: &egui::Context, word: &str) -> bool {
 /// Returns true when either changed the text; callers must not submit that frame.
 pub fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let changed = crate::expression_complete::complete(ui, resp, text) || crate::value_step::step(ui, resp, text);
+    // The arrows are drawn and answer every frame, also one where the keys or the completion
+    // list changed the text, so a click right after another step is not lost (#6477).
+    let clicked = crate::value_step::arrows(ui, resp, text);
+    let changed = changed || clicked;
     ui_kit::note_numeric_edit(ui, resp, Some(text), resp.changed(), changed);
     changed
 }
@@ -2302,6 +2340,10 @@ impl ui_kit::Expressions for DocExpressions {
 
     fn complete(&self, ui: &mut egui::Ui, response: &egui::Response, text: &mut String) -> bool {
         complete(ui, response, text)
+    }
+
+    fn step_column(&self, ctx: &egui::Context) -> f32 {
+        if crate::value_step::enabled(ctx) { crate::value_step::column_width() } else { 0.0 }
     }
 
     fn numeric_step_delta(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
@@ -2803,6 +2845,35 @@ mod tests {
     }
 
     #[test]
+    fn naming_a_sketch_dimension_keeps_it_in_its_sketch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 30]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 50})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
+        h.frames(3);
+        if crate::scenario::handle_at("param:name_it:d1").is_none() {
+            h.step(&json!({"click":{"handle":"dialog:table:parameters:group:model:Sketch1"}})).unwrap();
+            h.frames(3);
+        }
+        h.step(&json!({"click":{"handle":"param:name_it:d1"}})).unwrap();
+        h.frames(3);
+        h.run(&json!([{"key":"A","cmd":true},{"text":"width"},{"key":"Enter"}])).unwrap();
+        h.frames(3);
+        assert!(h.app.params.as_ref().unwrap().redesign.view == redesign::View::Named);
+        assert!(crate::scenario::handle_at("param:width").is_some());
+        h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::handle_at("param:width").is_some());
+        assert!(crate::scenario::handle_at("param:d1").is_none());
+    }
+
+    #[test]
     fn params_redesign_star_asks_for_a_name_and_escape_cancels_both() {
         let mut h = redesign_model();
         let row = rows(&mut h.app).into_iter().find(|r| r.source == "feature").unwrap();
@@ -2906,7 +2977,7 @@ mod tests {
         let shown = sections(&visible, ui_kit::Sort::Listed);
         assert_eq!(shown.favorites.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["width"]);
         assert_eq!(shown.users.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["hole_radius"]);
-        assert_eq!(shown.groups[0].1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["d1"]);
+        assert_eq!(shown.groups[0].1.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["d1", "hole_radius"]);
     }
 
     #[test]
@@ -4245,15 +4316,15 @@ mod tests {
             (vec!["d10", "Alpha", "s_d1"], vec!["width", "d2", "d1", "s_d3", "b_len", "b_h", "s_d2"]),
             "unsorted: the listed order"
         );
-        assert!(groups.is_empty(), "renamed model dimensions belong in Named");
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d3", "s_d1", "s_d2"])]);
         let (fav, users, groups) = shown(ui_kit::Sort::Ascending);
         assert_eq!(fav, ["Alpha", "d10", "s_d1"]);
         assert_eq!(users, ["b_h", "b_len", "d1", "d2", "s_d2", "s_d3", "width"]);
-        assert!(groups.is_empty());
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d1", "s_d2", "s_d3"])]);
         let (fav, users, groups) = shown(ui_kit::Sort::Descending);
         assert_eq!(fav, ["s_d1", "d10", "Alpha"]);
         assert_eq!(users, ["width", "s_d3", "s_d2", "d2", "d1", "b_len", "b_h"]);
-        assert!(groups.is_empty());
+        assert_eq!(groups, [("Sketch1".to_owned(), vec!["s_d3", "s_d2", "s_d1"])]);
     }
 
     /// #9706: the Filter box reads expressions too, so a parameter's name lists every parameter

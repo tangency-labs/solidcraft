@@ -41,15 +41,26 @@ pub fn trim(body: &Body, tool: &SplitTool, keep: Vec3) -> Result<Body> {
 /// Trim by the complete bounded cutting sheet, keeping the connected regions picked by
 /// `keep`. A multi-face sheet has no single global side: `Side` picks its connected region,
 /// as it does for a tool of several sketch curves. The result's history is over `[body]`.
+///
+/// The tool may be a solid (#34048): the surface is cut where the solid's boundary meets it, its
+/// faces as they are, and `Side` keeps every region on the side of the solid its point is on,
+/// inside the material or outside it, while `Regions` picks regions as for a sheet. `body` holds no
+/// material either way: a surface that closes on itself comes emptied ([`crate::as_surface`]).
 pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body> {
     sheet_trim(body, sheet, keep)?.ok_or_else(|| {
-        KernelError::Invalid("the cutting surface does not part this surface: it misses it, only touches it, or ends inside it".into())
+        KernelError::Invalid(if sheet.is_surface() {
+            "the cutting surface does not part this surface: it misses it, only touches it, or ends inside it".into()
+        } else {
+            "the cutting solid does not part this surface: the surface lies wholly inside or outside it, or only touches it".into()
+        })
     })
 }
 
 /// [`trim_sheet_keep`]'s trim, `None` where the sheet separates no region of `body` (it misses
 /// it, only touches it, or ends inside a face), as [`split_sheet_where_it_cuts`] tells it. A
-/// point to keep on the cut is refused as invalid input, in words that say what to do.
+/// point to keep on the cut is refused as invalid input, in words that say what to do. A tool
+/// that is no surface is a solid, whose boundary cuts ([`solidcraft_smlib::Brep::trim_sheet_by_solid`]):
+/// `None` too where keeping a side would keep every region.
 fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>> {
     body.require_brep("trim")?;
     sheet.require_brep("a trim tool")?;
@@ -57,24 +68,56 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>>
     if std::ptr::eq(body, sheet) {
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
-    if !body.is_surface() || !sheet.is_surface() {
-        return Err(KernelError::Invalid("a whole-sheet trim takes two surface bodies".into()));
+    if !body.is_surface() {
+        return Err(KernelError::Invalid("a trim by a whole body takes a surface body to trim".into()));
     }
+    let by_solid = !sheet.is_surface();
     crate::guard("trim sheet", || {
         let (target, order) = crate::splitface::tagged("trim sheet", body)?;
         let tool = crate::native::smlib_body(sheet)?;
         let points: Vec<[f64; 3]> = keep.points().iter().map(|p| [p.x, p.y, p.z]).collect();
-        let result = match target.trim_sheet(&tool, &points) {
+        let made = if by_solid {
+            let side = match keep {
+                TrimKeep::Side(p) => Some([p.x, p.y, p.z]),
+                TrimKeep::Regions(_) => None,
+            };
+            target.trim_sheet_by_solid(&tool, side, &points)
+        } else {
+            target.trim_sheet(&tool, &points)
+        };
+        let result = match made {
             Ok(result) => result,
             Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => return Ok(None),
             Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why))) if why == solidcore_ops::trim::SHEET_PICK_ON_A_CUT => {
                 return Err(pick_on_the_cut());
             }
+            Err(e) if by_solid => return Err(solid_refusal(e)),
             Err(e) => return Err(crate::smlib_error("trim sheet", e)),
         };
         let (mut out, history) = crate::splitface::brought_back("trim sheet", body, &order, &result)?;
         out.regularization_protected = true;
         Ok(Some(out.with_checked_history(Some(history), &crate::record::counts(&[body]))))
+    })
+}
+
+/// The error `e` of [`solidcore_ops::trim::trim_sheet_by_solid`], its own refusals in words that
+/// say what to do and any other as the kernel's.
+fn solid_refusal(e: solidcraft_smlib::Error) -> KernelError {
+    use solidcore_ops::trim::{REGION_ON_BOTH_SIDES, SHEET_ON_THE_SOLID_BOUNDARY, SOLID_PICK_ON_THE_BOUNDARY};
+    let solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) = &e else {
+        return crate::smlib_error("trim by a solid", e);
+    };
+    let why: &'static str = why;
+    KernelError::Invalid(match why {
+        SOLID_PICK_ON_THE_BOUNDARY => {
+            format!("{why}: pick a point inside the solid to keep the surface inside it, or outside it to keep the rest")
+        }
+        SHEET_ON_THE_SOLID_BOUNDARY => {
+            format!("{why}, so its side can't be told: pick the parts to keep with a list of points instead")
+        }
+        // One uncut piece: a list of points could only keep or drop it whole.
+        REGION_ON_BOTH_SIDES => format!("{why}: the solid did not cut it where it crosses the solid's boundary"),
+        _ => return crate::smlib_error("trim by a solid", e),
     })
 }
 
@@ -444,6 +487,32 @@ pub(crate) fn trim_dropped_curves(
     })
 }
 
+/// `body` with each face cut along its own `chains` (the face, in `body`'s order, and curves on it
+/// that meet end to end), keeping the regions the faces nearest `points` lie in
+/// (`trim_faces_by_curves`): as [`trim_dropped_curves`], whose lines cut every face they drop onto.
+pub(crate) fn trim_faces_by_curves(
+    name: &str,
+    body: &Body,
+    chains: &[(usize, Vec<solidcraft_smlib::sweeps::Curve>)],
+    points: &[Vec3],
+    refusal: fn(solidcraft_smlib::Error) -> KernelError,
+) -> Result<Body> {
+    let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    crate::guard(name, || {
+        let (target, order) = crate::splitface::tagged(name, body)?;
+        let named = |face: usize| if order.faces.is_empty() { Some(face) } else { order.faces.iter().position(|&f| f == face) };
+        let chains = chains
+            .iter()
+            .map(|(face, c)| named(*face).map(|f| (f, c.clone())).ok_or_else(|| KernelError::Invalid(format!("{name}: the body has no face {face}"))))
+            .collect::<Result<Vec<_>>>()?;
+        let result = target.trim_faces_by_curves(&chains, &points, crate::smlib_sweeps::curve_tolerance(body)).map_err(refusal)?;
+        let (mut out, history) = crate::splitface::brought_back(name, body, &order, &result)?;
+        // An authored boundary: later rebuilds keep it.
+        out.regularization_protected = true;
+        Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
+    })
+}
+
 /// A dropped-curve trim's refusal in the user's words: curves that divide no face, and what
 /// solidcore refuses with a reason of its own (a curve that lands on no face, a point to keep
 /// on a cut line); anything else as SMLib's failure.
@@ -473,14 +542,13 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
 }
 
 /// For each point, the face of `body` nearest it (the regions are not read): by the exact
-/// distance to each trimmed face, every face measured however far the point is
-/// ([`exact_nearest_face`]), else (a body without solidcore form) over one tessellation, by the
+/// distance to the trimmed faces, however far the point is ([`exact_nearest_faces`]), else (a
+/// body without solidcore form) over one tessellation, by the
 /// triangles' corners and middles. A display triangle's corners are no measure of how near its
 /// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
 /// the short piece can lie as near the long one's corners.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
-    let exact = at.iter().map(|p| exact_nearest_face(body, *p)).collect::<Result<Vec<_>>>()?;
-    if let Some(faces) = exact.into_iter().collect::<Option<Vec<usize>>>() {
+    if let Some(faces) = exact_nearest_faces(body, at)?.into_iter().collect::<Option<Vec<usize>>>() {
         return Ok(faces);
     }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
@@ -499,28 +567,93 @@ fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usiz
         .collect()
 }
 
-/// The face of `body` nearest `p` by its exact distance, every face of the body measured: the
-/// kernel measures only the faces whose box is within the reach asked of the point, so the reach
-/// is the point's distance to the far corner of the body's box (past which no face lies), with
-/// room to spare. A fixed reach would leave a far point measured to some faces only, the nearest
-/// of those perhaps not the nearest face. `None` for a body without solidcore form, or one the
-/// kernel can't measure: the caller has the display triangles for those. An error only for a call
-/// stopped part way ([`stopped_part_way`]), which says nothing of the body.
-pub(crate) fn exact_nearest_face(body: &Body, p: Vec3) -> Result<Option<usize>> {
+/// How many points one kernel pass measures: a pass holds a distance per face for each of them.
+const PICKS_PER_PASS: usize = 64;
+
+/// For each point, the face of `body` nearest it by its exact distance (the first of equals).
+/// `None` for a body without solidcore form, or a point the kernel can't measure: the caller has
+/// the display triangles for those. An error only for a call stopped part way
+/// ([`stopped_part_way`]), which says nothing of the body.
+pub(crate) fn exact_nearest_faces(body: &Body, at: &[Vec3]) -> Result<Vec<Option<usize>>> {
+    let mut out = Vec::with_capacity(at.len());
+    for points in at.chunks(PICKS_PER_PASS) {
+        match nearest_in_passes(body, points)? {
+            Some(faces) => out.extend(faces),
+            // One point the kernel can't measure fails the pass for all: each is asked alone.
+            None if points.len() > 1 => {
+                for p in points {
+                    out.push(nearest_in_passes(body, std::slice::from_ref(p))?.and_then(|f| f.first().copied().flatten()));
+                }
+            }
+            None => out.push(None),
+        }
+    }
+    Ok(out)
+}
+
+/// [`exact_nearest_faces`] of `points` together, `None` where the kernel can't measure them all.
+///
+/// The kernel measures only the faces whose box is within the reach asked, so the points are
+/// asked at a growing reach ([`crate::body::nearest_reaches`]): a face found within the reach is
+/// nearer than every face skipped. A point no reach answers is asked last at its distance to the
+/// far corner of the body's box, with room to spare, past which no face lies.
+fn nearest_in_passes(body: &Body, points: &[Vec3]) -> Result<Option<Vec<Option<usize>>>> {
+    if points.iter().any(|p| !p.is_finite()) {
+        return Ok(None);
+    }
     let form = match body.ops_body_result("nearest face", || KernelError::Invalid("nearest face: a mesh body".into())) {
         Ok(form) => form,
         Err(_) if body.ops_settled() => return Ok(None),
         Err(e) => return Err(e),
     };
-    let bounds = match form.0.bounds() {
-        Ok(bounds) => bounds,
-        Err(e) if stopped_part_way(&e) => return Err(crate::body::ops_failure("nearest face", e)),
-        Err(_) => return Ok(None),
+    let mut out = vec![None; points.len()];
+    let mut open: Vec<(usize, Vec3)> = points.iter().copied().enumerate().collect();
+    // A skipped face may measure nearer than its box by its edges' tolerance (an imported edge's
+    // may be larger than the body's): a face that close to the reach is asked again farther.
+    let slack = body.record().edges.iter().map(|e| e.tolerance).fold(body.tolerance(), f64::max);
+    let mut ask = |open: &mut Vec<(usize, Vec3)>, reach: f64, within: f64| -> Result<bool> {
+        let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
+        let Some(found) = body.measured_nearest_faces(&at, reach)? else { return Ok(false) };
+        let mut left = Vec::new();
+        for (&(i, p), nearest) in open.iter().zip(found) {
+            match nearest.filter(|(d, _)| *d <= within) {
+                Some((_, face)) => {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = Some(face);
+                    }
+                }
+                None => left.push((i, p)),
+            }
+        }
+        *open = left;
+        Ok(true)
     };
-    let Ok(far) = solidcore_ops::measure::box_max_distance_to_point(bounds.0, bounds.1, [p.x, p.y, p.z]) else { return Ok(None) };
-    let reach = far + body.size().max(1.0);
-    let measured = body.measured_face_distances(p, reach)?.unwrap_or_default();
-    Ok(measured.into_iter().filter(|&(_, d)| d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(face, _)| face))
+    let size = body.size().max(1.0);
+    for reach in crate::body::nearest_reaches(size).into_iter().take_while(|r| *r < size) {
+        if open.is_empty() {
+            break;
+        }
+        if !ask(&mut open, reach, reach - slack)? {
+            return Ok(None);
+        }
+    }
+    if !open.is_empty() {
+        let bounds = match form.0.bounds() {
+            Ok(bounds) => bounds,
+            Err(e) if stopped_part_way(&e) => return Err(crate::body::ops_failure("nearest face", e)),
+            Err(_) => return Ok(None),
+        };
+        let mut far = 0.0_f64;
+        for (_, p) in &open {
+            let Ok(d) = solidcore_ops::measure::box_max_distance_to_point(bounds.0, bounds.1, [p.x, p.y, p.z]) else { return Ok(None) };
+            far = far.max(d);
+        }
+        let reach = far + size;
+        if !ask(&mut open, reach, reach)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Whether a solidcore call was stopped rather than refused: cancelled, made from inside another
@@ -535,24 +668,14 @@ pub(crate) fn stopped_part_way(e: &solidcore_ops::Error) -> bool {
 /// (a point on a join the cut does not run along) pick the first.
 fn closest_faces(body: &Body, at: &[Vec3], region: &[usize]) -> Result<Vec<usize>> {
     let tol = touch_of(body);
-    at.iter()
-        .map(|p| {
-            let mut gaps = Vec::with_capacity(body.face_count());
-            for face in 0..body.face_count() {
-                let d = crate::distance::point_closest(*p, body, crate::distance::Members::Faces(&[face]))?.ok_or_else(unmeasured)?.distance;
-                if !d.is_finite() {
-                    return Err(unmeasured());
-                }
-                gaps.push((d, face));
+    let gaps = crate::distance::points_to_every_face(at, body)?.ok_or_else(unmeasured)?;
+    gaps.iter()
+        .map(|gaps| {
+            if gaps.iter().any(|d| !d.is_finite()) {
+                return Err(unmeasured());
             }
-            let mut best: Option<(f64, usize)> = None;
-            for (d, face) in &gaps {
-                if best.is_none_or(|(b, _)| *d < b) {
-                    best = Some((*d, *face));
-                }
-            }
-            let (d, face) = best.ok_or_else(unmeasured)?;
-            if gaps.iter().any(|(e, f)| region.get(*f) != region.get(face) && *e - d <= tol) {
+            let (face, d) = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).ok_or_else(unmeasured)?;
+            if gaps.iter().enumerate().any(|(f, e)| region.get(f) != region.get(face) && *e - *d <= tol) {
                 return Err(pick_on_the_cut());
             }
             Ok(face)
@@ -852,6 +975,16 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) 
     crate::extend_surface(x, &edges, &natural(ExtendLimit::UpToBody(sheet))).map(Some).map_err(named)
 }
 
+/// Surface `x` extended up to the one-face sheet `face`, as [`mutual_trim`] extends it, where it
+/// stops short of that face's surface; `None` where it meets it as it is.
+pub(crate) fn extended_to_face(x: &Body, face: &Body) -> Result<Option<Body>> {
+    let m = match face_meet(x, &SplitTool::Face { body: face, face: 0 }, false)? {
+        FaceMeet::Short => Meet::Short,
+        FaceMeet::Split(_) | FaceMeet::Ends => return Ok(None),
+    };
+    reach(x, &m, face, true, face, "first")
+}
+
 /// A natural extension of the edges picked, with their neighbours, up to `limit`.
 fn natural(limit: ExtendLimit<'_>) -> ExtendOptions<'_> {
     ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0 }
@@ -885,7 +1018,7 @@ fn whole(x: &Body) -> Body {
 }
 
 /// How near a surface ends on the other: a millionth of its size.
-fn touch_of(x: &Body) -> f64 {
+pub(crate) fn touch_of(x: &Body) -> f64 {
     x.size() * 1e-6 + 1e-9
 }
 
@@ -971,7 +1104,7 @@ struct Boundary {
 }
 
 fn boundary(x: &Body) -> Result<Boundary> {
-    let record = crate::native::brep_record(x)?;
+    let record = crate::native::shared_brep_record(x)?;
     let mut b = Boundary { edges: Vec::new(), ids: Vec::new(), ends: Vec::new(), joins: Vec::new(), seams: Vec::new(), seam_faces: Vec::new() };
     for (k, e) in record.edges.iter().enumerate() {
         if e.uses.is_empty() {
@@ -1110,6 +1243,34 @@ mod tests {
         assert_eq!(nearest_faces(&both, &[p], &[]).unwrap(), vec![near]);
     }
 
+    /// One pick on each of the 40 faces of a zigzag sheet, a tenth in from a fold, measures only the
+    /// faces near it (all 40 for every pick would be 1600), and picks the face it lies on; a pick
+    /// the kernel can't measure is `None` and leaves the others' answers.
+    #[test]
+    fn many_picks_measure_only_the_faces_near_them() {
+        let n = 40_usize;
+        let at = |i: usize| Vec2::new(10.0 * i as f64, if i.is_multiple_of(2) { 0.0 } else { 5.0 });
+        let chain: Vec<Seg2> = (0..n).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect();
+        let sheet = extrude_sheet(&Plane::XY, &[chain], 0.0, 20.0).unwrap();
+        assert_eq!(sheet.face_count(), n);
+        let mut picks: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let p = at(i) + (at(i + 1) - at(i)) * 0.1;
+                Vec3::new(p.x, p.y, 10.0)
+            })
+            .collect();
+        let on: Vec<Option<usize>> = picks.iter().map(|p| sheet.face_at_point(*p).unwrap()).collect();
+        assert!(on.iter().all(Option::is_some));
+        let before = crate::body::PICK_SOLVES.with(std::cell::Cell::get);
+        assert_eq!(exact_nearest_faces(&sheet, &picks).unwrap(), on);
+        let solves = crate::body::PICK_SOLVES.with(std::cell::Cell::get) - before;
+        assert!((n..=4 * n).contains(&solves), "{solves} exact distances for {n} picks");
+        picks.push(Vec3::new(f64::NAN, 0.0, 0.0));
+        let mut with_bad = on;
+        with_bad.push(None);
+        assert_eq!(exact_nearest_faces(&sheet, &picks).unwrap(), with_bad);
+    }
+
     /// A U-shaped sheet (legs x = 0 and x = 10, 10 high, a base along y = 0, 10 deep in z) cut
     /// by the plane y = 5: one side keeps both legs' tops, one region pick only one of them, two
     /// picks both again.
@@ -1183,6 +1344,113 @@ mod tests {
         }
     }
 
+    /// The profile `segs`, drawn x to the right and y up in the XZ plane, turned all the way about
+    /// the z axis: a surface that closes on itself. The revolve makes it a solid;
+    /// [`crate::as_surface`] empties it, as the model hands a closed surface body to a trim.
+    fn turned(segs: Vec<Seg2>) -> Body {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let made = crate::revolve_sheet(&xz, &[segs], Vec2::ZERO, Vec2::Y, 0.0, 2.0 * PI).unwrap();
+        assert!(!made.is_surface(), "it closes on itself");
+        crate::as_surface(&made).unwrap()
+    }
+
+    /// The closed can of radius `r` about the z axis, from z = `z0` to `z1`.
+    fn can(r: f64, z0: f64, z1: f64) -> Body {
+        let at = [Vec2::new(0.0, z0), Vec2::new(r, z0), Vec2::new(r, z1), Vec2::new(0.0, z1)];
+        turned(at.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect())
+    }
+
+    /// The flat square of side 30 across the z axis at height `z`.
+    fn knife(z: f64) -> Body {
+        rect(&Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap(), -15.0, -15.0, 15.0, 15.0)
+    }
+
+    /// A sheet of two faces across the z axis: z = 5 for x < 0, rising as 5 + 0.2x for x > 0.
+    fn bent_knife() -> Body {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let roof =
+            vec![Seg2::Line { a: Vec2::new(-15.0, 5.0), b: Vec2::new(0.0, 5.0) }, Seg2::Line { a: Vec2::new(0.0, 5.0), b: Vec2::new(15.0, 8.0) }];
+        extrude_sheet(&xz, &[roof], -15.0, 15.0).unwrap()
+    }
+
+    /// A surface that closes on itself is trimmed by a whole sheet as an open one is (#35984). The
+    /// can of radius 10 and height 20 is 100π top and bottom and 2π·10 round. Cut flat at z = 8 it
+    /// leaves 100π + 160π = 260π below and 340π above, two faces each and one open rim. The bent
+    /// sheet's cut is at z = 5 + 0.2·max(x, 0): the wall below it is 10·∫(5 + 2·max(cos θ, 0))dθ =
+    /// 100π + 40, so 200π + 40 with the bottom. The sphere of radius 10 cut at z = 5 leaves a cap
+    /// of 2π·10·5 = 100π, and the ring of radii 20 and 5 cut at z = 0 half of its 4π²·20·5.
+    #[test]
+    fn whole_sheet_trim_cuts_a_surface_that_closes_on_itself() {
+        let tank = can(10.0, 0.0, 20.0);
+        let ball = turned(vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -PI / 2.0, sweep: PI }]);
+        let ring = turned(vec![Seg2::Arc { center: Vec2::new(20.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }]);
+        let wide = rect(&Plane::XY, -40.0, -40.0, 40.0, 40.0);
+        let (low, high) = (Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 20.0));
+        for (name, x, cutter, keep, want, faces) in [
+            ("can, below", &tank, knife(8.0), low, 260.0 * PI, 2),
+            ("can, above", &tank, knife(8.0), high, 340.0 * PI, 2),
+            ("can, below the bent sheet", &tank, bent_knife(), low, 200.0 * PI + 40.0, 2),
+            ("can, above the bent sheet", &tank, bent_knife(), high, 400.0 * PI - 40.0, 2),
+            ("ball", &ball, knife(5.0), Vec3::new(0.0, 0.0, 10.0), 100.0 * PI, 1),
+            ("ring", &ring, wide, Vec3::new(20.0, 0.0, 5.0), 200.0 * PI * PI, 1),
+        ] {
+            let cut = trim_sheet_keep(x, &cutter, TrimKeep::Side(keep)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(rel(area(&cut), want) < 1e-9, "{name}: {} vs {want}", area(&cut));
+            assert_eq!(cut.face_count(), faces, "{name}");
+            assert!(cut.is_surface(), "{name}: an open surface body");
+            let history = cut.history().unwrap();
+            assert_eq!(history.operands, 1, "{name}");
+            assert!(history.faces.iter().all(|f| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 0, .. }])), "{name}");
+        }
+        // Both sides picked: the whole can, its wall in two.
+        let both = trim_sheet_keep(&tank, &knife(8.0), TrimKeep::Regions(&[low, high])).unwrap();
+        assert!(rel(area(&both), 600.0 * PI) < 1e-9 && both.face_count() == 4, "{}", area(&both));
+        let says = |r: Result<Body>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        let missed = says(trim_sheet_keep(&tank, &knife(25.0), TrimKeep::Side(low)));
+        assert!(missed.contains("does not part this surface"), "{missed}");
+        // A solid block over z = 8 cuts the can as the flat square there does (#34048): 260π outside
+        // it and 340π inside. The block itself holds material: it is no surface to trim.
+        let block = crate::box_solid(Vec3::new(-15.0, -15.0, 8.0), Vec3::new(15.0, 15.0, 30.0)).unwrap();
+        for (keep, want) in [(low, 260.0 * PI), (high, 340.0 * PI)] {
+            let cut = trim_sheet_keep(&tank, &block, TrimKeep::Side(keep)).unwrap_or_else(|e| panic!("by the block: {e}"));
+            assert!(rel(area(&cut), want) < 1e-9 && cut.face_count() == 2 && cut.is_surface(), "by the block: {} vs {want}", area(&cut));
+        }
+        let of_solid = says(trim_sheet_keep(&block, &knife(9.0), TrimKeep::Side(low)));
+        assert!(of_solid.contains("takes a surface body"), "{of_solid}");
+    }
+
+    /// Two surfaces trim each other where one or both close on themselves (#35984), the closed one
+    /// named first or second. The can and the flat square at z = 8 keep the can's 260π and the disc
+    /// inside it, 100π, or 340π and the 900 - 100π round it. The bent sheet inside the can is half
+    /// the disc flat and half tilted: 50π(1 + √1.04). The ball at z = 5 keeps its 100π cap and the
+    /// disc of radius √75. A can of radius 5 from z = 10 to 30 goes through the first one's top:
+    /// outside it are its own top and 10 of its wall, 125π, and the first keeps all but that hole,
+    /// 575π.
+    #[test]
+    fn mutual_trim_cuts_a_surface_that_closes_on_itself() {
+        let tank = can(10.0, 0.0, 20.0);
+        let ball = turned(vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -PI / 2.0, sweep: PI }]);
+        let low = Vec3::new(5.0, 0.0, 0.0);
+        for (name, x, y, keep_x, keep_y, want_x, want_y) in [
+            ("inside", &tank, knife(8.0), low, Vec3::new(1.0, 1.0, 8.0), 260.0 * PI, 100.0 * PI),
+            ("outside", &tank, knife(8.0), Vec3::new(5.0, 0.0, 20.0), Vec3::new(14.0, 14.0, 8.0), 340.0 * PI, 900.0 - 100.0 * PI),
+            ("bent", &tank, bent_knife(), low, Vec3::new(-1.0, 1.0, 5.0), 200.0 * PI + 40.0, 50.0 * PI * (1.0 + 1.04_f64.sqrt())),
+            ("ball", &ball, knife(5.0), Vec3::new(0.0, 0.0, 10.0), Vec3::new(1.0, 1.0, 5.0), 100.0 * PI, 75.0 * PI),
+            ("two cans", &tank, can(5.0, 10.0, 30.0), low, Vec3::new(1.0, 0.0, 30.0), 575.0 * PI, 125.0 * PI),
+        ] {
+            let (kx, ky) = (TrimKeep::Side(keep_x), TrimKeep::Side(keep_y));
+            let (a, b) = mutual_trim(x, &y, kx, ky, false).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (d, c) = mutual_trim(&y, x, ky, kx, false).unwrap_or_else(|e| panic!("{name}, turned about: {e}"));
+            for (got, want) in [(&a, want_x), (&c, want_x), (&b, want_y), (&d, want_y)] {
+                assert!(rel(area(got), want) < 1e-9, "{name}: {} vs {want}", area(got));
+                assert!(got.is_surface(), "{name}: an open surface body");
+            }
+        }
+        // The can has no edge to extend up to a sheet beside it.
+        let above = mutual_trim(&tank, &knife(25.0), TrimKeep::Side(low), TrimKeep::Side(Vec3::new(1.0, 1.0, 25.0)), true);
+        assert!(matches!(above, Err(KernelError::Invalid(_))), "{:?}", above.err());
+    }
+
     /// The cubic continuation has x=4+12u, y=3+12u²-8u³ and is tangent to the line.
     /// At x=10, u=1/2, so the lower area is 4*3 +
     /// 12*[3u+4u³-2u⁴] from 0 to 1/2 = 34.5; the complement is 65.5.
@@ -1248,7 +1516,8 @@ mod tests {
             vec![Seg2::Line { a: Vec2::new(3.0, -5.0), b: Vec2::new(3.0, 15.0) }],
             vec![Seg2::Line { a: Vec2::new(7.0, -5.0), b: Vec2::new(7.0, 15.0) }],
         ];
-        let tool = SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None };
+        let tool =
+            SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None, one_curve: Vec::new() };
         let mid = trim(&sq, &tool, Vec3::new(5.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&mid), 40.0) < 1e-9, "{}", area(&mid));
         let outer = trim_keep(&sq, &tool, TrimKeep::Regions(&[Vec3::new(1.0, 5.0, 0.0), Vec3::new(9.0, 5.0, 0.0)])).unwrap();
@@ -1263,10 +1532,10 @@ mod tests {
         let sq = rect(&Plane::XY, 0.0, 0.0, 20.0, 20.0);
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
         let curves = vec![vec![Seg2::Line { a: Vec2::new(5.0, -5.0), b: Vec2::new(5.0, 25.0) }]];
-        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)) };
+        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)), one_curve: Vec::new() };
         let t = trim(&sq, &tool, Vec3::new(1.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&t), 300.0) < 1e-9, "{}", area(&t));
-        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X) };
+        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X), one_curve: Vec::new() };
         assert!(trim(&sq, &flat, Vec3::new(1.0, 5.0, 0.0)).is_err());
     }
 
@@ -1286,7 +1555,7 @@ mod tests {
             Seg2::Arc { center: Vec2::new(0.0, 12.0), radius: a, start: PI, sweep: PI },
         ];
         let front = Plane { y: Vec3::Z, ..Plane::XZ };
-        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None };
+        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None, one_curve: Vec::new() };
         // The round ends: x = a·sin φ, the disc's height 2a·cos φ, dx = a·cos φ dφ (Simpson).
         let n = 4000;
         let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();
@@ -1763,6 +2032,39 @@ mod tests {
         assert!(rel(area(&tf), 100.0) < 1e-9 && rel(area(&tw), 100.0) < 1e-9, "{} {}", area(&tf), area(&tw));
         let (bf, bw) = (measure(&tf).unwrap().bbox, measure(&tw).unwrap().bbox);
         assert!(bf.min.x.abs() < 1e-9 && rel(bf.max.x, 10.0) < 1e-9 && bw.max.z.abs() < 1e-9, "{bf:?} {bw:?}");
+    }
+
+    /// #38879: the faces at many points of a pleated sheet, measured in one call, are those that
+    /// measuring each face for each point finds, on the sheet, off it and far from it.
+    #[test]
+    fn the_faces_at_many_points_are_found_in_one_call() {
+        let at = |k: usize| Vec2::new(k as f64, (k % 2) as f64);
+        let chain = (0..40).map(|k| Seg2::Line { a: at(k), b: at(k + 1) }).collect();
+        let sheet = extrude_sheet(&Plane::XY, &[chain], 0.0, 5.0).unwrap();
+        let faces = sheet.face_count();
+        assert_eq!(faces, 40);
+        let points = [
+            Vec3::new(0.5, 0.5, 2.0),
+            Vec3::new(17.25, 0.75, 4.0),
+            Vec3::new(39.5, 0.5, 1.0),
+            Vec3::new(20.3, 3.0, 9.0),
+            Vec3::new(-4000.0, 10.0, 2.0),
+        ];
+        let one_by_one = |p: Vec3| -> Vec<f64> {
+            let to = |f: usize| crate::distance::point_closest(p, &sheet, crate::distance::Members::Faces(&[f])).unwrap().unwrap().distance;
+            (0..faces).map(to).collect()
+        };
+        let together = crate::distance::points_to_every_face(&points, &sheet).unwrap().unwrap();
+        let mut nearest = Vec::new();
+        for (p, row) in points.iter().zip(&together) {
+            let alone = one_by_one(*p);
+            assert!(row.len() == faces && row.iter().zip(&alone).all(|(a, b)| (a - b).abs() <= 1e-9 * b.max(1.0)), "{p:?}: {row:?} {alone:?}");
+            nearest.push((0..faces).min_by(|a, b| alone[*a].total_cmp(&alone[*b])).unwrap());
+        }
+        assert_eq!(closest_faces(&sheet, &points, &vec![0; faces]).unwrap(), nearest);
+        // Each face a region of its own: a point on a fold is on the cut between two.
+        let each: Vec<usize> = (0..faces).collect();
+        assert!(closest_faces(&sheet, &[Vec3::new(7.0, 1.0, 2.0)], &each).is_err());
     }
 
     /// Both of several faces, the other sides picked: the floor keeps x < the bend line, 200 - 95

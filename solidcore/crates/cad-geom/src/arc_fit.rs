@@ -78,7 +78,8 @@ fn arriving(a: Vec3, t: Vec3, b: Vec3) -> Vec3 {
 /// ([`arc_leaving`], so a line where one is straight) meeting tangent at the joint, their tangent
 /// lengths equal. Directions alike give a line or an S where they lead to `p1` (or across the
 /// chord). `None` where the points coincide, where alike directions lead back from `p1` (no
-/// biarc joins them), or for numbers that are not finite.
+/// biarc joins them), where the joint collapses onto an endpoint (such as collinear opposing
+/// directions), or for numbers that are not finite.
 #[must_use]
 pub fn biarc(p0: Vec3, t0: Vec3, p1: Vec3, t1: Vec3) -> Option<[PathSpan; 2]> {
     let v = p1 - p0;
@@ -86,13 +87,14 @@ pub fn biarc(p0: Vec3, t0: Vec3, p1: Vec3, t1: Vec3) -> Option<[PathSpan; 2]> {
     if !(vv > 0.0 && vv.is_finite()) {
         return None;
     }
+    let chord = crate::det::sqrt(vv);
     let denominator = 2.0 * (1.0 - t0.dot(t1));
     let d = if denominator.abs() < 1e-12 {
         // Alike directions: a straight line or an S where they lead to the next point (or across
         // it); none where they lead back from it.
         let along = v.dot(t1);
-        if along.abs() < 1e-12 * crate::det::sqrt(vv) {
-            crate::det::sqrt(vv) / 2.0
+        if along.abs() < 1e-12 * chord {
+            chord / 2.0
         } else if along > 0.0 {
             vv / (4.0 * along)
         } else {
@@ -106,6 +108,19 @@ pub fn biarc(p0: Vec3, t0: Vec3, p1: Vec3, t1: Vec3) -> Option<[PathSpan; 2]> {
         return None;
     }
     let joint = (p0 + t0 * d + p1 - t1 * d) * 0.5;
+    // Refuse when the joint collapses onto either endpoint (e.g. collinear opposing tangents, or
+    // any chord aligned with `t0 - t1`), which would otherwise produce a zero-length line and a
+    // reversed tangent.
+    let min_span = MIN_ARC_TURN * chord;
+    let first_len = (joint - p0).len();
+    let second_len = (p1 - joint).len();
+    if !(first_len > min_span
+        && first_len.is_finite()
+        && second_len > min_span
+        && second_len.is_finite())
+    {
+        return None;
+    }
     // The second arc leaves the joint as the first arrives there.
     Some([
         arc_leaving(p0, t0, joint),
@@ -674,6 +689,46 @@ mod tests {
         assert!(
             (angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12,
             "{angle}"
+        );
+    }
+
+    /// When the joint collapses onto an endpoint — collinear opposing tangents along the chord
+    /// (both head-on and tail-on), near-collinear opposing tangents, or orthogonal tangents
+    /// whose equal-tangent joint falls on an endpoint — `biarc` returns `None` instead of a
+    /// zero-length line with a reversed tangent. Non-collinear opposing tangents (a semicircle)
+    /// still build a valid tangent-continuous biarc.
+    #[test]
+    fn biarc_refuses_collapsed_joint_and_keeps_semicircle() {
+        let o = Vec3::ZERO;
+        let e = v(10.0, 0.0, 0.0);
+        let x = v(1.0, 0.0, 0.0);
+        let y = v(0.0, 1.0, 0.0);
+
+        // Collinear anti-parallel tangents: joint collapses onto p1 or p0.
+        assert_eq!(biarc(o, x, e, x * -1.0), None);
+        assert_eq!(biarc(o, x * -1.0, e, x), None);
+
+        // Near-collinear anti-parallel tangents within the collapse tolerance.
+        let nearly_neg_x = v(-1.0, 1e-12, 0.0).normalized().unwrap();
+        assert_eq!(biarc(o, x, e, nearly_neg_x), None);
+        assert_eq!(biarc(o, nearly_neg_x, e, x), None);
+
+        // Non-antiparallel tangents whose equal-tangent joint still collapses onto p0 or p1.
+        assert_eq!(biarc(o, y, v(10.0, -10.0, 0.0), x), None);
+        assert_eq!(biarc(o, y, v(-10.0, 10.0, 0.0), x), None);
+
+        // Control: perpendicular anti-parallel tangents form a valid semicircle biarc.
+        let [first, second] = biarc(o, y, e, y * -1.0).unwrap();
+        let (leaving, at_joint) = first.tangents().unwrap();
+        let (from_joint, arriving) = second.tangents().unwrap();
+        assert!(close(first.start(), o) && close(leaving, y), "{first:?}");
+        assert!(
+            close(first.end(), second.start()) && close(at_joint, from_joint),
+            "{first:?} {second:?}"
+        );
+        assert!(
+            close(second.end(), e) && close(arriving, y * -1.0),
+            "{second:?}"
         );
     }
 

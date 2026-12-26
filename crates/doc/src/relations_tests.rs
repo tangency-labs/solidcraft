@@ -95,6 +95,19 @@ fn planes_name_the_plane_they_are_built_on_and_the_origin() {
     assert_eq!(r.origin_parents(on).count(), 0, "the second plane is on the first, not on the origin");
 }
 
+/// A feature that cuts the bodies of features picked as features has each of them as a parent,
+/// as it would the feature that made a body picked by name.
+#[test]
+fn bodies_picked_as_features_name_those_features() {
+    let mut doc = Document::new("participants");
+    let base = block(&mut doc, "Base", 0.0);
+    let other = block(&mut doc, "Other", 20.0);
+    let cut = block(&mut doc, "Cut", 10.0);
+    doc.feature_mut(cut).unwrap().participant_features = vec![FeatureId(base), FeatureId(other)];
+    let r = Relations::of(&doc);
+    assert_eq!(parents(&r, cut), vec![(base, kinds(&[RelationKind::Body])), (other, kinds(&[RelationKind::Body]))]);
+}
+
 /// A tangent plane placed at a construction point has that point as a parent, beside the feature
 /// that made the face it touches.
 #[test]

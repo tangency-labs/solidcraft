@@ -12,7 +12,7 @@
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
 use super::bead::BeadFace;
-use super::chamfer::{ChamferDefinition, ChamferSize};
+use super::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
 use super::record::{
@@ -84,6 +84,12 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
     let d = pb.definition();
     let [s0, s1] = pb.supports();
     let supports = [support_record(k, s0, depth)?, support_record(k, s1, depth)?];
+    if let Some(StationSize::Angle(_)) = d.chamfer.and_then(ChamferDefinition::station_size) {
+        return Err(SolidError::Unsupported {
+            operation: OP_TO,
+            reason: "a chamfer of a distance and an angle held at every station has no record",
+        });
+    }
     let radius = match &d.law {
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
@@ -857,8 +863,25 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
         ExactNetKindRecord::Cylinder => analytic(SupportKind::Cylinder, form)?,
         ExactNetKindRecord::Cone => analytic(SupportKind::Cone, form)?,
         ExactNetKindRecord::Sphere => analytic(SupportKind::Sphere, form)?,
-        ExactNetKindRecord::Torus => analytic(SupportKind::Torus, form)?,
-        ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
+        // A circle's round labelled its torus ([`is_circle_round_torus`]) is the revolved arc it
+        // was made as: read back as that revolution, it is the round a `Revolution` label gives.
+        ExactNetKindRecord::Torus => {
+            let revolved = if rec.class == ExactClassRecord::Circle {
+                match AnalyticSupport::derive_revolution(k, &form) {
+                    Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                        return Err(e)
+                    }
+                    made => made.ok(),
+                }
+            } else {
+                None
+            };
+            match revolved {
+                Some(net) => net,
+                None => analytic(SupportKind::Torus, form)?,
+            }
+        }
+        ExactNetKindRecord::Revolution => AnalyticSupport::derive_labelled_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
     };
@@ -969,7 +992,7 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
     };
     if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
         return match to_record(k, pb) {
-            Ok(rec) => {
+            Ok(mut rec) => {
                 // a blend on a face is certified within its bound (docs/definitions-and-certificates.md
                 // §7 inv. 1), and its record rebuilds bit for bit (inv. 9): the proof a reader of this
                 // record would run again on this kernel is kept as finished
@@ -978,6 +1001,14 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
                     proof_key(k, PROOF_PROCEDURAL, &rec).filter(|_| !pb.is_uncertified())
                 {
                     remember_proof(k, key, pb.def.bound);
+                    // the body's arrays weigh every point, so a net without weights is read back
+                    // with weights of 1: another key, for the same net (#38239)
+                    if pb.def.proved_with_room && rec.net.weights.is_none() {
+                        rec.net.weights = Some(vec![1.0; rec.net.points.len()]);
+                        if let Some(key) = proof_key(k, PROOF_PROCEDURAL, &rec) {
+                            remember_proof(k, key, pb.def.bound);
+                        }
+                    }
                 }
                 Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition))))
             }
@@ -993,10 +1024,13 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
     ) {
         return Ok(None);
     }
-    let rec = match exact_to_record(k, surface) {
+    let mut rec = match exact_to_record(k, surface) {
         Ok(rec) => rec,
         Err(e) => return unrecorded(e),
     };
+    if is_circle_round_torus(k, &rec, net)? {
+        rec.net.kind = ExactNetKindRecord::Torus;
+    }
     // certified on its face (§7 inv. 1; an exact round's bound is 0), so kept as a reader's proof
     // of the same record would be ([`definition_surface`])
     if let Some(key) = proof_key(k, PROOF_EXACT, &rec) {
@@ -1015,6 +1049,29 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
             net_kind: rec.net.kind,
         },
     ))))
+}
+
+/// Whether `net`, the revolved arc of the circle-class round `rec` records, is a torus: the
+/// torus of its NURBS form is derived and proved on that form ([`labelled`]). A ball rolled
+/// round a circle sweeps one, so the round's record is labelled with it (Tickets #8049). A
+/// chamfer, a conic or curvature-continuous section and a torus the form does not prove (a
+/// sweep of a few degrees, a tube far thinner than its ring) keep the revolution's label.
+///
+/// # Errors
+///
+/// A cancel or out-of-fuel stop of the derivation or the proof.
+fn is_circle_round_torus(k: &Kernel, rec: &ExactRoundRecord, net: &Surface) -> Result<bool> {
+    let SurfaceKind::SurfOfRevolution(revolution) = net.kind() else {
+        return Ok(false);
+    };
+    if rec.class != ExactClassRecord::Circle || rec.order != 1 || rec.chamfer.is_some() {
+        return Ok(false);
+    }
+    match labelled(k, SupportKind::Torus, revolution.base().copy()) {
+        Ok(torus) => Ok(matches!(torus.kind(), SurfaceKind::Torus(_))),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The surface a face's definition makes on its net `net` (the face's surface as built from its
@@ -1136,10 +1193,12 @@ fn definition_surface_proved(
             let mut definition = OffsetDefinition::from_record(k, d)?;
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
-            // proved past the stored bound is not certified within it
+            // proved past the stored bound is not certified within it, unless the bound is the one
+            // stated for these numbers before the proof counted its rounding (#28777): it takes
+            // the bound proved now
             let proved = proved_offset(k, d, &definition, &sheet)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(proved <= d.bound) {
+            if !(proved <= d.bound) && !definition.take_proof_of_old_bound(k, &sheet, proved)? {
                 return Ok(Err(proved));
             }
             // As the procedural arm: a fast read marks the stated bound; a certifying read does not.
@@ -1180,7 +1239,8 @@ fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<Co
 
 /// The proof `prove` gives for `record` (`kind` says what it proves; [`proof_key`]), from the
 /// kernel's certificates when it finished that proof before, else proved now and kept. Only
-/// a proof that finished is kept, never a refusal or a cancel.
+/// a proof that finished is kept, never a refusal or a cancel ([`recertify_remembered`] keeps a
+/// procedural blend's refusal apart).
 fn proved_remembered(
     k: &Kernel,
     kind: Proof,
@@ -1204,16 +1264,32 @@ const PROOF_PROCEDURAL: Proof = Proof::ProceduralBlend;
 /// What it proves for an exact round's record.
 const PROOF_EXACT: Proof = Proof::ExactRound;
 
-/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's the kernel's certificates ([`crate::geom::certificates`]) when it
-/// recertified the same `record` (the one `pb` was made from) before.
+/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's certificates
+/// ([`crate::geom::certificates`]) when it recertified the same `record` (the one `pb` was made
+/// from) before. A record it could not prove is not tried again either (#38239): a blend's result is read once to be judged and once
+/// to be kept, and a proof that fails takes the longest, every frame and every level.
 fn recertify_remembered(
     k: &Kernel,
     pb: &ProceduralBlend,
     record: &ProceduralBlendRecord,
 ) -> Result<f64> {
-    proved_remembered(k, PROOF_PROCEDURAL, record, || {
+    let key = proof_key(k, PROOF_PROCEDURAL, record);
+    let rigor = certificates::Rigor::of(k);
+    // (a kernel with "Certify geometry" off proves nothing, so it neither refuses nor asks)
+    let refusal = key.filter(|_| rigor == certificates::Rigor::Proved);
+    certificates::proved_once(k, key, rigor, || {
+        if refusal.is_some_and(|key| certificates::lock(k).refuses(key)) {
+            return Err(SolidError::invalid_input(
+                OP_ADOPT,
+                "the net was not proved within its bound of its definition before",
+            ));
+        }
         k.work_counters.add_blend_recertified();
-        pb.recertify(k)
+        let proved = pb.recertify(k);
+        if let (Some(key), Err(SolidError::InvalidInput { .. })) = (refusal, &proved) {
+            certificates::lock(k).refuse(key);
+        }
+        proved
     })
 }
 
@@ -1254,6 +1330,48 @@ pub fn offset_record_bound(
     let definition = OffsetDefinition::from_record(k, d)?;
     let sheet = surface_of(net)?;
     proved_offset(k, d, &definition, &sheet)
+}
+
+/// The bound to store for an offset face whose definition is `d` and whose net goes to a record
+/// as `net` through arrays that carry a rational net's points divided by their weights: one that
+/// holds for the numbers a reader has. The record, and the net read back from it, are each a
+/// rounding off the net the kernel proved its bound on. The proof on those numbers can come out a
+/// hair above the bound, and the reader then refuses the body (solidcraft#39525: 5.62436e-12 mm
+/// proved against 5.62409e-12 stated). Only a difference the rounding explains is taken: past
+/// that, or where nothing is proved, the stated bound stays, and the reader refuses the net as it
+/// should. A net without weights is carried exactly.
+///
+/// # Errors
+///
+/// A cancel.
+pub fn offset_record_bound_as_read(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    let Some(weights) = &net.weights else {
+        return Ok(d.bound);
+    };
+    let mut read = net.clone();
+    let mut size = 0.0_f64;
+    for (p, &w) in read.points.iter_mut().zip(weights) {
+        for x in p {
+            let divided = *x / w;
+            size = size.max(divided.abs());
+            *x = divided * w;
+        }
+    }
+    // each way there and back moves a coordinate by at most two roundings
+    let rounding = 16.0 * f64::EPSILON * size;
+    let mut bound = d.bound;
+    for net in [net, &read] {
+        match offset_record_bound(k, d, net) {
+            Ok(proved) if proved <= d.bound + rounding => bound = bound.max(proved),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(bound)
 }
 
 /// Give each face of `faces` its definition back: its net is the face's surface as it was
@@ -2524,6 +2642,43 @@ mod tests {
         );
         k.memoize_curve_caches = false;
         assert_eq!(proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]), None);
+    }
+
+    /// tangency-labs/solidcraft#38239: a blend whose net has no weights and was proved with room
+    /// is not proved again where its record is read, though the body's arrays give each point a
+    /// weight of 1 on the way. Proved without room, or on another kernel, or with a point moved or
+    /// a weight that is not 1, it is. The net is a stand-in that no proof passes, so a read let
+    /// through took the proof the writer kept.
+    #[test]
+    fn a_net_read_back_with_weights_of_one_is_proved_again_only_without_room() {
+        let (_, mut pb) = crate::surface::extend::test_support::round_blend(2, false);
+        for room in [true, false] {
+            pb.def.proved_with_room = room;
+            let plain = surface_record(&pb.net).unwrap();
+            assert_eq!(plain.weights, None, "the net as made has no weights");
+            let surface = Surface::from(pb.clone());
+            let k = Kernel::default();
+            let definition = face_definition(&k, &surface).unwrap().unwrap();
+            let proofs = |k: &Kernel, net: &NurbsSurfaceRecord| {
+                let before = k.work_counters.blends_recertified();
+                let net = Surface::from(surface_of(net).unwrap());
+                let made = definition_surface(k, &definition, &net).is_ok_and(|s| s.is_ok());
+                (made, k.work_counters.blends_recertified() - before)
+            };
+            let mut ones = plain.clone();
+            ones.weights = Some(vec![1.0; ones.points.len()]);
+            assert_eq!(proofs(&k, &plain), (true, 0), "room {room}: as made");
+            let read = if room { (true, 0) } else { (false, 1) };
+            assert_eq!(proofs(&k, &ones), read, "room {room}: weights of 1");
+            assert_eq!(proofs(&Kernel::default(), &ones), (false, 1), "elsewhere");
+            let mut moved = ones.clone();
+            moved.points[0][0] += 1e-9;
+            assert_eq!(proofs(&k, &moved), (false, 1), "room {room}: moved");
+            if let Some(w) = ones.weights.as_mut().and_then(|w| w.first_mut()) {
+                *w = 1.0 + f64::EPSILON;
+            }
+            assert_eq!(proofs(&k, &ones), (false, 1), "room {room}: heavier");
+        }
     }
 
     /// solidcore#3551: a record whose text is megabytes long (a dense offset sheet's) is proved

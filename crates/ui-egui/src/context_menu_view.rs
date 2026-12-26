@@ -262,6 +262,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_sketches_folder(app, component, scope);
             }
         }
+        "ui.canvasesFolderVisible" => crate::browser::toggle_canvases_folder(app),
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));

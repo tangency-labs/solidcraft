@@ -6,21 +6,15 @@ use super::*;
 use crate::Services;
 use crate::dialogs::{apply_commands, for_feature as edit_dialog};
 
+/// The corner window's two buttons make the three corner kinds: Rip, the one a new corner starts
+/// on, and Overlap, which is the whole thickness until a length is typed.
 #[test]
-fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
+fn corner_join_ui_starts_on_a_rip_and_overlaps_the_whole_thickness_until_a_length_is_typed() {
     assert_eq!(corner_kind(0, ""), CornerJoinKind::Butt);
     assert_eq!(corner_kind(1, ""), CornerJoinKind::FullOverlap);
     assert_eq!(corner_kind(1, "1 mm"), CornerJoinKind::PartialOverlap);
-    assert_eq!(corner_kind(2, ""), CornerJoinKind::Miter);
-    // A new corner card or Corner Join window starts on Miter, the cut a corner got before
-    // Butt and Miter were separate kinds.
-    assert_eq!(corner_kind(corner_kind_index(CornerJoinKind::default()), ""), CornerJoinKind::Miter);
-    assert_eq!(corner_kind(usize::MAX, ""), CornerJoinKind::Miter);
-    assert_eq!(corner_icons(false), &CORNER_ICONS);
-    assert_eq!(corner_icons(true), &FLIPPED_CORNER_ICONS);
-    assert_ne!(corner_icon(0, false), corner_icon(2, false));
-    assert_eq!(corner_icon(2, false), corner_icons(false)[2]);
-    assert_eq!(corner_icon(2, true), corner_icons(true)[2]);
+    assert_eq!(corner_kind(usize::MAX, ""), CornerJoinKind::Butt);
+    assert_eq!(CORNER_KINDS[0], CornerJoinKind::default());
 }
 
 #[test]
@@ -2941,6 +2935,21 @@ fn an_edge_flange_can_be_split_into_segments() {
         "{:?}",
         c[0].1
     );
+    // Fractions typed with a decimal comma are the same stretches (#1347), and splitting or
+    // removing one reads them too instead of falling back to equal stretches.
+    let mut typed = d.clone();
+    if let Kind::Sheet(Sm::Flange { segments, .. }) = &mut typed.kind {
+        let list = &mut segments[0].1;
+        (list[0].to, list[1].from) = ("0,25".into(), "0,25".into());
+        list.iter_mut().for_each(|row| row.equal = false);
+        let mut split = list.clone();
+        split[1].to = "0,75".into();
+        add_segment(&mut split);
+        assert_eq!((split[1].to.as_str(), split[2].to.as_str()), ("0.5", "0.75"));
+    }
+    let comma = apply_commands(&app, &typed).unwrap();
+    let ends = |i: usize| (&comma[0].1["edges"][0]["segments"][i]["from"], &comma[0].1["edges"][0]["segments"][i]["to"]);
+    assert_eq!((ends(0), ends(1)), ((&json!(0.0), &json!(0.25)), (&json!(0.25), &json!(1.0))));
     run_all(&mut app, c);
     let bends = app.session.execute("sheet.flat_pattern", &json!({})).unwrap()["bends"].clone();
     assert_eq!(bends.as_array().map(Vec::len), Some(2), "{bends}");

@@ -117,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CORNER_JOIN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: miter (default), butt, partial_overlap or full_overlap; \
+            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default, a rip: both flanges cut back square by half the gap), partial_overlap or full_overlap; \
              overlap: length expression for partial_overlap only; gap?: length expression (default: sheet rule); body?: sheet body",
             feature_common_doc!(),
         )),
@@ -296,10 +296,10 @@ pub static COMMANDS: &[CommandSpec] = &[
             curves?: exact|arcs (default exact: an ellipse as ELLIPSE, splines, text outlines and other Béziers as SPLINE; arcs: tangent arcs and lines within 0.001 mm, for machines that read only those), \
              text?: cut|etch (default cut: letters that text cut through the sheet are cut contours on layer TEXT; etch: single contours on layer ETCH and the sheet keeps its material there; text machined to a depth is always on ETCH), \
              bend_notes?: bool (default false: a note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`, its angle the included angle \
-              when the body's rule has angle_display: included), note_height?: mm (default 3), \
+              when the body's rule has angle_display: included, and beside each formed bead), note_height?: mm (default 3), \
              hardware_notes?: bool (default false: the file is the sheet and its mounting holes, with no mention of the press-in hardware; true: a note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as note_height, with layers: roles), \
              bend_lines?: bool (default true; false leaves BEND_UP and BEND_DOWN out, for a cutter that would cut them), \
-             markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the bend notes out, for a cutter that would etch them), \
+             markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the notes of bends and formed beads out, for a cutter that would etch them; hardware_notes has its own switch), \
              layers?: roles|single (default roles, the layers below; single: every entity on layer 0), \
              profile?: a DXF profile file's path, or the profile as an object (which layer, colour and linetype each role is written with, and the roles left out; docs/formats/dxf-profiles.md; default: the layers below; not with layers: single), \
              per_body?: bool (a file for every sheet body, `<path>-<body>.dxf`, or their DXF texts without a path → files: [{body, path | dxf, bends}]; not with `body`) \
@@ -961,8 +961,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         position: position.clone(),
                         flip: own_flip.unwrap_or(flip),
                         body: body.clone().map(BodyName),
-                        corner_relief_shape: None,
-                        corner_relief: None,
+                        corner_relief_shape: corner_relief_shape.clone(),
+                        corner_relief: corner_relief.clone(),
                         height_from: height_from.clone(),
                         profile: None,
                         bend_relief_shape: bend_relief_shape.clone(),
@@ -1681,12 +1681,12 @@ fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule })
 }
 
-/// Body `body` measured as sheet metal, as Recognize reads it (see `measure_sheet_body`): the
-/// side of the face at `face`, or its larger side, less the faces at `skip`.
+/// Body `body` measured for a rule made from it, as Recognize reads it and refused where Recognize
+/// would refuse it (see `measure_sheet_to_recognize`): the side of the face at `face`, or its larger side, less the faces at `skip`.
 fn measure(s: &Session, cmd: &str, body: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<solidcraft_doc::SheetMeasure> {
     let state = s.model.state();
     let mb = state.body(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-    solidcraft_doc::measure_sheet_body(mb, face, skip, &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::measure_sheet_to_recognize(mb, face, skip, &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The rule `name` made from body `body` for Recognize (#6748), added to the design's rules: the
@@ -1771,6 +1771,14 @@ pub(super) fn typed_rule_units<'a>(
     now: &str,
 ) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
     use solidcraft_doc::expr::{self, Kind, Value as Quantity};
+    let typed = |k: &str| {
+        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let fields: Vec<_> = fields.into_iter().collect();
+    // A typed value is checked as one typed anywhere else (#37974); one the rule had stays.
+    if let Some((k, why)) = fields.iter().filter(|(k, ..)| typed(k)).find_map(|(k, e, _)| Some((k, expr::thousands_separator(e)?))) {
+        return Err(format!("{k}: {why}"));
+    }
     let design = s.doc.rule_units();
     if now == design {
         return Ok((design, Vec::new()));
@@ -1782,9 +1790,6 @@ pub(super) fn typed_rule_units<'a>(
         } else {
             vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
         }
-    };
-    let typed = |k: &str| {
-        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
     };
     let (mut kept, mut retyped) = (Vec::new(), false);
     for (k, e, kind) in fields {
@@ -2117,6 +2122,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
         out["outline_shape"] = json!(summary_outline_shape(&p.region.outer)?);
     } else {
         out["outline"] = json!(p.region.outer.polyline(1e-3).iter().map(pt).collect::<Vec<_>>());
+        out["outline_shape"] = json!(loop_shape(&p.region.outer));
         out["cutouts"] = json!(p.region.holes.iter().map(|h| h.polyline(1e-3).iter().map(pt).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
     Ok(out)
@@ -2255,8 +2261,8 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
     if !beads.is_empty() {
         out["beads"] = Value::Array(beads);
     }
-    // Where stretches of a split edge bend to opposite sides, the blank is cut along their
-    // junction: a cut with no width, from the bend line out, beside the outline.
+    // Cuts with no width, beside the outline: along the junction of stretches of a split edge that
+    // bend to opposite sides, and along the sides of a flange that fills its hole's edge.
     if !sk.slits.is_empty() {
         out["slits"] = Value::Array(sk.slits.iter().map(|[a, b]| json!([pt(a), pt(b)])).collect());
     }
@@ -2354,6 +2360,18 @@ pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<s
     Ok(at_design_rigor(s, || sk.shown()))
 }
 
+/// The perforation holes of the sheet metal body `body` in the flat [`flat_reply`] gives, each as its centre
+/// and radius, as `sheet.export_dxf` draws them: the reply only counts them. Refused when `flat_reply` is.
+pub(crate) fn flat_perforation(s: &Session, body: Option<&str>, cmd: &str) -> Result<Vec<(Vec2, f64)>> {
+    let st = s.model.state();
+    let sk = sheet_named(&st, body, cmd)?;
+    sk.flat_matches_body()?;
+    if sk.perforations.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(at_design_rigor(s, || sk.shown().perforation_circles()))
+}
+
 /// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
 /// one), each as its feature and copy, in its order, without working out the rest of the flat (its outlines,
 /// bends, pockets, perforations and beads), which a drawing view's panel asks for on every frame. Refused
@@ -2434,8 +2452,8 @@ pub struct DxfOptions {
     pub bend_notes: Option<f64>,
     /// Leave the bend lines out (BEND_UP, BEND_DOWN), for a cutter that would cut them (#4314).
     pub no_bend_lines: bool,
-    /// Leave the markings out (the letters on TEXT/ETCH and the bend notes), for a cutter that
-    /// would etch them.
+    /// Leave the markings out (the letters on TEXT/ETCH and the notes of bends and formed beads),
+    /// for a cutter that would etch them.
     pub no_markings: bool,
     /// Everything on layer 0 instead of a layer for each role (#4314).
     pub one_layer: bool,
@@ -2540,7 +2558,7 @@ fn surface_dxf_at(
         regions: sk.regions.clone(),
         pockets: sk.pockets.clone(),
         letters: sheet::Letters::of(&sk.labels),
-        perforation: sk.perforations.iter().flat_map(|p| sk.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect(),
+        perforation: sk.perforation_circles(),
         bends: sk.bend_infos(),
         rolls: sk.roll_lines.iter().map(|l| (l.start, l.end)).collect(),
         slits: sk.slits.iter().map(|[a, b]| (*a, *b)).collect(),
@@ -2554,8 +2572,8 @@ fn surface_dxf_at(
 
 /// What a flat pattern's DXF draws: the flat material, the pockets machined in it, which of its
 /// loops are text, the perforation's holes, the bends, their notes' angles read as `display`, the
-/// rolls' lines (where each starts and ends, and its middle), the cuts with no width along the
-/// junctions of split edges whose stretches bend to opposite sides, and the formed beads.
+/// rolls' lines (where each starts and ends, and its middle), the cuts with no width (see
+/// `SurfaceSheet::slits`), and the formed beads.
 struct FlatDrawing {
     body: String,
     regions: Vec<cad_values::Region2>,
@@ -2696,7 +2714,7 @@ impl FlatDrawing {
                 }
             }
         }
-        // Each junction's cut is cut with the outline, on its layer: out along the junction and
+        // Each cut with no width is cut with the outline, on its layer: out along it and
         // back, as the outline would run round a cut with no width.
         for (a, b) in &self.slits {
             let layer = dxf_layer(&mut file, "OUTLINE", o.one_layer)?;
@@ -2737,7 +2755,9 @@ impl FlatDrawing {
                 let next = b.footprint.get((i + 1) % 4).copied().unwrap_or(*corner);
                 push(&mut file, layer, DxfShape::Line(*corner, next))?;
             }
-            if let (Some(height), Some((at, angle))) = (o.bend_notes, b.note) {
+            if let (Some(height), Some((at, angle))) = (o.bend_notes, b.note)
+                && !o.no_markings
+            {
                 // Depth and width in the file's units, as a bend note's radius.
                 let digits = match o.units {
                     DxfUnits::Millimetres => 3,

@@ -34,7 +34,9 @@ use solidcraft_engine::slicers::{self, Slicer};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
-use crate::selection::{BODIES, PLANAR_FACES, SelInput};
+#[cfg(test)]
+use crate::selection::BODIES;
+use crate::selection::{PLANAR_FACES, SelInput};
 use solidcraft_engine::Sel;
 
 /// The formats, as shown and as `file.save_mesh` names them.
@@ -47,6 +49,10 @@ const SEND_FORMATS: [(&str, &str); 4] = [("STL", "stl"), ("3MF", "3mf"), ("3MF w
 const EASYPRINT: &str = "easyprint";
 /// How closely the mesh follows curved faces (#4747): the label and `file.save_mesh`'s `quality`.
 const QUALITIES: [(&str, &str); 3] = [("Standard", "standard"), ("Fine", "fine"), ("Finest", "finest")];
+/// How each flat face is meshed: the label's message id and `file.save_mesh`'s `flat_faces`.
+/// Shaped is the command's default; compact meshes a flat face from its boundary alone, so a
+/// solid converted from a mesh saves with the triangles it came from, not ten times as many.
+const FLAT_FACES: [(&str, &str); 2] = [("ui.save_mesh.flat_faces_shaped", "shaped"), ("ui.save_mesh.flat_faces_compact", "compact")];
 /// Edge of a slicer's icon in the list.
 /// Most programs the user can keep in the list.
 const MAX_CUSTOM: usize = 24;
@@ -59,6 +65,8 @@ pub struct SaveMesh {
     open: bool,
     /// Index into [`QUALITIES`] (Save As Mesh; Send to Slicer has no quality row).
     pub(crate) quality: usize,
+    /// Index into [`FLAT_FACES`] (Save As Mesh; Send to Slicer has no such row).
+    pub(crate) flat_faces: usize,
     /// The chosen slicer: an installed one's id, or the path of one the user added.
     pub(crate) slicer: String,
     /// Send to Slicer: the format to send, as `file.send_to_slicer` names it. Empty until a slicer
@@ -74,6 +82,8 @@ pub struct SaveMesh {
     copy_folder: String,
     /// With `copy`: one file replaced each time, not a new version each time.
     copy_overwrite: bool,
+    /// Send to Slicer, a 3MF: each body an object of its own (`objects: "body"`, #35939).
+    separate: bool,
     /// Send to App: what the dialog holds beyond Send to Slicer.
     app: AppMode,
 }
@@ -221,8 +231,14 @@ impl SlicerMenu {
         // when it is exactly one: with several, nothing says which was meant, and another is not
         // picked in its place (the choice then starts from the first, as when nothing was remembered).
         // Every found install counts, the one listed as the user's own included.
+        // A slicer remembered by its desktop entry's id from before SolidCraft knew it
+        // (`desktop-snapmakerorca`) is that slicer now, on the same terms.
         let base = key.split('#').next().unwrap_or(key);
-        let mut same = self.detected.iter().filter(|s| s.base_id() == base);
+        let known_as = |s: &slicers::Slicer| {
+            let t = s.target();
+            s.base_id() == base || (!t.id.is_empty() && slicers::desktop_id(t.name) == key)
+        };
+        let mut same = self.detected.iter().filter(|s| known_as(s));
         match (same.next(), same.next()) {
             (Some(only), None) => {
                 let twin = self.custom.iter().find(|(_, c)| c.command == only.command);
@@ -278,6 +294,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         _ => String::new(),
     };
     let quality = QUALITIES.iter().position(|q| q.1 == p.save_mesh_quality).unwrap_or(0);
+    let flat_faces = FLAT_FACES.iter().position(|f| f.1 == p.save_mesh_flat_faces).unwrap_or(0);
     // The folder this design's file was last kept in, if it was (#18311).
     // Only a saved design remembers one: unsaved designs are not told apart by anything but a counter.
     let copy_folder = app.session.path.as_ref().and_then(|path| p.slicer_copy_folders.get(path)).cloned().unwrap_or_default();
@@ -285,6 +302,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let kind = Kind::SaveMesh(SaveMesh {
         format,
         quality,
+        flat_faces,
         open,
         slicer,
         send_format: String::new(),
@@ -293,9 +311,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         copy,
         copy_folder,
         copy_overwrite: p.slicer_copy_overwrite,
+        separate: p.slicer_separate_objects,
         app: AppMode { on: apps_on, ..AppMode::default() },
     });
-    let mut inputs = vec![SelInput::new("Bodies", BODIES, true)];
+    let mut inputs = vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)];
     // The design's only body is the one to export (#13098); with more, nothing says which.
     let only = body_picks(app, false);
     if app.preferences.export_selects_only_body
@@ -423,9 +442,18 @@ pub fn tick_wait(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Open the dialog with `format` (`stl`, `3mf` or `3mf-tagged`) chosen, whatever was used last:
-/// File › Export STL… and Export 3MF…. The user can still change it in the dialog.
+/// File › Export STL… and Export 3MF…. The user can still change it in the dialog. With File ›
+/// Export › Visible bodies only ticked, Bodies starts with the bodies the view shows (#26619).
 pub fn start_with_format(app: &mut SolveApp, format: &str) {
     app.start("file.save_mesh");
+    if app.preferences.export_visible_only {
+        let visible = body_picks(app, true);
+        if let Some(dialog) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::SaveMesh(_)))
+            && let Some(input) = dialog.inputs.first_mut()
+        {
+            input.items = visible;
+        }
+    }
     // A format the organization set stays: Export STL… opens the dialog with it.
     if !app.policy.locks("save_mesh_format")
         && let Some(index) = FORMATS.iter().position(|f| f.1 == format)
@@ -476,7 +504,11 @@ pub(crate) fn body_picks(app: &SolveApp, visible: bool) -> Vec<Sel> {
 /// sent. A face picked into it becomes the print face of its body, in place of the one it had; a
 /// face taken out of it clears its body's. When the bodies change, it shows their print faces.
 fn sync_print_face(app: &mut SolveApp, k: &mut SaveMesh, inputs: &mut [SelInput]) {
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let Some(input) = inputs.get_mut(1) else { return };
     match k.shown.take() {
         Some((shown_bodies, shown)) if shown_bodies == bodies && shown != input.items => {
@@ -537,7 +569,11 @@ fn preselect_format(k: &mut SaveMesh, entries: &[Entry], remembered: &BTreeMap<S
         return;
     }
     let target = entries.iter().find(|e| e.key == k.slicer).map(|e| e.slicer.target());
-    let last = remembered.get(&k.slicer).map(String::as_str);
+    // Else the one remembered under its desktop entry's id from before SolidCraft knew it.
+    let last = remembered
+        .get(&k.slicer)
+        .or_else(|| target.filter(|t| !t.id.is_empty()).and_then(|t| remembered.get(&slicers::desktop_id(t.name))))
+        .map(String::as_str);
     k.send_format = first_format(last, target.map_or("3mf", |t| t.default_format), &offered_formats(target));
 }
 
@@ -664,6 +700,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         // Greyed out and noted; a pick in a locked row changes nothing.
         let (format_locked, quality_locked) = (app.policy.locks("save_mesh_format"), app.policy.locks("save_mesh_quality"));
         let (mut format, mut quality) = (k.format, k.quality);
+        let flat_labels = FLAT_FACES.map(|f| f.0);
         host.show([
             Field::accessory(
                 "format_policy",
@@ -679,6 +716,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
                     children: vec![Field::choice("sm_quality", "Quality", &mut quality, &QUALITIES.map(|q| q.0))],
                 },
             ),
+            Field::choice("sm_flat_faces", "ui.save_mesh.flat_faces", &mut k.flat_faces, &flat_labels).with_help(tr!("ui.save_mesh.flat_faces_tip")),
         ]);
         if !format_locked {
             k.format = format;
@@ -697,6 +735,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
     slicer_combo(app, host, k, locked);
     if k.slicer != EASYPRINT {
         send_format_row(app, host, k);
+        // A placed component's bodies go as one object, where they are to each other (#27495);
+        // this sends each as its own, for a slicer to arrange apart (#35939). Only a 3MF has objects.
+        if k.send_format.is_empty() || k.send_format.starts_with("3mf") {
+            host.show([Field::toggle("separate", tr!("ui.send_separate_objects"), &mut k.separate).with_help(tr!("ui.send_separate_objects_help"))]);
+        }
     }
     // A browser has no folder dialog, and EasyPrint keeps no file.
     if k.slicer != EASYPRINT && app.services.pick_folder.is_some() {
@@ -823,13 +866,31 @@ fn add_custom(app: &mut SolveApp, path: &str) -> Result<(), String> {
 /// What the Save (or Send) button asks `file.save_mesh` or `file.send_to_slicer` to do; Save is
 /// without the file name.
 pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::selection::items(inputs, 0).body_names();
+    commands_for_names(k, names)
+}
+
+/// [`commands`] resolving any upstream feature picks in `inputs[0]` against the active design.
+pub fn commands_in(app: &SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
+    commands_for_names(k, names)
+}
+
+fn commands_for_names(k: &SaveMesh, names: Vec<String>) -> Result<Vec<(String, Value)>, String> {
     let format = FORMATS.get(k.format).map_or("stl", |f| f.1);
     let mut p = json!({ "format": format });
     // Standard is the command's own default, so it is left out. Sending has no quality row.
     if let Some((_, quality)) = QUALITIES.get(k.quality).filter(|_| k.quality > 0 && !k.open) {
         p["quality"] = json!(quality);
     }
-    let names = crate::selection::items(inputs, 0).body_names();
+    // Shaped is the command's own default too.
+    if let Some((_, flat)) = FLAT_FACES.get(k.flat_faces).filter(|_| k.flat_faces > 0 && !k.open) {
+        p["flat_faces"] = json!(flat);
+    }
     // A copy of the design file takes the whole design, so it needs no bodies.
     let design_copy = k.app.on && k.app.format == "sc";
     if names.is_empty() && !design_copy {
@@ -872,6 +933,9 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         }
         p["format"] = json!(if k.send_format.is_empty() { "3mf" } else { k.send_format.as_str() });
         p["slicer"] = json!(k.slicer);
+        if k.separate && (k.send_format.is_empty() || k.send_format.starts_with("3mf")) {
+            p["objects"] = json!("body");
+        }
         if k.copy {
             if k.copy_folder.trim().is_empty() {
                 return Err(tr!("ui.send_copy_no_folder").into());
@@ -888,7 +952,8 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
 
 /// Save and Send need at least one body.
 pub fn ready(inputs: &[SelInput]) -> bool {
-    !crate::selection::items(inputs, 0).body_names().is_empty()
+    let items = crate::selection::items(inputs, 0);
+    !items.body_names().is_empty() || !crate::dialogs::sel_feature_ids(items).is_empty()
 }
 
 /// [`ready`] for the dialog as it is: a copy of the design file sent to an app needs no body.
@@ -915,49 +980,73 @@ pub fn button(k: &SaveMesh) -> &'static str {
     if k.open { "Send" } else { "Save" }
 }
 
+/// Remember a Send's choices for the next Send window, each through
+/// [`crate::prefs::remember_send_choice`] (the slicer through
+/// [`crate::prefs::remember_send_slicer`], which also marks one the person picked as their choice
+/// for a policy), so a Send while Preferences is open keeps them through its Cancel (#36109 review).
+pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
+    if k.app.on {
+        crate::prefs::remember_send_choice(app, |p| p.send_app.clone_from(&k.slicer));
+    } else {
+        if !app.policy.locks("send_slicer") {
+            crate::prefs::remember_send_slicer(app, &k.slicer);
+        }
+        // A format the organization set is not the user's pick, so it is not remembered as one.
+        if k.slicer != EASYPRINT
+            && !k.send_format.is_empty()
+            && policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries()).is_none()
+        {
+            crate::prefs::remember_send_choice(app, |p| {
+                p.send_formats.insert(k.slicer.clone(), k.send_format.clone());
+            });
+        }
+    }
+    if !k.app.on && k.slicer == EASYPRINT {
+        return;
+    }
+    // The folder is remembered for a saved design; turned off, it is forgotten.
+    if let Some(key) = app.session.path.clone() {
+        crate::prefs::remember_send_choice(app, |p| {
+            if k.copy {
+                p.slicer_copy_folders.insert(key.clone(), k.copy_folder.clone());
+            } else {
+                p.slicer_copy_folders.remove(&key);
+            }
+        });
+    }
+    if k.copy {
+        crate::prefs::remember_send_choice(app, |p| p.slicer_copy_overwrite = k.copy_overwrite);
+    }
+    if !k.app.on {
+        crate::prefs::remember_send_choice(app, |p| p.slicer_separate_objects = k.separate);
+    }
+}
+
 /// Save: ask for a file name and write the file. Send: write it to the slicer folder and start the
 /// slicer with it, with no file dialog.
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
-    let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
+    let (_, params) = commands_in(app, k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
-        if k.app.on {
-            app.preferences.send_app = k.slicer.clone();
-        } else {
-            if !app.policy.locks("send_slicer") {
-                app.preferences.send_slicer = k.slicer.clone();
-            }
-            // A format the organization set is not the user's pick, so it is not remembered as one.
-            if k.slicer != EASYPRINT
-                && !k.send_format.is_empty()
-                && policy_send_format(format_policy(app), &k.slicer, &app.slicer_menu.entries()).is_none()
-            {
-                app.preferences.send_formats.insert(k.slicer.clone(), k.send_format.clone());
-            }
-        }
+        // Before the send is tried: what was picked here is kept for the next Send window also
+        // when this send is refused (a slicer still starting) or fails, as it always was. It was
+        // picked in this window, so Cancel in Preferences, which undoes the edits made there,
+        // keeps it too.
+        remember_choices(app, k);
         if !k.app.on && k.slicer == EASYPRINT {
             crate::easyprint_ui::request(app, params);
+        } else if k.app.on {
+            send_to_app(app, params);
         } else {
-            // The folder is remembered for a saved design; turned off, it is forgotten.
-            if let Some(key) = app.session.path.clone() {
-                if k.copy {
-                    app.preferences.slicer_copy_folders.insert(key, k.copy_folder.clone());
-                } else {
-                    app.preferences.slicer_copy_folders.remove(&key);
-                }
-            }
-            if k.copy {
-                app.preferences.slicer_copy_overwrite = k.copy_overwrite;
-            }
-            if k.app.on {
-                send_to_app(app, params);
-            } else {
-                send_to_slicer(app, params);
-            }
+            send_to_slicer(app, params);
         }
         return Ok(());
     }
     let (format, ext) = FORMATS.get(k.format).map_or(("stl", "stl"), |f| (f.1, f.2));
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let default_name = crate::export_name::default_for_bodies(app, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {
@@ -966,6 +1055,7 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     if !app.policy.locks("save_mesh_quality") {
         app.preferences.save_mesh_quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1).into();
     }
+    app.preferences.save_mesh_flat_faces = FLAT_FACES.get(k.flat_faces).map_or("shaped", |f| f.1).into();
     // The file dialog answers later; the dialog closes meanwhile, as for every export.
     app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
         if let Some(path) = path {
@@ -997,12 +1087,18 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
     let say = |app: &mut SolveApp, line: String| {
         if skipped.is_empty() { app.set_localized_status(line, false) } else { app.set_localized_status_sticky(line) }
     };
+    // The slicer's own one-window setting is off, so it opens each file in a new window: name the
+    // setting (#22558), whichever way the file went.
+    let one_window = |line: String, s: &str| match result.get("one_window_setting").and_then(Value::as_str) {
+        Some(setting) => format!("{line}. {}", tr!("ui.slicer_one_window_off", slicer = s, setting = setting)),
+        None => line,
+    };
     match result.get("slicer_error").and_then(Value::as_str) {
         Some(e) => app.set_status(e.to_string(), true),
         None => match result.get("slicer").and_then(Value::as_str) {
             // A file kept in the user's folder: say where, and skip the hint about the slicer's own folder.
             Some(s) if result.get("copy").and_then(Value::as_bool) == Some(true) => {
-                let line = tr!("ui.sent_to_slicer_saved", slicer = s, path = path);
+                let line = one_window(tr!("ui.sent_to_slicer_saved", slicer = s, path = path), s);
                 app.set_localized_status(line, false);
             }
             Some(s) => {
@@ -1020,7 +1116,7 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
                 if result.get("stl_fallback").and_then(Value::as_bool) == Some(true) {
                     line = format!("{line}. {}", tr!("ui.slicer_stl_fallback"));
                 }
-                say(app, line);
+                say(app, one_window(line, s));
             }
             None => {
                 let saved = tr!("ui.saved_to", path = path);
@@ -1073,9 +1169,7 @@ fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
         let tip = tr!("ui.send_app_remove_tip", app = &t.name);
         host.show([Field::action("sm_app_remove", tr!("ui.send_app_remove"), true, &mut remove).with_help(&tip)]);
         if remove {
-            app.preferences.app_targets.retain(|a| a.id != t.id);
-            k.slicer = app.preferences.app_targets.first().map(|a| a.id.clone()).unwrap_or_default();
-            preselect_app_format(app, k);
+            remove_app(app, k, &t.id);
         }
     }
     let Some(t) = chosen.filter(|t| app.preferences.app_targets.iter().any(|a| a.id == t.id)) else { return };
@@ -1213,8 +1307,17 @@ fn add_app(app: &mut SolveApp, k: &mut SaveMesh, form: &AddApp) -> Result<(), St
     target.check().map_err(|why| refused(&why))?;
     k.slicer = target.id.clone();
     k.app.format = target.default_format.clone();
-    app.preferences.app_targets.insert(0, target);
+    // The list is edited in this window alone, so Cancel in an open Preferences keeps the app.
+    crate::prefs::remember_send_choice(app, |p| p.app_targets.insert(0, target.clone()));
     Ok(())
+}
+
+/// Take the app `id` off the list, in what Cancel in an open Preferences puts back too, and
+/// choose the first one left.
+fn remove_app(app: &mut SolveApp, k: &mut SaveMesh, id: &str) {
+    crate::prefs::remember_send_choice(app, |p| p.app_targets.retain(|a| a.id != id));
+    k.slicer = app.preferences.app_targets.first().map(|a| a.id.clone()).unwrap_or_default();
+    preselect_app_format(app, k);
 }
 
 /// Run `file.send_to_app` and report what happened. The program is not waited for here, so the
@@ -1323,6 +1426,37 @@ mod tests {
         params["path"] = json!(direct);
         h.app.session.execute("file.save_mesh", &params).unwrap();
         assert_eq!(bytes, std::fs::read(direct).unwrap());
+    }
+
+    /// Flat faces: Compact saves each flat face from its outline alone, so a 2 × 3 × 4 box is its 12
+    /// triangles; Shaped, the default, meshes the faces into more. A solid converted from a mesh is
+    /// all flat faces, and Shaped saved one of 93,924 triangles as 931,224. The choice is kept for
+    /// the next Save As Mesh, and sending to a slicer has no such row.
+    #[test]
+    fn compact_flat_faces_save_a_box_as_twelve_triangles_and_are_remembered() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"body_name":"Base"})).unwrap();
+        let Some((Kind::SaveMesh(mut k), inputs)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert_eq!(k.flat_faces, 0, "Shaped is the default");
+        let facets = |h: &mut crate::scenario::Harness, k: &SaveMesh, name: &str| {
+            let (_, mut params) = commands(k, &inputs).unwrap().remove(0);
+            let out = h.dir.join(name);
+            params["path"] = json!(out);
+            h.app.session.execute("file.save_mesh", &params).unwrap();
+            let bytes = std::fs::read(out).unwrap();
+            (params.get("flat_faces").cloned(), u32::from_le_bytes(bytes[80..84].try_into().unwrap()))
+        };
+        let (asked, shaped) = facets(&mut h, &k, "shaped.stl");
+        assert_eq!(asked, None, "Shaped is the command's own default, so it is left out");
+        assert!(shaped > 12, "{shaped} triangles");
+        k.flat_faces = 1;
+        assert_eq!(facets(&mut h, &k, "compact.stl"), (Some(json!("compact")), 12));
+        let (_, sent) = commands(&SaveMesh { open: true, slicer: "prusa".into(), ..k.clone() }, &inputs).unwrap().remove(0);
+        assert_eq!(sent.get("flat_faces"), None, "sending has no flat faces row");
+        run(&mut h.app, &k, &inputs).unwrap();
+        assert_eq!(h.app.preferences.save_mesh_flat_faces, "compact");
+        let Some((Kind::SaveMesh(again), _)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert_eq!(again.flat_faces, 1);
     }
 
     #[test]
@@ -1695,7 +1829,17 @@ mod tests {
         // And after an upgrade, the id is the same and is found.
         assert_eq!(menu(vec![prusa("prusa#appimage-1f")]).key_for("prusa#appimage-1f").as_deref(), Some("prusa#appimage-1f"));
         // A different slicer is never picked for it.
-        assert_eq!(menu(vec![orca]).key_for("prusa#x"), None);
+        assert_eq!(menu(vec![orca.clone()]).key_for("prusa#x"), None);
+        // Remembered by its desktop entry's id before SolidCraft knew it: that slicer now.
+        let snapmaker = slicers::Slicer {
+            id: "snapmaker".into(),
+            name: "Snapmaker Orca".into(),
+            command: vec!["snapmaker-orca".into()],
+            icon: None,
+            prusa_major: None,
+        };
+        assert_eq!(menu(vec![orca.clone(), snapmaker]).key_for("desktop-snapmakerorca").as_deref(), Some("snapmaker"));
+        assert_eq!(menu(vec![orca]).key_for("desktop-snapmakerorca"), None);
     }
 
     /// A program added by hand beside found installs that detection labelled (Linux and Windows
@@ -1843,11 +1987,265 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The Send window's values as `file.send_to_slicer` opens them on a box, the window closed again.
+    fn send_window(h: &mut crate::scenario::Harness) -> SaveMesh {
+        h.app.home.open = false;
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
+        h.app.run("solid.box", serde_json::json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.start("file.send_to_slicer");
+        h.frames(3);
+        let Some(crate::dialogs::Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no Send window") };
+        h.app.dialog = None;
+        k
+    }
+
+    /// Confirms the Send window `k` for a body the design does not have: [`run`] stores the
+    /// choices, as for every send, and the command then refuses, so no program is started.
+    fn confirm_send(app: &mut SolveApp, k: &SaveMesh) {
+        let mut input = SelInput::new("Bodies", BODIES, true);
+        input.items = vec![Sel::Body { name: "No such body".into() }];
+        run(app, k, std::slice::from_ref(&input)).unwrap();
+        assert!(app.status.as_ref().is_some_and(|s| s.2), "nothing was sent: {:?}", app.status);
+    }
+
+    /// A Send that completes while Preferences is open stores what it remembers (the slicer, its
+    /// format, the design's copy folder, overwrite and separate objects) in what Cancel puts back
+    /// too: a save while the dialog is open writes the Send's choices, Cancel keeps them, and an
+    /// edit made in Preferences and never applied is still reverted. Before #36109's review Cancel
+    /// put back the values the dialog opened with, so the next Send window lost the Send's choices.
+    #[test]
+    fn cancel_keeps_what_a_send_stored_and_reverts_what_was_never_applied() {
+        use serde_json::json;
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        h.app.session.path = Some("D/part.scd".into());
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        k.app.on = false;
+        k.slicer = "orca".into();
+        k.send_format = "3mf".into();
+        k.copy = true;
+        k.copy_folder = "D/prints".into();
+        k.copy_overwrite = true;
+        k.separate = true;
+        confirm_send(&mut h.app, &k);
+        let edit = h.call("ui.prefs", json!({"send_slicer": "prusa"}));
+        assert_eq!(h.app.preferences.send_slicer, "prusa", "an edit in Preferences, not applied: {edit}");
+        let held = crate::prefs::held_overlay(&h.app).expect("Preferences is open");
+        let saved = &held["preferences"];
+        assert_eq!(
+            [&saved["send_slicer"], &saved["send_formats"]["orca"], &saved["slicer_copy_folders"]["D/part.scd"]],
+            [&json!("orca"), &json!("3mf"), &json!("D/prints")],
+            "a save while it is open writes the Send's choices, not the unapplied edit"
+        );
+        assert_eq!([&saved["slicer_copy_overwrite"], &saved["slicer_separate_objects"]], [&json!(true), &json!(true)]);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open && h.app.prefs_window.shell.snapshot().is_none(), "Cancel closed Preferences");
+        let p = &h.app.preferences;
+        assert_eq!(p.send_slicer, "orca", "Cancel reverts the unapplied edit to the Send's slicer");
+        assert_eq!(p.send_formats.get("orca").map(String::as_str), Some("3mf"));
+        assert_eq!(p.slicer_copy_folders.get("D/part.scd").map(String::as_str), Some("D/prints"));
+        assert!(p.slicer_copy_overwrite && p.slicer_separate_objects, "Cancel keeps overwrite and separate objects");
+    }
+
+    /// #36109 review: the list of apps is edited in the Send to App window alone, so an app added or
+    /// removed there while Preferences is open stays added or removed through its Cancel, a save
+    /// while it is open writes it, and Apply stays off. Before, Cancel put back the list that
+    /// Preferences opened with: an added app was lost with everything filled in for it, the app a
+    /// Send had remembered was no longer in the list, and a removed app came back.
+    #[test]
+    fn cancel_in_preferences_keeps_an_app_added_or_removed_in_send_to_app() {
+        use serde_json::json;
+        crate::i18n::install();
+        let ids = |app: &SolveApp| app.preferences.app_targets.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let apply = |h: &mut crate::scenario::Harness| h.call("ui.prefs", json!({}))["result"]["apply_enabled"].clone();
+        let program = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let form = |name: &str| AddApp { program: program.clone(), name: name.into(), ..AddApp::default() };
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        k.app = AppMode { on: true, format: "3mf".into(), adding: None };
+        add_app(&mut h.app, &mut k, &form("Old")).unwrap();
+
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        add_app(&mut h.app, &mut k, &form("New")).unwrap();
+        confirm_send(&mut h.app, &k);
+        let added = apply(&mut h);
+        let held = crate::prefs::held_overlay(&h.app).expect("Preferences is open");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open && h.app.prefs_window.shell.snapshot().is_none(), "Cancel closed Preferences");
+        assert_eq!(ids(&h.app), ["new", "old"], "Cancel keeps the app added in Send to App");
+        assert_eq!(h.app.preferences.send_app, "new", "and the app remembered is in the list");
+        assert_eq!(held["preferences"]["app_targets"][0]["id"], json!("new"), "a save while Preferences is open writes it");
+        assert_eq!(added, json!(false), "it is no Preferences edit, so Apply stays off");
+
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        remove_app(&mut h.app, &mut k, "new");
+        assert_eq!(k.slicer, "old", "the first app left is chosen");
+        let removed = apply(&mut h);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(ids(&h.app), ["old"], "Cancel does not bring a removed app back");
+        assert_eq!(removed, json!(false));
+    }
+
+    /// With a recommended slicer the person never changed, the saved settings leave the slicer out.
+    /// A Send to another slicer while Preferences is open is the person's own choice: the save
+    /// while the dialog is open, and the one after its Cancel, both keep it. Before #36109's review
+    /// the policy save compared the dialog's opening values with the recommendation and dropped the
+    /// Send's slicer, so the next start went back to the recommended one.
+    #[test]
+    fn a_send_while_preferences_is_open_keeps_its_slicer_over_the_recommended_one() {
+        use serde_json::json;
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        h.app.policy = crate::policy::Policy::from_json(r#"{"Recommended":{"Slicer":"prusa"}}"#);
+        crate::policy::enforce(&mut h.app);
+        assert_eq!(h.app.preferences.send_slicer, "prusa", "the recommendation is in force");
+        let saved =
+            |app: &SolveApp| serde_json::from_str::<serde_json::Value>(&app.prefs()).unwrap_or_default()["preferences"]["send_slicer"].clone();
+        assert_eq!(saved(&h.app), serde_json::Value::Null, "the untouched recommendation is not saved");
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        k.app.on = false;
+        k.slicer = "orca".into();
+        confirm_send(&mut h.app, &k);
+        assert_eq!(saved(&h.app), json!("orca"), "a save while Preferences is open keeps the Send's slicer");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open && h.app.prefs_window.shell.snapshot().is_none(), "Cancel closed Preferences");
+        assert_eq!(h.app.preferences.send_slicer, "orca");
+        assert_eq!(saved(&h.app), json!("orca"), "and so does the save after Cancel");
+    }
+
+    /// #36109 review: another slicer than the recommended one is the person's choice in the policy's
+    /// bookkeeping, live and in what Preferences' Cancel puts back. With a recommended slicer
+    /// untouched and Preferences open, a Send to another slicer leaves Apply off. Before, the next
+    /// frame marked only the live slicer as chosen, which turned Apply on with nothing to apply.
+    /// Sent with Preferences closed it is saved, and so is the recommended one the person goes back
+    /// to after it: from then on no recommendation replaces their choice.
+    #[test]
+    fn a_send_marks_its_slicer_chosen_live_and_in_what_cancel_puts_back() {
+        use serde_json::json;
+        crate::i18n::install();
+        let saved =
+            |app: &SolveApp| serde_json::from_str::<serde_json::Value>(&app.prefs()).unwrap_or_default()["preferences"]["send_slicer"].clone();
+        let apply = |h: &mut crate::scenario::Harness| h.call("ui.prefs", json!({}))["result"]["apply_enabled"].clone();
+        let recommended = |h: &mut crate::scenario::Harness| {
+            h.app.policy = crate::policy::Policy::from_json(r#"{"Recommended":{"Slicer":"prusa"}}"#);
+            crate::policy::enforce(&mut h.app);
+            assert_eq!(h.app.preferences.send_slicer, "prusa", "the recommendation is in force");
+        };
+
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        recommended(&mut h);
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        assert_eq!(apply(&mut h), json!(false), "nothing to apply when Preferences opens");
+        k.app.on = false;
+        k.slicer = "orca".into();
+        confirm_send(&mut h.app, &k);
+        crate::policy::enforce(&mut h.app);
+        h.frames(1);
+        assert_eq!(h.app.preferences.send_slicer, "orca");
+        assert_eq!(apply(&mut h), json!(false), "the Send's slicer is no Preferences edit, so Apply stays off");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.send_slicer, "orca", "Cancel keeps the Send's slicer");
+
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        recommended(&mut h);
+        k.app.on = false;
+        for slicer in ["orca", "prusa"] {
+            k.slicer = slicer.into();
+            confirm_send(&mut h.app, &k);
+            crate::policy::enforce(&mut h.app);
+            assert_eq!(saved(&h.app), json!(slicer), "a slicer the person picked is saved as their choice");
+        }
+    }
+
+    /// Someone who never picked a slicer keeps following the organization's recommendation, however
+    /// often they send with it: the window opens with it filled in, so a Send with it is no choice.
+    /// With Preferences closed, and with it open and then cancelled, a Send to the untouched
+    /// recommended slicer stays out of the saved settings and leaves Apply off, and the next start
+    /// with another slicer recommended uses that one. Before (#36109 review) the first Send marked
+    /// the recommendation as the person's own and pinned it for good.
+    #[test]
+    fn a_send_with_the_untouched_recommended_slicer_is_no_choice_and_the_next_recommendation_applies() {
+        use serde_json::json;
+        crate::i18n::install();
+        for preferences_open in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let mut k = send_window(&mut h);
+            h.app.policy = crate::policy::Policy::from_json(r#"{"Recommended":{"Slicer":"prusa"}}"#);
+            crate::policy::enforce(&mut h.app);
+            if preferences_open {
+                h.call("ui.prefs", json!({"open": "Layout"}));
+                h.frames(2);
+            }
+            k.app.on = false;
+            k.slicer = "prusa".into();
+            for _ in 0..2 {
+                confirm_send(&mut h.app, &k);
+                crate::policy::enforce(&mut h.app);
+                h.frames(1);
+            }
+            if preferences_open {
+                let apply = h.call("ui.prefs", json!({}))["result"]["apply_enabled"].clone();
+                assert_eq!(apply, json!(false), "a Send is no Preferences edit, so Apply stays off");
+                h.call("ui.prefs", json!({"button": "cancel"}));
+            }
+            assert_eq!(h.app.preferences.send_slicer, "prusa", "Preferences open: {preferences_open}");
+            let file = h.app.prefs();
+            let saved: serde_json::Value = serde_json::from_str(&file).unwrap();
+            assert_eq!(
+                saved["preferences"].get("send_slicer"),
+                None,
+                "the recommendation is saved as a choice, Preferences open: {preferences_open}"
+            );
+            let mut next = crate::scenario::Harness::new();
+            next.app.policy = crate::policy::Policy::from_json(r#"{"Recommended":{"Slicer":"orca"}}"#);
+            next.app.load_prefs(&file);
+            assert_eq!(next.app.preferences.send_slicer, "orca", "the new recommendation applies, Preferences open: {preferences_open}");
+        }
+    }
+
+    /// #35939: "Each body as its own object" sends `objects: "body"` with a 3MF, and nothing with
+    /// a format that has no objects; off, the command is as before.
+    #[test]
+    fn each_body_as_its_own_object_sends_objects_body_with_a_3mf() {
+        let k = SaveMesh {
+            format: 1,
+            quality: 0,
+            open: true,
+            slicer: "bambu".into(),
+            send_format: "3mf".into(),
+            stale: false,
+            shown: None,
+            copy: false,
+            copy_folder: String::new(),
+            copy_overwrite: false,
+            separate: true,
+            app: AppMode::default(),
+            flat_faces: 0,
+        };
+        let mut input = SelInput::new("Bodies", BODIES, true);
+        input.items = vec![Sel::Body { name: "Housing".into() }, Sel::Body { name: "Lid".into() }];
+        let send = |k: &SaveMesh| commands(k, std::slice::from_ref(&input)).unwrap().remove(0).1;
+        assert_eq!(send(&k)["objects"], "body");
+        assert_eq!(send(&SaveMesh { send_format: String::new(), ..k.clone() })["objects"], "body");
+        assert!(send(&SaveMesh { send_format: "stl".into(), ..k.clone() }).get("objects").is_none());
+        assert!(send(&SaveMesh { separate: false, ..k.clone() }).get("objects").is_none());
+    }
+
     #[test]
     fn send_to_slicer_asks_for_bodies_and_a_slicer_and_uses_chosen_format() {
         let k = SaveMesh {
             format: 1,
             quality: 0,
+            flat_faces: 0,
             open: true,
             slicer: "prusa".into(),
             send_format: "3mf".into(),
@@ -1856,6 +2254,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
@@ -1897,6 +2296,7 @@ mod tests {
         SaveMesh {
             format: 1,
             quality: 0,
+            flat_faces: 0,
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),
@@ -1905,6 +2305,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         }
     }
@@ -1930,6 +2331,7 @@ mod tests {
     /// no longer takes is not used, and EasyPrint keeps 3MF.
     #[test]
     fn preselect_format_takes_the_format_each_slicer_was_last_sent() {
+        let snapmaker_entries = entries(&["snapmaker"]);
         let entries = entries(&["orca", "bambu", "cura"]);
         let remembered: BTreeMap<String, String> =
             [("orca", "step"), ("cura", "step"), (EASYPRINT, "stl")].map(|(a, b)| (a.to_string(), b.to_string())).into();
@@ -1945,6 +2347,11 @@ mod tests {
         k.slicer = EASYPRINT.into();
         preselect_format(&mut k, &entries, &remembered);
         assert_eq!(k.send_format, "3mf");
+        // Sent to while it was a desktop entry SolidCraft did not know: that format still.
+        let remembered: BTreeMap<String, String> = [("desktop-snapmakerorca".to_string(), "stl".to_string())].into();
+        let mut k = sending("snapmaker");
+        preselect_format(&mut k, &snapmaker_entries, &remembered);
+        assert_eq!(k.send_format, "stl");
     }
 
     /// An organization's MeshExportFormat is the format sent to each slicer that takes it, over the
@@ -1968,7 +2375,7 @@ mod tests {
             let e = entries(&[id]);
             offered_formats(e.first().map(|e| e.slicer.target())).into_iter().map(|f| f.1).collect::<Vec<_>>()
         };
-        for id in ["orca", "bambu", "prusa", "superslicer", "qidi"] {
+        for id in ["orca", "bambu", "prusa", "superslicer", "qidi", "snapmaker"] {
             assert_eq!(names(id), ["stl", "3mf", "3mf-tagged", "step"], "{id}");
         }
         assert_eq!(names("cura"), ["stl", "3mf", "3mf-tagged"]);
@@ -1993,6 +2400,7 @@ mod tests {
         let k = SaveMesh {
             format: 0,
             quality: 2,
+            flat_faces: 0,
             open: true,
             slicer: "prusa".into(),
             send_format: String::new(),
@@ -2001,6 +2409,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         };
         let (_, sent) = commands(&k, std::slice::from_ref(&input)).unwrap().remove(0);
@@ -2028,6 +2437,7 @@ mod tests {
         let stl = SaveMesh {
             format: 0,
             quality: 0,
+            flat_faces: 0,
             open: false,
             slicer: String::new(),
             send_format: String::new(),
@@ -2036,6 +2446,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         };
         let offer = |h: &mut crate::scenario::Harness| {
@@ -2212,6 +2623,7 @@ mod tests {
             &SaveMesh {
                 format: 0,
                 quality: 0,
+                flat_faces: 0,
                 open: false,
                 slicer: String::new(),
                 send_format: String::new(),
@@ -2220,6 +2632,7 @@ mod tests {
                 copy: false,
                 copy_folder: String::new(),
                 copy_overwrite: false,
+                separate: false,
                 app: AppMode::default(),
             },
             &h.app.dialog.as_ref().unwrap().inputs,
@@ -2265,6 +2678,26 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|s| !s.2) && h.app.status_sticky_at != h.app.status.as_ref().map(|s| s.1));
     }
 
+    /// #22558: a send to a slicer whose own one-window setting is off names that setting in the
+    /// status line, also when the file was kept in the user's folder, so the next part can go to
+    /// the open window; a send without it says only where the file went.
+    #[test]
+    fn a_send_to_a_new_slicer_window_names_the_slicers_own_setting() {
+        let mut h = crate::scenario::Harness::new();
+        let sent = json!({"path": "/tmp/out.3mf", "slicer": "OrcaSlicer", "one_window_setting": "Allow only one OrcaSlicer instance"});
+        report(&mut h.app, &sent);
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.starts_with("Sent to OrcaSlicer. "), "{status}");
+        assert!(status.contains("new OrcaSlicer window") && status.contains("\u{201c}Allow only one OrcaSlicer instance\u{201d}"), "{status}");
+        let kept = json!({"path": "/kept/out.3mf", "slicer": "OrcaSlicer", "copy": true, "one_window_setting": "Allow only one OrcaSlicer instance"});
+        report(&mut h.app, &kept);
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("/kept/out.3mf") && status.contains("\u{201c}Allow only one OrcaSlicer instance\u{201d}"), "{status}");
+        report(&mut h.app, &json!({"path": "/tmp/out.3mf", "slicer": "OrcaSlicer"}));
+        let plain = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(plain, "Sent to OrcaSlicer", "nothing more when the slicer took it into the open window");
+    }
+
     /// The toast of a skipped body is still up after the usual time, and goes when it is dismissed.
     #[test]
     fn the_skipped_body_toast_stays_until_dismissed() {
@@ -2283,6 +2716,7 @@ mod tests {
         SaveMesh {
             format: 0,
             quality: 0,
+            flat_faces: 0,
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),
@@ -2291,6 +2725,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode { on: true, format: format.into(), adding: None },
         }
     }

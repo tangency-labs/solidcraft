@@ -90,14 +90,17 @@ fn align_schema(_: &mut SchemaGenerator) -> Schema {
 pub enum AnchorParam {
     /// A sheet, by id or name.
     Sheet(#[serde(deserialize_with = "sheet_ref")] String),
+    /// A view id or unambiguous label in the open drawing; ids take priority.
     View(ViewIdParam),
     /// An edge of the view's model: its leader ends on the edge's middle.
     Edge {
+        /// A view id or unambiguous label in the open drawing; ids take priority.
         view: ViewIdParam,
         edge: EdgeParam,
     },
     /// A corner or a centre of the view's model: its leader ends there.
     Corner {
+        /// A view id or unambiguous label in the open drawing; ids take priority.
         view: ViewIdParam,
         corner: CornerParam,
     },

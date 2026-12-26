@@ -29,7 +29,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::USE_DEFAULT;
 use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{det, Point3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -39,6 +39,8 @@ use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use crate::nurbs::srf_tool::p3::join;
 use crate::primitive::api_curve_ops::make_curves_compatible;
+use crate::surface::cylinder_circle::Cylinder;
+use crate::surface::relief_field::CylinderPatch;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
 use crate::surface::surface::SurfaceKind;
@@ -265,6 +267,184 @@ pub fn first_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<BoxSide>
         return Ok(None);
     };
     side_of_use(k, b, f, eu)
+}
+
+/// Splits edges of the newly built single-face sheet `r` (face `nf`) at every interior split
+/// vertex of the original face `f` of `b` that lay on an ungrown box side (any vertex of `f`
+/// other than the endpoints of `picked` where two distinct non-`picked` edges of `f` met along
+/// the same ungrown edge of `r`).
+///
+/// Rebuilding an extended face with [`sheet_on`] produces one unsplit edge per uncollapsed box
+/// side, which would otherwise drop vertices that split an opposite rim or seam (for example, an
+/// imported STEP full-turn cylinder whose seam split the opposite rim, or a face meeting multiple
+/// neighbours along an ungrown edge). Splitting the matching ungrown edge of `r` at each such
+/// vertex preserves the boundary topology needed to sew `r` back into a multi-face surface body.
+///
+/// Returns `(new_edge, original_edge)` pairs for the split pieces so callers can carry edge
+/// attributes from each original edge onto its matching piece.
+///
+/// # Errors
+///
+/// Those of the topology/geometry queries and [`crate::topology::brep::p9::make_vertex_split_edge`].
+pub fn preserve_side_splits(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: crate::topology::EdgeId,
+    r: &mut Brep,
+    nf: FaceId,
+    grown_side: BoxSide,
+) -> Result<Vec<(crate::topology::EdgeId, crate::topology::EdgeId)>> {
+    use crate::query::edge::closest_point;
+    use crate::topology::brep::p3::with_kernel_callbacks;
+    use crate::topology::brep::p9::make_vertex_split_edge;
+    use crate::topology::face::p4 as fp4;
+    use crate::topology::{edge, vertex, EdgeId, VertexId};
+    use std::collections::BTreeMap;
+
+    let (ps, pe) = edge::start_end_vertices(b, picked)?;
+    let mut old_edges: Vec<(EdgeId, Point3)> = Vec::new();
+    let mut vertex_edges: BTreeMap<VertexId, Vec<(EdgeId, Point3)>> = BTreeMap::new();
+    for e in fp4::edges(b, f, None, false, None)? {
+        if e == picked {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let ivl = edge::interval(b, e)?;
+        let mid = curve.evaluate_point(k, ivl.mid())?;
+        old_edges.push((e, mid));
+        let (sv, ev) = edge::start_end_vertices(b, e)?;
+        for v in [sv, ev].into_iter().flatten() {
+            if Some(v) == ps || Some(v) == pe {
+                continue;
+            }
+            let list = vertex_edges.entry(v).or_default();
+            if !list.iter().any(|&(existing, _)| existing == e) {
+                list.push((e, mid));
+            }
+        }
+    }
+    if !vertex_edges.values().any(|list| list.len() >= 2) {
+        return Ok(Vec::new());
+    }
+
+    let (_, uses) = outer_loop_uses(r, nf)?;
+    let mut ungrown: Vec<EdgeId> = Vec::new();
+    for eu in uses {
+        if side_of_use(k, r, nf, eu)? == Some(grown_side) {
+            continue;
+        }
+        if let Some(ne) = eu1::edge(r, eu)? {
+            if !ungrown.contains(&ne) {
+                ungrown.push(ne);
+            }
+        }
+    }
+    if ungrown.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let on = 10.0 * b.tolerance().max(r.tolerance()).max(1e-9);
+    let mut cuts: Vec<(EdgeId, Point3)> = Vec::new();
+    for (v, incident) in &vertex_edges {
+        if incident.len() < 2 {
+            continue;
+        }
+        let p = vertex::point(b, *v)?;
+        for &ne in &ungrown {
+            let mut on_ne = 0usize;
+            for &(_, mid) in incident {
+                if closest_point(k, r, ne, mid)?.is_some_and(|c| c.distance <= on) {
+                    on_ne += 1;
+                }
+            }
+            if on_ne >= 2 && closest_point(k, r, ne, p)?.is_some_and(|c| c.distance <= on) {
+                cuts.push((ne, p));
+                break;
+            }
+        }
+    }
+    if cuts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut pieces: BTreeMap<EdgeId, Vec<EdgeId>> = BTreeMap::new();
+    let mut split_origins: BTreeSet<EdgeId> = BTreeSet::new();
+    let editing = r.editing_enabled();
+    r.set_editing_enabled(true);
+    let split_res = (|| -> Result<()> {
+        for &(ne, p) in &cuts {
+            let candidates = pieces.entry(ne).or_insert_with(|| vec![ne]).clone();
+            let mut best: Option<(EdgeId, f64, f64)> = None;
+            for x in candidates {
+                let Some(c) = closest_point(k, r, x, p)? else {
+                    continue;
+                };
+                let tol = r.edge(x)?.tolerance.max(r.tolerance()).max(on);
+                if c.distance <= tol && best.is_none_or(|(_, _, d)| c.distance < d) {
+                    best = Some((x, c.parameter, c.distance));
+                }
+            }
+            let Some((x, t, _)) = best else {
+                continue;
+            };
+            let out = with_kernel_callbacks(k, r, |k, b, env| {
+                make_vertex_split_edge(k, b, x, t, env, &|e, _| {
+                    loopuse::notify_ref(EntityRef::Edge(e))
+                })
+            })?;
+            r.refresh_cached_topology();
+            if let (true, Some(two)) = (out.split, out.edges) {
+                if let Some(list) = pieces.get_mut(&ne) {
+                    for n in two {
+                        if !list.contains(&n) {
+                            list.push(n);
+                        }
+                    }
+                }
+                split_origins.insert(ne);
+            }
+        }
+        Ok(())
+    })();
+    r.set_editing_enabled(editing);
+    split_res?;
+
+    if split_origins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let current_edges: BTreeSet<EdgeId> =
+        fp4::edges(r, nf, None, false, None)?.into_iter().collect();
+    let mut mapped = Vec::new();
+    for ne in split_origins {
+        let Some(list) = pieces.get(&ne) else {
+            continue;
+        };
+        for &pe in list {
+            if !current_edges.contains(&pe) {
+                continue;
+            }
+            let Some(curve) = edge::curve(r, pe)? else {
+                continue;
+            };
+            let ivl = edge::interval(r, pe)?;
+            let mid = curve.evaluate_point(k, ivl.mid())?;
+            let mut best_old: Option<(f64, EdgeId)> = None;
+            for &(oe, _) in &old_edges {
+                if let Some(c) = closest_point(k, b, oe, mid)? {
+                    if c.distance <= on && best_old.is_none_or(|(d, _)| c.distance < d) {
+                        best_old = Some((c.distance, oe));
+                    }
+                }
+            }
+            if let Some((_, oe)) = best_old {
+                mapped.push((pe, oe));
+            }
+        }
+    }
+    Ok(mapped)
 }
 
 /// The face's upward use's first loop use and its edge uses, as it lists them.
@@ -607,6 +787,123 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
 /// read for a fold ([`face_spline_sheet`]).
 const CORNER_IN: f64 = 1e-4;
 
+/// The edges round the first loop of face `f` of `b` as its upward use runs it, each as a B-spline
+/// copy of its curve over its interval (`CreateTrimmedNURBSCurve`), end to end.
+fn loop_sides(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Vec<BSplineCurve>> {
+    let fu = fp2::upward_faceuse(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its upward use"))?;
+    let lu = eu1::faceuse_loopuses(b, fu, false, None)?
+        .first()
+        .copied()
+        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its loop"))?;
+    let mut sides = Vec::new();
+    for eu in loopuse::edgeuses(b, lu, None, None)? {
+        let e = eu1::edge(b, eu)?
+            .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "an edge use without its edge"))?;
+        let c = create_trimmed_nurbs_curve(k, b, e)?
+            .ok_or_else(|| not_rebuilt("an edge with no B-spline form"))?;
+        let CurveKind::BSpline(c) = c.into_kind() else {
+            return Err(not_rebuilt("an edge with no B-spline form"));
+        };
+        // as the loop runs
+        sides.push(if eu1::orientation(b, eu)? == OrientType::Same {
+            c
+        } else {
+            reversed(c)?
+        });
+    }
+    Ok(sides)
+}
+
+/// Face `f` of `b`, bounded by two circles and two rulings of the cylinder `on`, as its patch: the
+/// first parameter along the loop's first edge and the second along the next, as its upward use
+/// runs it, so the natural normal is the face's and the sheet of it that starts at v min lists its
+/// edges in the face's order (as [`face_spline_sheet`]'s does). `None` for a face with holes, of
+/// other than four edges, or not between two circles and two rulings within `b`'s tolerance.
+///
+/// # Errors
+///
+/// `Unsupported` for an edge with no B-spline form; those of the curves.
+pub fn cylinder_patch(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    on: &Cylinder,
+) -> Result<Option<CylinderPatch>> {
+    /// The points looked at along an edge: an arc between two of them is under half a turn.
+    const POINTS: u32 = 16;
+    if loops(b, f, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    let sides = loop_sides(k, b, f)?;
+    if sides.len() != 4 {
+        return Ok(None);
+    }
+    let tol = b.tolerance();
+    let mut round = Vec::new();
+    let mut along = Vec::new();
+    let mut corner = None;
+    for side in &sides {
+        let net = side
+            .gw_nurb()
+            .ok_or_else(|| not_rebuilt("an edge with no B-spline form"))?;
+        let (lo, hi) = net.param_bounds();
+        let mut points = Vec::new();
+        for i in 0..=POINTS {
+            let t = f64::from(i) / f64::from(POINTS);
+            points.push(net.eval(lo + (hi - lo) * t, Side::Left)?);
+        }
+        let (Some(&start), Some(&end)) = (points.first(), points.last()) else {
+            return Ok(None);
+        };
+        corner = corner.or(Some(start));
+        let height = on.height(start);
+        if points.iter().all(|&p| on.on_circle(p, height, tol)) {
+            let turn = |(&p, &q): (&Point3, &Point3)| {
+                let (x, y) = on.frame_at(p);
+                det::atan2(
+                    q.dot(y) - on.centre_at(q).dot(y),
+                    q.dot(x) - on.centre_at(q).dot(x),
+                )
+            };
+            along.push(None);
+            round.push(Some(
+                points
+                    .iter()
+                    .zip(points.iter().skip(1))
+                    .map(turn)
+                    .sum::<f64>(),
+            ));
+        } else if on.is_ruling(start, end, tol)
+            && points
+                .iter()
+                .all(|&p| on.on_circle(p, on.height(p), tol) && on.is_ruling(start, p, tol))
+        {
+            round.push(None);
+            along.push(Some(on.height(end) - height));
+        } else {
+            return Ok(None);
+        }
+    }
+    let (Some(corner), [r0, r1, r2, r3], [a0, a1, a2, a3]) =
+        (corner, round.as_slice(), along.as_slice())
+    else {
+        return Ok(None);
+    };
+    let (sweep, rise, round_first) = match ((r0, a1, r2, a3), (a0, r1, a2, r3)) {
+        ((Some(sweep), Some(rise), Some(_), Some(_)), _) => (*sweep, *rise, true),
+        (_, (Some(rise), Some(sweep), Some(_), Some(_))) => (*sweep, *rise, false),
+        _ => return Ok(None),
+    };
+    Ok(Some(CylinderPatch {
+        on: *on,
+        corner,
+        sweep,
+        rise,
+        round_first,
+    }))
+}
+
 /// Face `f` of `b`, when its surface is a plane, rebuilt as a one-face sheet on the bilinear
 /// Coons patch of its edges: a spline surface whose whole box is the face. The edges are taken
 /// round the face's one loop as its upward use runs it, each as a B-spline copy of its curve
@@ -636,28 +933,7 @@ pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<B
     if loops(b, f, false, None)?.len() != 1 {
         return Err(not_rebuilt("a planar face with holes"));
     }
-    let fu = fp2::upward_faceuse(b, f)?
-        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its upward use"))?;
-    let lu = eu1::faceuse_loopuses(b, fu, false, None)?
-        .first()
-        .copied()
-        .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "a face without its loop"))?;
-    let mut sides = Vec::new();
-    for eu in loopuse::edgeuses(b, lu, None, None)? {
-        let e = eu1::edge(b, eu)?
-            .ok_or_else(|| SolidError::invalid_input(OP_SPLINE, "an edge use without its edge"))?;
-        let c = create_trimmed_nurbs_curve(k, b, e)?
-            .ok_or_else(|| not_rebuilt("an edge with no B-spline form"))?;
-        let CurveKind::BSpline(c) = c.into_kind() else {
-            return Err(not_rebuilt("an edge with no B-spline form"));
-        };
-        // as the loop runs
-        sides.push(if eu1::orientation(b, eu)? == OrientType::Same {
-            c
-        } else {
-            reversed(c)?
-        });
-    }
+    let sides = loop_sides(k, b, f)?;
     if !(3..=4).contains(&sides.len()) {
         return Err(not_rebuilt(
             "a planar face of other than three or four edges",
@@ -1251,6 +1527,79 @@ mod tests {
         assert_eq!(mapped(&m, tiny_bottom), Some(bottom));
         assert_eq!(mapped(&m, tiny_top), Some(top));
         assert_eq!(mapped(&m, seam), None);
+    }
+
+    #[test]
+    fn preserve_side_splits_keeps_split_opposite_rim_on_full_turn_cylinder() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::surface::cone::Cone;
+        use crate::topology::brep::p3::with_kernel_callbacks;
+        use crate::topology::brep::p9::make_vertex_split_edge;
+
+        let mut k = Kernel::default();
+        let pl = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let cyl = Cone::create_canonical(&k, &pl, 5.0, 5.0, 10.0, false, false).unwrap();
+        let (mut orig, orig_f) = sheet_on(&mut k, Surface::from(cyl), 1e-6).unwrap();
+        assert_eq!(orig.edge_list().len(), 3);
+
+        // Split the top rim at (-5, 0, 10) (halfway round the closed circle) so orig has 4 edges.
+        let top_edge = edge_through(&k, &orig, [0.0, 5.0, 10.0]);
+        let hit =
+            crate::query::edge::closest_point(&k, &orig, top_edge, Point3::new(-5.0, 0.0, 10.0))
+                .unwrap()
+                .unwrap();
+        orig.set_editing_enabled(true);
+        let split = with_kernel_callbacks(&mut k, &mut orig, |k, b, env| {
+            make_vertex_split_edge(k, b, top_edge, hit.parameter, env, &|e, _| {
+                loopuse::notify_ref(EntityRef::Edge(e))
+            })
+        })
+        .unwrap();
+        assert!(split.split);
+        orig.refresh_cached_topology();
+        assert_eq!(orig.edge_list().len(), 4);
+
+        // Rebuild on an extended cylinder (z in [-1, 10]) via sheet_on (3 edges), then preserve splits.
+        let pl_ext = Axis2Placement::new(Point3::new(0.0, 0.0, -1.0), Vec3::X, Vec3::Y);
+        let cyl_ext = Cone::create_canonical(&k, &pl_ext, 5.0, 5.0, 11.0, false, false).unwrap();
+        let (mut grown, grown_f) = sheet_on(&mut k, Surface::from(cyl_ext), 1e-6).unwrap();
+        assert_eq!(grown.edge_list().len(), 3);
+
+        let bot_picked = edge_through(&k, &orig, [0.0, 5.0, 0.0]);
+        let mapped_splits = preserve_side_splits(
+            &mut k,
+            &orig,
+            orig_f,
+            bot_picked,
+            &mut grown,
+            grown_f,
+            BoxSide::VMin,
+        )
+        .unwrap();
+        assert_eq!(grown.edge_list().len(), 4);
+        assert_eq!(mapped_splits.len(), 2);
+
+        // Plain unsplit cylinder stays at 3 edges (no spurious split).
+        let cyl_plain = Cone::create_canonical(&k, &pl, 5.0, 5.0, 10.0, false, false).unwrap();
+        let (plain, plain_f) = sheet_on(&mut k, Surface::from(cyl_plain), 1e-6).unwrap();
+        let cyl_plain_ext =
+            Cone::create_canonical(&k, &pl_ext, 5.0, 5.0, 11.0, false, false).unwrap();
+        let (mut grown_plain, grown_plain_f) =
+            sheet_on(&mut k, Surface::from(cyl_plain_ext), 1e-6).unwrap();
+        let plain_bot = edge_through(&k, &plain, [0.0, 5.0, 0.0]);
+        let none = preserve_side_splits(
+            &mut k,
+            &plain,
+            plain_f,
+            plain_bot,
+            &mut grown_plain,
+            grown_plain_f,
+            BoxSide::VMin,
+        )
+        .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(grown_plain.edge_list().len(), 3);
     }
 
     /// solidcraft#13619: a least-squares fit of a smooth grid (`lst_sq_approx` of

@@ -1079,6 +1079,12 @@ pub struct SketchView {
     /// 3D sketch: drawing may leave the sketch plane.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub three_d: bool,
+    /// The sketch was started by 3D Sketch, with no plane chosen: its plane is only a frame, and a
+    /// 3D tool's click in empty space lands on the frame plane facing the view (#19426). A sketch
+    /// on a picked plane, with 3D turned on afterwards, keeps that plane for its clicks. Only the
+    /// app's tools read it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_plane_chosen: bool,
     /// The sketch's own colour, as red, green and blue (#18115). While the sketch is not being
     /// edited, its finished curves take it in the view and its icon is drawn in it; projected,
     /// lost, construction, centreline and locked curves keep their theme colours. None: the
@@ -1101,9 +1107,19 @@ impl PartialEq for SketchFrame {
 
 /// A sketch array shared by unchanged document and undo snapshots.
 /// Mutable access detaches the array, preserving independent sketch edits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(test), derive(Clone))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+/// Counted in this crate's tests: a copy of a sketch is two of these (its points and its curves).
+#[cfg(test)]
+impl<T: Clone> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        crate::tests::count_array_copy();
+        Self(self.0.clone())
+    }
+}
 
 impl<T: PartialEq> PartialEq<SharedVec<T>> for [T] {
     fn eq(&self, other: &SharedVec<T>) -> bool {
@@ -1212,6 +1228,10 @@ pub struct Sketch {
     /// joint deleted stays deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wires_joined: bool,
+    /// Translation of this sketch from its construction plane, in the sketch component's
+    /// coordinates. A paste can request this independently of the plane's captured placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_translation: Option<Vec3>,
     /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
     /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
     /// Not saved; set when the sketch's links are refreshed.
@@ -1247,6 +1267,7 @@ impl Sketch {
             wires,
             wire_constraints,
             wires_joined,
+            plane_translation: _, // Already included in the resolved frame.
             equations,
             counters: _,
             view: _,
@@ -1302,6 +1323,7 @@ impl Sketch {
             wires: Vec::new(),
             wire_constraints: Vec::new(),
             wires_joined: false,
+            plane_translation: None,
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
@@ -1462,7 +1484,13 @@ impl Sketch {
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
-        if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
+        if in_range(p) {
+            Ok(p)
+        } else if p.is_finite() {
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (+-{MAX_COORD} mm)", [p.x, p.y])))
+        } else {
+            Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
+        }
     }
 
     /// Add a free point (or reuse an existing one within `merge_tol` of `p` when `merge_tol > 0`).
@@ -2258,10 +2286,13 @@ impl Sketch {
     }
 
     /// Is point `i` held in place: fixed, projected (linked), fixed by a Fix constraint or a
-    /// point of a fixed curve, or held there by a pierce.
+    /// point of a fixed curve, or held there by a pierce. Text points carried by a closed sketch
+    /// group follow the group's frame instead of being locked.
     pub fn point_locked(&self, i: usize) -> bool {
-        self.points.get(i).is_some_and(|p| p.fixed || p.link.is_some())
-            || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
+        self.points.get(i).is_some_and(|p| match p.link.as_deref() {
+            Some(_) => !self.is_closed_group_text_point(i),
+            None => p.fixed,
+        }) || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
             || self.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
     }
@@ -2280,9 +2311,17 @@ impl Sketch {
     }
 
     /// [`Sketch::point_locked`] for every point at once: fixed, fixed by a constraint, a point of
-    /// a fixed curve, or linked.
+    /// a fixed curve, or linked (except text carried by a closed sketch group).
     pub fn fixed_points(&self) -> Vec<bool> {
-        let mut out: Vec<bool> = self.points.iter().map(|p| p.fixed || p.link.is_some()).collect();
+        let grouped_texts = self.closed_group_text_links();
+        let mut out: Vec<bool> = self
+            .points
+            .iter()
+            .map(|p| match p.link.as_deref() {
+                Some(l) => !grouped_texts.contains(l),
+                None => p.fixed,
+            })
+            .collect();
         let mut set = |i: usize| {
             if let Some(x) = out.get_mut(i) {
                 *x = true;
@@ -2578,10 +2617,11 @@ impl Sketch {
                 None => !locked.get(v).copied().unwrap_or(true),
                 Some(c) => {
                     open.as_ref().is_none_or(|inside| inside.get(c).copied().unwrap_or(false))
-                        && self
-                            .curves
-                            .get(c)
-                            .is_some_and(|x| matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) && x.link.is_none() && !x.fixed)
+                        && self.curves.get(c).is_some_and(|x| {
+                            matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. })
+                                && !x.fixed
+                                && (x.link.is_none() || self.is_closed_group_text_curve(c))
+                        })
                 }
             }
         };
@@ -2627,9 +2667,13 @@ impl Sketch {
         ((0..n).map(&mut coupled).collect(), (n..n + m).map(&mut coupled).collect())
     }
 
-    /// Is curve `c` held in place: fixed or projected (linked).
+    /// Is curve `c` held in place: fixed or projected (linked, except text carried by a closed
+    /// sketch group).
     pub fn curve_locked(&self, c: usize) -> bool {
-        self.curves.get(c).is_some_and(|c| c.fixed || c.link.is_some() || self.is_freeform_offset_output(&c.id))
+        self.curves.get(c).is_some_and(|cu| {
+            let locked = cu.fixed || (cu.link.is_some() && !self.is_closed_group_text_curve(c));
+            locked || self.is_freeform_offset_output(&cu.id)
+        })
     }
 
     /// Radius of a circle or arc.
@@ -2744,6 +2788,26 @@ impl Sketch {
             Some(segs) => segs,
             None => self.segs(ci),
         }
+    }
+
+    /// The unit direction from the corner point `point` into the corner that curves `sides` make
+    /// there: halfway between the ways the two leave the point, on their exact tangents. `None`
+    /// where they run straight on into each other, or where one does not end at the point.
+    pub fn corner_bisector(&self, point: usize, sides: (usize, usize)) -> Option<Vec2> {
+        let leaving = |ci: usize| {
+            let (a, b) = self.curves.get(ci)?.kind.ends()?;
+            let pieces = self.exact_pieces(ci);
+            if a == point {
+                Some(pieces.first()?.start_tangent())
+            } else if b == point {
+                Some(-pieces.last()?.end_tangent())
+            } else {
+                None
+            }
+        };
+        let way = leaving(sides.0)? + leaving(sides.1)?;
+        let [x, y, _] = (way.len() > 1e-6).then(|| cad_geom::vector::direction_between([0.0; 3], [way.x, way.y, 0.0])).flatten()?;
+        Some(Vec2::new(x, y))
     }
 
     /// Polyline of a free-form curve (ellipse, spline, conic); other curves: their segments'

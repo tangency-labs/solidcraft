@@ -32,6 +32,7 @@
 //!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]).
 //! - **Revisions**: one revision record for the whole drawing ([`RevisionRecord`]), its rows in the
 //!   order they were added, the newest last.
+//! - **Weld symbols** on its views, each pointing at a named edge or curved face outline ([`weld`]).
 //!
 //! The rules, which every later kind of record (views, annotations, tables) keeps too:
 //! - Every object has an id of [`crate::ids`]: random, so objects added side by side never take
@@ -60,7 +61,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
-use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
+use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
@@ -104,6 +105,7 @@ pub mod table;
 pub mod template;
 pub mod thread_lines;
 pub mod view;
+pub mod weld;
 
 pub use fill::{
     FillPaint, FillRegionStatus, MAX_FILL_REGION_PIECES, MAX_FILLED_SKETCHES, MAX_PATTERN_SNAPSHOTS, MAX_SKETCH_FILLS, PatternSnapshot,
@@ -123,7 +125,7 @@ use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{View, ViewLetters};
+use view::{HatchedSection, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -229,6 +231,10 @@ pub struct Drawing {
     /// By id ([`Drawing::add_views`]), each behind its own `Arc`, as the sheets are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<Arc<View>>,
+    /// Section views that hatch thin faces. Keeping their ids outside the view records lets
+    /// older readers draw every section and preserve the choice as a single unknown field.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub thin_section_hatches: BTreeSet<HatchedSection>,
     /// By id ([`Drawing::add_dimensions`]), each behind its own `Arc`, as the views are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Arc<Dimension>>,
@@ -261,7 +267,8 @@ pub struct Drawing {
     /// Where its symbols sit: each on a sheet, a view or a view's model, as a note is.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub placed_symbols: ById<PlacedSymbol>,
-    /// ISO or ASME for its GD&T, once chosen ([`Drawing::gdt_standard_in_use`]).
+    /// ISO or ASME for its dimensions and GD&T, once chosen, or kept when its paper changed
+    /// ([`Drawing::gdt_standard_in_use`], [`Drawing::keep_standard`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdt_standard: Option<solidcraft_geom::gdt::Standard>,
     /// Its feature control frames, by id ([`gdt`]).
@@ -270,6 +277,9 @@ pub struct Drawing {
     /// Its datum features, by id ([`gdt`]).
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub datum_features: ById<gdt::DatumFeature>,
+    /// Its weld symbols, by id ([`weld`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub weld_annotations: ById<weld::WeldAnnotation>,
     /// Behind an `Arc` as the sheets are, so an undo step shares it while it doesn't change.
     #[serde(default, skip_serializing_if = "no_revisions")]
     pub revisions: Arc<RevisionRecord>,
@@ -312,6 +322,7 @@ const RECORD_FIELDS: &[&str] = &[
     "view_letters",
     "sheets",
     "views",
+    "thin_section_hatches",
     "dimensions",
     "balloons",
     "images",
@@ -329,6 +340,7 @@ const RECORD_FIELDS: &[&str] = &[
     "gdt_standard",
     "feature_frames",
     "datum_features",
+    "weld_annotations",
     "revisions",
     // Where image files, placements and logos are set aside (`image::set_aside`).
     "image_files",
@@ -406,6 +418,10 @@ pub struct Sheet {
     /// none is a filled arrow, as every drawing had before end styles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminator: Option<EndStyle>,
+    /// It was laid out before ASME's border had 6 mm zone labels, so it keeps its border as saved,
+    /// whatever zones the drawing's profile gives, until a standard or profile is set again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_zones: bool,
 }
 
 /// A component of one of the drawing's designs.
@@ -454,10 +470,19 @@ impl Sheet {
 
     /// Its title block laid out on its drawing border (none without a block): each cell's place.
     pub fn title_block_layout(&self) -> Result<Option<TitleBlockLayout>> {
-        let border = self.border.as_ref().map(|border| border.layout(&self.sheet)).transpose().map_err(from_sheet)?;
+        self.title_block_on(self.border_layout()?.as_ref())
+    }
+
+    /// The border layout used for this sheet's drawing space, title block and printed marks.
+    pub fn border_layout(&self) -> Result<Option<SheetLayout>> {
+        self.border.as_ref().map(|border| border.layout(&self.sheet)).transpose().map_err(from_sheet)
+    }
+
+    /// Its title block on the resolved border layout.
+    pub fn title_block_on(&self, border: Option<&SheetLayout>) -> Result<Option<TitleBlockLayout>> {
         let Some(block) = &self.title_block else { return Ok(None) };
         let border = border.ok_or_else(|| DocError::Invalid("its title block sits on a drawing border, and it has none".into()))?;
-        Ok(Some(block.layout(&border).map_err(|e| DocError::Invalid(e.to_string()))?))
+        Ok(Some(block.layout(border).map_err(|e| DocError::Invalid(e.to_string()))?))
     }
 
     /// Gives the sheet `block` (`None`: no title block). Text typed over a cell stays while `block`
@@ -503,12 +528,14 @@ pub struct OnSheet {
     pub feature_frames: Vec<u64>,
     /// The datum features in its views.
     pub datum_features: Vec<u64>,
+    /// The weld annotations in its views.
+    pub weld_annotations: Vec<u64>,
 }
 
 impl OnSheet {
     /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
     /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
-    fn kinds(&self) -> [&[u64]; 15] {
+    fn kinds(&self) -> [&[u64]; 16] {
         let OnSheet {
             views,
             dimensions,
@@ -525,6 +552,7 @@ impl OnSheet {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         } = self;
         [
             views,
@@ -542,6 +570,7 @@ impl OnSheet {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         ]
     }
 
@@ -592,6 +621,7 @@ impl Drawing {
             excluded: Excluded::default(),
             line_group: None,
             terminator: None,
+            saved_zones: false,
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -614,6 +644,7 @@ impl Drawing {
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
+            thin_section_hatches: BTreeSet::new(),
             dimensions: Vec::new(),
             balloons: ById::default(),
             images: ById::default(),
@@ -628,6 +659,7 @@ impl Drawing {
             gdt_standard: None,
             feature_frames: ById::default(),
             datum_features: ById::default(),
+            weld_annotations: ById::default(),
             revisions: Arc::default(),
             newer_file: None,
             load_warnings: Vec::new(),
@@ -833,6 +865,7 @@ impl Drawing {
         d.placed_symbols.put_in_order();
         d.feature_frames.put_in_order();
         d.datum_features.put_in_order();
+        d.weld_annotations.put_in_order();
         d.validate().map_err(damaged)?;
         for index in 0..d.sketches.len() {
             let sheet = d.sketch_sheet(&d.sketches[index]).and_then(|id| d.sheets.iter().find(|sheet| sheet.id == id));
@@ -943,6 +976,7 @@ impl Drawing {
             || self.revision_tag(id).is_some()
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
+            || self.weld_annotations.by_id(id).is_some()
             || self.tables.by_id(id).is_some()
     }
 
@@ -987,6 +1021,7 @@ impl Drawing {
         fills.sort_unstable();
         let feature_frames = self.feature_frames.iter().filter(|f| views.binary_search(&f.view).is_ok()).map(|f| f.id).collect();
         let datum_features = self.datum_features.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
+        let weld_annotations = self.weld_annotations.iter().filter(|w| views.binary_search(&w.view).is_ok()).map(|w| w.id).collect();
         OnSheet {
             views,
             dimensions,
@@ -1003,6 +1038,7 @@ impl Drawing {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         }
     }
 
@@ -1021,6 +1057,7 @@ impl Drawing {
     /// left must still keep the record's rules.
     pub fn remove_objects(&mut self, objects: &OnSheet) {
         self.views.retain(|v| objects.views.binary_search(&v.id).is_err());
+        self.thin_section_hatches.retain(|v| objects.views.binary_search(&v.0).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
@@ -1035,6 +1072,7 @@ impl Drawing {
         let on_gone = |c: &gdt::Controls| c.dimension().is_some_and(|d| objects.dimensions.binary_search(&d).is_ok());
         self.feature_frames.retain(|f| objects.feature_frames.binary_search(&f.id).is_err() && !on_gone(&f.controls));
         self.datum_features.retain(|d| objects.datum_features.binary_search(&d.id).is_err() && !on_gone(&d.controls));
+        self.weld_annotations.retain(|w| objects.weld_annotations.binary_search(&w.id).is_err());
         // A balloon outlives the list it named, and goes back to the lists it could read.
         for balloon in self.balloons.iter_mut() {
             if balloon.parts_list.is_some_and(|list| objects.tables.binary_search(&list).is_ok()) {
@@ -1085,6 +1123,7 @@ impl Drawing {
             .chain(self.placed_symbols.iter().map(|p| p.id))
             .chain(self.feature_frames.iter().map(|f| f.id))
             .chain(self.datum_features.iter().map(|d| d.id))
+            .chain(self.weld_annotations.iter().map(|w| w.id))
             .chain(self.revisions.ids())
             .chain(self.sketches.iter().map(|s| s.id))
             .chain(self.fills.iter().map(|fill| fill.id))
@@ -1152,6 +1191,7 @@ impl Drawing {
         self.check_symbols()?;
         self.check_placed_symbols()?;
         self.check_gdt()?;
+        self.check_weld_annotations()?;
         fill::check_drawing(self)
     }
 
@@ -1172,11 +1212,98 @@ impl Drawing {
         self.sources.iter().find(|s| s.path.is_none()).map(|s| s.id)
     }
 
+    /// The zone dimensions supplied by the selected drafting profile, if any.
+    fn sheet_border_zones(&self) -> Option<crate::drafting_profile::BorderZones> {
+        use solidcraft_geom::gdt::Standard;
+
+        // A saved profile (even one with no zone override) takes precedence. Without it,
+        // use only an explicitly set standard. Paper size must not move existing borders.
+        let [default, _, asme] = DraftingProfile::built_ins();
+        let profile = self.drafting_profile.as_ref().unwrap_or(match self.gdt_standard {
+            Some(Standard::AsmeY14_5_2018) => asme,
+            Some(Standard::Iso1101_2017Iso5459_2024) => default,
+            None => default,
+        });
+        profile.border_zones
+    }
+
+    /// The sheet used for layout, with its drafting profile applied without changing its stored border.
+    /// Consumers should resolve once then use the sheet's ordinary layout methods.
+    pub fn resolved_sheet<'a>(&self, sheet: &'a Sheet) -> Result<Cow<'a, Sheet>> {
+        let replace = |border| {
+            if sheet.border == Some(border) { Cow::Borrowed(sheet) } else { Cow::Owned(Sheet { border: Some(border), ..(*sheet).clone() }) }
+        };
+        let Some(base) = sheet.border else { return Ok(Cow::Borrowed(sheet)) };
+        if sheet.saved_zones {
+            return Ok(Cow::Borrowed(sheet));
+        }
+        let layout = |border: &DrawingBorderProfile| border.layout(&sheet.sheet).map_err(from_sheet);
+        layout(&base)?;
+        if !base.zone_labels {
+            return Ok(Cow::Borrowed(sheet));
+        }
+
+        let Some(zones) = self.sheet_border_zones() else { return Ok(Cow::Borrowed(sheet)) };
+        zones.validate()?;
+        let border = DrawingBorderProfile { zone_label_cap_mm: zones.cap_mm, zone_label_min_cap_mm: zones.min_cap_mm, ..base };
+
+        // Keep the outside edge of the strip fixed when adding width. Only the resolved copy
+        // is inset; separately saved border settings never change.
+        let m = base.laid_out_margins();
+        let extra = (zones.strip_mm - base.grid_border_mm).max(0.0);
+        let preferred = DrawingBorderProfile {
+            margins: Margins { left_mm: m.left_mm + extra, right_mm: m.right_mm + extra, top_mm: m.top_mm + extra, bottom_mm: m.bottom_mm + extra },
+            filing_margin: false,
+            grid_border_mm: zones.strip_mm,
+            ..border
+        };
+        // If the title block needs the original drawing space, widen into the margin instead.
+        let tight = DrawingBorderProfile { grid_border_mm: zones.tight_strip_mm, ..border };
+        for candidate in [preferred, tight] {
+            if let Ok(placed) = layout(&candidate)
+                && sheet.title_block_on(Some(&placed)).is_ok()
+            {
+                return Ok(replace(candidate));
+            }
+        }
+        // A custom border can leave no room for either strip; never shrink its title block or
+        // print labels below the resolved minimum to try to make them fit.
+        layout(&border)?;
+        Ok(replace(border))
+    }
+
+    /// Whether a sheet keeps the border it had before ASME's zones ([`Sheet::saved_zones`]).
+    pub fn keeps_saved_zones(&self) -> bool {
+        self.sheets.iter().any(|sheet| sheet.saved_zones)
+    }
+
+    /// Every sheet takes its border zones from the profile: a standard or a profile was just set.
+    pub fn use_profile_zones(&mut self) {
+        for sheet in self.sheets.iter_mut().filter(|sheet| sheet.saved_zones) {
+            Arc::make_mut(sheet).saved_zones = false;
+        }
+    }
+
+    /// The sheet's border in drawing coordinates after applying its profile.
+    pub fn sheet_border_layout(&self, sheet: &Sheet) -> Result<Option<SheetLayout>> {
+        self.resolved_sheet(sheet)?.border_layout()
+    }
+
+    /// The sheet's drawing space, or the whole paper for a sheet without a border.
+    pub fn sheet_drawing_space(&self, sheet: &Sheet) -> Result<Aabb2> {
+        self.resolved_sheet(sheet)?.drawing_space()
+    }
+
+    /// The sheet's title block on its resolved drawing border.
+    pub fn sheet_title_block_layout(&self, sheet: &Sheet) -> Result<Option<TitleBlockLayout>> {
+        self.resolved_sheet(sheet)?.title_block_layout()
+    }
+
     /// A sheet's own rules, and that the source it documents is one of the drawing's.
     fn check_sheet(&self, sheet: &Sheet) -> Result<()> {
         check_name(&sheet.name, "its")?;
         sheet.sheet.size_mm().map_err(from_sheet)?;
-        sheet.title_block_outline()?;
+        self.sheet_title_block_layout(sheet)?;
         if let Some(block) = &sheet.title_block {
             fields::check_block(block)?;
         }
@@ -1444,6 +1571,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     views: Vec<Arc<View>>,
     #[serde(default)]
+    thin_section_hatches: BTreeSet<HatchedSection>,
+    #[serde(default)]
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
     balloons: ById<Balloon>,
@@ -1471,6 +1600,8 @@ struct DrawingWire<'a> {
     feature_frames: ById<gdt::FeatureFrame>,
     #[serde(default)]
     datum_features: ById<gdt::DatumFeature>,
+    #[serde(default)]
+    weld_annotations: ById<weld::WeldAnnotation>,
     #[serde(default)]
     revisions: Arc<RevisionRecord>,
     #[serde(default)]
@@ -1510,6 +1641,7 @@ impl DrawingWire<'_> {
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
+            thin_section_hatches: self.thin_section_hatches,
             dimensions: self.dimensions,
             balloons: self.balloons,
             images: ById::default(),
@@ -1524,6 +1656,7 @@ impl DrawingWire<'_> {
             gdt_standard: self.gdt_standard,
             feature_frames: self.feature_frames,
             datum_features: self.datum_features,
+            weld_annotations: self.weld_annotations,
             revisions: self.revisions,
             sketches: self.sketches,
             fills: self.fills,
@@ -1601,8 +1734,8 @@ impl Drawing {
         }
         fn controls(c: &mut gdt::Controls, renames: &std::collections::HashMap<&str, &str>) {
             match c {
-                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, renames),
-                gdt::Controls::Face { face, .. } => name(&mut face.body, renames),
+                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => name(&mut edge.body, renames),
+                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => name(&mut face.body, renames),
                 gdt::Controls::Dimension(_) => {}
             }
         }
@@ -1682,6 +1815,9 @@ impl Drawing {
         }
         for d in self.datum_features.iter_mut() {
             controls(&mut Arc::make_mut(d).controls, renames);
+        }
+        for w in self.weld_annotations.iter_mut() {
+            controls(&mut Arc::make_mut(w).controls, renames);
         }
     }
 }

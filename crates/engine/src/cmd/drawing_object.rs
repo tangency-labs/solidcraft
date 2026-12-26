@@ -149,6 +149,9 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
             way(Some(frame.view)).is_none_or(|way| nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, way)))
         } else if let Some(datum) = original.datum_feature(id) {
             way(Some(datum.view)).is_none_or(|way| nudge(&mut d.datum_features, original.datum_features.index_of(id), |x| x.at = shifted(x.at, way)))
+        } else if let Some(weld) = original.weld_annotation(id) {
+            way(Some(weld.view))
+                .is_none_or(|way| nudge(&mut d.weld_annotations, original.weld_annotations.index_of(id), |w| w.at = shifted(w.at, way)))
         } else if let Some(placed) = original.placed_symbols.by_id(id) {
             way(placed.anchor.view())
                 .is_none_or(|way| nudge(&mut d.placed_symbols, original.placed_symbols.index_of(id), |p| p.at = shifted(p.at, way)))

@@ -558,7 +558,7 @@ mod view_corner {
         assert!(h.app.session.active_sketch.is_some(), "the refused cancel leaves the sketch open");
         assert_eq!(h.app.session.doc.to_json(), design);
         let (message, _, error) = h.app.status.clone().expect("the refusal is shown");
-        assert!(error && message.contains("Undo"), "{message}");
+        assert!(error && message.contains("Finish Sketch"), "{message}");
     }
 
     #[test]

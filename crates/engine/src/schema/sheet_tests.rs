@@ -137,7 +137,7 @@ fn corner_join_params(s: &mut Session) -> Value {
 
 #[test]
 fn flange_corner_join_matches_a_separate_join_using_central_build_names() {
-    for (kind, overlap) in [("butt", None), ("miter", None), ("partial_overlap", Some(1.0)), ("full_overlap", None)] {
+    for (kind, overlap) in [("butt", None), ("partial_overlap", Some(1.0)), ("full_overlap", None)] {
         for swap in [false, true] {
             let mut expected = sheet();
             let mut corner = corner_join_params(&mut expected);
@@ -167,21 +167,12 @@ fn flange_corner_join_matches_a_separate_join_using_central_build_names() {
             assert_eq!(saved["corners"][0]["covering"], corner["covering"]);
             assert_eq!(saved["corners"][0]["covered"], corner["covered"]);
             assert_eq!(saved["corners"][0]["kind"], corner["kind"]);
-            let mut reopened = Session::new(serde_json::from_value(serde_json::to_value(&actual.doc).unwrap()).unwrap());
+            let reopened = Session::new(serde_json::from_value(serde_json::to_value(&actual.doc).unwrap()).unwrap());
             assert_eq!(
                 serde_json::to_value(&reopened.model.state().surface_sheets).unwrap(),
                 serde_json::to_value(&actual.model.state().surface_sheets).unwrap(),
                 "cold rebuild: {params}"
             );
-            if kind == "miter" {
-                let flat = actual.execute("sheet.flat_pattern", &json!({})).unwrap();
-                let dxf = actual.execute("sheet.export_dxf", &json!({})).unwrap();
-                let reopened_flat = reopened.execute("sheet.flat_pattern", &json!({})).unwrap();
-                let reopened_dxf = reopened.execute("sheet.export_dxf", &json!({})).unwrap();
-                assert_eq!(reopened_flat, flat);
-                assert_eq!(reopened_dxf, dxf);
-                assert!(!dxf["dxf"].as_str().unwrap_or_default().is_empty());
-            }
             let mut edited = sheet();
             let feature =
                 edited.execute("sheet.flange", &json!({"edges": [[50, 0, 0], [100, 30, 0]], "height": 20, "name": "Joined"})).unwrap()["feature"]
@@ -324,13 +315,9 @@ fn corner_join_command_uses_real_flange_source_names_and_rolls_back_missing_sour
 
 #[test]
 fn corner_join_command_defaults_and_inactive_overlap_match_saved_parameters() {
-    for (kind, expected) in [
-        (None, "miter"),
-        (Some(Value::Null), "miter"),
-        (Some(json!("butt")), "butt"),
-        (Some(json!("miter")), "miter"),
-        (Some(json!("full_overlap")), "full_overlap"),
-    ] {
+    for (kind, expected) in
+        [(None, "butt"), (Some(Value::Null), "butt"), (Some(json!("butt")), "butt"), (Some(json!("full_overlap")), "full_overlap")]
+    {
         let mut s = sheet();
         let mut params = corner_join_params(&mut s);
         if let Some(kind) = kind {
@@ -381,7 +368,6 @@ fn corner_join_schema_matches_defaults_and_refuses_hostile_source_names() {
         (json!({}), true),
         (json!({"kind": null, "overlap": null, "gap": null}), true),
         (json!({"kind": "butt"}), true),
-        (json!({"kind": "miter"}), true),
         (json!({"kind": "partial_overlap", "overlap": "corner_overlap", "gap": 0.5}), true),
         (json!({"kind": "full_overlap", "overlap": "unused"}), true),
         (json!({"kind": "partial"}), false),
@@ -1025,12 +1011,12 @@ fn path_flange_replies_match_the_output_schema() {
 }
 
 /// The keys of `v`, at any depth, that the schema node `node` of `root` does not describe (by
-/// their path), following `$ref`, `anyOf`, `properties` and `items`.
+/// their path), following `$ref`, `anyOf`, `oneOf`, `properties` and `items`.
 fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<String>) {
     if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
         return undescribed(root, &root["$defs"][name], v, path, out);
     }
-    if let Some(branches) = node.get("anyOf").and_then(Value::as_array) {
+    if let Some(branches) = node.get("anyOf").or_else(|| node.get("oneOf")).and_then(Value::as_array) {
         // The branch that describes the most of `v`.
         let mut best: Option<Vec<String>> = None;
         for b in branches {
@@ -1136,7 +1122,7 @@ fn flat_pattern_replies_match_the_output_schema() {
     assert!((circles[0]["radius"].as_f64().unwrap_or_default() - 3.0).abs() < 1e-9, "{f}");
     assert_eq!(f["pockets"].as_array().map(Vec::len), Some(1), "{f}");
     assert_eq!((&f["pockets"][0]["side"], &f["pockets"][0]["depth_mm"]), (&json!("bottom"), &json!(1.0)), "{f}");
-    assert!(f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
+    assert!(f["pockets"][0]["outline_shape"].is_object() && f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
     let perforation = &f["perforations"][0];
     let count = perforation["count"].as_f64().unwrap_or_default();
     assert!(count > 0.0, "{f}");

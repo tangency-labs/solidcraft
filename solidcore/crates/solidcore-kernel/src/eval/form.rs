@@ -455,6 +455,16 @@ fn surface_on(
         let (p_knots, h) = profile_nurbs(profile, Some(along))?;
         let fp = match profile.as_ref() {
             Curve::Circle { .. } | Curve::Ellipse { .. } => curve(profile, along)?.1,
+            // profile_nurbs retains a spline's complete net and original knots. The
+            // boundary window may be lifted around a closed profile to another period;
+            // it is not the domain of that retained net. Request trims on the net's
+            // own interval, leaving the boundary loops to delimit the face on it.
+            Curve::Spline { .. } | Curve::RationalSpline { .. } => {
+                match super::label::knot_domain(&p_knots, h.len()) {
+                    super::label::Natural::Range(a, b) if a < b => [a, b],
+                    _ => return None,
+                }
+            }
             _ => along,
         };
         let (o, x, y, k) = revolution_frame(&h, *origin, *axis)?;
@@ -1001,6 +1011,7 @@ fn extent_raw(
     refused: &mut Option<EvalError>,
 ) -> Option<([f64; 2], [f64; 2])> {
     let eval = SurfaceEval::new(label).ok()?;
+    let project_starts = super::uv::Starts::default();
     let period = eval.domain().period;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     // The most any loop's angle goes back and forth round the axis: its box's width less its net
@@ -1041,7 +1052,8 @@ fn extent_raw(
             let curve = CurveEval::new(c).ok()?;
             // The point at `t` on the label, a periodic parameter unwrapped next to `near`.
             let at = |t: f64, near: Option<[f64; 2]>| -> Option<[f64; 2]> {
-                let mut q = eval.project(curve.point(t)?, near, f64::INFINITY)?;
+                let mut q =
+                    eval.project_with(&project_starts, curve.point(t)?, near, f64::INFINITY)?;
                 if let Some(p) = near {
                     for d in 0..2 {
                         if let Some(Some(per)) = period.get(d) {

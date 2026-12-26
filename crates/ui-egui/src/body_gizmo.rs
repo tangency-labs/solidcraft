@@ -208,9 +208,8 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
 struct Look {
     hovered: Option<u32>,
     texture: NavigatorTexture,
-    active: bool,
-    /// Face, hover, the theme's body colour and the view's background.
-    colours: [Color32; 4],
+    /// Face, hover and the theme's body colour.
+    colours: [Color32; 3],
     /// How much lighter the view draws a face under the pointer (grey levels; modeled).
     lift: u8,
 }
@@ -231,7 +230,7 @@ fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 
 /// The colour face `face` is painted before shading.
 fn face_colour(shape: &Shape, face: Option<u32>, look: &Look) -> Color32 {
-    let [navigator_face, hover, body, background] = look.colours;
+    let [navigator_face, hover, body] = look.colours;
     let hovered = face.is_some() && face == look.hovered;
     match look.texture {
         // As on the axes, the hovered target is one flat colour.
@@ -244,8 +243,7 @@ fn face_colour(shape: &Shape, face: Option<u32>, look: &Look) -> Color32 {
                 let k = look.lift;
                 return rgb(own.r().saturating_add(k), own.g().saturating_add(k), own.b().saturating_add(k));
             }
-            // Idle, it fades into the view as the axes does.
-            if look.active { own } else { own.lerp_to_gamma(background, 0.55) }
+            own
         }
     }
 }
@@ -334,10 +332,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     crate::scenario::publish_rect("axis_view:outer", outer);
     let (c, radius, scale) = disc(app, rect);
+    // Held from the frame it is pressed to the frame it is let go, which has already cleared the drag.
+    let was_held = app.viewport.axis_drag.is_some();
     let orbiting = axis_view_orbit(app, ui, rect, true);
+    let held = was_held || app.viewport.axis_drag.is_some();
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
-    let active = orbiting || (!dragging && ui.rect_contains_pointer(outer));
-    let t = Tokens::get().navigator(active);
+    let active = held || (!dragging && ui.rect_contains_pointer(outer));
+    // Only the controls around the body fade while idle. The body keeps its colours, so text on it
+    // stays readable and it doesn't flash as the pointer comes and goes (#38820).
+    let theme = Tokens::get();
+    let t = theme.navigator(active);
     crate::scenario::publish_count("navigator:active", f64::from(u8::from(active)));
     let ppp = ui.ctx().pixels_per_point();
     let px = ((2.0 * radius * ppp).ceil().max(1.0) as usize).min(MAX_PIXELS);
@@ -373,14 +377,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
                 (s.x >= 0.0 && s.y >= 0.0).then(|| cache.raster.at(s.x as usize, s.y as usize)).flatten()
             });
             let face = tri.and_then(|t| mesh.tri_face.get(t).copied());
-            let hover_outline = hover_outline(texture, &t, &view);
-            let look = Look {
-                hovered: face,
-                texture,
-                active,
-                colours: [t.navigator_face, t.navigator_hover, view.body, view.viewport_top],
-                lift: view.hover_face_lift,
-            };
+            let hover_outline = hover_outline(texture, &theme, &view);
+            let look = Look { hovered: face, texture, colours: [theme.navigator_face, theme.navigator_hover, view.body], lift: view.hover_face_lift };
             if cache.look != Some(look) || cache.texture.is_none() {
                 let img = compose(&cache.raster, &shape, &look);
                 match cache.texture.as_mut() {
@@ -397,10 +395,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
             for lit in [false, true] {
                 for (_, a, b) in cache.raster.edges.iter().filter(|(e, _, _)| of_hovered(*e) == lit) {
                     let edge = match texture {
-                        NavigatorTexture::Themed => t.navigator_border,
-                        // Idle, the model's edges fade into the view with its faces.
-                        NavigatorTexture::Modeled if active => view.body_edge,
-                        NavigatorTexture::Modeled => view.body_edge.lerp_to_gamma(view.viewport_top, 0.55),
+                        NavigatorTexture::Themed => theme.navigator_border,
+                        NavigatorTexture::Modeled => view.body_edge,
                     };
                     painter.line_segment([to_screen(*a), to_screen(*b)], Stroke::new(1.0, if lit { hover_outline } else { edge }));
                 }
@@ -486,7 +482,7 @@ mod tests {
     fn hostile_raster_sizes_and_cameras_never_panic() {
         let h = boxed();
         let shape = Shape::of_body(&h.app.session, &body_name(&h)).unwrap();
-        let look = Look { hovered: Some(0), texture: NavigatorTexture::Modeled, active: false, colours: [Color32::WHITE; 4], lift: u8::MAX };
+        let look = Look { hovered: Some(0), texture: NavigatorTexture::Modeled, colours: [Color32::WHITE; 3], lift: u8::MAX };
         for side in [0, 1, 2, 3, usize::MAX] {
             let r = raster(&shape.mesh, &Camera::default(), side);
             assert!(r.side >= 1 && r.side <= MAX_PIXELS * SS);
@@ -607,13 +603,7 @@ mod tests {
         shape.colour = Some([200, 30, 40]);
         let r = raster(&shape.mesh, &Camera::default(), 64);
         let t = Tokens::light();
-        let look = |texture| Look {
-            hovered: None,
-            texture,
-            active: true,
-            colours: [t.navigator_face, t.navigator_hover, t.body, t.viewport_top],
-            lift: t.hover_face_lift,
-        };
+        let look = |texture| Look { hovered: None, texture, colours: [t.navigator_face, t.navigator_hover, t.body], lift: t.hover_face_lift };
         assert_ne!(t.body_edge, t.navigator_border, "the two textures' edges can be told apart");
         // A hovered face: the navigator's hover colours when themed, the view's mouse-over when modeled.
         assert_eq!(hover_outline(NavigatorTexture::Themed, &t, &t), t.accent);
@@ -641,6 +631,75 @@ mod tests {
             h.app.run("view.navigator", json!({"texture": texture})).unwrap();
             h.frames(2);
             assert!(crate::scenario::count_of("body_gizmo:faces").is_some_and(|n| n >= 3.0), "{texture}");
+        }
+    }
+
+    /// The navigator keeps its active look from the press, through the orbit, to the frame the
+    /// button is let go in, wherever the pointer went (#38820).
+    #[test]
+    fn a_drag_keeps_the_custom_navigator_active_until_it_is_let_go() {
+        let mut h = boxed();
+        custom(&mut h);
+        let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+        let c = outer.center();
+        let away = h.app.viewport.rect.unwrap().center();
+        assert!(!outer.contains(away), "the middle of the view is clear of the navigator");
+        let button = |pressed: bool, pos: Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let active = || crate::scenario::count_of("navigator:active");
+        for end in [c + vec2(30.0, 12.0), away] {
+            h.frame_with(vec![egui::Event::PointerMoved(c)]);
+            h.frame();
+            assert_eq!(active(), Some(1.0), "the pointer is over it");
+            let camera = h.app.cam;
+            h.frame_with(vec![button(true, c)]);
+            assert_eq!(active(), Some(1.0), "pressed");
+            h.frames(2);
+            assert_eq!(active(), Some(1.0), "held still");
+            for k in 1..=8 {
+                h.frame_with(vec![egui::Event::PointerMoved(c + (end - c) * (k as f32 / 8.0))]);
+                assert_eq!(active(), Some(1.0), "dragged, step {k} to {end:?}");
+            }
+            assert!(h.app.cam.back().dist(camera.back()) > 1e-2, "the drag turned the view");
+            h.frame_with(vec![button(false, end)]);
+            assert!(h.app.viewport.axis_drag.is_none(), "let go");
+            assert_eq!(active(), Some(1.0), "the frame it is let go in at {end:?}");
+            h.frames(2);
+            assert_eq!(active(), Some(if outer.contains(end) { 1.0 } else { 0.0 }), "then only while the pointer is over it");
+        }
+    }
+
+    /// The body is painted the same with the pointer away as with it beside the body in the
+    /// navigator's box, so nothing flashes and text on it stays readable (#38820).
+    #[test]
+    fn an_idle_custom_navigator_keeps_the_colours_of_its_body() {
+        let mut h = boxed();
+        custom(&mut h);
+        h.call("ui.view", json!({"view": "iso"}));
+        let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+        let away = outer.left_center() - vec2(60.0, 0.0);
+        for texture in ["modeled", "themed"] {
+            h.app.run("view.navigator", json!({"texture": texture})).unwrap();
+            let mut faces_with_pointer_at = |at: Pos2, active: f64| {
+                h.call("ui.move", json!({"x": at.x, "y": at.y}));
+                h.frames(2);
+                assert_eq!(crate::scenario::count_of("navigator:active"), Some(active), "{texture}");
+                assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(0.0), "{texture}: no face is under the pointer");
+                let picture = h.picture();
+                let scale = h.ctx.pixels_per_point();
+                let pixel = |p: Pos2| picture.get_pixel((p.x * scale) as u32, (p.y * scale) as u32).0;
+                let faces: Vec<_> = (0..6_u32).filter_map(|face| crate::scenario::handle_at(&format!("body_gizmo:face:{face}"))).map(pixel).collect();
+                assert!(faces.iter().all(|face| *face != pixel(away)), "{texture}: the faces are painted over the view: {faces:?}");
+                faces
+            };
+            let beside = faces_with_pointer_at(outer.min + vec2(3.0, 3.0), 1.0);
+            let idle = faces_with_pointer_at(away, 0.0);
+            assert_eq!(beside.len(), 3, "{texture}: three faces show");
+            assert_eq!(idle, beside, "{texture}");
         }
     }
 
