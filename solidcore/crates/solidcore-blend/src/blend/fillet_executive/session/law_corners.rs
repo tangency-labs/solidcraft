@@ -38,7 +38,10 @@
 //! where a foot crosses a face's G1-only knot line
 //! ([`crate::surface::procedural_blend::ProceduralBlend::chord_creases`]) is noted too,
 //! with those knots, and split at them alone; each side keeps the definition, its net
-//! trimmed to the side. The split's loop passes over a face the rebuild of an earlier one removed
+//! trimmed to the side. Where such a crease lies so close to the face's end that the split
+//! makes no edge there, the net is carried straight on past it instead
+//! (`carry_past_end_creases`, tangency-labs/solidcraft#39433). The split's loop passes over a
+//! face the rebuild of an earlier one removed
 //! (the fork's list would hold a deleted face there). With `Kernel::blend_face_log` on, a
 //! dip's zone is marked as a corner ball's patch (#2489; not the fork's). Not the fork's
 //! (not #16651's either): a round whose rails turn at a station of its net
@@ -533,12 +536,18 @@ impl FilletSession<'_> {
             let bx = calculate_uv_domain_from_uv_trim_curves(k, target, piece, true, false, false)?
                 .domain;
             let mid = bx.mid();
+            // (one so close to the face's end that no edge fits between them is not cut at)
+            let [carried_u, carried_v] = if entry.noted_for == NotedFor::ChordCreases {
+                carry_past_end_creases(k, target, piece, &bx, [u_knots, v_knots])?
+            } else {
+                [Vec::new(), Vec::new()]
+            };
             let surface = crate::topology::face::p2::surface(target, piece)?
                 .ok_or_else(|| defect(SPLIT_FACE_SURFACE, SM_ERR_NULL_POINTER))?;
             let domain = surface.natural_uv_domain_with_nurb(k)?;
             let (mut lo, mut hi) = (domain.min(), domain.max());
             for &knot in u_knots {
-                if knot <= lo.x || knot >= hi.x {
+                if knot <= lo.x || knot >= hi.x || carried_u.contains(&knot) {
                     continue;
                 }
                 if knot < mid.x {
@@ -548,7 +557,7 @@ impl FilletSession<'_> {
                 }
             }
             for &knot in v_knots {
-                if knot <= lo.y || knot >= hi.y {
+                if knot <= lo.y || knot >= hi.y || carried_v.contains(&knot) {
                     continue;
                 }
                 if knot < mid.y {
@@ -1069,6 +1078,71 @@ fn solid_but_for_kinks(k: &mut Kernel, target: &Brep) -> Result<bool> {
 fn passes_solid_check(k: &mut Kernel, target: &Brep) -> Result<bool> {
     let mut copy = brep_copy(k, target)?;
     Ok(outward_solid_failure(k, &mut copy)?.is_none())
+}
+
+/// How far past its face's domain an edge's trim may end, in the surface's parameters: what the
+/// check allows it (`SmBrep` Test #70 to #72).
+const TRIM_PAST_DOMAIN: f64 = 1.0e-4;
+
+/// The creases of a chamfer's face `piece`, of its noted knots `knots` in u and v, that lie just
+/// inside one of its ends without an edge along them, each taken out of its surface: the net is
+/// carried straight on from there to the end ([`crate::surface::procedural_blend::ProceduralBlend::carried_past_crease`],
+/// tangency-labs/solidcraft#39433). `trims` is the box of the face's trims. The knots so carried.
+///
+/// The split merges a crease within the tolerance of the face's end edge into that edge. The
+/// surface cut back to the crease then ends short of the face, and past [`TRIM_PAST_DOMAIN`] the
+/// check refuses the body; left whole, it is refused for the crease. Only such a crease is taken:
+/// one the trims pass by less, or not at all, is cut at as before. The edges keep their curves, so
+/// the surface may move from its definition by no more than the smallest tolerance of the face's
+/// edges, its certified bound included; where it would, nothing changes.
+///
+/// # Errors
+///
+/// Those of the face's edges and of [`crate::surface::procedural_blend::ProceduralBlend::carried_past_crease`].
+fn carry_past_end_creases(
+    k: &Kernel,
+    b: &mut Brep,
+    piece: FaceId,
+    trims: &Extent2d,
+    knots: [&[f64]; 2],
+) -> Result<[Vec<f64>; 2]> {
+    let mut carried = [Vec::new(), Vec::new()];
+    let (min, mid, max) = (trims.min(), trims.mid(), trims.max());
+    let mut within = f64::INFINITY;
+    for e in face_edges(b, piece)? {
+        within = within.min(edge::tolerance(b, e)?);
+    }
+    let directions = [
+        (SurfParamType::U, [min.x, mid.x, max.x]),
+        (SurfParamType::V, [min.y, mid.y, max.y]),
+    ];
+    for (((along, [first, middle, last]), knots), carried) in
+        directions.into_iter().zip(knots).zip(&mut carried)
+    {
+        for &knot in knots {
+            let toward_end = knot >= middle;
+            let past = if toward_end {
+                last - knot
+            } else {
+                knot - first
+            };
+            // (a knot outside the trims is another piece's: `past` is negative)
+            if past.is_nan() || past <= TRIM_PAST_DOMAIN {
+                continue;
+            }
+            let Some(surface) = b.face_mut(piece)?.surface.as_mut() else {
+                continue;
+            };
+            let SurfaceKind::ProceduralBlend(blend) = surface.kind_mut() else {
+                continue;
+            };
+            if let Some(straight) = blend.carried_past_crease(k, along, knot, toward_end, within)? {
+                **blend = straight;
+                carried.push(knot);
+            }
+        }
+    }
+    Ok(carried)
 }
 
 /// The edges of face `f`, in the face's order (`SmFace::GetEdges`).
