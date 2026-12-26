@@ -81,3 +81,42 @@ fn a_start_wall_round_refused_by_0_72_0_builds_when_rebuilt() {
     let (got, want) = (volume(&mut s), mirror_image(90.0));
     assert!((got - want).abs() < 1e-3, "{got}, its mirror image {want}");
 }
+
+/// A quarter of a cross vault, an arched top crossing another as high: the edge between the two
+/// arches fades out at the crown, and the curves of its round start along a side of a surface there.
+/// Rounds of three radii build, and a larger one takes off more. With such a curve followed on, as
+/// the ring's is, the middle one was refused.
+#[test]
+fn a_round_that_fades_out_at_the_crown_of_a_vault_still_builds() {
+    let (w, top, side) = (22.971_505_809_354_85, 14.647_403_812_171_852, 5.697_250_184_096_005);
+    let height = |x: f64| top - (top - side) * (x / w) * (x / w);
+    let left = |radius: Option<f64>| {
+        let mut s = crate::session();
+        let corners = json!([[w, side], [w, 0], [-w, 0], [-w, side]]);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P0"}));
+        let points: Vec<_> = (-4..=4).map(|i| f64::from(i) / 4.0 * w).map(|x| [x, height(x)]).collect();
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": corners}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P0", "distance": -120, "operation": "new", "body_name": "Ring"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [-60, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "P1"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-w, side], "through": [0, top], "end": [w, side]}));
+        run(&mut s, "sketch.line", json!({"points": corners}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "P1", "distance": 120, "operation": "new", "body_name": "Other"}));
+        run(&mut s, "solid.combine", json!({"target": "Ring", "tools": ["Other"], "operation": "intersect"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, -1], "length": 80, "width": 80, "height": 30, "body_name": "Quarter"}));
+        run(&mut s, "solid.combine", json!({"target": "Ring", "tools": ["Quarter"], "operation": "intersect"}));
+        if let Some(radius) = radius {
+            // where the arc is as high as the spline half way to its end
+            let r = (w * w + (top - side) * (top - side)) / (2.0 * (top - side));
+            let up = r - (top - height(0.5 * w));
+            let across = (r * r - up * up).sqrt();
+            let edge = json!([[0.5 * w, across, height(0.5 * w)]]);
+            run(&mut s, "solid.fillet", json!({"body": "Ring", "edges": edge, "radius": radius, "tangent_chain": false}));
+        }
+        volume(&mut s)
+    };
+    let volumes = [None, Some(0.3), Some(0.8), Some(1.5)].map(left);
+    assert!(volumes.is_sorted_by(|a, b| a > b), "{volumes:?}");
+}

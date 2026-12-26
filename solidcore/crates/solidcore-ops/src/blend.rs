@@ -5221,16 +5221,27 @@ enum TraceTry {
     LeftShort,
     /// The second: such a trace is closed onto its end point.
     Closed,
+    /// The last: a trace that starts along a side of a surface, or touches one, is followed on.
+    AlongSides,
 }
 
 thread_local! {
     static TRACE_TRY: std::cell::Cell<TraceTry> = const { std::cell::Cell::new(TraceTry::Outside) };
+    /// Whether a trace of the blend this thread is in was stopped at a side of a surface it could be
+    /// followed along ([`or_with_trace_ends_closed`]).
+    static MET_A_SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `run` with the kernel's traces ending as the try this thread is in asks, and noted in it
 /// where one was left short.
 fn as_this_try_asks<T>(k: &mut Kernel, run: impl FnOnce(&mut Kernel) -> T) -> T {
-    let (made, left_short) = k.with_trace_ends_closed(trace_try() == TraceTry::Closed, run);
+    let ((made, left_short), met_a_side) = k
+        .with_side_traces_followed(trace_try() == TraceTry::AlongSides, |k| {
+            k.with_trace_ends_closed(trace_try() == TraceTry::Closed, run)
+        });
+    if met_a_side {
+        let _ = MET_A_SIDE.try_with(|c| c.set(true));
+    }
     if left_short && trace_try() == TraceTry::First {
         let _ = TRACE_TRY.try_with(|c| c.set(TraceTry::LeftShort));
     }
@@ -5265,30 +5276,50 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// try gives it to every corner, the first only to those of a blend that ends past the start of
 /// a foot round. The second try's result passes the checks every blend's does, and where it does
 /// not build the first refusal stands. A blend inside a blend is part of its try.
+///
+/// Where that does not build, or no trace was left short, and one was stopped at a side of a surface
+/// it starts along or only touches, the blend is run a last time with such a trace followed on
+/// ([`Kernel::with_side_traces_followed`]): the inside edge along the start wall of a shelled ring
+/// rounds so (#36044, #38770). It is not the first try, as some rounds that narrow to a point in a
+/// vault's corner build only where the trace stops.
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if trace_try() != TraceTry::Outside {
         return run();
     }
-    let refused = match in_trace_try(TraceTry::First, &run) {
-        (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
-            return Err(e)
-        }
-        (Err(e), TraceTry::LeftShort) => e,
-        (made, _) => return made,
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    let _ = MET_A_SIDE.try_with(|c| c.set(false));
+    let (made, left) = in_trace_try(TraceTry::First, &run);
+    let refused = match made {
+        Err(e) if !stops(&e) => e,
+        made => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    let again = in_trace_try(TraceTry::Closed, || {
-        crate::attempts::run("ops.blend.trace_ends_closed", &run)
-    });
-    match again.0 {
-        Ok(made) => Ok(made),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            Err(refused)
+    for (asked, state, name) in [
+        (
+            left == TraceTry::LeftShort,
+            TraceTry::Closed,
+            "ops.blend.trace_ends_closed",
+        ),
+        (true, TraceTry::AlongSides, "ops.blend.side_traces_followed"),
+    ] {
+        let met_a_side = || MET_A_SIDE.try_with(std::cell::Cell::get).unwrap_or(false);
+        if !asked || (state == TraceTry::AlongSides && !met_a_side()) {
+            continue;
+        }
+        match in_trace_try(state, || crate::attempts::run(name, &run)).0 {
+            Err(e) if !stops(&e) => {
+                crate::session::note_back(note);
+                crate::session::failure_back(failed.clone());
+            }
+            made => return made,
         }
     }
+    Err(refused)
 }
 
 /// Whether this thread's sessions may roll a round past the end of the wall beside it

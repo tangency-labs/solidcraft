@@ -134,7 +134,7 @@ use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::intersect::surface_drop_lib::knot_lines::KnotLines;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, SideTraces};
 use crate::math::det;
 use crate::math::{
     max2, max3, min2, EFF_ZERO, EFF_ZERO_RAD, EFF_ZERO_SQ, EFF_ZERO_SQRT, INFINITE_PARAMETER, PI,
@@ -764,11 +764,13 @@ pub struct SurfaceIntersector<'s> {
     /// Whether a curve that touches a side of a domain, or starts along one, is followed there (not
     /// upstream): it bends in from the side (tangency-labs/solidcraft#36044), and a touch and the
     /// crossing of the side beside it are two points of it (tangency-labs/solidcraft#38770). Only what
-    /// a blend intersects while it runs is followed so
-    /// ([`crate::blend::fillet_section::section::OperationScope`]). The intersections of a boolean
+    /// a blend intersects while it runs can be followed so
+    /// ([`crate::blend::fillet_section::section::OperationScope`]), and only in the try of a refused
+    /// blend that asks for it ([`Kernel::with_side_traces_followed`]): some rounds that narrow to a
+    /// point in a vault's corner build only where the curve stops. The intersections of a boolean
     /// stop there as upstream: the pieces of a curve it finds meet at such points, and a ball cut from
     /// a loft's level side was refused, or took nothing off, with them moved.
-    pub follows_sides: bool,
+    pub(crate) side_traces: SideTraces,
     /// The pairs of start points [`SurfaceIntersector::add_start_point`] kept apart that upstream
     /// takes for one: a touch on a side and the crossing of the side beside it (not upstream,
     /// tangency-labs/solidcraft#38770).
@@ -1005,7 +1007,11 @@ impl<'s> SurfaceIntersector<'s> {
             end_point: None,
             curve_points: Vec::new(),
             start_points: Vec::new(),
-            follows_sides: crate::blend::fillet_section::section::OperationScope::is_open(k),
+            side_traces: if crate::blend::fillet_section::section::OperationScope::is_open(k) {
+                k.caches.trace_ends.at_sides.clone()
+            } else {
+                SideTraces::Stop
+            },
             kept_touches: Vec::new(),
             through_points: Vec::new(),
             deferred_touching: Vec::new(),
@@ -1857,14 +1863,14 @@ impl<'s> SurfaceIntersector<'s> {
                     // Not upstream (tangency-labs/solidcraft#38770): a touch on a side and the
                     // crossing of the side beside it are two points of the curve.
                     let gap = start.crv_pos().distance(tsp.crv_pos());
-                    let touch = self.follows_sides
+                    let touch = self.side_traces.looks()
                         && gap > self.this_approx_tol_3d
                         && super::p3::touch_beside(self, &start, tsp)
                             .or_else(|| super::p3::touch_beside(self, tsp, &start))
                             .is_some();
                     let ang = start.crv_deriv().angle_between(tsp.crv_deriv());
                     if ang.is_ok_and(|ang_between_rad| ang_between_rad < ang_tol_rad) {
-                        if !touch {
+                        if !(touch && self.side_traces.follows()) {
                             found_match = true;
                             break;
                         }

@@ -4659,8 +4659,10 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 // side is met there twice, at the touch and a little further on. From the
                 // touch the second point is on its way; to the touch, the curve ends there
                 // and not at the second point.
-                if v.intersector().follows_sides && !(u0 || u1 || v0 || v1) {
-                    if bends_in_along_side(v.intersector(), p1, next)? {
+                if v.intersector().side_traces.looks() && !(u0 || u1 || v0 || v1) {
+                    if bends_in_along_side(v.intersector(), p1, next)?
+                        && v.intersector().side_traces.follows()
+                    {
                         return Ok(Some(false));
                     }
                     if let Some(touch) = touch_past_side_point(v.intersector(), start, next)? {
@@ -4783,7 +4785,7 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     // Check whether the point is inside of the domain of the surfaces.
     let next_tsp = v.intersector().point(next)?.clone();
     let prev_tsp = prev1
-        .filter(|_| v.intersector().follows_sides)
+        .filter(|_| v.intersector().side_traces.looks())
         .map(|p| v.intersector().point(p).cloned())
         .transpose()?;
     let mut on_boundary = false;
@@ -4810,7 +4812,9 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             (side, p.uv_deriv(s), next_tsp.uv_pos(s) - p.uv_pos(s))
         });
         let bends_in = |side: f64, prev_side: f64, prev_d: f64, moved: f64, d: f64| {
-            stays_on_side(size, side, prev_side, prev_d, moved) && side * d > ang_tol
+            stays_on_side(size, side, prev_side, prev_d, moved)
+                && side * d > ang_tol
+                && v.intersector().side_traces.follows()
         };
         let crosses =
             |side: f64, d: f64, bends_in: bool| side != 0.0 && d.abs() > ang_tol && !bends_in;
@@ -5868,7 +5872,9 @@ mod tests {
         // `u` and its derivative at the first point of the trace and at the step's end
         let done_by = |follows: bool, from: (f64, f64), to: (f64, f64)| {
             let mut si = intersector(k, &a, &b);
-            si.follows_sides = follows;
+            if follows {
+                si.side_traces = crate::kernel::SideTraces::Follow;
+            }
             let point = |si: &_, (u, du): (f64, f64), at: f64| {
                 let mut p = crossing(si, u, at);
                 p.uv_pos_mut(SrfIndex::First).x = u;
@@ -5884,7 +5890,7 @@ mod tests {
             si.test_point(k, next).expect("test")
         };
         let done = |from, to| done_by(true, from, to);
-        assert!(!intersector(k, &a, &b).follows_sides);
+        assert!(!intersector(k, &a, &b).side_traces.looks());
         assert_eq!(done_by(false, (0.0, 0.0), (0.0, 1.0)), Some(true));
         // along the side, then in, with the point still on it
         assert_eq!(done((0.0, 0.0), (0.0, 1.0)), Some(false));
