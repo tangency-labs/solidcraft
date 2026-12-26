@@ -1310,11 +1310,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     {
         // One command for each To point (#36933), one Undo for all the copies.
         prepared.coalesce_undo("Move/Copy Sketch Entities");
-    } else if d.editing.is_none() && crate::canvas::pattern_handles::parameter_change(app, d).is_some() {
-        // The parameter a pattern's handle pulled and the pattern (#41262); an edit is one step
-        // already.
-        let label = dense::command(&d.kind).and_then(solidcraft_engine::find_command).map_or("Pattern", |spec| spec.label);
-        prepared.coalesce_undo(label);
+    } else if crate::canvas::pattern_handles::parameter_change(app, d).is_some() {
+        // The parameter a pattern's handle pulled, and the pattern (#41262).
+        prepared.one_undo_step();
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
