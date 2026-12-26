@@ -3491,53 +3491,54 @@ pub fn plan_sized_chamfer_cut(
     let near = (chord * 1e-6).max(tolerance);
     let (axis, middle) = (x.cross(y), section.at);
     let place = AtEdge {
-        ends: [s, t],
+        ends: [
+            (s, (start - origin).dot(axis)),
+            (t, (end - origin).dot(axis)),
+        ],
         sides: [(sides[0], section.into[0]), (sides[1], section.into[1])],
-        within: |p: Point3| {
+        taken: |p: Point3| {
             let v = [(p - middle).dot(x), (p - middle).dot(y)];
             cut.takes(section.wedge, section.bends, v, near)
+                .then(|| (p - origin).dot(axis))
         },
-        between: |p: Point3| {
-            let along = (p - origin).dot(axis);
-            along > near && along < length - near
-        },
+        near,
     };
     Ok((!in_the_way(k, b, edge, &sized, &place)?).then_some(sized))
 }
 
 /// Where a chamfer takes material off an edge ([`in_the_way`]).
-struct AtEdge<W, L> {
-    /// The edge's two ends.
-    ends: [VertexId; 2],
+struct AtEdge<W> {
+    /// The edge's two ends, and how far along it each is.
+    ends: [(VertexId, f64); 2],
     /// The edge's faces, each with the direction into it square to the edge.
     sides: [(FaceId, Vec3); 2],
-    /// Whether a point is in what the chamfer takes, seen along the edge.
-    within: W,
-    /// Whether a point is between the edge's two ends.
-    between: L,
+    /// How far along the edge a point is, where it is in what the chamfer takes, seen along it.
+    taken: W,
+    /// The distance within which two places along the edge are one.
+    near: f64,
 }
 
-/// How many points of an edge [`in_the_way`] reads between its ends.
+/// How many equal parts of an edge's curve [`in_the_way`] reads the ends of.
 const READ_ALONG: u32 = 8;
 
-/// Whether another face than the edge's two and the one at each end surely bounds what `cut` takes
-/// off `edge`: a hole's or a pin's with a point there, one next to the end face there, or
-/// whatever a wall that goes on past the end of the edge ends on. Read from the edges and corners
-/// alone, so that a chamfer with something in its way costs no boolean of the whole part. A face
-/// between the points read is left for the cut itself to find.
+/// Whether another face than the edge's two and the one at each end bounds what `cut` takes off
+/// `edge`: a hole's or a pin's with a point there, or whatever a wall that goes on past the end
+/// of the edge ends on. Read from the edges alone, so that a chamfer with something in its way
+/// costs no boolean of the whole part. An end's face can lean or bulge into the edge's length:
+/// only a point before the nearest one read on it counts. What this does not see is left for the
+/// cut itself to find.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks and the curves; a cancel.
-fn in_the_way<W: Fn(Point3) -> bool, L: Fn(Point3) -> bool>(
+fn in_the_way<W: Fn(Point3) -> Option<f64>>(
     k: &Kernel,
     b: &Brep,
     edge: EdgeId,
     cut: &SizedChamferCut,
-    place: &AtEdge<W, L>,
+    place: &AtEdge<W>,
 ) -> Result<bool> {
-    let mut end_faces = Vec::new();
-    let mut next = Vec::new();
-    for v in place.ends {
+    let mut at_end = [Vec::new(), Vec::new()];
+    for ((v, _), found) in place.ends.into_iter().zip(&mut at_end) {
         for other in vertex::edges(b, v, None)? {
             if other == edge {
                 continue;
@@ -3550,44 +3551,49 @@ fn in_the_way<W: Fn(Point3) -> bool, L: Fn(Point3) -> bool>(
                     return Ok(true);
                 }
             }
-            end_faces.extend(faces);
-            next.extend([edge::start_vertex(b, other)?, edge::end_vertex(b, other)?]);
+            for f in faces {
+                if !cut.on_a_wall(b, f)? {
+                    found.push(f);
+                }
+            }
         }
     }
-    let foreign = |faces: Vec<FaceId>| -> Result<bool> {
-        for f in faces {
-            if !end_faces.contains(&f) && !cut.on_a_wall(b, f)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
+    let [(_, a), (_, z)] = place.ends;
+    let up = a < z;
+    let (mut from, mut to) = (a.min(z), a.max(z));
+    let mut foreign = Vec::new();
     for &e in b.edge_list() {
         k.check_cancelled("plan_sized_chamfer_cut")?;
-        for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?] {
-            let Some(id) = v else { continue };
-            let p = vertex::point(b, id)?;
-            if (place.within)(p)
-                && ((place.between)(p) || next.contains(&v))
-                && foreign(edge::faces(b, e, None)?)?
-            {
-                return Ok(true);
-            }
-        }
         let Some(curve) = edge::curve(b, e)? else {
             continue;
         };
         let interval = edge::interval(b, e)?;
-        for i in 1..READ_ALONG {
+        let mut along = Vec::new();
+        for i in 0..=READ_ALONG {
             let t = interval.evaluate(f64::from(i) / f64::from(READ_ALONG));
             let read = curve.evaluate(k, t, 0, true, true)?;
-            let there = |p: &Point3| (place.within)(*p) && (place.between)(*p);
-            if read.first().is_some_and(there) && foreign(edge::faces(b, e, None)?)? {
-                return Ok(true);
+            along.extend(read.first().and_then(|p| (place.taken)(*p)));
+        }
+        if along.is_empty() {
+            continue;
+        }
+        for f in edge::faces(b, e, None)? {
+            let [first, last] = at_end.each_ref().map(|found| found.contains(&f));
+            let (low, high) = if up { (first, last) } else { (last, first) };
+            if low {
+                from = along.iter().copied().fold(from, f64::max);
+            }
+            if high {
+                to = along.iter().copied().fold(to, f64::min);
+            }
+            if !low && !high && !cut.on_a_wall(b, f)? {
+                foreign.extend_from_slice(&along);
             }
         }
     }
-    Ok(false)
+    Ok(foreign
+        .into_iter()
+        .any(|at| at > from + place.near && at < to - place.near))
 }
 
 /// The run-outs of rounds of radius `each` on convex `edges` that end on planes square to them,

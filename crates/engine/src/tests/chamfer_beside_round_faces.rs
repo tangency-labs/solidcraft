@@ -125,3 +125,50 @@ fn a_large_chamfer_beside_a_bite_is_cut_at_the_picked_edge() {
         assert!(off(y).iter().any(|o| (o - distance).abs() < 1e-3), "{what}: {:?}", off(y));
     }
 }
+
+/// #41071: `chamfer-beside-a-bite-0.72.0.sc`, saved by SolidCraft 0.72.0, is the first part above:
+/// 0.72.0 cut its chamfer at the edge that was not picked. The part is the same on both sides of
+/// y = 0, so the volume is no other. The design opens as saved, the note says that it came out
+/// differently, and Undo shows the chamfer at the picked edge.
+#[test]
+fn a_chamfer_saved_by_0_72_0_at_the_wrong_edge_opens_as_saved_and_says_so() {
+    let picked = |s: &Session| {
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        let x: f64 = 14.25 / 11.0;
+        let y = (9.0 - x * x).sqrt();
+        (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).any(|v| (v.x - x).det_hypot(v.y - y) < 1e-4)
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-beside-a-bite-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    let saved = volume(&mut opened);
+    assert!(picked(&opened), "kept as saved: the picked edge is still sharp");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(!picked(&opened), "rebuilt: the picked edge is gone");
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "{} against {saved}", volume(&mut opened));
+}
+
+/// A chamfer beside a bite that ends at a cross hole, which breaks out through the bar's
+/// wall further round: the hole's rim beyond the piece cut off is not in the chamfer's way.
+#[test]
+fn a_chamfer_that_ends_at_a_cross_hole_is_built_past_where_the_hole_breaks_out() {
+    let mut s = Session::default();
+    let (x, y) = (4.784041631857421, 4.116025590864929);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 6.311, "height": 10, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [10.773, 0, -1], "axis": [0, 0, 1], "radius": 7.267, "height": 12, "operation": "cut", "targets": ["A"]}),
+    );
+    let hole = json!({"base": [x - 30.0, y + 0.718, 5], "axis": [1, 0, 0], "radius": 1.615, "height": 60, "operation": "cut", "targets": ["A"]});
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "solid.chamfer", json!({"edges": [[x, y, 2.5]], "distance": 0.4385, "distance2": 8.2495, "flip": true}));
+    let state = s.model.state();
+    let body = &state.body("A").unwrap().body;
+    let upright =
+        |low: bool| (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).any(|v| (v.x - x).det_hypot(v.y - y) < 1e-4 && (v.z < 3.6) == low);
+    assert!(!upright(true) && upright(false), "the edge under the hole is gone, the one over it stays");
+}
