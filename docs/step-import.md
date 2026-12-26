@@ -146,11 +146,11 @@ hole uses:
 
 The second way of describing a hole has no place for tolerances, so its holes have none.
 
-Each hole lists what is wrong with it in `findings`: a diameter that is not its cylinder's, no
-face, a face that is another hole's too, a size without a unit (which is left out), statements
-that exclude each other, no position, or a part the file places scaled. `not_read` names what is
-left out, threads and kinds the reader does not know among them. With `body_index` it names the
-part's holes that are on its other bodies.
+Each hole lists what is wrong with it in `findings`: a diameter that is not its cylinder's, no face,
+a face that is another hole's too, a size without a unit (which is left out), statements that
+exclude each other, no position, or a part the file places scaled. `not_read` names what is left
+out, threads, kinds the reader does not know and holes past a limit among them. With `body_index` it
+names the part's holes that are on its other bodies.
 
 The holes go with the body through moves, splits, joins and copies, and their sizes stay the file's.
 A body that takes up a part has its holes, also where the part stays, and one joined to its own

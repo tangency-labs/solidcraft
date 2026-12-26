@@ -9205,6 +9205,24 @@ fn a_hole_without_a_face_is_on_a_part_that_maps_two_solids_once() {
     assert_eq!(on, vec![(0, vec![901, 921]), (1, vec![901]), (2, vec![901, 921]), (3, vec![901])]);
 }
 
+/// Bodies past the most faces looked at for holes have none, and that is said; a hole that may be
+/// one of theirs is not given to a body before them.
+#[test]
+fn bodies_past_the_faces_looked_at_for_holes_are_named() {
+    let side = round_hole(900, 54, (22, 20), (0.45, Some(1.0)), "1.,0.5,0.5", "-1.,0.,0.", Some((471, 60)));
+    let other = round_hole(910, 54, (22, 20), (0.45, Some(1.0)), "1.,0.5,0.5", "-1.,0.,0.", Some((990, 60)));
+    let top = round_hole(920, 54, (22, 20), (0.35, Some(1.0)), "0.25,0.5,1.", "0.,0.,-1.", None);
+    let text = stating(&two_instance_assembly(), &(side + &other + &top + "#990=ADVANCED_FACE('',(),#991,.T.);\n"));
+    let most = super::holes::FACES_LOOKED_AT.replace(1);
+    let imp = step_import(&text);
+    super::holes::FACES_LOOKED_AT.set(most);
+    let imp = imp.unwrap();
+    let ids: Vec<(usize, Vec<u64>)> = placed_holes(&imp).into_iter().map(|(b, holes)| (b, holes.into_iter().map(|h| h.0).collect())).collect();
+    assert_eq!(ids, vec![(0, vec![901, 921])]);
+    let said = &imp.report.holes.not_read;
+    assert!(matches!(&said[..], [line] if line.starts_with("the holes of body 2 and the ones after it") && line.contains("over 1 ")), "{said:?}");
+}
+
 /// A part the file places scaled keeps the sizes the file states, and says that they are not the
 /// body's.
 #[test]

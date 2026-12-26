@@ -13,6 +13,11 @@ use super::{M4, Reader, check_class};
 const MAX_PLACED_HOLES: usize = 200_000;
 /// Most faces of holes found on the bodies of an import.
 const MAX_FACES_FOUND: usize = 5_000_000;
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_FACES_FOUND`], less for a test of what lies beyond it.
+    pub(super) static FACES_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_FACES_FOUND) };
+}
 
 /// A part's holes.
 #[derive(Default)]
@@ -68,22 +73,45 @@ impl Reader {
             }
             part.holes.push(hole);
         }
-        let mut faces_left = MAX_FACES_FOUND;
+        #[cfg(not(test))]
+        let most_faces = MAX_FACES_FOUND;
+        #[cfg(test)]
+        let most_faces = FACES_LOOKED_AT.get();
+        let mut faces_left = most_faces;
         let mut found: Vec<Found> = Vec::new();
+        // The body from which on none are looked at.
+        let mut unread: Option<usize> = None;
         for (index, (body, (owner, place))) in self.bodies.iter().zip(&self.owners).enumerate() {
             let Some((id, part)) = owner.and_then(|id| Some((id, parts.get_mut(&id)?))) else { continue };
+            part.made = true;
+            if unread.is_some() {
+                continue;
+            }
             let faces = body.face_origin.iter().filter_map(|face| part.by_face.get(face)).flatten();
-            let mut holes: Vec<usize> = faces.copied().take(faces_left).collect();
+            let mut holes: Vec<usize> = faces.copied().take(faces_left.saturating_add(1)).collect();
+            if holes.len() > faces_left {
+                unread = Some(index);
+                continue;
+            }
             faces_left -= holes.len();
             holes.sort_unstable();
             holes.dedup();
-            part.made = true;
             part.on_a_body.extend(&holes);
             found.push(Found { index, part: id, place: *place, holes });
         }
-        // The holes no body has a face of.
+        if let Some(index) = unread {
+            out.not_read.push(format!(
+                "the holes of body {} and the ones after it, and each whose faces are not on the bodies before it: the bodies have over {most_faces} faces of holes",
+                index + 1
+            ));
+        }
+        // The holes no body has a face of. Of one that has faces, that is known only where every
+        // body was looked at.
+        let faceless = |(i, hole): (usize, &&StatedHole), on_a_body: &HashSet<usize>| {
+            (!on_a_body.contains(&i) && (unread.is_none() || hole.faces.is_empty())).then_some(i)
+        };
         let mut faceless: HashMap<u64, Vec<usize>> =
-            parts.iter().map(|(id, part)| (*id, (0..part.holes.len()).filter(|i| !part.on_a_body.contains(i)).collect())).collect();
+            parts.iter().map(|(id, part)| (*id, part.holes.iter().enumerate().filter_map(|h| faceless(h, &part.on_a_body)).collect())).collect();
         // Of a part with other bodies than the selected one, those with a face are the others',
         // and those without one the first's.
         if let (true, [before, after], [body]) = (selected, self.beside_selected, found.as_slice())
