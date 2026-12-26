@@ -558,6 +558,39 @@ pub fn choosing_as_before<T>(f: impl FnOnce() -> T) -> T {
     choices_as(Choices::Before, || with_readings(before, f))
 }
 
+/// `attempt`, an operation that is no combine of the caller's own, with
+/// [`settling_crossings`] around it. Done [as before](choosing_as_before) and refused, where a
+/// choice makes a difference in it, it is done once more with every choice made: a draft that cuts
+/// a hair into a hole builds only so (tangency-labs/solidcraft#35332). That answer counts only
+/// where it is no refusal; else the first one stands, with its failure's words and code.
+///
+/// # Errors
+/// What the first `attempt` was refused for; [`Error::Cancelled`] or [`Error::OutOfFuel`] where
+/// either was stopped.
+pub fn choosing_all_where_refused<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let stopped = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
+    let first = settling_crossings(&mut attempt);
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let again = CHOICES.with(Cell::get) == Choices::Before
+        && own.chose_apart()
+        && first.as_ref().is_err_and(|e| !stopped(e));
+    if !again {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let made = trying_once(|| {
+        choices_as(Choices::Settling, || {
+            reading_contacts(own.choosing_as(&ContactReadings::default()), attempt)
+        })
+    });
+    if made.as_ref().map_or_else(stopped, |_| true) {
+        return made;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// Who says how this thread's calls choose ([`settling_choices`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choices {
