@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, KeptShort,
-    Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, HookTurns,
+    KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -491,6 +491,24 @@ fn settled_node_ends<T>(
     let (answer, stood) = settling(first, others.into_iter().collect(), attempt, stands);
     let in_doubt = straight.hook_in_doubt() || paired.hook_in_doubt();
     (answer, stood, in_doubt)
+}
+
+/// Runs `attempt`, and again where its answer does not stand (`stands`) and the curve of two faces
+/// ended on two coincident edges at a clear angle: then with each such end read the other way, as
+/// a crossing or as a corner ([`solidcore::kernel::CornerEnds`], tangency-labs/solidcraft#38274).
+/// Contacts and node ends are read as the thread reads them. Which answer is returned, and what
+/// `stands` is to be, are as for [`settling_contacts`].
+pub(crate) fn settling_corners<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    let readings = CONTACTS.with(|c| c.borrow().with_corner_ends(CornerEnds::Measured));
+    let first = reading_contacts(readings.clone(), &mut attempt);
+    let others = readings
+        .other_corner_ends()
+        .map(|other| readings.with_corner_ends(other))
+        .collect();
+    settling(first, others, attempt, stands).0
 }
 
 /// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
