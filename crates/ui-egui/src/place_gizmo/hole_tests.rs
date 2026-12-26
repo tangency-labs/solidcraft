@@ -1233,3 +1233,37 @@ fn a_recess_leaves_room_in_the_bodies_the_hole_cuts() {
     assert_eq!(size(&mut h, "cb_depth"), "6 mm");
     ok(&mut h);
 }
+
+/// Two seats leave a bore between them in a hole with a depth too, as much as the command asks
+/// for: a free pull ends in a hole OK makes.
+#[test]
+fn the_seats_of_a_hole_with_a_depth_leave_the_bore_the_command_asks_for() {
+    let mut h = holed(|_| ());
+    h.app.dialog = None;
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-10, -10, 0]})).unwrap();
+    again(&mut h, |k| {
+        let Kind::Hole { kind, diameter, depth, cs_diameter, cs_angle, opts, .. } = k else { return };
+        (*kind, *diameter, *depth, *cs_diameter, *cs_angle) = (2, "10 mm".into(), "10 mm".into(), "50 mm".into(), "150 deg".into());
+        (opts.all, opts.far, opts.far_diameter, opts.far_angle) = (false, 2, "40 mm".into(), "150 deg".into());
+    });
+    let into = right(&h) * -20.0;
+    let (from, to) = pull_points(&mut h, "diameter", into);
+    h.step(&json!({"drag": [from, to], "steps": 12, "ctrl": true})).unwrap();
+    h.settle();
+    let pulled: f64 = size(&mut h, "diameter").trim_end_matches(" mm").parse().unwrap();
+    // The cones are 10 mm deep together at 7.6795 mm.
+    let deep = (50.0 + 40.0 - 2.0 * pulled) / 2.0 / 75f64.to_radians().det_tan();
+    assert!(deep > 9.99 && deep < 9.999, "{pulled} mm: {deep}");
+    ok(&mut h);
+
+    // A depth past the plate: the seat is where the hole comes out.
+    let mut h = counterbored();
+    let Some(Kind::Hole { depth, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a hole's window") };
+    *depth = "15 mm".into();
+    (opts.all, opts.far, opts.far_diameter, opts.far_depth) = (false, 1, "9 mm".into(), "3 mm".into());
+    h.settle();
+    pull(&mut h, "cb_depth", Vec3::new(0.0, 0.0, -20.0));
+    assert_eq!(size(&mut h, "cb_depth"), "6 mm");
+    ok(&mut h);
+}

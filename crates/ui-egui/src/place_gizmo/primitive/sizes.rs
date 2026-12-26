@@ -41,14 +41,16 @@ pub(crate) struct Range {
     high: f64,
     /// Whether each end can be reached itself; else a pull stops short of it.
     ends: [bool; 2],
+    /// How far short of such an end it stops at least.
+    short: f64,
 }
 
 impl Range {
-    pub(crate) const ABOVE_ZERO: Range = Range { low: 0.0, high: f64::INFINITY, ends: [false; 2] };
+    pub(crate) const ABOVE_ZERO: Range = Range { low: 0.0, high: f64::INFINITY, ends: [false; 2], short: 0.0 };
 
     /// Longer than `low`, along the axis or, where `way` is below zero, against it.
     fn beyond(low: f64, way: f64) -> Range {
-        if way < 0.0 { Range { low: f64::NEG_INFINITY, high: -low, ends: [false; 2] } } else { Range { low, ..Range::ABOVE_ZERO } }
+        if way < 0.0 { Range { low: f64::NEG_INFINITY, high: -low, ..Range::ABOVE_ZERO } } else { Range { low, ..Range::ABOVE_ZERO } }
     }
 
     /// The range from `low` on, where that is further in; `reached`: `low` itself too.
@@ -63,9 +65,14 @@ impl Range {
         if high > self.high { self } else { Range { high, ends: [low, reached && (high < self.high || was)], ..self } }
     }
 
+    /// The range whose ends that may not be reached a pull stops at least `short` of.
+    pub(crate) fn short(self, short: f64) -> Range {
+        Range { short, ..self }
+    }
+
     /// `v` held in the range, `gap` short of an end it may not reach, and whether it was held.
     pub(crate) fn hold(self, v: f64, gap: f64) -> (f64, bool) {
-        let gap = gap.min((self.high - self.low) * 0.5).max(0.0);
+        let gap = gap.max(self.short).min((self.high - self.low) * 0.5).max(0.0);
         let [low, high] = self.ends.map(|reached| if reached { 0.0 } else { gap });
         let (low, high) = (self.low + low, self.high - high);
         if v < low {
@@ -295,8 +302,8 @@ impl<'a> Shape<'a> {
             [("top_x_min", "top_x_max", (x_min, x_max), x, z), ("top_z_min", "top_z_max", (z_min, z_max), z, x)]
         {
             let ends = [across[1] - across[0] > POINT; 2];
-            self.add(min, walls.0, Range { low: f64::NEG_INFINITY, high, ends });
-            self.add(max, walls.1, Range { low, high: f64::INFINITY, ends });
+            self.add(min, walls.0, Range { low: f64::NEG_INFINITY, high, ends, ..Range::ABOVE_ZERO });
+            self.add(max, walls.1, Range { low, ends, ..Range::ABOVE_ZERO });
         }
         Some(())
     }
