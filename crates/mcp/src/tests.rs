@@ -10985,6 +10985,100 @@ fn conjure_capture_views_cross_section_and_checkpoints() {
 }
 
 #[test]
+fn capture_views_forwards_opt_in_labels_and_visibility_overrides() {
+    // 1. Invalid `labels` fails fast at schema validation before looping views.
+    let mut s = conjure_server(false);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let bad = raw_tool(&mut s, "capture_views", json!({"labels": "invalid"}));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    assert!(bad["error"]["message"].as_str().is_some_and(|t| t.contains("capture_views: `labels`")), "{bad}");
+
+    // 2. Deterministic mock backend verifies forwarding of labels/hide/isolate/opacity,
+    // surfacing of labelled/unlabelled/hidden, null-control omission, and camera restoration.
+    let render_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let render_calls_srv = render_calls.clone();
+    let camera_restored = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let camera_restored_srv = camera_restored.clone();
+    let initial_cam = json!({"eye": [40.0, -30.0, 25.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0], "fov": 0.56});
+    let cam_for_srv = initial_cam.clone();
+
+    let (addr, _guard) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        if method == "control.capabilities" {
+            return json!({"ok": true, "result": {"screenshot_labels": ["bodies"], "screenshot_shown": ["isolate", "hide", "opacity"]}});
+        }
+        if method == "ui.camera" {
+            if params.as_object().is_some_and(|m| !m.is_empty()) {
+                camera_restored_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return json!({"ok": true, "result": cam_for_srv});
+        }
+        if method == "ui.view" {
+            return json!({"ok": true, "result": {}});
+        }
+        if method == "ui.render" {
+            render_calls_srv.lock().unwrap().push(params.clone());
+            if let Some(path) = params["path"].as_str() {
+                let _ = std::fs::write(path, b"\x89PNG\r\n\x1a\nfake");
+            }
+            let mut res = json!({"renderer": "mock"});
+            if params.get("labels").and_then(Value::as_str) == Some("bodies") {
+                res["labels"] = json!("bodies");
+                res["labelled"] = json!(["BoxA"]);
+                res["unlabelled"] = json!([]);
+                res["hidden"] = json!(["BoxB"]);
+            }
+            return json!({"ok": true, "result": res});
+        }
+        json!({"ok": true, "result": {}})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut ms = Server::new(Box::new(remote)).with_options(crate::Options {
+        core_tools: true,
+        conjure: true,
+        conjure_text_only: false,
+        ..Default::default()
+    });
+    let _ = call(&mut ms, 1, "tools/list", json!({}));
+
+    // Null control: omitting overrides produces no label metadata and forwards no override keys.
+    let plain = raw_tool(&mut ms, "capture_views", json!({"views": ["iso"]}));
+    assert_ne!(plain["result"]["isError"], true, "{plain}");
+    let plain_summary: Value = serde_json::from_str(plain["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(plain_summary["views"][0].get("labelled").is_none(), "{plain_summary}");
+
+    // Opt-in overrides forwarded and label metadata surfaced per view.
+    let styled = raw_tool(
+        &mut ms,
+        "capture_views",
+        json!({
+            "views": ["top", "iso"],
+            "labels": "bodies",
+            "isolate": ["BoxA"],
+            "hide": ["BoxB"],
+            "opacity": [{"percent": 25, "bodies": ["BoxA"]}],
+        }),
+    );
+    assert_ne!(styled["result"]["isError"], true, "{styled}");
+    let styled_summary: Value = serde_json::from_str(styled["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(styled_summary["views"][0]["labelled"], json!(["BoxA"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][0]["hidden"], json!(["BoxB"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][1]["labelled"], json!(["BoxA"]), "{styled_summary}");
+
+    let calls = render_calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].get("labels").is_none() && calls[0].get("hide").is_none());
+    for c in &calls[1..] {
+        assert_eq!(c["labels"], json!("bodies"), "{c}");
+        assert_eq!(c["isolate"], json!(["BoxA"]), "{c}");
+        assert_eq!(c["hide"], json!(["BoxB"]), "{c}");
+        assert_eq!(c["opacity"], json!([{"percent": 25, "bodies": ["BoxA"]}]), "{c}");
+    }
+    assert!(camera_restored.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[test]
 fn conjure_finalize_part_validates_poses_and_roundtrips_step() {
     let has_gpu = renders();
     let dir = std::env::temp_dir().join(format!("solidcraft-conjure-fin-{}", std::process::id()));

@@ -463,9 +463,28 @@ pub(crate) fn error_with_suggestion(b: &mut dyn Backend, command: &str, error: &
     solidcraft_mcp_server::text_result(opts.json_text(&payload), true)
 }
 
+/// Optional per-shot label and visibility overrides forwarded to `capture_model_png`.
+#[derive(Default)]
+struct ViewOverrides<'a> {
+    labels: Option<&'a str>,
+    shown: Vec<(&'static str, &'a Value)>,
+}
+
 /// Render a clean model PNG from `view` (`source: "model"`, never window chrome) without writing
 /// any permanent file. Restores nothing by itself — caller handles view restoration if needed.
 fn render_view_png(b: &mut dyn Backend, view: &str, width: u64, height: u64, grid: bool, axes: bool) -> Result<(Vec<u8>, Value), String> {
+    render_view_png_with(b, view, width, height, grid, axes, &ViewOverrides::default())
+}
+
+fn render_view_png_with(
+    b: &mut dyn Backend,
+    view: &str,
+    width: u64,
+    height: u64,
+    grid: bool,
+    axes: bool,
+    overrides: &ViewOverrides<'_>,
+) -> Result<(Vec<u8>, Value), String> {
     let mut args = Map::new();
     args.insert("source".into(), json!("model"));
     args.insert("view".into(), json!(view));
@@ -473,6 +492,12 @@ fn render_view_png(b: &mut dyn Backend, view: &str, width: u64, height: u64, gri
     args.insert("height".into(), json!(height.clamp(16, 4096)));
     args.insert("grid".into(), json!(grid));
     args.insert("axes".into(), json!(axes));
+    if let Some(labels) = overrides.labels {
+        args.insert("labels".into(), json!(labels));
+    }
+    for (k, v) in &overrides.shown {
+        args.insert((*k).into(), (*v).clone());
+    }
     crate::tools::capture_model_png(b, &args)
 }
 
@@ -539,6 +564,14 @@ pub(crate) fn capture_views(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let height = a.get("height").and_then(Value::as_u64).unwrap_or(DEFAULT_SHOT_HEIGHT).clamp(16, 4096);
     let grid = a.get("grid").and_then(Value::as_bool).unwrap_or(false);
     let axes = a.get("axes").and_then(Value::as_bool).unwrap_or(true);
+    let labels = match a.get("labels").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) if v.as_str() == Some("bodies") => Some("bodies"),
+        Some(_) => return solidcraft_mcp_server::text_result("capture_views: `labels` must be \"bodies\"", true),
+    };
+    let shown: Vec<(&'static str, &Value)> =
+        solidcraft_engine::view::PICTURE_SHOWN_KEYS.into_iter().filter_map(|k| a.get(k).filter(|v| !v.is_null()).map(|v| (k, v))).collect();
+    let overrides = ViewOverrides { labels, shown };
 
     let mut captured = Vec::new();
     let mut blocks: Vec<Value> = Vec::new();
@@ -547,12 +580,18 @@ pub(crate) fn capture_views(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
 
     let saved_cam = b.save_camera();
     for view in &views {
-        match render_view_png(b, view, width, height, grid, axes) {
+        match render_view_png_with(b, view, width, height, grid, axes, &overrides) {
             Ok((png, info)) => {
                 if renderer.is_none() {
                     renderer = info.get("renderer").cloned();
                 }
-                captured.push(json!({"view": view, "width": width, "height": height, "bytes": png.len()}));
+                let mut entry = json!({"view": view, "width": width, "height": height, "bytes": png.len()});
+                for key in ["labelled", "unlabelled", "hidden"] {
+                    if let Some(val) = info.get(key) {
+                        entry[key] = val.clone();
+                    }
+                }
+                captured.push(entry);
                 blocks.push(json!({"type": "text", "text": format!("--- {view} ---")}));
                 blocks.push(json!({
                     "type": "image",

@@ -509,6 +509,26 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "height": {"type": "integer", "minimum": 16, "maximum": 4096, "description": "Render height in pixels per view (default 400)"},
                     "grid": {"type": "boolean", "description": "Include the ground grid (default false)"},
                     "axes": {"type": "boolean", "description": "Include the origin axes for XYZ orientation (default true)"},
+                    "labels": {
+                        "type": "string",
+                        "enum": ["bodies"],
+                        "description": "Optional body callouts: \"bodies\" draws each shown body's name on every captured view and lists labelled, unlabelled and hidden bodies in each view's summary entry",
+                    },
+                    "isolate": {
+                        "type": "array",
+                        "description": "Show only these items across all captured views (as browser.visibility with isolate: true): body names, or occurrence paths ([ids]), not both",
+                        "items": {},
+                    },
+                    "hide": {
+                        "type": "array",
+                        "description": "Hide these items across all captured views (as browser.visibility with visible: false): body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`",
+                        "items": {},
+                    },
+                    "opacity": {
+                        "type": "array",
+                        "description": "Draw these items see-through across all captured views, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 hides them)",
+                        "items": {"type": "object"},
+                    },
                 }),
                 &[],
             ),
