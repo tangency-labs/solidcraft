@@ -2,6 +2,7 @@
 //! sheets' own, derived for each part; a face between two levels adds its length times the
 //! distance between the two mid-planes.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -463,23 +464,29 @@ fn an_edit_leaves_out_what_its_feature_left_out() {
     }
 }
 
-/// A panel 4000 x 2000, 2 thick but for a strip 0.2 wide along one end, 2.4 thick. On one level its
-/// sheet is whole, 8 000 000: the strip, 400, was taken for where two outlines touch, being narrower
-/// than what two edges are matched within on a panel this large.
+/// A panel 4000 x 2000, 2 thick but for a strip 0.2 wide, 2.4 thick: a ridge across its middle, or
+/// along one end. On one level its sheet is whole, 8 000 000. The ridge's part of it, 400, was taken
+/// for where two outlines touch, being narrower than what two edges are matched within on a panel
+/// this large, and the sheet came out in two.
 #[test]
 fn a_narrow_thickness_is_in_the_sheet() {
-    let outline = [[0.0, 0.0], [4000.0, 0.0], [4000.0, 2.4], [3999.8, 2.4], [3999.8, 2.0], [0.0, 2.0]];
-    let mut s = design(&[
-        ("sketch.create", json!({"plane": "XZ", "name": "Outline"})),
-        ("sketch.line", json!({"points": outline, "closed": true})),
-        ("sketch.finish", json!({})),
-        ("solid.extrude", json!({"sketch": "Outline", "distance": 2000, "operation": "new", "body_name": "Part"})),
-    ]);
     // The outline's second axis is -z.
-    let pairs = json!([[[1000, 1000, 0], [1000, 1000, -2]], [[3999.9, 1000, 0], [3999.9, 1000, -2.4]]]);
-    let made = midsurface(&mut s, &json!({"steps": "one_level", "max_thickness": 3, "stitch": false, "pairs": pairs})).unwrap();
-    assert!((made.area - 8_000_000.0).abs() < 1e-3, "{made:?}");
-    assert_eq!(made.faces, 1, "{made:?}");
+    let pair = |x: f64, z: f64| json!([[x, 1000, 0], [x, 1000, -z]]);
+    let ridge = json!([[0, 0], [4000, 0], [4000, 2], [2000.2, 2], [2000.2, 2.4], [2000, 2.4], [2000, 2], [0, 2]]);
+    let end = json!([[0, 0], [4000, 0], [4000, 2.4], [3999.8, 2.4], [3999.8, 2], [0, 2]]);
+    for (outline, pairs) in
+        [(ridge, json!([pair(1000.0, 2.0), pair(2000.1, 2.4), pair(3000.0, 2.0)])), (end, json!([pair(1000.0, 2.0), pair(3999.9, 2.4)]))]
+    {
+        let mut s = design(&[
+            ("sketch.create", json!({"plane": "XZ", "name": "Outline"})),
+            ("sketch.line", json!({"points": outline, "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Outline", "distance": 2000, "operation": "new", "body_name": "Part"})),
+        ]);
+        let made = midsurface(&mut s, &json!({"steps": "one_level", "max_thickness": 3, "stitch": false, "pairs": pairs})).unwrap();
+        assert!((made.area - 8_000_000.0).abs() < 1e-3, "{made:?}");
+        assert_eq!(made.faces, 1, "{made:?}");
+    }
 }
 
 /// Two plates with a gap of 1 between them, 2 and 1 thick, joined along one side or not at all: the
@@ -541,7 +548,7 @@ fn a_low_pad_with_leaning_sides_is_connected_along_its_slopes() {
         }
     }
     let made = midsurface(&mut s, &json!({"steps": "connected", "max_thickness": 3, "stitch": false})).unwrap();
-    let area = 8_000_000.0 - 396.0 * 196.0 + 395.2 * 195.2 + 1182.4 * 0.2_f64.hypot(0.4);
+    let area = 8_000_000.0 - 396.0 * 196.0 + 395.2 * 195.2 + 1182.4 * 0.2_f64.det_hypot(0.4);
     assert!((made.area - area).abs() < 1e-3, "{area}: {made:?}");
     assert_eq!(made.faces, 6, "{made:?}");
 }
