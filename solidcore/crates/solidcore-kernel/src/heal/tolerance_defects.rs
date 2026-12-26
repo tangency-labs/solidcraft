@@ -2687,6 +2687,7 @@ fn next_certified_cut(
                 interval: b.edge(e)?.interval,
                 // A cut keeps the edge's faces, so whether it bounds a plane does not change.
                 bounds_plane: orig_ends.bounds_plane,
+                section: orig_ends.section,
                 faces_tangent: [
                     if kept_s {
                         copy_tangent(&orig_ends.faces_tangent[0])
