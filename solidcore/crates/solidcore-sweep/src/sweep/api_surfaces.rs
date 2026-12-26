@@ -69,6 +69,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::skin_flat_walls::wall_flatness;
+use crate::sweep::skin_walls_cross::{self, Crossing};
 use crate::topology::{Brep, FaceId};
 
 const OP_SKIN_PRIMITIVE: &str = "sweep::api_surfaces::create_skin_primitive";
@@ -236,8 +237,10 @@ pub fn create_skin_primitive_with_ends(
     )
 }
 
-/// Build a Loft skin and refuse one whose walls pass through each other where a straight wall
-/// between them reverses. General skin constructors retain their geometry and acceptance rules.
+/// Build a Loft skin and refuse one whose walls pass through each other: where a straight wall
+/// between them reverses, and wherever the walls between two parallel end sections are proved to
+/// ([`crate::sweep::skin_walls_cross`]) so far that the part is spoiled; less is noted instead
+/// ([`crate::sweep::skin_walls_cross::take_loft_sliver`]). General skin constructors retain their geometry and acceptance rules.
 ///
 /// # Errors
 /// Those of [`create_skin_primitive_with_ends`], `InvalidInput` when walls cross, or those of
@@ -277,6 +280,11 @@ pub fn create_loft_primitive(
         refuse_crossing_walls(k, net, &nets, near)?;
     }
     refuse_folded_wall(k, &skin, curves_3d)?;
+    match skin_walls_cross::walls_cross(k, &nets, near)? {
+        Crossing::None => {}
+        Crossing::Sliver(sliver) => skin_walls_cross::note_loft_sliver(sliver),
+        Crossing::Spoiled => return Err(walls_cross()),
+    }
     Ok(skin)
 }
 
@@ -313,8 +321,9 @@ pub fn refuse_folded_wall(
 const WALL_STATIONS: i32 = 32;
 
 /// How thick (mm) the piece two crossing walls turn inside out must be for the loft to be refused
-/// ([`turned_piece`], [`gap_beside`]). A thinner one cannot be seen, and the body still closes.
-const TURNED_PIECE: f64 = 0.01;
+/// ([`turned_piece`], [`gap_beside`]), and the piece two walls cut off to be noted or refused at all
+/// ([`skin_walls_cross`]). A thinner one cannot be seen, and the body still closes.
+pub(crate) const TURNED_PIECE: f64 = 0.01;
 
 /// The part of `p` square to the unit direction `d`.
 fn square_to(p: Vec3, d: Vec3) -> Vec3 {

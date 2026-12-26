@@ -1810,6 +1810,16 @@ fn narrow_chamfer_note(width: f64, asked: f64) -> String {
     format!("the chamfer is {} mm at its narrowest, {} mm asked", show_mm((width * 100.0).floor() / 100.0), show_mm(asked))
 }
 
+/// The warning for a loft made although its walls cross each other slightly, the width rounded up to
+/// a thousandth.
+fn loft_sliver_note(sliver: &kernel::LoftSliver) -> String {
+    let [x, y, z] = sliver.at.map(|v| show_mm((v * 100.0).round() / 100.0 + 0.0));
+    let width = show_mm((sliver.width * 1000.0).ceil().max(1.0) / 1000.0);
+    format!(
+        "the loft's walls cross each other slightly, by about {width} mm near ({x}, {y}, {z}): a simpler section between, such as a rectangle, can keep them apart"
+    )
+}
+
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
 fn reduced_note(used: &[f64], asked: f64) -> String {
     let mut values: Vec<f64> = used.iter().copied().filter(|r| *r < asked).collect();
@@ -26051,6 +26061,8 @@ fn feature_tools_with_constructor(
                 }
                 _ => None,
             };
+            // what an earlier loft on this thread noted is not this one's
+            let _ = kernel::take_loft_sliver();
             let body = if let Some(line) = centerline.as_ref().or(rail_centerline) {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
@@ -26107,6 +26119,9 @@ fn feature_tools_with_constructor(
                     kernel::loft_with_rails_shaped(&outlines, &joins, &rails, fit, &shape)?
                 }
             };
+            if let Some(sliver) = kernel::take_loft_sliver() {
+                append_warning(warning, loft_sliver_note(&sliver));
+            }
             let roles = crate::lineage::SectionRoles {
                 sections: sketches
                     .into_iter()

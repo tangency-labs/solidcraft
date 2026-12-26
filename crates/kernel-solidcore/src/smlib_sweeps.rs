@@ -3062,13 +3062,25 @@ mod imp {
         if homogeneous_spacing || !curves_spacing_matters(curves) {
             return build(homogeneous_spacing);
         }
+        // Of two lofts made here only the one kept says where its walls cross slightly.
+        let earlier = solidcore_ops::sweep::take_loft_sliver();
+        let build = |homogeneous| build(homogeneous).map(|b| (b, solidcore_ops::sweep::take_loft_sliver()));
         // The check does not see a solid that is inside out. Of every loft that is asked by a
         // ray first, which costs little; one taken instead always has its volume measured. Nor
         // does it see walls that pass through each other, so that one must also have its sections
         // and not cross itself.
         let surely =
             |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b, sections));
-        first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
+        let made = first_sound(build, |(b, _)| Ok(passes_its_check(b)? && !b.is_inside_out()), |(b, _)| surely(b));
+        let _ = solidcore_ops::sweep::take_loft_sliver();
+        let (body, sliver) = match made {
+            Ok((body, sliver)) => (Ok(body), sliver),
+            Err(e) => (Err(e), None),
+        };
+        for sliver in [earlier, sliver].into_iter().flatten() {
+            solidcore_ops::sweep::note_loft_sliver(sliver);
+        }
+        body
     }
 
     /// Whether `body`, a loft through `sections`, has its material where they are: a point inside

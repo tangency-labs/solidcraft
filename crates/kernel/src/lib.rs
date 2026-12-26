@@ -364,6 +364,22 @@ pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     None
 }
 
+/// Where the walls of a loft cross slightly (the stub build makes no loft).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftSliver {
+    /// A place where they cross.
+    pub at: [f64; 3],
+    /// The width of the loop they cut off the loft's outline there.
+    pub width: f64,
+}
+/// The [`LoftSliver`] of a loft made (the stub build makes none).
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn take_loft_sliver() -> Option<LoftSliver> {
+    None
+}
+
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]

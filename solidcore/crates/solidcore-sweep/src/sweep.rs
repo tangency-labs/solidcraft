@@ -27,6 +27,7 @@ pub use solidcore_kernel::sweep::skin_ends;
 pub mod skin_flat_walls;
 pub mod skin_planar_g1;
 pub mod skin_round_walls;
+pub mod skin_walls_cross;
 pub mod stations;
 pub mod sweep_clearance;
 pub mod swept_volume;

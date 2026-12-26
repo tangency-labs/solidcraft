@@ -190,6 +190,7 @@ fn a_loft_whose_walls_cross_by_a_hair_builds() {
         run(&mut s, "sketch.finish", json!({}));
     }
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S30"}, {"sketch": "S60"}], "body_name": "Bar"}));
+    assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{:?}", s.model.results);
     let bar = run(&mut s, "inspect.measure", json!({"bodies": ["Bar"]}))["bodies"][0].clone();
     assert_eq!(bar["closed"], json!(true), "{bar}");
     assert!((bar["volume_mm3"].as_f64().unwrap() - 72_893.1).abs() < 0.5, "{bar}");
@@ -276,6 +277,143 @@ fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
     run(&mut opened, "edit.redo", json!({}));
     let kept = volumes(&mut opened);
     assert!(as_saved(&kept), "the saved body is kept after redo: {kept:?}");
+}
+
+/// Two designs saved by the SolidCraft 0.72.0 release CLI, a comb outline lofted 40 mm up to a round
+/// section, whose walls crossed each other: `loft-comb-to-circle-0.72.0.sc` (#34009, 20 edges to a
+/// circle, 13,440.95 mm³) and `loft-comb-to-ellipse-0.72.0.sc` (#39992, 16 edges to an ellipse,
+/// 11,014.09 mm³). Their walls now stay apart. Opened, the saved body is shown and kept and the user
+/// is told the loft came out differently, and Undo shows it rebuilt: 40 mm times the mean of the
+/// areas of the sections between, 15,080 and 12,600 mm³ by adding them up apart from the kernel (how
+/// a wide arc's points are spaced moves it by less than 1 %).
+#[test]
+fn a_loft_of_a_comb_to_a_round_section_saved_by_0_72_0_is_kept_as_saved() {
+    for (file, saved, now) in [("loft-comb-to-circle-0.72.0.sc", 13_440.95, 15_080.0), ("loft-comb-to-ellipse-0.72.0.sc", 11_014.09, 12_600.0)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo"), "{file}: {said}");
+        let kept = volume(&mut opened);
+        assert!((kept - saved).abs() < 0.01, "{file}, the saved body is shown: {kept}");
+        run(&mut opened, "edit.undo", json!({}));
+        let rebuilt = volume(&mut opened);
+        assert!((rebuilt - now).abs() < 0.01 * now, "{file}, rebuilt: {rebuilt}");
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", opened.model.results);
+    }
+}
+
+/// A comb outline lofted through a circle to the comb again, 40 mm apart, folds its side faces
+/// through each other on the +x side (sections of a mesh of the body 0.72.0 made cross themselves
+/// 14.5 to 18.5 mm from either end): refused, saying what to do. Through a square its walls stay
+/// apart, and it builds as before, 33,786.11 mm³ in 0.72.0.
+#[test]
+fn a_loft_through_three_sections_whose_walls_cross_is_refused() {
+    let comb = json!({"points": [[-18, 0], [18, 0], [18, 16], [14, 16], [14, 6], [10, 6], [10, 16], [6, 16], [6, 6], [2, 6], [2, 16], [-2, 16], [-2, 6], [-6, 6], [-6, 16], [-10, 16], [-10, 6], [-14, 6], [-14, 16], [-18, 16]], "infer": false, "closed": true});
+    let loft = |command: &str, middle: Value| {
+        let mut s = crate::session();
+        for (z, command, curve) in [(0, "sketch.line", &comb), (40, command, &middle), (80, "sketch.line", &comb)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z}));
+            run(&mut s, command, curve.clone());
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let made =
+            s.execute("solid.loft", &json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
+        (s, made)
+    };
+    let (_, made) = loft("sketch.circle.center", json!({"center": [0, 8], "radius": 10}));
+    let said = made.map(|v| v.to_string()).unwrap_err().to_string();
+    assert!(said.contains("loft walls cross") && said.contains("add an intermediate section"), "{said}");
+    let (mut s, made) = loft("sketch.line", json!({"points": [[-10, -2], [10, -2], [10, 18], [-10, 18]], "infer": false, "closed": true}));
+    assert!(made.is_ok(), "{made:?}");
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 33_786.11).abs() < 0.01, "{volume}");
+}
+
+/// A dovetail outline lofted through a circle to itself: beside the slot's mouth two walls pass
+/// through each other by 0.14 mm on a body 94 mm across (the loop the 0.72.0 body's surfaces cut
+/// off at heights about 16 mm from either end, measured apart from the kernel), less than 0.2 % of
+/// its size. It is made, and its warning says so, with the place and what helps; the warning is kept
+/// when the design is saved and opened. Through a square there is none.
+#[test]
+fn a_loft_whose_walls_cross_slightly_is_made_and_says_so() {
+    let dovetail = json!({"points": [[-20, -10], [20, -10], [20, 8], [5.3, 8], [11.2, -7.2], [-11.2, -7.2], [-5.3, 8], [-20, 8]], "infer": false, "closed": true});
+    let loft = |command: &str, middle: Value| {
+        let mut s = crate::session();
+        for (z, command, curve) in [(0, "sketch.line", &dovetail), (40, command, &middle), (80, "sketch.line", &dovetail)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z}));
+            run(&mut s, command, curve.clone());
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let made =
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
+        (s, made)
+    };
+    let (s, made) = loft("sketch.circle.center", json!({"center": [3.5, 0], "radius": 12}));
+    let said = made["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("walls cross each other slightly, by about 0.1") && said.contains("a simpler section between"), "{made}");
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let model = solidcraft_doc::Model::adopt(&doc, &cache.expect("saved model cache")).unwrap();
+    assert!(model.results.iter().any(|r| r.warning.as_deref() == Some(said)), "{:?}", model.results);
+    let (_, made) = loft("sketch.line", json!({"points": [[-8.5, -12], [15.5, -12], [15.5, 12], [-8.5, 12]], "infer": false, "closed": true}));
+    assert!(made["warning"].is_null(), "{made}");
+}
+
+/// A C outline 40 by 30 whose two lips, 3 thick, point at each other across a gap of 4 mm in the
+/// first section and 0.4 mm in the two after it, 40 mm apart. The gap follows a parabola, lowest at
+/// three quarters of the way: -0.05 mm, so the lips run into each other by that on a body 94 mm
+/// across. It is made as in 0.72.0, 30,240 mm³, and its warning says so. With 0.6 mm the gap stays
+/// open and there is none. Nor is there one where the lips overlap by less than 0.01 mm, which
+/// nobody can see (#40474): 0.02 is said, 0.004 is not, and both are made.
+#[test]
+fn a_loft_whose_lips_run_slightly_into_each_other_is_made_and_says_so() {
+    let loft = |gap: f64| {
+        let mut s = crate::session();
+        for (z, g) in [(0, 4.0), (40, gap), (80, gap)] {
+            let (left, right) = (20.0 - g / 2.0, 20.0 + g / 2.0);
+            let c = json!({"points": [[0, 0], [40, 0], [40, 29], [right, 29], [right, 26], [37, 26], [37, 3], [3, 3], [3, 27], [left, 27], [left, 30], [0, 30]], "infer": false, "closed": true});
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z}));
+            run(&mut s, "sketch.line", c);
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let made =
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        (made, volume)
+    };
+    let (made, volume) = loft(0.4);
+    assert!(made["warning"].as_str().unwrap_or_default().contains("walls cross each other slightly"), "{made}");
+    assert!((volume - 30_240.0).abs() < 0.01, "{volume}");
+    let (made, _) = loft(0.6);
+    assert!(made["warning"].is_null(), "{made}");
+    for (overlap, said) in [(0.02, true), (0.004, false)] {
+        // The gap at its lowest is (9 g - 4) / 8 for the gap `g`; the volume is the integral of the
+        // outline's area, 279 + 3 (34 - gap), over the 80 mm.
+        let gap = (4.0 - 8.0 * overlap) / 9.0;
+        let (made, volume) = loft(gap);
+        assert_eq!(made["warning"].as_str().is_some_and(|w| w.contains("walls cross each other slightly")), said, "{overlap}: {made}");
+        assert!((volume - (30_480.0 - 40.0 * (4.0 + 5.0 * gap))).abs() < 0.01, "{overlap}: {volume}");
+    }
+}
+
+/// `loft-comb-circle-comb-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the comb,
+/// circle and comb above, whose walls cross, 25,929.89 mm³. Opened now, the saved body is shown and
+/// kept and the user is told why it is no longer built.
+#[test]
+fn a_loft_through_three_sections_whose_walls_cross_saved_by_0_72_0_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-comb-circle-comb-0.72.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(opened.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross")));
+    let volume = run(&mut opened, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 25_929.89).abs() < 0.01, "the saved body is shown: {volume}");
 }
 
 /// `loft-groove-floor-turns-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: #36702's

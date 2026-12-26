@@ -10142,13 +10142,38 @@ mod tests {
     }
 
     /// A check on request finds a body two of whose faces cross, which the check after each
-    /// feature does not look for: the loft of a 20-edge comb outline to a circle (kernel case
-    /// sweeps/2570, #34009) folds its side faces through each other on the +x side, from about
-    /// z 22.6 to 28.2, where a mesh of the body shows its triangles crossing and the mirror
-    /// side shows none. The loft builds, and the check on request names the body and a point of the
-    /// fold.
+    /// feature does not look for: `loft-comb-to-circle-0.72.0.sc`, a 20-edge comb outline (kernel
+    /// case sweeps/2570) lofted to a circle by 0.72.0, which folded its side faces through each
+    /// other on the +x side, from about z 22.6 to 28.2, where a mesh of the body shows its triangles
+    /// crossing and the mirror side shows none. Opened, the body is kept as saved, and the check on
+    /// request names it and a point of the fold. Built now, to a circle (#34009) or an ellipse
+    /// (#39992), the walls stay apart. The volume to the circle is 40 mm times the mean of the areas
+    /// of the sections between, 15080 mm³ by adding them up apart from the kernel (13441 when the
+    /// walls crossed; how a wide arc's points are spaced moves it by less than 1 %).
     #[test]
     fn a_check_on_request_finds_the_comb_loft_whose_faces_cross() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-comb-to-circle-0.72.0.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        let checked = run(&mut s, "diagnostics.validation", json!({"prove": true}));
+        let crossings = checked["crossings"].as_array().unwrap();
+        assert_eq!(crossings.len(), 1, "{checked}");
+        let at: Vec<f64> = crossings[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        // which edge is met first depends on the body's edge order
+        assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
+
+        let (mut s, checked) = comb_loft("sketch.circle.center", json!({"center": [0, 8], "radius": 10}));
+        assert_eq!(checked["crossings"], json!([]), "{checked}");
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 15_080.0).abs() < 150.0, "{volume}");
+        let (_, checked) = comb_loft("sketch.ellipse", json!({"center": [0, 8], "major": [12, 8], "minor": [0, 17]}));
+        assert_eq!(checked["crossings"], json!([]), "{checked}");
+    }
+
+    /// A design with a 20-edge comb outline lofted 40 mm up to the curve `command` draws, and the
+    /// answer of the check on request.
+    fn comb_loft(command: &str, curve: Value) -> (Session, Value) {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Comb"}));
         run(
@@ -10158,17 +10183,11 @@ mod tests {
         );
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 40.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Round"}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 8], "radius": 10}));
+        run(&mut s, command, curve);
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Comb"}, {"sketch": "Round"}], "operation": "new"}));
         let checked = run(&mut s, "diagnostics.validation", json!({"prove": true}));
-        let crossings = checked["crossings"].as_array().unwrap();
-        assert_eq!(crossings.len(), 1, "{checked}");
-        let at: Vec<f64> = crossings[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-        // in the fold: x 10 to 12, y 4.5 to 6, z 22 to 29 (a mesh of the body has its triangles
-        // crossing from about (11.25, 5.06, 22.87) up to (10.61, 5.20, 27.91), and none at the
-        // mirror points; which edge is met first depends on the body's edge order)
-        assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
+        (s, checked)
     }
 
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on

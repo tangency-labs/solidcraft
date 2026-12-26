@@ -2642,6 +2642,38 @@ fn matched(homogeneous_spacing: bool) -> SkinStarts {
     }
 }
 
+/// Where the walls of a loft pass through each other so slightly that it was made all the same
+/// (wider, the loft is refused).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftSliver {
+    /// A place where they cross.
+    pub at: [f64; 3],
+    /// The width of the loop they cut off the loft's outline there.
+    pub width: f64,
+}
+
+/// The widest sliver of the lofts this thread has made since it was last asked, forgetting it
+/// (the kernel's `sweep::skin_walls_cross::take_loft_sliver`).
+#[must_use]
+pub fn take_loft_sliver() -> Option<LoftSliver> {
+    solidcore::sweep::skin_walls_cross::take_loft_sliver().map(|s| LoftSliver {
+        at: [s.at.x, s.at.y, s.at.z],
+        width: s.width,
+    })
+}
+
+/// Note `sliver` again for [`take_loft_sliver`], where a caller made more than one loft and keeps
+/// this one.
+pub fn note_loft_sliver(sliver: LoftSliver) {
+    let [x, y, z] = sliver.at;
+    solidcore::sweep::skin_walls_cross::note_loft_sliver(
+        solidcore::sweep::skin_walls_cross::Sliver {
+            at: Vec3::new(x, y, z),
+            width: sliver.width,
+        },
+    );
+}
+
 /// The skin of [`loft`], [`loft_with`] and [`loft_leaving`], its sections started as `starts`
 /// says.
 fn skinned_loft(
@@ -5592,6 +5624,78 @@ mod tests {
             let got = body.volume(1.0e-3).expect("volume");
             assert!((got - 92_969.0).abs() < 30.0, "{degrees}: {got}");
         }
+    }
+
+    /// A comb outline of 20 edges through a circle, each edge with the arc at its share of the
+    /// comb's length round from the comb's first corner's direction, the comb's corner `i` at the
+    /// circle's break `i + 1`: on the +x side the walls turn against the teeth and pass through
+    /// each other, about a third of the way from the comb to the circle. No wall between them turns
+    /// round. Refused through two sections and three; from the comb to itself, smaller in between,
+    /// the walls stay apart and it builds.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // where the test's own comb starts, not ops geometry
+    fn a_loft_of_a_comb_through_a_circle_is_refused_where_its_walls_cross() {
+        use std::f64::consts::TAU;
+        let mut comb = vec![[-18.0, 0.0], [18.0, 0.0], [18.0, 16.0]];
+        for tooth in [14.0, 6.0, -2.0, -10.0] {
+            comb.extend([
+                [tooth, 16.0],
+                [tooth, 6.0],
+                [tooth - 4.0, 6.0],
+                [tooth - 4.0, 16.0],
+            ]);
+        }
+        comb.push([-18.0, 16.0]);
+        // The round of the comb: its bottom 36, a side 16, then 4 and 10 by turns, and a side 16.
+        let mut round = vec![0.0, 36.0, 52.0];
+        for _ in 0..4 {
+            for step in [4.0, 10.0, 4.0, 10.0] {
+                round.push(round[round.len() - 1] + step);
+            }
+        }
+        round.push(round[round.len() - 1] + 4.0);
+        assert_eq!((comb.len(), round.len()), (20, 20));
+        let whole = round[19] + 16.0;
+        assert_eq!(whole, 184.0);
+        // The first corner's direction from the comb's centroid, 89/13 up.
+        let first = solidcore::math::det::atan2(-89.0 / 13.0, -18.0);
+        let start = |i: usize| {
+            let turns = if i >= 20 { TAU } else { 0.0 };
+            first + TAU * round[i % 20] / whole + turns
+        };
+        // Sections stand at x, their corners in y and z, as `outline` draws them.
+        let circle = |x: f64| -> Vec<Curve> {
+            (1..=20)
+                .map(|i| Curve::Arc {
+                    center: [x, 0.0, 8.0],
+                    axis: [1.0, 0.0, 0.0],
+                    reference: [0.0, 1.0, 0.0],
+                    radius: 10.0,
+                    start: start(i),
+                    end: start(i + 1),
+                })
+                .collect()
+        };
+        let refused = [
+            (vec![outline(0.0, &comb), circle(40.0)], 1),
+            (
+                vec![outline(0.0, &comb), circle(40.0), outline(80.0, &comb)],
+                2,
+            ),
+        ];
+        for (sections, degree) in refused {
+            let said = loft(&sections, degree, true)
+                .expect_err("the walls cross")
+                .to_string();
+            assert!(said.contains("walls cross"), "{said}");
+        }
+        let small: Vec<[f64; 2]> = comb.iter().map(|[y, z]| [0.6 * y, 4.0 + 0.6 * z]).collect();
+        let apart = [
+            outline(0.0, &comb),
+            outline(40.0, &small),
+            outline(80.0, &comb),
+        ];
+        assert!(loft(&apart, 2, true).is_ok());
     }
 
     /// A square of side 20 turned 40 degrees from each section to the next, three sections 30

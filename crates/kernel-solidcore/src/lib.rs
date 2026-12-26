@@ -666,6 +666,8 @@ pub use solidcore_ops::measure::cone_radius;
 pub use solidcore_ops::measure::distance_to_line;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
+/// Where the walls of a loft this thread made pass each other slightly, forgetting it.
+pub use solidcore_ops::sweep::{LoftSliver, take_loft_sliver};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;

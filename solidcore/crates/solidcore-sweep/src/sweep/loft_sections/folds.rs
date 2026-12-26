@@ -186,7 +186,7 @@ impl<'a> RunParams<'a> {
     }
 
     /// The point and the derivative's direction at the parameter `u` of run `r`.
-    fn at(&self, r: usize, u: f64) -> Option<(Point2, Vec2)> {
+    pub(super) fn at(&self, r: usize, u: f64) -> Option<(Point2, Vec2)> {
         let (i, t) = self.place(r, u)?;
         let s = self.segs.get(i)?;
         Some((s.point_at(t), derivative(s, t)))
