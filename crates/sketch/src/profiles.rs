@@ -629,6 +629,7 @@ fn restore_exact(
     param_ranges: &[Option<[f64; 2]>],
     tags: &[Option<(Piece, bool)>],
     exact: &std::collections::HashMap<usize, Vec<Seg2>>,
+    straight_conics: &std::collections::HashMap<usize, Seg2>,
 ) -> (Vec<Seg2>, Vec<LoopSegSource>) {
     let plain_sources = || {
         curves
@@ -730,10 +731,10 @@ fn restore_exact(
         match crossing {
             Some((p, ta, tb)) if p.dist(p0) < 1e-2 => {
                 if let Some(x) = runs.get_mut(a) {
-                    x.set_end(p, ta);
+                    x.set_end(p, ta, straight_conics);
                 }
                 if let Some(x) = runs.get_mut(b) {
-                    x.set_start(p, tb);
+                    x.set_start(p, tb, straight_conics);
                 }
             }
             // The chords' crossing isn't the curves': only the piece holding it stays a chord.
@@ -814,7 +815,7 @@ impl Run {
             Run::Exact { seg, t0, .. } => Some((**seg, *t0)),
         }
     }
-    fn set_end(&mut self, p: Vec2, t: f64) {
+    fn set_end(&mut self, p: Vec2, t: f64, straight_conics: &std::collections::HashMap<usize, Seg2>) {
         match self {
             Run::Plain(v) => {
                 if let Some((s, src)) = v.last_mut() {
@@ -822,7 +823,10 @@ impl Run {
                     if matches!(*s, Seg2::Line { .. })
                         && let Some(LoopParamSpan::Range([t0, t1])) = src.span.as_mut()
                     {
-                        *t1 = moved_range_param(a, b, p, *t0, *t1);
+                        *t1 = match straight_conics.get(&src.curve) {
+                            Some(conic) => conic.closest_param(p),
+                            None => moved_range_param(a, b, p, *t0, *t1),
+                        };
                     }
                     *s = with_end(*s, p);
                 }
@@ -830,7 +834,7 @@ impl Run {
             Run::Exact { t1, .. } => *t1 = t,
         }
     }
-    fn set_start(&mut self, p: Vec2, t: f64) {
+    fn set_start(&mut self, p: Vec2, t: f64, straight_conics: &std::collections::HashMap<usize, Seg2>) {
         match self {
             Run::Plain(v) => {
                 if let Some((s, src)) = v.first_mut() {
@@ -838,7 +842,10 @@ impl Run {
                     if matches!(*s, Seg2::Line { .. })
                         && let Some(LoopParamSpan::Range([t0, t1])) = src.span.as_mut()
                     {
-                        *t0 = moved_range_param(b, a, p, *t1, *t0);
+                        *t0 = match straight_conics.get(&src.curve) {
+                            Some(conic) => conic.closest_param(p),
+                            None => moved_range_param(b, a, p, *t1, *t0),
+                        };
                     }
                     *s = with_end(s.reversed(), p).reversed();
                 }
@@ -2677,7 +2684,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     && a.dist(b) > MERGE_TOL
                 {
                     if let Some(conic) = sk.exact_segs(ci).and_then(|v| v.into_iter().next()) {
-                        straight_conic_segs.insert(shapes.len(), conic);
+                        straight_conic_segs.insert(ci, conic);
                     }
                     shapes.push((ci, Shape::Line { a, b }));
                     shape_ranges.resize(shapes.len() - 1, None);
@@ -3178,7 +3185,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                         let last = piece + 2 == ps.len();
                         let u = node(p, first.then(|| endpoints.map(|(a, _)| a)).flatten());
                         let v = node(q, last.then(|| endpoints.map(|(_, b)| b)).flatten());
-                        let param_range = match straight_conic_segs.get(&k) {
+                        let param_range = match straight_conic_segs.get(ci) {
                             Some(conic) => Some([conic.closest_param(p), conic.closest_param(q)]),
                             None => base_range.map(|[r0, r1]| [r0 + (r1 - r0) * fw[0], r0 + (r1 - r0) * fw[1]]),
                         };
@@ -3399,7 +3406,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut coverage_tags, &keep);
             }
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
-            let (restored, mut seg_sources) = restore_exact(segs, &edge_curves, &ids, &param_ranges, &ptags, &exact);
+            let (restored, mut seg_sources) = restore_exact(segs, &edge_curves, &ids, &param_ranges, &ptags, &exact, &straight_conic_segs);
             for src in &mut seg_sources {
                 src.closed = closed_curves.contains(&src.curve);
             }
@@ -7315,5 +7322,46 @@ mod tests {
         let left_con = cps.iter().find(|p| p.centroid.x < 3.5).unwrap();
         let con_pc = left_con.outer_pieces(&sk_con).unwrap().into_iter().find(|pc| pc.curve == "con").unwrap();
         assert!((con_pc.params[0] - 0.0).abs() < 1e-6 && (con_pc.params[1] - 0.5).abs() < 1e-4, "{con_pc:?}");
+
+        // Moving a straight conic's endpoint in Run::set_end / Run::set_start recomputes from the conic.
+        let conic = Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(2.0, 0.0), b: Vec2::new(10.0, 0.0), w: 1.0 };
+        let mut conics = std::collections::HashMap::new();
+        conics.insert(0, conic);
+        let mk_run = |a: Vec2, b: Vec2, range: [f64; 2]| {
+            Run::Plain(vec![(
+                Seg2::Line { a, b },
+                LoopSegSource { curve: 0, id: "con".into(), span: Some(LoopParamSpan::Range(range)), closed: false },
+            )])
+        };
+        let mut end_run = mk_run(Vec2::new(0.0, 0.0), Vec2::new(3.495, 0.0), [0.0, conic.closest_param(Vec2::new(3.495, 0.0))]);
+        end_run.set_end(Vec2::new(3.5, 0.0), 0.0, &conics);
+        let mut out_s = Vec::new();
+        let mut out_src = Vec::new();
+        end_run.push_into(&mut out_s, &mut out_src);
+        assert_eq!(
+            out_src[0]
+                .span
+                .map(|s| match s {
+                    LoopParamSpan::Range(r) => r,
+                    _ => [f64::NAN; 2],
+                })
+                .map(|r| (r[1] - 0.5).abs() < 1e-6),
+            Some(true)
+        );
+        let mut start_run = mk_run(Vec2::new(3.495, 0.0), Vec2::new(10.0, 0.0), [conic.closest_param(Vec2::new(3.495, 0.0)), 1.0]);
+        start_run.set_start(Vec2::new(3.5, 0.0), 0.0, &conics);
+        out_s.clear();
+        out_src.clear();
+        start_run.push_into(&mut out_s, &mut out_src);
+        assert_eq!(
+            out_src[0]
+                .span
+                .map(|s| match s {
+                    LoopParamSpan::Range(r) => r,
+                    _ => [f64::NAN; 2],
+                })
+                .map(|r| (r[0] - 0.5).abs() < 1e-6),
+            Some(true)
+        );
     }
 }
