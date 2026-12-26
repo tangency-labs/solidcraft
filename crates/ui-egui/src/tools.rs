@@ -6,6 +6,7 @@ use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_ui_intent::form::registration::{Definition, Registration};
 
 use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
@@ -13,7 +14,13 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+pub const REGISTRATIONS: &[Definition] = &[
+    crate::drawing_edge_indication_tool_panel::registration,
+    || Ok(Registration::NonInteractive { command: "drawing.edge_indication.add", reason: "the Edge Indication tool's click on the sheet runs it" }),
+    || Ok(Registration::NonInteractive { command: "drawing.edge_indication.edit", reason: "the card of a placed one runs it" }),
+    || Ok(Registration::NonInteractive { command: "drawing.edge_indication.inspect", reason: "it only reads" }),
+    || Ok(Registration::NonInteractive { command: "drawing.edge_indication.remove", reason: "it takes a placed one away at once" }),
+];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
