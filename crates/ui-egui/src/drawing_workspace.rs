@@ -395,7 +395,8 @@ pub fn reset_document(app: &mut SolveApp) {
 
 /// A command in hand, excluding the inspector that simply follows selection.
 pub(crate) fn tool_active(app: &SolveApp) -> bool {
-    app.drawing_workspace.options.is_some() && app.drawing_workspace.shown_for.is_none()
+    let state = &app.drawing_workspace;
+    state.add_sheet.is_some() || (state.options.is_some() && state.shown_for.is_none())
 }
 
 pub(crate) fn placing_view(app: &SolveApp) -> bool {
@@ -2114,6 +2115,21 @@ mod tests {
         h.app.run("drawing.create", serde_json::json!({})).unwrap();
         h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
         h.app.session.open_drawing
+    }
+
+    #[test]
+    fn add_sheet_is_active_but_a_selection_inspector_is_idle() {
+        let mut h = Harness::new();
+        let drawing = drawing_with_a_view(&mut h).unwrap();
+        let object = h.app.session.drawing("test").unwrap().views[0].id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing, object }];
+        follow_selection(&mut h.app);
+        assert_eq!(h.app.drawing_workspace.shown_for, Some(object));
+        assert!(!tool_active(&h.app));
+
+        open_add_sheet(&mut h.app);
+        assert!(h.app.drawing_workspace.options.is_none());
+        assert!(tool_active(&h.app));
     }
 
     /// The ribbon's Renumber numbers the sheet's parts list again in the order it shows, closing

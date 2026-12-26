@@ -444,7 +444,7 @@ pub(crate) fn advance_offer(app: &mut SolveApp, ctx: &egui::Context) {
         || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty() || !i.raw.events.is_empty());
     let Some(a) = &mut app.autosave else { return };
     let quiet_until = match offer {
-        _ if interacting => app.now + QUIET_SECONDS,
+        _ if interacting || busy => app.now + QUIET_SECONDS,
         Offer::Waiting { quiet_until } => quiet_until,
         _ => app.now,
     };

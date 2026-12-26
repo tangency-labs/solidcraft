@@ -114,8 +114,13 @@ mod tests {
         h.frames_at_rest(2.0, 0.05);
         assert!(!super::idle(&h.app) && h.widget("Later").is_none());
         tx.send((job.run(), Duration::from_secs(2))).unwrap();
-        h.frames_at_rest(0.5, 0.01);
+        h.frames_at_rest(0.99, 0.01);
         assert!(super::idle(&h.app));
+        h.frame();
+        assert!(!crate::recovery_ui::offer_ready(&h.app), "still within the quiet second after the sheet finished");
+        h.frame();
+        assert!(!crate::recovery_ui::offer_ready(&h.app), "the first frame past the deadline lets the sheet settle");
+        h.frames_at_rest(0.2, 0.01);
         assert!(h.widget("Later").is_some(), "no input needed after the sheet finished");
     }
 

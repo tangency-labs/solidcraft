@@ -69,7 +69,9 @@ mod winit_pointers;
 mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
+use solidcraft_ui_egui::recovery_ui::Startup;
 use solidcraft_ui_egui::save_job::SaveAsEnd;
+use solidcraft_ui_egui::starting::{Poll, Worker};
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
@@ -2764,9 +2766,6 @@ pub fn run() -> eframe::Result {
                 }
             })
             .until("starting.recovery", move |a: &mut App, _ctx| {
-                use solidcraft_ui_egui::recovery_ui::Startup;
-                use solidcraft_ui_egui::starting::{Poll, Worker};
-
                 solidcraft_engine::crash::phase("recovery");
                 let app = &mut a.solve;
                 // Autosave, and offer what crashed sessions left behind.
@@ -2774,8 +2773,7 @@ pub fn run() -> eframe::Result {
                     // Keep drawing the starting page during folder I/O. No autosave or
                     // restore runs against a partial scan, even on a slow drive.
                     if scan.is_none() {
-                        let folder = dir.clone();
-                        match Worker::spawn("recovery scan", _ctx.clone(), move || Startup::scan(&folder)) {
+                        match spawn_recovery_scan(dir.clone(), _ctx.clone(), wake.clone()) {
                             Ok(worker) => scan = Some(worker),
                             Err(error) => log::warn!("recovery: scanning on the window thread: {error}"),
                         }
@@ -2896,6 +2894,30 @@ pub fn run() -> eframe::Result {
     }
 }
 
+fn spawn_recovery_scan(folder: std::path::PathBuf, ctx: egui::Context, wake: control_server::Wake) -> std::io::Result<Worker<Startup>> {
+    Worker::spawn_with_wake(
+        "recovery scan",
+        move || {
+            // A control request can arrive while setup still blocks app logic. A covered
+            // window may get no frame for a repaint, so resume logic directly too.
+            wake.run_logic_now();
+            ctx.request_repaint();
+        },
+        move || Startup::scan(&folder),
+    )
+}
+
+#[test]
+fn recovery_scan_wakes_logic_with_the_result_ready_without_a_frame() {
+    let h = solidcraft_ui_egui::scenario::Harness::new();
+    let wake = control_server::Wake::default();
+    let (tx, woken) = std::sync::mpsc::channel();
+    wake.set(move || tx.send(()).unwrap());
+    let scan = spawn_recovery_scan(h.dir.join("recovery"), h.ctx.clone(), wake).unwrap();
+    woken.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    assert!(matches!(scan.poll(), Poll::Done(_)));
+}
+
 /// What the 3D view's setup step needs from the window's graphics device.
 struct GpuSetup {
     rs: eframe::egui_wgpu::RenderState,
@@ -2972,7 +2994,6 @@ fn compile_pipelines_off_thread(backend: eframe::wgpu::Backend) -> bool {
 ///
 /// [`Worker`]: solidcraft_ui_egui::starting::Worker
 fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
-    use solidcraft_ui_egui::starting::{Poll, Worker};
     let gpu_meshing = !a.solve.cpu_meshing;
     let (scene_samples, depth_bits) = (gpu.scene_samples, gpu.depth_bits);
     let build = move |rs: &eframe::egui_wgpu::RenderState| {
