@@ -586,9 +586,9 @@ fn solid(i: TOut, front: bool, outer: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    let line = light_line(i, outer);
+    let s = steps(i);
     if (clipped(i.wp)) { discard; }
-    return solid_shaded(i, front, k, ndv, fw, line);
+    return solid_shaded(i, front, outer, k, ndv, fw, s);
 }
 
 /// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
@@ -599,18 +599,18 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    return solid_shaded(i, front, k, ndv, fw, light_line(i, front));
+    let s = steps(i);
+    return solid_shaded(i, front, front, k, ndv, fw, s);
 }
 
-/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before, and `line` its shade
-/// under the light line, which takes one too.
-fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32, line: f32) -> vec4<f32> {
+/// `solid` past its cut: `k`, `ndv`, `fw` and `s` its derivatives, taken before.
+fn solid_shaded(i: TOut, front: bool, outer: bool, k: f32, ndv: f32, fw: f32, s: Steps) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
         if (u.ana.x > 8.5) {
-            return out_color(vec4<f32>(vec3<f32>(line), 1.0));
+            return light_line(i, outer, s);
         }
         if (u.ana.x > 7.5) {
             if (thickness_shaded(i)) {
@@ -847,51 +847,82 @@ fn thickness_shaded(i: TOut) -> bool {
     return u.pull.x > 0.5 && i.v < u.ana.y - eps_max;
 }
 
+/// How the normal and the place go on from this pixel to the next ones, right and down: taken
+/// before any branch, for the light line, which measures its own width in pixels.
+struct Steps {
+    n_right: vec3<f32>,
+    n_down: vec3<f32>,
+    right: vec3<f32>,
+    down: vec3<f32>,
+};
+
+fn steps(i: TOut) -> Steps {
+    var s: Steps;
+    s.n_right = dpdx(i.n);
+    s.n_down = dpdy(i.n);
+    s.right = dpdx(i.wp);
+    s.down = dpdy(i.wp);
+    return s;
+}
+
+/// `v` made unit length, or short where it is next to nothing.
+fn unit(v: vec3<f32>) -> vec3<f32> {
+    return v * inverseSqrt(max(dot(v, v), 1e-12));
+}
+
+/// The way from `p` straight to the light line's light: the part along the light says only which
+/// of its points was given.
+fn to_light(p: vec3<f32>) -> vec3<f32> {
+    let reach = vec3<f32>(u.ana.z, u.ana.w, u.pull.w) - p;
+    return reach - u.pull.xyz * dot(reach, u.pull.xyz);
+}
+
+/// How far a line along `n` passes the light that lies `to` away from where it starts, its sign
+/// the side it passes on, so that it runs evenly through 0. A normal along the light runs beside
+/// it, and rounding would pick the way across from pixel to pixel (a flat face flickered so,
+/// #2153): there it is the distance between the two.
+fn light_miss(n: vec3<f32>, to: vec3<f32>) -> f32 {
+    let across = cross(u.pull.xyz, n);
+    let lean = length(across);
+    return select(length(to), dot(across, to) / max(lean, 1e-3), lean > 1e-3);
+}
+
 /// The light line (mode 9), the highlight of one straight light: the line along `pull.xyz` through
 /// the point (`ana.z`, `ana.w`, `pull.w`). White where the line through the surface point along
-/// its normal passes the light within `ana.y`, else a middle grey; 0 in every other mode. It takes
-/// the place and the normal alone, not the view, so it stays where it is on the model as the view
-/// turns. Measured as a distance the band is as wide as asked on every flat face, however the face
-/// leans, and even along a round that runs across the light. Called before any branch that
-/// returns, for its derivative (see `solid`).
-fn light_line(i: TOut, outer: bool) -> f32 {
-    var shade = 0.0;
-    if (u.ana.x > 8.5) {
-        // The normal of the side the eye sees: both sides of an open surface can face the light.
-        // On the outline's last pixels a closed body's far wall can win a sample from inside, and
-        // a triangle narrower than a pixel reads its normal beyond its own corners. Both would
-        // leave specks, so a normal that turns away from the eye there counts as the outline's.
-        let ray = normalize(view_ray(i.wp));
-        let outward = normalize(i.n);
-        let away = dot(outward, ray);
-        let inner = !outer && away > 2.0 * fwidth(away);
-        let rim = outward - ray * max(away, 0.0);
-        let n = select(rim * inverseSqrt(max(dot(rim, rim), 1e-12)), -outward, inner);
-        let light = u.pull.xyz;
-        let reach = vec3<f32>(u.ana.z, u.ana.w, u.pull.w) - i.wp;
-        // Straight to the light: the part along it says only which of its points was given.
-        let to = reach - light * dot(reach, light);
-        let across = cross(light, n);
-        let lean = length(across);
-        // A normal along the light runs beside it, and rounding would pick the way across from
-        // pixel to pixel (a flat face flickered so, #2153): there it is the distance between the
-        // two. Else signed, so that it runs evenly through the middle of the band.
-        let miss = select(length(to), dot(across, to) / max(lean, 1e-3), lean > 1e-3);
-        // A tight round narrows the band to less than a pixel, which would draw as loose dots:
-        // the line is never thinner than about 1.5 px. Where the normal comes along the light
-        // within the next pixels the distance jumps (it changes sides, or to the case above),
-        // which is no line.
-        let steady = lean > 1e-3 + 2.0 * length(fwidth(n));
-        let reached = abs(miss) <= max(u.ana.y, select(0.0, 0.75 * fwidth(miss), steady));
-        // Not on the far side, whose normals meet the light behind the face. A light lying in the
-        // face itself counts as in front of it, whichever way rounding turns.
-        let front = dot(to, n) >= -1e-3 * u.ana.y;
-        // Greys by a lamp that stands still too: they tell the faces apart beside the one line,
-        // and the same spot keeps its colour from every view.
-        let grey = 0.36 + 0.12 * dot(n, vec3<f32>(-0.36, -0.48, 0.8));
-        shade = select(grey, 0.95, reached && front);
-    }
-    return shade;
+/// its normal passes the light within `ana.y`, else a middle grey. It takes the place and the
+/// normal alone, not the view, so it stays where it is on the model as the view turns. Measured as
+/// a distance the band is as wide as asked on every flat face, however the face leans, and even
+/// along a round that runs across the light.
+fn light_line(i: TOut, outer: bool, s: Steps) -> vec4<f32> {
+    let outward = unit(i.n);
+    let turn_right = unit(i.n + s.n_right) - outward;
+    let turn_down = unit(i.n + s.n_down) - outward;
+    // The normal of the side the eye sees: both sides of an open surface can face the light.
+    // On the outline's last pixels a closed body's far wall can win a sample from inside, and
+    // a triangle narrower than a pixel reads its normal beyond its own corners. Both would
+    // leave specks, so a normal that turns away from the eye there counts as the outline's.
+    let ray = unit(view_ray(i.wp));
+    let away = dot(outward, ray);
+    let inner = !outer && away > 2.0 * (abs(dot(turn_right, ray)) + abs(dot(turn_down, ray)));
+    let side = select(1.0, -1.0, inner);
+    let n = select(unit(outward - ray * max(away, 0.0)), -outward, inner);
+    let to = to_light(i.wp);
+    let miss = light_miss(n, to);
+    // A tight round narrows the band to less than a pixel, which would draw as loose dots: the
+    // line is never thinner than about 1.5 px. Where the normal comes along the light within the
+    // next pixels the distance jumps (it changes sides), which is no line.
+    let right = light_miss(unit(n + side * turn_right), to_light(i.wp + s.right));
+    let down = light_miss(unit(n + side * turn_down), to_light(i.wp + s.down));
+    let steady = length(cross(u.pull.xyz, n)) > 1e-3 + 2.0 * length(abs(turn_right) + abs(turn_down));
+    let least = select(0.0, 0.75 * (abs(right - miss) + abs(down - miss)), steady);
+    // Not on the far side, whose normals meet the light behind the face. A light lying in the
+    // face itself counts as in front of it, whichever way rounding turns.
+    let front = dot(to, n) >= -1e-3 * u.ana.y;
+    // Greys by a lamp that stands still too: they tell the faces apart beside the one line, and
+    // the same spot keeps its colour from every view.
+    let grey = 0.36 + 0.12 * dot(n, vec3<f32>(-0.36, -0.48, 0.8));
+    let shade = select(grey, 0.95, abs(miss) <= max(u.ana.y, least) && front);
+    return out_color(vec4<f32>(vec3<f32>(shade), 1.0));
 }
 
 /// Surface analysis colours, with `k` the surface's curvature worked out by the caller.
