@@ -1385,7 +1385,13 @@ fn round_pair(
         ));
     }
     let confidence = if notes.is_empty() { Confidence::High } else { Confidence::Review };
-    let (pa, pb) = (inside_point(body, q, faces[0], None, Some(a.axis), tol), inside_point(body, q, faces[1], None, Some(b.axis), tol));
+    // A wall cut where it ends is named by the kernel's point well inside each face: an end cut
+    // straight across has an edge along the axis, and a point on it is the end face's as much.
+    let point = |f: usize, axis: Vec3| {
+        let well_inside = cut.as_ref().and_then(|_| body.point_inside_face(f).ok()).map(array);
+        well_inside.or_else(|| inside_point(body, q, f, None, Some(axis), tol))
+    };
+    let (pa, pb) = (point(faces[0], a.axis), point(faces[1], b.axis));
     // As for two flat faces: a pair that cannot be named is left out, and the scan goes on.
     let (Some(pa), Some(pb)) = (pa, pb) else { return Ok(None) };
     Ok(Some(Pair {
@@ -7089,6 +7095,19 @@ mod tests {
         curved_plate(on, 200.0, 204.0, upright(200.0, 45.0), upright(204.0, 45.0), 90.0)
     }
 
+    /// Every round pair's stored points name its two faces and no other: a point on an edge would
+    /// name the face across it as often, and the design could not find the pair again.
+    fn named_by_its_points(part: &Body, a: &Analysis) {
+        for p in a.pairs.iter().filter(|p| p.is_round()) {
+            for (f, at) in p.faces.iter().zip(p.points) {
+                let on: Vec<usize> = (0..part.face_count()).filter(|g| part.point_lies_on_face(*g, vec3(at), 0.05).unwrap().is_some()).collect();
+                assert_eq!(on, [*f], "{at:?}");
+            }
+        }
+        let points: Vec<[[f64; 3]; 2]> = a.pairs.iter().map(|p| p.points).collect();
+        assert_eq!(pairs_at(part, a, &points).unwrap().len(), a.pairs.len());
+    }
+
     #[test]
     fn a_curved_plate_whose_ends_are_cut_upright_gets_its_halfway_arc_cut_by_them() {
         // Its faces sweep 2 asin(45 / 200) and 2 asin(45 / 204). The halfway surface is the arc of
@@ -7102,6 +7121,7 @@ mod tests {
             let [pair] = a.pairs.as_slice() else { panic!("{:?}", a.pairs) };
             assert!(pair.is_round() && pair.confidence == Confidence::High, "{pair:?}");
             assert!((pair.overlap_area - expected).abs() < 1e-3, "{} against {expected}", pair.overlap_area);
+            named_by_its_points(&part, &a);
             let s = sheets(&part, &confident(&a)).unwrap();
             let sheet = surface_body(&s).unwrap();
             let m = solidcraft_kernel::measure(&sheet).unwrap();
@@ -7143,6 +7163,7 @@ mod tests {
             let part = union(&upright_plate(&Plane::XY), &wall_across(top, z));
             let a = analyze(&part, &opts(5.0)).unwrap();
             assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High), "{:?}", a.pairs);
+            named_by_its_points(&part, &a);
             let s = sheets(&part, &confident(&a)).unwrap();
             let notes = report(&a, &s);
             assert!(notes.is_empty(), "{notes:?}");
