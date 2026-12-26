@@ -3200,14 +3200,22 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 }
 
 /// Plan for equal-distance chamfers cut as their half-spaces.
+#[non_exhaustive]
 pub struct ChamferCutPlan {
-    /// The cut at each picked edge, in pick order.
-    pub runs: Vec<RunOut>,
-    /// Pair checks still needed after the cuts are clipped to the original body.
-    pub separation: Option<ChamferCutSeparation>,
+    runs: Vec<RunOut>,
+    separation: Option<ChamferCutSeparation>,
+}
+
+impl ChamferCutPlan {
+    /// The runs in pick order and the pair checks to perform against that order, if any.
+    /// Check the clipped pieces before applying or reordering the runs.
+    pub fn into_parts(self) -> (Vec<RunOut>, Option<ChamferCutSeparation>) {
+        (self.runs, self.separation)
+    }
 }
 
 /// Chamfer pairs with nearby infinite prisms and no shared vertex.
+#[non_exhaustive]
 pub struct ChamferCutSeparation {
     picks: Vec<(StraightWedge, f64)>,
     tolerance: f64,

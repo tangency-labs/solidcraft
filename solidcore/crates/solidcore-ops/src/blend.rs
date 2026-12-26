@@ -11378,8 +11378,9 @@ fn blend_running_out(
             },
             RunOutPlan::ChamferCut { meeting } => match kind {
                 RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each, meeting)?.map(|p| {
-                    separation = p.separation;
-                    p.runs
+                    let (runs, checks) = p.into_parts();
+                    separation = checks;
+                    runs
                 }),
                 RunOutKind::Round => None,
             },
