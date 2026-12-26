@@ -1,17 +1,22 @@
 use super::*;
 
-/// A 50 x 50 x 20 plate with a bore of radius 10 whose top edge has a notch 2 wide and 3 deep across
-/// it, and the rest of that edge rounded from radius `a` at one side of the notch to `b` at the other.
-fn rounded_rim(a: f64, b: f64) -> f64 {
-    let x = -(99.0_f64).sqrt();
+/// A 50 x 50 x 20 plate with a bore of radius `bore` whose top edge has a notch across it, `2 half`
+/// wide, 3 deep and out to x = `-out`, and the rest of that edge, through `at`, rounded from radius `a`
+/// at one side of the notch to `b` at the other.
+fn rounded_rim([bore, half, out]: [f64; 3], at: [f64; 2], a: f64, b: f64) -> f64 {
+    let x = -(bore * bore - half * half).sqrt();
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [-25, -25, 0], "length": 50, "width": 50, "height": 20, "body_name": "B"}));
-    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "axis": "Z", "radius": 10, "height": 30, "operation": "cut", "targets": ["B"]}));
-    run(&mut s, "solid.box", json!({"corner": [-17, -1, 17], "length": 12, "width": 2, "height": 5, "operation": "cut", "targets": ["B"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "axis": "Z", "radius": bore, "height": 30, "operation": "cut", "targets": ["B"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-out, -half, 17], "length": 12, "width": 2.0 * half, "height": 5, "operation": "cut", "targets": ["B"]}),
+    );
     run(
         &mut s,
         "solid.fillet",
-        json!({"type": "variable", "radius": a, "radius2": b, "body": "B", "edges": [[6.824755168458302, -7.309084545317676, 20]], "start": [x, -1, 20]}),
+        json!({"type": "variable", "radius": a, "radius2": b, "body": "B", "edges": [[at[0], at[1], 20]], "start": [x, -half, 20]}),
     );
     volume(&mut s)
 }
@@ -26,9 +31,18 @@ fn rounded_rim(a: f64, b: f64) -> f64 {
 #[test]
 fn a_notched_bores_rim_is_rounded_with_a_radius_that_changes() {
     for (a, b, want, near) in [(0.473, 0.245, 43_672.960_160, 3e-3), (1.0, 0.5, 43_666.957_664, 3e-2)] {
-        let got = rounded_rim(a, b);
+        let got = rounded_rim([10.0, 1.0, 17.0], [6.824755168458302, -7.309084545317676], a, b);
         assert!((got - want).abs() < near, "{a} to {b}: {got}, want {want}");
     }
+}
+
+/// #38863: a rim that builds only with the slight corners of its radius left unsplit, as every round
+/// was before those were split. The volume is worked out as above, for a bore of radius 14.75 and a
+/// notch 7.32 wide, out to 21.3387: 36182.1018 unrounded, less the 4.6095 the round takes.
+#[test]
+fn a_wide_notchs_rim_is_rounded_with_a_radius_that_changes() {
+    let got = rounded_rim([14.75, 3.66, 21.3387], [13.960908055074531, -4.759784267984746], 0.4002, 0.5931);
+    assert!((got - 36_177.492_3).abs() < 3e-3, "{got}");
 }
 
 /// A disc of radius `R` and height 20 cut off at y = -1.506, its rim rounded from 1.4902 to 0.7509

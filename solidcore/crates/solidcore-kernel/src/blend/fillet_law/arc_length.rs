@@ -819,7 +819,7 @@ fn hermite(n0: Node, n1: Node, t: f64) -> (f64, f64, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::PastFit;
+    use super::super::{PastFit, ProofWork, GN_STRAIGHT_PIECES};
     use super::*;
 
     fn node(t: f64) -> Node {
@@ -1039,6 +1039,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A law that goes on straight proves its round the short way, with [`GN_STRAIGHT_PIECES`] for
+    /// every law of the fillet together, so a fillet refused either way does not take minutes; one
+    /// that goes on as its fit does is proved as before (solidcraft#38863).
+    #[test]
+    fn a_round_going_on_straight_has_one_limit_on_its_proofs() {
+        let work = ProofWork::default();
+        let law = |past: &PastFit| {
+            FilletLaw::linear(1.0, 2.0, None)
+                .with_proof_work(&work)
+                .with_past_fit(past)
+        };
+        assert!(!law(&PastFit::default()).proves_shortly());
+        let (one, other) = (law(&PastFit::straight()), law(&PastFit::straight()));
+        assert!(one.proves_shortly() && other.proves_shortly());
+        assert_eq!(one.proof_pieces_left(), GN_STRAIGHT_PIECES);
+        one.count_proof_pieces(GN_STRAIGHT_PIECES - 10);
+        assert_eq!(other.proof_pieces_left(), 10);
+        other.count_proof_pieces(11);
+        assert_eq!(one.proof_pieces_left(), 0);
     }
 
     /// A straight edge as a rational line whose weights are 0.001 and 1: its point is

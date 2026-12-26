@@ -13951,31 +13951,36 @@ fn or_with_corners_after_the_trim<T>(
 /// COMPROMISE: `once`, one attempt at a variable round, with all it tries
 /// ([`law_corners_or_as_before`], [`or_with_trace_ends_closed`], [`or_with_corners_after_the_trim`])
 /// and its laws going on past their fit along the edge as its last piece's polynomial does. Where
-/// that is refused and a law ran away there, to no radius at all ([`PastFit::ran_away`]), one plain
-/// attempt more with them going on straight (a rim cut by a notch, solidcraft#38863). Straight only
-/// second: how far the radius runs out also sets how far the faces are run on, and some rounds
-/// build only as before (a disc with a side cut off).
+/// that is refused as the round's surface could not be built or certified and a law ran away there,
+/// to no radius at all ([`PastFit::ran_away`]), one plain attempt more with them going on straight (a
+/// rim cut by a notch, solidcraft#38863). Straight only second: how far the radius runs out also sets
+/// how far the faces are run on, and some rounds build only as before (a disc with a side cut off).
+/// Corners of the law too slight for the angle test are not split there, as in the retry of
+/// [`law_corners_or_as_before`]: of 500 fillets on such rims (2026-12-26) the 313 that build with them
+/// split build without too, and five more.
 ///
 /// The straight attempt has a limit on its work ([`FilletLaw::with_past_fit`]). Its result passes
 /// the checks every blend's does, and where it does not build the first refusal stands. A
 /// cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn fitted_or_straight_past<T>(body: &Body, once: impl Fn(&PastFit) -> Result<T>) -> Result<T> {
+    use solidcore::blend::fillet_standard_solver::touch_circle::with_law_corners_as_before;
     let fitted = PastFit::default();
     let attempt = || once(&fitted);
     let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, attempt));
     // the body as the first try finds it ([`or_with_corners_after_the_trim`])
     let edits = body.edits_now();
     let refused = match or_with_corners_after_the_trim(body, run, attempt) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-            return Err(e)
+        Err(e @ (Error::BlendFailed { .. } | Error::BlendNotCertified { .. }))
+            if fitted.ran_away() =>
+        {
+            e
         }
-        Err(e) if fitted.ran_away() => e,
         made => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let again = crate::body::expecting_unchanged(body, edits, || {
         crate::attempts::run("ops.blend.law_straight_past_its_fit", || {
-            once(&PastFit::straight())
+            with_law_corners_as_before(|| once(&PastFit::straight()))
         })
     });
     match again {
