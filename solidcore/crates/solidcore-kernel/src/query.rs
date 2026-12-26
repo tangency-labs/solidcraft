@@ -46,6 +46,7 @@ pub mod loop_nesting;
 pub mod moved_face;
 pub mod normal;
 pub mod offset_wall;
+pub mod path_drop;
 pub mod path_plane;
 mod planar_disjoint;
 pub mod plane_touch;

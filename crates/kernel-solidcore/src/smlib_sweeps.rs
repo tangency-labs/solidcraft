@@ -79,6 +79,8 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::first_sound;
+pub(crate) use imp::{drop_path_onto_face, project_path_onto_face};
+
 pub(crate) use imp::{
     at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
     face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
@@ -425,23 +427,55 @@ mod imp {
         direction: Vec3,
     ) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
         let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+        project_curves_onto_face(body, face_at, &c, direction)
+    }
+
+    /// The path spans `path` (sketch pieces or curves in space) projected along `direction`
+    /// onto the face of `body` at `face_at`, as [`project_onto_face`].
+    pub(crate) fn project_path_onto_face(
+        body: &Body,
+        face_at: Vec3,
+        path: &[crate::PathSeg],
+        direction: Vec3,
+    ) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+        let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
+        project_curves_onto_face(body, face_at, &c, direction)
+    }
+
+    fn project_curves_onto_face(body: &Body, face_at: Vec3, c: &[Curve], direction: Vec3) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
         let out = body
             .smlib()?
-            .project_curves(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .project_curves(p(face_at), pick_reach(body), c, p(direction), curve_tolerance(body))
             .map_err(|e| curves_error("curve projection", e))?;
         record_curves(out, "curve projection")
     }
 
-    /// [`project_onto_face`], each curve with the parameters where it turns back at the face's
+    /// The path spans `path` dropped onto the face of `body` at `face_at` square to its surface:
+    /// SMLib's surface drop (each point to its foot on the surface, over the face's parameter
+    /// box), each curve within a millionth of the body's size, as record curves on their
+    /// intervals. A path only partly over the face, or dropped only in part, is refused.
+    pub(crate) fn drop_path_onto_face(body: &Body, face_at: Vec3, path: &[crate::PathSeg]) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+        let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
+        let out = body
+            .smlib()?
+            .drop_path(p(face_at), pick_reach(body), &c, curve_tolerance(body))
+            .map_err(|e| curves_error("curve drop along the face's normal", e))?;
+        match out {
+            solidcraft_smlib::sweeps::DroppedPath::Whole(out) => record_curves(out, "curve drop along the face's normal"),
+            solidcraft_smlib::sweeps::DroppedPath::RunsOff => Err(KernelError::Invalid(
+                "the curve dropped along the face's normal runs off the face's edge; project it along a direction, or pick a face it lies over".into(),
+            )),
+            solidcraft_smlib::sweeps::DroppedPath::Incomplete => Err(KernelError::Invalid(
+                "the curve could not be dropped whole along the face's normal: a part of it would be missing; project it along a direction, or split the curve"
+                    .into(),
+            )),
+        }
+    }
+
+    /// [`project_path_onto_face`], each curve with the parameters where it turns back at the face's
     /// outline seen along `direction` (smlib_project_curves_with_turns).
-    pub(crate) fn project_onto_face_with_turns(
-        body: &Body,
-        face_at: Vec3,
-        plane: &Plane,
-        segs: &[Seg2],
-        direction: Vec3,
-    ) -> Result<Vec<crate::Turning>> {
-        let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+    pub(crate) fn project_onto_face_with_turns(body: &Body, face_at: Vec3, path: &[crate::PathSeg], direction: Vec3) -> Result<Vec<crate::Turning>> {
+        let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
         let out = body
             .smlib()?
             .project_curves_with_turns(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
@@ -451,12 +485,12 @@ mod imp {
         Ok(curves.into_iter().zip(turns).map(|((curve, interval), turns)| crate::Turning { curve, interval, turns }).collect())
     }
 
-    /// [`project_onto_face`] with each piece on the face continued past the face's edges on the
+    /// [`project_path_onto_face`] with each piece on the face continued past the face's edges on the
     /// face's surface extended (smlib_project_curves_past_face): per piece, the face's curves,
     /// their continuation (`None` where there is none) and whether it stops short of the curve's
     /// end at the extension's limit, as record curves on their intervals.
-    pub(crate) fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[Seg2], direction: Vec3) -> Result<Vec<crate::PastFace>> {
-        let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+    pub(crate) fn project_past_face(body: &Body, face_at: Vec3, path: &[crate::PathSeg], direction: Vec3) -> Result<Vec<crate::PastFace>> {
+        let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
         let out = body
             .smlib()?
             .project_curves_past_face(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))

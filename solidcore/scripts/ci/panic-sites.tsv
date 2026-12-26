@@ -30,6 +30,9 @@ crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict_trim	with_capacity	1	proven	Vec::with_capacity(pieces.len())	bounded_bezier_pieces emits at most count - degree pieces and checks count <= MAX_CONTROLS (16384).
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/trim.rs	restrict_trim	with_capacity	2	proven	Vec::with_capacity(p + 1)	restrict_trim checks 1 <= p <= MAX_DEGREE (32) before reserving at most 33 interval controls.
 crates/solidcore-kernel/src/eval/ray_spline.rs	clamp_trim_range	f64::clamp	1	proven	clamp(low, high)	The closure is evaluated only when both bounds are finite and low < high.
+crates/solidcore-kernel/src/query/path_drop.rs	Onto::drop	int-div	1	proven	div_ceil(2)	constant non-zero divisor
+crates/solidcore-kernel/src/query/path_drop.rs	drop_path	Ord::clamp	1	proven	clamp(4, MOST[0])	constant bounds, 4 <= MOST[0] = 512
+crates/solidcore-kernel/src/query/path_drop.rs	drop_path	int-div	1	proven	MOST[1] / curves	curves is .max(1) on the line above, so at least 1
 crates/solidcore-step/src/eval.rs	expanded	with_capacity	1	proven	Vec::with_capacity(total)	total == points + degree + 1 with degree < points, checked just above: at most twice the points, already in memory
 crates/solidcore-step/src/eval.rs	de_boor_lazy	with_capacity	1	proven	Vec::with_capacity(count)	count = degree + 1; every caller gets its span from span_and_window, whose validate_knots refuses degree >= the control-point count, so count is at most the control points already in memory
 crates/solidcore-step/src/read.rs	Reader::bspline_surface	with_capacity	1	proven	Vec::with_capacity(rows.len().min(MAX_CTRL))	rows.len() of rows already in memory, and at most MAX_CTRL
