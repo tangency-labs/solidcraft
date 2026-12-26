@@ -6194,7 +6194,11 @@ pub fn shell_brep_simple_reporting(
     };
     let kept = match first {
         Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return shell_cutting_zones(kernel, original, options, faces),
+        // (what is refused both ways is refused as it was before, with this refusal beside it)
+        Err(refused) => {
+            return shell_cutting_zones(kernel, original, options, faces)
+                .map_err(|before| before.with_retry("with the closing strips taken out", refused))
+        }
         Ok(made) => made,
     };
     let wall = -options.offset.distance;
