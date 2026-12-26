@@ -1093,8 +1093,8 @@ fn set_curve_owner(
 
 #[derive(Clone, Copy)]
 struct SplitUvInput {
-    original: crate::topology::EdgeuseId,
-    new: crate::topology::EdgeuseId,
+    original: EdgeuseId,
+    new: EdgeuseId,
     point: Point3,
     parameter: f64,
     scaled_zero: f64,
@@ -2448,7 +2448,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
 
 /// The face [`face_beside`] makes.
 struct FaceBeside {
-    face: crate::topology::FaceId,
+    face: FaceId,
     faceuse: crate::topology::FaceuseId,
     mate: crate::topology::FaceuseId,
     /// The old surface's natural domain, where the new face's copy is of another kind.
@@ -2461,7 +2461,7 @@ struct FaceBeside {
 fn face_beside(
     k: &Kernel,
     b: &mut Brep,
-    face: crate::topology::FaceId,
+    face: FaceId,
     env: &mut edge::NotifyEnv<'_>,
 ) -> Result<FaceBeside> {
     use crate::topology::face::p2 as fp2;
@@ -2526,15 +2526,11 @@ fn face_beside(
 /// uses `new_fu1` and `new_fu2`; with its two loop uses.
 fn loop_beside(
     b: &mut Brep,
-    face: crate::topology::FaceId,
+    face: FaceId,
     new_fu1: crate::topology::FaceuseId,
     new_fu2: crate::topology::FaceuseId,
     env: &mut edge::NotifyEnv<'_>,
-) -> Result<(
-    LoopId,
-    crate::topology::LoopuseId,
-    crate::topology::LoopuseId,
-)> {
+) -> Result<(LoopId, LoopuseId, LoopuseId)> {
     let new_loop = b.add_loop_record(Loop {
         face,
         edges: Vec::new(),
@@ -2959,7 +2955,7 @@ fn redistribute_seam_trims(
     k: &Kernel,
     b: &mut Brep,
     edge: EdgeId,
-    original_trim_owner: Option<crate::topology::EdgeuseId>,
+    original_trim_owner: Option<EdgeuseId>,
     seam: SurfParamType,
     domain: &crate::geom::extent2d::Extent2d,
 ) -> Result<()> {
@@ -3020,7 +3016,7 @@ fn compute_loop_orientation(
 fn faceuse_remove_loopuse(
     b: &mut Brep,
     fu: crate::topology::FaceuseId,
-    lu: crate::topology::LoopuseId,
+    lu: LoopuseId,
 ) -> Result<()> {
     if b.loopuse(lu)?.faceuse != Some(fu) {
         return Err(defect(
@@ -3045,7 +3041,7 @@ fn faceuse_remove_loopuse(
 fn faceuse_pre_insert_loopuse(
     b: &mut Brep,
     fu: crate::topology::FaceuseId,
-    lu: crate::topology::LoopuseId,
+    lu: LoopuseId,
 ) -> Result<()> {
     b.faceuse_mut(fu)?.loopuses.insert(0, lu);
     b.loopuse_mut(lu)?.faceuse = Some(fu);
@@ -3264,7 +3260,7 @@ fn redistribute_inner_loops(
         face::{p1 as fp1, p2 as fp2},
         loopuse as lu,
     };
-    let outer = |b: &Brep, face| -> Result<crate::topology::LoopuseId> {
+    let outer = |b: &Brep, face| -> Result<LoopuseId> {
         let fu = required(
             fp2::upward_faceuse(b, face)?,
             "split face without upward use",
