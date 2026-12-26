@@ -1,7 +1,10 @@
 //! Plane sections of a loft between translated spline profiles. If each row has a constant signed
 //! height and the heights have opposite signs, the plane equation on the net
 //! is linear in the loft parameter and independent of the profile parameter.
-//! The isocurve keeps the knots of the profile, including across joined spans.
+//! The isocurve keeps the knots of the profile, including across joined spans. Where two
+//! breaks of the profile are so close that the piece between them is shorter than a curve can be,
+//! that piece is left out ([`without_short_pieces`]) and the section is the profile's own curve
+//! before it and its own curve after it.
 
 use super::p2::ClipPurpose;
 use super::Plane;
@@ -9,9 +12,11 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::expansion as exact;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
+use crate::nurbs::b_spline_curve::p3::COSINE_TOL;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, IsoCurveOptions, SurfParamType};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -188,6 +193,144 @@ fn section_uv_curves(
     Ok(Some((spline_uv, plane_uv)))
 }
 
+/// How close all the control points of a piece lie where the check of a B-spline curve refuses it
+/// (`BSplineCurve::has_internal_pole` as the check calls it).
+const PIECE_TOL: f64 = ZONE_TOL_3D / 10.0;
+
+/// What is left of an isocurve without its pieces that are too short to be curves.
+struct Parts {
+    /// The isocurve itself, or its parts before, between, and after the pieces left out.
+    curves: Vec<Curve>,
+    /// Whether it still has a piece that only a trace can do without.
+    traced: bool,
+}
+
+/// `curve` without its pieces too short to be curves. Each lies between two full breaks (knots as
+/// often as the degree), a hair apart, where the curve runs straight on. The parts on either side
+/// keep every knot and control point, so they are the isocurve itself, at its own parameters: a
+/// trim on the wall or the plane that follows it still does. Between two parts there is a gap as
+/// long as the piece, which must be within `tolerance`.
+///
+/// A piece where the two breaks turn a corner together stays. One that does not lie between two
+/// full breaks, or is longer than `tolerance`, is for a trace.
+fn without_short_pieces(curve: BSplineCurve, tolerance: f64) -> Result<Parts> {
+    let mut curves = Vec::new();
+    let mut traced = false;
+    if let Some(nurb) = curve.gw_nurb() {
+        let (points, knots, degree) = (nurb.cpts(), nurb.knots(), nurb.degree());
+        // the first control point of the part being read, and of the next span to look at
+        let (mut start, mut next) = (0, 0);
+        while let Some(first) = short_piece(points, knots, degree, next) {
+            let last = first + degree;
+            next = first + 1;
+            match piece_between_breaks(points, knots, degree, first) {
+                Some(Piece::Straight(gap)) if gap <= tolerance => {
+                    curves.extend(part(points, knots, degree, start, first)?);
+                    (start, next) = (last, last);
+                }
+                Some(Piece::Corner) => {}
+                Some(Piece::Straight(_)) | None => traced = true,
+            }
+        }
+        if start > 0 {
+            let end = points.len().saturating_sub(1);
+            curves.extend(part(points, knots, degree, start, end)?);
+        }
+    }
+    if curves.is_empty() {
+        curves.push(Curve::from(curve));
+    }
+    Ok(Parts { curves, traced })
+}
+
+/// A short piece between two full breaks.
+enum Piece {
+    /// The curve runs straight on across it; the distance between its ends.
+    Straight(f64),
+    /// The curve turns there.
+    Corner,
+}
+
+/// The short piece with the control points `first..=first + degree`, where it lies between two
+/// full breaks with a span on either side.
+fn piece_between_breaks(
+    points: &[CPoint],
+    knots: &[f64],
+    degree: usize,
+    first: usize,
+) -> Option<Piece> {
+    let last = first + degree;
+    let at = |i: usize| points.get(i).map(|p| p.to_euclid());
+    let (start, end) = (*knots.get(last)?, *knots.get(last + 1)?);
+    let full = |copies: &[f64], t: f64| copies.iter().all(|&copy| copy == t);
+    let breaks = *knots.get(first)? < start
+        && full(knots.get(first + 1..=last)?, start)
+        && full(knots.get(last + 1..=last + degree)?, end)
+        && *knots.get(last + 1 + degree)? > end;
+    if !breaks {
+        return None;
+    }
+    let (before, from) = (at(first.checked_sub(1)?)?, at(first)?);
+    let (to, after) = (at(last)?, at(last + 1)?);
+    let straight = match ((from - before).unitize(), (after - to).unitize()) {
+        (Ok(arriving), Ok(leaving)) => arriving.dot(leaving) > COSINE_TOL,
+        _ => false,
+    };
+    Some(if straight {
+        Piece::Straight(from.distance(to))
+    } else {
+        Piece::Corner
+    })
+}
+
+/// The part of a curve with the control points `start..=end`, each of the two an end of the curve
+/// or at a full break of it. `None` for less than a span.
+fn part(
+    points: &[CPoint],
+    knots: &[f64],
+    degree: usize,
+    start: usize,
+    end: usize,
+) -> Result<Option<Curve>> {
+    let (Some(own), Some(spans)) = (points.get(start..=end), knots.get(start..=end + degree + 1))
+    else {
+        return Ok(None);
+    };
+    if end < start + degree {
+        return Ok(None);
+    }
+    let mut spans = spans.to_vec();
+    // a break holds the knot as often as the degree, an end once more
+    if start > 0 {
+        if let (Some(outer), Some(&t)) = (spans.first_mut(), knots.get(start + degree)) {
+            *outer = t;
+        }
+    }
+    if end + 1 < points.len() {
+        if let (Some(outer), Some(&t)) = (spans.last_mut(), knots.get(end + 1)) {
+            *outer = t;
+        }
+    }
+    let nurb = NurbCurve::new(own.to_vec(), degree, spans)?;
+    Ok(Some(Curve::from(BSplineCurve::from_nurb(nurb, 3, false))))
+}
+
+/// The first control point, from `from` on, of a knot span whose control points all lie within
+/// [`PIECE_TOL`] of it.
+fn short_piece(points: &[CPoint], knots: &[f64], degree: usize, from: usize) -> Option<usize> {
+    (from..points.len()).find(|&first| {
+        let last = first + degree;
+        let spans = matches!((knots.get(last), knots.get(last + 1)), (Some(a), Some(b)) if a < b);
+        spans
+            && points.get(first..=last).is_some_and(|piece| {
+                let mut piece = piece.iter().map(|p| p.to_euclid());
+                piece
+                    .next()
+                    .is_some_and(|from| piece.all(|p| from.closer_than(PIECE_TOL, p)))
+            })
+    })
+}
+
 pub(crate) fn intersect(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -221,18 +364,32 @@ pub(crate) fn intersect(
             uv_iso_curve: false,
         },
     )?;
-    let clip = plane.clip_curve(
-        k,
-        plane_domain,
-        &Curve::from(iso.curve),
-        tolerance,
-        ClipPurpose::Section,
-    )?;
-    if !clip.proper_crossings || clip.curves.is_empty() {
+    let Parts { curves, traced } = without_short_pieces(iso.curve, tolerance)?;
+    // A part ends at a break, a hair from the next one: a trim found by dropping it onto the wall
+    // can start on the piece left out. Both its trims are known.
+    let known_trims = multi_span || curves.len() > 1;
+    let mut clipped = Vec::new();
+    for curve in curves {
+        let clip = plane.clip_curve(k, plane_domain, &curve, tolerance, ClipPurpose::Section)?;
+        if !clip.proper_crossings {
+            return Ok(None);
+        }
+        clipped.extend(clip.curves);
+    }
+    if clipped.is_empty() {
         return Ok(None);
     }
     let mut result = SurfaceIntersection::default();
-    for curve in clip.curves {
+    for curve in clipped {
+        // A short piece that could not be left out: the general intersector's trace merges it
+        // (`SurfaceIntersector::collapse_pole_spans`, at the same tolerance).
+        if traced {
+            if let CurveKind::BSpline(piece) = curve.kind() {
+                if piece.has_internal_pole(k, PIECE_TOL)? {
+                    return Ok(None);
+                }
+            }
+        }
         let Some(bound) = plane
             .curve_deviation(&curve)
             .filter(|&gap| gap <= tolerance)
@@ -244,7 +401,7 @@ pub(crate) fn intersect(
         } else {
             TsectCurveType::Crossing
         };
-        let (uv1, uv2) = if multi_span {
+        let (uv1, uv2) = if known_trims {
             if kind == TsectCurveType::Touching {
                 return Ok(None);
             }

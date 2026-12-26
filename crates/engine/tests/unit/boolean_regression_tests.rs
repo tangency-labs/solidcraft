@@ -9104,6 +9104,39 @@ fn a_hole_across_two_knots_a_hair_apart_in_an_imported_wall_is_cut() {
     assert!((volume - (8707.0 - 255.252736)).abs() < 1e-5, "{volume}");
 }
 
+/// #37607: the level faces of a slot run along the wall across both knot lines, where their edges
+/// were the wall's own isocurve, with a piece between the two knots too short to be a curve. The
+/// slot 6 long at x = 17 takes 4 times the area under the wall from x = 17 to x = 23 (the integral
+/// of the file's three cubic Bezier pieces) from the block's 8707 mm³. Everything above z = 5 is
+/// half the block. The slot at x = 28, clear of the knots, takes 4 times the area from 28 to 34. The
+/// flat above z = 4.703 from x = 29.647 on, clear of them too, takes 5.297 times the area from there
+/// to the block's end at x = 40, 228.41596473268794 mm².
+#[test]
+fn a_slot_or_flat_cut_along_two_knots_a_hair_apart_is_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_a_hair_apart.step");
+    for (corner, size, want) in [
+        ([17.0, -5.0, 3.0], [6, 50, 4], 8217.327126182356),
+        ([-5.0, -5.0, 5.0], [50, 50, 10], 4353.5),
+        ([28.0, -5.0, 3.0], [6, 50, 4], 8169.182045258571),
+        ([29.647, -5.0, 4.703], [60, 50, 10], 7497.080634810952),
+    ] {
+        let path = std::env::temp_dir().join(format!("solidcraft-two-breaks-slot-{}-{}.step", corner[0], std::process::id()));
+        std::fs::write(&path, wall).unwrap();
+        let mut s = crate::session();
+        let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()}));
+        std::fs::remove_file(&path).unwrap();
+        opened.unwrap();
+        let cut = json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"});
+        s.execute("solid.box", &cut).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - want).abs() < 1e-3, "{corner:?}: {volume} against {want}");
+        assert!(body.validity().is_empty(), "{corner:?}: {:?}", body.validity());
+    }
+}
+
 /// #37162: the same kind of wall with the strip between the two knots (8.3e-10 apart, 5.7e-7 mm) far
 /// faster than the wall on either side of it. One corner in place of the two would be a kink of the
 /// rim's trim there, which the check refuses, so the two stay and the hole is cut as before. The part

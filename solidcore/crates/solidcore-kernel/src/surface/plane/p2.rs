@@ -2370,6 +2370,150 @@ mod tests {
         .is_none());
     }
 
+    /// Two triple knots 2e-9 apart leave four control points within 1e-7 of each other, a piece too
+    /// short to be a curve. The section is the isocurve before it and the isocurve after it, each
+    /// at its own points and parameters, 1e-7 apart. One triple knot, a true corner of the profile,
+    /// and two that turn a corner together keep the isocurve as it is. Two double knots are no full
+    /// breaks, so the general intersector traces that section.
+    #[test]
+    fn a_profile_with_two_breaks_a_hair_apart_loses_the_piece_between_them() {
+        use crate::nurbs::math::CPoint;
+        use crate::surface::plane::spline_section;
+
+        let k = Kernel::default();
+        let plane = rect();
+        let section = |xy: &[(f64, f64)], knots: &[f64]| {
+            let rows: Vec<Vec<CPoint>> = [-1.0, 1.0]
+                .iter()
+                .map(|&z| {
+                    xy.iter()
+                        .map(|&(x, y)| CPoint::from_point(Vec3::new(x, y, z)))
+                        .collect()
+                })
+                .collect();
+            let spline = BSplineSurface::from_data(
+                1,
+                xy.len() - 1,
+                1,
+                3,
+                3,
+                knots.len() - 1,
+                &rows,
+                &[0.0, 0.0, 1.0, 1.0],
+                knots,
+            )
+            .unwrap();
+            spline_section::intersect(
+                &k,
+                &spline,
+                &spline.natural_uv_domain(),
+                &plane,
+                &plane.natural_uv_domain(),
+                2.5e-7,
+            )
+            .unwrap()
+        };
+        let corner = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (-1.0, 1.0),
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (2.0, 1.0),
+            (3.0, 0.0),
+        ];
+        assert!(section(&corner, &[0., 0., 0., 0., 0.5, 0.5, 0.5, 1., 1., 1., 1.]).is_some());
+        // a smooth wall split twice, the middle piece 1e-7 long
+        let hair = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (-1.0, 0.0),
+            (0.0, 0.0),
+            (3e-8, 0.0),
+            (7e-8, 0.0),
+            (1e-7, 0.0),
+            (1.0, 0.0),
+            (2.0, -1.0),
+            (3.0, 0.0),
+        ];
+        let knots = [
+            0.,
+            0.,
+            0.,
+            0.,
+            0.5,
+            0.5,
+            0.5,
+            0.500_000_002,
+            0.500_000_002,
+            0.500_000_002,
+            1.,
+            1.,
+            1.,
+            1.,
+        ];
+        let holds_a_piece = |s: &SurfaceIntersection| {
+            let CurveKind::BSpline(c) = s.curves_3d[0].kind() else {
+                panic!("the section is a spline");
+            };
+            c.has_internal_pole(&k, 1e-7).unwrap()
+        };
+        let cut = section(&hair, &knots).unwrap();
+        assert_eq!(cut.curves_3d.len(), 2);
+        assert!(cut.deviations.iter().all(|&gap| gap < 1e-12));
+        assert!(cut.surface1_uv_curves.iter().all(Option::is_some));
+        assert!(cut.surface2_uv_curves.iter().all(Option::is_some));
+        // the surface keeps two knots a little further apart than they are given here
+        let parts = [0, 1].map(|part: usize| cut.curves_3d[part].natural_interval());
+        assert!(parts[1].min() - parts[0].max() < 2e-8);
+        // each part is one cubic Bezier piece, here at its ends and its middle: the left one's is
+        // (-3 - 3 * 2 - 3 * 1 + 0) / 8 = -1.5 and 3 * 1 / 8 = 0.375, the right one's the same turned
+        // about the origin, but for the 1e-7 its first point is off it
+        for (part, share, x, y) in [
+            (0, 0.0, -3.0, 0.0),
+            (0, 0.5, -1.5, 0.375),
+            (0, 1.0, 0.0, 0.0),
+            (1, 0.0, 1e-7, 0.0),
+            (1, 0.5, 1.5 + 1e-7 / 8.0, -0.375),
+            (1, 1.0, 3.0, 0.0),
+        ] {
+            let at = parts[part].evaluate(share);
+            let at = cut.curves_3d[part].evaluate_point(&k, at).unwrap();
+            assert!(
+                at.distance(Vec3::new(x, y, 0.0)) < 1e-12,
+                "{part} {share}: {at:?}"
+            );
+        }
+        let mut turned = hair;
+        turned[7] = (1e-7, 1.0);
+        assert!(holds_a_piece(&section(&turned, &knots).unwrap()));
+        let double = [
+            (-3.0, 0.0),
+            (-2.0, 1.0),
+            (0.0, 0.0),
+            (3e-8, 0.0),
+            (6e-8, 0.0),
+            (9e-8, 0.0),
+            (2.0, -1.0),
+            (3.0, 0.0),
+        ];
+        let double_knots = [
+            0.,
+            0.,
+            0.,
+            0.,
+            0.5,
+            0.5,
+            0.500_000_002,
+            0.500_000_002,
+            1.,
+            1.,
+            1.,
+            1.,
+        ];
+        assert!(section(&double, &double_knots).is_none());
+    }
+
     #[test]
     fn a_section_with_an_isolated_endpoint_and_a_crossing_defers_to_the_full_intersector() {
         use crate::nurbs::math::CPoint;
