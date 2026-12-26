@@ -1399,3 +1399,329 @@ fn a_repeated_parts_file_holes_are_at_each_of_its_places() {
     assert_eq!(places(&alone), vec![second], "{alone}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `file.export_step` with `holes: true` and `options`: its reply, the file's text and the design a
+/// new session makes of the file.
+fn written(s: &mut Session, tag: &str, options: Value) -> (Value, String, Session) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-write-holes-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.step").to_string_lossy().to_string();
+    let mut params = json!({"path": path, "holes": true});
+    params.as_object_mut().unwrap().extend(options.as_object().cloned().unwrap());
+    let reply = run(s, "file.export_step", params);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut read = crate::session();
+    run(&mut read, "file.insert_step", json!({"path": path}));
+    let _ = std::fs::remove_dir_all(dir);
+    (reply, text, read)
+}
+
+/// The holes the file `written` read back states, without their ids, by their centre.
+fn read_back(read: &mut Session) -> Vec<Value> {
+    let r = run(read, "inspect.holes", json!({}));
+    assert!(r["file_holes"].get("not_read").is_none_or(|n| n == &json!([])), "{r}");
+    let mut all: Vec<Value> = file_holes(&r)
+        .into_iter()
+        .map(|(_, mut h)| {
+            h.as_object_mut().unwrap().remove("id");
+            h
+        })
+        .collect();
+    all.sort_by(|a, b| a["center"].to_string().cmp(&b["center"].to_string()));
+    all
+}
+
+/// The model's side of a file: all after the header, which has the time of the export.
+fn data(text: &str) -> &str {
+    &text[text.find("DATA;").unwrap()..]
+}
+
+/// A ⌀ dimension on the edge at `edge` of the design's one annotation plane, which looks from the
+/// top, with what `tolerance` gives it.
+fn dimensioned(s: &mut Session, edge: [f64; 3], tolerance: Value) {
+    let plane = match s.doc.annotations.planes.first() {
+        Some(plane) => json!(plane.id),
+        None => run(s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].clone(),
+    };
+    let known = |s: &Session| -> Vec<String> {
+        s.doc.annotations.planes[0].sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| c.id.clone()).collect()
+    };
+    let before = known(s);
+    let at = [edge[0] + 5.0, edge[1] + 5.0];
+    run(s, "sketch.dimension", json!({"sketch": plane, "entities": [{"edge": edge, "body": "Plate"}], "type": "diameter", "text_at": at}));
+    let id = known(s).into_iter().find(|id| !before.contains(id)).unwrap();
+    let mut params = json!({"sketch": plane, "dimension": id});
+    params.as_object_mut().unwrap().extend(tolerance.as_object().cloned().unwrap());
+    run(s, "sketch.dimension_tolerance", params);
+}
+
+/// The holes of the design go out as holes and come back as the features drilled them: diameter,
+/// depth or through, bottom, recess, tolerance or fit, place and faces, in both editions that have
+/// the records and beside the PMI that has the same dimensions. What Edition 3 has no record for is
+/// said.
+#[test]
+fn a_designs_holes_are_written_as_holes_and_come_back() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 8, "name": "Fit"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [45, 20, 10], "diameter": 6.6, "depth": 7, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "tip_angle": "118 deg", "name": "Bored"}),
+    );
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 8, 10], "diameter": 4, "type": "countersink", "cs_diameter": 8, "cs_angle": "90 deg", "name": "Sunk"}),
+    );
+    run(&mut s, "solid.hole", json!({"position": [30, 32, 10], "diameter": 5, "depth": 6, "name": "Flat"}));
+    dimensioned(&mut s, [19.0, 20.0, 10.0], json!({"tolerance": {"fit": "H7"}}));
+    dimensioned(&mut s, [50.5, 20.0, 10.0], json!({"tolerance": {"plus": 0.2, "minus": 0}}));
+    let down = json!([0.0, 0.0, -1.0]);
+    for (edition, pmi) in [(3, false), (4, false), (4, true)] {
+        let (reply, text, mut read) = written(&mut s, &format!("all-{edition}-{pmi}"), json!({"ap242_edition": edition, "pmi": pmi}));
+        assert_eq!((reply["holes"]["written"].as_u64(), reply["ap242_edition"].as_u64()), (Some(4), Some(edition)), "{reply}");
+        assert_eq!(reply["pmi"]["dimensions"].as_u64(), pmi.then_some(2), "{reply}");
+        assert_eq!(text.contains("DIMENSIONAL_SIZE("), pmi);
+        let body = read.model.state().bodies[0].name.clone();
+        let wall = |read: &Session, d: f64| walls(read, &body, d);
+        let back = read_back(&mut read);
+        let [fit, sunk, flat, bored] = &back[..] else { panic!("{back:?}") };
+        let mut want = json!({
+            "name": "Fit", "kind": "simple", "record": "BASIC_ROUND_HOLE", "center": [15.0, 20.0, 10.0], "axis": down,
+            "diameter": 8.0, "diameter_tolerance": {"fit": "H7"}, "through": true, "faces": wall(&read, 8.0),
+        });
+        assert_eq!(*fit, want);
+        want = json!({
+            "name": "Flat", "kind": "simple", "record": "BASIC_ROUND_HOLE", "center": [30.0, 32.0, 10.0], "axis": down,
+            "diameter": 5.0, "depth": 6.0, "through": false, "faces": flat["faces"],
+        });
+        if edition == 4 {
+            want["bottom"] = json!({"kind": "flat"});
+        }
+        assert_eq!(*flat, want);
+        want = json!({
+            "name": "Bored", "kind": "counterbore", "record": "COUNTERBORE_HOLE_DEFINITION", "center": [45.0, 20.0, 10.0], "axis": down,
+            "diameter": 6.6, "depth": 7.0, "through": false, "faces": bored["faces"],
+            "steps": [{"diameter": 11.0, "diameter_tolerance": {"lower": 0.0, "upper": 0.2}, "depth": 4.0}],
+        });
+        if edition == 4 {
+            want["bottom"] = json!({"kind": "conical", "tip_angle_deg": 118.0});
+        }
+        assert_eq!(*bored, want);
+        want = json!({
+            "name": "Sunk", "kind": "countersink", "record": "COUNTERSINK_HOLE_DEFINITION", "center": [30.0, 8.0, 10.0], "axis": down,
+            "diameter": 4.0, "through": true, "faces": sunk["faces"], "cone": {"diameter": 8.0, "angle_deg": 90.0},
+        });
+        assert_eq!(*sunk, want);
+        // Wall and floor; both walls, the seat and the drill point; wall and cone.
+        for (hole, walled, more) in [(flat, vec![5.0], 1), (bored, vec![6.6, 11.0], 2), (sunk, vec![4.0], 1)] {
+            let faces: Vec<usize> = hole["faces"].as_array().unwrap().iter().map(|f| f.as_u64().unwrap() as usize).collect();
+            let own: Vec<usize> = walled.iter().flat_map(|d| wall(&read, *d)).collect();
+            assert!(own.iter().all(|f| faces.contains(f)) && faces.len() == own.len() + more, "{hole}");
+        }
+        let not = reply["holes"]["not_written"].as_array().cloned().unwrap_or_default();
+        let not: Vec<&str> = not.iter().filter_map(Value::as_str).collect();
+        match edition {
+            3 => assert_eq!(
+                not,
+                [
+                    "Bored: written without its 118° drill point: AP242 edition 3 has no record for one; edition 4 has",
+                    "Flat: written without its flat bottom: AP242 edition 3 has no record for one; edition 4 has",
+                ]
+            ),
+            _ => assert_eq!(not, Vec::<&str>::new()),
+        }
+    }
+}
+
+/// Without `holes` the file is as it was, and Edition 1, which has no record for a hole of a
+/// designed part, gets the same file with `holes` and names each hole it leaves out.
+#[test]
+fn a_file_without_hole_records_is_as_before() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 8, "name": "Fit"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [45, 20, 10], "diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "name": "Bored"}),
+    );
+    dimensioned(&mut s, [19.0, 20.0, 10.0], json!({"tolerance": {"fit": "H7"}}));
+    let (plain, before, _) = written(&mut s, "off", json!({"holes": false}));
+    assert!(plain.get("holes").is_none(), "{plain}");
+    let (reply, text, mut read) = written(&mut s, "first", json!({}));
+    assert_eq!(data(&text), data(&before));
+    assert_eq!(read_back(&mut read), Vec::<Value>::new());
+    let why = "AP242 edition 1 has no record for a hole of a designed part; editions 3 and 4 have";
+    assert_eq!(reply["holes"], json!({"written": 0, "not_written": [format!("Fit: {why}"), format!("Bored: {why}")]}));
+    let (_, third, _) = written(&mut s, "third-off", json!({"holes": null, "ap242_edition": 3}));
+    assert!(!third.contains("ROUND_HOLE") && !third.contains("COUNTERBORE"));
+    assert!(s.execute("file.export_step", &json!({"path": "part.step", "holes": "yes"})).is_err());
+}
+
+/// Two like holes keep a tolerance each, and a pattern of four is four holes, each at its place
+/// with its faces: a `4×` dimension gives all four its tolerance.
+#[test]
+fn each_hole_of_a_pattern_is_written_with_its_own_place_faces_and_tolerance() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 32, 10], "diameter": 8, "name": "Tight"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 32, 10], "diameter": 8, "name": "Loose"}));
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 10], "diameter": 5, "depth": 6, "name": "Row"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Row"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 14}));
+    dimensioned(&mut s, [19.0, 32.0, 10.0], json!({"tolerance": {"fit": "H7"}}));
+    dimensioned(&mut s, [49.0, 32.0, 10.0], json!({"tolerance": {"upper": 8.3, "lower": 8.1}}));
+    dimensioned(&mut s, [11.5, 8.0, 10.0], json!({"tolerance": {"plus": 0.05, "minus": 0.05}, "count": 4}));
+    let (reply, _, mut read) = written(&mut s, "pattern", json!({"ap242_edition": 4}));
+    assert_eq!(reply["holes"], json!({"written": 6}), "{reply}");
+    let back = read_back(&mut read);
+    let shown: Vec<(&str, &Value, &Value)> = back.iter().map(|h| (h["name"].as_str().unwrap(), &h["center"][0], &h["diameter_tolerance"])).collect();
+    let (row, tight, loose) = (json!({"lower": -0.05, "upper": 0.05}), json!({"fit": "H7"}), json!({"lower": 0.1, "upper": 0.3}));
+    let mut want = vec![("Tight", json!(15.0), &tight), ("Loose", json!(45.0), &loose)];
+    want.extend([9.0, 23.0, 37.0, 51.0].map(|x| ("Row", json!(x), &row)));
+    assert_eq!(shown.len(), want.len(), "{back:?}");
+    for (name, x, tolerance) in &want {
+        assert!(shown.contains(&(name, x, tolerance)), "{name} at {x}: {shown:?}");
+    }
+    // No face is of two holes.
+    let faces: Vec<u64> = back.iter().flat_map(|h| h["faces"].as_array().unwrap().iter().map(|f| f.as_u64().unwrap())).collect();
+    let each: std::collections::BTreeSet<u64> = faces.iter().copied().collect();
+    assert!(faces.len() == each.len() && faces.len() >= 2 + 4 * 2, "{back:?}");
+
+    // A second dimension on the same hole that gives another tolerance: neither is guessed.
+    dimensioned(&mut s, [11.0, 32.0, 10.0], json!({"tolerance": {"fit": "F8"}}));
+    let (reply, _, mut read) = written(&mut s, "torn", json!({"ap242_edition": 4}));
+    let why = "Tight: its ⌀8 is written without a tolerance: two dimensions give it different ones";
+    assert_eq!(reply["holes"], json!({"written": 6, "not_written": [why]}), "{reply}");
+    let tight = read_back(&mut read).into_iter().find(|h| h["name"] == "Tight").unwrap();
+    assert!(tight.get("diameter_tolerance").is_none() && tight["diameter"] == 8.0, "{tight}");
+}
+
+/// A part an assembly has twice has its hole once in the file and at both places in the design made
+/// from it; as separate products, or chosen bodies in one flat part, each placed body has its own.
+#[test]
+fn a_part_placed_twice_has_its_hole_once_in_an_assembly() {
+    let mut s = crate::session();
+    let made = run(&mut s, "component.create", json!({"name": "Bracket"}));
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 8, "name": "Fit"}));
+    dimensioned(&mut s, [19.0, 20.0, 10.0], json!({"tolerance": {"fit": "H7"}}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": made["occurrence"], "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [0, 0, 50]}));
+    run(&mut s, "occurrence.copy", json!({"component": made["component"], "translate": [0, 100, 0]}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2);
+    for (tag, options, holes, records) in [
+        ("assembly", json!({}), 1, 1),
+        ("products", json!({"structure": "products"}), 2, 2),
+        ("flat", json!({"bodies": bodies}), 2, 2),
+        ("one", json!({"bodies": [bodies[1]]}), 1, 1),
+    ] {
+        let mut options = options.clone();
+        options["ap242_edition"] = json!(3);
+        let (reply, text, mut read) = written(&mut s, tag, options);
+        assert_eq!(reply["holes"], json!({"written": holes}), "{tag}: {reply}");
+        assert_eq!(text.matches("=BASIC_ROUND_HOLE(").count(), records, "{tag}");
+        let back = read_back(&mut read);
+        let measured = run(&mut read, "inspect.holes", json!({}));
+        assert_eq!(back.len(), if tag == "one" { 1 } else { 2 }, "{tag}: {back:?}");
+        for hole in &back {
+            assert_eq!((&hole["diameter"], &hole["diameter_tolerance"]), (&json!(8.0), &json!({"fit": "H7"})), "{tag}");
+            assert!(hole["faces"].as_array().is_some_and(|f| !f.is_empty()), "{tag}: {hole}");
+            // At the hole the faces themselves have, wherever the part is.
+            assert!(holes_near(&measured, hole), "{tag}: {hole}: {measured}");
+        }
+    }
+}
+
+/// Whether the reply `r` of `inspect.holes` has a hole read from the faces where `hole` is stated.
+fn holes_near(r: &Value, hole: &Value) -> bool {
+    let near = |a: &Value, b: &Value| (0..3).all(|i| b[i].as_f64().is_some_and(|b| close(&a[i], b)));
+    holes(r).iter().any(|h| near(&h["center"], &hole["center"]) && near(&h["axis"], &hole["axis"]))
+}
+
+/// A hole that is not one its sizes say all of, or that a later feature changed, is named with why
+/// and never written as something else; the others of the design are written.
+#[test]
+fn holes_that_cannot_be_written_are_named() {
+    let mut s = crate::session();
+    plate(&mut s);
+    let hole = |s: &mut Session, at: [f64; 2], name: &str, more: Value| {
+        let mut p = json!({"position": [at[0], at[1], 10], "diameter": 5, "name": name});
+        p.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap());
+        run(s, "solid.hole", p);
+    };
+    hole(&mut s, [6.0, 8.0], "Kept", json!({}));
+    hole(&mut s, [16.0, 8.0], "Tapped", json!({"thread": "M5", "diameter": null}));
+    hole(&mut s, [28.0, 8.0], "Cleared", json!({"type": "countersink", "cs_diameter": 8, "head_clearance": 1}));
+    hole(&mut s, [40.0, 8.0], "Far", json!({"far": {"type": "counterbore", "cb_diameter": 9, "cb_depth": 3}}));
+    hole(&mut s, [6.0, 30.0], "Widened", json!({}));
+    hole(&mut s, [20.0, 30.0], "Bored out", json!({}));
+    hole(&mut s, [34.0, 30.0], "Plugged", json!({}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[8.5, 30, 5]], "distance": -1}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 30, -1], "diameter": 9, "height": 12, "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [34, 30, 0], "diameter": 5, "height": 3, "operation": "join", "targets": ["Plate"]}));
+    hole(&mut s, [52.0, 30.0], "Held back", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Held back"}));
+    let (reply, _, mut read) = written(&mut s, "named", json!({"ap242_edition": 4}));
+    let not = reply["holes"]["not_written"].as_array().cloned().unwrap_or_default();
+    for (name, why) in [
+        ("Tapped", "a tapped hole (M5) is not supported yet"),
+        ("Cleared", "a countersink with a head clearance is not supported yet"),
+        ("Far", "a hole with a seat on its far side is not supported yet"),
+        ("Widened", "a later feature changed the hole"),
+        ("Bored out", "a later feature removed the hole"),
+        ("Plugged", "a later feature closed the hole"),
+    ] {
+        assert!(not.iter().any(|n| n.as_str().is_some_and(|n| n.starts_with(&format!("{name}: ")) && n.contains(why))), "{name}: {reply}");
+    }
+    assert_eq!((not.len(), reply["holes"]["written"].as_u64()), (6, Some(1)), "{reply}");
+    let back = read_back(&mut read);
+    assert_eq!(back.iter().map(|h| h["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Kept"]);
+}
+
+/// The copies of a hole start where the copy of its feature does: through the wall of a tube all
+/// round, mirrored, and in a moved body; one that a later feature closes is named, not written.
+#[test]
+fn copied_holes_are_written_where_they_start() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 22, "base": [0, 0, -1], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 10], "direction": [-1, 0, 0], "diameter": 6, "depth": 8, "name": "Vent"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Vent"], "axis": "Z", "count": 4}));
+    let (reply, _, mut read) = written(&mut s, "tube", json!({"ap242_edition": 4}));
+    assert_eq!(reply["holes"], json!({"written": 4}), "{reply}");
+    let back = read_back(&mut read);
+    assert_eq!(back.len(), 4, "{back:?}");
+    for hole in &back {
+        // From the outside of the tube to its axis.
+        let v = |k: &str, i: usize| hole[k][i].as_f64().unwrap();
+        for i in 0..3 {
+            let outside = if i == 2 { 10.0 } else { -20.0 * v("axis", i) };
+            assert!((v("center", i) - outside).abs() < 1e-9, "{hole}");
+        }
+    }
+    run(&mut s, "solid.cylinder", json!({"base": [0, 17, 10], "axis": "Y", "diameter": 6, "height": 2, "operation": "join", "targets": ["Plate"]}));
+    let (reply, _, _) = written(&mut s, "tube-closed", json!({"ap242_edition": 4}));
+    assert_eq!(reply["holes"]["written"], 3, "{reply}");
+    let not = reply["holes"]["not_written"].as_array().cloned().unwrap_or_default();
+    assert!(not.len() == 1 && not[0].as_str().is_some_and(|n| n.starts_with("Vent: 1 of its 4 holes: ")), "{reply}");
+
+    // Mirrored on x = 30, then the whole plate moved.
+    let mut s = crate::session();
+    plate(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 20, 10], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 4, "name": "Bored"}),
+    );
+    run(&mut s, "solid.mirror", json!({"features": ["Bored"], "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 5]}));
+    let (reply, _, mut read) = written(&mut s, "mirrored", json!({"ap242_edition": 3}));
+    assert_eq!(reply["holes"], json!({"written": 2}), "{reply}");
+    let places: Vec<(Value, Value)> = read_back(&mut read).iter().map(|h| (h["center"].clone(), h["axis"].clone())).collect();
+    let down = json!([0.0, 0.0, -1.0]);
+    assert_eq!(places, [(json!([15.0, 20.0, 15.0]), down.clone()), (json!([45.0, 20.0, 15.0]), down)]);
+}
