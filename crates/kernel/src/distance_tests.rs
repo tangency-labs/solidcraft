@@ -177,7 +177,8 @@ fn linked_rings_are_measured_within_a_measurements_budget() {
             let d = measured(a, b);
             assert!((d.distance - gap).abs() < 1e-6, "gap {gap}: {d:?}");
             assert!((d.from.dist(d.to) - d.distance).abs() < 1e-9, "gap {gap}: {d:?}");
-            assert_ne!(interiors_disjoint(a, b), Some(false), "gap {gap}");
+            assert!(d.on_faces, "gap {gap}: {d:?}");
+            assert_ne!(interiors_disjoint_measured(a, b), Some(false), "gap {gap}");
         }
     }
 }
@@ -255,7 +256,7 @@ fn an_edge_distance_is_exact_to_the_coordinates_rounding_and_not_when_cut_short(
 #[test]
 fn a_losing_search_that_stopped_short_leaves_the_least_distance_unproved() {
     let searched = |distance: f64, exact: bool, at_least: f64| Searched {
-        nearest: BodyDistance { distance, from: Vec3::ZERO, to: v(distance, 0.0, 0.0), exact },
+        nearest: BodyDistance { distance, from: Vec3::ZERO, to: v(distance, 0.0, 0.0), exact, on_faces: true },
         at_least,
     };
     let done = searched(1.0, true, 1.0);

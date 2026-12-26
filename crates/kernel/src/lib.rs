@@ -469,6 +469,7 @@ pub use distance::faces_closest;
 pub use distance::faces_meet_within;
 pub use distance::faces_near;
 pub use distance::interiors_disjoint;
+pub use distance::interiors_disjoint_measured;
 pub use distance::overlap_too_thin_to_tell;
 pub use distance::overlap_witness;
 pub use distance::penetration_at;

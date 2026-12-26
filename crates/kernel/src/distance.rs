@@ -27,7 +27,8 @@ pub use solidcraft_kernel_api::Penetration;
 /// Work for one scx query.
 const WORK: u64 = 1 << 28;
 
-/// Work for a certified search a measurement asks for ([`body_distance`], [`interiors_disjoint`]):
+/// Work for a certified search a measurement asks for ([`body_distance`],
+/// [`interiors_disjoint_measured`]):
 /// about 2.5 s. Past it the sampled arm answers the measurement, not marked exact.
 const CERTIFY_WORK: u64 = 1 << 18;
 
@@ -56,6 +57,11 @@ pub struct BodyDistance {
     /// largest coordinate of the bodies, 4e-12 x (1 + that) mm. It says nothing of where the points
     /// lie, nor that no other pair is as near. [`body_distance`] may set it on a sampled answer.
     pub exact: bool,
+    /// `from` and `to` lie on the exact faces and edges, so `distance` is no more than the bodies'
+    /// own gap measured there: also for an answer that is not [`exact`](Self::exact) because its
+    /// search was sampled or stopped before it was done. False: measured on the meshes, which may
+    /// stand up to their chord tolerances off the faces.
+    pub on_faces: bool,
 }
 
 /// A body made ready for distance queries: its mesh's triangles under a hierarchy, and its faces
@@ -136,7 +142,7 @@ impl<'a> DistanceShape<'a> {
 pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
     let slack = 2.0 * (a.chord + b.chord);
     let Some(m) = a.mesh_closest(b, if limit.is_finite() { limit + slack } else { f64::INFINITY }) else { return Ok(None) };
-    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
+    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false, on_faces: false };
     if a.body.is_mesh() || b.body.is_mesh() {
         return Ok(Some(mesh));
     }
@@ -207,7 +213,7 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     if sampled && !(distance <= m.distance + chords && distance >= m.distance - chords) {
         return Ok(Some(mesh));
     }
-    Ok(Some(BodyDistance { distance, from, to, exact }))
+    Ok(Some(BodyDistance { distance, from, to, exact, on_faces: true }))
 }
 
 /// Whether bodies `a` and `b`, as point sets, come within `tol` (mm) of each other, by scx_bodyq's
@@ -575,7 +581,7 @@ pub(crate) fn curve_closest(
     let (from, to) = (v3(from), v3(to));
     let (distance, at_least) = (from.dist(to), gap.gap.lower());
     let exact = proved(short, at_least, distance, scale);
-    Ok(Searched { nearest: BodyDistance { distance, from, to, exact }, at_least })
+    Ok(Searched { nearest: BodyDistance { distance, from, to, exact, on_faces: true }, at_least })
 }
 
 /// Most Newton steps of [`polished`].
@@ -736,7 +742,7 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let (from, to) = (v3(w.a.point), v3(w.b.point));
     let distance = from.dist(to);
     let exact = proved(short, gap.gap.lower(), distance, &|| largest_coordinate(&[a, b]));
-    Ok(Some(BodyDistance { distance, from, to, exact }))
+    Ok(Some(BodyDistance { distance, from, to, exact, on_faces: true }))
 }
 
 /// The width (mm) at which [`faces_meet_within`] leaves a gap at the reach undecided, where a
@@ -785,7 +791,7 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     let mut budget = Budget::new(WORK);
     let c = scx_bodyq::closest_to_point(rb, &faces, &edges, p3(p), &mut budget, &stop).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance.mm(), from: p, to: v3(c.point), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance.mm(), from: p, to: v3(c.point), exact: true, on_faces: true }))
 }
 
 /// The closest points of a bounded line segment and the selected faces or edges of a body.
@@ -807,20 +813,39 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 }
 
 /// Certified non-boolean test for whether two solid B-rep bodies share no interior volume
-/// (pure contact or disjoint, never penetrating).
+/// (pure contact or disjoint, never penetrating), on the whole of a query's work: for modelling,
+/// where an undecided pair can change the result. A measurement asks
+/// [`interiors_disjoint_measured`].
 ///
 /// Returns `Some(true)` when certified disjoint or flush contact with no interior overlap,
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, bodies the
 /// kernel can't take, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    interiors_disjoint_on(a, b, false)
+}
+
+/// [`interiors_disjoint`] for a measurement (Clearance, Interference), which has other tests for a
+/// pair it leaves undecided: on [`CERTIFY_WORK`] for each of scx's two queries, and the contact
+/// query aimed at the bodies' zone, the only width the interiors' answer reads. On the whole of
+/// the work, scx's interference spent 240 s on some far poses of a pin in a plate before giving up,
+/// and the contact query as long on two linked rings.
+pub fn interiors_disjoint_measured(a: &Body, b: &Body) -> Option<bool> {
+    interiors_disjoint_on(a, b, true)
+}
+
+fn interiors_disjoint_on(a: &Body, b: &Body, measured: bool) -> Option<bool> {
     let (Some(ra), Some(rb)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
         return None;
     };
     // scx's interference answers this very question for two solids (PF2681): apart, touching
     // within the coincidence (a pin a hair off its hole), or overlapping. Where it can't say
-    // (a sheet, a gap at the coincidence itself), the contact query below decides. It runs on a
-    // measurement's budget: on some far poses it spent the whole of scx's, 240 s, before giving up.
-    match crate::scx::with_cx_within(CERTIFY_WORK, |cx| scx_boolean::interference(ra, rb, cx)) {
+    // (a sheet, a gap at the coincidence itself), the contact query below decides.
+    let told = if measured {
+        crate::scx::with_cx_within(CERTIFY_WORK, |cx| scx_boolean::interference(ra, rb, cx))
+    } else {
+        crate::scx::with_cx(|cx| scx_boolean::interference(ra, rb, cx))
+    };
+    match told {
         Ok(scx_boolean::Interference::Apart { .. } | scx_boolean::Interference::Touch { .. }) => return Some(true),
         Ok(scx_boolean::Interference::Overlap { .. }) => return Some(false),
         // PF6864: what they share is not proved thinner than the resolution, and scx's own contact
@@ -830,12 +855,13 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
         Err(_) => {}
     }
     let stop = crate::scx::call_stop();
-    // Only the interiors are read: the gap need be bracketed no finer than the zone
-    // (a finer aim spends the budget bracketing a gap no answer reads), and a search that does not
-    // settle them in a small budget leaves the pair to the caller's other tests.
-    let mut budget = Budget::new(CERTIFY_WORK);
-    let width = ra.resolution().zone().mm().max(rb.resolution().zone().mm());
-    let contact = scx_bodyq::contact(ra, rb, scx_surface::Aim::Width(width), &mut budget, &stop).ok()?;
+    let (mut budget, asked) = if measured {
+        let width = ra.resolution().zone().mm().max(rb.resolution().zone().mm());
+        (Budget::new(CERTIFY_WORK), scx_surface::Aim::Width(width))
+    } else {
+        (Budget::new(WORK), aim(a.size().max(b.size())))
+    };
+    let contact = scx_bodyq::contact(ra, rb, asked, &mut budget, &stop).ok()?;
     match contact.interiors {
         scx_bodyq::Interiors::Disjoint => Some(true),
         scx_bodyq::Interiors::Overlap => Some(false),
