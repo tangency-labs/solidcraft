@@ -1242,10 +1242,10 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
         }
     }
 }
-/// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
-/// Interpolate.
+/// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
+/// Interpolate, Make symmetric and Make circular.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "make_symmetric", "make_circular"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
@@ -1339,6 +1339,16 @@ fn compute_sync(app: &mut SolveApp, state: &mut State, given: serde_json::Value)
         }
         Err(error) => refuse(state, given, error.to_string()),
     }
+}
+/// How much of the Form's open rim the added copies of the preview on screen join: a gap too narrow
+/// to see leaves some of it open. No line for a Form without a rim, nor when nothing was added.
+fn joins(app: &SolveApp, state: &State) -> Vec<(String, bool)> {
+    let count = |name| shown_report(state).and_then(|report| report[name].as_u64()).unwrap_or(0);
+    let (joined, rim) = (count("joined"), count("rim"));
+    if rim == 0 {
+        return Vec::new();
+    }
+    vec![(tr!(app, "forms.symmetry.joins", joined = &joined.to_string(), rim = &rim.to_string()), joined > 0)]
 }
 pub(super) fn tick(app: &mut SolveApp) {
     let Some(mut state) = app.forms_prototype.tool_panel.take() else { return };
@@ -2414,6 +2424,48 @@ mod tests {
         refined.run("form.prototype.create", json!({"levels":1})).unwrap();
         refined.run("form.prototype.refine", json!({"faces":[0],"counts":[2,1]})).unwrap();
         assert_eq!(unavailable(&refined, Mode::MakeCircular), Some("forms.symmetry.unrefined_required"));
+    }
+    /// A sheet cut down to its right half, and to its right front quarter, is completed from the panel:
+    /// both have 9 points and 4 faces again. Of the half's 6 rim edges 2 lie on the plane, and of the
+    /// quarter's 4 the 2 at the middle meet a copy.
+    #[test]
+    fn the_symmetry_panels_add_the_missing_half_or_sectors_as_one_edit() {
+        let cases = [
+            (Mode::MakeSymmetric, json!([0, 2]), 6, "Joins 2 of 6 open rim edges."),
+            (Mode::MakeCircular, json!([0, 1, 2]), 4, "Joins 2 of 4 open rim edges."),
+        ];
+        for (mode, deleted, cut, says) in cases {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            app.run("form.prototype.create", json!({"primitive":"plane","dimensions":[20,20,1],"segments":[2,2,1],"levels":0})).unwrap();
+            app.run("form.prototype.topology", json!({"tool":"delete_faces","faces":deleted})).unwrap();
+            assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage.points.len(), cut);
+            start(&mut app, mode);
+            let mut state = app.forms_prototype.tool_panel.take().unwrap();
+            let expected = if let Some(inputs) = state.mirror.as_mut() {
+                inputs.keep = 3;
+                json!({"make_symmetric":{"axis":0,"keep":"all"}})
+            } else {
+                state.circular.as_mut().unwrap().keep = 2;
+                json!({"make_circular":{"axis":2,"sectors":4,"keep":"all"}})
+            };
+            let given = params(&app, &state).unwrap();
+            assert_eq!(given, expected);
+            update_request(&mut state, Ok(given.clone()), 0.0);
+            compute_sync(&mut app, &mut state, given);
+            assert!(can_apply(&state), "{:?}", state.error);
+            assert_eq!(joins(&app, &state), [(says.to_owned(), true)]);
+            // That nothing joins is a warning; without a rim, or without added copies, there is no line.
+            let report = state.report.replace(json!({"joined":0,"rim":4}));
+            assert_eq!(joins(&app, &state), [("Joins 0 of 4 open rim edges.".to_owned(), false)]);
+            state.report = Some(json!({"joined":0,"rim":0}));
+            assert_eq!(joins(&app, &state), []);
+            state.report = report;
+            assert!(app.run("form.prototype.tool.apply", json!({})).is_ok());
+            let f = app.session.forms_prototype.as_ref().unwrap();
+            assert_eq!((f.cage.points.len(), f.cage.faces.len()), (9, 4));
+            assert!(f.symmetry.is_some());
+            assert_eq!(f.inspect()["undo"], 2);
+        }
     }
     /// Keep Sector takes the one selected point. The cap face of a sphere names its pole with its
     /// other corners, and the pole, the lowest of them, has no sector; two points name two sectors.

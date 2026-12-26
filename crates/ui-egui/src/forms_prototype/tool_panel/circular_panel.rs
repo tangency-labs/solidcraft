@@ -13,7 +13,7 @@ pub(super) struct Inputs {
     /// The axis the Form repeats around, when it is none of its own.
     current: Option<serde_json::Value>,
     pub(super) sectors: String,
-    /// 0: average all sectors; 1: keep the sector of `point`.
+    /// 0: average all sectors; 1: keep the sector of `point`; 2: keep all and add the other sectors.
     pub(super) keep: usize,
     /// The one Form point that was selected when the tool opened; its sector can be kept.
     pub(super) point: Option<usize>,
@@ -48,6 +48,8 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
         let point = inputs.point.ok_or_else(|| tr!(app, "forms.circular.point_required").to_owned())?;
         given["keep"] = json!("sector");
         given["sector_point"] = json!(point);
+    } else if inputs.keep == 2 {
+        given["keep"] = json!("all");
     }
     match inputs.axis {
         0..=2 => given["axis"] = json!(inputs.axis),
@@ -86,7 +88,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         }
     }
     crate::ui_kit::expr_row(ui, tr!(app, "forms.circular.sectors"), &mut inputs.sectors);
-    let keeps = [tr!(app, "forms.circular.keep_average"), tr!(app, "forms.circular.keep_sector")];
+    let keeps = [tr!(app, "forms.circular.keep_average"), tr!(app, "forms.circular.keep_sector"), tr!(app, "forms.circular.keep_all")];
     let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.symmetry.keep"), "forms_circular_keep", &mut inputs.keep, &keeps);
     crate::scenario::publish_handle("forms_circular_keep", r.rect.center());
     if inputs.keep == 1 {
@@ -96,6 +98,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         };
         ui.add(egui::Label::new(text).wrap());
     }
-    ui.add(egui::Label::new(tr!(app, "forms.circular.help")).wrap());
+    // Above the help, so that it shows without scrolling, as in Interpolate.
+    show_lines(ui, joins(app, state));
+    let help = if inputs.keep == 2 { tr!(app, "forms.circular.help_all") } else { tr!(app, "forms.circular.help") };
+    ui.add(egui::Label::new(help).wrap());
     state.circular = Some(inputs);
 }

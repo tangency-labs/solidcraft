@@ -1100,3 +1100,254 @@ fn a_large_cage_is_refused_without_the_numbers_that_fit() {
         (256, Unsymmetric::NotRepeated { sectors, fits })
     );
 }
+
+/// The faces of `net` that `wanted` takes by their middle, with the controls they use.
+fn part(net: &Net, wanted: impl Fn(Vec3) -> bool) -> Net {
+    let middle = |face: &&Vec<usize>| {
+        let sum = face.iter().fold(Vec3::ZERO, |sum, &v| sum + net.points[v]);
+        wanted(sum / face.len() as f64)
+    };
+    let faces: Vec<Vec<usize>> = net.faces.iter().filter(middle).cloned().collect();
+    let mut used: Vec<usize> = faces.iter().flatten().copied().collect();
+    used.sort_unstable();
+    used.dedup();
+    let place = |v: &usize| used.binary_search(v).unwrap();
+    Net {
+        points: used.iter().map(|&v| net.points[v]).collect(),
+        faces: faces
+            .iter()
+            .map(|face| face.iter().map(place).collect())
+            .collect(),
+    }
+}
+/// A flat sheet of two faces side by side: x = 0, 10 and 20, y = 0 and 10.
+fn sheet() -> Net {
+    let row = |y: f64| [0.0, 10.0, 20.0].map(|x| Vec3::new(x, y, 0.0));
+    Net {
+        points: [row(0.0), row(10.0)].concat(),
+        faces: vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4]],
+    }
+}
+/// Half a flat ring about Z between the radii 5 and 10: two faces of a quarter each.
+fn half_ring() -> Net {
+    let ray = |x: f64, y: f64| [5.0, 10.0].map(|r| Vec3::new(r * x, r * y, 0.0));
+    Net {
+        points: [ray(1.0, 0.0), ray(0.0, 1.0), ray(-1.0, 0.0)].concat(),
+        faces: vec![vec![0, 1, 3, 2], vec![2, 3, 5, 4]],
+    }
+}
+
+/// The rim is 0.008 mm off the plane at one end and goes onto it. The two controls there are
+/// shared, the other four get a mirror image, in their order.
+#[test]
+fn a_half_gets_its_mirror_image_and_joins_it_along_the_plane() {
+    let mut net = sheet();
+    net.points[0].x = 0.008;
+    let all = |net: &Net| mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::All, 0.01);
+    let made = all(&net).unwrap();
+    let mut expected = sheet();
+    let added = [[-10.0, 0.0], [-20.0, 0.0], [-10.0, 10.0], [-20.0, 10.0]];
+    expected
+        .points
+        .extend(added.map(|[x, y]| Vec3::new(x, y, 0.0)));
+    assert_points(&made.points, &expected);
+    let faces = [[0, 1, 4, 3], [1, 2, 5, 4], [0, 3, 8, 6], [6, 8, 9, 7]];
+    assert_eq!(made.faces, faces.map(|face| face.to_vec()));
+    assert_eq!(made.partners, [0, 6, 7, 3, 8, 9, 1, 2, 4, 5]);
+    assert_eq!(made.kept, [[true; 6].as_slice(), &[false; 4]].concat());
+    let report = made.report;
+    assert_eq!((report.groups, report.fixed, report.joined), (4, 2, 1));
+    assert_eq!(report.rim, 6);
+    assert_eq!((report.moved, report.mismatched), (0, 0));
+    assert_eq!((report.largest_move, report.deviation), (0.008, 0.0));
+    // 0.02 mm off, that end no longer meets its image, and the other end alone joins no edge.
+    net.points[0].x = 0.02;
+    assert_eq!(all(&net).unwrap_err(), Unsymmetric::OffRim(vec![3]));
+    // Beside the plane, both stay parts of their own.
+    net.points.iter_mut().for_each(|p| p.x += 5.0);
+    let made = all(&net).unwrap();
+    assert_eq!((made.points.len(), made.faces.len()), (12, 4));
+    assert_eq!((made.report.joined, made.report.fixed), (0, 0));
+    assert_eq!(made.partners, [6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5]);
+}
+
+/// A quarter of a flat square about its corner on the axis, its two rims 10 and 10.006 mm long:
+/// both end at 10.003 mm. Four quarters share the control on the axis and one along each rim.
+#[test]
+fn a_sector_is_repeated_and_joined_at_every_seam() {
+    let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.006]];
+    let mut net = Net {
+        points: square.map(|[x, y]| Vec3::new(x, y, 0.0)).to_vec(),
+        faces: vec![vec![0, 1, 2, 3]],
+    };
+    let all = |net: &Net, n| repeated(net.view(), about_z(n), CircularKeep::All, 0.01);
+    let made = all(&net, 4).unwrap();
+    let r = 10.003;
+    let places = [
+        [0.0, 0.0],
+        [r, 0.0],
+        [10.0, 10.0],
+        [0.0, r],
+        [-10.0, 10.0],
+        [-r, 0.0],
+        [-10.0, -10.0],
+        [0.0, -r],
+        [10.0, -10.0],
+    ];
+    let expected = Net {
+        points: places.map(|[x, y]| Vec3::new(x, y, 0.0)).to_vec(),
+        faces: Vec::new(),
+    };
+    assert_points(&made.points, &expected);
+    let faces = [[0, 1, 2, 3], [0, 3, 4, 5], [0, 5, 6, 7], [0, 7, 8, 1]];
+    assert_eq!(made.faces, faces.map(|face| face.to_vec()));
+    assert_eq!(made.partners, [0, 3, 4, 5, 6, 7, 8, 1, 2]);
+    let report = made.report;
+    assert_eq!((report.groups, report.fixed, report.joined), (2, 1, 2));
+    assert_eq!(report.rim, 4);
+    // Rims that differ by more meet on the axis alone, and so they do at another count.
+    assert_eq!(all(&net, 3).unwrap_err(), Unsymmetric::OffRim(vec![0]));
+    net.points[3].y = 10.02;
+    assert_eq!(all(&net, 4).unwrap_err(), Unsymmetric::OffRim(vec![0]));
+    // Away from the axis nothing meets: three parts.
+    net.points.iter_mut().for_each(|p| p.x += 30.0);
+    let made = all(&net, 3).unwrap();
+    assert_eq!((made.points.len(), made.faces.len()), (12, 3));
+    assert_eq!((made.report.joined, made.report.fixed), (0, 0));
+}
+
+/// Half a turn carries either rim of half a ring onto the other. A quarter turn carries the first
+/// rim into the middle and the middle onto the last rim.
+#[test]
+fn half_a_ring_joins_at_both_ends_and_is_no_quarter() {
+    let net = half_ring();
+    let all = |n| repeated(net.view(), about_z(n), CircularKeep::All, 0.01);
+    let made = all(2).unwrap();
+    let mut expected = half_ring();
+    expected.points.extend([Vec3::Y * -5.0, Vec3::Y * -10.0]);
+    assert_points(&made.points, &expected);
+    let faces = [[0, 1, 3, 2], [2, 3, 5, 4], [4, 5, 7, 6], [6, 7, 1, 0]];
+    assert_eq!(made.faces, faces.map(|face| face.to_vec()));
+    assert_eq!(made.partners, [4, 5, 6, 7, 0, 1, 2, 3]);
+    assert_eq!((made.report.groups, made.report.joined), (4, 2));
+    assert!(matches!(all(4).unwrap_err(), Unsymmetric::OffRim(_)));
+}
+
+/// A block and a tube, each cut down to one half or one sector and made whole again: all edges
+/// have two faces, and every control is where it was.
+#[test]
+fn a_cut_block_and_a_cut_tube_become_whole_again() {
+    let whole = |made: Symmetric, original: &Net| {
+        let net = Net {
+            points: made.points,
+            faces: made.faces,
+        };
+        assert_eq!(net.points.len(), original.points.len());
+        for p in &original.points {
+            assert!(net.points.iter().any(|q| p.dist(*q) < 1e-12), "{p:?}");
+        }
+        let mut edges = std::collections::BTreeSet::new();
+        for face in &net.faces {
+            for (k, &v) in face.iter().enumerate() {
+                assert!(edges.insert((v, face[(k + 1) % face.len()])));
+            }
+        }
+        assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a))));
+        assert_eq!(net.faces.len(), original.faces.len());
+        (made.partners, net)
+    };
+    let original = block([40.0, 20.0, 20.0], [4, 2, 2]);
+    let half = part(&original, |p| p.x > 0.0);
+    let made = mirrored(half.view(), plane(-Vec3::X, 0.0), MirrorKeep::All, 1e-6).unwrap();
+    // The rim is eight edges round the plane.
+    assert_eq!((made.report.joined, made.report.fixed), (8, 8));
+    let (partners, net) = whole(made, &original);
+    assert_eq!(partners, nearest(&net, across_x));
+    let original = tube();
+    for sectors in [2_usize, 4, 8] {
+        let turn = 360.0 / sectors as f64;
+        let angle = |p: Vec3| det::atan2(p.y, p.x).to_degrees().rem_euclid(360.0);
+        let sector = part(&original, |p| angle(p) < turn);
+        let keep = CircularKeep::All;
+        let made = repeated(sector.view(), about_z(sectors), keep, 1e-6).unwrap();
+        // Two rims of six edges: two layers outside and inside, one edge across each end.
+        assert_eq!(made.report.joined, 12, "{sectors}");
+        let (partners, net) = whole(made, &original);
+        assert_eq!(partners, nearest(&net, turned(turn)), "{sectors}");
+    }
+}
+
+#[test]
+fn copies_that_meet_the_cage_off_its_open_rim_are_refused() {
+    let all = |net: &Net| mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::All, 0.01);
+    // Two controls on either side of the plane, then one on the left.
+    let mut net = sheet();
+    net.points.iter_mut().for_each(|p| p.x -= 10.0);
+    let left = |net: &Net| {
+        (0..6)
+            .filter(|&v| net.points[v].x < 0.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left(&net), [0, 3]);
+    assert_eq!(all(&net).unwrap_err(), Unsymmetric::BothSides(vec![0, 3]));
+    net.points[0].x = 1.0;
+    assert_eq!(all(&net).unwrap_err(), Unsymmetric::BothSides(vec![3]));
+    net.points.iter_mut().for_each(|p| p.x = -p.x);
+    assert_eq!(all(&net).unwrap_err(), Unsymmetric::BothSides(vec![3]));
+    // A closed block standing on the plane: the four corners there.
+    let mut net = block([20.0; 3], [1; 3]);
+    net.points.iter_mut().for_each(|p| p.x += 10.0);
+    let base = (0..8).filter(|&v| net.points[v].x == 0.0).collect();
+    assert_eq!(all(&net).unwrap_err(), Unsymmetric::OffRim(base));
+    // A sheet in the plane, and one that touches it at a corner only.
+    let mut net = sheet();
+    net.points
+        .iter_mut()
+        .for_each(|p| *p = Vec3::new(0.0, p.y, p.x));
+    let flat = Unsymmetric::OffRim((0..6).collect());
+    assert_eq!(all(&net).unwrap_err(), flat);
+    let mut net = sheet();
+    net.points.iter_mut().for_each(|p| p.x += p.y);
+    assert_eq!(all(&net).unwrap_err(), Unsymmetric::OffRim(vec![0]));
+    // Both faces touch the plane along an edge of the rim, and so does the edge between them.
+    let mut net = sheet();
+    for (v, p) in net.points.iter_mut().enumerate() {
+        *p = Vec3::new(if v == 0 || v == 5 { 10.0 } else { 0.0 }, p.x, p.y);
+    }
+    assert_eq!(all(&net).unwrap_err(), Unsymmetric::OffRim(vec![1, 4]));
+    // Within 1 mm of the axis is on it: a control 1.1 mm off may not be carried onto one there.
+    let near = [[0.0, 0.9], [1.1, 0.0], [10.0, 0.0], [0.0, 10.0]];
+    let net = Net {
+        points: near.map(|[x, y]| Vec3::new(x, y, 0.0)).to_vec(),
+        faces: vec![vec![0, 1, 2, 3]],
+    };
+    let wide = repeated(net.view(), about_z(4), CircularKeep::All, 1.0).unwrap_err();
+    assert_eq!(wide, Unsymmetric::OffRim(vec![1]));
+    // Turned half way round the axis, a flat face through it lies on itself, turned over, and each
+    // of two faces beside it on the other one.
+    let upright = |sides: &[[f64; 2]]| Net {
+        points: sides
+            .iter()
+            .flat_map(|&[a, b]| [[a, 0.0], [b, 0.0], [b, 9.0], [a, 9.0]])
+            .map(|[x, z]| Vec3::new(x, 0.0, z))
+            .collect(),
+        faces: (0..sides.len())
+            .map(|k| (4 * k..4 * k + 4).collect())
+            .collect(),
+    };
+    for net in [
+        upright(&[[-5.0, 5.0]]),
+        upright(&[[2.0, 5.0], [-5.0, -2.0]]),
+    ] {
+        let over = repeated(net.view(), about_z(2), CircularKeep::All, 0.01).unwrap_err();
+        assert_eq!(over, Unsymmetric::OffRim((0..net.points.len()).collect()));
+    }
+    // All of a tube about its own axis is carried onto itself.
+    let keep = CircularKeep::All;
+    let whole = repeated(tube().view(), about_z(8), keep, 0.01).unwrap_err();
+    assert_eq!(whole, Unsymmetric::OffRim((0..48).collect()));
+    // Over two steps out of four a block of 40 x 20 mm covers itself, over one it does not.
+    let slab = block([40.0, 20.0, 20.0], [1; 3]);
+    let whole = repeated(slab.view(), about_z(4), keep, 0.01).unwrap_err();
+    assert_eq!(whole, Unsymmetric::OffRim((0..8).collect()));
+}
