@@ -795,9 +795,11 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// caller that checks the result itself (SolidCraft checks every wall it tries once): the proof
 /// is not made a second time.
 ///
-/// A shell refused by the usual rules on a body with a curved wall at a corner of four faces is
-/// made once more by the rules for such a wall ([`ShellRules::TouchingWalls`],
-/// solidcore#3776). Where that is refused too, the first refusal is the answer.
+/// A shell refused by the usual rules that left a hair of an offset closing to a point is made once
+/// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953), and one on a body with a
+/// curved wall at a corner of four faces by the rules for such a wall
+/// ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused too, the first refusal is
+/// the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -810,11 +812,25 @@ pub fn shell_with(
     contract: Contract,
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
-    crate::session::settling_by(
-        by(ShellRules::Usual),
-        || by(ShellRules::TouchingWalls),
-        |r| matches!(r, Ok(()) | Err(Error::Cancelled)),
-    )
+    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
+    let left = shells_leaving_a_closing_hair();
+    let mut first = by(ShellRules::Usual);
+    if shells_leaving_a_closing_hair() != left {
+        first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
+    }
+    crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
+}
+
+std::thread_local! {
+    static LEFT_A_CLOSING_HAIR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many shells this thread has asked for so far that left a hair of an offset closing to a
+/// point: the only ones [`ShellRules::ClosingHairs`] makes otherwise. Compared before and after a
+/// call, it says whether that call was one.
+#[must_use]
+pub fn shells_leaving_a_closing_hair() -> u64 {
+    LEFT_A_CLOSING_HAIR.with(std::cell::Cell::get)
 }
 
 /// The rules a shell's offset is made by.
@@ -826,6 +842,12 @@ pub enum ShellRules {
     /// ([`Kernel::with_touching_wall_rules`], solidcore#3776). They build shells the usual rules
     /// refuse and refuse or change others, so they are for a shell [`Self::Usual`] refused.
     TouchingWalls,
+    /// With each hair of a trimmed offset that closes to a point carried on until it does not
+    /// ([`Kernel::with_closing_hairs`], solidcraft#40953). That moves where the walls beside it
+    /// meet, and some shells the usual rules build are refused with it, so it is for a shell
+    /// [`Self::Usual`] refused, and only one that left such a hair
+    /// ([`shells_leaving_a_closing_hair`]).
+    ClosingHairs,
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -846,8 +868,9 @@ pub fn shell_with_walls(
         return Err(Error::Argument);
     }
     let mut thick = Vec::new();
+    let mut left = false;
     let touching = rules == ShellRules::TouchingWalls;
-    with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
+    let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
             return Ok(Err(Error::Unsupported(
                 "the rules for a touching wall, on a body with no curved wall at a corner of four faces",
@@ -898,7 +921,11 @@ pub fn shell_with_walls(
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
-            shell_brep_full_with_walls(k, b, thickness, &open)
+            let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
+                shell_brep_full_with_walls(k, b, thickness, &open)
+            });
+            left = hair_left;
+            made
         };
         match made {
             Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
@@ -922,7 +949,11 @@ pub fn shell_with_walls(
             }
             Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
-    })??;
+    });
+    if left {
+        LEFT_A_CLOSING_HAIR.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    done??;
     Ok(thick)
 }
 

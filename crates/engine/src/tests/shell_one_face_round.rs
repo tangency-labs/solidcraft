@@ -2,7 +2,7 @@
 //! edge's ends that face cannot always be carried on as the round it is (#40953).
 //!
 //! The volumes are those of SolidCraft 0.72.0, which built each round in strips and hollowed the
-//! part.
+//! part. The last two are of parts that need none of this, as 0.73.0 made them.
 
 use super::*;
 
@@ -61,5 +61,24 @@ fn a_wall_whose_trace_ends_in_a_step_shorter_than_the_tolerance_is_hollowed() {
     hollowed(
         r#"[["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "A"}], ["sketch.line", {"points": [[96.13179273688542, 0.0], [96.13179273688542, -58.65290858163087], [0.0, -58.65290858163087], [0.0, 0.0]]}], ["sketch.spline.fit_point", {"points": [[96.13179273688542, 0.0], [75.05269274391296, 6.646551240040187], [49.43053077186877, -2.2402800813937147], [22.51500328395576, -9.192261749082517], [0.0, 0.0]]}], ["sketch.finish", {}], ["sketch.create", {"plane": {"origin": [0, 0, 25.70926762442963], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"}], ["sketch.line", {"points": [[96.13179273688542, 0.0], [96.13179273688542, -51.4152021903506], [0.0, -51.4152021903506], [0.0, 0.0]]}], ["sketch.spline.fit_point", {"points": [[96.13179273688542, 0.0], [68.75877716273583, 9.345883153113432], [50.37335591336786, 11.340891498460563], [24.514557853869995, 11.407536105966289], [0.0, 0.0]]}], ["sketch.finish", {}], ["solid.loft", {"sections": [{"sketch": "A"}, {"sketch": "B"}], "body_name": "P"}], ["solid.fillet", {"edges": [[68.75877716273583, 9.345883153113432, 25.70926762442963]], "radius": 5.817462604330064, "type": "variable", "radius2": 1.101293159159216, "start": [96.13179273688542, 0.0, 25.70926762442963], "smooth": true, "mid": [[0.5, 6.609959180214414]]}], ["solid.shell", {"faces": [[48.06589636844271, -29.326454290815434, 0]], "thickness": 0.6}]]"#,
         7916.1413,
+    );
+}
+
+/// A box with a round of 3.102, 3.113 and 3.119 mm and a closed wall. The hair of the round's offset
+/// left past its edge is as thin all along, not a point: carried on, it left no hollow.
+#[test]
+fn a_round_with_a_hair_thin_all_along_past_its_edge_is_hollowed() {
+    hollowed(
+        r#"[["solid.box", {"corner": [0, 0, 0], "length": 57.685, "width": 24.948, "height": 16.792, "operation": "new", "body_name": "P"}], ["solid.fillet", {"edges": [[0, 12.474, 16.792]], "radius": 3.102, "type": "variable", "radius2": 3.119, "start": [0, 0, 16.792], "mid": [[0.7145, 3.113]], "smooth": false, "body": "P"}], ["solid.shell", {"body": "P", "faces": [], "thickness": 0.729}]]"#,
+        3889.8668,
+    );
+}
+
+/// A post with a boss on its side, all its rounds of one radius each, open at the boss.
+#[test]
+fn a_rounded_post_with_a_boss_is_hollowed() {
+    hollowed(
+        r#"[["solid.cylinder", {"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 20, "body_name": "A"}], ["solid.cylinder", {"base": [0, 0, 10], "axis": [0, -1, 0], "radius": 5, "height": 20, "body_name": "A", "operation": "join", "targets": ["A"]}], ["solid.fillet", {"edges": [[0, -10, 15]], "radius": 4}], ["solid.fillet", {"edges": [[-8, 6, 20], [-8, 6, 0]], "radius": 1.5}], ["solid.shell", {"faces": [[0, -20, 10]], "thickness": 1}]]"#,
+        1877.22662,
     );
 }

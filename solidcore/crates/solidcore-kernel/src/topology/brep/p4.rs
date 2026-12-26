@@ -2594,7 +2594,7 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         if !near.is_empty() {
             // An offset is asked itself: the NURBS it gives for the test below is a fit, whose
             // points do not tell a span that has all but closed (solidcraft#40953: a round of
-            // 1.0075 inside a wall of 1).
+            // 1.0075 inside a wall of 1). Only in a shell's further try ([`Kernel::with_closing_hairs`]).
             let hairs: Vec<(SurfParamType, f64)> = match surface.kind() {
                 SurfaceKind::OffsetSurface(_) => {
                     near.iter().map(|&(param, _, knot)| (param, knot)).collect()
@@ -2612,7 +2612,10 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
                         (domain.u_min(), domain.u_max())
                     };
                     for end in [lo, hi] {
-                        if (end - knot).abs() < tol && offset_closes(k, surface, v, knot, end)? {
+                        if (end - knot).abs() < tol
+                            && offset_closes(k, surface, v, knot, end)?
+                            && k.carries_closing_hair_on()
+                        {
                             return Ok(true);
                         }
                     }
@@ -2692,8 +2695,10 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
 
 /// (not upstream) Whether the strip of `surface`, an offset, between its iso line at `knot` and
 /// the one at `end` (of v if `v`, else of u) closes to a point at one of the knots along it: is no
-/// wider there than the tolerance of `SmBSplineSurface` test #2 ([`fails_internal_pole_test`]). A
-/// net of the offset has a row through each of those points, so one point there is a pole of it.
+/// wider there than the tolerance of `SmBSplineSurface` test #2 ([`fails_internal_pole_test`]), and
+/// ten times as wide at another. A net of the offset has a row through each of those points, so one
+/// point there is a pole of it. A strip as thin all along is none: the trim's own knot snapping takes
+/// it off.
 ///
 /// # Errors
 ///
@@ -2714,6 +2719,7 @@ fn offset_closes(k: &Kernel, surface: &Surface, v: bool, knot: f64, end: f64) ->
     let Some((knots, _)) = ignored(base.knots_with_nurb(k, along, None))? else {
         return Ok(false);
     };
+    let (mut thinnest, mut widest) = (f64::INFINITY, 0.0_f64);
     for t in knots {
         let at = |s: f64| {
             let uv = if v {
@@ -2724,12 +2730,12 @@ fn offset_closes(k: &Kernel, surface: &Surface, v: bool, knot: f64, end: f64) ->
             ignored(surface.evaluate_point(k, uv))
         };
         if let (Some(p), Some(q)) = (at(knot)?, at(end)?) {
-            if p.distance(q) < ZONE_TOL_3D / 10.0 {
-                return Ok(true);
-            }
+            let wide = p.distance(q);
+            thinnest = thinnest.min(wide);
+            widest = widest.max(wide);
         }
     }
-    Ok(false)
+    Ok(thinnest < ZONE_TOL_3D / 10.0 && widest >= ZONE_TOL_3D)
 }
 
 /// (not upstream) Where a surface trimmed a hair past its interior `knot` ends instead: `tol`
