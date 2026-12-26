@@ -609,6 +609,7 @@ inspect.minimum_radius .edges[] Point3
 inspect.minimum_radius .faces[] Point3
 inspect.section .at LengthExpr
 inspect.section .offset LengthExpr
+inspect.section .pivot Point3
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
 inspect.section.measure .at LengthExpr
