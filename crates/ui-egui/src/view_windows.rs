@@ -1842,6 +1842,7 @@ impl Host {
     fn swap(&mut self, app: &mut SolveApp) {
         self.viewport.gpu = app.viewport.gpu;
         self.viewport.gpu_unavailable = app.viewport.gpu_unavailable;
+        self.viewport.rounded_depth = app.viewport.rounded_depth;
         std::mem::swap(&mut app.viewport, &mut self.viewport);
         std::mem::swap(&mut app.shell, &mut self.shell);
         std::mem::swap(&mut app.window_title, &mut self.title);

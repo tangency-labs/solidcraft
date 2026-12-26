@@ -1,1 +1,0 @@
-make: a loft along one or two guide rails between parallel sections keeps its stations in their planes where turning them folded them through each other (#38029)

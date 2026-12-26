@@ -2935,6 +2935,21 @@ fn an_edge_flange_can_be_split_into_segments() {
         "{:?}",
         c[0].1
     );
+    // Fractions typed with a decimal comma are the same stretches (#1347), and splitting or
+    // removing one reads them too instead of falling back to equal stretches.
+    let mut typed = d.clone();
+    if let Kind::Sheet(Sm::Flange { segments, .. }) = &mut typed.kind {
+        let list = &mut segments[0].1;
+        (list[0].to, list[1].from) = ("0,25".into(), "0,25".into());
+        list.iter_mut().for_each(|row| row.equal = false);
+        let mut split = list.clone();
+        split[1].to = "0,75".into();
+        add_segment(&mut split);
+        assert_eq!((split[1].to.as_str(), split[2].to.as_str()), ("0.5", "0.75"));
+    }
+    let comma = apply_commands(&app, &typed).unwrap();
+    let ends = |i: usize| (&comma[0].1["edges"][0]["segments"][i]["from"], &comma[0].1["edges"][0]["segments"][i]["to"]);
+    assert_eq!((ends(0), ends(1)), ((&json!(0.0), &json!(0.25)), (&json!(0.25), &json!(1.0))));
     run_all(&mut app, c);
     let bends = app.session.execute("sheet.flat_pattern", &json!({})).unwrap()["bends"].clone();
     assert_eq!(bends.as_array().map(Vec::len), Some(2), "{bends}");

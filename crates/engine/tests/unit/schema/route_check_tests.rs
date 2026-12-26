@@ -14,6 +14,7 @@ fn route_check_params_list_their_keys() {
             "current_pose",
             "cut_length",
             "from",
+            "guide",
             "index",
             "joint",
             "lengths",
@@ -27,6 +28,36 @@ fn route_check_params_list_their_keys() {
             "wall",
         ],
     );
+}
+
+#[test]
+fn route_check_guide_requires_the_pick_and_corner_geometry() {
+    let input = input_schema_for::<RouteCheckParams>();
+    let root = input.as_value();
+    let mut call = json!({
+        "route": 1, "current_pose": true, "od": 4,
+        "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}
+    });
+    assert!(conforms(root, root, &call));
+    for field in ["occurrence", "point", "along", "normal", "radius"] {
+        let mut missing = call.clone();
+        missing["guide"].as_object_mut().unwrap().remove(field);
+        assert!(!conforms(root, root, &missing), "missing {field}");
+        missing["guide"][field] = json!(null);
+        assert!(!conforms(root, root, &missing), "null {field}");
+    }
+    for radius in [0, -1, 1_000_001] {
+        let mut invalid = call.clone();
+        invalid["guide"]["radius"] = json!(radius);
+        assert!(!conforms(root, root, &invalid), "radius {radius}");
+    }
+    let mut both = call.clone();
+    both["wall"] = json!({"occurrence": "A:1", "point": [0, 0, 12], "normal": [0, 1, 0]});
+    assert!(!conforms(root, root, &both));
+    both["guide"] = json!(null);
+    assert!(conforms(root, root, &both));
+    call["guide"]["extra"] = json!(true);
+    assert!(!conforms(root, root, &call));
 }
 
 #[test]
