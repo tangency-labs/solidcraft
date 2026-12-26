@@ -4,7 +4,7 @@
 //! they took (#22259): the panel lays flat with it, the flat pattern and the DXF follow, and no
 //! joint changes.
 
-use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Cut, Development, JointKind, Rigid3, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::BoolOp;
@@ -90,12 +90,7 @@ impl SurfaceSheet {
     /// Records a tab sketch's lines on the panel it joined, in that panel's chart (see
     /// [`crate::sheet_face_names::sketch_line`]), so rims on a bend-made panel keep the sketch
     /// curve's name when the tab moves (#40861).
-    pub(crate) fn merge_tab_sketch_curves(
-        &mut self,
-        panel: usize,
-        sketch_plane: &Plane,
-        sketch: &solidcraft_sketch::Sketch,
-    ) -> Result<()> {
+    pub(crate) fn merge_tab_sketch_curves(&mut self, panel: usize, sketch_plane: &Plane, sketch: &solidcraft_sketch::Sketch) -> Result<()> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let frames = crate::sheet_surface_cuts::frames(self, &dev)?;
         let Some(frame) = frames.get(panel).and_then(|f| *f) else {
