@@ -4140,14 +4140,7 @@ fn joining_wall_bosses(
     if kind != Blend::Round || options.wall_boss != WallBoss::JoinedOrLoose {
         return run(options);
     }
-    let stands = measure_body("joining_wall_bosses", body, |k, b| {
-        let Some(picked) = asked_edges_on(b, order, edges) else {
-            return Ok(Ok(false));
-        };
-        let stands = solidcore::blend::run_out::boss_on_a_taken_wall(k, b, &picked, sizes)?;
-        Ok(Ok::<_, Error>(stands))
-    });
-    match stands.and_then(|known| known) {
+    match boss_on_a_taken_wall_in(body, order, edges, sizes) {
         Ok(true) => {}
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         // (one that cannot be read is left as the round leaves it)
@@ -4158,6 +4151,37 @@ fn joining_wall_bosses(
         Err(_) => with(WallBoss::Loose),
         made => made,
     }
+}
+
+/// Whether a boss stands on a wall, or a hole goes into it, that a round of one of the convex
+/// `edges` (indices in `order`) takes whole, each by its radius of `radii` (one for all, or one
+/// each): for an application that makes the rounds of a blend one after the other and asks each of
+/// them for the same [`WallBoss`]. False for edges that are not the body's.
+///
+/// # Errors
+/// The kernel's errors from the measures.
+pub fn boss_on_a_taken_wall(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    radii: &[f64],
+) -> Result<bool> {
+    boss_on_a_taken_wall_in(body, Some(order), edges, radii)
+}
+
+/// [`boss_on_a_taken_wall`], with no `order` in the body's own.
+fn boss_on_a_taken_wall_in(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radii: &[f64],
+) -> Result<bool> {
+    measure_body("boss_on_a_taken_wall", body, |k, b| {
+        let Some(picked) = asked_edges_on(b, order, edges) else {
+            return Ok(Ok(false));
+        };
+        solidcore::blend::run_out::boss_on_a_taken_wall(k, b, &picked, radii).map(Ok)
+    })?
 }
 
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot

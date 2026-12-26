@@ -190,6 +190,7 @@ pub use blend::blend_ordered_with_turns;
 pub use blend::blend_over_holes;
 pub use blend::blend_with;
 pub use blend::blend_with_turns;
+pub use blend::boss_on_a_taken_wall;
 pub use blend::candidate_under;
 pub use blend::carried_faces;
 pub use blend::carried_faces_ordered;

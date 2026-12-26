@@ -369,9 +369,44 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// foot by carrying the foot's face on ([`concave_loop_round`]). Where SMLib refuses several
 /// edges together, the picks whose round carries a face on are rounded one at a time, after the
 /// others ([`lone_rounds_in_turn`]). Where none of that applies, SMLib's error.
+///
+/// Several edges with a boss on a wall that a round takes whole ([`takes_a_wall_with_a_boss`]):
+/// all of that with the boss joined to the round, and where it is refused, with the boss left loose.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
+    if edges.len() > 1 && takes_a_wall_with_a_boss(body, edges, radius)? {
+        let with = |boss| {
+            let _boss = solidcraft_smlib::wall_boss_scope(boss);
+            fillet_removing_as_asked(body, edges, radius, turn)
+        };
+        return match with(solidcore_ops::WallBoss::Joined) {
+            Err(_) if !cancelled() => with(solidcore_ops::WallBoss::Loose),
+            made => made,
+        };
+    }
+    fillet_removing_as_asked(body, edges, radius, turn)
+}
+
+/// Whether a boss stands on a wall that a round of `edges` takes whole
+/// ([`solidcore_ops::boss_on_a_taken_wall`]). The error where the work was stopped; false where it
+/// cannot be told.
+fn takes_a_wall_with_a_boss(body: &Body, edges: &[Vec3], radius: f64) -> Result<bool> {
+    let found = crate::blend_smlib::picked_middles(body, edges).map(|(picked, _)| {
+        body.ops_body().is_some_and(|form| {
+            let (ops, order) = &*form;
+            crate::watch::under_stop(|| solidcore_ops::boss_on_a_taken_wall(ops, order, &picked, &[radius])).unwrap_or(false)
+        })
+    });
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    Ok(found.unwrap_or(false))
+}
+
+/// [`fillet_removing`] with a boss on a taken wall left to the thread's choice
+/// ([`solidcraft_smlib::wall_boss_scope`]).
+fn fillet_removing_as_asked(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let mut op = attempts::begin("app.fillet");
     op.note("picks", &edges.len());
     op.note("radius", &radius);
