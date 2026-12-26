@@ -1870,15 +1870,26 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// The fillet of each edge at its own radius (`radii` in `edges`' order), all in one SMLib
 /// blend.
 pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    fillet_each_removing(body, edges, radii, turn).map(|(b, _)| b)
+}
+
+/// [`fillet_each`], with the picks whose edges a larger, overflowing round removed whole.
+///
+/// # Errors
+/// As [`fillet_each`].
+pub fn fillet_each_removing(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_each");
     if radii.len() != edges.len() {
         return Err(KernelError::Invalid("one radius per edge".into()));
     }
     if let Some(r) = radii.first().filter(|r| radii.iter().all(|x| x.to_bits() == r.to_bits())) {
-        return fillet_turning(body, edges, *r, turn);
+        body.require_brep("fillet")?;
+        let out = crate::blend_smlib::fillet_removing(body, edges, *r, turn).and_then(|(b, gone)| Ok((closed(body, b)?, gone)));
+        return unless_overlapping(body, edges, *r, out);
     }
     body.require_brep("fillet")?;
-    crate::blend_smlib::fillet_each(body, edges, radii, turn).and_then(|b| closed(body, b))
+    let (b, gone) = crate::blend_smlib::fillet_each_removing(body, edges, radii, turn)?;
+    Ok((closed(body, b)?, gone))
 }
 
 /// The edges a blend picks at `pts` (each point's nearest edge), in groups whose rounds may meet:

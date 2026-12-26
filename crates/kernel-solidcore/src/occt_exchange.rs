@@ -102,10 +102,23 @@ pub fn fillet_removing(
     Some(made.map(|b| (b, gone)))
 }
 
-/// A fillet of each of `body`'s `edges` at its own radius made by Open CASCADE ([`on_one`]).
-pub fn fillet_each(body: &Body, edges: &[solidcore_record::Vec3], radii: &[f64], turn: solidcraft_kernel_api::FilletTurn) -> Option<Result<Body>> {
+/// A fillet of each of `body`'s `edges` at its own radius made by Open CASCADE, with the picks
+/// whose edges are gone ([`on_one`]).
+pub fn fillet_each_removing(
+    body: &Body,
+    edges: &[solidcore_record::Vec3],
+    radii: &[f64],
+    turn: solidcraft_kernel_api::FilletTurn,
+) -> Option<Result<(Body, Vec<solidcore_record::Vec3>)>> {
     use solidcraft_kernel_api::Modelling;
-    on_one(OpKind::Fillet, body, |k, f| k.fillet_each(f, edges, radii, turn))
+    let mut gone = Vec::new();
+    let made = on_one(OpKind::Fillet, body, |k, f| {
+        k.fillet_each(f, edges, radii, turn).map(|(s, g)| {
+            gone = g;
+            s
+        })
+    })?;
+    Some(made.map(|b| (b, gone)))
 }
 
 /// A chamfer of `body`'s `edges` carrying a flat face on, made by Open CASCADE ([`on_one`]).

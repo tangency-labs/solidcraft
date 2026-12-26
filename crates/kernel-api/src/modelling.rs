@@ -637,8 +637,9 @@ pub trait Modelling: Backend {
     /// on. The picks left out come back with the body.
     fn fillet_removing(&self, body: &Self::Form, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Self::Form, Vec<Vec3>), Self::Error>;
     /// Each edge nearest `edges` rounded at its own radius (`radii` in `edges`' order), in one
-    /// blend.
-    fn fillet_each(&self, body: &Self::Form, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Self::Form, Self::Error>;
+    /// blend, with the picks whose edges a larger round removed whole, as
+    /// [`Modelling::fillet_removing`] gives them.
+    fn fillet_each(&self, body: &Self::Form, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Self::Form, Vec<Vec3>), Self::Error>;
     /// Constant-radius rounds set back from the corners at the vertices nearest each point by
     /// its distance, with a patch between the rounds there.
     fn fillet_setback(&self, body: &Self::Form, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Self::Form, Self::Error>;

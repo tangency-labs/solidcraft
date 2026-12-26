@@ -20943,7 +20943,10 @@ fn blend_body(
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
     if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
-        let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
+        let (nb, gone) = kernel::fillet_each_removing(&mb.body, edges, each, turn.kernel())?;
+        if !gone.is_empty() {
+            append_warning(warning, removed_note(&gone));
+        }
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     // A reduced round another version saved: at the radii it had then, while it is the same round.

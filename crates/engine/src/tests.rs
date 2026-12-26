@@ -16228,6 +16228,28 @@ fn a_fillet_of_another_section_keeps_the_round_of_an_edge_it_removes() {
     }
 }
 
+/// #41108: a round of 7 mm removes the upright beside it, which has its own radius in the same
+/// Fillet, and the feature says so as it does with one radius for all edges. The 3.37 mm round runs
+/// through the 7 mm one; where it is small enough to clear it, the upright is rounded and nothing is
+/// said. (The volume is not checked: rounds that run through each other come out wrong, #40783.)
+#[test]
+fn a_fillet_with_a_radius_per_edge_names_the_edge_its_larger_round_removes() {
+    for (third, said) in [(3.37, Some("the edge at (0, 0, 2.9) was removed by the larger round, so it is not rounded")), (1.6, None)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 12.74, "width": 8.64, "height": 5.8}));
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({
+                "edges": [[0, 0, 2.9], [6.37, 0, 0], [6.37, 8.64, 0]], "radius": 2.7,
+                "edge_radii": [2.7, 7, third], "tangent_chain": false,
+            }),
+        );
+        let id = out["feature"].as_u64().unwrap();
+        assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()).as_deref(), said, "R{third}");
+    }
+}
+
 /// #16768: a 50 x 35 x 5 plate with a boss 1 mm high, a circular segment (a chord on y = 5.5 and
 /// an arc over it), its arc-side top edge rounded at 1 mm. Rounding the flat side's top edge and
 /// the two short edges that run down from its ends (the arc round's edges on the flat wall) at 1
