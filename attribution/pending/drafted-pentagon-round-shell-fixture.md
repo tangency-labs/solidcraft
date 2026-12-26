@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/drafted-pentagon-round-shell-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a drafted five-sided block with rounded corners, a chamfered rim, a round beside the chamfer and a shell, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

@@ -10,7 +10,7 @@
 use serde_json::{Value, json};
 use solidcraft_io::Format;
 
-use super::easyprint::{Exported, export_bodies};
+use super::easyprint::{Exported, export_bodies_as};
 use super::export_laid_to;
 use crate::apps;
 use crate::params::bad;
@@ -65,6 +65,9 @@ pub(super) struct Send<'a> {
     pub bodies: Vec<String>,
     /// 3MF objects with parts (`objects: "component"`, #8139). Only for [`Dest::Path`].
     pub parts: Vec<(String, Vec<String>)>,
+    /// A 3MF sent to the slicer folder: each body an object of its own (`objects: "body"`,
+    /// #35939), not the bodies of one placed component as one object (#27495).
+    pub separate: bool,
     pub format: Format,
     /// Only for [`Dest::Path`]; the slicer folder's file is always standard.
     pub quality: solidcraft_io::MeshOptions,
@@ -175,7 +178,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
-    export_bodies(s, r.cmd, &r.bodies, r.format)
+    export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate)
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the
@@ -423,6 +426,7 @@ mod tests {
             name: None,
             copy,
             single_instance: false,
+            separate: false,
             wait: Wait::No,
             design: true,
             wait_ms: 0,
