@@ -1061,11 +1061,12 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// change of that curvature vector along the direction the match leaves in. The boundary
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow. Its history is over
-/// `[body, target]`: the face is the body's face, modified; its edges are new.
+/// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
+/// warning naming a trim at the kept side it could not keep.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<Body> {
+pub fn match_surface(_body: &Body, _faces: &[Vec3], _target: &Body, _target_pick: &[Vec3], _order: Continuity) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }
 

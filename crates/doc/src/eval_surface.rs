@@ -883,7 +883,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 crate::plain(faces)
             };
-            let made = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            // A trim at the kept side the match could not keep is named in the warning: the face
+            // is rebuilt without it, as before such trims were carried (#34302).
+            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            if let Some(trims) = trims {
+                append_warning(warning, trims);
+            }
             // The result is the rebuilt face alone: a body of several faces loses the others.
             let lost = mb.body.face_count().saturating_sub(made.face_count());
             if lost > 0 {
