@@ -2761,6 +2761,7 @@ mod coil_touches_rod_saved;
 mod combine_pattern_saved;
 mod component_frames;
 mod cone_past_apex_import_saved;
+mod cone_section_region_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
