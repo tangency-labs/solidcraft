@@ -3925,7 +3925,11 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         old_cap_names: Vec<String>,
         #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
+        #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
         #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
@@ -3966,13 +3970,16 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                sheet_walls: Vec::new(),
                 closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
@@ -4019,7 +4026,11 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         old_cap_names: Vec<String>,
         #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
+        #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
         #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
@@ -4070,13 +4081,16 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                sheet_walls: Vec::new(),
                 closed_surface_models: w.closed_surface_models,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,
@@ -4130,7 +4144,11 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         old_cap_names: Vec<String>,
         #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
         participants: Vec<String>,
+        #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
         #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
@@ -4171,13 +4189,16 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
                 old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
                 name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                sheet_walls: Vec::new(),
                 closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
                 pattern_names_by_place: false,

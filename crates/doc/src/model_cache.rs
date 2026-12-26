@@ -1662,6 +1662,7 @@ impl SavedModel {
                 cut_splits: BTreeMap::new(),
                 // Said by the command that made the grid, not on opening.
                 slow_cuts: BTreeMap::new(),
+                past_holes: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -2724,7 +2725,9 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
 
 /// The family every evaluated feature of `kind` names in its tag, for work no routed kernel
 /// operation marks, so a tag saved before it was named leaves it out (an empty tag holds under
-/// every later build): a sketch's solve; Delete Face's face removal; a sheet metal conversion,
+/// every later build): a sketch's solve; Delete Face's face removal; Parting Draft (whose flat-back
+/// path can accept already-tapered faces via `pull_side_facts` without calling `draft_faces` or
+/// splitting); a sheet metal conversion,
 /// which reads a modelled thread as a plain hole by deleting its faces; the surfaces, lofts,
 /// meshes and repairs made by operations the router did not mark before. The evaluation adds it to
 /// each such feature's tag, and a saved record of that kind whose tag leaves it out is not known
@@ -2746,6 +2749,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
     match kind {
         FeatureKind::Sketch { .. } => Some(Family::Sketch),
         FeatureKind::DeleteFace { .. }
+        | FeatureKind::PartingDraft { .. }
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
         | FeatureKind::SheetRecognize { .. } => Some(Family::Offset),
