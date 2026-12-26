@@ -1355,8 +1355,11 @@ fn step_export_with_pmi_writes_a_datum_on_a_size_as_a_size_with_datum_feature() 
     ] {
         assert_eq!(text.matches(entity).count(), count, "{entity}\n{text}");
     }
-    assert!(text.contains(&format!("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('{letters}','',")), "{text}");
-    assert!(text.contains(",.T.,*,'diameter')"), "{text}");
+    // The size applies to the record itself, the datum feature it also is.
+    let sized = text.lines().find(|l| l.contains("=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE(")).unwrap();
+    let id = sized.split('=').next().unwrap();
+    assert!(sized.starts_with(&format!("{id}=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('{letters}','',")), "{sized}");
+    assert!(sized.ends_with(&format!(",.T.,{id},'diameter');")), "{sized}");
     assert_eq!(solidcraft_kernel::step_import(&text).unwrap().bodies.len(), 1);
 }
 
