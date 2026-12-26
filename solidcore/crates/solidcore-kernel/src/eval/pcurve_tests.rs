@@ -7,7 +7,7 @@ use super::super::{form, CurveEval, Frame, SurfaceEval};
 use super::*;
 use crate::math::det;
 use crate::surface::side::BoxSide;
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 fn frame(origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3]) -> Frame {
     Frame {
@@ -840,6 +840,79 @@ fn meridians_at_a_pole_span_the_face_box() {
                 ((a - b).abs() - span).abs() < 1e-9,
                 "box {box_u:?}, flip {flip}: u {a} and {b}"
             );
+        }
+    }
+}
+
+/// #29854: three quarters of a sphere of radius 10000 bounded by a meridian from pole to pole
+/// and a circle whose ends lie half a turn round from it, each on its pole or 2e-5 beside it.
+/// Where either end of a junction is on the pole, the jump is free and the loop spans the
+/// face's box, whichever use it starts with. Asked of the end after the junction alone, a use
+/// starting beside the pole took the nearest whole period, a tie half a turn round, and the
+/// loop closed round the quarter that was cut away, clockwise.
+#[test]
+fn a_loop_whose_ends_meet_beside_a_pole_keeps_the_side_the_face_box_gives() {
+    let radius = 10_000.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    let line = |points: [[f64; 2]; 3]| Curve2::Spline {
+        knots: vec![0., 0., 0.5, 1., 1.],
+        points: points.to_vec(),
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let on = FRAC_PI_2;
+    let off = FRAC_PI_2 - 2e-5 / radius;
+    // the latitudes of the circle's start and end and of the meridian's start and end
+    let ends = [
+        ("all on the poles", [on, on, on, on]),
+        ("the circle beside both", [off, off, on, on]),
+        ("the circle starts beside", [off, on, on, on]),
+        ("the circle ends beside", [on, off, on, on]),
+        ("the meridian beside both", [on, on, off, off]),
+        ("each starts beside", [off, on, off, on]),
+        ("each ends beside", [on, off, on, off]),
+    ];
+    // the face from the seam on, clear of the seam, and up to the seam
+    for u0 in [0., FRAC_PI_4, FRAC_PI_2] {
+        for (what, [from, to, top, bottom]) in ends {
+            let far = u0 + PI;
+            let up = line([[far, -from], [far + FRAC_PI_2, 0.], [far, to]]);
+            let down = line([[u0, top], [u0, 0.], [u0, -bottom]]);
+            let face_box = [[u0, far + FRAC_PI_2], [-FRAC_PI_2, FRAC_PI_2]];
+            let part = |edge: u32, given| EdgeUse {
+                edge,
+                curve: &curve,
+                interval: [0., 1.],
+                forward: true,
+                tolerance: 4e-5,
+                given: Some(given),
+            };
+            for l in [
+                vec![part(0, &up), part(1, &down)],
+                vec![part(1, &down), part(0, &up)],
+            ] {
+                let case = format!("{what}, from u = {u0}, use {} first", l[0].edge);
+                let loops = std::slice::from_ref(&l);
+                let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+                let u: Vec<f64> = pcs
+                    .iter()
+                    .flat_map(|pc| [0., 0.5, 1.].map(|t| eval(pc, t).unwrap()[0]))
+                    .collect();
+                let lo = u.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = u.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    (hi - lo - 1.5 * PI).abs() < 1e-9,
+                    "{case}: u over {lo} to {hi}"
+                );
+                let (_, area) = walk(&l, pcs);
+                assert!(area > 0., "{case}: area {area}");
+            }
         }
     }
 }
@@ -4694,6 +4767,194 @@ fn a_net_of_869_by_515_points_evaluates_and_takes_its_pcurves() {
     for ((curve, _), pc) in edges.iter().zip(&pcs[0]) {
         assert!(lift_error(&surface, curve, [0., 1.], pc) <= 1e-9, "{pc:?}");
     }
+}
+
+/// A sphere cut beside its axis on the seam's side (#29854): the short pieces of the seam
+/// edge left at each pole are each used twice. Beside the south pole the use before the first
+/// of them ends on the pole, and only it starts beside it. The two uses are the two sides of
+/// the seam: with both on one side, the loop still fits the face's box and turns the same way.
+#[test]
+fn a_slit_beside_a_pole_keeps_its_two_sides() {
+    let radius = 10_000.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    let line = |points: &[[f64; 2]]| Curve2::Spline {
+        knots: match points.len() {
+            2 => vec![0., 0., 1., 1.],
+            _ => vec![0., 0., 0.5, 1., 1.],
+        },
+        points: points.to_vec(),
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let on = FRAC_PI_2;
+    let off = FRAC_PI_2 - 2e-5 / radius;
+    let round = 2. * PI;
+    let down = line(&[[FRAC_PI_2, off], [FRAC_PI_2, -on]]);
+    let south = line(&[[round, -on], [round, -off]]);
+    let circle = line(&[[round, -off], [1.5 * PI, 0.], [round, off]]);
+    let north = line(&[[round, off], [round, on]]);
+    let part = |edge: u32, forward, given| EdgeUse {
+        edge,
+        curve: &curve,
+        interval: [0., 1.],
+        forward,
+        tolerance: 4e-5,
+        given: Some(given),
+    };
+    let l = vec![
+        part(0, true, &down),
+        part(1, false, &south),
+        part(1, true, &south),
+        part(2, true, &circle),
+        part(3, true, &north),
+        part(3, false, &north),
+    ];
+    let face_box = [[0., round], [-FRAC_PI_2, FRAC_PI_2]];
+    for turn in 0..l.len() {
+        let mut l = l.clone();
+        l.rotate_left(turn);
+        let loops = std::slice::from_ref(&l);
+        let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+        for (edge, sides) in [(1, [0., round]), (3, [0., round])] {
+            for (use_, pc) in l.iter().zip(pcs).filter(|(use_, _)| use_.edge == edge) {
+                // up the seam on the far side and down it on the near one
+                let want = sides[usize::from(use_.forward)];
+                let u = eval(pc, 0.5).unwrap()[0];
+                assert!(
+                    (u - want).abs() < 1e-9,
+                    "from use {turn}, edge {edge}, forward {}: u = {u}, not {want}",
+                    use_.forward
+                );
+            }
+        }
+    }
+}
+
+/// A rational trim that starts beside the pole its loop's meridian ends on, its middle control
+/// point far outside the face's box though the trim is in it (#29854). By control points alone
+/// the loop fits the box better with that trim a whole turn back, but it then runs clockwise,
+/// round the rest of the sphere: the trim's own parameter stands, whatever the box.
+#[test]
+fn a_rational_trim_beside_a_pole_keeps_its_place_though_its_hull_is_wide() {
+    let radius = 10_000.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    let off = FRAC_PI_2 - 2e-5 / radius;
+    let meridian = Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: vec![[0., FRAC_PI_2], [0., -FRAC_PI_2]],
+    };
+    // u from 1 up to about 1.05 and back, its middle control point at u = 6
+    let arc = Curve2::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: vec![[1., -off, 1.], [0.06, 0., 0.01], [1., off, 1.]],
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let part = |edge: u32, given| EdgeUse {
+        edge,
+        curve: &curve,
+        interval: [0., 1.],
+        forward: true,
+        tolerance: 4e-5,
+        given: Some(given),
+    };
+    let face_box = [[0., 1.1], [-FRAC_PI_2, FRAC_PI_2]];
+    for l in [
+        vec![part(0, &meridian), part(1, &arc)],
+        vec![part(1, &arc), part(0, &meridian)],
+    ] {
+        let loops = std::slice::from_ref(&l);
+        let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+        for (use_, pc) in l.iter().zip(pcs) {
+            let want = if use_.edge == 0 { 0. } else { 1. };
+            let u = eval(pc, 0.).unwrap()[0];
+            assert!(
+                (u - want).abs() < 1e-9,
+                "edge {} starts at u = {u}, not {want}",
+                use_.edge
+            );
+        }
+        let (_, area) = walk(&l, pcs);
+        assert!(area > 0., "area {area}");
+    }
+}
+
+/// Half a sphere between two meridians half a turn apart, with only one of the four ends on a
+/// pole and the others 7e-5 beside it (#29854: a box corner off the axis both ways). At the pole
+/// that no end is on, either whole turn joins the meridians as well: the one that turns the loop
+/// round the face is taken, whichever side of the seam the second meridian is given on. The body
+/// was right and its record ran that face backwards round the other half.
+#[test]
+fn a_loop_half_a_turn_open_beside_a_pole_turns_round_its_face() {
+    let radius = 10_000.;
+    let sphere = Surface::Sphere {
+        frame: about_z([0.; 3], false),
+        radius,
+    };
+    let line = |points: [[f64; 2]; 2]| Curve2::Spline {
+        knots: vec![0., 0., 1., 1.],
+        points: points.to_vec(),
+    };
+    // (the trims are given, so the edges' curves are never read)
+    let curve = Curve::Line {
+        start: [0., 0., -radius],
+        end: [0., 0., radius],
+    };
+    let on = FRAC_PI_2;
+    let off = FRAC_PI_2 - 7e-5 / radius;
+    let up = line([[PI, -off], [PI, 0.]]);
+    let on_up = line([[PI, 0.], [PI, on]]);
+    let face_box = [[0., PI], [-FRAC_PI_2, FRAC_PI_2]];
+    for seam in [0., TAU] {
+        let down = line([[seam, off], [seam, -off]]);
+        let part = |edge: u32, given| EdgeUse {
+            edge,
+            curve: &curve,
+            interval: [0., 1.],
+            forward: true,
+            tolerance: 2e-5,
+            given: Some(given),
+        };
+        let l = vec![part(0, &up), part(1, &on_up), part(2, &down)];
+        for turn in 0..l.len() {
+            let mut l = l.clone();
+            l.rotate_left(turn);
+            let loops = std::slice::from_ref(&l);
+            let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+            let (_, area) = walk(&l, pcs);
+            assert!(area > 0., "seam at {seam}, from use {turn}: area {area}");
+        }
+    }
+    // half of the whole sphere's face as a hole in it, which the nearest whole turn joins
+    // clockwise, as a hole runs: it stays so
+    let far = line([[-FRAC_PI_2, off], [-FRAC_PI_2, -off]]);
+    let near = line([[FRAC_PI_2, -off], [FRAC_PI_2, off]]);
+    let part = |edge: u32, given| EdgeUse {
+        edge,
+        curve: &curve,
+        interval: [0., 1.],
+        forward: true,
+        tolerance: 2e-5,
+        given: Some(given),
+    };
+    let face_box = [[0., TAU], [-FRAC_PI_2, FRAC_PI_2]];
+    let l = vec![part(0, &near), part(1, &far)];
+    let loops = std::slice::from_ref(&l);
+    let pcs = &pcurves_within(&sphere, loops, 2e-5, Some(face_box)).unwrap()[0];
+    let (_, area) = walk(&l, pcs);
+    assert!(area < 0., "the hole: area {area}");
 }
 
 /// A ruled patch from a cubic at y = 0 to another at y = 4, u along the cubics, so its side at
