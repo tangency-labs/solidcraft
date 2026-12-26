@@ -1607,18 +1607,23 @@ fn build_scene(
         } else if s.surface_types {
             // Surface Types: a plane keeps the stock grey, whatever look the body has.
             p.body
-        } else if let Some([r, g, b]) = component_color(s, body.component) {
+        } else if s.colored_components.is_some() {
+            let [r, g, b] = s.doc.identification_tint(body).color;
             Rgb(r, g, b)
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected || s.colored_components.is_some() {
+        let face_colors = if selected {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
             all_faces_opaque = Some(true);
             surface_types_face_colors(&body.body, &p.kernel_kinds)
+        } else if s.colored_components.is_some() {
+            // Identification colours share the body's opacity and have no surface finish.
+            all_faces_opaque = Some(true);
+            s.doc.identification_faces(body).into_iter().filter_map(|(f, [r, g, b])| Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))).collect()
         } else {
             let mut out = Vec::new();
             let mut opaque = true;
@@ -1639,7 +1644,7 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.surface_types || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+        let finish = if selected || s.surface_types || s.colored_components.is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;

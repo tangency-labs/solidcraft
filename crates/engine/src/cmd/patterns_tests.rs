@@ -10877,6 +10877,25 @@ fn body_patterns_and_mirror_follow_seed_appearance_and_material_changes() {
 }
 
 #[test]
+fn timeline_redefine_keeps_a_cleared_mirror_identification_color() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 20, 0], "body_name": "Seed"}));
+    run(&mut s, "appearance.identification_color", json!({"body": "Seed", "color": "#ff0000", "uniform": true}));
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["Seed"], "plane": "YZ", "body_name": "Copy"}));
+    assert_eq!(s.doc.identification_body("Copy"), s.doc.identification_body("Seed"));
+    run(&mut s, "appearance.identification_color", json!({"body": "Copy"}));
+    let before = s.doc.identification.bodies.clone();
+
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": mirror["feature"], "command": "solid.mirror", "params": {"bodies": ["Seed"], "plane": "XZ", "body_name": "Copy"}}),
+    );
+    assert!(s.model.state().body("Copy").is_some());
+    assert_eq!(s.doc.identification.bodies, before);
+}
+
+#[test]
 fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chain() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "SeedA"}));
@@ -10886,6 +10905,8 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     run(&mut s, "appearance.assign", json!({"bodies": ["SeedA"], "appearance": "ABS - Red"}));
     run(&mut s, "appearance.assign", json!({"bodies": ["SeedB"], "appearance": "ABS - Blue"}));
     let blue = s.doc.appearances.bodies.get("SeedB").cloned().expect("SeedB blue");
+    run(&mut s, "appearance.identification_color", json!({"body":"SeedA","color":"#ff0000"}));
+    run(&mut s, "appearance.identification_color", json!({"body":"SeedB","color":"#00ff00"}));
 
     let pat_id = run(
         &mut s,
@@ -10902,6 +10923,7 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     // Explicit material override and explicit appearance clear on CopyA from when it copied SeedA.
     run(&mut s, "material.assign", json!({"bodies": ["CopyA"], "material": "Copper"}));
     run(&mut s, "appearance.assign", json!({"bodies": ["CopyA"]}));
+    run(&mut s, "appearance.identification_color", json!({"body":"CopyA","color":"#0000ff"}));
     assert_eq!(s.doc.body_material("CopyA"), "Copper");
     assert_eq!(s.doc.body_material(&nested_copy), "Copper");
     assert_eq!(s.doc.appearances.bodies.get("CopyA"), None);
@@ -10926,6 +10948,8 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     assert_eq!(s.doc.appearances.bodies.get(&nested_copy), None, "downstream copy stays cleared");
     assert_eq!(s.doc.body_material(&extra_copy), "Steel", "new copy inherits SeedA material");
     assert_eq!(s.doc.appearances.bodies.get(&extra_copy), Some(&red), "new copy inherits SeedA appearance");
+    assert_eq!(s.doc.identification_body("CopyA").unwrap().color, [0, 0, 255]);
+    assert_eq!(s.doc.identification_body(&extra_copy), s.doc.identification_body("SeedA"));
 
     // Re-seeding the pattern via timeline.redefine (the UI Edit Feature path) clears CopyA's stale
     // material override and propagates SeedB's appearance and material to CopyA and its nested copy.
@@ -10942,6 +10966,7 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     assert_eq!(s.doc.body_material(&nested_copy), "Aluminum");
     assert_eq!(s.doc.appearances.bodies.get("CopyA"), Some(&blue));
     assert_eq!(s.doc.appearances.bodies.get(&nested_copy), Some(&blue));
+    assert_eq!(s.doc.identification_body("CopyA"), s.doc.identification_body("SeedB"));
 }
 
 /// A pattern count that works out to less than one is refused with its range, not accepted.
