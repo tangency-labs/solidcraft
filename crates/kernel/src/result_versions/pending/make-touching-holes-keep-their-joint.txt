@@ -1,0 +1,1 @@
+make: an extruded region whose loops touch keeps a vertex where they do, so a hole touched by two others has one wall, not three, and three holes in a row build (#40877)

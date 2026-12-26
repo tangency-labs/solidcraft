@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 use solidcore::boolean::api_brep as kboolean;
-use solidcore::curve::arc::{self, ArcDefinition};
+use solidcore::curve::arc::{self, ArcDefinition, FlatPiece};
 use solidcore::curve::curve::{compute_crvs_normal, Curve as KCurve, CurveKind};
 use solidcore::curve::from_parameters::record_of;
 use solidcore::curve::line::Line;
@@ -729,9 +729,73 @@ pub fn join_arcs(run_of: &[Curve], join: Join, tol: f64) -> Result<Curve> {
 /// # Errors
 /// [`Error::Argument`] for a curve list refused; the kernel's error.
 pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
+    circle_runs_joined(profile, tol, false)
+}
+
+/// [`join_circle_runs`] for the loops round one planar region: arcs stay apart where another
+/// curve of the profile starts or ends at their joint too. Loops that touch there (two holes in
+/// a line) bound the region as one loop, which needs a vertex at that point; an arc drawn through
+/// it, or a circle with its seam elsewhere, leaves two loops of a face touching, and that face
+/// is not valid. A circle touched at one point only is the full circle with its seam there. A line
+/// or arc touched between its ends (a round hole against the side of a slot) is cut there first
+/// ([`arc::cuts_where_touching`]).
+///
+/// # Errors
+/// [`join_circle_runs`]'s.
+pub fn join_circle_runs_of_region(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
+    circle_runs_joined(&cut_where_touching(profile, tol), tol, true)
+}
+
+/// `profile` with each line and arc cut where another touches it between its ends. One with a
+/// curve that is no line or arc of its kind (no length, no axis) is as given: reading it reports
+/// that.
+fn cut_where_touching(profile: &[Curve], tol: f64) -> Vec<Curve> {
+    let arcs: Vec<Option<ArcDefinition>> = profile.iter().map(arc_definition).collect();
+    let pieces: Vec<Option<FlatPiece<'_>>> = profile
+        .iter()
+        .zip(&arcs)
+        .map(|(c, arc)| match c {
+            Curve::Line { start, end } => Some(FlatPiece::Line([v3(*start), v3(*end)])),
+            _ => arc.as_ref().map(FlatPiece::Arc),
+        })
+        .collect();
+    let Ok(cuts) = arc::cuts_where_touching(&pieces, tol) else {
+        return profile.to_vec();
+    };
+    let mut out = Vec::with_capacity(profile.len());
+    for (c, cuts) in profile.iter().zip(cuts) {
+        let mut rest = c.clone();
+        for cut in cuts {
+            let mut before = rest.clone();
+            match (&mut before, &mut rest) {
+                (Curve::Line { end, .. }, Curve::Line { start, .. }) => {
+                    *end = [cut.point.x, cut.point.y, cut.point.z];
+                    *start = *end;
+                }
+                (Curve::Arc { end, .. }, Curve::Arc { start, .. }) => {
+                    *end = cut.at;
+                    *start = *end;
+                }
+                _ => continue,
+            }
+            out.push(before);
+        }
+        out.push(rest);
+    }
+    out
+}
+
+/// [`join_circle_runs`], or with `region` [`join_circle_runs_of_region`].
+fn circle_runs_joined(profile: &[Curve], tol: f64, region: bool) -> Result<Vec<Curve>> {
     run("join_circle_runs", |k| {
         let made = parsed!(parse(k, profile));
         let n = made.curves.len();
+        let mut ends = Vec::new();
+        if region {
+            for c in &made.curves {
+                ends.push(c.ends(k)?);
+            }
+        }
         let meets = |i: usize, j: usize| -> solidcore::Result<bool> {
             Ok(match (made.curves.get(i), made.curves.get(j)) {
                 (Some(a), Some(b)) => arc::curves_meet(k, a, b, tol)? == Verdict::Yes,
@@ -748,7 +812,9 @@ pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
             }
         };
         let joins = |i: usize, j: usize| -> solidcore::Result<bool> {
-            Ok(meets(i, j)? && circle(i, j)?.is_some_and(|c| c.circle == Verdict::Yes))
+            Ok(meets(i, j)?
+                && circle(i, j)?.is_some_and(|c| c.circle == Verdict::Yes)
+                && !(region && arc::others_at_joint(&ends, i, j, tol)))
         };
         // The one arc of the pieces `run` (indices of `profile`), as `join` says; `None` where
         // the kernel's join refuses it.
@@ -835,7 +901,13 @@ pub fn join_circle_runs(profile: &[Curve], tol: f64) -> Result<Vec<Curve>> {
                     if m == 1 {
                         out.extend(given(&run));
                     } else {
-                        match joined(&run, Join::Open)? {
+                        let (from, to) = (at(begin + kk), at(begin + kk + m - 1));
+                        let join = if region && meets(to, from)? {
+                            Join::ClosedAtRunStart
+                        } else {
+                            Join::Open
+                        };
+                        match joined(&run, join)? {
                             Some(c) => out.push(c),
                             None => out.extend(given(&run)),
                         }

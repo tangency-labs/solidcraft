@@ -8814,3 +8814,195 @@ fn a_loft_s_flat_ends_are_trimmed_at_their_edges_parameters() {
     }
     assert!((uneven - 0.2 * 4.0 / 9.0).abs() < 1e-4, "{uneven}");
 }
+
+/// The circle of radius 5 about (`x`, `y`, 0) in as many arcs as `pieces` says, the first from
+/// `turn` round from +x.
+fn round_hole(x: f64, y: f64, turn: f64, pieces: usize) -> Vec<Curve> {
+    let step = TAU / pieces as f64;
+    (0..pieces)
+        .map(|i| Curve::Arc {
+            center: [x, y, 0.0],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: turn + step * i as f64,
+            end: turn + step * (i + 1) as f64,
+        })
+        .collect()
+}
+
+/// Arcs of one circle stay apart where another loop of the region touches their joint, and join
+/// everywhere else: a circle touched at one point is whole with its seam there, one touched at
+/// two is two arcs.
+#[test]
+fn the_arcs_of_a_region_stay_apart_where_its_loops_touch() {
+    use solidcore_ops::sweep::{join_circle_runs, join_circle_runs_of_region};
+    rig_fixes();
+    // holes in a row, touching at x = 25 and 35, each circle in halves from its left or right
+    let row: Vec<Curve> = [(20.0, PI), (30.0, 0.0), (40.0, 0.0)]
+        .into_iter()
+        .flat_map(|(x, turn)| round_hole(x, 15.0, turn, 2))
+        .collect();
+    assert_eq!(join_circle_runs(&row, JOIN).unwrap().len(), 3);
+    let joined = join_circle_runs_of_region(&row, JOIN).unwrap();
+    let ends: Vec<[f64; 2]> = joined
+        .iter()
+        .map(|c| match c {
+            Curve::Arc {
+                center, start, end, ..
+            } => [center[0] + 5.0 * start.cos(), end - start],
+            _ => panic!("not an arc: {c:?}"),
+        })
+        .collect();
+    let want = [[25.0, TAU], [35.0, PI], [25.0, PI], [35.0, TAU]];
+    assert_eq!(ends.len(), want.len(), "{ends:?}");
+    for (got, want) in ends.iter().zip(want) {
+        let off = (got[0] - want[0]).abs().max((got[1] - want[1]).abs());
+        assert!(off < 1e-12, "{ends:?}");
+    }
+    // a single circle in pieces is joined as without the region
+    let alone = halves();
+    assert_eq!(
+        join_circle_runs_of_region(&alone, JOIN).unwrap(),
+        join_circle_runs(&alone, JOIN).unwrap()
+    );
+}
+
+/// A 60 x 30 x 5 plate with round holes of radius 5 that touch, each circle drawn in arcs that
+/// start at a touching point or away from it, is a valid solid of 5 (1800 - 25 pi n).
+#[test]
+fn an_extruded_plate_with_touching_round_holes_is_valid() {
+    use solidcore_ops::sweep::join_circle_runs_of_region;
+    rig_fixes();
+    let rim = polygon(&[
+        [0.0, 0.0, 0.0],
+        [60.0, 0.0, 0.0],
+        [60.0, 30.0, 0.0],
+        [0.0, 30.0, 0.0],
+    ]);
+    let rows: [&[(f64, f64)]; 3] = [
+        &[(20.0, 15.0), (30.0, 15.0)],
+        &[(20.0, 15.0), (30.0, 15.0), (40.0, 15.0)],
+        &[(20.0, 10.0), (30.0, 10.0), (20.0, 20.0)],
+    ];
+    for holes in rows {
+        for turn in [0.0, FRAC_PI_2, PI] {
+            let mut curves = rim.clone();
+            for &(x, y) in holes {
+                curves.extend(round_hole(x, y, turn, 4));
+            }
+            let curves = join_circle_runs_of_region(&curves, JOIN).unwrap();
+            let body = extrude(&curves, Z, 5.0, 0.0, DraftCorner::default(), true).unwrap();
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{holes:?} {turn}: {}", report.text);
+            let want = 5.0 * (1800.0 - 25.0 * PI * holes.len() as f64);
+            let got = body.volume(1e-9).unwrap();
+            assert!(rel(got, want) < 1e-9, "{holes:?} {turn}: {got}, not {want}");
+        }
+    }
+}
+
+/// A round hole about (`x`, `y`) of radius `r`, clockwise as a hole's outline runs, from the
+/// angle `turn` in one piece or, with `other`, in two with their second joint there.
+fn hole_of(x: f64, y: f64, r: f64, turn: f64, other: Option<f64>) -> Vec<Curve> {
+    let arc = |start: f64, end: f64| Curve::Arc {
+        center: [x, y, 0.0],
+        axis: [0.0, 0.0, -1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: -start,
+        end: -end,
+    };
+    match other {
+        None => vec![arc(turn, turn - TAU)],
+        Some(other) => vec![arc(turn, other), arc(other, turn - TAU)],
+    }
+}
+
+/// Holes that touch in a 70 x 44 x 5 plate (tangency-labs/solidcraft#40877): a slot, a circle and
+/// a circle in a corner, a rectangle, a circle on its side and a circle on that, and a circle on
+/// the long side of a slot. The walls leave a touching line in one direction there, and a circle
+/// may touch a line between its ends. Each is a valid solid of 5 times the area left.
+#[test]
+fn an_extruded_plate_with_uneven_touching_holes_is_valid() {
+    use solidcore_ops::sweep::join_circle_runs_of_region;
+    rig_fixes();
+    let rim = polygon(&[
+        [0.0, 0.0, 0.0],
+        [70.0, 0.0, 0.0],
+        [70.0, 44.0, 0.0],
+        [0.0, 44.0, 0.0],
+    ]);
+    // a slot along x, clockwise from its lower left, its left end in two arcs where `cut`
+    let slot = |x: f64, y: f64, to: f64, r: f64, cut: bool| {
+        let end = |x: f64, start: f64, end: f64| Curve::Arc {
+            center: [x, y, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start,
+            end,
+        };
+        let line = |from: [f64; 2], to: [f64; 2]| Curve::Line {
+            start: [from[0], from[1], 0.0],
+            end: [to[0], to[1], 0.0],
+        };
+        let mut curves = if cut {
+            vec![end(x, FRAC_PI_2, PI), end(x, PI, 1.5 * PI)]
+        } else {
+            vec![end(x, FRAC_PI_2, 1.5 * PI)]
+        };
+        curves.push(line([x, y + r], [to, y + r]));
+        curves.push(end(to, -FRAC_PI_2, FRAC_PI_2));
+        curves.push(line([to, y - r], [x, y - r]));
+        curves
+    };
+    let slot_area = |long: f64, r: f64| PI * r * r + 2.0 * r * long;
+    let (x, y) = (34.667_007_210_752_12, 28.866_459_914_355_563);
+    let uneven = [
+        slot(41.701_007_210_752_12, y, 46.928_007_210_752_12, 1.584, true),
+        hole_of(x, y, 5.45, 0.0, Some(-FRAC_PI_2)),
+        hole_of(x, 20.225_459_914_355_56, 3.191, FRAC_PI_2, None),
+    ];
+    let (left, right) = (13.911_713_442_741_004, 20.299_713_442_741);
+    let (low, high) = (26.097_231_495_004_703, 30.139_231_495_004_704);
+    let (cx, cy) = (8.291_713_442_741_003, 28.118_231_495_004_704);
+    let (dx, dy) = (8.173_730_560_174_375_f64, 38.475_559_530_720_346_f64);
+    let up = (dy - cy).atan2(dx - cx);
+    let boxed = [
+        polygon(&[
+            [left, low, 0.0],
+            [left, high, 0.0],
+            [right, high, 0.0],
+            [right, low, 0.0],
+        ]),
+        hole_of(cx, cy, 5.62, up, None),
+        hole_of(dx, dy, 4.738, up - PI, None),
+    ];
+    let long = [
+        slot(20.0, 20.0, 40.0, 3.0, false),
+        hole_of(29.0, 27.0, 4.0, 0.3, None),
+    ];
+    let square = |r: f64| PI * r * r;
+    let cases = [
+        (
+            uneven.concat(),
+            slot_area(5.227, 1.584) + square(5.45) + square(3.191),
+        ),
+        (
+            boxed.concat(),
+            (right - left) * (high - low) + square(5.62) + square(4.738),
+        ),
+        (long.concat(), slot_area(20.0, 3.0) + square(4.0)),
+    ];
+    for (i, (holes, area)) in cases.into_iter().enumerate() {
+        let curves = [rim.clone(), holes].concat();
+        let curves = join_circle_runs_of_region(&curves, JOIN).unwrap();
+        let body = extrude(&curves, Z, 5.0, 0.0, DraftCorner::default(), true).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{i}: {}", report.text);
+        let want = 5.0 * (3080.0 - area);
+        let got = body.volume(1e-9).unwrap();
+        assert!(rel(got, want) < 1e-9, "{i}: {got}, not {want}");
+    }
+}
