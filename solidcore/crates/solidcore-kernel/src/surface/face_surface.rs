@@ -1012,6 +1012,13 @@ fn recognise_placed_revolution_from_net(
     if !((sd.u_max() - sd.u_min()).abs() <= 360.0 + 1e-6) {
         return Ok(None);
     }
+    let about = rev.position();
+    let Some(points) = net_points(net) else {
+        return Ok(None);
+    };
+    if !sweep_is_resolved(&points, about.origin(), about.z_axis(), ref_pt) {
+        return Ok(None);
+    }
     let Some(gen_curve) = rev.gen_curve() else {
         return Ok(None);
     };
@@ -1074,25 +1081,10 @@ fn recognise_placed_revolution_from_net(
     Ok(orientation_flips(&rec).map(|flip| (rec, flip)))
 }
 
-/// Verify that a rational NURBS proved to lie on an analytic surface of revolution does not
-/// wrap past 360° (unless `allow_multi_turn_cylinder`, which instead requires >360° along the
-/// winding axis and <=1e-6 along the generator) or fold back on itself along its control polygon.
-#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
-fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> bool {
-    valid_sweep(net, support, false)
-}
-
-#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
-fn valid_sweep(
-    net: &BSplineSurface,
-    support: &AnalyticSupport,
-    allow_multi_turn_cylinder: bool,
-) -> bool {
-    use core::f64::consts::{PI, TAU};
-    let Some(nurb) = net.gw_nurb() else {
-        return false;
-    };
-    let Some(rows) = nurb
+/// The control points of a net, Euclidean, row by row; `None` where a weight is not positive or a
+/// value is not finite.
+fn net_points(net: &BSplineSurface) -> Option<Vec<Vec<Vec3>>> {
+    net.gw_nurb()?
         .rows()
         .map(|row| {
             row.iter()
@@ -1111,8 +1103,55 @@ fn valid_sweep(
                 })
                 .collect::<Option<Vec<Vec3>>>()
         })
-        .collect::<Option<Vec<Vec<Vec3>>>>()
-    else {
+        .collect()
+}
+
+/// Whether a net's points `rows` show the turn about the `axis` through `origin` that a surface
+/// of revolution derived from them makes (#33469). `at` is a point of the surface.
+///
+/// The derivation certifies that the surface evaluates as the net, and that forgives the rounding
+/// of a point made about the axis: `gamma_8 (|O| + 3 D)`, `O` the origin and `D` the reach from it
+/// (`AnalyticSupport::derive_revolution`). With the axis far enough away that allowance is more
+/// than the net's whole bend about it, so a straight sweep passes too. The straight length of a
+/// pipe is one: its middle weights, a rounding below 1, read as an arc of radius 1e8 mm, whose
+/// points are known to 1e-7 mm only, and its seam then missed the edge on it. So the bend, the
+/// sagitta `L^2 / (8 r)` of the net's length `L` round the axis at its distance `r`, must be more
+/// than that rounding. Where `at` lies on the axis there is no bend to compare, and the turn stands.
+fn sweep_is_resolved(rows: &[Vec<Vec3>], origin: Vec3, axis: Vec3, at: Vec3) -> bool {
+    let out = at - origin;
+    let radial = out - axis * out.dot(axis);
+    let Ok(outward) = radial.unitize() else {
+        return true;
+    };
+    let round = axis.cross(outward);
+    let (lo, hi) = rows
+        .iter()
+        .flatten()
+        .map(|&p| (p - at).dot(round))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x), hi.max(x))
+        });
+    let length = hi - lo;
+    let bend = length * length / (8.0 * radial.length());
+    bend > crate::nurbs::math::gamma(8) * (origin.length() + 3.0 * out.length())
+}
+
+/// Verify that a rational NURBS proved to lie on an analytic surface of revolution does not
+/// wrap past 360° (unless `allow_multi_turn_cylinder`, which instead requires >360° along the
+/// winding axis and <=1e-6 along the generator) or fold back on itself along its control polygon.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> bool {
+    valid_sweep(net, support, false)
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn valid_sweep(
+    net: &BSplineSurface,
+    support: &AnalyticSupport,
+    allow_multi_turn_cylinder: bool,
+) -> bool {
+    use core::f64::consts::{PI, TAU};
+    let Some(rows) = net_points(net) else {
         return false;
     };
     let (nu, nv) = (rows.len(), rows.first().map_or(0, Vec::len));

@@ -1,0 +1,1 @@
+exchange: a straight spline face of a STEP file is no longer read as turned about an axis some 1e8 mm away (#33469)

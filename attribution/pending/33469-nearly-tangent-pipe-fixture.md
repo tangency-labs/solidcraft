@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/import-nearly-tangent-pipe-0.72.0.sc | SolidCraft contributors | original test design (a short pipe along a line and an arc, written to STEP and read back) saved by the SolidCraft 0.72.0 release CLI; no third-party geometry | MIT OR Apache-2.0 |
