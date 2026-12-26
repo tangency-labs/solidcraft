@@ -1207,6 +1207,430 @@ fn a_nested_mirror_after_a_seed_move_saved_by_0_65_0_says_it_came_out_differentl
     assert!((rebuilt[0] - 10.0).abs() < 1e-6 && (rebuilt[1] - 30.0).abs() < 1e-6, "after Undo, outer copies sit at [10, 30]: {rebuilt:?}");
 }
 
+/// Where the round pins on `bodies` stand: the centre of each cylindrical or conical face's area,
+/// which is on its axis, in plan, sorted and rounded to 1e-6.
+fn pin_centres(s: &mut Session, bodies: &[&str]) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for body in bodies {
+        let report = run(s, "model.faces", json!({"body": body}));
+        for face in report["faces"].as_array().unwrap() {
+            if ["cylinder", "cone"].contains(&face["surface_type"].as_str().unwrap()) {
+                let r = |k: usize| (face["centroid"][k].as_f64().unwrap() * 1e6).round() / 1e6;
+                out.push([r(0), r(1)]);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    out
+}
+
+/// Plate A, 50 x 40 x 10 at the origin, with a round pin or cone `F` at (12, 30) on its top, 12
+/// from the left edge and 30 from the front one: placed from the edges `from` names, on A
+/// (`"join"`), on whatever body it touches (`"join any"`) or as a body `Pin` of its own (`"new"`).
+fn plate_with_pin(command: &str, from: &str, operation: &str) -> Session {
+    let mut s = Session::default();
+    add_plate_and_pin(&mut s, command, from, operation);
+    s
+}
+
+fn add_plate_and_pin(s: &mut Session, command: &str, from: &str, operation: &str) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 40, "height": 10, "body_name": "A"}));
+    add_pin(s, command, from, operation);
+}
+
+/// The pin of [`plate_with_pin`], on the plate A that is there.
+fn add_pin(s: &mut Session, command: &str, from: &str, operation: &str) {
+    let left = json!({"edge": [0, 20, 10], "distance": 12});
+    let front = json!({"edge": [25, 0, 10], "distance": 30});
+    let back = json!({"edge": [25, 40, 10], "distance": 10});
+    let references = match from {
+        "left" => json!([left]),
+        "front" => json!([front]),
+        "both" => json!([left, front]),
+        "left and back" => json!([left, back]),
+        _ => json!([]),
+    };
+    let mut pin = json!({"base": [12, 30, 10], "axis": [0, 0, 1], "radius": 2, "height": 3,
+                         "operation": if operation == "new" { "new" } else { "join" }, "references": references, "name": "F"});
+    if command == "solid.cone" {
+        pin["top_radius"] = json!(1);
+    }
+    if operation == "new" {
+        pin["body_name"] = json!("Pin");
+    } else {
+        pin["targets"] = if operation == "join" { json!(["A"]) } else { json!([]) };
+    }
+    run(s, command, pin);
+}
+
+/// #38753: a cylinder or cone placed from one edge is copied where it stands now, as one placed
+/// from two edges or none is. A Move takes the pin at (12, 30) to (12 + dx, 30 + dy); mirrored
+/// about x = 25 the copy is at (38 - dx, 30 + dy), and patterned 15 along X at (27 + dx, 30 + dy).
+/// The part of the Move along the single edge was missed: after (0, -5) the copy of the pin
+/// placed from the left edge was at y = 30, not 25.
+#[test]
+fn a_pin_placed_from_one_edge_is_copied_where_a_move_took_it() {
+    for command in ["solid.cylinder", "solid.cone"] {
+        for from in ["none", "left", "front", "both"] {
+            // along the left edge, square to it, and at an angle
+            for (dx, dy) in [(0.0, -5.0), (7.0, 0.0), (7.0, -5.0)] {
+                let moved = || {
+                    let mut s = plate_with_pin(command, from, "join");
+                    // two Moves are one
+                    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [dx, 0, 0]}));
+                    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, dy, 0]}));
+                    s
+                };
+                let pin = [12.0 + dx, 30.0 + dy];
+                let mut s = moved();
+                run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+                assert_eq!(pin_centres(&mut s, &["A"]), vec![pin, [38.0 - dx, pin[1]]], "mirrored {command} from {from}, moved {dx}, {dy}");
+                let mut s = moved();
+                run(&mut s, "solid.pattern.rectangular", json!({"features": ["F"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15}));
+                assert_eq!(pin_centres(&mut s, &["A"]), vec![pin, [27.0 + dx, pin[1]]], "patterned {command} from {from}, moved {dx}, {dy}");
+            }
+        }
+    }
+}
+
+/// #38753: the same for a turn. Half a turn about the plate's upright middle axis takes (12, 30)
+/// to (38, 10), and mirrored about y = 20 the copy is at (38, 30). Half a turn about its long
+/// middle axis (y = 20, z = 5) takes the pin to (12, 10) under the plate, and mirrored about
+/// x = 25 the copy is at (38, 10). There the copy of a pin placed from edges was built into the
+/// plate and lost, with two edges as with one.
+#[test]
+fn a_pin_placed_from_edges_is_copied_where_a_turn_took_it() {
+    for from in ["none", "left", "front", "both"] {
+        for (axis, plane, expected) in [
+            ([0, 0, 1], json!({"origin": [0, 20, 0], "normal": [0, 1, 0]}), vec![[38.0, 10.0], [38.0, 30.0]]),
+            ([1, 0, 0], json!({"origin": [25, 0, 0], "normal": [1, 0, 0]}), vec![[12.0, 10.0], [38.0, 10.0]]),
+        ] {
+            let mut s = plate_with_pin("solid.cylinder", from, "join");
+            run(&mut s, "solid.move", json!({"bodies": ["A"], "axis": axis, "angle": "180 deg", "origin": [25, 20, 5]}));
+            run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": plane}));
+            assert_eq!(pin_centres(&mut s, &["A"]), expected, "from {from}, turned about {axis:?}");
+        }
+    }
+}
+
+/// #38753: a pin placed from a round edge keeps its height along that edge's axis, as one placed
+/// from a straight edge keeps its place along it, and its offset is measured along the design's X
+/// and Y whichever way the plate is turned. The pin is 13 left of and 10 behind the hole in the
+/// plate's middle, at (12, 30): the plate raised by 4, mirrored about x = 25 its copy is at
+/// (38, 30), on the plate (it was built 4 lower, inside it); turned half a turn about the hole,
+/// the pin is at (38, 10) and mirrored about y = 20 its copy is at (38, 30) (it was at (12, 10)).
+/// The hole itself is at (25, 20).
+#[test]
+fn a_pin_placed_from_a_round_edge_is_copied_where_a_move_took_it() {
+    for (motion, plane, expected) in [
+        (
+            json!({"bodies": ["A"], "translate": [0, 0, 4]}),
+            json!({"origin": [25, 0, 0], "normal": [1, 0, 0]}),
+            vec![[12.0, 30.0], [25.0, 20.0], [38.0, 30.0]],
+        ),
+        (
+            json!({"bodies": ["A"], "axis": [0, 0, 1], "angle": "180 deg", "origin": [25, 20, 5]}),
+            json!({"origin": [0, 20, 0], "normal": [0, 1, 0]}),
+            vec![[25.0, 20.0], [38.0, 10.0], [38.0, 30.0]],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 40, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "direction": [0, 0, -1], "diameter": 4, "depth": 5}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [12, 30, 10], "axis": [0, 0, 1], "radius": 2, "height": 3, "operation": "join", "targets": ["A"], "name": "F",
+                   "references": [{"circle": [27, 20, 10], "offset": [-13, 10]}]}),
+        );
+        run(&mut s, "solid.move", motion);
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": plane}));
+        assert_eq!(pin_centres(&mut s, &["A"]), expected);
+    }
+}
+
+/// #38753: a Mirror of a Mirror made before the Move. The pin at (12, 30) is mirrored about
+/// x = 25 to (38, 30), the plate moves by (0, -5), and that Mirror is mirrored about y = 15: its
+/// copy is the image of (38, 25), at (38, 5). A pin whose distance to the front edge is given was
+/// taken along by its edge and then by the Move, so its copy was at (38, 10).
+#[test]
+fn a_mirror_of_a_mirrored_pin_placed_from_edges_is_moved_once() {
+    for from in ["none", "left", "front", "both"] {
+        let mut s = plate_with_pin("solid.cylinder", from, "join");
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
+        run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, -5, 0]}));
+        run(&mut s, "solid.mirror", json!({"features": ["Twin"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+        assert_eq!(pin_centres(&mut s, &["A"]), vec![[12.0, 25.0], [38.0, 5.0], [38.0, 25.0]], "from {from}");
+    }
+}
+
+/// #38753: a pin that is a body of its own is copied where that body is, whichever of the pin and
+/// the plate its edges lie on was moved. Mirrored about x = 25, the pin moved alone by (7, -5) to
+/// (19, 25) has its copy at (31, 25), and the pin that stayed at (12, 30) at (38, 30). Placed from
+/// both edges, the copy was at (38, 30) and (31, 25): where the pin was drawn, and beside edges it
+/// had not followed.
+#[test]
+fn a_pin_of_its_own_is_copied_where_it_is_when_only_it_or_its_plate_moved() {
+    for from in ["none", "left", "front", "both"] {
+        for (moved, copy) in [("Pin", [31.0, 25.0]), ("A", [38.0, 30.0])] {
+            let mut s = plate_with_pin("solid.cylinder", from, "new");
+            run(&mut s, "solid.move", json!({"bodies": [moved], "translate": [7, -5, 0]}));
+            run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+            let made = last_body(&s);
+            assert_eq!(pin_centres(&mut s, &[&made]), vec![copy], "from {from}, {moved} moved");
+        }
+    }
+}
+
+/// A pin on no named body, with a second plate far away that stays: no one Move carries every body
+/// it may act on, and its copy stays beside its edges, level with the pin, as before #38753. The
+/// pin at (12, 30) moves with plate A by (0, -5); mirrored about x = 25 the copy is at (38, 25).
+#[test]
+fn a_pin_placed_from_two_edges_is_copied_beside_them_when_another_plate_stays() {
+    let mut s = Session::default();
+    for (x, name) in [(0, "A"), (200, "B")] {
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 50, "width": 40, "height": 10, "body_name": name}));
+    }
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [12, 30, 10], "axis": [0, 0, 1], "radius": 2, "height": 3, "operation": "join", "targets": [], "name": "F",
+               "references": [{"edge": [0, 20, 10], "distance": 12}, {"edge": [25, 0, 10], "distance": 30}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, -5, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+    assert_eq!(pin_centres(&mut s, &["A"]), vec![[12.0, 25.0], [38.0, 25.0]]);
+}
+
+/// #38753: the pin's edges on another body than the one that was moved, the piece `A (1)` split off
+/// the plate since: that piece has no Move of its own before the split. Moved by (7, -5) the pin is
+/// at (19, 25), and mirrored about x = 25 its copy is at (31, 25). Split at x = 30 instead, the
+/// piece ends short of where the back edge was picked, at (32, 35) by then; mirrored about y = 15
+/// the copy is at (19, 5). A Move of everything by (2, 0) after the split takes the pin to (21, 25)
+/// and the copies to (29, 25) and (21, 5). A pin placed from the left edge alone had its copies 5
+/// off along that edge.
+#[test]
+fn a_pin_placed_from_edges_is_copied_where_it_is_after_its_plate_was_split() {
+    for from in ["none", "left", "left and back"] {
+        for operation in ["join any", "new"] {
+            for (cut, plane, copies) in [
+                (
+                    json!({"origin": [0, 10, 0], "normal": [0, -1, 0]}),
+                    json!({"origin": [25, 0, 0], "normal": [1, 0, 0]}),
+                    [[31.0, 25.0], [29.0, 25.0]],
+                ),
+                (json!({"origin": [30, 0, 0], "normal": [1, 0, 0]}), json!({"origin": [0, 15, 0], "normal": [0, 1, 0]}), [[19.0, 5.0], [21.0, 5.0]]),
+            ] {
+                for later in [false, true] {
+                    let mut s = plate_with_pin("solid.cylinder", from, operation);
+                    let own = operation == "new";
+                    let moved = if own { json!(["A", "Pin"]) } else { json!(["A"]) };
+                    run(&mut s, "solid.move", json!({"bodies": moved, "translate": [7, -5, 0]}));
+                    run(&mut s, "solid.split_body", json!({"body": "A", "plane": cut}));
+                    if later {
+                        let moved = if own { json!(["A", "A (1)", "Pin"]) } else { json!(["A", "A (1)"]) };
+                        run(&mut s, "solid.move", json!({"bodies": moved, "translate": [2, 0, 0]}));
+                    }
+                    let (pin, copy) = if later { ([21.0, 25.0], copies[1]) } else { ([19.0, 25.0], copies[0]) };
+                    run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": plane}));
+                    let (body, mut expected) = if own { (last_body(&s), vec![copy]) } else { ("A (1)".to_string(), vec![pin, copy]) };
+                    expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    assert_eq!(pin_centres(&mut s, &[&body]), expected, "{operation} from {from}, split at {cut}, moved again: {later}");
+                }
+            }
+        }
+    }
+}
+
+/// #38753: the pin's edges on a plate `Z` that its own plate A was joined into since, by a bar, so
+/// that Z's Moves are not the edges'. Mirrored about x = 25, a pin moved with A by (7, -5) to
+/// (19, 25) has its copy at (31, 25), whether Z was moved by (0, 3) before or not; moved on with Z
+/// by (2, 0) after the join, at (29, 25). A pin that stayed with A at (12, 30) has it at (38, 30).
+#[test]
+fn a_pin_placed_from_edges_is_copied_where_it_is_after_its_plate_was_joined_to_another() {
+    let shift = |bodies: [&str; 2], by: [i32; 2]| json!({"bodies": bodies, "translate": [by[0], by[1], 0]});
+    for from in ["none", "left", "left and back"] {
+        for (before, after, copy) in [
+            (vec![json!({"bodies": ["Z"], "translate": [0, 3, 0]}), shift(["A", "Pin"], [7, -5])], None, [31.0, 25.0]),
+            (vec![shift(["A", "Pin"], [7, -5])], Some(shift(["Z", "Pin"], [2, 0])), [29.0, 25.0]),
+            (vec![json!({"bodies": ["Z"], "translate": [0, 3, 0]})], None, [38.0, 30.0]),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [60, -5, 0], "length": 20, "width": 40, "height": 10, "body_name": "Z"}));
+            add_plate_and_pin(&mut s, "solid.cylinder", from, "new");
+            for motion in before {
+                run(&mut s, "solid.move", motion);
+            }
+            let bar = json!({"corner": [50, 0, 0], "length": 20, "width": 5, "height": 5, "operation": "join", "targets": ["Z", "A"]});
+            run(&mut s, "solid.box", bar);
+            if let Some(motion) = after {
+                run(&mut s, "solid.move", motion);
+            }
+            run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+            let made = last_body(&s);
+            assert_eq!(pin_centres(&mut s, &[&made]), vec![copy], "from {from}, copy {copy:?}");
+        }
+    }
+}
+
+/// #38753: a pin moved alone by (7, -5) to (19, 25), while a plate X somewhere else was moved and
+/// then joined into another: X's Move is none of the pin's edges'. Mirrored about x = 25 the copy
+/// is at (31, 25), not at (38, 30), where the pin was drawn.
+#[test]
+fn a_pin_moved_alone_is_copied_where_it_is_when_another_moved_plate_was_joined_away() {
+    for from in ["none", "left", "left and back"] {
+        let mut s = plate_with_pin("solid.cylinder", from, "new");
+        for (x, name) in [(200, "X"), (245, "Y")] {
+            run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 50, "width": 40, "height": 10, "body_name": name}));
+        }
+        run(&mut s, "solid.move", json!({"bodies": ["X"], "translate": [0, 1, 0]}));
+        run(&mut s, "solid.move", json!({"bodies": ["Pin"], "translate": [7, -5, 0]}));
+        run(&mut s, "solid.combine", json!({"target": "Y", "tools": ["X"], "operation": "join"}));
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+        let made = last_body(&s);
+        assert_eq!(pin_centres(&mut s, &[&made]), vec![[31.0, 25.0]], "from {from}");
+    }
+}
+
+/// #38753: the same where the plate's picked left edge was cut short of the pick, (0, 20): it runs
+/// from y = 25 now, and its line still tells that the plate stayed. A boss joined to the plate is
+/// what leaves that open. The copy of the pin at (19, 25) is at (31, 25), not at (38, 30).
+#[test]
+fn a_pin_moved_alone_is_copied_where_it_is_when_its_picked_edge_was_cut_short() {
+    for from in ["none", "left", "left and back"] {
+        let mut s = plate_with_pin("solid.cylinder", from, "new");
+        run(&mut s, "solid.move", json!({"bodies": ["Pin"], "translate": [7, -5, 0]}));
+        let corner = json!({"corner": [-1, -1, -1], "length": 6, "width": 26, "height": 12, "operation": "cut", "targets": ["A"]});
+        run(&mut s, "solid.box", corner);
+        let boss = json!({"corner": [40, 2, 10], "length": 5, "width": 5, "height": 5, "operation": "join", "targets": ["A"]});
+        run(&mut s, "solid.box", boss);
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+        let made = last_body(&s);
+        assert_eq!(pin_centres(&mut s, &[&made]), vec![[31.0, 25.0]], "from {from}");
+    }
+}
+
+/// #38753: an intersection leaves the plate's edges on the block `Z` it is made with, which had a
+/// Move of its own, (0, 3). The pin, moved with the plate by (7, -5) to (19, 25), has its copy at
+/// (31, 25).
+#[test]
+fn a_pin_placed_from_edges_is_copied_where_it_is_after_its_plate_was_intersected() {
+    for from in ["none", "left", "left and back"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, -5], "length": 100, "width": 100, "height": 30, "body_name": "Z"}));
+        add_plate_and_pin(&mut s, "solid.cylinder", from, "new");
+        run(&mut s, "solid.move", json!({"bodies": ["Z"], "translate": [0, 3, 0]}));
+        run(&mut s, "solid.move", json!({"bodies": ["A", "Pin"], "translate": [7, -5, 0]}));
+        run(&mut s, "solid.combine", json!({"target": "Z", "tools": ["A"], "operation": "intersect"}));
+        run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+        let made = last_body(&s);
+        assert_eq!(pin_centres(&mut s, &[&made]), vec![[31.0, 25.0]], "from {from}");
+    }
+}
+
+/// #38753: the plate edited after its edges were picked, to start at x = -5: a pin 12 from its left
+/// edge is at (7, 30), and the picks no longer lie on that edge. The plate moved alone by (5, 0) has
+/// its edge back on the pick, but it did move: the pin's copy about x = 25 is at (43, 30). Moved with
+/// the pin by (7, -2) and split, the plate's edge at x = 2 is nearer to the pick than it was before:
+/// the pin is at (14, 28) and its copy at (36, 28).
+#[test]
+fn a_pin_is_copied_where_it_is_when_its_plate_was_edited_before_the_move() {
+    for from in ["none", "left", "left and back"] {
+        for (bodies, by, split) in [(json!(["A"]), [5, 0, 0], false), (json!(["A", "Pin"]), [7, -2, 0], true)] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "x0", "expression": "0 mm"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": ["x0", 0, 0], "length": "50 mm - x0", "width": 40, "height": 10, "operation": "new", "body_name": "A"}),
+            );
+            add_pin(&mut s, "solid.cylinder", from, "new");
+            run(&mut s, "parameters.change", json!({"name": "x0", "expression": "-5 mm"}));
+            run(&mut s, "solid.move", json!({"bodies": bodies, "translate": by}));
+            if split {
+                run(&mut s, "solid.split_body", json!({"body": "A", "plane": {"origin": [0, 10, 0], "normal": [0, -1, 0]}}));
+            }
+            run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": {"origin": [25, 0, 0], "normal": [1, 0, 0]}}));
+            // a pin placed from no edge stays at x = 12 when the plate is edited
+            let expected = match (from, split) {
+                ("none", false) => [38.0, 30.0],
+                ("none", true) => [31.0, 28.0],
+                (_, false) => [43.0, 30.0],
+                (_, true) => [36.0, 28.0],
+            };
+            let made = last_body(&s);
+            assert_eq!(pin_centres(&mut s, &[&made]), vec![expected], "from {from}, moved by {by:?}");
+        }
+    }
+}
+
+/// #38753 in a component turned a quarter turn about Z, mirrored by the root component's Mirror
+/// (which also mirrors a box of the root's, so that it is the root's). The pin at local (12, 30)
+/// moves by local (7, -5) to (19, 25), in the root at (-25, 19); mirrored over YZ its copy is at
+/// (25, 19).
+#[test]
+fn a_pin_placed_from_edges_in_a_turned_component_is_copied_where_it_is_now() {
+    for from in ["none", "left", "front", "both"] {
+        let mut s = Session::default();
+        let made = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+        let occ = made["occurrence"].as_u64().unwrap();
+        add_plate_and_pin(&mut s, "solid.cylinder", from, "join");
+        run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [7, -5, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": occ, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+        run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "name": "Block"}));
+        run(&mut s, "solid.mirror", json!({"features": ["F", "Block"], "plane": "YZ"}));
+        assert_eq!(pin_centres(&mut s, &["A"]), vec![[-25.0, 19.0], [25.0, 19.0]], "from {from}");
+    }
+}
+
+/// #38753: a pattern of a hole placed from one edge, ending at an edge, measures from where the
+/// hole is, and its markers are where its copies are. The hole at (12, 30) moves with the plate by
+/// (0, -5) to (12, 25); patterned twice toward a stop's edge at y = 2 its copy is at (12, 2), and
+/// so is the copy's marker. Measured from y = 30, the span was 28 and the copy ran off the plate.
+#[test]
+fn a_reference_spaced_pattern_of_a_hole_placed_by_one_edge_measures_from_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 40, "height": 10, "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [12, 30, 10], "direction": [0, 0, -1], "diameter": 2, "depth": 5, "references": [{"edge": [0, 20, 10], "distance": 12}]}),
+    );
+    let hole = s.doc.features.last().map(|f| f.id).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, -5, 0]}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 2, "height": 10, "body_name": "Stop"}));
+    let p = json!({"features": [hole.to_string()], "dir1": [0, -1, 0], "count1": 2, "reference1": {"edge": [102, 2, 10]}, "offset1": 0});
+    run(&mut s, "solid.pattern.rectangular", p.clone());
+    assert_eq!(hole_centres(&mut s), vec![[12.0, 2.0], [12.0, 25.0]]);
+    let pattern = s.doc.features.last().map(|f| f.id).unwrap();
+    let info = s.pattern_marker_info_for_edit("solid.pattern.rectangular", &p, Some(pattern)).unwrap();
+    assert!(!info.markers.is_empty());
+    for marker in &info.markers {
+        let at = marker.positions[0];
+        assert!((at.x - 12.0).abs() < 1e-6 && (at.y - 2.0).abs() < 1e-6, "{at:?}");
+    }
+}
+
+/// `mirrored-pin-after-move-0.70.0.sc` was saved by SolidCraft 0.70.0 from #38753's design (the
+/// pin placed from the left edge, the plate moved by (0, -5), the pin mirrored about x = 25), with
+/// the copy at (38, 30). Opened now, the saved model is shown as it was, the rebuild beside the
+/// window says the plate came out differently and keeps it, and Undo shows it rebuilt, with the
+/// copy at (38, 25), level with the pin.
+#[test]
+fn a_mirrored_pin_after_a_move_saved_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-pin-after-move-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = vec![[12.0, 25.0], [38.0, 30.0]];
+    assert_eq!(pin_centres(&mut opened, &["A"]), saved, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert_eq!(pin_centres(&mut opened, &["A"]), saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(pin_centres(&mut opened, &["A"]), vec![[12.0, 25.0], [38.0, 25.0]]);
+}
+
 /// #39643: an untargeted hole or cut carries its Pattern and Mirror copies by the body it
 /// actually cut, even when a second untouched body in the design was not moved.
 #[test]
