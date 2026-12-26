@@ -135,6 +135,7 @@ mod carry_on;
 mod consume;
 mod exact_round;
 mod fill_past_flat;
+mod flared_mouths;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -151,6 +152,7 @@ pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
     Lids, OverHoles, StepCause, StepFailure,
 };
+pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
 pub use past_voids::with_voids_kept;
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
@@ -10873,6 +10875,30 @@ pub struct Raised {
     pub ledge: bool,
 }
 
+/// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
+/// itself needs.
+fn kernel_carried_face(
+    c: &CarriedFace,
+    face: FaceId,
+) -> solidcore::blend::carried_face::CarriedFace {
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    solidcore::blend::carried_face::CarriedFace {
+        face,
+        origin: v(c.origin),
+        along: v(c.along),
+        across: v(c.across),
+        outline: c.outline,
+        length: c.length,
+        ends: c.ends,
+        depth: c.depth,
+        reach: c.reach,
+        contact: c.contact,
+        other_side: c.other_side,
+        other: None,
+        other_turns: None,
+    }
+}
+
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),
 /// but not what the edge `picked` runs round: the faces and edges indexed by `order`.
 ///
@@ -10890,22 +10916,7 @@ pub fn raised_ordered(
         let (Some(&face), Some(&e)) = (mapped.faces.get(c.face), mapped.edges.get(picked)) else {
             return Ok(Err(Error::Argument));
         };
-        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-        let carried = solidcore::blend::carried_face::CarriedFace {
-            face,
-            origin: v(c.origin),
-            along: v(c.along),
-            across: v(c.across),
-            outline: c.outline,
-            length: c.length,
-            ends: c.ends,
-            depth: c.depth,
-            reach: c.reach,
-            contact: c.contact,
-            other_side: c.other_side,
-            other: None,
-            other_turns: None,
-        };
+        let carried = kernel_carried_face(c, face);
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         let faces: Option<Vec<usize>> = raised
             .faces
