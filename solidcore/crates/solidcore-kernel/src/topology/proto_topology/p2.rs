@@ -126,6 +126,9 @@
 //!   other's neighbour, is that corner at any distance along the edges, unless faces of the
 //!   two edges are flush (#31189,
 //!   `ProtoTopologyManager::crossing_at_shared_corner`).
+//!   An edge that touches a face at the edge's own end is one touch, at the vertex there,
+//!   however far along the edge its other crossing with that face was computed (solidcraft#40889,
+//!   `ProtoTopologyManager::touch_at_edge_end`).
 //! - **Not upstream: ends fitted to proto vertices (WR-452, WR-453, #435, #410).**
 //!   [`ProtoTopologyManager::imprint_edge_definition`] first fits each end of the definition's
 //!   interval to its proto vertex where `imprint_ends`'s checks pass (the SMLib fork's
@@ -2314,6 +2317,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             && !self.crossing_at_shared_corner(k, brep, vd1, vd2)?
                         {
                             let (keep, drop) = if which == 1 { (vd2, vd1) } else { (vd1, vd2) };
+                            if self.touch_at_edge_end(k, brep, vd1, vd2)? {
+                                let moves = self.ends_move_to_touch(k, brep, pv, keep, drop)?;
+                                return Ok(if moves { which } else { 0 });
+                            }
                             let (old_pts, _) = self.absorbed_points_of(k, brep, keep);
                             let old_tol = self.vd_ref(keep).map_or(f64::NAN, |d| d.tolerance(k));
                             if !self.recenter_same_contact_definition(k, brep, keep, drop, dist)? {
@@ -2786,7 +2793,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let ok_pos = finite_point(found.position)
                     && reach.is_finite()
                     && crate::geom::tol::vertex_tol_covering_gap(reach, found.position) < ceiling
-                    && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit)?;
+                    && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit, &[])?;
                 if ok_pos
                     && !self.growth_reaches_another(
                         k,
@@ -2811,7 +2818,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let pv_after = projected_pv_pos(keep_pos).unwrap_or(keep_pos);
         Ok(
             crate::geom::tol::vertex_tol_covering_gap(dist, keep_pos) < ceiling
-                && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit)?,
+                && self.attached_ends_fit_within_limit(k, brep, pv, pv_after, limit, &[])?,
         )
     }
 
@@ -4988,6 +4995,146 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(false)
     }
 
+    /// Not upstream (solidcraft#40889): whether two definitions of one proto vertex are one
+    /// touch of an edge with a face at the edge's end: one at a vertex and the other on an edge
+    /// that ends there, both on the same face of the other B-rep, with every point of the edge
+    /// between them so near that face that the vertex's tolerance covers it without growing.
+    ///
+    /// Where an edge only touches a face, it leaves it as the square of the distance along it, so
+    /// their computed crossing is known along the edge no better than the root of the tolerance: a
+    /// pipe r 5 that touches a dome's circle r 20 at the circle's own vertex had a second crossing
+    /// 3.8e-4 along the circle, where the two are 1.5e-8 apart. Nothing tells the two points
+    /// apart, and the vertex is on the edge whatever was computed. Kept as a second place, the
+    /// crossing left an edge 3.8e-4 long.
+    ///
+    /// # Errors
+    ///
+    /// Those of the edge's vertices and the gap's bound; [`SolidError::InvalidInput`] for
+    /// deleted definitions.
+    fn touch_at_edge_end(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        vd1: VertexDefId,
+        vd2: VertexDefId,
+    ) -> Result<bool> {
+        let (d1, d2) = (self.vd_ref(vd1)?, self.vd_ref(vd2)?);
+        if d1.proto_vertex().is_none() || d1.proto_vertex() != d2.proto_vertex() {
+            return Ok(false);
+        }
+        let tol = min2(d1.tolerance(k), d2.tolerance(k));
+        for (at, on) in [(d1, d2), (d2, d1)] {
+            for (side, other) in [(1, 2), (2, 1)] {
+                let (Some(vertex), Some(edge), Some(face)) = (
+                    as_kind(at.src_topo(side), ClassObjectKind::Vertex),
+                    as_kind(on.src_topo(side), ClassObjectKind::Edge),
+                    as_kind(at.src_topo(other), ClassObjectKind::Face),
+                ) else {
+                    continue;
+                };
+                if on.src_topo(other) != Some(face) {
+                    continue;
+                }
+                let start = brep.edge_start_vertex(edge)? == Some(vertex);
+                let end =
+                    brep.edge_other_vertex(edge, brep.edge_start_vertex(edge)?)? == Some(vertex);
+                let t = on.brep_point_classif(side).t_param();
+                let interval = brep
+                    .edge_interval(edge)
+                    .ok_or(dangling("edge handle is unknown"))?;
+                let (lo, hi) = (interval.min(), interval.max());
+                // (a closed edge has the vertex at both ends)
+                let last = match (start, end) {
+                    (false, false) => continue,
+                    (true, true) => {
+                        if t - lo <= hi - t {
+                            lo
+                        } else {
+                            hi
+                        }
+                    }
+                    (true, false) => lo,
+                    (false, true) => hi,
+                };
+                let surface = brep
+                    .face_surface(face)
+                    .flatten()
+                    .and_then(|s| brep.surface(s));
+                let Some(surface) = surface else {
+                    continue;
+                };
+                let curve = curve_of(brep, Some(edge_curve_of(brep, edge)?))?;
+                let uv = [on, at].map(|d| d.brep_point_classif(other).uv_param());
+                let gap = crate::query::curve_surface_gap::curve_piece_gap_bound(
+                    k,
+                    curve,
+                    [t, last],
+                    crate::query::curve_surface_gap::PieceTarget::Surface(surface, uv),
+                    0.01 * tol,
+                    tol,
+                )?;
+                let covered =
+                    |g| crate::geom::tol::vertex_tol_covering_gap(g, at.position()) <= tol;
+                if gap.is_some_and(covered) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not upstream (solidcraft#40889): whether the proto vertex `pv` can be placed at `keep`, the
+    /// vertex of a touch ([`Self::touch_at_edge_end`]), once `drop` beside it is gone: every curve
+    /// end at `pv` traces to a definition there ([`Self::attached_curve_ends`]), so that the
+    /// placement is made, and is at the vertex or can be carried to it within the vertex's
+    /// tolerance, or belongs to a scrap of a curve between the two. No tolerance then grows to
+    /// cover the crossing given up.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::attached_ends_fit_within_limit`]; [`SolidError::InvalidInput`] for
+    /// deleted definitions.
+    fn ends_move_to_touch(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        pv: ProtoVertexId,
+        keep: VertexDefId,
+        drop: VertexDefId,
+    ) -> Result<bool> {
+        let (points, bounded) = self.absorbed_points_of(k, brep, drop);
+        let given_up = [(self.vd_ref(drop)?.tolerance(k), 0..points.len())];
+        let (_, _, ends_bounded) = self.attached_curve_ends(k, brep, pv, &points, &given_up);
+        if !(bounded && ends_bounded) {
+            return Ok(false);
+        }
+        let vertex = self.vd_ref(keep)?;
+        let (at, tol) = (vertex.position(), vertex.tolerance(k));
+        // a curve between the two definitions that stays as near the vertex as they are
+        // is a scrap of the touch: it goes with the one given up (`resolve_proto_edge`)
+        let reach = at.distance(self.vd_ref(drop)?.position()) + tol;
+        let mut scraps = Vec::new();
+        for &pe in self
+            .proto_vertex(pv)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .proto_edges()
+        {
+            let e = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?;
+            let mut scrap = e.start_proto_vertex() == e.end_proto_vertex();
+            for &ed in e.edge_definitions() {
+                let d = self.ed_ref(ed)?;
+                let curve = curve_of(brep, d.xsect_curve_3d())?;
+                scrap = scrap && curve_piece_within(curve, &d.xsect_interval(), at, reach);
+            }
+            if scrap {
+                scraps.push(pe);
+            }
+        }
+        self.attached_ends_fit_within_limit(k, brep, pv, at, tol, &scraps)
+    }
+
     /// Whether two vertex definitions can be combined, and which to delete
     /// (`CanCombineVertexDefinitions`; 0 neither, 1 the first, 2 the second): for
     /// connected source pairs within five times their tolerances of each other, the
@@ -5003,7 +5150,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     pub fn can_combine_vertex_definitions(
         &self,
         k: &Kernel,
-        topology: &impl ProtoTopology<O>,
+        topology: &impl ProtoBrep<O>,
         vd1: VertexDefId,
         vd2: VertexDefId,
     ) -> Result<u64> {
@@ -5016,7 +5163,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     fn can_combine_vertex_definitions_within(
         &self,
         k: &Kernel,
-        topology: &impl ProtoTopology<O>,
+        topology: &impl ProtoBrep<O>,
         vd1: VertexDefId,
         vd2: VertexDefId,
         factor: f64,
@@ -5095,7 +5242,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     _ => false,
                 }
             } else {
-                false
+                self.touch_at_edge_end(k, topology, vd1, vd2)?
             };
             if !same_contact {
                 return Ok(0);

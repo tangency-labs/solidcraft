@@ -825,6 +825,17 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+A proto vertex can hold two definitions of one place that lie farther apart than their tolerances:
+their regions say how far along an edge a shallow crossing may be off, not where it is. Where one is
+at a vertex and the other on an edge that ends there, both on one face, and the whole edge between
+them is so near that face that the vertex covers it without growing, they are one touch and the
+vertex stands for it (`touch_at_edge_end`, `proto_topology/p2.rs`): an edge that only touches a face
+leaves it as the square of the distance, so the second crossing of a pipe of radius 5 that touches a
+dome's circle of radius 20 at the circle's own vertex was computed 3.8e-4 along the circle, where the
+two are 1.5e-8 apart, and an edge that long was left there. It is done only where every curve that
+ends there is at the vertex already or can be carried to it within the vertex's tolerance, or is a
+scrap between the two, which goes with the crossing given up; both definitions stay otherwise.
+
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
 `intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's

@@ -34,7 +34,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // the fork's NaN-safe tests
 
 use super::{curve_of, dangling, ignore_soft, EdgeDefId, ProtoBrep, ProtoTopologyManager};
-use super::{ProtoVertexId, Result};
+use super::{ProtoEdgeId, ProtoVertexId, Result};
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::{Failure, Reason, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -700,7 +700,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Not upstream (#27975): whether every proto-edge curve end attached to `pv` either
     /// already lies within half of `limit` (`Test #82`'s ratio limit) of `at`, or will be
     /// extended/trimmed onto `at` by [`Self::plan_extend_end_to_proto_vertex`] or
-    /// [`Self::trim_end_to_proto_vertex`].
+    /// [`Self::trim_end_to_proto_vertex`]. The proto edges `without` are left out.
     pub(super) fn attached_ends_fit_within_limit(
         &self,
         k: &Kernel,
@@ -708,11 +708,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pv: ProtoVertexId,
         at: Point3,
         limit: f64,
+        without: &[ProtoEdgeId],
     ) -> Result<bool> {
         let Some(p) = self.proto_vertex(pv) else {
             return Ok(false);
         };
         for &pe in p.proto_edges() {
+            if without.contains(&pe) {
+                continue;
+            }
             let Some(e) = self.proto_edge(pe) else {
                 return Ok(false);
             };
