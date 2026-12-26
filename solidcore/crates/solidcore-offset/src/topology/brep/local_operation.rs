@@ -2631,19 +2631,53 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
 }
 
+/// Cancel identical boundaries one for one before counting crossings. A face
+/// on an unmoved surface can still have new trims where a neighbour moved.
+/// Compare the final loops after stitching and copying, including any splits.
+fn changed_boundaries(
+    k: &Kernel,
+    before: &Brep,
+    after: &Brep,
+) -> Result<(Vec<FaceId>, Vec<FaceId>)> {
+    use crate::topology::face::assert_tests::self_crossing_key;
+
+    let mut originals = BTreeMap::new();
+    let mut old = Vec::new();
+    for f in bp1::faces(before, None)? {
+        if let Some(key) = self_crossing_key(k, before, f) {
+            originals.entry(key).or_insert_with(Vec::new).push(f);
+        } else {
+            old.push(f);
+        }
+    }
+    let mut new = Vec::new();
+    for f in bp1::faces(after, None)? {
+        let matched = self_crossing_key(k, after, f)
+            .and_then(|key| originals.get_mut(&key))
+            .and_then(Vec::pop);
+        if matched.is_none() {
+            new.push(f);
+        }
+    }
+    old.extend(originals.into_values().flatten());
+    Ok((old, new))
+}
+
 /// The face check compares different loops. Count loops that cross themselves as
 /// one more failure class, checking the input only if the result has one.
 fn adds_self_crossing_loop(k: &Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<bool> {
     use crate::topology::face::assert_tests::self_crossing_loop_count;
-    let count = |body: &mut Brep| -> Result<usize> {
+    let count = |body: &mut Brep, faces: Vec<FaceId>| -> Result<usize> {
         let mut total = 0_usize;
-        for face in bp1::faces(body, None)? {
+        for face in faces {
             total = total.saturating_add(self_crossing_loop_count(k, body, face)?);
         }
         Ok(total)
     };
-    let found = count(b)?;
-    Ok(found > 0 && found > count(input.body()?)?)
+    let before = input.body()?;
+    let (old, new) = changed_boundaries(k, before, b)?;
+    let found = count(b, new)?;
+    Ok(found > 0 && found > count(before, old)?)
 }
 
 /// (not upstream) What [`measure_result`] finds: the private copy checked, its standing, and the
@@ -7615,6 +7649,32 @@ mod tests {
         let mut input = InputStanding::of(&b).unwrap();
         refuse_unsound(&mut k, &mut b, &mut input).unwrap();
         assert!(input.measured.is_none() && input.copy.is_some());
+    }
+
+    /// The bottom stays put. All four sides keep their planes but have new
+    /// top edges, so they need the same crossing check as the moved face.
+    #[test]
+    fn a_raised_top_checks_the_sides_but_skips_the_bottom() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let before = b.clone_standing_for_self().unwrap();
+        let top = box_top(&k, &b);
+        let raised = Surface::from(Plane::from_normal(Vec3::new(0.0, 0.0, 25.0), Vec3::Z));
+        with_notifications(&mut b, |b, notes| {
+            local_operation(&mut k, b, &[top], vec![raised], notes)
+        })
+        .unwrap();
+        let mut input = InputStanding::of(&before).unwrap();
+        let (b, _, _) = measure_result(&mut k, &b, &mut input).unwrap();
+        let (old, new) = changed_boundaries(&k, &before, &b).unwrap();
+        for (body, faces) in [(&before, old), (&b, new)] {
+            assert_eq!(faces.len(), 5);
+            for f in faces {
+                let s = face_ops::surface(body, f).unwrap().unwrap();
+                let uv = s.natural_uv_domain_with_nurb(&k).unwrap().mid();
+                assert!(s.evaluate_point(&k, uv).unwrap().z > 0.0);
+            }
+        }
     }
 
     /// The loop visits (3, 0) inside its first edge, then at a corner.

@@ -418,6 +418,10 @@ fn uv_trim(k: &Kernel, b: &mut Brep, eu: crate::topology::EdgeuseId) -> Result<O
     let Some(curve) = uv_curve(k, b, eu)? else {
         return Ok(None);
     };
+    Ok(Some(boxed_trim(k, curve)))
+}
+
+fn boxed_trim(k: &Kernel, curve: Curve) -> UvTrim {
     let interval = curve.natural_interval();
     let req = BoundingBoxRequest {
         normal: true,
@@ -431,11 +435,11 @@ fn uv_trim(k: &Kernel, b: &mut Brep, eu: crate::topology::EdgeuseId) -> Result<O
             .and_then(|found| found.normal),
         _ => None,
     };
-    Ok(Some(UvTrim {
+    UvTrim {
         curve,
         interval,
         bbox,
-    }))
+    }
 }
 
 /// One face loop's edge uses and the UV trims test 38 has read for them, kept across
@@ -475,6 +479,24 @@ impl LoopTrims {
             .next()
             .flatten()
             .and_then(|first| boxes.try_fold(first, |acc, b| Some(acc.union(&b?))));
+    }
+
+    /// Once all trims have been read, visit nearby boxes in loop order.
+    /// Without a usable query box or margin the caller must visit every trim.
+    fn indexed_candidates(
+        &mut self,
+        bbox: Option<Extent3d>,
+        margin: Option<f64>,
+    ) -> Option<Vec<usize>> {
+        const EDGE_INDEX_THRESHOLD: usize = 8;
+        if self.trims.len() <= EDGE_INDEX_THRESHOLD {
+            return None;
+        }
+        let (bbox, margin) = (bbox?, margin?);
+        let index = self.index.get_or_insert_with(|| {
+            SpatialIndex::new(self.trims.iter().map(|t| t.as_ref().and_then(|t| t.bbox)))
+        });
+        Some(index.boxes_in_box(&bbox, margin))
     }
 
     /// Trim `i`, read now unless it already was (a trim, once built, reads back the
@@ -562,7 +584,6 @@ fn do_loops_intersect_in_uv(
     uv_tol: f64,
     counts: &mut Face38Counts,
 ) -> Result<bool> {
-    const EDGE_INDEX_THRESHOLD: usize = 8;
     let margin = (uv_tol.is_finite() && uv_tol >= 0.0).then_some(2.0 * uv_tol);
 
     // both loops read, every trim boxed, and the loops' boxes apart: no pair meets
@@ -594,15 +615,8 @@ fn do_loops_intersect_in_uv(
         // the first time: every Loop2 UVTrimCurve in order, as upstream reads them;
         // later (for large loops) only those whose boxes come near this one, in order
         // (a trim without box, or one that did not build, is always visited)
-        if loop2.read && loop2.edgeuses.len() > EDGE_INDEX_THRESHOLD {
-            if let (Some(bbox), Some(m)) = (t1.bbox, margin) {
-                let trims = &loop2.trims;
-                let candidates = loop2
-                    .index
-                    .get_or_insert_with(|| {
-                        SpatialIndex::new(trims.iter().map(|t| t.as_ref().and_then(|t| t.bbox)))
-                    })
-                    .boxes_in_box(&bbox, m);
+        if loop2.read {
+            if let Some(candidates) = loop2.indexed_candidates(t1.bbox, margin) {
                 for j in candidates {
                     let Some(t2) = loop2.get(k, b, j)? else {
                         continue; // inconclusive - nothing to intersect
@@ -858,6 +872,52 @@ pub fn self_crossing_loop_count(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<u
     loop_contacts(k, b, f, Contact::Crossing)
 }
 
+/// Boundary geometry for [`self_crossing_loop_count`] within one operation. A copied face
+/// can have all new arena ids. Number edges by first use within each loop so
+/// the key still distinguishes a seam from two different edges. Geometry
+/// without a digest always requires a fresh check.
+#[must_use]
+pub fn self_crossing_key(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Option<crate::geom::content::ContentId> {
+    use crate::geom::content::Digest;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2;
+
+    let surface = p2::surface(b, f).ok()??;
+    let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
+    let mut key = Digest::new();
+    key.u128(surface.content_id()?);
+    key.f64(crate::surface::surface::p1::zone_tol_3d(k, surface).ok()?);
+    for l in p2::loops(b, f, false, None).ok()? {
+        let uses = loopuse::loop_edgeuses(b, l).ok()?;
+        if uses.len() < 4 {
+            continue;
+        }
+        key.usize(uses.len());
+        let mut first = BTreeMap::new();
+        for (i, eu) in uses.into_iter().enumerate() {
+            let edge = eu1::edge(b, eu).ok()??;
+            key.usize(*first.entry(edge).or_insert(i));
+            key.hashed(&eu1::orientation(b, eu).ok()?);
+            // Copying can discard cached planar trims. A plane has a unique
+            // projection of each bounded edge. Elsewhere require the actual
+            // UV trim, since e.g. a seam has two parameter-space images.
+            if plane {
+                let span = edge::interval(b, edge).ok()?;
+                key.u128(edge::curve(b, edge).ok()??.content_id()?);
+                key.f64(span.min());
+                key.f64(span.max());
+            } else {
+                key.u128(eu1::uv_trim_curve(b, eu).ok()?.0?.content_id()?);
+            }
+        }
+    }
+    Some(key.finish())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Contact {
     Any,
@@ -906,9 +966,16 @@ fn loop_contacts(k: &Kernel, b: &mut Brep, f: FaceId, kind: Contact) -> Result<u
             trims.get(k, b, i)?;
         }
         for i in 0..n {
-            for j in i + 2..n {
-                if i == 0 && j == n - 1 {
-                    continue; // neighbours across the loop's start
+            let Some(Some(trim)) = trims.trims.get(i) else {
+                continue;
+            };
+            let candidates = match trims.indexed_candidates(trim.bbox, margin) {
+                Some(near) => near,
+                None => (i + 2..n).collect(),
+            };
+            for j in candidates {
+                if j < i + 2 || (i == 0 && j == n - 1) {
+                    continue; // already visited or neighbours, including across the start
                 }
                 let (Some((ei, vi)), Some((ej, vj))) = (ends.get(i), ends.get(j)) else {
                     continue;
@@ -957,8 +1024,8 @@ fn loop_contacts(k: &Kernel, b: &mut Brep, f: FaceId, kind: Contact) -> Result<u
     Ok(count)
 }
 
-/// The two directions away from this visit to a contact in UV. Inside a trim
-/// these are opposite tangents. At a vertex follow the adjacent use in the
+/// The two directions away from this visit to a contact in UV. At an interior
+/// knot the one-sided tangents can differ. At a vertex follow the adjacent use in the
 /// loop, so a second visit to the same vertex has its own pair of directions.
 fn departure_rays(
     k: &Kernel,
@@ -981,7 +1048,29 @@ fn departure_rays(
         if !(lo < t && t < hi) {
             return Ok(None);
         }
-        return Ok(tangent(&trim.curve, t, false)?.map(|d| [d, -d]));
+        // Span selection is exact. A hit rounded just past a corner would
+        // read both tangents from one span. Snap by UV distance, using
+        // parameter distance only to distinguish visits to the same point.
+        let mut at = t;
+        if let CurveKind::BSpline(spline) = trim.curve.kind() {
+            let knots = spline.nurb_ref()?.knots();
+            let mut best = (tol, f64::INFINITY);
+            for &u in knots.chunk_by(|a, b| a == b).filter_map(|run| run.first()) {
+                if lo < u && u < hi {
+                    let distance = point.distance(trim.curve.evaluate_point(k, u)?);
+                    let candidate = (distance, (u - t).abs());
+                    if candidate < best {
+                        best = candidate;
+                        at = u;
+                    }
+                }
+            }
+        }
+        // The spline evaluator names the end of the span at t: Side::Right
+        // (false) ends there, Side::Left (true) starts there.
+        return Ok(tangent(&trim.curve, at, false)?
+            .zip(tangent(&trim.curve, at, true)?)
+            .map(|(incoming, outgoing)| [-incoming, outgoing]));
     }
     let at_start = at_lo == (eu1::orientation(b, eu)? == OrientType::Same);
     let neighbor = if at_start {
@@ -1050,6 +1139,108 @@ mod tests {
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::topology::face::{p2, p4};
+
+    /// Both spans meet AB at the spline's interior knot. Before rotation,
+    /// the outgoing span crosses AB only when its end is below it.
+    #[test]
+    fn a_corner_inside_one_trim_can_touch_or_cross() {
+        use crate::geom::certified::{next_down, next_up};
+        use crate::math::det::{cos, sin};
+        use crate::nurbs::b_spline_curve::BSplineCurveForm;
+        use crate::primitive::api_curves::{
+            create_canonical_curve, create_line_segment, CanonicalCurveParams,
+        };
+        use crate::primitive::api_trim_ops::create_planar_faces_with_edges;
+
+        let mut k = Kernel::default();
+        let mut check = |degree, u, x, angle, a: Point3, y, crossings| {
+            let axis = Vec3::new(cos(angle), sin(angle), 0.0);
+            let up = Vec3::new(-axis.y, axis.x, 0.0);
+            let b = a + axis * 6.0;
+            let c = b + up * 5.0;
+            let d = a + up * y;
+            let knot = a + axis * x;
+            // Raising each straight span to degree two keeps the same C0 corner.
+            let points: &[Point3] = if degree == 1 {
+                &[c, knot, d]
+            } else {
+                &[c, (c + knot) * 0.5, knot, (knot + d) * 0.5, d]
+            };
+            let corner = create_canonical_curve(&CanonicalCurveParams {
+                points,
+                knots: &[0.0, u, 1.0],
+                knot_multiplicities: &[degree + 1, degree, degree + 1],
+                weights: None,
+                degree,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .unwrap();
+            let line = |p, q| Curve::from(create_line_segment(p, q).unwrap());
+            let curves = [line(a, b), line(b, c), Curve::from(corner), line(d, a)];
+            let (mut body, edges) = create_planar_faces_with_edges(&mut k, &curves).unwrap();
+            // The intersector can round to either side of the knot.
+            let &(edge, _) = edges.iter().find(|&&(_, i)| i == 2).unwrap();
+            let eu = eu1::primary_edgeuse(&body, edge).unwrap().unwrap();
+            let trim = boxed_trim(&k, curves[2].clone());
+            for t in [u, next_down(u), next_up(u)] {
+                let rays = departure_rays(&k, &body, eu, &trim, t, 1e-5)
+                    .unwrap()
+                    .unwrap();
+                assert!(rays[0].distance((c - knot).unitize().unwrap()) < 1e-12);
+                assert!(rays[1].distance((d - knot).unitize().unwrap()) < 1e-12);
+                assert_eq!(rays_alternate([-axis, axis], rays), y < 0.0);
+            }
+            let faces = crate::topology::brep::p1::faces(&body, None).unwrap();
+            let [face] = faces.as_slice() else {
+                panic!("expected one planar face");
+            };
+            assert!(loop_crosses_itself(&k, &mut body, *face).unwrap());
+            assert_eq!(
+                self_crossing_loop_count(&k, &mut body, *face).unwrap(),
+                crossings
+            );
+        };
+        for (y, crossings) in [(2.0, 0), (-2.0, 1)] {
+            check(1, 0.5, 3.0, 0.0, Point3::ZERO, y, crossings);
+            for degree in [1, 2] {
+                check(
+                    degree,
+                    0.8238147087027349,
+                    2.577205353425347,
+                    3.019533612652957,
+                    Point3::new(120.0, -85.0, 0.0),
+                    y,
+                    crossings,
+                );
+            }
+        }
+    }
+
+    /// In a regular polygon each box meets just itself and the two neighbours.
+    /// Count candidates before any pair filtering, independent of machine speed.
+    #[test]
+    fn a_long_clean_outline_visits_only_nearby_trims() {
+        use crate::primitive::api_curves::create_regular_polygon;
+
+        let k = Kernel::default();
+        let sides = create_regular_polygon(Point3::ZERO, 10_000, 100.0).unwrap();
+        let mut outline = LoopTrims {
+            edgeuses: Vec::new(),
+            trims: sides
+                .into_iter()
+                .map(|line| Some(boxed_trim(&k, Curve::from(line))))
+                .collect(),
+            read: true,
+            index: None,
+            bbox: None,
+        };
+        let mut visits = 0;
+        for i in 0..outline.trims.len() {
+            let bbox = outline.trims[i].as_ref().unwrap().bbox;
+            visits += outline.indexed_candidates(bbox, Some(2e-5)).unwrap().len();
+        }
+        assert_eq!(visits, 30_000);
+    }
 
     fn all_pass(k: &Kernel, b: &mut Brep) {
         let faces = crate::topology::brep::p1::faces(b, None).unwrap();
