@@ -73,6 +73,26 @@ impl ExactCurve {
         self.0.derivs(t).map(solidcore_convert::record_pair)
     }
 
+    /// The parameter between `off`, whose point `holds` does not hold, and `on`, whose point it
+    /// does, where the curve crosses a face's boundary ([`CurveEval::face_crossing`]).
+    pub fn face_crossing(&self, off: f64, on: f64, holds: &dyn Fn(Vec3) -> bool) -> f64 {
+        self.0.face_crossing(off, on, &|p| holds(record_vec3(p)))
+    }
+
+    /// `run`, a part of `range` that a wide reading of a face takes as on it, up to where the curve
+    /// leaves the face itself (`holds`), over what the runs in `shared` take on
+    /// ([`CurveEval::part_on_face`]).
+    pub fn part_on_face(
+        &self,
+        run: [f64; 2],
+        range: [f64; 2],
+        shared: &[[f64; 2]],
+        holds: &dyn Fn(Vec3) -> bool,
+    ) -> [f64; 2] {
+        self.0
+            .part_on_face(run, range, shared, &|p| holds(record_vec3(p)))
+    }
+
     /// The parameters inside `range` where the curve, seen along `direction`, turns back on
     /// itself ([`solidcore::query::curve_folds::folds_along`]): where a curve projected along
     /// `direction` onto a surface crosses the surface's outline, from its near side to its far

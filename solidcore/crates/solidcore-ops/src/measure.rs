@@ -2263,8 +2263,9 @@ impl Body {
 
     /// Each record face's box, least corner then greatest, in record order
     /// ([`solidcore::query::api_queries::face_reach_box`]): the kernel's loose face box (the one
-    /// [`Body::face_distances_within`] skips faces by), grown by the face's tolerance and at least
-    /// the zone tolerance the closest-point solve works to. A point further than `r` from a face's
+    /// [`Body::face_distances_within`] skips faces by), with the surface's own where a face linear in
+    /// one direction can bulge past its edges, grown by the face's tolerance and at least the zone
+    /// tolerance the closest-point solve works to. A point further than `r` from a face's
     /// box is further than `r` from the face, by any distance the kernel measures to it
     /// ([`Body::closest_to_point`]). The body is only read.
     ///

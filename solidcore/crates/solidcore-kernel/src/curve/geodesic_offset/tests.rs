@@ -843,6 +843,47 @@ fn the_quarter_points_read_a_bulge_the_middles_miss() {
     assert!((gap - 0.01).abs() <= 1e-12, "{gap}");
 }
 
+/// The helix of `a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box` (30 degrees to the
+/// circle round the cylinder of radius 5, from (5, 0, 1)), shot 8 at the tolerance 1e-4:
+/// its end is `(5 cos th, 5 sin th, 1 + 8 sin a)` with `th = 8 cos a / 5`, and its direction
+/// there, the helix's unit tangent `(-cos a sin th, cos a cos th, sin a)`, is the integrated one,
+/// within the settling (a tenth of the tolerance), not the fit's end derivative (#34046: a
+/// geodesic carried on across a smooth edge starts along it).
+#[test]
+fn a_geodesic_legs_end_direction_is_the_integrated_one() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let a = std::f64::consts::FRAC_PI_6;
+    let (ca, sa) = (det::cos(a), det::sin(a));
+    let leg = geodesic_leg(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 1.0),
+        Vec3::new(0.0, ca, sa),
+        8.0,
+        1e-4,
+        32,
+    )
+    .unwrap();
+    let (end, way) = (leg.end, leg.way);
+    let th = 8.0 * ca / 5.0;
+    let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + 8.0 * sa);
+    assert!(end.distance(want) <= 1e-5, "{end:?} vs {want:?}");
+    let tangent = Vec3::new(-ca * det::sin(th), ca * det::cos(th), sa);
+    assert!(way.distance(tangent) <= 1e-5, "{way:?} vs {tangent:?}");
+    // its points: the helix at every 8 / 32, the last its end
+    assert!((leg.run - 8.0).abs() <= 1e-12, "{}", leg.run);
+    assert_eq!(leg.along.len(), 32);
+    for (i, p) in leg.along.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let s = 8.0 * (i as f64 + 1.0) / 32.0;
+        let th = s * ca / 5.0;
+        let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + s * sa);
+        assert!(p.distance(want) <= 1e-5, "{i}: {p:?} vs {want:?}");
+    }
+}
+
 /// On the cylinder of radius 5 the arc of radius 2 about (5, 0, 5) from straight down to round
 /// the cylinder (+y) is the quarter of the unrolled circle: at the angle `t` turned, 2 sin t
 /// round the wall and 2 cos t down, so `(5 cos(2 sin t / 5), 5 sin(2 sin t / 5), 5 - 2 cos t)`.

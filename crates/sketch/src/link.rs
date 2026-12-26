@@ -69,6 +69,26 @@ pub struct PickedSide {
     pub at: Vec3,
 }
 
+/// How a [`LinkSource::FaceOffset`] measures its distance (#34047).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceOffsetMeasure {
+    /// Along the face (designs saved before #34047 mean this): each point the end of the
+    /// straightest path on the face of that length leaving the source square to it.
+    #[default]
+    Surface,
+    /// In a straight line: each point that far from the source in 3D, on the face (where a ball
+    /// of that radius rolled along the source touches it).
+    Straight,
+}
+
+impl FaceOffsetMeasure {
+    /// The default, which a design does not save.
+    pub fn is_surface(&self) -> bool {
+        *self == Self::Surface
+    }
+}
+
 /// What a [`LinkSource::Helix`] is given besides where it starts and ends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +245,14 @@ pub enum LinkSource {
     /// `side`: from a `SketchCurve`, the side of it that `at` was on when it was picked. The
     /// offset stays on that side when the curve moves past `at` (#37146). None, or kept for
     /// another point than `at`: the side `at` is on now, as in a design saved before `side` was.
+    /// `distance_expr`: the expression `distance` was typed as, when it names a parameter (#34047):
+    /// the document evaluates it into `distance` before the link is refreshed
+    /// (`Document::apply_text_values`), as a text's. It never says the side: 0 or less is refused.
+    /// `measure`: along the face (the default) or in a straight line.
+    /// `across_smooth_edges`: the offset runs on over the edges where the face meets another of its
+    /// body smoothly, and from an `Edge` along the edges continuing it tangentially (#34046). A link
+    /// saved without it came from a release that cut the offset at the face's edge, and keeps the
+    /// cut, so what is built on its curves goes on following (#35317).
     FaceOffset {
         body: String,
         at: Vec3,
@@ -236,6 +264,12 @@ pub enum LinkSource {
         flip: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side: Option<PickedSide>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance_expr: Option<String>,
+        #[serde(default, skip_serializing_if = "FaceOffsetMeasure::is_surface")]
+        measure: FaceOffsetMeasure,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        across_smooth_edges: bool,
     },
     /// The outline of a body spun about an axis (world line), laid into the sketch plane.
     Spun { body: String, origin: Vec3, dir: Vec3 },
@@ -349,7 +383,12 @@ impl LinkSource {
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
             LinkSource::Helix { body, .. } => of_body("helix", body),
-            LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
+            LinkSource::FaceOffset { body, distance, measure: FaceOffsetMeasure::Surface, .. } => {
+                of_body(&format!("offset curve {distance} mm along a face"), body)
+            }
+            LinkSource::FaceOffset { body, distance, measure: FaceOffsetMeasure::Straight, .. } => {
+                of_body(&format!("offset curve {distance} mm in a straight line on a face"), body)
+            }
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
         }
     }
@@ -1589,14 +1628,15 @@ impl Sketch {
         self.links.iter().find(|l| l.id == id)
     }
 
-    /// The expressions of the sketch's texts, of its points placed by parameters and of its
-    /// equation curves, each with what it sets (`Text height`, `Point X`, `Curve Y`…). An equation
+    /// The expressions of the sketch's texts, of its offset curves' distances, of its points
+    /// placed by parameters and of its equation curves, each with what it sets (`Text height`, `Point X`, `Curve Y`…). An equation
     /// curve's own variable (`t` or `x`) is among the names its formulas refer to.
     pub fn text_exprs(&self) -> Vec<(&'static str, &String)> {
         self.links
             .iter()
             .filter_map(|l| match &l.source {
                 LinkSource::Text { exprs, .. } => Some(exprs.list()),
+                LinkSource::FaceOffset { distance_expr: Some(e), .. } => Some(vec![("Offset curve distance", e)]),
                 _ => None,
             })
             .flatten()
@@ -1638,6 +1678,7 @@ impl Sketch {
             .iter_mut()
             .filter_map(|l| match &mut l.source {
                 LinkSource::Text { exprs, .. } => Some(exprs.list_mut()),
+                LinkSource::FaceOffset { distance_expr: Some(e), .. } => Some(vec![e]),
                 _ => None,
             })
             .flatten()
@@ -3450,6 +3491,7 @@ impl Sketch {
         for w in &mut self.wires {
             if w.link.as_deref() == Some(id) {
                 w.link = None;
+                w.source = crate::WireSource::default();
                 if w.pts.len() == 1 && w.fit.is_empty() {
                     w.fit = w.pts.clone();
                 }

@@ -825,6 +825,26 @@ pub fn linear_face_surface_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option
     surface_box(k, surface, &fp2::uv_domain(b, f)?, fp2::tolerance(b, f)?).map(Some)
 }
 
+/// Not upstream: [`linear_face_surface_box`] of a face whose surface has a knot between the ends of
+/// a linear direction, the one that can bulge past its edges; `None` for any other face, whose
+/// vertices and edges hold it. Where the knots can't be read the face is taken for one that bulges.
+///
+/// # Errors
+///
+/// Those of [`linear_face_surface_box`]; a cancellation.
+pub fn bulging_linear_face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "face without surface"))?;
+    for way in [SurfParamType::U, SurfParamType::V] {
+        if surface.degree_with_nurb(k, way)? == 1
+            && probe(surface.knots_with_nurb(k, way, None))?.is_none_or(|(at, _)| at.len() > 2)
+        {
+            return linear_face_surface_box(k, b, f);
+        }
+    }
+    Ok(None)
+}
+
 /// (not upstream) The value of a step of a proof that is only ever a saving (a box that rules a
 /// pair out): `Some` on success, `None` on any failure but a cancellation, which gives up the
 /// proof rather than the operation ([`proved_bounding_box`], `boolean::apart`).
@@ -2160,13 +2180,17 @@ mod tests {
             "the ray box holds the bulge at z = 1: {ray:?}"
         );
         let bulge = [0.5, 0.5, 1.0];
-        assert!(
-            bulge
-                .iter()
-                .enumerate()
-                .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
-            "{ray:?}"
-        );
+        // and so does the face's reach box, which rules faces out of a nearest search
+        let reach = crate::query::api_queries::face_reach_box(&k, &b, face).unwrap();
+        for held in [&ray, &reach] {
+            assert!(
+                bulge
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &c)| held.min_at(i) <= c && c <= held.max_at(i)),
+                "{held:?}"
+            );
+        }
         // #34228 review: the same face in the mirror check, with a reach of 0.05. The top of the
         // bulge (0.5, 0.5, 1) is on the face, outside its loose box: not proved off. So is
         // (0.5, 0.5, 1.8), which the control net's box (z to 2) holds and the face does not

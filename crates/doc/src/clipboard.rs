@@ -912,6 +912,14 @@ impl crate::Feature {
                             *n = remap_frozen_faces(n, ids, bodies, faces).unwrap_or_default();
                         }
                     }
+                    // What an offset curve comes from is on the body the link reads, as its names are. A
+                    // name with no copy stays as it is: empty, it would say the curve comes from the
+                    // picked source itself.
+                    for wire in sketch.wires.iter_mut().filter(|w| w.link.as_ref() == Some(&link.id) && !w.source.piece.is_empty()) {
+                        if let Ok(n) = remap_frozen_faces(&wire.source.piece, ids, bodies, faces) {
+                            wire.source.piece = n;
+                        }
+                    }
                 }
             }
             K::FrameEndCap { ends, .. } => {
@@ -1403,6 +1411,52 @@ mod clone_tests {
         for (faces, name) in [(faces, "F4:side"), (faces.on("Other"), "F4:side"), (faces.on("Tool"), "F4:top")] {
             assert!(on(faces, name).is_err(), "{name}");
         }
+    }
+    /// What an offset curve comes from is mapped by the body its link reads, as the link's own names are:
+    /// a cut's pocket wall and the kept tool's face share the name `F4:side` (#35519), so the faces of
+    /// all bodies together have no copy of it. A name with no copy (`F4:top` on the tool) and the empty
+    /// one, of the picked source itself, stay as they are.
+    #[test]
+    fn what_an_offset_curve_comes_from_is_mapped_on_the_body_it_is_on() {
+        use cad_values::Vec3;
+        use serde_json::json;
+        use solidcraft_sketch::{Link, LinkSource, Sketch};
+        let plate = FaceMap::from([("F4:side".into(), Some("F8:face:1".into()))]);
+        let tool = FaceMap::from([("F4:side".into(), Some("F9:face:3".into())), ("F4:top".into(), None)]);
+        let shared = FaceMap::from([("F4:side".into(), None), ("F4:top".into(), None)]);
+        let by_body = BTreeMap::from([("Plate", &plate), ("Tool", &tool)]);
+        let mut sketch = Sketch::default();
+        for (link, body) in [("j1", "Plate"), ("j2", "Tool")] {
+            let source = LinkSource::FaceOffset {
+                body: body.into(),
+                at: Vec3::ZERO,
+                from: Box::new(LinkSource::Edge { body: body.into(), at: Vec3::ZERO }),
+                distance: 2.0,
+                tolerance: None,
+                flip: false,
+                side: None,
+                distance_expr: None,
+                measure: Default::default(),
+                across_smooth_edges: true,
+            };
+            let read = json!({"id": link, "source": source});
+            sketch.links.push(serde_json::from_value::<Link>(read).unwrap());
+        }
+        for (link, piece) in [("j1", "F4:side"), ("j2", "F4:side"), ("j2", "F4:top"), ("j1", "")] {
+            let id = sketch.add_drawn_wire(&[Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0)]).unwrap();
+            let wire = sketch.wires.iter_mut().find(|w| w.id == id).unwrap();
+            wire.link = Some(link.into());
+            wire.source.piece = piece.into();
+        }
+        let mut doc = crate::Document::new("offset");
+        let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let mut copy = doc.feature(id).unwrap().clone();
+        let none = BTreeMap::new();
+        copy.remap_clone_with_frozen(&BTreeMap::new(), &none, &none, &none, None, &BTreeMap::new(), FrozenFaces::of_bodies(&shared, &by_body))
+            .unwrap();
+        let FeatureKind::Sketch { sketch, .. } = &copy.kind else { panic!("expected a sketch") };
+        let pieces: Vec<&str> = sketch.wires.iter().map(|w| w.source.piece.as_str()).collect();
+        assert_eq!(pieces, ["F8:face:1", "F9:face:3", "F4:top", ""]);
     }
     #[test]
     fn parameter_remap_is_simultaneous_and_token_scoped() {

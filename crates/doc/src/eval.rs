@@ -42254,7 +42254,12 @@ fn eval_sketch(
     let stored = sk.driving_values();
     let mut report = {
         let _sp = solidcraft_profile::span("sketch", "solve");
-        doc.solve_sketch(vals, &mut sk, &stored, Some(sketch))?
+        // A 3D constraint on a curve its link no longer gives fails the sketch, naming only the
+        // constraint: what the links said tells why, and which 3D blends were made on that curve.
+        doc.solve_sketch(vals, &mut sk, &stored, Some(sketch)).map_err(|e| match e {
+            DocError::Invalid(why) if !warns.is_empty() => DocError::Invalid(format!("{why}; {}", warns.join("; "))),
+            e => e,
+        })?
     };
     doc.discount_traces(f.id, &sk, &mut report);
     if !report.keeps_orientation() {

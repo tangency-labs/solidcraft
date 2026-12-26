@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
+use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Reread, Sketch, SurfaceDirection};
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
@@ -1095,6 +1095,9 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     // A text's outlines are rebuilt from its numbers: the ones its expressions give come first
     // (an expression that cannot be evaluated leaves the text as it was).
     let _ = doc.apply_text_values(&vals, sk);
+    // An offset curve whose distance expression no longer gives a distance keeps its last one: the
+    // sketch's evaluation fails on it, and while it is edited the refresh says so (#34047).
+    let offset_distance = doc.apply_offset_distances(&vals, sk).err();
     let raw = s.model.state_before(id);
     let attachment = attachment(&doc, id);
     let named = sk.linked_bodies();
@@ -1121,7 +1124,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     }
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
-    let warnings = match refreshed {
+    let mut warnings = match refreshed {
         Ok(warnings) => warnings,
         Err(e) => {
             if let solidcraft_doc::DocError::LostProjections { links, .. } = &e {
@@ -1139,6 +1142,9 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
         if follows {
             *sk = solved;
         }
+    }
+    if let Some(e) = offset_distance {
+        warnings.insert(0, e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string());
     }
     warnings
 }
@@ -1357,6 +1363,7 @@ fn add_link_unless_present(
             }
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
+        sk.set_link_wire_sources(&link, &r.wire_sources)?;
         sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
         sk.set_link_wire_curves(&link, &r.exact)?;
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
@@ -1429,6 +1436,7 @@ fn add_link_unless_present(
     let cut_at_edge = r.cut_at_edge;
     let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
+    sk.set_link_wire_sources(&link, &r.wire_sources)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
     sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
@@ -1824,7 +1832,7 @@ pub(super) fn one_link_noting_cut(s: &mut Session, cmd: &str, kind: LinkKind, sr
 /// A source sketch the link already read is read where it was captured, as the link's refresh
 /// reads it: an edit of the distance alone must not re-pin it to where its component stands now,
 /// nor resolve it there. The 3D curves the change no longer makes go with their 3D constraints,
-/// as deleting them would.
+/// as deleting them would, and are said last.
 pub(super) fn relink<T>(
     s: &mut Session,
     cmd: &str,
@@ -1832,9 +1840,14 @@ pub(super) fn relink<T>(
     mut src: LinkSource,
     is_kind: impl Fn(&LinkSource) -> bool,
     check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource, &mut LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
-) -> Result<(LinkMade, T)> {
+) -> Result<(LinkMade, T, Option<String>)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     sketch_store::update(s, id, |s, doc, sk| {
+        // As stored: a curve the model has lost since goes with the refresh, and is said and lets its
+        // constraints go as one that goes with the change.
+        let wire_ids = |sk: &Sketch| sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect::<Vec<_>>();
+        let stored: Vec<solidcraft_sketch::Wire> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).cloned()).collect();
+        let before: Vec<String> = stored.iter().map(|w| w.id.clone()).collect();
         refresh(s, doc, id, sk);
         let old = match sk.link(link) {
             Some(l) if is_kind(&l.source) => l.clone(),
@@ -1869,23 +1882,87 @@ pub(super) fn relink<T>(
         if !r.geom.is_empty() {
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
-        let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+        // Another pick on the same faces makes some of the same curves, which keep their ids: they
+        // are found by what the link read until now, in the same model. A frozen link's curves are
+        // from an earlier one, so what it reads now is first told against them.
+        let offset = matches!(r.source, LinkSource::FaceOffset { .. });
+        let picks = offset && !solidcraft_doc::project::same_offset_pick(&old.source, &src);
+        let checked_again = picks || (offset && old.frozen);
+        let was = if checked_again { reading_before(s, &doc, captured, id, &old, (&vals, &plane, frame.as_ref()))? } else { None };
+        // how what was read gives the curves the link has: a lost link's last curves are not what its
+        // source gives
+        let how = match &was {
+            Some(was) if !old.lost => sk.reread_link_wires(link, &was.wires, &was.wire_sources, &was.wire_pieces)?,
+            _ => Reread::Nowhere,
+        };
+        let known = how != Reread::Nowhere;
+        let read = wire_ids(sk);
+        // A place along one drawn curve says nothing of one along another.
+        let mut now = r.wire_pieces.clone();
+        if solidcraft_doc::project::offset_drawn_curve(&old.source) != solidcraft_doc::project::offset_drawn_curve(&r.source) {
+            now.iter_mut().flat_map(|pieces| pieces.values_mut()).for_each(Vec::clear);
+        }
+        match &was {
+            _ if !checked_again => sk.set_link_wires_from(link, &r.wires, &r.wire_sources, &r.wire_pieces)?,
+            Some(was) if known && picks && solidcraft_doc::project::offset_repicked(Some(was), &r) => {
+                sk.set_link_wires_repicked(link, &r.wires, &r.wire_sources, &was.wire_pieces, &now, how)?;
+            }
+            Some(_) if known => sk.set_link_wires_from(link, &r.wires, &r.wire_sources, &r.wire_pieces)?,
+            _ => sk.set_link_wires_unread(link, &r.wires, &r.wire_sources, &now, old.lost || was.is_none())?,
+        }
+        // What the link gave just before this change can lack a curve that is there again now.
+        if offset && solidcraft_doc::project::offset_drawn_curve(&old.source) == solidcraft_doc::project::offset_drawn_curve(&r.source) {
+            // the stored curves of the pick name no piece: it is this pick's, or the one the old pick
+            // was found to be
+            let pick = if picks { was.as_ref().filter(|_| how == Reread::There).map(|was| &was.picked_piece) } else { Some(&r.picked_piece) };
+            let piece = |w: &solidcraft_sketch::Wire| {
+                let name = if w.source.piece.is_empty() { pick } else { Some(&w.source.piece) };
+                name.map(|name| (name.clone(), w.source.spans.clone())).into_iter().collect()
+            };
+            let of: Vec<solidcraft_sketch::WirePieces> = stored.iter().map(piece).collect();
+            sk.regain_link_wires(link, &stored, &of, &r.wire_pieces, &read);
+        }
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.sketch_placements = sketch_placements;
         }
         sk.set_link_lost(link, false);
-        sk.set_link_wires(link, &r.wires)?;
         sk.set_link_wire_curves(link, &r.exact)?;
-        let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+        let wires = wire_ids(sk);
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
-        // constraints on the pieces that went would name curves the sketch no longer has.
-        for gone in before.iter().filter(|w| !wires.contains(w)) {
-            sk.drop_wire_constraints_on(gone);
+        // constraints and the blends on the pieces that went would name curves the sketch no longer
+        // has.
+        let gone = solidcraft_doc::project::curves_gone(sk, &what, &before, &wires);
+        let went: Vec<String> = before.into_iter().filter(|w| !wires.contains(w)).collect();
+        for w in &went {
+            sk.drop_wire_constraints_on(w);
         }
+        sk.release_blends_on(&went);
         let (curves, points) = link_parts(sk, link);
-        Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked))
+        Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked, gone))
     })
+}
+
+/// The link `old` of sketch `id` read in the model as it is now, or none where it no longer reads. A
+/// stop is passed on.
+fn reading_before(
+    s: &Session,
+    doc: &Document,
+    captured: &Document,
+    id: u64,
+    old: &solidcraft_sketch::Link,
+    (vals, plane, frame): (&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>, &Plane, Option<&(u64, solidcraft_doc::Mat)>),
+) -> Result<Option<solidcraft_doc::project::Resolved>> {
+    let before = s.model.state_before(id);
+    let read = state_for_sketch(s, doc, id, &before, &old.source.bodies()).and_then(|st| {
+        let st = solidcraft_doc::project::state_for_link(captured, &st, old, frame)?;
+        resolve_at(doc, vals, &st, plane, old.kind, &old.source, frame)
+    });
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => Err(e.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether `e`, a Project to Surface link's refusal, says the curve misses the face: the

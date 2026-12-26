@@ -22,6 +22,7 @@ pub mod check;
 pub mod collapse;
 pub mod constraint;
 pub mod curve;
+pub mod face_part;
 pub mod folded;
 pub mod form;
 pub mod form_guide_curves;

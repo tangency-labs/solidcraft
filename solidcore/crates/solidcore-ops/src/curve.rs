@@ -3320,8 +3320,9 @@ pub fn offset_planar(
 /// A curve offset along a surface ([`offset_on_surface`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SurfaceOffset {
-    /// The offset: a cubic spline on the curve's own parameters, through the ends of the
-    /// geodesics shot from the curve.
+    /// The offset: a cubic spline through the ends of the geodesics shot from the curve, on the
+    /// parameters of the kernel's form of it: the record's own, but on a circle or an ellipse,
+    /// where [`offset_source_parameter`] gives the record's.
     pub curve: Curve,
     /// The largest distance found, at the middle of each span, between the offset and the end
     /// of the geodesic shot from the curve there: measured, not proved.
@@ -3355,8 +3356,30 @@ pub fn offset_on_surface(
     offset_on_surface_over(curve, range, sheet, distance, side, tolerance)
 }
 
+/// How an offset along a surface measures its distance (#34047).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OffsetMeasure {
+    /// Along the surface: each point the end of the geodesic of that length leaving the curve
+    /// square to it.
+    #[default]
+    Surface,
+    /// In a straight line: each point that far from the curve in 3D, on the surface (where the
+    /// tube of that radius about the curve meets it).
+    Straight,
+}
+
+impl OffsetMeasure {
+    pub(crate) fn kernel(self) -> solidcore::curve::geodesic_offset::Measure {
+        match self {
+            OffsetMeasure::Surface => solidcore::curve::geodesic_offset::Measure::Surface,
+            OffsetMeasure::Straight => solidcore::curve::geodesic_offset::Measure::Straight,
+        }
+    }
+}
+
 /// [`offset_on_surface`] of `curve` over `range` of its record parameter only (a part of it: an
-/// edge's interval on its curve). The offset's own parameter runs over the same range.
+/// edge's interval on its curve). The offset's own parameter runs over the same range, but on a
+/// circle or an ellipse ([`offset_source_parameter`]).
 ///
 /// # Errors
 /// As [`offset_on_surface`]; [`Error::Argument`] also for a range that is not an edge interval
@@ -3371,7 +3394,33 @@ pub fn offset_on_surface_over(
     side: OffsetSide,
     tolerance: f64,
 ) -> Result<SurfaceOffset> {
-    use solidcore::curve::geodesic_offset::{geodesic_offset, Side};
+    offset_on_surface_measured_over(
+        curve,
+        range,
+        sheet,
+        distance,
+        side,
+        tolerance,
+        OffsetMeasure::Surface,
+    )
+}
+
+/// [`offset_on_surface_over`] with the distance measured as `measure` says (the kernel's
+/// [`solidcore::curve::geodesic_offset::geodesic_offset_measured`]).
+///
+/// # Errors
+/// As [`offset_on_surface_over`]; for [`OffsetMeasure::Straight`] also the kernel's refusal of a
+/// station with no point of the surface that far in a straight line.
+pub fn offset_on_surface_measured_over(
+    curve: &Curve,
+    range: [f64; 2],
+    sheet: &solidcore_record::brep::Brep,
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    measure: OffsetMeasure,
+) -> Result<SurfaceOffset> {
+    use solidcore::curve::geodesic_offset::{geodesic_offset_measured, Side};
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
         return Err(Error::Argument);
@@ -3403,7 +3452,7 @@ pub fn offset_on_surface_over(
             Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
             Err(e) => return Err(e),
         };
-        let offset = match geodesic_offset(
+        let offset = match geodesic_offset_measured(
             k,
             surface,
             &face.uv_domain,
@@ -3412,6 +3461,7 @@ pub fn offset_on_surface_over(
             distance,
             side,
             tolerance,
+            measure.kernel(),
         ) {
             Ok(o) => o,
             // an overrun reads as the kernel's refusal it always was
@@ -3438,13 +3488,47 @@ pub fn offset_on_surface_over(
     })?
 }
 
-/// The ends of [`offset_on_surface_over`]'s offset over `range`, each the end of its own geodesic,
-/// settled to a tenth of `tolerance`, with no curve fitted between them: whether the geodesics
-/// there stay on the surface, however short the range is. (The offset of a very short range has
-/// its stations nearer each other than they are settled, and can read as folding over itself.)
+/// The parameter on `curve`, the record's own, of the point the offset of its part `range` was made
+/// from at the offset's parameter `t` ([`offset_on_surface_over`],
+/// [`crate::tangent::across::offset_across_faces`]). An offset has the parameters of the kernel's
+/// form of its curve ([`from_parameters`]): the record's own but on a circle or an ellipse, whose
+/// form is a rational quadratic over its degrees, neither the record's angle nor in proportion to
+/// it ([`solidcore::curve::from_parameters::record_parameter`]). At an end of the offset the answer
+/// may lie a rounding past that end of `range`.
 ///
 /// # Errors
-/// As [`offset_on_surface_over`]'s for one station.
+/// [`Error::Argument`] for a `t` not finite, a curve the record or the kernel's constructors refuse,
+/// a traced intersection curve, or a range that is not an edge interval of the record
+/// ([`check_interval`]); the kernel's status otherwise.
+pub fn offset_source_parameter(curve: &Curve, range: [f64; 2], t: f64) -> Result<f64> {
+    if !t.is_finite()
+        || matches!(curve, Curve::SurfaceIntersection { .. })
+        || check_curve(curve, &mut Budget::input()).is_err()
+        || check_interval(&range, curve.natural()).is_err()
+    {
+        return Err(Error::Argument);
+    }
+    let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
+    run("curve::offset_source_parameter", |k| {
+        let made = match from_parameters(k, &record, range) {
+            Ok(made) => made,
+            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+            Err(e) => return Err(e),
+        };
+        let at = made.curve.evaluate_point(k, t)?;
+        Ok(Ok(record_parameter(&record, range, t, at)))
+    })?
+}
+
+/// The ends of [`offset_on_surface_measured_over`]'s offset over `range`, each found by its own
+/// geodesic, settled to a tenth of `tolerance`, with no curve fitted between them: whether the
+/// offset there stays on the surface, however short the range is. Measured straight, a point lies
+/// farther along the surface than `distance`, so it may be off it where the end of a geodesic that
+/// long is not. (The offset of a very short range has its stations nearer each other than they are
+/// settled, and can read as folding over itself.)
+///
+/// # Errors
+/// As [`offset_on_surface_measured_over`]'s for one station.
 pub fn offset_ends_on_surface_over(
     curve: &Curve,
     range: [f64; 2],
@@ -3452,8 +3536,9 @@ pub fn offset_ends_on_surface_over(
     distance: f64,
     side: OffsetSide,
     tolerance: f64,
+    measure: OffsetMeasure,
 ) -> Result<[[f64; 3]; 2]> {
-    use solidcore::curve::geodesic_offset::{geodesic_end, Side};
+    use solidcore::curve::geodesic_offset::{geodesic_end_measured, Side};
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
         return Err(Error::Argument);
@@ -3488,7 +3573,7 @@ pub fn offset_ends_on_surface_over(
             .iter_mut()
             .zip([made.interval.min(), made.interval.max()])
         {
-            match geodesic_end(
+            match geodesic_end_measured(
                 k,
                 surface,
                 &face.uv_domain,
@@ -3497,6 +3582,7 @@ pub fn offset_ends_on_surface_over(
                 distance,
                 side,
                 tolerance,
+                measure.kernel(),
             ) {
                 Ok((p, _)) => *end = [p.x, p.y, p.z],
                 Err(e) => return Ok(Err(crate::error::status(e.into_solid_error()))),

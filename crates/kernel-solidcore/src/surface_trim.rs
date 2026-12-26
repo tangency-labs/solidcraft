@@ -772,18 +772,7 @@ fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, ext
 /// coplanar stitched patches), by the exact surfaces: the same analytic surface within a
 /// millionth of its size inside its box, or the same exact surface definition.
 fn on_one_surface(x: &Body) -> bool {
-    let tol = touch_of(x);
-    let region = x.outline_bounds();
-    let first = (crate::face_surface_kind(x, 0), x.face_exact(0));
-    (1..x.face_count()).all(|k| match (&first, crate::face_surface_kind(x, k)) {
-        // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as it was
-        // before it was read as a torus.
-        ((crate::FaceSurfaceKind::Analytic(s0), _), crate::FaceSurfaceKind::Analytic(sk)) if !s0.is_lemon() && !sk.is_lemon() => {
-            crate::same_surface(s0, &sk, tol, &region)
-        }
-        ((_, Some(e0)), _) => x.face_exact(k).is_some_and(|ek| crate::same_exact_surface(e0, &ek, tol)),
-        _ => false,
-    })
+    (1..x.face_count()).all(crate::surface_kind::on_surface_of(x, 0, touch_of(x), x.outline_bounds()))
 }
 
 /// How a surface of a mutual trim meets the other when either has several faces ([`meet`]).

@@ -290,6 +290,22 @@ impl Sketch {
         }
     }
 
+    /// The blends made on a curve of `curves`, by id ([`Wire::blend`]).
+    pub fn blends_on(&self, curves: &[String]) -> Vec<String> {
+        let on = |link: &WireBlend| curves.contains(&link.a) || curves.contains(&link.b);
+        self.wires.iter().filter(|w| w.blend.as_ref().is_some_and(|link| link.wire == w.id && on(link))).map(|w| w.id.clone()).collect()
+    }
+
+    /// Stop the blends made on a curve of `curves`, which is gone, from following: each stays where
+    /// it is.
+    pub fn release_blends_on(&mut self, curves: &[String]) {
+        for w in &mut self.wires {
+            if w.blend.as_ref().is_some_and(|link| curves.contains(&link.a) || curves.contains(&link.b)) {
+                w.blend = None;
+            }
+        }
+    }
+
     /// The blends that follow end `end` of curve `from` follow the same end of curve `to` from
     /// now on: `from` was cut and that end is `to`'s now.
     pub(crate) fn move_blend_ends(&mut self, from: &str, end: WireEnd, to: &str) {

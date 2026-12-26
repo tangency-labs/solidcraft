@@ -385,6 +385,7 @@ fn has_legacy_names(doc: &Document) -> bool {
             FeatureKind::Import { .. } => return false,
             FeatureKind::Sketch { plane, sketch } => {
                 if sketch.links.iter().any(|link| link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).any(marked))
+                    || sketch.wires.iter().any(|wire| marked(&wire.source.piece))
                     || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
                 {
                     return true;

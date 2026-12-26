@@ -11878,12 +11878,37 @@ impl Document {
         Ok(())
     }
 
+    /// Give each offset curve of a sketch typed with its distance as an expression the distance it
+    /// comes to (in place, #34047). One that cannot be evaluated, or comes to 0 or less, keeps the
+    /// distance it had; the first such is the error, after every other has its distance.
+    pub fn apply_offset_distances(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
+        let mut offset_error = None;
+        for link in &mut sk.links {
+            let solidcraft_sketch::LinkSource::FaceOffset { distance, distance_expr: Some(e), .. } = &mut link.source else { continue };
+            match crate::eval::val(vals, e, Kind::Length) {
+                Ok(v) if v.is_finite() && v > 0.0 => *distance = v,
+                Ok(v) => {
+                    let why = format!("offset curve distance: `{e}` comes to {v} mm; it must be more than 0");
+                    offset_error.get_or_insert(DocError::Invalid(why));
+                }
+                Err(error) => {
+                    offset_error.get_or_insert(DocError::Expr(format!("offset curve distance: {error}")));
+                }
+            }
+        }
+        offset_error.map_or(Ok(()), Err)
+    }
+
     /// Evaluate the numbers, words and font families of sketch texts before the link refresh
-    /// rebuilds their outlines. Literal values stay as typed.
+    /// rebuilds their outlines. Literal values stay as typed. An offset curve's distance typed as
+    /// an expression (#34047) is evaluated here too, before its link is resolved from it.
     pub fn apply_text_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use crate::eval::val;
         let grouped: std::collections::HashSet<String> =
             sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.texts.iter().map(|t| t.link.clone())).collect();
+        // An offset distance that cannot be evaluated fails the sketch, after the other links
+        // have their values (a caller that goes on without it still rebuilds the texts).
+        let offset_error = self.apply_offset_distances(vals, sk).err();
         // The sketch editor uses the valid results even when model evaluation reports an error.
         let mut font_error = None;
         for link in &mut sk.links {
@@ -11947,7 +11972,8 @@ impl Document {
                 *font = Some(family);
             }
         }
-        font_error.map_or(Ok(()), Err)
+        // One error is said: a text's font before an offset's distance.
+        font_error.or(offset_error).map_or(Ok(()), Err)
     }
 
     /// Apply parameter values to a sketch's dimensions and solve it. `stored` are the values

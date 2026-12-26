@@ -12,7 +12,9 @@
 )]
 
 use solidcore::math::det;
-use solidcore_ops::curve::{circle, offset_on_surface, offset_on_surface_over, OffsetSide};
+use solidcore_ops::curve::{
+    circle, offset_on_surface, offset_on_surface_over, offset_source_parameter, OffsetSide,
+};
 use solidcore_ops::sweep::{loft, Curve as Sweep};
 use solidcore_ops::Error;
 use solidcore_record::brep::{Brep, Curve, Natural};
@@ -112,6 +114,57 @@ fn a_line_on_a_flat_sheet_offsets_to_the_parallel_line() {
                 "{p:?}"
             );
         }
+    }
+}
+
+/// An offset has its curve's own parameters but on a circle, where it has those of the kernel's
+/// form, its degrees: the quarter circle R5 about (10, 1) offset 2 out runs from 0 to 90. The form
+/// is the rational quadratic of weight √½, whose point a quarter of the way is not at 22.5° but in
+/// the direction (9 + 3√2, 1 + 3√2), at atan(0.395893) = 0.376959. There, and all along, the
+/// parameter of the circle an offset's is of is the angle of the offset's own point.
+#[test]
+fn the_parameter_an_offset_of_a_circle_comes_from_is_its_angle() {
+    let arc = Curve::Circle {
+        frame: solidcore_record::brep::Frame {
+            origin: [10.0, 1.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: 5.0,
+    };
+    let range = [0.0, std::f64::consts::FRAC_PI_2];
+    let o = [OffsetSide::Left, OffsetSide::Right]
+        .into_iter()
+        .filter_map(|side| offset_on_surface_over(&arc, range, &flat(), 2.0, side, 1e-6).ok())
+        .find(|o| points_of(&o.curve, 1)[0][0] > 16.0)
+        .unwrap();
+    let Curve::Spline { knots, .. } = &o.curve else {
+        panic!("{o:?}")
+    };
+    assert_eq!((knots.first(), knots.last()), (Some(&0.0), Some(&90.0)));
+    let of = |t: f64| offset_source_parameter(&arc, range, t).unwrap();
+    assert!((of(22.5) - 0.376959).abs() < 1e-6, "{}", of(22.5));
+    let offset = solidcore_ops::eval_curve::ExactCurve::read(&o.curve).unwrap();
+    for k in 0..=16 {
+        let t = 90.0 * f64::from(k) / 16.0;
+        let p = offset.point(t).unwrap();
+        let angle = det::atan2(p.y - 1.0, p.x - 10.0);
+        assert!((of(t) - angle).abs() < 1e-6, "{t}: {} {angle}", of(t));
+    }
+    // a line's, a polyline's: its own
+    let line = Curve::Line {
+        start: [2.0, 5.0, 0.0],
+        end: [18.0, 5.0, 0.0],
+    };
+    assert_eq!(
+        offset_source_parameter(&line, [0.0, 1.0], 0.375).unwrap(),
+        0.375
+    );
+    for (range, t) in [([0.0, 7.0], 1.0), (range, f64::NAN)] {
+        assert_eq!(
+            offset_source_parameter(&arc, range, t).err(),
+            Some(Error::Argument)
+        );
     }
 }
 

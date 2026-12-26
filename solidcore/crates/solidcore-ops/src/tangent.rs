@@ -29,6 +29,11 @@
 //! An edge whose smoothness the kernel leaves undecided (a blend's net within its margin of
 //! the angle, [`solidcore::query::tangent_edge::Tangency::Undecided`]) joins nothing and is
 //! named in the answer.
+//!
+//! [`across`]: a curve on a face offset along the surface on across smooth edges onto the faces
+//! joined to it, and the tangent chain of edges bounding those faces that the offset runs from.
+
+pub mod across;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -529,43 +534,10 @@ pub fn tangent_face_chain_ordered(
                 _ => return Ok(Err(Error::Argument)),
             }
         }
-        let index: BTreeMap<EdgeId, usize> =
-            edge_list.iter().enumerate().map(|(i, &e)| (e, i)).collect();
         let mut smooth = Smooth {
             known: BTreeMap::new(),
         };
-        let mut undecided: Vec<EdgeId> = Vec::new();
-        let mut next = 0;
-        while let Some(&f) = chain.get(next) {
-            next += 1;
-            // the face's edges, in record order
-            let mut around = face::p4::edges(b, f, None, false, None)?;
-            around.sort_by_key(|e| index.get(e).copied().unwrap_or(usize::MAX));
-            around.dedup();
-            for e in around {
-                let across = solidcore::query::edge::edge_faces(b, e)?;
-                if across.iter().all(|g| chain.contains(g)) {
-                    // every face across it has joined already (a one-face edge's only face
-                    // too): smooth or not it adds none, and deciding it is the walk's cost
-                    continue;
-                }
-                match smooth.of(k, b, e, angle)? {
-                    Some(Tangency::Tangent) => {}
-                    Some(Tangency::Undecided { .. }) => {
-                        if !undecided.contains(&e) {
-                            undecided.push(e);
-                        }
-                        continue;
-                    }
-                    None | Some(Tangency::NotTangent) => continue,
-                }
-                for g in across {
-                    if !chain.contains(&g) {
-                        chain.push(g);
-                    }
-                }
-            }
-        }
+        let undecided = face_walk(k, b, &mut chain, &edge_list, &mut smooth, angle)?;
         let members: Option<Vec<usize>> = chain.iter().map(|&f| index_of(&face_list, f)).collect();
         let undecided: Option<Vec<usize>> =
             undecided.iter().map(|&e| index_of(&edge_list, e)).collect();
@@ -574,6 +546,56 @@ pub fn tangent_face_chain_ordered(
             _ => Err(Error::Exception),
         })
     })?
+}
+
+/// Adds to `chain` every face joined to one of its faces across a smooth edge (`smooth`, at
+/// `angle`), and so on, in the order they join; each face's edges read in record order
+/// (`edge_list`). Answers the edges whose smoothness the kernel left undecided: they joined
+/// nothing. The walk of [`tangent_face_chain_ordered`], and of the smooth region an offset curve
+/// runs on across ([`across`]).
+fn face_walk(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &mut Vec<FaceId>,
+    edge_list: &[EdgeId],
+    smooth: &mut Smooth,
+    angle: f64,
+) -> solidcore::Result<Vec<EdgeId>> {
+    let index: BTreeMap<EdgeId, usize> =
+        edge_list.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+    let mut undecided: Vec<EdgeId> = Vec::new();
+    let mut next = 0;
+    while let Some(&f) = chain.get(next) {
+        next += 1;
+        // the face's edges, in record order
+        let mut around = face::p4::edges(b, f, None, false, None)?;
+        around.sort_by_key(|e| index.get(e).copied().unwrap_or(usize::MAX));
+        around.dedup();
+        for e in around {
+            let across = solidcore::query::edge::edge_faces(b, e)?;
+            if across.iter().all(|g| chain.contains(g)) {
+                // every face across it has joined already (a one-face edge's only face
+                // too): smooth or not it adds none, and deciding it is the walk's cost
+                continue;
+            }
+            match smooth.of(k, b, e, angle)? {
+                Some(Tangency::Tangent) => {}
+                Some(Tangency::Undecided { .. }) => {
+                    if !undecided.contains(&e) {
+                        undecided.push(e);
+                    }
+                    continue;
+                }
+                None | Some(Tangency::NotTangent) => continue,
+            }
+            for g in across {
+                if !chain.contains(&g) {
+                    chain.push(g);
+                }
+            }
+        }
+    }
+    Ok(undecided)
 }
 
 #[cfg(test)]
