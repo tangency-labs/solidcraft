@@ -187,6 +187,10 @@ pub enum PlaneRef {
         /// sketch stays where it was saved.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         old_frame: bool,
+        /// Of the two planes that halve the angles between planes that meet, the one that halves
+        /// the larger angle, square to the usual one (#36621).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        other_bisector: bool,
     },
     /// Through two straight edges (lines) that lie in one plane.
     TwoEdges { a: Box<GeoRef>, b: Box<GeoRef> },
