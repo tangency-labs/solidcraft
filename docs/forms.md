@@ -511,6 +511,108 @@ box with one face a side, a single corner moved by d already has an eighth of
 d in that pattern, so Interpolate without a selection is refused there: select
 the points to move, or add an edge loop.
 
+**Edit by Curve** in the same section shapes a chain of cage edges with a
+curve: a sheer line, the outline of a canopy, a ring around a fuselage. Select
+edges that join end to end without branching, an open run or a closed ring (a
+double click on an edge selects its loop), and open **Edit by Curve…**. A
+smooth curve appears through the chain with a few handles on it: 5 on an open
+chain and 6 on a closed one, or one on each point where the chain has fewer.
+Drag a handle in the view. It moves in the plane that faces the view through
+the place it started from, so turn the view to choose the direction. The curve
+follows, the preview moves each point of the chain by as much as the curve
+moves at that point's place along it, and Apply is one Undo step. Nothing
+moves before a handle is dragged: opening the tool and applying it leaves the
+Form as it is. **Handles** takes 2 to 16 on an open chain and 3 to 16 on a
+closed one, at most one for each point. Another count, **Move control points**
+or **Reset curve** starts again from the fitted curve.
+
+The curve passes through its handles. On an open chain it is the natural
+cubic spline, which has no curvature at its two ends and bends as little as a
+curve through the handles can (a straight line through 2 handles); on a
+closed chain it is the closed cubic spline. Each point of the chain has its
+place on the curve, which is its share of the chain's length along the
+straight edges between the points as they are when the tool opens. The
+handles start on points of the chain spread evenly by count, on an open chain
+the two ends among them and the others alike from both ends (a lone middle
+handle between two points takes the earlier one), and are placed so that the
+curve comes as close to all points of the chain as it can. With one handle on
+each point the curve passes through every point. With fewer it passes beside
+some of them, and each point keeps its offset from the curve: it moves by as
+much as the curve has moved at its place since the curve was fitted. A dragged
+handle takes its own point with it all the way, the points up to the next
+handles by less, and the points beyond those a little the other way, as a
+spline does. In a row of five evenly spaced points under four handles, lifting
+the second handle by 16 mm lifts the middle point by 11 mm. In a row of nine
+under five handles, lifting the middle handle by 56 mm lifts the points beside
+it by 34 mm and lowers the points in the two outer spans by 9 mm.
+
+**Put the points on the curve** (off when the tool opens) moves each point
+onto the curve at its place along it, and so evens the chain out, before any
+handle is dragged too. A straight chain keeps its line and its spacing. A row
+that zigzags between 0 and 1 mm under 2 handles becomes level at 0.4 mm, and
+16 points on a circle of radius 20 mm under 8 handles move by 0.012 mm at
+most. With one handle on each point the two ways are the same. Points that
+were put on a curve lie otherwise along the chain than before, and the handles
+are fitted anew each time the tool opens: putting the points on the curve once
+more fits another curve to them and can move them a little further. Where the
+handles are spread evenly along an evenly spaced chain (4 handles on a square
+ring of 8 points), for example, it is the same curve again, which moves
+nothing.
+
+Frozen points and the rim of a Form Surface stay where they are, the panel
+says how many, and a chain of nothing but such points is refused. So is a
+chain over the upper rim of a trim wall, which moves only as a whole. Soft
+selection takes no part. Freezing holds the control point: the surface through
+a frozen point still follows the points moved beside it, and the panel says
+so. In a row of five points of a flat sheet with the middle one frozen, lifting
+the surface point beside it by 3.2 mm lifts the surface at the frozen point by
+0.8 mm.
+
+With symmetry on, the mirror image of each moved point follows it, so a chain
+on one side of the plane shapes both sides, and a handle whose point lies on
+the plane stays on the plane. Points of the chain on the plane stay on it,
+also where the curve leaves it. A chain that is its own mirror image, a ring
+around a fuselage or a run across the plane, has handles that lie alike on
+both sides and are mirror images of each other: drag one and its mirror image
+goes with it, the curve stays its own mirror image, and the points follow it
+or go onto it exactly. For that the handles sit on mirrored points, on a ring
+at its points on the plane where the usual places do not mirror, and two edges
+of the chain that are mirror images of each other count with the same length,
+their mean, so that mirrored points have mirrored places along the curve also
+where they are mirror images only nearly. Where such a
+chain has no point on the plane it takes an even number of handles: the tool
+starts with 4 on an open one, and an odd count is refused in words. A chain
+that holds partners of its own points without being its own mirror image (a
+run across the plane that ends at different places on the two sides) is
+refused: select the edges of one side, and the other side follows. A Form with
+circular symmetry works alike. A ring around its axis takes the same handles
+in every sector, as many as there are sectors or a multiple (it starts with 4
+on four sectors, and a ring around more than 16 sectors is edited through the
+edges of one), and the turned copies of a dragged handle go with it. A script
+that gives mirrored handles places that are not mirror images gets them at
+their mean.
+
+With **Move control points** off, the section's setting when the tool opens,
+the curve carries the surface points of the chain and SolidCraft solves for
+the control points that put them there: 256 points at once at most, mirror
+images included, fewer at a high display level, and likewise for every edit of
+a refined Form. The refusal says how many points the chain has to move, and
+how many with their symmetry partners. The curve is drawn through the points
+it carries, so with control points it runs along the cage, not on the surface.
+
+Scripts use `form.prototype.edit_curve` with `edges`, `points`, `on_curve`
+(put the points on the curve; false when left out) and either `handles` (a
+count: the fitted curve) or `positions` (a place for each handle). The
+result's `edit_curve` lists the chain's `vertices` in order,
+`closed`, the `handles`, the `stations` (which point of the chain each handle
+started on), the drawn `curve` and the `held` points (the frozen and rim
+points that the curve does not move; of a frozen point the control point
+stays). The command changes
+nothing, and makes no Undo step, when no point would move by more than
+1e-9 mm. The places along the curve come from the chain as it is, so the tool
+opened again on an edited chain fits a new curve to the new shape; it does not
+bring the old handles back.
+
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a
 derived trim wall.
@@ -819,6 +921,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.interpolate` | Move Form points until the surface passes through where they are |
+| `form.prototype.edit_curve` | Move a chain of points with a curve through a few handles |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
 | `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |

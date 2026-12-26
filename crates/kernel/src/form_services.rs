@@ -1,7 +1,7 @@
 //! The Forms maths `solidcraft-feature-forms` computes with, as `solidcraft_kernel::form_services`:
-//! control cages ([`form_cage`]: primitives, extrusion, projection, smoothing, interpolation,
-//! a bridge's rings,
-//! offsets, cubic tensor fits, and Pull's landings in `form_cage::pull`), Catmull-Clark subdivision
+//! control cages ([`form_cage`]: primitives, extrusion, projection, smoothing, interpolation, the
+//! curve that carries a chain of points, a bridge's rings, offsets, cubic tensor fits, and Pull's
+//! landings in `form_cage::pull`), Catmull-Clark subdivision
 //! ([`form_subdivision`]: stencils, limits, display normals, trim walls), Match ([`form_match`]),
 //! the Form curve checks ([`form_curves`]) and the values of the proof that a Form keeps an offset
 //! from a body ([`form_clearance`]). A cage's symmetry and the cage of an extruded

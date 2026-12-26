@@ -1248,6 +1248,7 @@ fn oriented_triad(app: &SolveApp) -> Option<crate::gizmo::Triad> {
 pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
     app.session.forms_prototype.is_some()
         && (face_press::owns_pointer(app)
+            || tool_panel::owns_pointer(app, proj, pos)
             || surface::nearest(app, proj, pos).is_some()
             || oriented_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, pos)))
 }

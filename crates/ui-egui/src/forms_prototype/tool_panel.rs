@@ -3,6 +3,7 @@ use super::*;
 
 mod bridge_panel;
 mod circular_panel;
+mod curve_panel;
 mod face_points_panel;
 mod interpolate_panel;
 mod mirror_panel;
@@ -20,6 +21,7 @@ pub(super) enum Mode {
     AddFace,
     Bridge,
     Collapse,
+    EditCurve,
     EraseFill,
     Extrude,
     Fill,
@@ -43,6 +45,7 @@ impl Mode {
             Self::AddFace => "forms.prototype.add_face",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
+            Self::EditCurve => "forms.edit_curve.title",
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
@@ -101,6 +104,7 @@ pub(super) struct State {
     circular: Option<circular_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
+    curve: Option<curve_panel::Inputs>,
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
@@ -187,7 +191,8 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
+    {
         return Some("forms.prototype.surface_fixed_grid");
     }
     if form.matching.is_some() && mode == Some(Mode::Interpolate) {
@@ -280,8 +285,13 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
+    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
+        && surface::cap_selected(app)
+    {
         return Some("forms.fill.cap_rim_editing");
+    }
+    if mode == Mode::EditCurve && curve_panel::Inputs::new(form, &tool_selection(app, mode).0).is_none() {
+        return Some("forms.edit_curve.select_chain");
     }
     if mode == Mode::Fill
         && form.hierarchy.is_some()
@@ -501,6 +511,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
+        curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
@@ -593,6 +604,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Interpolate {
         return Ok(interpolate_panel::params(state));
+    }
+    if state.mode == Mode::EditCurve {
+        return curve_panel::params(app, state);
     }
     if state.mode == Mode::AddFace {
         return face_points_panel::params(state);
@@ -800,6 +814,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::Interpolate {
         interpolate_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::EditCurve {
+        curve_panel::show(app, ui, state);
     }
     if state.mode == Mode::AddFace {
         face_points_panel::show(app, ui, state);
@@ -1061,6 +1078,10 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let now = ui.input(|i| i.time);
     let request = params(app, state);
     update_request(state, request, now);
+    // A handle on its way with the pointer is no typing: its preview follows at once.
+    if curve_panel::dragging(state) {
+        state.deadline = now;
+    }
     if state.mode == Mode::AddFace {
         face_points_panel::drop_stale_preview(app, state);
     }
@@ -1111,6 +1132,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     }
     if state.mode == Mode::AddFace {
         face_points_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
+    if state.mode == Mode::EditCurve {
+        curve_panel::pointer(app, ui, proj, input, &mut state);
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1239,9 +1265,9 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
     }
 }
 /// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
-/// Interpolate.
+/// Interpolate's result, the curve of Edit by Curve.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
@@ -1255,6 +1281,11 @@ fn show_lines(ui: &mut egui::Ui, lines: Vec<(String, bool)>) {
         let color = if good { tokens.text } else { tokens.warning };
         ui.add(egui::Label::new(egui::RichText::new(line).color(color)).wrap());
     }
+}
+/// The pointer is on something of the open tool that a press takes hold of (a handle of Edit
+/// by Curve), so the press does not turn the view.
+pub(super) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| curve_panel::owns_pointer(state, proj, pos))
 }
 fn can_apply(state: &State) -> bool {
     state.pending.is_none() && state.desired.is_some() && state.desired == state.applied && state.error.is_none()
