@@ -359,7 +359,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::Ap242Edition;
+use solidcraft_kernel::{Ap242Edition, CurveSet};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -2044,6 +2044,15 @@ fn selected<'a>(state: &'a ModelState, bodies: &[String]) -> Result<Vec<&'a soli
     Ok(sel)
 }
 
+/// [`selected`] with `curves` to write beside the bodies: a design with curves and no body exports
+/// too (#40200).
+fn selected_beside<'a>(state: &'a ModelState, bodies: &[String], curves: &[CurveSet]) -> Result<Vec<&'a solidcraft_doc::ModelBody>> {
+    match selected(state, bodies) {
+        Err(IoError::Empty) if !curves.is_empty() => Ok(Vec::new()),
+        found => found,
+    }
+}
+
 /// How many mesh bodies a refusal of an all-mesh STEP or IGES export names before it counts the
 /// rest (#25828): a design of a few hundred meshes named them all, thousands of characters, a
 /// message too tall for the view's toast to show at all.
@@ -2054,19 +2063,24 @@ const NAMED_MESHES: usize = 3;
 /// stops the solids beside it, hidden or shown, from being written. Each note is led by the
 /// body's name, as the mesh exports' skip notes are. When every body is a mesh there is nothing
 /// to write: the error names them, the first [`NAMED_MESHES`] and a count of the rest, and says
-/// how to make them solids.
-fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
+/// how to make them solids. With curves to write beside the bodies (`curves`) there is something
+/// to write then too, so the meshes are only noted.
+fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str, curves: bool) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
     let named: Vec<(&solidcraft_doc::ModelBody, &str)> = sel.iter().map(|b| (*b, b.name.as_str())).collect();
-    exact_bodies_named(&named, format)
+    exact_bodies_named(&named, format, curves)
 }
 
 /// [`exact_bodies`] of bodies each named as the export names it: a body chosen where a component
 /// is placed is named by its world name, once for each placement (#31156).
-fn exact_bodies_named<'a>(sel: &[(&'a solidcraft_doc::ModelBody, &str)], format: &str) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
+fn exact_bodies_named<'a>(
+    sel: &[(&'a solidcraft_doc::ModelBody, &str)],
+    format: &str,
+    curves: bool,
+) -> Result<(Vec<&'a solidcraft_doc::ModelBody>, Vec<String>)> {
     let (meshes, exact): (Vec<(&solidcraft_doc::ModelBody, &str)>, Vec<(&solidcraft_doc::ModelBody, &str)>) =
         sel.iter().copied().partition(|(b, _)| b.body.is_mesh());
     let exact: Vec<&solidcraft_doc::ModelBody> = exact.into_iter().map(|(b, _)| b).collect();
-    if exact.is_empty() && !meshes.is_empty() {
+    if exact.is_empty() && !meshes.is_empty() && !curves {
         let n = meshes.len();
         let mut names: Vec<String> = meshes.iter().take(NAMED_MESHES).map(|(_, name)| format!("`{name}`")).collect();
         let what = if n == 1 {
@@ -2099,8 +2113,21 @@ pub fn export_step_products(
     meta: &Metadata,
     edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    export_step_products_with_curves(state, bodies, &[], name, meta, edition)
+}
+
+/// [`export_step_products`] with the curves of sketches, placed as the bodies are, in the top
+/// product.
+pub fn export_step_products_with_curves(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    name: &str,
+    meta: &Metadata,
+    edition: Ap242Edition,
+) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
-    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let (bodies, notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     let mut products = vec![ExportProduct {
@@ -2118,7 +2145,7 @@ pub fn export_step_products(
         children: Vec::new(),
     }));
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
-    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+    Ok((solidcraft_kernel::step_export_products_with_curves(&products, &[curves.to_vec()], 0, &header)?.into_bytes(), notes))
 }
 
 /// Names for flat STEP export by placed body name and persistent face reference.
@@ -2137,18 +2164,35 @@ pub fn export_named_step(
     meta: &Metadata,
     edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, edition)
+}
+
+/// [`export_named_step`] with the curves of sketches beside the bodies, placed as they are.
+#[allow(clippy::too_many_arguments)]
+pub fn export_named_step_with_curves(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    names: &StepFaceNames,
+    persistent: bool,
+    name: &str,
+    meta: &Metadata,
+    edition: Ap242Edition,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let names = (persistent || !names.is_empty()).then_some((names, persistent));
-    export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
+    let bodies = selected_beside(state, bodies, curves)?;
+    export_step_bodies(&bodies, curves, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
 /// datums and geometric tolerances as AP242 semantic PMI (RFC 0025 S3), and face names when
-/// `names` has any or `persistent` asks for them (as [`export_named_step`]). What could not be
-/// written is listed in the report, never dropped silently.
+/// `names` has any or `persistent` asks for them (as [`export_named_step`]), and `curves` beside
+/// the bodies. What could not be written is listed in the report, never dropped silently.
 #[allow(clippy::too_many_arguments)]
 pub fn export_step_with_pmi(
     state: &ModelState,
     bodies: &[String],
+    curves: &[CurveSet],
     names: Option<&StepFaceNames>,
     persistent: bool,
     name: &str,
@@ -2162,19 +2206,21 @@ pub fn export_step_with_pmi(
         Some(names) => Some((names, persistent)),
         None => persistent.then_some((&none, true)),
     };
-    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, units)))?;
+    let bodies = selected_beside(state, bodies, curves)?;
+    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
 fn export_step_bodies(
     selected: &[&solidcraft_doc::ModelBody],
+    curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
     edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
-    let (bodies, notes) = exact_bodies(selected, "STEP")?;
+    let (bodies, notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
@@ -2183,7 +2229,7 @@ fn export_step_bodies(
         .zip(&exchange)
         .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
         .collect();
-    if names.is_none() && pmi.is_none() {
+    if names.is_none() && pmi.is_none() && curves.is_empty() {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
     let persistent = names.is_some_and(|(_, persistent)| persistent);
@@ -2217,8 +2263,9 @@ fn export_step_bodies(
         None => (solidcraft_kernel::StepPmi::default(), None),
     };
     let refs: Vec<_> = if persistent { bodies.iter().map(|b| solidcraft_doc::naming::face_names(b)).collect() } else { Vec::new() };
-    let out = solidcraft_kernel::step_export_bodies_with_pmi(
+    let out = solidcraft_kernel::step_export_bodies_with_curves(
         &exported,
+        curves,
         &header,
         |body, face| match resolved.get(&(body, face)) {
             Some(label) => (*label).to_owned(),
@@ -2931,7 +2978,29 @@ pub fn export_with_parts_as_noted(
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let quality = quality.into();
-    format.write(&formats::WriteRequest { state, bodies, parts, parts_as, name, meta, quality, thumbnail })
+    format.write(&formats::WriteRequest { state, bodies, curves: &[], parts, parts_as, name, meta, quality, thumbnail })
+}
+
+/// The bodies as STEP or IGES (`format`) with the curves of sketches beside them, placed as they
+/// are, or instead of them where the design has no body (#40200); with what was left out.
+///
+/// # Errors
+/// As [`export_with_parts_noted`], and for a format that takes no curves
+/// (`takes("sketch_curves")`).
+pub fn export_with_curves_noted(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    format: Format,
+    name: &str,
+    meta: &Metadata,
+    quality: impl Into<MeshOptions>,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    if !curves.is_empty() && !format.takes("sketch_curves") {
+        return Err(IoError::Invalid(format!("{} export writes no sketch curves", format.label())));
+    }
+    let (parts, parts_as, quality) = (&[], PartsAs::Components, quality.into());
+    format.write(&formats::WriteRequest { state, bodies, curves, parts, parts_as, name, meta, quality, thumbnail: None })
 }
 
 /// Most threads an export meshes its bodies on, as many as the model cache encodes them on.
@@ -3098,15 +3167,21 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
 
 /// [`step_assembly`] with explicit export options.
 pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str, options: StepAssemblyOptions) -> Result<(Vec<u8>, Vec<String>)> {
-    step_assembly_from(doc, local, name, StepAssemblyRoot::Design, options)
+    step_assembly_from(doc, local, &ComponentCurves::new(), name, StepAssemblyRoot::Design, options)
 }
+
+/// The curves of sketches an assembly export writes, by the component they are in (0: the design
+/// itself), in that component's own frame.
+pub type ComponentCurves = std::collections::BTreeMap<u64, Vec<CurveSet>>;
 
 /// As [`step_assembly_with_options`], optionally starting at the sole component of an otherwise
 /// empty design. This removes just the wrapper around an inserted STEP file, never a level inside
-/// that file.
+/// that file. `curves` go into the products of their components, so the file has them at every
+/// placement of the component.
 pub fn step_assembly_from(
     doc: &Document,
     local: &ModelState,
+    curves: &ComponentCurves,
     name: &str,
     root: StepAssemblyRoot,
     options: StepAssemblyOptions,
@@ -3138,8 +3213,11 @@ pub fn step_assembly_from(
     if root == StepAssemblyRoot::Component && owners.contains(&0) {
         return Err(IoError::Invalid("`structure: component` needs a design with no bodies at the root".into()));
     }
+    if root == StepAssemblyRoot::Component && curves.get(&0).is_some_and(|sets| !sets.is_empty()) {
+        return Err(IoError::Invalid("`structure: component` needs a design with no sketch curves at the root".into()));
+    }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
-    let (_, notes) = exact_bodies(&all, "STEP")?;
+    let (_, notes) = exact_bodies(&all, "STEP", curves.values().any(|sets| !sets.is_empty()))?;
     for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
         if b.body.is_mesh() {
             continue;
@@ -3172,7 +3250,15 @@ pub fn step_assembly_from(
         },
     };
     let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
-    Ok((solidcraft_kernel::step_export_products(&products, start, &header)?.into_bytes(), notes))
+    let mut sets = vec![Vec::new(); products.len()];
+    let shared = index.iter().map(|(component, at)| (*component, *at));
+    // A component's own arrangement of a posed occurrence holds what the component does.
+    for (component, at) in shared.chain(posed.made.iter().map(|((component, _), at)| (*component, *at))) {
+        if let (Some(set), Some(own)) = (sets.get_mut(at), curves.get(&component)) {
+            set.clone_from(own);
+        }
+    }
+    Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, start, &header)?.into_bytes(), notes))
 }
 
 /// Each body of the model before placing occurrences as a STEP assembly writes it, where that is
@@ -3204,6 +3290,33 @@ fn framed_bodies(doc: &Document, local: &ModelState) -> Result<Vec<Option<solidc
 /// before placing occurrences.
 pub type ChosenBody = (Vec<u64>, usize);
 
+/// The curves of sketches a STEP of chosen bodies writes beside them ([`step_assembly_of`]).
+#[derive(Clone, Debug, Default)]
+pub struct PlacedCurves {
+    /// Each sketch's curves, in the frame of its component.
+    sets: Vec<CurveSet>,
+    /// Which of `sets` each placement has, by its occurrence ids as in [`ChosenBody`].
+    at: std::collections::BTreeMap<Vec<u64>, Vec<usize>>,
+}
+
+impl PlacedCurves {
+    /// Adds a sketch's curves, in the frame of its component, at the placements `at`.
+    pub fn add(&mut self, set: CurveSet, at: Vec<Vec<u64>>) {
+        if set.curves.is_empty() || at.is_empty() {
+            return;
+        }
+        for path in at {
+            self.at.entry(path).or_default().push(self.sets.len());
+        }
+        self.sets.push(set);
+    }
+
+    /// Whether no placement has curves.
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty()
+    }
+}
+
 /// STEP assembly of the bodies `chosen` in a design with components (#31156): as
 /// [`step_assembly`], with only the chosen bodies, and only the occurrences that hold one at
 /// some depth, each with the name `options` gives it ([`StepAssemblyOptions`]). Placements that keep the same bodies
@@ -3212,14 +3325,18 @@ pub type ChosenBody = (Vec<u64>, usize);
 /// does gets a product of its own, with the component's name. Each occurrence is placed where
 /// the world shows it ([`Document::posed_local`]).
 ///
+/// `curves` go into the products of their placements alone. A placement with curves and no chosen
+/// body is written as well, and placements share a product only where their curves are the same.
+///
 /// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
 /// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
-/// Nothing chosen is [`IoError::Empty`], as for a STEP of bodies.
+/// Nothing chosen and no curves is [`IoError::Empty`], as for a STEP of bodies.
 pub fn step_assembly_of(
     doc: &Document,
     local: &ModelState,
     name: &str,
     chosen: &std::collections::HashMap<ChosenBody, String>,
+    curves: &PlacedCurves,
     options: StepAssemblyOptions,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly_of");
@@ -3228,10 +3345,10 @@ pub fn step_assembly_of(
     let mut picked: Vec<(&solidcraft_doc::ModelBody, &str)> =
         chosen.iter().filter_map(|((_, i), world)| Some((local.bodies.get(*i)?, world.as_str()))).collect();
     picked.sort_by(|a, b| a.1.cmp(b.1));
-    if picked.is_empty() {
+    if picked.is_empty() && curves.is_empty() {
         return Err(IoError::Empty);
     }
-    let (_, notes) = exact_bodies_named(&picked, "STEP")?;
+    let (_, notes) = exact_bodies_named(&picked, "STEP", !curves.is_empty())?;
     let framed = framed_bodies(doc, local)?;
     let owners = doc.model_body_components(local);
     let mut children: std::collections::HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = std::collections::HashMap::new();
@@ -3245,6 +3362,7 @@ pub fn step_assembly_of(
         framed: &framed,
         owners: &owners,
         chosen,
+        curves,
         children: &children,
         names: &names,
         products: vec![ExportProduct {
@@ -3254,18 +3372,21 @@ pub fn step_assembly_of(
             bodies: Vec::new(),
             children: Vec::new(),
         }],
+        sets: vec![Vec::new()],
         made: std::collections::HashMap::new(),
         placements: 0,
         instance_suffix: options.instance_suffix,
     };
-    let (bodies, inner) = chosen_tree.content(0, &mut Vec::new(), 0)?;
-    let mut products = chosen_tree.products;
-    if let Some(root) = products.first_mut() {
-        root.bodies = bodies.iter().filter_map(|i| chosen_tree_body(local, &framed, *i)).collect::<Vec<ExportBody<'_>>>();
-        root.children = inner;
+    let content = chosen_tree.content(0, &mut Vec::new(), 0)?;
+    let own = chosen_tree.curve_sets(&content.curves);
+    let (mut products, mut sets) = (chosen_tree.products, chosen_tree.sets);
+    if let (Some(root), Some(set)) = (products.first_mut(), sets.first_mut()) {
+        root.bodies = content.bodies.iter().filter_map(|i| chosen_tree_body(local, &framed, *i)).collect::<Vec<ExportBody<'_>>>();
+        root.children = content.children;
+        *set = own;
     }
     let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
-    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+    Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, 0, &header)?.into_bytes(), notes))
 }
 
 /// A body of the model before placing occurrences as the STEP writer takes it: in its
@@ -3279,9 +3400,19 @@ fn chosen_tree_body<'a>(local: &'a ModelState, framed: &'a [Option<solidcraft_ke
     Some(solidcraft_kernel::ExportBody { name: b.name.clone(), body, color: b.body.color() })
 }
 
-/// A product's chosen bodies (indices in the model before placing) and its children, as
-/// [`solidcraft_kernel::ExportProduct::children`] lists them.
-type ChosenContent = (Vec<usize>, Vec<(usize, solidcraft_doc::Mat, String)>);
+/// What a placement keeps of its component.
+struct ChosenContent {
+    /// The chosen bodies, as indices in the model before placing.
+    bodies: Vec<usize>,
+    /// The curves, as indices in [`PlacedCurves::sets`].
+    curves: Vec<usize>,
+    /// The occurrences, as [`solidcraft_kernel::ExportProduct::children`] lists them.
+    children: Vec<(usize, solidcraft_doc::Mat, String)>,
+}
+
+/// What makes two placements one product: the component, the bodies, the curves and the children,
+/// each child's placement by its bits ([`mat_bits`]).
+type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<(usize, [u64; 16], String)>);
 
 /// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
 struct ChosenTree<'d, 'a> {
@@ -3290,13 +3421,16 @@ struct ChosenTree<'d, 'a> {
     framed: &'a [Option<solidcraft_kernel::Body>],
     owners: &'d [u64],
     chosen: &'d std::collections::HashMap<ChosenBody, String>,
+    curves: &'d PlacedCurves,
     /// The active occurrences placed in each component.
     children: &'d std::collections::HashMap<u64, Vec<&'d solidcraft_doc::Occurrence>>,
     names: &'d std::collections::HashMap<u64, &'d str>,
     products: Vec<solidcraft_kernel::ExportProduct<'a>>,
+    /// The curves of each of `products`.
+    sets: Vec<Vec<CurveSet>>,
     /// The product made for each component with the same content, so placements that keep the
-    /// same bodies and children share it. A child's placement is keyed by its bits.
-    made: std::collections::HashMap<(u64, Vec<usize>, Vec<(usize, [u64; 16], String)>), usize>,
+    /// same bodies, curves and children share it.
+    made: std::collections::HashMap<ChosenKey, usize>,
     /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
     placements: usize,
     /// Whether exported occurrence names keep their `:n` instance suffix.
@@ -3304,8 +3438,9 @@ struct ChosenTree<'d, 'a> {
 }
 
 impl<'a> ChosenTree<'_, 'a> {
-    /// What the placement `path` of `component` keeps: its chosen bodies, and each occurrence in
-    /// it that keeps something, with the product made for that occurrence's component there.
+    /// What the placement `path` of `component` keeps: its chosen bodies, its curves, and each
+    /// occurrence in it that keeps something, with the product made for that occurrence's
+    /// component there.
     fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
         let bodies: Vec<usize> = self
             .owners
@@ -3314,7 +3449,8 @@ impl<'a> ChosenTree<'_, 'a> {
             .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
             .map(|(i, _)| i)
             .collect();
-        let mut inner = Vec::new();
+        let curves = self.curves.at.get(path.as_slice()).cloned().unwrap_or_default();
+        let mut children = Vec::new();
         // (a leaf at the deepest placement the design allows is written: only deeper is refused)
         if depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
             return Err(IoError::Invalid("the design's components are placed too deep to write as a STEP assembly".into()));
@@ -3333,23 +3469,29 @@ impl<'a> ChosenTree<'_, 'a> {
             let placement = step_placement(&self.doc.posed_local(path, o));
             let kept = self.content(o.component, path, depth + 1)?;
             path.pop();
-            if kept.0.is_empty() && kept.1.is_empty() {
+            if kept.bodies.is_empty() && kept.curves.is_empty() && kept.children.is_empty() {
                 continue;
             }
             let child = self.product(o.component, kept);
-            inner.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
+            children.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
         }
-        Ok((bodies, inner))
+        Ok(ChosenContent { bodies, curves, children })
+    }
+
+    /// The curves a product keeps, as the writer takes them.
+    fn curve_sets(&self, kept: &[usize]) -> Vec<CurveSet> {
+        kept.iter().filter_map(|i| self.curves.sets.get(*i).cloned()).collect()
     }
 
     /// The product for `component` keeping `content`: one already made with the same content,
     /// else a new one with the component's name.
-    fn product(&mut self, component: u64, (bodies, children): ChosenContent) -> usize {
+    fn product(&mut self, component: u64, ChosenContent { bodies, curves, children }: ChosenContent) -> usize {
         let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
-        let key = (component, bodies.clone(), key_children);
+        let key = (component, bodies.clone(), curves, key_children);
         if let Some(made) = self.made.get(&key) {
             return *made;
         }
+        let sets = self.curve_sets(&key.2);
         let at = self.products.len();
         let name = self.names.get(&component).map(|n| n.to_string()).unwrap_or_default();
         // The component's part number and revision, as the whole design's export writes them.
@@ -3358,6 +3500,7 @@ impl<'a> ChosenTree<'_, 'a> {
         let revision = meta.and_then(|m| m.revision()).unwrap_or_default().into();
         let bodies = bodies.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
         self.products.push(solidcraft_kernel::ExportProduct { name, part_number, revision, bodies, children });
+        self.sets.push(sets);
         self.made.insert(key, at);
         at
     }

@@ -392,6 +392,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.pick_save_command(&format!("{name}.svg"), &["svg"], "sketch.export_svg", json!({"sketch": id}));
             }
         }
+        "ui.exportSketchCurves" => {
+            if let Some(id) = id_of(p, "sketch") {
+                crate::toolbar::export_sketch(app, id);
+            }
+        }
         "ui.extrudeSketch" | "ui.revolveSketch" => {
             if let Some(id) = id_of(p, "sketch") {
                 let command = if item.id == "ui.revolveSketch" { "solid.revolve" } else { "solid.extrude" };

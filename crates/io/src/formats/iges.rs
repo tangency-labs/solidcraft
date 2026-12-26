@@ -30,7 +30,7 @@ pub(super) static KIND: WriteKind = WriteKind {
     reply: "Iges",
     label: "IGES",
     extension: "igs",
-    takes: &["visible_only", "writer"],
+    takes: &["sketch_curves", "visible_only", "writer"],
     thumbnail: false,
     writer: &Writer,
     cadmpeg: Some(Cadmpeg::As(solidcraft_cadmpeg::Format::Iges)),
@@ -57,12 +57,14 @@ struct Writer;
 impl FormatWriter for Writer {
     fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
         what.exact_only()?;
-        let (exact, mut notes) = crate::exact_bodies(&what.selected()?, "IGES")?;
+        let (exact, mut notes) = crate::exact_bodies(&what.selected()?, "IGES", !what.curves.is_empty())?;
         let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
             exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
         let names: Vec<&str> = exact.iter().map(|b| b.name.as_str()).collect();
-        let renamed = ascii_names(&names);
-        notes.extend(renamed_notes(&names, &renamed));
+        let sketches: Vec<&str> = what.curves.iter().map(|set| set.name.as_str()).collect();
+        let renamed = ascii_names(&[names.as_slice(), &sketches].concat());
+        notes.extend(renamed_notes("body", &names, &renamed));
+        notes.extend(renamed_notes("sketch", &sketches, &renamed));
         let bodies: Vec<solidcraft_kernel::ExportBody> = exact
             .iter()
             .zip(&exchange)
@@ -72,16 +74,23 @@ impl FormatWriter for Writer {
                 color: b.body.color(),
             })
             .collect();
+        let mut curves = what.curves.to_vec();
+        for set in &mut curves {
+            if let Some(written) = renamed.get(set.name.as_str()) {
+                set.name.clone_from(written);
+            }
+        }
         let header = crate::step_header(format!("{}.igs", what.name), what.meta);
-        Ok((solidcraft_kernel::iges_export_bodies(&bodies, &header)?.into_bytes(), notes))
+        Ok((solidcraft_kernel::iges_export_bodies_with_curves(&bodies, &curves, &header)?.into_bytes(), notes))
     }
 }
 
-/// The names among `names` that an IGES file can't hold, each with the name written instead. An
-/// IGES string is ASCII without control characters (IGES 5.3, 2.2.2.3), and a name property (406
-/// form 15) has no field for another encoding, so every other character becomes `_`. A name that
-/// another body already has in the file gets a number: `__ (2)`. The names the file can hold are
-/// taken first, so those bodies keep theirs (#39408).
+/// The names among `names`, those of the bodies and then of the sketches whose curves are written,
+/// that an IGES file can't hold, each with the name written instead. An IGES string is ASCII
+/// without control characters (IGES 5.3, 2.2.2.3), and a name property (406 form 15) has no field
+/// for another encoding, so every other character becomes `_`. A name that another body or sketch
+/// already has in the file gets a number: `__ (2)`. The names the file can hold are taken first, so
+/// those keep theirs (#39408).
 fn ascii_names<'a>(names: &[&'a str]) -> HashMap<&'a str, String> {
     let fits = |c: char| c.is_ascii() && !c.is_ascii_control();
     let (kept, changed): (Vec<&str>, Vec<&'a str>) = names.iter().copied().partition(|name| name.chars().all(fits));
@@ -105,15 +114,16 @@ fn ascii_names<'a>(names: &[&'a str]) -> HashMap<&'a str, String> {
     out
 }
 
-/// How many renamed bodies the first of [`renamed_notes`] names. The window's status line shows an
-/// export's first note only, so that one stays short; Messages lists every note.
+/// How many renamed bodies or sketches the first of [`renamed_notes`] names. The window's status
+/// line shows an export's first note only, so that one stays short; Messages lists every note.
 const NAMED_FIRST: usize = 3;
 
-/// What the export says of the names it changed: a count with the first [`NAMED_FIRST`], then a
-/// note for each name after those. The engine takes `: skipped: ` in a note for a body left out of
-/// the file (as in the notes of [`crate::exact_bodies`]), so a name that holds those words is
-/// quoted with a no-break space after them, which reads the same.
-fn renamed_notes(names: &[&str], renamed: &HashMap<&str, String>) -> Vec<String> {
+/// What the export says of the names it changed among those of one `kind`, body or sketch: a count
+/// with the first [`NAMED_FIRST`], then a note for each name after those. The engine takes
+/// `: skipped: ` in a note for a body left out of the file (as in the notes of
+/// [`crate::exact_bodies`]), so a name that holds those words is quoted with a no-break space after
+/// them, which reads the same.
+fn renamed_notes(kind: &str, names: &[&str], renamed: &HashMap<&str, String>) -> Vec<String> {
     let quoted = |name: &str| format!("`{}`", name.replace(": skipped: ", ": skipped:\u{a0}"));
     let mut said = HashSet::new();
     let pairs: Vec<String> = names
@@ -125,9 +135,9 @@ fn renamed_notes(names: &[&str], renamed: &HashMap<&str, String>) -> Vec<String>
     if first.is_empty() {
         return Vec::new();
     }
-    let what = if pairs.len() == 1 { "1 body name is".to_string() } else { format!("{} body names are", pairs.len()) };
+    let what = if pairs.len() == 1 { format!("1 {kind} name is") } else { format!("{} {kind} names are", pairs.len()) };
     let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
     let mut notes = vec![format!("IGES holds only ASCII characters in names, so {what} changed in the file: {}{more}", first.join(", "))];
-    notes.extend(rest.iter().map(|pair| format!("IGES body name changed in the file: {pair}")));
+    notes.extend(rest.iter().map(|pair| format!("IGES {kind} name changed in the file: {pair}")));
     notes
 }

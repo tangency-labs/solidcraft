@@ -26,6 +26,7 @@ fn schemas_and_the_key_check_agree() {
             "path",
             "persistent_face_names",
             "pmi",
+            "sketch_curves",
             "stamp",
             "structure",
             "visible_only",
@@ -102,6 +103,8 @@ fn schemas_and_the_key_check_agree() {
             "quality",
             "render_setup",
             "simple_collisions",
+            "sketch_curves",
+            "sketch_curves_only",
             "solids",
             "stamp",
             "static",
@@ -556,6 +559,45 @@ fn the_export_type_reads_each_key_only_for_its_format() {
     assert_eq!(ok(json!({"path": "a.usda", "purpose": "distribution"})).purpose, Some(UsdPurpose::Distribution));
     let e = read(json!({"path": "a.usda", "purpose": "viewer"})).expect_err("a purpose OpenUSD does not have");
     assert!(e.contains("`purpose` must be interchange or distribution"), "{e}");
+}
+
+/// #40200: `sketch_curves` is every shown sketch or a list by name or id, for STEP and IGES by
+/// SolidCraft's own writers, and `sketch_curves_only` takes it and no choice of bodies. The type,
+/// the schema and the handler read both the same.
+#[test]
+fn the_export_type_reads_the_curves_of_sketches_as_the_handler_does() {
+    let schema = input_schema_for::<ExportParams>();
+    let schema = schema.as_value();
+    for path in ["a.step", "a.igs"] {
+        for asked in [json!(true), json!("Rim"), json!(["Rim", 3])] {
+            let p = json!({"path": path, "sketch_curves": asked, "sketch_curves_only": true});
+            let read = serde_json::from_value::<ExportParams>(p.clone()).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert!(read.sketch_curves.is_some_and(|c| c.0.is_some()) && read.sketch_curves_only == Some(true), "{p}");
+            assert!(conforms(schema, schema, &p), "{p}");
+        }
+        for off in [Value::Null, json!(false), json!([])] {
+            let read = serde_json::from_value::<ExportParams>(json!({"path": path, "sketch_curves": off, "sketch_curves_only": false})).unwrap();
+            assert!(read.sketch_curves.is_none() && read.sketch_curves_only.is_none(), "{off}");
+        }
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    for (p, says) in [
+        (json!({"path": "a.step", "sketch_curves": 5}), "`sketch_curves` must be"),
+        (json!({"path": "a.stl", "sketch_curves": true}), "`sketch_curves` is for STEP and IGES"),
+        (json!({"path": "a.igs", "sketch_curves": true, "writer": "cadmpeg"}), "not cadmpeg's"),
+        (json!({"path": "a.step", "sketch_curves_only": true}), "needs `sketch_curves`"),
+        (json!({"path": "a.step", "sketch_curves_only": true, "writer": "cadmpeg"}), "needs `sketch_curves`"),
+        (json!({"path": "a.urdf", "sketch_curves_only": true}), "needs `sketch_curves`"),
+        (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": "yes"}), "must be true or false"),
+        (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": true, "bodies": ["Body1"]}), "leave out `bodies`"),
+        (json!({"path": "a.step", "sketch_curves": true, "sketch_curves_only": true, "visible_only": true}), "leave out `bodies`"),
+    ] {
+        let typed = serde_json::from_value::<ExportParams>(p.clone()).expect_err("the type refuses").to_string();
+        assert!(typed.contains(says), "{p}: {typed}");
+        let handled = s.execute("file.export", &p).expect_err("the handler refuses").to_string();
+        assert!(handled.contains(says), "{p}: {handled}");
+    }
 }
 
 /// OpenUSD's `purpose` and `exact_brep` are refused for every other format, URDF, SDF and laid-out

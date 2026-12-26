@@ -2083,6 +2083,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         replace_sketch_item(app, id).on(!editing),
         act("ui.exportDxf", "Export DXF…", "export").with(json!({ "sketch": id })),
         act("ui.exportSvg", "Export SVG…", "export").with(json!({ "sketch": id })),
+        act("ui.exportSketchCurves", "Export STEP or IGES…", "export").with(json!({ "sketch": id })),
         Item::sep(),
         act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(crate::edit_clipboard::can_cut(app)),
         act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(crate::edit_clipboard::something_to_copy(app)),

@@ -24,7 +24,7 @@ use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
-use super::print_face;
+use super::{export_curves, print_face};
 use crate::params::{bad, bool_, num, str_, string_list};
 use crate::schema::apps::{AppInfo, AppsParams, AppsResult, SendToAppParams, SendToAppResult};
 #[cfg(not(target_arch = "wasm32"))]
@@ -270,7 +270,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::FileExportResult>)
-        .params("path; format?: stl|stla|obj|osd|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, mesh_uris?, model_uris?, simple_collisions?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; osd: SprutCAM's drawing, a mesh of each body with its normals and the colours of its faces; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out; when a body is hidden, STEP by SolidCraft's own writer keeps the components of a design, with the bodies shown, and the other formats write those bodies as they write chosen bodies; refused with bodies, when no body is visible, for exporter plugins, and for JSON, URDF, MJCF and SDF); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning; couplings?: joints|mimic, default joints: mimic writes each motion link as a mimic constraint on the driven joint, inside the articulation; follower_margin?: degrees (mm for a slider) a driven joint without limits may move past its driver's range; floating_base?: bool, default false: grounded placements are left free; physics_scene?: bool, default true; link_names?: occurrence|component; name?: the root prim's name); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model and a grey material on each body with no colour, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); model_threads?: none|all|[thread or tapped hole feature names] (default none: the cosmetic threads named, or all of them, are written modelled into the file only, from a scratch copy of the design, which keeps them cosmetic; a thread that cannot be modelled stays cosmetic in the file with a warning; refused for json → modelled_threads: how many thread features were modelled in the copy, those on bodies `bodies` leaves out included: a thread does not always record its body); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
+        .params("path; format?: stl|stla|obj|osd|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, mesh_uris?, model_uris?, simple_collisions?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; osd: SprutCAM's drawing, a mesh of each body with its normals and the colours of its faces; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out; when a body is hidden, STEP by SolidCraft's own writer keeps the components of a design, with the bodies shown, and the other formats write those bodies as they write chosen bodies; refused with bodies, when no body is visible, for exporter plugins, and for JSON, URDF, MJCF and SDF); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning; couplings?: joints|mimic, default joints: mimic writes each motion link as a mimic constraint on the driven joint, inside the articulation; follower_margin?: degrees (mm for a slider) a driven joint without limits may move past its driver's range; floating_base?: bool, default false: grounded placements are left free; physics_scene?: bool, default true; link_names?: occurrence|component; name?: the root prim's name); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model and a grey material on each body with no colour, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); sketch_curves?: bool or [sketches by name or id] (STEP and IGES with SolidCraft's own writers only, default false: true also writes the curves of every sketch the view shows, as file.export_step has it); sketch_curves_only?: bool (default false; true, with sketch_curves: the curves alone, without a body, so no bodies or visible_only); model_threads?: none|all|[thread or tapped hole feature names] (default none: the cosmetic threads named, or all of them, are written modelled into the file only, from a scratch copy of the design, which keeps them cosmetic; a thread that cannot be modelled stays cosmetic in the file with a warning; refused for json → modelled_threads: how many thread features were modelled in the copy, those on bodies `bodies` leaves out included: a thread does not always record its body); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
     // One command per format, so each File › Export item can have a key of its own; started
     // from a key or command search, the app opens the save picker (the mesh dialog for STL and
     // 3MF). Each takes `file.export`'s parameters for its format, without `format`.
@@ -279,7 +279,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5389,7 +5389,54 @@ fn export_to(
     quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
 ) -> Result<Value> {
-    export_to_stamped(s, cmd, path, format, bodies, parts, quality, hierarchy, false, true)
+    let bodies = Written { bodies, only_curves: false, curves: None };
+    export_to_stamped(s, cmd, path, format, &bodies, parts, quality, hierarchy, false, true)
+}
+
+/// What an export writes of the design.
+struct Written<'a> {
+    /// The placed bodies, by name: every body when empty.
+    bodies: &'a [String],
+    /// No body at all: `visible_only` with none shown, and curves to write.
+    only_curves: bool,
+    /// The sketches whose curves go beside the bodies (STEP and IGES).
+    curves: Option<export_curves::Request>,
+}
+
+/// The painted world an exact export writes, with the curves asked for and what they say.
+struct WrittenState {
+    state: solidcraft_doc::ModelState,
+    sets: Vec<solidcraft_kernel::CurveSet>,
+    warnings: Vec<String>,
+}
+
+impl Written<'_> {
+    /// The placed bodies, painted, without any where only curves are written, and the curves.
+    fn world(&self, s: &Session, cmd: &str) -> Result<WrittenState> {
+        let mut state = solidcraft_profile::scope("export", "world_state", || s.world_state()).map(|world| s.doc.painted(&world))?;
+        if self.only_curves {
+            state.bodies.clear();
+        }
+        let Some(asked) = &self.curves else { return Ok(WrittenState { state, sets: Vec::new(), warnings: Vec::new() }) };
+        let export_curves::Curves { sets, mut warnings } = asked.placed(s, cmd)?;
+        some_curves(cmd, sets.is_empty(), state.bodies.is_empty(), &mut warnings)?;
+        Ok(WrittenState { state, sets, warnings })
+    }
+}
+
+/// Says that curves were asked for and no sketch gave any: a warning beside bodies, a refusal where
+/// the file would hold nothing.
+fn some_curves(cmd: &str, no_curves: bool, no_bodies: bool, warnings: &mut Vec<String>) -> Result<()> {
+    if !no_curves {
+        return Ok(());
+    }
+    let why = "`sketch_curves`: no visible sketch has curves to export; show one, or name it";
+    if no_bodies {
+        warnings.push(format!("{why}. There are no bodies either, so nothing was written"));
+        return Err(bad(cmd, warnings.join("; ")));
+    }
+    warnings.push(why.into());
+    Ok(())
 }
 
 /// The STEP text `bytes` with the design's provenance stamp in its FILE_DESCRIPTION
@@ -5405,12 +5452,31 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
 }
 
-fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, options: StepAssemblyOptions) -> Result<Value> {
+fn export_step_assembly(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    stamp: bool,
+    root: StepAssemblyRoot,
+    options: StepAssemblyOptions,
+    curves: Option<&export_curves::Request>,
+) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
     let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let mut said = Vec::new();
+    let sets = match curves {
+        Some(asked) => {
+            let found = asked.by_component(s, cmd, root)?;
+            said = found.warnings;
+            some_curves(cmd, found.sets.is_empty(), painted.bodies.is_empty(), &mut said)?;
+            found.sets
+        }
+        None => solidcraft_io::ComponentCurves::new(),
+    };
     let (bytes, mut warnings) =
-        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
+        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &sets, &name, root, options))?;
+    warnings.extend(said);
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
@@ -5421,8 +5487,17 @@ fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: S
 /// The STEP of `bodies`, chosen in a design with components: they keep the components they are
 /// placed in, by name, as the whole design's assembly does (#31156). The poses are those the view
 /// shows (a previewed motion's), as the bodies of a design without components are written; an
-/// occurrence moved and not captured stays where it was, with a warning.
-fn export_chosen_step(s: &Session, cmd: &str, path: &str, stamp: bool, bodies: &[String], options: StepAssemblyOptions) -> Result<Value> {
+/// occurrence moved and not captured stays where it was, with a warning. `curves` are at the
+/// placements they are asked for at, in the product of their component there.
+fn export_chosen_step(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    stamp: bool,
+    bodies: &[String],
+    options: StepAssemblyOptions,
+    curves: Option<&export_curves::Request>,
+) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, bodies)?;
     let posed;
@@ -5434,8 +5509,19 @@ fn export_chosen_step(s: &Session, cmd: &str, path: &str, stamp: bool, bodies: &
     } else {
         &s.doc
     };
-    let (bytes, mut warnings) =
-        solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen_placements(s, bodies), options)?;
+    let chosen = chosen_placements(s, bodies);
+    let mut said = Vec::new();
+    let sets = match curves {
+        Some(asked) => {
+            let found = asked.by_placement(s, cmd, doc)?;
+            said = found.warnings;
+            some_curves(cmd, found.sets.is_empty(), chosen.is_empty(), &mut said)?;
+            found.sets
+        }
+        None => solidcraft_io::PlacedCurves::default(),
+    };
+    let (bytes, mut warnings) = solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen, &sets, options)?;
+    warnings.extend(said);
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
@@ -5450,13 +5536,14 @@ fn export_to_stamped(
     cmd: &str,
     path: &str,
     format: Format,
-    bodies: &[String],
+    written: &Written<'_>,
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
     stamp: bool,
     instance_suffix: bool,
 ) -> Result<Value> {
+    let bodies = written.bodies;
     if format == Format::OBJ {
         // The colours of the bodies go in a material library beside the mesh file.
         return export_obj(s, path, bodies, quality);
@@ -5468,12 +5555,12 @@ fn export_to_stamped(
         return export_cadmpeg(s, cmd, path, bodies, quality, format, CadmpegChoices::default());
     }
     // A design with components exports as a STEP assembly; otherwise bodies as placed.
-    if format == Format::STEP && !s.doc.occurrences.is_empty() {
+    if format == Format::STEP && !s.doc.occurrences.is_empty() && !written.only_curves {
         let options = StepAssemblyOptions { instance_suffix, ..Default::default() };
         if !bodies.is_empty() {
-            return export_chosen_step(s, cmd, path, stamp, bodies, options);
+            return export_chosen_step(s, cmd, path, stamp, bodies, options, written.curves.as_ref());
         }
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, written.curves.as_ref());
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
@@ -5481,8 +5568,16 @@ fn export_to_stamped(
     let mut warnings = Vec::new();
     // With Certify Geometry on, the blends are proved before the file is written ([`prove_for_export`]);
     // off, the bodies are written as built.
-    let proof_notes = if format == Format::STEP { prove_for_export(s, bodies)? } else { Vec::new() };
-    let bytes = if format == Format::DESIGN {
+    let proof_notes = if format == Format::STEP && !written.only_curves { prove_for_export(s, bodies)? } else { Vec::new() };
+    let bytes = if written.curves.is_some() {
+        let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
+        let bytes;
+        (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
+            solidcraft_io::export_with_curves_noted(&state, bodies, &sets, format, &name, &s.doc.metadata, quality)
+        })?;
+        warnings.extend(said);
+        bytes
+    } else if format == Format::DESIGN {
         check_plugin_data_destination(s, path, false)?;
         warnings.extend(s.doc.plugin_data.summary_warning());
         if !bodies.is_empty() {
@@ -5974,9 +6069,19 @@ fn named_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<String>> {
 /// a STEP assembly then. `visible_only` with `bodies` is refused, and so is a design with no
 /// visible body.
 fn export_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<String>> {
+    shown_bodies(s, cmd, p)?.ok_or_else(|| no_visible_body(cmd))
+}
+
+fn no_visible_body(cmd: &str) -> EngineError {
+    bad(cmd, "no body is visible: show a body, or leave out `visible_only` to export every body")
+}
+
+/// [`export_bodies`], `None` where `visible_only` finds no visible body: an export that writes
+/// curves too has something to write then.
+fn shown_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Option<Vec<String>>> {
     let bodies = named_bodies(s, cmd, p)?;
     if !visible_only(p, cmd)? {
-        return Ok(bodies);
+        return Ok(Some(bodies));
     }
     if !bodies.is_empty() {
         return Err(bad(cmd, crate::schema::file::VISIBLE_ONLY_WITH_BODIES));
@@ -5984,9 +6089,9 @@ fn export_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<String>> {
     let world = s.world_state()?;
     let visible: Vec<String> = world.bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
     if visible.is_empty() {
-        return Err(bad(cmd, "no body is visible: show a body, or leave out `visible_only` to export every body"));
+        return Ok(None);
     }
-    Ok(if visible.len() == world.bodies.len() { Vec::new() } else { visible })
+    Ok(Some(if visible.len() == world.bodies.len() { Vec::new() } else { visible }))
 }
 
 /// `visible_only` as the export commands read it: left out or `null` is false.
@@ -6082,6 +6187,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // STEP and IGES: SolidCraft's own writer unless `writer: cadmpeg` asks for cadmpeg's.
     let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false);
+    let sketch_curves = crate::schema::file::sketch_curves(p.get("sketch_curves"), format, writer).map_err(|e| bad(cmd, e))?;
     let instance_suffix = step_instance_suffix(p, cmd, format)?;
     // Refused before URDF, MJCF and SDF go their own way, so none writes its file unlaid.
     let lay = lay_on_print_faces(p, cmd, format)?;
@@ -6089,6 +6195,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if visible_only(p, cmd)? && crate::schema::file::refuses_visible_only(format) {
         return Err(bad(cmd, crate::schema::file::VISIBLE_ONLY_NOT_AVAILABLE));
     }
+    // Read before cadmpeg's writer, URDF, MJCF and SDF go their own way, so none drops it silently.
+    let bodies_chosen = !string_list(cmd, p, "bodies")?.is_empty() || visible_only(p, cmd)?;
+    let alone = crate::schema::file::curves_alone(p.get("sketch_curves_only"), sketch_curves.is_some(), bodies_chosen).map_err(|e| bad(cmd, e))?;
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
         return export_cadmpeg(
@@ -6118,7 +6227,12 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let quality = mesh_quality(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, format)?;
-    let bodies = export_bodies(s, cmd, p)?;
+    let shown = if alone { None } else { shown_bodies(s, cmd, p)? };
+    let only_curves = shown.is_none();
+    if only_curves && sketch_curves.is_none() {
+        return Err(no_visible_body(cmd));
+    }
+    let bodies = shown.unwrap_or_default();
     if face_solids {
         return export_face_solids(s, path, &bodies, quality, lay);
     }
@@ -6140,7 +6254,17 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
             CadmpegChoices { physics, setup, images, meshes_only, usd, viewer: distribution, omit_instance_suffix: !instance_suffix },
         );
     }
-    export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
+    let curves = curves_asked(p, cmd, sketch_curves, &bodies)?;
+    let written = Written { bodies: &bodies, only_curves, curves };
+    export_to_stamped(s, cmd, path, format, &written, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
+}
+
+/// The sketches whose curves an export writes: `asked`, and beside the bodies given by name
+/// (`bodies`) the ones placed with them. The bodies `visible_only` picks are none given by name:
+/// a sketch the view shows is written then wherever it is.
+fn curves_asked(p: &Value, cmd: &str, asked: Option<crate::schema::file::SketchCurves>, bodies: &[String]) -> Result<Option<export_curves::Request>> {
+    let beside = if visible_only(p, cmd)? { &[] } else { bodies };
+    Ok(asked.map(|asked| export_curves::Request::new(asked, beside)))
 }
 
 /// What `file.export` says of a path with no file extension (a folder, `part`, `part.`): the
@@ -6190,6 +6314,8 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
         "mesh_prefix",
         "effort",
         "velocity",
+        "sketch_curves",
+        "sketch_curves_only",
     ] {
         if p.get(key).is_some_and(|v| !v.is_null()) {
             return Err(bad(cmd, format!("`{key}` is for SolidCraft's own formats; an exporter plugin writes the whole design with its `options`")));
@@ -6217,7 +6343,20 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`export_step`], the file declaring `edition`.
 fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
-    let bodies = export_bodies(s, cmd, p)?;
+    let sketch_curves = crate::schema::file::sketch_curves(p.get("sketch_curves"), Format::STEP, None).map_err(|e| bad(cmd, e))?;
+    let shown = shown_bodies(s, cmd, p)?;
+    // With no body shown, the curves asked for are the file, unless something else asked for needs
+    // bodies.
+    let only_curves = shown.is_none();
+    let for_bodies = ["structure", "pmi", "face_names", "persistent_face_names", "named_selections"];
+    if only_curves
+        && (sketch_curves.is_none() || for_bodies.iter().any(|key| p.get(*key).is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)))))
+    {
+        return Err(no_visible_body(cmd));
+    }
+    let bodies = shown.unwrap_or_default();
+    let curves = curves_asked(p, cmd, sketch_curves, &bodies)?;
+    let written = Written { bodies: &bodies, only_curves, curves };
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {
         None | Some(Value::Null) => false,
@@ -6256,7 +6395,8 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, StepAssemblyOptions { instance_suffix, edition });
+            let options = StepAssemblyOptions { instance_suffix, edition };
+            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, options, written.curves.as_ref());
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
     };
@@ -6277,7 +6417,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
-        let state = s.doc.painted(&*s.world_state()?);
+        let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
         // The planes as the model is now (RFC 0025: worked out when read), so each dimension
         // writes what it measures on the geometry exported; one whose geometry is gone is listed.
         let mut now = s.doc.annotations.clone();
@@ -6288,8 +6428,10 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             plane.sketch = fresh.sketch;
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
-        let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
+        let (names, meta) = (Some(&names), &s.doc.metadata);
+        let (bytes, mut warnings, mut report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, &sets, names, persistent, &name, meta, edition, &now, &s.doc.units)?;
+        warnings.extend(said);
         report.not_written.extend(gone);
         // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
         // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
@@ -6310,17 +6452,17 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         return Ok(reply);
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
-    if !products && names.is_empty() && !persistent && !s.doc.occurrences.is_empty() {
+    if !products && names.is_empty() && !persistent && !only_curves && !s.doc.occurrences.is_empty() {
         let options = StepAssemblyOptions { instance_suffix, edition };
         if !bodies.is_empty() {
-            return export_chosen_step(s, cmd, path, stamp, &bodies, options);
+            return export_chosen_step(s, cmd, path, stamp, &bodies, options, written.curves.as_ref());
         }
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
+        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options, written.curves.as_ref());
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
-    let state = s.doc.painted(&*s.world_state()?);
+    let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
     // Opting into saved face names explicitly requests a flat file of all placed bodies.
     if !products && !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;
@@ -6336,12 +6478,13 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         ));
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
-    let proof_notes = prove_for_export(s, &bodies)?;
-    let (bytes, warnings) = if products {
-        solidcraft_io::export_step_products(&state, &bodies, &name, &s.doc.metadata, edition)?
+    let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
+    let (bytes, mut warnings) = if products {
+        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, edition)?
     } else {
-        solidcraft_io::export_named_step(&state, &bodies, &names, persistent, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, edition)?
     };
+    warnings.extend(said);
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
     write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
 }

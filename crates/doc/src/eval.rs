@@ -26881,7 +26881,7 @@ pub(crate) fn path_in_frame<'a>(doc: &Document, sketch: &'a SolvedSketch, consum
 /// A sketch's plane and its 3D wires in the frame they are read in: the relative frame of the
 /// sketch's component in the consumer's, and the consumer's own frame inverted for the wires
 /// that are in the world.
-fn path_with_frame<'a>(sketch: &'a SolvedSketch, relative: &Mat, inverse: &Mat) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
+pub(crate) fn path_with_frame<'a>(sketch: &'a SolvedSketch, relative: &Mat, inverse: &Mat) -> Result<std::borrow::Cow<'a, SolvedSketch>> {
     use std::borrow::Cow;
     let mut mapped = sketch.clone();
     mapped.plane = Plane::new(

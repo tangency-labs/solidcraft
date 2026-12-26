@@ -54,7 +54,7 @@ const SIMILAR: f64 = 1e-9;
 /// between the poles.
 const MERIDIAN_SAMPLES: usize = 8;
 
-fn unsupported(what: impl std::fmt::Display) -> String {
+pub(super) fn unsupported(what: impl std::fmt::Display) -> String {
     format!("not supported yet: STEP export of {what}")
 }
 
@@ -109,7 +109,7 @@ fn knots_of(full: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (knots, mults)
 }
 
-fn degree(knots: &[f64], count: usize) -> R<usize> {
+pub(super) fn degree(knots: &[f64], count: usize) -> R<usize> {
     knots.len().checked_sub(count + 1).filter(|d| *d >= 1).ok_or_else(|| "a B-spline whose knots do not fit its points".to_string())
 }
 
@@ -145,7 +145,7 @@ fn rational(h: &[f64; 4]) -> R<(P3, f64)> {
 /// A record curve as the STEP curve, and the parameter shift `t_step - t_record` (non-zero only
 /// for an ellipse with `radii[0] < radii[1]`, which is turned a quarter turn about its normal so
 /// `semi_axis_1 >= semi_axis_2` while keeping its 3D points and direction).
-fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
+pub(super) fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
     Ok(match c {
         BCurve::Line { start, end } => {
             let d = sub(*end, *start);
@@ -826,7 +826,7 @@ impl BrepWriter<'_, '_, '_> {
             let surface = self.surface_id(*f)?;
             associated.push(r(self.g.pcurve(surface, in_uv)));
         }
-        Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
+        Ok(self.g.surface_curve("", kind, curve_3d, associated, PreferredRep::Curve3d))
     }
 
     /// The vertex at a pole of the sphere `surface` when `loops`, all the loops of a face on it,

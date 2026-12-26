@@ -750,6 +750,38 @@ mod tests {
         }
     }
 
+    /// #40200: Export STEP or IGES… on a sketch in the browser writes that sketch alone, beside a body
+    /// and another sketch, in the format of the name chosen.
+    #[test]
+    fn a_sketch_exports_alone_from_its_browser_menu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let mut sketch = |name: &str| {
+            h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+            h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+            let id = h.app.session.active_sketch.unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            id
+        };
+        let rim = sketch("Rim line");
+        sketch("Other line");
+        for (name, holds, leaves_out) in [("rim.step", "'Rim line'", "MANIFOLD_SOLID_BREP("), ("rim.igs", "8HRim line", "Other line")] {
+            let answer = picker(&mut h.app, true);
+            let path = h.dir.join(name);
+            crate::toolbar::export_sketch(&mut h.app, rim);
+            finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
+            for _ in 0..400 {
+                if path.is_file() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                h.frames(1);
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}; {:?}", h.app.status));
+            assert!(text.contains(holds) && !text.contains(leaves_out) && !text.contains("Other line"), "{name}: {text}");
+        }
+    }
+
     /// The sheet-metal Output buttons must ask where to save, not discard the headless
     /// command's returned text (#6847). Cancelling must not export or change the design.
     #[test]

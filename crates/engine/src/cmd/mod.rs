@@ -123,6 +123,7 @@ pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
+mod export_curves;
 mod export_stamp;
 mod extrude_component;
 mod face;

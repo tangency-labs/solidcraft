@@ -3663,6 +3663,80 @@ fn tangent_in_reopened_mixed_space_component_sketch_picks_local_closer_end() {
     assert!(sp0.y.abs() < 1e-6 && sp0.z.abs() < 1e-6 && sp1.y.abs() < 1e-6 && sp1.z.abs() < 1e-6, "{sp0:?} {sp1:?}");
 }
 
+/// A STEP assembly has a component's curves at each of its placements, also a curve of an older
+/// design that stays where it is in the world: with the component placed twice, the reply says so.
+/// The flat file has that curve once, where it is, and nothing to say.
+#[test]
+fn an_exported_assembly_says_that_a_world_curve_is_at_each_placement() {
+    let (mut s, _, _, _) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(17.0, 32.0, 45.0), Vec3::new(17.0, 32.0, 55.0)]).unwrap();
+    s.refresh();
+    run(&mut s, "sketch.finish", json!({}));
+    let path = std::env::temp_dir().join(format!("solidcraft-world-curve-{}.step", std::process::id()));
+    let file = path.to_string_lossy().into_owned();
+    let mut export = |mut p: Value| {
+        p["path"] = Value::from(file.as_str());
+        p["sketch_curves"] = Value::from(true);
+        let reply = run(&mut s, "file.export_step", p);
+        let sets = std::fs::read_to_string(&path).unwrap().matches("=GEOMETRIC_CURVE_SET(").count();
+        (sets, reply["warnings"].to_string().contains("do not move with the component"))
+    };
+    assert_eq!(export(json!({})), (1, true));
+    assert_eq!(export(json!({"structure": "products"})), (1, false));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Beside chosen bodies the placements are parts of their own, so a curve that stays where it is in
+/// the world is in the file once: in the part at the placement the sketch is drawn at, in that
+/// part's coordinates. The curve that moves with the component is at each. With a body chosen at
+/// the other placement alone the first curve has no place, and the reply says so.
+#[test]
+fn a_world_curve_beside_chosen_bodies_is_where_it_stands_or_said_to_be_missing() {
+    let (mut s, component, first, second) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(17.0, 32.0, 45.0), Vec3::new(17.0, 32.0, 55.0)]).unwrap();
+    s.refresh();
+    // In the component from (1,1,1) to (1,1,8): (x,y,z) of it is (20-y,30+x,40+z) of the world here.
+    run(&mut s, "sketch.line3d", json!({"points":[[19,31,41],[19,31,48]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Block"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-world-curve-chosen-{}.step", std::process::id()));
+    let file = path.to_string_lossy().into_owned();
+    // The first point of each line of each part's curve set, and whether the reply says that one is
+    // missing.
+    let export = |s: &mut Session, bodies: &[&str]| {
+        let reply = run(s, "file.export_step", json!({"path": file, "bodies": bodies, "sketch_curves": true}));
+        let text = std::fs::read_to_string(&path).unwrap().replace('\n', "");
+        let entity: std::collections::BTreeMap<&str, &str> = text.split(';').filter_map(|e| e.split_once('=')).collect();
+        // The references in one entity's text, in order.
+        let refs = |of: &str| -> Vec<String> {
+            let ids = of.split('#').skip(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect::<String>());
+            ids.map(|id| format!("#{id}")).collect()
+        };
+        // `TRIMMED_CURVE(name, basis, (first point, parameter), …)`
+        let first = |line: &str| -> Vec<i64> {
+            let point = entity[refs(entity[line])[1].as_str()].strip_prefix("CARTESIAN_POINT('',(").unwrap();
+            point.trim_end_matches(')').split(',').map(|x| x.parse::<f64>().unwrap().round() as i64).collect()
+        };
+        let sets = entity.values().filter(|e| e.starts_with("GEOMETRIC_CURVE_SET("));
+        let mut lines: Vec<Vec<i64>> = sets.flat_map(|set| refs(set)).map(|line| first(&line)).collect();
+        lines.sort();
+        (lines, reply["warnings"].to_string().contains("so they are left out"))
+    };
+    let (at_first, at_second) = ("Block", "Block (Wire owner:2)");
+    // While the second placement is edited the sketch is drawn there: (2,3,5) of the component.
+    assert_eq!(export(&mut s, &[at_second]), (vec![vec![1, 1, 1], vec![2, 3, 5]], false));
+    assert_eq!(export(&mut s, &[at_first]), (vec![vec![1, 1, 1]], true));
+    // At the first placement, which moves nothing, it is the world's own point.
+    run(&mut s, "component.activate", json!({"component":component,"occurrence":first,"path":[first]}));
+    assert_eq!(export(&mut s, &[at_first]), (vec![vec![1, 1, 1], vec![17, 32, 45]], false));
+    assert_eq!(export(&mut s, &[at_first, at_second]), (vec![vec![1, 1, 1], vec![1, 1, 1], vec![17, 32, 45]], false));
+    assert_eq!(export(&mut s, &[at_second]), (vec![vec![1, 1, 1]], true));
+    assert!(s.doc.occurrences.iter().any(|o| o.id == second));
+    let _ = std::fs::remove_file(&path);
+}
+
 fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {
     let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
     let w = sk.wires.iter().find(|w| w.id == id).unwrap();

@@ -49,8 +49,8 @@ pub use solidcraft_kernel_api::measure::ParallelTurnError;
 /// every write refused.
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::step_export::{
-    Ap242Edition, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
+    Ap242Edition, CurveSet, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, SetCurve, StepExport, StepHeader, StepPmi,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
@@ -89,8 +89,9 @@ pub use stub::edge_turn::{angle_between_deg, coaxial_overlap, cone_radius, dista
 pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
 #[cfg(not(feature = "solidcore"))]
 pub use stub::export::{
-    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export, step_export_bodies, step_export_bodies_with_pmi,
-    step_export_products, step_export_with_face_ids,
+    ExportBody, ExportProduct, iges_export_bodies, iges_export_bodies_with_curves, iges_to_step_bytes, like_features, step_export,
+    step_export_bodies, step_export_bodies_with_curves, step_export_bodies_with_pmi, step_export_products, step_export_products_with_curves,
+    step_export_with_face_ids,
 };
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
@@ -245,7 +246,7 @@ pub use solidcraft_kernel_api::PathSpan as PathSeg;
 pub use solidcraft_kernel_api::SweepOptions;
 /// A body's seam extremes and edge polylines, as values, in every build.
 pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtremes};
-pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
+pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve, sketch_record_ellipse, sketch_record_spline};
 /// What a measurement of a body's seams is asked and answers, as values, in every build.
 pub use solidcraft_kernel_api::continuity::{
     ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,

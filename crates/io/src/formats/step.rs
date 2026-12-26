@@ -28,7 +28,7 @@ pub(super) static KIND: WriteKind = WriteKind {
     reply: "Step",
     label: "STEP",
     extension: "step",
-    takes: &["instance_suffix", "stamp", "visible_only", "writer"],
+    takes: &["instance_suffix", "sketch_curves", "stamp", "visible_only", "writer"],
     thumbnail: false,
     writer: &Writer,
     cadmpeg: Some(Cadmpeg::Step),
@@ -53,7 +53,7 @@ struct Writer;
 impl FormatWriter for Writer {
     fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
         what.exact_only()?;
-        let (bytes, notes, _) = crate::export_step_bodies(&what.selected()?, what.name, what.meta, Default::default(), None, None)?;
+        let (bytes, notes, _) = crate::export_step_bodies(&what.selected()?, what.curves, what.name, what.meta, Default::default(), None, None)?;
         Ok((bytes, notes))
     }
 }

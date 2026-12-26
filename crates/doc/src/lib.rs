@@ -52,6 +52,7 @@ pub mod end_plate;
 pub mod end_plate_mating;
 mod envelope;
 mod eval;
+pub mod export_curves;
 pub mod expr;
 pub mod face_anchor;
 pub mod face_numbers;
