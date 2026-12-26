@@ -1,0 +1,1 @@
+offset: Offset Face, Transform Face: a separate piece of the body that touches the moved one stays, also where the face comes nowhere near it; it could come out as a hollow or be gone (#39274)

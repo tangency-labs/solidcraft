@@ -755,6 +755,30 @@ pub struct SearchOption<'a> {
     pub handle: Option<&'a str>,
 }
 
+/// Outcome of [`SearchRowPainter::paint_row`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchRowPaint {
+    /// Fall back to painting the standard UI label text.
+    Fallback,
+    /// Custom row content fit completely inside the row rect.
+    Painted,
+    /// Custom row content was clipped/faded to fit; show the full label on hover.
+    PaintedTruncated,
+}
+
+/// Optional custom row painter for a searchable dropdown (for example, rendering font names in
+/// their own typeface). Invoked only for rows inside or near the scroll viewport.
+pub trait SearchRowPainter {
+    /// Called once per frame while the popup is open, before visible rows paint.
+    fn begin(&mut self, _ui: &Ui, _row_size: egui::Vec2) {}
+    /// Paint `option` inside `rect` using `ink`.
+    fn paint_row(&mut self, ui: &mut Ui, rect: egui::Rect, option: &SearchOption<'_>, ink: egui::Color32) -> SearchRowPaint;
+    /// Hint that an off-screen row just outside the viewport may scroll into view soon.
+    fn prefetch(&mut self, _option: &SearchOption<'_>) {}
+    /// Called once per frame after visible and overscan rows have been visited.
+    fn end(&mut self, _ctx: &egui::Context) {}
+}
+
 /// Searchable dropdown with an optional custom-value action and loading message.
 /// Focuses the search box on opening. The editor keeps its usual key handling; Escape closes
 /// the popup regardless of which widget has focus.
@@ -775,7 +799,29 @@ pub fn searchable_dropdown(
         current,
         filter,
         options,
-        SearchMenu { custom, pending, icon: None, fit_contents: false, keyboard_selection: false },
+        SearchMenu { custom, pending, icon: None, fit_contents: false, keyboard_selection: false, painter: None },
+    )
+}
+
+/// [`searchable_dropdown`] with a host-supplied [`SearchRowPainter`] for visible rows.
+#[allow(clippy::too_many_arguments)]
+pub fn searchable_dropdown_with_painter(
+    ui: &mut Ui,
+    id: &str,
+    current: &str,
+    filter: &mut String,
+    options: &[SearchOption<'_>],
+    custom: Option<&str>,
+    pending: Option<&str>,
+    painter: &mut dyn SearchRowPainter,
+) -> Option<String> {
+    searchable_dropdown_with(
+        ui,
+        id,
+        current,
+        filter,
+        options,
+        SearchMenu { custom, pending, icon: None, fit_contents: false, keyboard_selection: false, painter: Some(painter) },
     )
 }
 
@@ -799,7 +845,29 @@ pub fn searchable_dropdown_fitting(
         current,
         filter,
         options,
-        SearchMenu { custom: None, pending, icon: None, fit_contents: true, keyboard_selection },
+        SearchMenu { custom: None, pending, icon: None, fit_contents: true, keyboard_selection, painter: None },
+    )
+}
+
+/// [`searchable_dropdown_fitting`] with a host-supplied [`SearchRowPainter`] for visible rows.
+#[allow(clippy::too_many_arguments)]
+pub fn searchable_dropdown_fitting_with_painter(
+    ui: &mut Ui,
+    id: &str,
+    current: &str,
+    filter: &mut String,
+    options: &[SearchOption<'_>],
+    pending: Option<&str>,
+    keyboard_selection: bool,
+    painter: &mut dyn SearchRowPainter,
+) -> Option<String> {
+    searchable_dropdown_with(
+        ui,
+        id,
+        current,
+        filter,
+        options,
+        SearchMenu { custom: None, pending, icon: None, fit_contents: true, keyboard_selection, painter: Some(painter) },
     )
 }
 
@@ -818,6 +886,7 @@ struct SearchMenu<'a> {
     icon: Option<&'static str>,
     fit_contents: bool,
     keyboard_selection: bool,
+    painter: Option<&'a mut dyn SearchRowPainter>,
 }
 
 fn searchable_dropdown_with(
@@ -828,7 +897,7 @@ fn searchable_dropdown_with(
     options: &[SearchOption<'_>],
     menu: SearchMenu<'_>,
 ) -> Option<String> {
-    let SearchMenu { custom, pending, icon, fit_contents, keyboard_selection } = menu;
+    let SearchMenu { custom, pending, icon, fit_contents, keyboard_selection, painter } = menu;
     super::settings_search::note_current(ui, current);
     let mut chosen = None;
     let row = label(ui).to_owned();
@@ -871,6 +940,16 @@ fn searchable_dropdown_with(
         }
     }
     let popup = super::container::show_combo(ui, ui.make_persistent_id(egui::IdSalt::new(id)), combo, |ui| {
+        let t = Tokens::get();
+        let popup_min_width = if painter.is_some() {
+            let most = (ui.ctx().content_rect().width() - t.space_24 * 2.0).max(0.0);
+            dimension(t.form_card_width.min(most))
+        } else {
+            0.0
+        };
+        if popup_min_width > 0.0 {
+            ui.set_min_width(ui.available_width().max(popup_min_width));
+        }
         // Opted-in pickers keep editor focus while arrows move the highlighted result.
         // Only those pickers consume Enter before it reaches an enclosing dialog.
         let search_id = state.with("editor");
@@ -951,12 +1030,90 @@ fn searchable_dropdown_with(
             // Keep the chosen value when newly discovered options change the row order.
             ui.data_mut(|data| data.insert_temp(cursor_id, option.value.to_owned()));
         }
-        egui::ScrollArea::vertical()
+        let scroll_area = egui::ScrollArea::vertical()
             .id_salt(format!("{id}_list"))
-            .max_height(Tokens::get().space_24 * 10.0)
-            .min_scrolled_height(if fit_contents { 0.0 } else { Tokens::get().space_24 * 10.0 })
-            .auto_shrink([false, fit_contents])
-            .show(ui, |ui| {
+            .max_height(t.space_24 * 10.0)
+            .min_scrolled_height(if fit_contents { 0.0 } else { t.space_24 * 10.0 })
+            .auto_shrink([false, fit_contents]);
+        if let Some(row_painter) = painter {
+            let item_h = t.space_24;
+            let spacing = ui.spacing().item_spacing.y;
+            let stride = item_h + spacing;
+            let trailing_pending = !fit_contents && pending.is_some();
+            let total_rows = visible.len() + usize::from(trailing_pending);
+            let total_height = if total_rows == 0 { 0.0 } else { (total_rows as f32 * stride - spacing).max(0.0) };
+            scroll_area.show_viewport(ui, |ui, viewport| {
+                let list_width = dimension(ui.available_width().max(popup_min_width));
+                ui.set_min_size(vec2(list_width, total_height));
+                let origin = ui.max_rect().min;
+                if (up || down)
+                    && let Some(cursor_idx) = cursor
+                {
+                    let cursor_rect =
+                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + cursor_idx as f32 * stride), vec2(list_width, item_h));
+                    ui.scroll_to_rect(cursor_rect, Some(egui::Align::Center));
+                }
+                let first = if stride > 0.0 { (viewport.min.y / stride).floor().max(0.0) as usize } else { 0 };
+                let last = if stride > 0.0 { ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(total_rows) } else { total_rows };
+                let visible_end = last.min(visible.len());
+                let visible_start = first.min(visible_end);
+                let text_pad = ui.spacing().button_padding.x;
+                let text_width = (list_width - 2.0 * text_pad).max(0.0);
+                row_painter.begin(ui, vec2(text_width, item_h));
+                let button_font = egui::TextStyle::Button.resolve(ui.style());
+                for index in visible_start..visible_end {
+                    let Some(option) = visible.get(index) else { continue };
+                    let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + index as f32 * stride), vec2(list_width, item_h));
+                    let selected = cursor.map_or(current == option.label, |cursor| cursor == index);
+                    let row_id = ui.make_persistent_id(("search_row", index, option.value));
+                    let response = ui.interact(row_rect, row_id, egui::Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, option.label));
+                    let visuals = ui.style().interact_selectable(&response, selected);
+                    if selected || response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(row_rect, visuals.corner_radius, visuals.weak_bg_fill);
+                    }
+                    let ink = visuals.text_color();
+                    let text_rect = egui::Rect::from_min_max(
+                        egui::pos2(row_rect.left() + text_pad, row_rect.top()),
+                        egui::pos2((row_rect.right() - text_pad).max(row_rect.left() + text_pad), row_rect.bottom()),
+                    );
+                    let truncated = match row_painter.paint_row(ui, text_rect, option, ink) {
+                        SearchRowPaint::Painted => false,
+                        SearchRowPaint::PaintedTruncated => true,
+                        SearchRowPaint::Fallback => super::text::paint_text_char_elided(ui, text_rect, option.label, button_font.clone(), ink),
+                    };
+                    if let Some(handle) = option.handle {
+                        solidcraft_ui_registry::publish_handle(handle, row_rect.center());
+                    }
+                    let clicked = response.clicked();
+                    if truncated {
+                        response.backing_on_hover_text(option.label);
+                    }
+                    if clicked {
+                        chosen = Some(option.value.to_owned());
+                        ui.close();
+                    }
+                }
+                const OVERSCAN: usize = 4;
+                let pre_start = visible_start.saturating_sub(OVERSCAN);
+                let post_end = (visible_end + OVERSCAN).min(visible.len());
+                for index in (pre_start..visible_start).chain(visible_end..post_end) {
+                    if let Some(option) = visible.get(index) {
+                        row_painter.prefetch(option);
+                    }
+                }
+                row_painter.end(ui.ctx());
+                if trailing_pending
+                    && let Some(pending) = pending
+                    && (first..last).contains(&visible.len())
+                {
+                    let pending_rect =
+                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + visible.len() as f32 * stride), vec2(list_width, item_h));
+                    paint_text(ui, pending_rect, pending, egui::TextStyle::Body.resolve(ui.style()), t.form_dim, false);
+                }
+            });
+        } else {
+            scroll_area.show(ui, |ui| {
                 for (index, option) in visible.iter().enumerate() {
                     let response = ui.selectable_label(cursor.map_or(current == option.label, |cursor| cursor == index), option.label);
                     if (up || down) && cursor == Some(index) {
@@ -974,6 +1131,7 @@ fn searchable_dropdown_with(
                     ui.label(pending);
                 }
             });
+        }
         if fit_contents && let Some(pending) = pending {
             ui.label(pending);
         }
@@ -2119,7 +2277,7 @@ fn cell_editor_frame(
         .hint_text(solidcraft_ui_text::tr_label(hint))
         .font(if frame { egui::FontId::monospace(t.font_label) } else { egui::FontId::proportional(t.font_label) })
         .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
-        .text_color(if invalid { t.form_error } else { t.form_ink })
+        .text_color(if invalid { t.error_ink() } else { t.form_ink })
         .clip_text(true);
     let editor = if reserve > 0.0 {
         let inset = cell_inset.round() as i8;
@@ -2246,10 +2404,13 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
     let (ctx, enabled) = (ui.ctx().clone(), ui.is_enabled());
     let focus_color = solidcraft_theme::TabAccent::number_focus_color(ui);
     let area = Container::new(&ctx, Surface::Popup).area(id.with("wide")).fixed_pos(rect.min).constrain(true).order(egui::Order::Foreground);
+    // An imported theme's fill may be translucent. The editor lies over other cells, so it is
+    // painted as that fill looks on the dialog body, which its error text is chosen for.
+    let popup_background = solidcraft_theme::composite(t.control_fill, t.dialog_body.to_opaque());
     let shown = area.show(&ctx, |ui| {
         ui.visuals_mut().selection.stroke.color = focus_color;
         let frame = Container::popup_frame(ui.style())
-            .fill(t.control_fill)
+            .fill(popup_background)
             .stroke(egui::Stroke::NONE)
             .corner_radius(t.control_radius)
             .inner_margin(0.0)
@@ -2270,7 +2431,7 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                             .corner_radius(t.control_radius),
                     )
                     .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
-                    .text_color(if invalid { t.form_error } else { t.form_ink });
+                    .text_color(if invalid { t.error_ink_over(popup_background) } else { t.form_ink });
                 let mut response = ui.add(editor);
                 // The area's first frame is a sizing pass that disables its widgets, and egui
                 // takes the focus from a disabled one: hand it straight back.
@@ -2293,10 +2454,11 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                 publish(ui, &response, egui::Role::TextInput);
                 let (text, error) = note;
                 if !text.is_empty() {
+                    let ink = if error { t.error_report_ink_over(popup_background) } else { t.form_dim };
                     ui.add_space(t.space_2);
                     ui.horizontal(|ui| {
                         ui.add_space(inset);
-                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if error { t.form_error } else { t.form_dim })).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(ink)).wrap());
                     });
                     ui.add_space(t.space_2);
                 }
@@ -2540,7 +2702,7 @@ pub fn searchable_icon_dropdown(ui: &mut Ui, icon: &'static str, label: &str, fi
         label,
         filter,
         options,
-        SearchMenu { custom: None, pending: None, icon: Some(icon), fit_contents: false, keyboard_selection: false },
+        SearchMenu { custom: None, pending: None, icon: Some(icon), fit_contents: false, keyboard_selection: false, painter: None },
     )
 }
 

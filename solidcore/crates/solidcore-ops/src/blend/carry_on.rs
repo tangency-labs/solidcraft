@@ -28,6 +28,17 @@ pub enum CarryOnBool {
     Intersect,
 }
 
+/// The thin lids that close the holes in one flat face ([`CarryOnOps::closing`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lids {
+    /// The face.
+    pub face: usize,
+    /// How far along its normal they go, from and to.
+    pub depth: [f64; 2],
+    /// Their outlines, in the frame of the face's slab.
+    pub outlines: Vec<Region2>,
+}
+
 /// The operations [`carry_on`] and [`fill_past_rim`] run on an application's bodies. `body` in
 /// each step is the body the blend was asked on.
 pub trait CarryOnOps {
@@ -72,8 +83,26 @@ pub trait CarryOnOps {
         b: &Self::Body,
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
-    /// The sheet of the asked body's face `c`, whole over the feet of the pins and bosses that
-    /// stand on it, as a round that covers one fills the space above it, and what stands there
+    /// `close`: the asked body with thin `lids` under its faces, those of each face with a hole in
+    /// it. Lids that failed once fail again however the blend is made, and only after the
+    /// boolean has tried every way it has, so an application whose callers try a refused blend
+    /// more than once may keep that failure and give it again instead.
+    ///
+    /// # Errors
+    /// The application's.
+    fn closing(
+        &self,
+        lids: &[Lids],
+        close: impl FnOnce() -> Result<Option<Self::Body>, Self::Error>,
+    ) -> Result<Option<Self::Body>, Self::Error>;
+    /// What stands on the asked body's face `c`, and its holes ([`super::raised_ordered`]).
+    ///
+    /// # Errors
+    /// The application's.
+    fn raised(&self, c: &CarriedFace) -> Result<Raised, Self::Error>;
+    /// The sheet of the asked body's face `c` and the faces it runs on into in its own plane
+    /// ([`Raised::faces`]), whole over the feet of the pins and bosses that stand on them, as a
+    /// round that covers one fills the space above it, and what stands there
     /// ([`super::raised_ordered`]).
     ///
     /// # Errors
@@ -113,6 +142,13 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn closed(&self, b: Self::Body) -> Result<Self::Body, Self::Error>;
+    /// Whether `joined` (`body` with its blend) keeps the holes in the bosses beside the edge
+    /// ([`super::lost_beside`]): the round on the carried-on body is not asked, since the slab
+    /// closes holes that are open again in `joined`.
+    ///
+    /// # Errors
+    /// The application's.
+    fn keeps_features(&self, joined: &Self::Body) -> Result<bool, Self::Error>;
     /// Whether `rounded` (the blend of `carried`, the asked body with `face` carried on) rolled
     /// off the edge's other face onto a sharp edge of it.
     ///
@@ -339,6 +375,171 @@ fn lacks_blend_of<O: CarryOnOps>(
         .any(|s| !matches!(ops.boolean(&missing, s, CarryOnBool::Intersect), Ok(None)))
 }
 
+/// What became of a blend made with the holes in its faces closed ([`blend_over_holes`]).
+#[derive(Debug)]
+pub enum OverHoles<B> {
+    /// It does not apply, the blend fails without the holes too, or it fills a hole in a boss beside
+    /// the edge ([`CarryOnOps::keeps_features`]).
+    No,
+    /// The blend builds without the holes, but they can't be cut out of it here: whatever else
+    /// builds on the body with its holes is not that blend.
+    Refused,
+    /// The body with the blend and its holes.
+    Built(Carried<B>),
+}
+
+/// A concave blend on one straight edge where a flat face beside it ends before the blend's contact
+/// line (a wall lower than its round) and either of those faces has a hole. Without the hole the
+/// blend rolls on over what the face ends at; the hole makes the kernel refuse that, and with the
+/// face carried on instead ([`carry_on`]) the blend runs on past the face's end and is cut off
+/// square there (solidcraft#39498). So the holes are closed with thin lids under their faces,
+/// `blend` made on that body, and what it adds, less the holes' own columns straight out of their
+/// faces, joined to `body`: the blend as it is without the holes, less the holes. The column of one
+/// that leans a little runs along its axis. A hole at a greater angle, one no deeper than the kernel
+/// reads it, or one wider at a mouth that is not made of lines and arcs, has no such column, and is
+/// refused where the blend builds. Where a face ends so near the contact line that the blend is as good as
+/// level with it there ([`Raised::ledge`]), what can't be built this way is left to [`carry_on`],
+/// whose blend then has no ledge. Else only the faces that hold the whole contact line are carried
+/// on for it: the blend then still rolls on over the end of the other. `found`: the edge's faces, as [`super::carried_faces`] gives them;
+/// `size`: the body's size.
+///
+/// # Errors
+/// The step that failed before or after the blend.
+pub fn blend_over_holes<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    found: &[CarriedFace],
+    size: f64,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
+    let faces = found
+        .iter()
+        .map(|c| ops.raised(c).map(|r| (c, r)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed("reading the holes in the flat faces"))?;
+    if !faces.iter().any(|(_, r)| r.short) || faces.iter().all(|(_, r)| r.lids.is_empty()) {
+        return Ok(OverHoles::No);
+    }
+    let whole: Vec<CarriedFace> = faces
+        .iter()
+        .filter(|(_, r)| !r.ledge)
+        .map(|&(c, _)| *c)
+        .collect();
+    match over_holes(ops, body, &faces, size, &blend) {
+        out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
+        _ if whole.len() == faces.len() => Ok(OverHoles::No),
+        out => match carry_on(ops, body, &whole, size, &blend) {
+            Ok(Some(built)) => Ok(OverHoles::Built(built)),
+            _ => out,
+        },
+    }
+}
+
+/// The steps of [`blend_over_holes`] on `faces`, each with what [`CarryOnOps::raised`] says of it.
+fn over_holes<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    faces: &[(&CarriedFace, Raised)],
+    size: f64,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Result<OverHoles<O::Body>, StepFailure<O::Error>> {
+    let plane = |c: &CarriedFace| Plane {
+        origin: v(c.origin),
+        x: v(c.along),
+        y: v(c.across),
+    };
+    let what = "closing the holes in the flat faces";
+    let holed = || faces.iter().filter(|(_, r)| !r.lids.is_empty());
+    let lids: Vec<Lids> = holed()
+        .map(|(c, r)| Lids {
+            face: c.face,
+            depth: r.lid_depth,
+            outlines: r.lids.clone(),
+        })
+        .collect();
+    let closed = ops.closing(&lids, || {
+        let mut closed: Option<O::Body> = None;
+        for (c, raised) in holed() {
+            let [from, to] = raised.lid_depth;
+            for lid in &ops.extrude(&plane(c), &raised.lids, from, to)? {
+                let so_far = closed.as_ref().unwrap_or(body);
+                closed = ops.boolean(so_far, lid, CarryOnBool::Union)?;
+                if closed.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(closed)
+    });
+    let closed = closed.map_err(failed(what))?.ok_or_else(nothing(what))?;
+    let Ok(rounded) = blend(&closed) else {
+        return Ok(OverHoles::No);
+    };
+    if faces.iter().any(|(_, r)| r.unopened) {
+        return Ok(OverHoles::Refused);
+    }
+    let what = "taking the material the blend adds without the holes";
+    let mut added = ops
+        .boolean(&rounded, &closed, CarryOnBool::Cut)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let what = "cutting the holes out of the blend";
+    let bounds = ops.exact_bounds(&added).map_err(failed(what))?;
+    let room = solidcore::blend::carried_face::keep_room(
+        [bounds.min.x, bounds.min.y, bounds.min.z],
+        [bounds.max.x, bounds.max.y, bounds.max.z],
+        size,
+    );
+    for (c, raised) in faces {
+        // the blend may fill a closed hole, and what covers it stands over some of that: no column
+        // takes it out there
+        added = without_plugs(ops, added, &plane(c), &raised.covered, [room.below, 0.0])?;
+        let mut columns = Vec::new();
+        if !raised.open.is_empty() {
+            let square = ops.extrude(&plane(c), &raised.open, room.below, room.room);
+            columns = square.map_err(failed(what))?;
+        }
+        for (plane, outline) in &raised.open_aside {
+            let one = std::slice::from_ref(outline);
+            let leaning = ops.extrude(plane, one, room.below, room.room);
+            columns.extend(leaning.map_err(failed(what))?);
+        }
+        for column in &columns {
+            added = ops
+                .boolean(&added, column, CarryOnBool::Cut)
+                .map_err(failed(what))?
+                .ok_or_else(nothing(what))?;
+        }
+    }
+    let what = "joining the blend to the body";
+    let joined = ops
+        .boolean(body, &added, CarryOnBool::Union)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let joined = ops
+        .closed(joined)
+        .map_err(failed("checking that the result is closed"))?;
+    // a hole in a boss beside the edge that the blend filled: as where the holes can't be closed
+    if !ops
+        .keeps_features(&joined)
+        .map_err(failed("checking the holes in the bosses beside the edge"))?
+    {
+        return Ok(OverHoles::No);
+    }
+    let what = "measuring the result";
+    if ops.volume(&joined).map_err(failed(what))? > ops.volume(body).map_err(failed(what))? {
+        Ok(OverHoles::Built(Carried {
+            body: joined,
+            history: true,
+        }))
+    } else {
+        Err(StepFailure {
+            what: "checking that the result adds material",
+            cause: StepCause::AddsNone,
+        })
+    }
+}
+
 /// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
 /// built with that face carried on, for each of `found` (the edge's carried faces, as
 /// [`super::carried_faces`] gives them) in turn until one builds: `blend` of the edge on `body`
@@ -485,6 +686,12 @@ pub fn carry_on<O: CarryOnOps>(
                 (joined, added, false)
             }
         };
+        if !ops
+            .keeps_features(&joined)
+            .map_err(failed("checking the holes in the bosses beside the edge"))?
+        {
+            return Err(None);
+        }
         if let Some(added) = added.filter(|added| fills_behind_other(ops, c, added, room.room)) {
             filled.borrow_mut().get_or_insert(FilledBehind {
                 face: *c,
