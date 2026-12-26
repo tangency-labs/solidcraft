@@ -170,11 +170,52 @@ fn save_file(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let bytes = file_bytes(s, id, &design, &whole_file).map_err(|e| bad(cmd, e))?;
     solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
-    solidcraft_io::write_atomic(Path::new(&whole_file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+    if !holds(&whole_file, &bytes) {
+        check_not_read_only(&whole_file)?;
+        solidcraft_io::write_atomic(Path::new(&whole_file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+    }
     let was_kept = s.drawing_files.insert(id, whole_file.clone()).is_some();
     let in_design_file = s.drawing_kept_in_its_file(id);
     let moved_out = !was_kept && in_design_file;
     to_reply(cmd, SaveFileResult { path: whole_file, bytes: bytes.len(), drawing: ids::encode(id), design, moved_out, param_warnings: Vec::new() })
+}
+
+/// Whether the drawing file at `file` already holds `bytes`: a save leaves such a file alone,
+/// read-only or not.
+fn holds(file: &str, bytes: &[u8]) -> bool {
+    solidcraft_io::vfs::read(file, bytes.len()).is_ok_and(|disk| disk == bytes)
+}
+
+/// A drawing file marked read-only on disk is never replaced, as a design's file is not: Unix
+/// would let the rename through.
+fn check_not_read_only(file: &str) -> Result<()> {
+    if solidcraft_io::safe_write::is_read_only_on_disk(Path::new(file)) {
+        return Err(EngineError::Other(format!(
+            "{file}: the drawing file is read-only on disk; save the drawing to another file with drawing.save_file"
+        )));
+    }
+    Ok(())
+}
+
+/// [`check_not_read_only`] for every drawing file a save of the design to `design` changes: asked
+/// before the save writes anything.
+pub(crate) fn check_writable(s: &Session, design: &str) -> Result<()> {
+    if !s.writes_drawing_files(design) {
+        return Ok(());
+    }
+    for (&id, file) in &s.drawing_files {
+        if s.doc.drawing(id).is_none() {
+            continue;
+        }
+        solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
+        if let Err(refused) = check_not_read_only(file) {
+            let bytes = file_bytes(s, id, design, file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+            if !holds(file, &bytes) {
+                return Err(refused);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The bytes of the drawing file at `file` for the design's drawing `id`, with the design saved at
@@ -209,7 +250,9 @@ pub(crate) fn write_all(s: &Session, design: &str) -> Result<()> {
         }
         solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
         let bytes = file_bytes(s, id, design, file).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
-        solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        if !holds(file, &bytes) {
+            solidcraft_io::write_atomic(Path::new(file), &bytes, false).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+        }
         // This drawing is complete. A portal replacement cannot be interrupted, but
         // the next drawing and the design's own file can still be stopped.
         if let Some(progress) = solidcraft_doc::progress::current() {
