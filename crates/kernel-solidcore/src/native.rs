@@ -149,6 +149,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         meshes: _,
         unchecked: _,
         rounds: _,
+        rounds_extended: _,
         known: _,
     } = body;
     EncodedIdentity {
@@ -318,7 +319,11 @@ pub(crate) fn decode_record_body(bytes: &[u8], make: fn(solidcore_record::brep::
         let saved = file::decode(bytes).map_err(refused)?;
         check(&saved)?;
         let size = saved.runtime.size;
-        let mut body = make(saved.solid)?;
+        let (solid, note) = within_tolerance_limit(saved.solid);
+        let mut body = make(solid)?;
+        if let Some(note) = note {
+            body = body.with_import_note(note);
+        }
         if size > 0.0 {
             body.size = size;
         }
@@ -447,6 +452,20 @@ pub(crate) fn smlib_record_ordered(
     record: &solidcore_record::brep::Brep,
 ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     smlib_record_ordered_with(record, false)
+}
+
+/// [`smlib_record_ordered`] of a record whose faces `unchecked` (record face indices, sorted) are
+/// unproved ([`Body::unchecked_faces`]): they are taken with their stated bounds, not refused,
+/// and the results made of them are asked which they hold.
+pub(crate) fn smlib_record_ordered_unchecked(
+    record: &solidcore_record::brep::Brep,
+    unchecked: &[usize],
+) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
+    let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
+    crate::rigor::carries(unchecked);
+    let brep = solidcraft_smlib::Brep::from_record_unchecked(record, true, unchecked).map_err(|e| crate::smlib_error("SMLib", e))?;
+    let order = numbering(record, &brep);
+    Ok((brep, order))
 }
 
 /// [`smlib_record_ordered`], keeping the record's shell order as proven where `enclosing_first`
@@ -600,6 +619,24 @@ fn check(saved: &Saved) -> Result<()> {
     solidcore_ops::record_check::geometry(&saved.solid).map_err(invalid)
 }
 
+/// A stored `record` with no edge or vertex tolerance above the most a body may have
+/// ([`solidcraft_smlib::flat::MAX_TOLERANCE`]), which nothing can measure or work on. SolidCraft
+/// 0.70.0 saved such bodies: it read very inaccurate STEP parts with tolerances of twice their
+/// gaps. Every other record comes back as it is. The second value is what to say of a body whose
+/// geometry is further apart than that: it is read back all the same.
+pub(crate) fn within_tolerance_limit(mut record: solidcore_record::brep::Brep) -> (solidcore_record::brep::Brep, Option<String>) {
+    let most = solidcraft_smlib::flat::MAX_TOLERANCE;
+    let mut lowered = false;
+    let tolerances = record.edges.iter_mut().map(|e| &mut e.tolerance).chain(record.vertices.iter_mut().map(|v| &mut v.tolerance));
+    for tolerance in tolerances.filter(|t| **t > most) {
+        *tolerance = most;
+        lowered = true;
+    }
+    let apart = if lowered { solidcore_ops::record_check::agreement(&record).err() } else { None };
+    let note = apart.map(|e| format!("some of its edges lie more than {most} mm apart, so work on it may fail: {e}"));
+    (record, note)
+}
+
 /// How many values `v` is (a collection and each of its items): [`file::MAX_VALUES`] at most.
 #[cfg(test)]
 fn value_nodes(v: &serde_json::Value) -> usize {
@@ -620,6 +657,34 @@ mod tests {
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
     use std::sync::Arc;
+
+    /// A 4 x 3 x 2 mm box stored with an edge tolerance over 1 mm, as 0.70.0 stored some imported
+    /// parts: read back at 1 mm, it measures 24 mm³. With a corner really 1.2 mm off its edges it
+    /// is still read back, and says so.
+    #[test]
+    fn a_stored_body_with_a_tolerance_over_the_limit_is_still_a_body() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 2.0)).unwrap();
+        let mut record = body.record().clone();
+        record.edges[0].tolerance = 1.04;
+        for v in record.edges[0].vertices {
+            record.vertices[v as usize].tolerance = 1.04;
+        }
+        let back = |record: &solidcore_record::brep::Brep| {
+            let stored = Body::from_record(record.clone()).unwrap();
+            assert!(crate::measure(&stored).is_err(), "not usable as it is");
+            decode_native_body(&encode_native_body(&stored).unwrap()).unwrap()
+        };
+        let read = back(&record);
+        assert!((crate::measure(&read).unwrap().volume - 24.0).abs() < 1e-9);
+        assert!(read.import_note.is_none(), "{:?}", read.import_note);
+
+        let corner = record.edges[0].vertices[0] as usize;
+        record.vertices[corner].point[2] += 1.2;
+        record.vertices[corner].tolerance = 1.5;
+        let read = back(&record);
+        assert_eq!(read.face_count(), 6);
+        assert!(read.import_note.is_some_and(|n| n.contains("more than 1 mm apart")));
+    }
 
     #[test]
     fn an_encoded_identity_misses_when_anything_the_encoder_reads_changes() {
