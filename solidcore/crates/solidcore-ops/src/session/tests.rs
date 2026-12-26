@@ -1425,3 +1425,58 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
 }
+
+/// #38881: an operation refused after a curve was moved on, in either way, is done once more with
+/// neither, and only then. What stands the first time is returned, also where the second would too;
+/// a refusal stays the first.
+#[test]
+fn an_operation_refused_after_a_curve_was_moved_on_is_done_again_without() {
+    let run = |past: bool, moved: bool, answers: [Result<u32>; 2]| {
+        let (ran, mut answers) = (Cell::new(0), answers.into_iter());
+        let answer = settling_moved_curves(
+            || {
+                ran.set(ran.get() + 1);
+                PAST_SIDES.with(|c| {
+                    let c = c.borrow();
+                    assert_eq!(c.are_left_out(), ran.get() == 2);
+                    assert_eq!(c.moves_are_left_out(), ran.get() == 2);
+                    if past {
+                        c.note();
+                    }
+                    if moved {
+                        c.note_move();
+                    }
+                });
+                answers.next().unwrap()
+            },
+            |r| matches!(r, Ok(_) | Err(Error::Cancelled)),
+        );
+        (answer, ran.get())
+    };
+    for (past, moved) in [(true, false), (false, true), (true, true)] {
+        let two = |a, b| run(past, moved, [a, b]);
+        assert!(matches!(two(Err(Error::Empty), Ok(2)), (Ok(2), 2)));
+        assert!(matches!(two(Ok(1), Ok(2)), (Ok(1), 1)));
+        let twice = two(Err(Error::Empty), Err(Error::Argument));
+        assert!(matches!(twice, (Err(Error::Empty), 2)));
+        let stopped = two(Err(Error::Cancelled), Ok(2));
+        assert!(matches!(stopped, (Err(Error::Cancelled), 1)));
+    }
+    let neither = run(false, false, [Err(Error::Empty), Ok(2)]);
+    assert!(matches!(neither, (Err(Error::Empty), 1)));
+
+    // (inside another's second try it is done once)
+    let (outer, ran) = (StepsPastSides::left_out(), Cell::new(0));
+    let answer = stepping_past_sides(outer.clone(), || {
+        settling_moved_curves(
+            || {
+                ran.set(ran.get() + 1);
+                PAST_SIDES.with(|c| c.borrow().note_move());
+                Err::<u32, _>(Error::Empty)
+            },
+            Result::is_ok,
+        )
+    });
+    assert!(matches!(answer, Err(Error::Empty)));
+    assert!(ran.get() == 1 && outer.any_move());
+}

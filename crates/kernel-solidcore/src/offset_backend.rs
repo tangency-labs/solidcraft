@@ -420,7 +420,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    let attempt = |t: f64| {
+    let tried = |t: f64| {
         let first = by(t, ShellRules::Usual);
         let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
         if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
@@ -436,6 +436,9 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
+    // Refused by all of these after an intersection was moved on past a side or on to a crease, all
+    // of them are tried once more without that (#38881).
+    let attempt = |t: f64| crate::steps_past_sides::settled(|| tried(t), |done| done.as_ref().err().map(|refusal| &refusal.0));
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
         Err(refusal) => {
