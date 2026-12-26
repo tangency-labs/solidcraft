@@ -24,6 +24,12 @@ use crate::topology::edgeuse::p1 as eu1;
 const OP: &str = "blend::fillet_executive::session::outline_rims";
 
 impl FilletSession<'_> {
+    /// [width, radius] of a round limited by a very narrow face.
+    #[must_use]
+    pub fn narrow_kept_face(&self) -> Option<[f64; 2]> {
+        self.narrow_kept_face
+    }
+
     /// With the exact round classes it builds on, a lone constant round of circular section
     /// whose ball would take material past a rim of its face rolls on the surfaces that make
     /// it end on the body's outline: each solver offset surface whose face it leaves is
@@ -103,7 +109,7 @@ impl FilletSession<'_> {
         let Some(supports) = outline_supports(k, target, edge, faces, offsets, tangency)? else {
             return Ok(());
         };
-        for (rail, support) in supports.into_iter().enumerate() {
+        for (rail, support) in supports.surfaces.into_iter().enumerate() {
             let Some(support) = support else {
                 continue;
             };
@@ -161,6 +167,7 @@ impl FilletSession<'_> {
                 *slot = Some(copy);
             }
         }
+        self.narrow_kept_face = supports.narrow_face;
         Ok(())
     }
 }

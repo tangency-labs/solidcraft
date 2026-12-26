@@ -1788,6 +1788,15 @@ fn narrow_chamfer_note(width: f64, asked: f64) -> String {
     format!("the chamfer is {} mm at its narrowest, {} mm asked", show_mm((width * 100.0).floor() / 100.0), show_mm(asked))
 }
 
+/// A narrow face stopped the round even though its radius did not need reducing.
+fn kept_face_note(width: f64, radius: f64) -> String {
+    format!(
+        "the {} mm radius round ends at the far edge of a {} mm wide face. Turn off Keep Edges (overflow: roll_past) to cut past it",
+        show_mm(radius),
+        show_mm(width)
+    )
+}
+
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
 fn reduced_note(used: &[f64], asked: f64) -> String {
     let mut values: Vec<f64> = used.iter().copied().filter(|r| *r < asked).collect();
@@ -40080,7 +40089,8 @@ fn eval_feature_kind(
                 // Each corner setback stays on its corner as the edge picks do.
                 let on_body: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
                 let at_corners = with_setbacks_at(f, &setback_corners(&mb.body, f, &on_body));
-                let (nb, used, tapered) = blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
+                let build = || blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note);
+                let ((nb, used, tapered), kept_face) = kernel::with_kept_face_report(build).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);
@@ -40089,6 +40099,9 @@ fn eval_feature_kind(
                 let mut group_notes = Vec::new();
                 if let Some(n) = note {
                     group_notes.push(n);
+                }
+                if let Some([width, radius]) = kept_face {
+                    group_notes.push(kept_face_note(width, radius));
                 }
                 if let Some(n) = left_sharp_note(&nb.body, &beyond, picked, &f.kind, closed_chain) {
                     group_notes.push(n);

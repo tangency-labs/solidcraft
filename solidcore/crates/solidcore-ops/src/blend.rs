@@ -1416,6 +1416,8 @@ struct ConcaveTrim {
     limit: std::cell::Cell<PolygonLimit>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: std::cell::Cell<bool>,
+    /// Only the passes retained by this attempt contribute to its report.
+    narrow_kept_face: std::cell::Cell<Option<[f64; 2]>>,
     /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
     pieces: PieceLength,
     /// Its sessions build an End across a notch split along the notch's line
@@ -1470,6 +1472,7 @@ impl ConcaveTrim {
             unmapped_edge: std::cell::Cell::new(false),
             limit: std::cell::Cell::new(PolygonLimit::default()),
             keep_edges: std::cell::Cell::new(true),
+            narrow_kept_face: std::cell::Cell::new(None),
             pieces: PieceLength::Short,
             split_ends: SplitEnds::No,
             ride_edges: false,
@@ -1581,6 +1584,7 @@ enum RollOverStep<'a> {
 
 /// What one pass made: the faces new after it, and each set-back corner's patch.
 struct Made {
+    narrow_kept_face: Option<[f64; 2]>,
     faces: Vec<FaceId>,
     patches: Vec<Vec<FaceId>>,
 }
@@ -2115,7 +2119,7 @@ fn pass_on(
     p.trim.unmapped_edge.set(false);
     let before = face_set(b);
     let mut fit_edge = None;
-    let done = {
+    let (done, narrow_kept_face) = {
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
         s.set_keep_edges(p.trim.keep_edges.get());
@@ -2292,7 +2296,7 @@ fn pass_on(
         limit.at |= s.polygons_taken_at_their_limit();
         limit.near |= s.polygons_near_their_limit();
         p.trim.limit.set(limit);
-        ran
+        (ran, s.narrow_kept_face())
     };
     let (set_back, marked) = match done? {
         Ok(d) => d,
@@ -2369,7 +2373,11 @@ fn pass_on(
             }
         }
     }
-    Ok(Ok(Made { faces, patches }))
+    Ok(Ok(Made {
+        narrow_kept_face,
+        faces,
+        patches,
+    }))
 }
 
 /// [`pass`] whose refusals are the operation's (a corner refused is [`Error::CornerRefused`]).
@@ -3904,9 +3912,11 @@ fn blend_impl(
         );
     }
     let made = or_with_trace_ends_closed(|| {
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
+        noting_kept_faces(|| {
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        })
     });
     op.end(&made);
     made
@@ -4720,9 +4730,16 @@ pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+#[derive(Clone, Copy, Default)]
+struct KeptEdges {
+    count: u64,
+    reporting: bool,
+    narrowest: Option<[f64; 2]>,
+}
+
 thread_local! {
-    /// How many blends this thread has run keeping edges ([`edges_kept`]).
-    static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The request count survives retries. A face belongs only to the current report.
+    static EDGES_KEPT: std::cell::Cell<KeptEdges> = std::cell::Cell::default();
 }
 
 thread_local! {
@@ -4823,7 +4840,76 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
 /// for step, so the same blends asked to roll past give the same answers.
 #[must_use]
 pub fn edges_kept() -> u64 {
-    EDGES_KEPT.with(std::cell::Cell::get)
+    EDGES_KEPT.with(|state| state.get().count)
+}
+
+fn begin_keeping_edges() {
+    EDGES_KEPT.with(|state| {
+        let mut kept = state.get();
+        kept.count = kept.count.wrapping_add(1);
+        state.set(kept);
+    });
+}
+
+fn narrower(earlier: Option<[f64; 2]>, face: Option<[f64; 2]>) -> Option<[f64; 2]> {
+    earlier
+        .into_iter()
+        .chain(face)
+        .min_by(|[a, _], [b, _]| a.total_cmp(b))
+}
+
+fn note_kept_face(face: Option<[f64; 2]>) {
+    if face.is_some() && !estimated_sizes() {
+        EDGES_KEPT.with(|state| {
+            let mut kept = state.get();
+            if kept.reporting {
+                kept.narrowest = narrower(kept.narrowest, face);
+                state.set(kept);
+            }
+        });
+    }
+}
+
+/// An attempt can still fail after its session builds, for example if it lost
+/// a hole. Only merge its report once the whole attempt has succeeded.
+fn noting_kept_faces<T>(build: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !EDGES_KEPT.with(|state| state.get().reporting) {
+        return build();
+    }
+    let (made, face) = with_kept_face_report(build)?;
+    note_kept_face(face);
+    Ok(made)
+}
+
+/// Run a blend and return the `[width, radius]` of the narrowest face that limited
+/// a round on this thread. Nested reports, failed blends and size trials leave
+/// the enclosing report unchanged.
+///
+/// # Errors
+/// Those of `build`.
+pub fn with_kept_face_report<T, E>(
+    build: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<(T, Option<[f64; 2]>), E> {
+    struct Restore(KeptEdges);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EDGES_KEPT.with(|state| {
+                state.set(KeptEdges {
+                    count: state.get().count,
+                    ..self.0
+                });
+            });
+        }
+    }
+    let _restore = EDGES_KEPT.with(|state| {
+        Restore(state.replace(KeptEdges {
+            count: state.get().count,
+            reporting: true,
+            narrowest: None,
+        }))
+    });
+    let built = build()?;
+    Ok((built, EDGES_KEPT.with(|state| state.get().narrowest)))
 }
 
 /// How many of this thread's fillet sessions judged a concave round's contact line as running
@@ -5166,10 +5252,16 @@ fn blend_impl_in(
     in_turn: InTurn,
     split: SplitEnds,
 ) -> Result<Blended> {
-    let run = || {
+    let routes = || {
         blend_routes(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
         )
+    };
+    // A turn on a temporary copy can be a probe, or one of competing orders.
+    // It is not a lone round asked to keep its edge.
+    let run = || match in_turn {
+        InTurn::No => noting_kept_faces(routes),
+        InTurn::Yes => with_kept_face_report(routes).map(|(made, _)| made),
     };
     if band_seams_asked() {
         return or_split_at_crossings(run);
@@ -5457,7 +5549,7 @@ fn blend_routes(
             )
         }) {
             Ok(Some(made)) => {
-                EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+                begin_keeping_edges();
                 return Ok(Blended {
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
@@ -8189,10 +8281,12 @@ fn square_walls(
     };
     let backwards: Vec<usize> = sequence.iter().rev().copied().collect();
     for sequence in [sequence, backwards] {
-        if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+        let (built, face) = with_kept_face_report(|| in_turns(body, turned, &sequence))?;
+        if let Some((out, made, seen)) = built {
             if !body.take_from_unchanged(&out, seen) {
                 return Err(Error::ChangedMeanwhile);
             }
+            note_kept_face(face);
             return Ok(Some(blended(made)));
         }
     }
@@ -8236,7 +8330,10 @@ fn blend_session(
         all.at |= noted.at;
         all.near |= noted.near;
         limit.set(all);
-        ran?
+        // Publish only after the body, including its final checks, was accepted.
+        let built = ran??;
+        note_kept_face(trim.narrow_kept_face.get());
+        Ok(built)
     };
     // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
     // overflowing beside others is built first on its own (overflow first), and keeping its
@@ -8247,7 +8344,7 @@ fn blend_session(
         EdgeOverflow::RollPast
     };
     if overflow.keeps_edges() {
-        EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+        begin_keeping_edges();
     }
     let trim = ConcaveTrim::on()
         .overflowing(overflow)
@@ -8762,7 +8859,7 @@ fn blend_on_body_inner(
         && options.edge_overflow.keeps_edges()
         && !trim.keep_edges.replace(true)
     {
-        EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+        begin_keeping_edges();
     }
     // each pick's place among the asked edges, through the cleanups below, for `dropped`
     let places: Vec<usize> = match &through {
@@ -9160,6 +9257,10 @@ fn blend_on_body_inner(
         Err(Refused::Corner(corner)) => return Ok(Err(Error::CornerRefused { corner })),
         Err(Refused::Error(e)) => return Ok(Err(e)),
     };
+    // Carry the note with the pass so a discarded seam turn or probe cannot
+    // affect the result. A failed attempt drops its own trim and all its notes.
+    trim.narrow_kept_face
+        .set(narrower(trim.narrow_kept_face.get(), made.narrow_kept_face));
     if corners == Corners::Filled {
         return Ok(done(k, b, expect, contract)?.map(|()| Blended {
             dropped,

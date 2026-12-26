@@ -357,6 +357,13 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
 /// until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
+
+/// The stub build makes no round on a rim.
+#[cfg(not(feature = "solidcore"))]
+pub fn with_kept_face_report<T, E>(build: impl FnOnce() -> std::result::Result<T, E>) -> std::result::Result<(T, Option<[f64; 2]>), E> {
+    build().map(|built| (built, None))
+}
+
 /// `[width, asked]` of a chamfer built narrower than asked (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[must_use]
