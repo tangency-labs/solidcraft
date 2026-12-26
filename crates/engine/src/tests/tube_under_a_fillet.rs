@@ -493,3 +493,326 @@ fn both_rounds_of_a_low_step_in_one_fillet_keep_their_volume_beside_a_hole() {
         assert!((built - expected).abs() < 1e-3, "{h} {r} {w}: {built} against {expected}");
     }
 }
+
+/// A wall lower than the round at its foot, with holes square to it: the wall leans over the floor
+/// by `turn` degrees and is `high` long up from the foot, and each hole is a radius, how far up the
+/// wall its axis is and how far along it.
+struct LowWall<'a> {
+    turn: f64,
+    high: f64,
+    round: f64,
+    holes: &'a [[f64; 3]],
+}
+
+/// The part of #39498, saved by SolidCraft 0.71.0 as `fillet-low-wall-hole-ledge-0.71.0.sc`.
+const LOW_WALL: LowWall<'static> =
+    LowWall { turn: 120.0, high: 2.886_751_345_948_129, round: 10.0, holes: &[[0.306_385_493_277_781_75, 2.286_653_4, 19.0]] };
+
+impl LowWall<'_> {
+    /// The wall's top edge, across and up.
+    fn top(&self) -> [f64; 2] {
+        let turn = self.turn.to_radians();
+        [-self.high * turn.det_cos(), self.high * turn.det_sin()]
+    }
+
+    /// The part with its holes 3 deep, and no fillet.
+    fn drilled(&self) -> Session {
+        let turn = self.turn.to_radians();
+        let (cos, sin) = (turn.det_cos(), turn.det_sin());
+        let top = self.top();
+        let far = top[0].max(0.0) + 12.0;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+        let outline = [[-40.0, -12.0], [far, -12.0], [far, top[1]], top, [0.0, 0.0], [-40.0, 0.0]];
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+        for &[radius, up, along] in self.holes {
+            let base = [along, -up * cos + 3.0 * sin, up * sin + 3.0 * cos];
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": radius, "height": 48, "base": base, "axis": [0, -sin, -cos], "operation": "cut", "targets": ["B"]}),
+            );
+        }
+        s
+    }
+
+    /// What the round adds, by hand. In the section its circle lies on the floor and touches the
+    /// wall's top edge, so its centre is `round` up and `sqrt(round^2 - (round - height)^2)` before
+    /// that edge. The round adds the quadrilateral of the point where it touches the floor, the
+    /// foot, the top edge and the centre, less the circle's sector between the two points it
+    /// touches, times 30. Of that, each hole takes its column: from the wall to the circle, summed
+    /// over the hole in strips across the wall.
+    fn added(&self) -> f64 {
+        let turn = self.turn.to_radians();
+        let (cos, sin) = (turn.det_cos(), turn.det_sin());
+        let (r, [across, height]) = (self.round, self.top());
+        let centre = across - (r * r - (r - height) * (r - height)).sqrt();
+        let sector = r * r * ((r - height) / r).det_acos() / 2.0;
+        let section = (across * r - centre * height - centre * r) / 2.0 - sector;
+        let strips = 20_000_u32;
+        let holes: f64 = self
+            .holes
+            .iter()
+            .map(|&[radius, up, _]| {
+                (0..strips)
+                    .map(|i| {
+                        let a = PI * (f64::from(i) + 0.5) / f64::from(strips);
+                        let u = up - radius * a.det_cos();
+                        // from the wall there to the centre, along the wall's normal and in all
+                        let [y, z] = [centre + u * cos, r - u * sin];
+                        let ahead = -y * sin - z * cos;
+                        let to_the_round = ahead - (ahead * ahead - (y * y + z * z - r * r)).sqrt();
+                        to_the_round * 2.0 * (radius * a.det_sin()).det_powi(2) * PI / f64::from(strips)
+                    })
+                    .sum::<f64>()
+            })
+            .sum();
+        30.0 * section - holes
+    }
+}
+
+/// #39498: a wall lower than its foot's round. Without a hole the round rolls on over the wall's top
+/// edge. A hole in the wall made it run on as if the wall did, and end in a ledge at the wall's top:
+/// 148.886 mm³ of round instead of 101.902 in the first part here. The hole now changes nothing but
+/// its own column.
+#[test]
+fn a_hole_in_a_low_wall_does_not_change_its_foot_s_round() {
+    for part in [
+        LOW_WALL,
+        LowWall { turn: 90.0, high: 6.0, round: 10.0, holes: &[[1.0, 3.0, 12.0]] },
+        LowWall { turn: 110.0, high: 4.0, round: 8.0, holes: &[[0.5, 1.0, 5.0], [0.7, 2.9, 15.0], [0.3, 2.0, 25.0]] },
+        LowWall { turn: 135.0, high: 2.0, round: 6.0, holes: &[[0.4, 1.0, 12.0]] },
+    ] {
+        let mut s = part.drilled();
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": part.round}));
+        let added = volume(&mut s) - before;
+        assert!((added - part.added()).abs() < 1e-4, "{} degrees: {added} against {}", part.turn, part.added());
+    }
+}
+
+/// #39498 with a hole wider at its mouth: a countersink, a chamfered rim, and counterbores shallow
+/// and deep. What the round adds is open straight out of the mouth, so it is what it adds over a
+/// plain hole as wide as the mouth.
+#[test]
+fn a_hole_wider_at_its_mouth_in_a_low_wall_is_open_to_that_width() {
+    for (turn, wide, deep, cone) in
+        [(90.0, 1.7, 0.7, true), (110.0, 1.15, 0.15, true), (90.0, 1.6, 0.1, false), (110.0, 1.6, 0.2, false), (90.0, 1.6, 1.5, false)]
+    {
+        let part = LowWall { turn, high: 6.0, round: 10.0, holes: &[[1.0, 3.0, 12.0]] };
+        let (sin, cos) = (turn.to_radians().det_sin(), turn.to_radians().det_cos());
+        let base = [12.0, -3.0 * cos + deep * sin, 3.0 * sin + deep * cos];
+        let mut s = part.drilled();
+        widen_mouth(&mut s, base, [0.0, -sin, -cos], [1.0, wide, deep], cone);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": 10}));
+        let added = volume(&mut s) - before;
+        let mouth = [[wide, 3.0, 12.0]];
+        let plain = LowWall { holes: &mouth, ..part }.added();
+        assert!((added - plain).abs() < 1e-4, "{turn} degrees, {wide} wide, {deep} deep: {added} against {plain}");
+    }
+}
+
+/// Widens a hole of radius `r` to `wide` over the last `deep` of its way out along `axis`, from
+/// `base` on its axis: a cone, or a counterbore.
+fn widen_mouth(s: &mut Session, base: [f64; 3], axis: [f64; 3], [r, wide, deep]: [f64; 3], cone: bool) {
+    if cone {
+        let cone = json!({"base": base, "axis": axis, "radius": r, "top_radius": wide, "height": deep, "operation": "cut", "targets": ["B"]});
+        run(s, "solid.cone", cone);
+    } else {
+        let bore = json!({"base": base, "axis": axis, "radius": wide, "height": deep + 40.0, "operation": "cut", "targets": ["B"]});
+        run(s, "solid.cylinder", bore);
+    }
+}
+
+/// #39498 with the hole in the floor under the round: plain, countersunk (the part of the review:
+/// 0.71.0 and 0.72.0 build it right) and counterbored. The round stands `r - sqrt(r^2 - y^2)` over
+/// the floor `y` from where it touches it, and each hole takes that over its mouth, summed in strips.
+#[test]
+fn a_hole_in_the_floor_under_a_low_wall_s_round_is_open_to_its_mouth() {
+    let r: f64 = 11.477;
+    let part = LowWall { turn: 90.0, high: 6.097, round: r, holes: &[] };
+    let contact = (r * r - (r - part.high) * (r - part.high)).sqrt();
+    let at = 0.5 * contact;
+    for (wide, deep, cone) in [(1.198, 0.0, false), (2.3, 1.102, true), (2.0, 0.1, false), (2.0, 2.0, false)] {
+        let mut s = part.drilled();
+        let bore = json!({"radius": 1.198, "height": 48, "base": [12, -at, -13], "axis": [0, 0, 1], "operation": "cut", "targets": ["B"]});
+        run(&mut s, "solid.cylinder", bore);
+        if deep > 0.0 {
+            widen_mouth(&mut s, [12.0, -at, -deep], [0.0, 0.0, 1.0], [1.198, wide, deep], cone);
+        }
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[2, 0, 0]], "radius": r}));
+        let added = volume(&mut s) - before;
+        let strips = 20_000_u32;
+        let column: f64 = (0..strips)
+            .map(|i| {
+                let a = PI * (f64::from(i) + 0.5) / f64::from(strips);
+                let y = contact - at - wide * a.det_cos();
+                (r - (r * r - y * y).sqrt()) * 2.0 * (wide * a.det_sin()).det_powi(2) * PI / f64::from(strips)
+            })
+            .sum();
+        let expected = part.added() - column;
+        assert!((added - expected).abs() < 1e-4, "{wide} wide, {deep} deep: {added} against {expected}");
+    }
+}
+
+/// [`LOW_WALL`] saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`), its round with the ledge.
+/// Opened, it is shown as saved, and the rebuild says it came out differently and keeps the saved
+/// one. Undo shows the rebuild: the round over the wall's top edge.
+#[test]
+fn a_ledge_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-hole-ledge-0.71.0.sc");
+    let drilled = volume(&mut LOW_WALL.drilled());
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - drilled - 148.886).abs() < 1e-3, "as saved: {}", volume(&mut s) - drilled);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - drilled - 148.886).abs() < 1e-3, "kept: {}", volume(&mut s) - drilled);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let added = volume(&mut s) - drilled;
+    assert!((added - LOW_WALL.added()).abs() < 1e-3, "{added} against {}", LOW_WALL.added());
+}
+
+/// A wall 5.07 long that leans over the floor by 139.561 degrees, 40 wide, with two holes square to
+/// it: a countersunk one whose mouth cuts the wall's top edge, and a counterbored one beside it.
+/// `blend` is made on the wall's foot after the holes, or before them (`first`): then each hole is
+/// cut through it straight out from its mouth.
+fn countersunk_over_the_top(id: &str, blend: &serde_json::Value, first: bool) -> f64 {
+    let mut s = Session::default();
+    let top = [3.858_761_637_540_225, 3.288_595_235_757_645_3];
+    let n = [-0.648_638_113_561_665_7, 0.761_096_969_929_038_4];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    let outline = [[-60.0, -22.0], [top[0] + 12.0, -22.0], [top[0] + 12.0, top[1]], top, [0.0, 0.0], [-60.0, 0.0]];
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+    if first {
+        run(&mut s, id, blend.clone());
+    }
+    // [along the edge, up the wall, radius, at the mouth, depth of the wide part, of the hole]
+    for (cone, [x, up, r, wide, wide_deep, deep]) in
+        [(true, [4.874, 2.754, 1.969, 2.699, 0.73, 1.781]), (false, [18.166, 3.299, 0.819, 1.287, 0.527, 3.38])]
+    {
+        let at = |out: f64| [x, up * n[1] + out * n[0], -up * n[0] + out * n[1]];
+        let axis = [0.0, n[0], n[1]];
+        let cut = |radius: f64, from: f64, height: f64| json!({"radius": radius, "height": height, "base": at(from), "axis": axis, "operation": "cut", "targets": ["B"]});
+        run(&mut s, "solid.cylinder", cut(r, -deep, deep));
+        if cone {
+            let mut mouth = cut(r, -wide_deep, wide_deep);
+            mouth["top_radius"] = json!(wide);
+            run(&mut s, "solid.cone", mouth);
+        } else {
+            run(&mut s, "solid.cylinder", cut(wide, -wide_deep, wide_deep));
+        }
+        if first {
+            run(&mut s, "solid.cylinder", cut(wide, 0.0, 30.0));
+        }
+    }
+    if !first {
+        run(&mut s, id, blend.clone());
+    }
+    volume(&mut s)
+}
+
+/// #39498: a countersink that cuts a wall's top edge does not make the wall shorter than the round at
+/// its foot (the contact line is 4.631 up a wall of 5.07). Taken for a low wall, with a second hole
+/// in it, its round came out 2.75 mm³ too small.
+#[test]
+fn a_countersink_over_a_wall_s_top_does_not_change_the_round_at_its_foot() {
+    let radius = 4.631 * (139.561_f64.to_radians() / 2.0).det_tan();
+    let round = json!({"edges": [[2, 0, 0]], "radius": radius});
+    let (after, before) = (countersunk_over_the_top("solid.fillet", &round, false), countersunk_over_the_top("solid.fillet", &round, true));
+    assert!((after - before).abs() < 1e-3, "{after} against {before}");
+}
+
+/// #39498: a wall with a round top, 24 high in the middle and with one straight edge, its foot, is no
+/// low wall: a hole at an angle to it stays as it is and its foot is rounded by 3.4. The same with
+/// the round face as the floor. The round made before the hole gives the same part.
+#[test]
+fn a_face_with_one_straight_edge_is_as_long_as_its_arc() {
+    for floor in [false, true] {
+        // across and up change places for the floor
+        let at = |[x, y, z]: [f64; 3]| if floor { [x, z, y] } else { [x, y, z] };
+        let part = |hole_first: bool| {
+            let mut s = Session::default();
+            let [length, width, height] = at([27.712_812_921, 48.0, 11.0]);
+            let plate =
+                json!({"corner": at([0.0, -40.0, -11.0]), "length": length, "width": width, "height": height, "operation": "new", "body_name": "P"});
+            run(&mut s, "solid.box", plate);
+            let disc = json!({"base": at([13.856_406_461, 8.0, 8.0]), "radius": 16, "height": 8, "axis": at([0.0, -1.0, 0.0]), "operation": "join", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", disc);
+            let hole = json!({"base": at([20.0, 56.381_557_247, 24.521_208_6]), "radius": 1.2, "height": 120, "axis": at([0.0, -0.939_692_621, -0.342_020_143]), "operation": "cut", "targets": ["P"]});
+            let round = json!({"edges": [[2.217_025_034, 0, 0]], "radius": 3.4});
+            let steps = [("solid.cylinder", hole), ("solid.fillet", round)];
+            for (id, params) in if hole_first { steps.to_vec() } else { steps.into_iter().rev().collect() } {
+                run(&mut s, id, params);
+            }
+            volume(&mut s)
+        };
+        let (after, before) = (part(true), part(false));
+        assert!((after - before).abs() < 1e-3, "floor {floor}: {after} against {before}");
+        assert!((after - 19_702.311).abs() < 1e-2, "floor {floor}: {after}");
+    }
+}
+
+/// What the blend `id` adds at the foot of a lip 6 high and 3 thick on a plate 1200 long is what it
+/// adds without a hole, less the hole's column: with a recess 0.3 deep in the lip, and with a hole
+/// through it. Both were refused as too shallow, which was measured by the plate.
+fn holes_in_a_lip_on_a_long_plate(id: &str, blend: &serde_json::Value) {
+    for from in [0.3, 5.0] {
+        let part = |hole_first: bool| {
+            let mut s = Session::default();
+            let plate = json!({"corner": [0, -60, -20], "length": 1200, "width": 60, "height": 20, "operation": "new", "body_name": "B"});
+            run(&mut s, "solid.box", plate);
+            let lip = json!({"corner": [0, 0, -20], "length": 1200, "width": 3, "height": 26, "operation": "join", "targets": ["B"]});
+            run(&mut s, "solid.box", lip);
+            let hole = json!({"base": [600, from, 3], "radius": 2, "height": 60, "axis": [0, -1, 0], "operation": "cut", "targets": ["B"]});
+            let steps = if hole_first { [("solid.cylinder", hole), (id, blend.clone())] } else { [(id, blend.clone()), ("solid.cylinder", hole)] };
+            for (id, params) in steps {
+                run(&mut s, id, params);
+            }
+            volume(&mut s)
+        };
+        let (after, before) = (part(true), part(false));
+        assert!((after - before).abs() < 1e-3, "{from} deep: {after} against {before}");
+    }
+}
+
+/// #39498: how shallow a hole may be goes by the hole and the round, not by how large the part is.
+#[test]
+fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_round() {
+    holes_in_a_lip_on_a_long_plate("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 10}));
+}
+
+/// #39498: the opening the round has over a hole that leans by 0.3 degrees runs along the hole's axis,
+/// not straight out of the wall (0.195 mm³ apart here), however shallow the hole is.
+#[test]
+fn the_opening_over_a_hole_that_leans_a_little_runs_along_its_axis() {
+    let axis = [0.0, -0.999_986_292_247_427, -0.005_235_963_831_42];
+    for deep in [0.262, 0.06] {
+        let part = |hole_first: bool| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+            let section = json!([[-60, -22], [3.963_051, -22], [3.963_051, 6.663_187], [0, 6.663_187], [0, 0], [-60, 0]]);
+            run(&mut s, "sketch.line", json!({"points": section, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 600, "operation": "new", "body_name": "B"}));
+            let base = [308.892_169, -axis[1] * deep, 1.882_538 - axis[2] * deep];
+            let hole = json!({"base": base, "axis": axis, "radius": 1.350_005, "height": 60, "operation": "cut", "targets": ["B"]});
+            let round = json!({"edges": [[18, 0, 0]], "radius": 10.447_371});
+            let steps =
+                if hole_first { [("solid.cylinder", hole), ("solid.fillet", round)] } else { [("solid.fillet", round), ("solid.cylinder", hole)] };
+            for (id, params) in steps {
+                run(&mut s, id, params);
+            }
+            volume(&mut s)
+        };
+        let (after, before) = (part(true), part(false));
+        assert!((after - before).abs() < 1e-3, "{deep} deep: {after} against {before}");
+    }
+}
