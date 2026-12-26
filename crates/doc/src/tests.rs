@@ -7105,6 +7105,60 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
     }
 }
 
+/// Handles on a captured move: a world motion of the part, taken into the move's own frame, moves
+/// the part by just that, for local and world moves of a nested part and a later move of its parent.
+#[test]
+fn captured_move_frame_takes_a_world_motion_into_each_move_of_a_step() {
+    let mut doc = Document::new("captured move frame");
+    let outer = doc.add_component(Some("Outer"), 0).unwrap();
+    let inner = doc.add_component(Some("Inner"), outer).unwrap();
+    let occ = |doc: &Document, component: u64| doc.occurrences.iter().position(|o| o.component == component).unwrap();
+    let (outer_at, inner_at) = (occ(&doc, outer), occ(&doc, inner));
+    doc.occurrences[outer_at].transform = rigid(Vec3::new(5.0, -3.0, 2.0), Vec3::ZERO, Vec3::Z, 0.7);
+    doc.occurrences[inner_at].transform = rigid(Vec3::new(1.0, 8.0, 0.0), Vec3::ZERO, Vec3::X, 0.4);
+    let (outer_id, inner_id) = (doc.occurrences[outer_at].id, doc.occurrences[inner_at].id);
+    let step = |occurrence: u64, space: MoveSpace, m: Mat| {
+        let mut rotation = m;
+        rotation[3] = [0.0, 0.0, 0.0, 1.0];
+        CapturedOccurrenceMove {
+            occurrence,
+            space,
+            translate: [0, 1, 2].map(|i| format!("{} mm", m[3][i]).as_str().into()),
+            origin: None,
+            rotate_axis: None,
+            angle: None,
+            rotation: Some(rotation),
+            path: None,
+        }
+    };
+    let moves = vec![
+        step(inner_id, MoveSpace::Local, rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y, 0.3)),
+        step(inner_id, MoveSpace::World, rigid(Vec3::new(0.0, 7.0, 0.0), Vec3::ZERO, Vec3::Z, -0.6)),
+        step(outer_id, MoveSpace::Local, rigid(Vec3::new(0.0, 0.0, 9.0), Vec3::ZERO, Vec3::X, 1.1)),
+    ];
+    let vals = std::collections::BTreeMap::new();
+    let world = |moves: &[CapturedOccurrenceMove], at: usize| {
+        let mut moved = doc.clone();
+        moved.apply_capture_position_step(&vals, moves).unwrap();
+        if at == outer_at {
+            moved.occurrences[outer_at].transform
+        } else {
+            mat_mul(&moved.occurrences[outer_at].transform, &moved.occurrences[inner_at].transform)
+        }
+    };
+    let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+    let motion = rigid(Vec3::new(2.0, 4.0, -6.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 2.0, 3.0), 0.9);
+    for (index, at) in [(0, inner_at), (1, inner_at), (2, outer_at)] {
+        let (frame, carried) = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
+        assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "move {index} carries the part where the step puts it");
+        let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
+        let mut edited = moves.clone();
+        edited[index] = step(moves[index].occurrence, moves[index].space, mat_mul(&in_frame, &moves[index].eval_delta(&vals).unwrap()));
+        assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "move {index} takes the motion");
+    }
+    assert!(doc.captured_move_frame(&vals, &moves, 3).unwrap().is_none());
+}
+
 #[test]
 fn capture_position_timeline_isolates_earlier_features_and_re_evaluates_on_parameter_change() {
     let mut doc = Document::new("timeline isolation #20644");

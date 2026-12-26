@@ -680,6 +680,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::browser_canvas::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::dialogs_capture::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::owns_pointer(app, proj, p)
         || crate::dialogs_tspline::owns_pointer(app, proj, p)
@@ -804,6 +805,23 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                 crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_transform_face_triad"), &t, snap_step(app.cam.half_height(), grid_ctx))
         {
             crate::dialogs::transform_face::drag(app, &mut d, g, grid_ctx);
+        }
+        app.dialog = Some(d);
+        return;
+    }
+    // Capture Position: Move/Copy's triad on the part, where the feature puts it.
+    if matches!(d.kind, Kind::CapturePosition(_)) {
+        if let Some(t) = crate::dialogs_capture::triad(app, &d)
+            && let Some(g) = crate::gizmo::show(
+                ui,
+                painter,
+                proj,
+                egui::Id::unique(crate::dialogs_capture::TRIAD_ID),
+                &t,
+                snap_step(app.cam.half_height(), grid_ctx),
+            )
+        {
+            crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
         }
         app.dialog = Some(d);
         return;

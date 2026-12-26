@@ -2180,31 +2180,103 @@ impl Document {
         }
         let mut changed: std::collections::BTreeMap<usize, Mat> = std::collections::BTreeMap::new();
         for m in moves {
-            let delta = m.eval_delta(vals)?;
-            let Some(&idx) = by_id.get(&m.occurrence) else { continue };
-            let Some(occ) = self.occurrences.get(idx) else { continue };
-            let cur = transforms.get(idx).copied().unwrap_or(IDENTITY);
-            let local_delta = if m.space == MoveSpace::Local || occ.parent == 0 {
-                delta
-            } else {
-                let parent_world = m
-                    .path
-                    .as_deref()
-                    .and_then(|path| path_parent_world(&self.occurrences, &transforms, path, occ.id, occ.parent))
-                    .unwrap_or_else(|| transform_through_slice(occ.parent, &self.occurrences, &transforms, &first_of));
-                let inv = mat_inverse(&parent_world).ok_or_else(|| DocError::Invalid("parent placement is singular".into()))?;
-                mat_mul(&mat_mul(&inv, &delta), &parent_world)
-            };
-            let next = mat_mul(&local_delta, &cur);
-            if !is_placement(&next) {
-                return Err(DocError::Invalid("captured move placement is out of range".into()));
+            if let Some((idx, next)) = self.apply_captured_move(vals, m, &mut transforms, &by_id, &first_of)? {
+                changed.insert(idx, next);
             }
-            if let Some(slot) = transforms.get_mut(idx) {
-                *slot = next;
-            }
-            changed.insert(idx, next);
         }
         Ok(changed.into_iter().collect())
+    }
+
+    /// Replay one captured move on `transforms` (one per occurrence, in document order): the
+    /// occurrence moved and its new local transform, or `None` when the occurrence is gone.
+    fn apply_captured_move(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        m: &crate::CapturedOccurrenceMove,
+        transforms: &mut [Mat],
+        by_id: &std::collections::HashMap<u64, usize>,
+        first_of: &std::collections::HashMap<u64, usize>,
+    ) -> Result<Option<(usize, Mat)>> {
+        let delta = m.eval_delta(vals)?;
+        let Some(&idx) = by_id.get(&m.occurrence) else { return Ok(None) };
+        let Some(occ) = self.occurrences.get(idx) else { return Ok(None) };
+        let cur = transforms.get(idx).copied().unwrap_or(IDENTITY);
+        let local_delta = if m.space == MoveSpace::Local || occ.parent == 0 {
+            delta
+        } else {
+            let parent_world = self.captured_parent_world(m, occ, transforms, first_of);
+            let inv = mat_inverse(&parent_world).ok_or_else(|| DocError::Invalid("parent placement is singular".into()))?;
+            mat_mul(&mat_mul(&inv, &delta), &parent_world)
+        };
+        let next = mat_mul(&local_delta, &cur);
+        if !is_placement(&next) {
+            return Err(DocError::Invalid("captured move placement is out of range".into()));
+        }
+        if let Some(slot) = transforms.get_mut(idx) {
+            *slot = next;
+        }
+        Ok(Some((idx, next)))
+    }
+
+    /// Where the parent of a captured move's occurrence is placed, along the move's own path.
+    fn captured_parent_world(
+        &self,
+        m: &crate::CapturedOccurrenceMove,
+        occ: &Occurrence,
+        transforms: &[Mat],
+        first_of: &std::collections::HashMap<u64, usize>,
+    ) -> Mat {
+        m.path
+            .as_deref()
+            .and_then(|path| path_parent_world(&self.occurrences, transforms, path, occ.id, occ.parent))
+            .unwrap_or_else(|| transform_through_slice(occ.parent, &self.occurrences, transforms, first_of))
+    }
+
+    /// The frame `moves[index]` acts in and where the whole step takes its occurrence, for handles
+    /// that edit that move: `(frame, carried)`. A world motion `w` of the placed occurrence is the
+    /// same as `frame⁻¹ · w · frame` on top of the move's own delta, whatever the other moves of
+    /// the step do after it; `carried` takes a world point of the occurrence from before the step
+    /// to after it. `None` when there is no such move or occurrence.
+    pub fn captured_move_frame(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        moves: &[crate::CapturedOccurrenceMove],
+        index: usize,
+    ) -> Result<Option<(Mat, Mat)>> {
+        if moves.len() > MAX_PLACEMENTS {
+            return Err(DocError::Invalid("too many captured occurrence moves".into()));
+        }
+        let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
+        let mut first_of = std::collections::HashMap::with_capacity(self.occurrences.len());
+        for (idx, occ) in self.occurrences.iter().enumerate() {
+            by_id.entry(occ.id).or_insert(idx);
+            first_of.entry(occ.component).or_insert(idx);
+        }
+        let Some(target) = moves.get(index) else { return Ok(None) };
+        let Some(occ_index) = by_id.get(&target.occurrence).copied() else { return Ok(None) };
+        let Some(occ) = self.occurrences.get(occ_index) else { return Ok(None) };
+        let singular = || DocError::Invalid("captured move placement is singular".into());
+        let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.transform).collect();
+        let parent = |transforms: &[Mat]| self.captured_parent_world(target, occ, transforms, &first_of);
+        let local = |transforms: &[Mat]| transforms.get(occ_index).copied().unwrap_or(IDENTITY);
+        let before = mat_mul(&parent(&transforms), &local(&transforms));
+        // The world delta's own frame (none for a local one) and the placement right after it.
+        let mut own = IDENTITY;
+        let mut after_own = IDENTITY;
+        for (i, m) in moves.iter().enumerate() {
+            self.apply_captured_move(vals, m, &mut transforms, &by_id, &first_of)?;
+            if i == index {
+                if m.space == MoveSpace::World && occ.parent != 0 {
+                    own = mat_inverse(&parent(&transforms)).ok_or_else(singular)?;
+                }
+                after_own = local(&transforms);
+            }
+        }
+        let parent_after = parent(&transforms);
+        let later = mat_mul(&local(&transforms), &mat_inverse(&after_own).ok_or_else(singular)?);
+        let frame = mat_mul(&mat_mul(&parent_after, &later), &own);
+        let carried = mat_mul(&mat_mul(&parent_after, &local(&transforms)), &mat_inverse(&before).ok_or_else(singular)?);
+        Ok(Some((frame, carried)))
     }
 
     /// Apply one `CapturePosition` step to `self.occurrences` atomically.
