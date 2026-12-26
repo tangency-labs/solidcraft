@@ -29,10 +29,11 @@ use crate::prism::profile::{Loop2, Region2, Seg2};
 use crate::prism::section::plane_section_regions;
 use crate::query::api_queries::{face_get_boundary_loops, face_internal_point};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::surface::implicit::Implicit;
+use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit, SupportKind};
 use crate::surface::recognise::analytic_of;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::faces as faces_of;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::outer_faceuse;
@@ -634,7 +635,7 @@ fn cylinder(k: &Kernel, b: &Brep, face: FaceId) -> Result<Option<(Point3, Vec3, 
     let Some(surface) = b.face(face)?.surface.as_ref() else {
         return Ok(None);
     };
-    let known = match analytic_of(k, surface, 0.0) {
+    let known = match cylinder_or_other(k, surface) {
         Ok(known) => known,
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => None,
@@ -644,13 +645,29 @@ fn cylinder(k: &Kernel, b: &Brep, face: FaceId) -> Result<Option<(Point3, Vec3, 
         axis,
         radius,
         tan_angle,
-    }) = known.map(|r| r.implicit)
+    }) = known
     else {
         return Ok(None);
     };
     let len = axis.length();
     let sound = len > 0.0 && len.is_finite() && radius > 0.0 && radius.is_finite();
     Ok((tan_angle == 0.0 && sound).then(|| (origin, axis * (1.0 / len), radius)))
+}
+
+/// The analytic surface `surface` is, a spline's proved on it. A spline is read as a cylinder off
+/// its own control circles first: [`analytic_of`] fits the axis to its normals, and on a cylinder
+/// two fits are equally good, the axis and none, so it can miss one.
+fn cylinder_or_other(k: &Kernel, surface: &Surface) -> Result<Option<Implicit>> {
+    if let SurfaceKind::BSpline(form) = surface.kind() {
+        match AnalyticSupport::derive(k, SupportKind::Cylinder, form) {
+            Ok(support) if lies_on(form, &support.implicit())? => {
+                return Ok(Some(support.implicit()));
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(analytic_of(k, surface, 0.0)?.map(|r| r.implicit))
 }
 
 /// The unit directions of a frame square to the way `d` of a hole in the face of `c`.

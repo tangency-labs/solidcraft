@@ -116,3 +116,35 @@ fn a_chamfer_over_a_tube_into_a_leaning_wall_is_whole_in_every_size() {
         assert!((made[0] - made[1]).abs() < 1e-5, "{size}: {made:?}");
     }
 }
+
+/// A round over a hole at an angle, and a chamfer over one whose axis leans both ways and whose
+/// round wall the kernel holds as a spline: each is the blend made first and the holes after it.
+#[test]
+fn a_blend_over_a_hole_at_an_angle_is_the_blend_made_first() {
+    for (what, command, params, hole) in [
+        ("round", "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 4}), ([8.0, -21.0, -20.0], [0.0, 0.3, 1.0], 0.4)),
+        (
+            "spline wall",
+            "solid.chamfer",
+            json!({"edges": [[3, -10, 10]], "distance": 2.5}),
+            ([-2.198716, -4.165979, -20.0], [0.463621, -0.205644, 0.861839], 0.4069),
+        ),
+    ] {
+        let made = [false, true].map(|blend_first| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "S"}));
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+            if blend_first {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, "solid.box", json!({"corner": [30, -16.5, 6], "length": 3, "width": 4.2, "height": 40, "operation": "cut"}));
+            let (base, axis, radius) = hole;
+            run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 60, "base": base, "axis": axis, "operation": "cut"}));
+            if !blend_first {
+                run(&mut s, command, params.clone());
+            }
+            volume(&mut s)
+        });
+        assert!((made[0] - made[1]).abs() < 1e-5, "{what}: {made:?}");
+    }
+}
