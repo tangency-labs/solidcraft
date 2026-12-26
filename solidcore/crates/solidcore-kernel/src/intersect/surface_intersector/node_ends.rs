@@ -1456,10 +1456,10 @@ fn end_at_near_nodes(
             continue;
         }
         let (mut c, mut u1, mut u2, mut d) = (
-            curves_3d.to_vec(),
-            uv1_curves.to_vec(),
-            uv2_curves.to_vec(),
-            deviations.to_vec(),
+            curves_3d.clone(),
+            uv1_curves.clone(),
+            uv2_curves.clone(),
+            deviations.clone(),
         );
         // an end that lies on the node already has nowhere to move to
         let away: Vec<_> = beside
