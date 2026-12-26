@@ -18324,7 +18324,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             target_boxes.remove(name);
         }
         state.bodies.retain(|b| !absorbed.contains(&b.name));
-        for t in state.threads.iter_mut().filter(|t| absorbed.contains(&t.body)) {
+        for t in state.threads.iter_mut().chain(state.modelled_threads.values_mut().flatten()).filter(|t| absorbed.contains(&t.body)) {
             t.body = keep.clone();
         }
         live.retain(|n| !absorbed.contains(n));
@@ -28582,6 +28582,25 @@ fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -
         t.body = closest.ok_or_else(|| DocError::Invalid("a joined thread has no output body".into()))?.1.clone();
     }
     Ok(())
+}
+
+/// The thread records of the bodies a Combine joined into `target` and removed go to the body
+/// that now has their place: `target`, or a piece this feature split off it. `tools` holds each
+/// removed body with the transform that brought it into the target's frame.
+fn combined_threads(st: &mut ModelState, feature: u64, target: &str, tools: &[(String, Mat)]) -> Result<()> {
+    for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()) {
+        if let Some((_, m)) = tools.iter().find(|(name, _)| *name == t.body)
+            && !crate::is_identity(m)
+            && let Some(moved) = t.moved(m)
+        {
+            *t = moved;
+        }
+    }
+    let mut outputs = vec![target.to_string()];
+    outputs.extend(st.split_off.get(&feature).into_iter().flatten().cloned());
+    let mut sources: Vec<String> = tools.iter().map(|(name, _)| name.clone()).collect();
+    sources.push(target.to_string());
+    joined_threads(st, &sources, &outputs)
 }
 
 /// Copy all `bodies` across every transform in `mats`, running independent `transform_matrix`
@@ -41088,6 +41107,8 @@ fn eval_feature_kind(
                 }
             }
             let mut tb = Vec::new();
+            // Where each tool of the model goes in the target's frame, for its thread records.
+            let mut moved = Vec::new();
             for t in &resolved_tools {
                 match st.body(t) {
                     Some(b) => {
@@ -41098,9 +41119,13 @@ fn eval_feature_kind(
                                 let into_target = crate::mat_inverse(&w)
                                     .ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
                                 let rel = crate::mat_mul(&into_target, &world);
+                                moved.push((t.0.clone(), rel));
                                 tb.push((t.0.clone(), Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced])));
                             }
-                            None => tb.push((t.0.clone(), traced)),
+                            None => {
+                                moved.push((t.0.clone(), crate::IDENTITY));
+                                tb.push((t.0.clone(), traced));
+                            }
                         }
                     }
                     None if placed.body(t).is_some() => {
@@ -41193,6 +41218,10 @@ fn eval_feature_kind(
                     .into_iter()
                     .map(|t| {
                         let m = combine_tool_placement(doc, vals, st, &w, t.body.size(), placement)?.world;
+                        // A placement places one tool.
+                        for (_, at) in &mut moved {
+                            *at = crate::mat_mul(&m, at);
+                        }
                         Ok(Traced::step(kernel::transform_matrix(&t.body, m)?, &[&t]))
                     })
                     .collect::<Result<Vec<_>>>()?,
@@ -41200,6 +41229,9 @@ fn eval_feature_kind(
             warn_empty_cut(st, f, op, &format!("`{target}`"), warning, |st| apply_traced(doc, st, f, tb, op, std::slice::from_ref(&target.0)))?;
             if !keep_tools {
                 st.bodies.retain(|b| !resolved_tools.iter().any(|t| *t == b.name));
+                if op == Operation::Join {
+                    combined_threads(st, f.id, &target.0, &moved)?;
+                }
             }
             Ok(())
         }
