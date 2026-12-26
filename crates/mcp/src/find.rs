@@ -9,12 +9,10 @@ use solidcraft_engine::CommandSpec;
 
 /// Matches `find_commands` gives when the call names no `limit`.
 pub(crate) const DEFAULT_LIMIT: usize = 5;
-/// Matches `find_commands` gives when `detail: true` and the call names no `limit`.
-pub(crate) const DEFAULT_DETAIL_LIMIT: usize = 3;
 /// Most matches one `find_commands` call gives.
 pub(crate) const MAX_LIMIT: usize = 25;
 /// Field names accepted by `find_commands {fields}`.
-const ALLOWED_FIELDS: &[&str] = &["id", "label", "planned", "input", "types", "doc"];
+pub(crate) const ALLOWED_FIELDS: &[&str] = &["id", "label", "planned", "input", "types", "doc"];
 /// How much of a command's parameter notes a match carries unless `detail` asks for all of it.
 const DOC_CHARS: usize = 400;
 /// Longest query read; the rest is ignored.
@@ -111,8 +109,7 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
         return Err("`query` needs at least one word, e.g. \"fillet\" or \"sketch circle\"".into());
     }
     let detail = a.get("detail").and_then(Value::as_bool).unwrap_or(false);
-    let default_limit = if detail { DEFAULT_DETAIL_LIMIT } else { DEFAULT_LIMIT };
-    let limit = a.get("limit").and_then(Value::as_u64).map_or(default_limit, |n| (n as usize).clamp(1, MAX_LIMIT));
+    let limit = a.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |n| (n as usize).clamp(1, MAX_LIMIT));
     let fields = parse_fields(a)?;
     let mut ranked: Vec<(f64, &CommandSpec)> = specs.iter().map(|s| (score(s, &query, &q), *s)).filter(|(s, _)| *s > 0.0).collect();
     // Best first; among equals the shorter id (the plainer command), then the id itself, so the
@@ -403,15 +400,11 @@ mod tests {
     }
 
     #[test]
-    fn detail_defaults_limit_and_fields_filter_matches() {
-        // detail: true defaults limit to DEFAULT_DETAIL_LIMIT (3), while detail: false keeps 5.
+    fn fields_filter_matches_and_default_limit_is_preserved() {
+        // Default limit remains DEFAULT_LIMIT (5) for both detail: false and detail: true.
         let detailed = find(json!({"query": "sketch", "detail": true}));
-        assert_eq!(detailed["matches"].as_array().map(Vec::len), Some(DEFAULT_DETAIL_LIMIT), "{detailed}");
+        assert_eq!(detailed["matches"].as_array().map(Vec::len), Some(DEFAULT_LIMIT), "{detailed}");
         assert!(detailed["total"].as_u64().unwrap() > 5, "{detailed}");
-        // Explicit limit overrides the detail default.
-        let explicit = find(json!({"query": "sketch", "detail": true, "limit": 5}));
-        assert_eq!(explicit["matches"].as_array().map(Vec::len), Some(5));
-        // Default (detail omitted) stays at DEFAULT_LIMIT (5).
         let plain = find(json!({"query": "sketch"}));
         assert_eq!(plain["matches"].as_array().map(Vec::len), Some(DEFAULT_LIMIT));
 
