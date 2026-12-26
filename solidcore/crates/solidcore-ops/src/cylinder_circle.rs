@@ -1,7 +1,11 @@
-//! [`solidcore::surface::cylinder_circle`] on plain numbers.
+//! [`solidcore::surface::cylinder_circle`] on plain numbers and recognition of a section
+//! bounded by a chord in a record.
 
 use solidcore::geom::vector3d::Vec3;
 use solidcore::surface::cylinder_circle as cc;
+use solidcore_record::brep::{Brep, Surface};
+
+use crate::{Error, Result};
 
 fn vec(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -162,6 +166,79 @@ impl Cylinder {
     }
 }
 
+/// An unproved support or trim rules out the section. Stopped work gives no answer.
+fn section_proof<T>(proof: Result<Option<T>>) -> Result<Option<T>> {
+    match proof {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+        Ok(value) => Ok(value),
+    }
+}
+
+/// Whether a closed planar loop is a sharp cylinder section with one straight chord.
+/// Check each actual trim against Patch's plane and its own built support. A cylinder
+/// label whose form failed the kernel's proof cannot establish a wall normal.
+///
+/// # Errors
+/// [`Error::Cancelled`] or [`Error::OutOfFuel`] if either proof stops.
+pub fn sharp_segment(
+    record: &Brep,
+    edges: &[u32],
+    origin: [f64; 3],
+    normal: [f64; 3],
+    tol: f64,
+    angle_deg: f64,
+) -> Result<bool> {
+    use crate::face_surface::FaceSurface;
+    use solidcore::curve::from_parameters::from_parameters;
+
+    let mut chord = None;
+    let mut wall = None;
+    for &id in edges {
+        let Some(edge) = record.edges.get(id as usize) else {
+            return Ok(false);
+        };
+        let [side] = edge.uses.as_slice() else {
+            return Ok(false);
+        };
+        let face = side.face as usize;
+        if !matches!(
+            record.faces.get(face).map(|f| &f.surface),
+            Some(Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. })
+        ) {
+            return Ok(false);
+        }
+        let support = FaceSurface::of(record, face).map(|f| f.analytic_support());
+        let Some(support) = section_proof(support)? else {
+            return Ok(false);
+        };
+        let Ok(curve) = solidcore_convert::curve(edge.parameters()) else {
+            return Ok(false);
+        };
+        let proved = crate::session::run("cylinder_circle::sharp_segment", |k| {
+            let trim = from_parameters(k, &curve, edge.interval)?;
+            cc::sharp_section_side(
+                &trim,
+                &support,
+                vec(origin),
+                vec(normal),
+                tol,
+                angle_deg,
+                wall,
+            )
+        });
+        match section_proof(proved)? {
+            Some(cc::SectionSide::Chord(ends)) if chord.is_none() => chord = Some(ends),
+            Some(cc::SectionSide::Arc(cylinder)) => wall = Some(cylinder),
+            _ => return Ok(false),
+        }
+    }
+    let (Some([a, b]), Some(wall)) = (chord, wall) else {
+        return Ok(false);
+    };
+    Ok(wall.on_wall(a, tol) && wall.on_wall(b, tol) && !wall.runs_along_axis(a, b, tol))
+}
+
 /// The line where planes `n1·x = d1` and `n2·x = d2` meet ([`cc::plane_pair_line`]).
 #[must_use]
 pub fn plane_pair_line(
@@ -222,4 +299,31 @@ pub fn circle_arc_through(
         radius: arc.radius,
         sweep: arc.sweep,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuel::{self, Fuel};
+
+    #[test]
+    fn an_exhausted_section_proof_keeps_its_work_budget() {
+        // A simple trim can finish without a kernel poll. Spend one explicitly.
+        const OP: &str = "cylinder_circle::sharp_segment";
+        let proof = fuel::within(Fuel::Limit(0), || {
+            crate::session::run(OP, |k| {
+                k.check_cancelled(OP)?;
+                Ok(Some(()))
+            })
+        });
+        assert_eq!(
+            section_proof(proof),
+            Err(Error::OutOfFuel {
+                op: OP,
+                spent: 1,
+                limit: 0,
+            })
+        );
+        assert_eq!(section_proof::<()>(Err(Error::Argument)), Ok(None));
+    }
 }

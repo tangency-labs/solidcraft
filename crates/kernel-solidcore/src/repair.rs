@@ -19,8 +19,8 @@
 //!    (`SmBrep::GlueEdgesGeneral`: at least twice the gap); the body's tolerance, and every other
 //!    edge's, stays as it was.
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
-//!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
-//!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
+//!    made, and sewn in, when asked). A flat rim on planar walls or a sharp cylinder section
+//!    gets its plane. Other single loops get a tangent patch (G1). Loops in one plane, one around the others,
 //!    are the edges of one flat face with holes. Patches that would only double a loose flat sheet
 //!    (they close its whole edge) are refused before they are sewn, the part unchanged. Extending
 //!    the neighbours is not done.
@@ -300,7 +300,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
             return Err(KernelError::Failed(format!("SMLib refuses faces the repair cannot rebuild: {}", list.join("; "))));
         }
         let r = current.record();
-        report.holes = loops_of(r, &free_edges(r)?).iter().map(|l| hole(r, l)).collect();
+        report.holes = holes(&current, &loops_of(r, &free_edges(r)?))?;
         report.faces[1] = r.faces.len();
         report.largest_edge_tolerance[1] = largest_tolerance(r);
         report.closed = false;
@@ -328,9 +328,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     // unpaired free edges that lie within its stitch tolerance.
     let remaining = if pairs.is_empty() { free } else { free_edges(current.record())? };
     let loops = loops_of(current.record(), &remaining);
-    for l in &loops {
-        report.holes.push(hole(current.record(), l));
-    }
+    report.holes = holes(&current, &loops)?;
     if opts.patch_holes && !report.holes.is_empty() {
         let (patched, post_gap) = patch_holes(current, &loops, &mut report.holes, opts.gap, &source)?;
         current = patched;
@@ -860,18 +858,38 @@ fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
     out
 }
 
-/// The hole a loop of free edges bounds, and how a patch would meet the faces around it: flat
-/// (the loop's plane) when the loop is planar and every face around it is a plane, else tangent
-/// to them.
-fn hole(r: &Brep, edges: &[u32]) -> Hole {
+/// Patch's planarity tolerance depends on all the body's vertices. Compute it once for the rims.
+fn holes(body: &Body, loops: &[Vec<u32>]) -> Result<Vec<Hole>> {
+    if loops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let patch_tol = crate::fill::planarity_tolerance(body);
+    loops.iter().map(|l| hole(body.record(), l, patch_tol)).collect()
+}
+
+/// The hole a loop of free edges bounds and how its patch would meet the neighbouring faces.
+fn hole(r: &Brep, edges: &[u32], patch_tol: f64) -> Result<Hole> {
     let mut faces: Vec<usize> = edges.iter().filter_map(|&e| r.edges.get(e as usize)?.uses.first().map(|u| u.face as usize)).collect();
     faces.sort_unstable();
     faces.dedup();
     let at: Vec<Vec3> = edges.iter().filter_map(|&e| points(r, e, 2).get(1).copied()).collect();
-    let tol = edges.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
-    let planes = faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some()));
-    let flat = planes && crate::fill::planar_boundary(r, edges, tol);
-    Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
+    let plane = |&f: &usize| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some());
+    let flat = if faces.iter().all(plane) {
+        let tol = edges.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
+        crate::fill::planar_boundary(r, edges, tol).is_some()
+    } else if faces.iter().any(plane)
+        && let Some((p, n)) = crate::fill::planar_boundary(r, edges, patch_tol).and_then(|s| plane_of(&s))
+    {
+        // A straight end wall and a cylinder can bound a sharp ramp. Require the plane
+        // Patch itself will build, even on an import with much looser edge tolerances.
+        crate::watch::under_stop(|| {
+            solidcore_ops::cylinder_circle::sharp_segment(r, edges, p.into(), n.into(), patch_tol, crate::PATCH_ANGLE_TOL_DEG)
+        })
+        .map_err(|e| crate::body::ops_failure("classify repair hole", e))?
+    } else {
+        false
+    };
+    Ok(Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None })
 }
 
 /// A plane surface's point and unit normal.
@@ -1155,7 +1173,136 @@ mod tests {
         let record = open.record();
         let edges = free_edges(record).unwrap();
         assert!(!edges.is_empty());
-        assert_eq!(hole(record, &edges).continuity, Continuity::G1);
+        assert_eq!(hole(record, &edges, crate::fill::planarity_tolerance(&open)).unwrap().continuity, Continuity::G1);
+    }
+
+    /// #40315: the plane z = 1.2y − 4.28 ends a cylindrical groove. A tangent fill folds
+    /// between the chord on the end wall and the ellipse on the groove.
+    #[test]
+    fn repair_restores_the_flat_ramp_at_the_end_of_a_cylindrical_groove() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+        let block = box_solid(Vec3::new(-2.0, 0.0, -3.5), Vec3::new(2.0, 3.0, -0.5)).unwrap();
+        let r = 0.8;
+        let tool = crate::cylinder(Vec3::new(0.0, -1.0, 0.0), Vec3::Y, r, 5.0).unwrap();
+        let outer = Loop2::polygon(&[Vec2::new(3.2, -0.44), Vec2::new(2.9, -0.8), Vec2::new(2.9, -1.2), Vec2::new(3.2, -1.2)]);
+        let wedge = crate::extrude(&Plane::YZ, &[Region2 { outer, holes: vec![] }], -2.0, 2.0).unwrap().pop().unwrap();
+        let solid = cut(&block, &cut(&tool, &wedge));
+
+        // Subtract three mm of circular segment, then add back the part under the ramp.
+        // At depth t below the axis that part extends (t − 0.68) / 1.2 from the end.
+        let half_width = |t: f64| (r * r - t * t).sqrt();
+        let segment = |t: f64| r * r * (t / r).det_acos() - t * half_width(t);
+        let expected = 36.0 - 3.0 * segment(0.5) + (2.0 / 3.0 * half_width(0.68).det_powi(3) - 0.68 * segment(0.68)) / 1.2;
+        assert_eq!(solid.face_count(), 9);
+        assert!((measure(&solid).unwrap().volume - expected).abs() < 1e-6);
+        let ramp = Vec3::new(0.1, 2.95, -0.74);
+        let (_, open) = crate::unstitch(&solid, &[ramp]).unwrap();
+        let open = open.unwrap();
+        assert_eq!(open.face_count(), 8);
+        assert_eq!(free_edges(open.record()).unwrap().len(), 2);
+
+        let (fixed, report) = repair(&open, &RepairOptions { gap: 0.01, patch_holes: true, heal_first: true }).unwrap();
+        let [hole] = report.holes.as_slice() else { panic!("{report:?}") };
+        assert!(hole.patched && hole.why.is_none() && hole.continuity == Continuity::G0, "{hole:?}");
+        assert!(report.sewn.is_empty() && report.refused.is_empty() && report.heal_failed.is_none(), "{report:?}");
+        assert!(report.closed && report.modelling && report.check.is_none(), "{report:?}");
+        assert_eq!(report.faces, [8, 9]);
+        let face = crate::surfaces::picked_face(&fixed, ramp).unwrap();
+        assert!(matches!(crate::face_surface(&fixed, face), Some(crate::FaceSurface::Plane { .. })));
+        let volume = measure(&fixed).unwrap().volume;
+        assert!((volume - expected).abs() < 1e-6, "{volume} against {expected}");
+    }
+
+    /// A diameter and two rational quadrants. The split runs across two faces on the
+    /// same cylinder, with different frame origins. Only the rim records enter `hole`.
+    #[test]
+    fn a_split_cylinder_section_needs_one_wall_a_sharp_chord_and_a_flat_rim() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        let [a, b, c] = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut rim = brep_from_edges(vec![line_edge(a, b, Some(0)), line_edge(b, c, Some(1)), line_edge(c, a, Some(2))]);
+        rim.vertices = [a, b, c].map(|point| b::Vertex { point, tolerance: 1e-6 }).to_vec();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quadrant = |x: f64, z: f64| b::Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![[x, 0.0, 0.0, 1.0], [x * w, w, z * w, w], [0.0, 1.0, 0.0, 1.0]],
+        };
+        rim.edges[0].vertices = [0, 1];
+        rim.edges[1].vertices = [1, 2];
+        rim.edges[1].curve = quadrant(1.0, 0.0);
+        rim.edges[2].vertices = [0, 2];
+        rim.edges[2].curve = quadrant(-1.0, 0.0);
+        let wall = |origin, angles, heights| {
+            let frame = b::Frame { origin, x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+            let surface = b::Surface::Cylinder { frame, radius: 1.0 };
+            let (form, domain) = solidcraft_kernel_services::brep::form::surface(&surface, [angles, heights]).unwrap();
+            b::Face { surface, nurbs: Some(form), domain, loops: vec![] }
+        };
+        let end = |v_axis| b::Face {
+            surface: b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis },
+            nurbs: None,
+            domain: [[-1.0, 1.0], [0.0, 1.0]],
+            loops: vec![],
+        };
+        rim.faces = vec![end([0.0, 0.0, 1.0]), wall([0.0; 3], [0.0, FRAC_PI_2], [0.0, 1.0]), wall([0.0, 0.0, 2.0], [FRAC_PI_2, PI], [-2.0, -1.0])];
+        let edges = [1, 0, 2];
+        let continuity = |r: &Brep| hole(r, &edges, 1e-6).unwrap().continuity;
+        assert_eq!(continuity(&rim), Continuity::G0);
+
+        // Start with the straight chord. The plane session polls on entry and exit,
+        // so poll 3 stops the trim session. Neither stop should offer a G1 patch.
+        for polls in [1, 3] {
+            let (result, stopped) = crate::within_polls(polls, || hole(&rim, &[0, 1, 2], 1e-6));
+            assert!(stopped && matches!(result, Err(KernelError::Stopped(_))), "poll {polls}: {result:?}");
+        }
+
+        // The continuation beyond t = 1 belongs to neither trim. It leaves the
+        // cylinder on the arc and the end plane on the chord.
+        let mut trimmed = rim.clone();
+        trimmed.edges[0].nurbs = Some(b::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 2.0, 2.0], points: vec![a, b, c] });
+        if let b::Curve::RationalSpline { knots, homogeneous } = &mut trimmed.edges[1].curve {
+            *knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+            homogeneous.extend([[0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0]]);
+        }
+        assert_eq!(continuity(&trimmed), Continuity::G0);
+
+        // Still in the rim plane, but 4e-6 off the chord at midspan. Neither a
+        // line label nor a loose edge tolerance can certify the actual spline.
+        let mut bowed = rim.clone();
+        bowed.edges[0].tolerance = 1e-5;
+        bowed.edges[0].nurbs = Some(b::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![a, [0.0, 8e-6, 0.0], b] });
+        assert!(crate::fill::planar_boundary(&bowed, &edges, 1e-6).is_some());
+        assert_eq!(continuity(&bowed), Continuity::G1);
+        bowed.edges[0].curve = bowed.edges[0].nurbs.take().unwrap();
+        assert_eq!(continuity(&bowed), Continuity::G1);
+
+        // Shear the wall away from its label while preserving the whole arc at z = 0.
+        let mut mislabelled = rim.clone();
+        let Some(b::Surface::RationalSpline { homogeneous, .. }) = &mut mislabelled.faces[1].nurbs else { panic!("cylinder form") };
+        for p in homogeneous.iter_mut().flatten() {
+            p[0] += p[2];
+        }
+        assert_eq!(continuity(&mislabelled), Continuity::G1);
+
+        let mut tangent = rim.clone();
+        tangent.faces[0] = end([0.0, 1.0, 0.0]);
+        assert_eq!(continuity(&tangent), Continuity::G1);
+        let mut different = rim.clone();
+        different.faces[2] = wall([-1.0, 1.0, 0.0], [-FRAC_PI_2, 0.0], [0.0, 1.0]);
+        // Same ends, but a quarter of the other cylinder.
+        if let b::Curve::RationalSpline { homogeneous, .. } = &mut different.edges[2].curve {
+            homogeneous[1] = [0.0, 0.0, 0.0, w];
+        }
+        assert_eq!(continuity(&different), Continuity::G1);
+        different.faces[2] = rim.faces[2].clone();
+        assert_eq!(continuity(&different), Continuity::G1, "the arc leaves the wall between its ends");
+        // Lift one arc along the cylinder between its ends, within the loose edge
+        // tolerance but well outside Patch's plane tolerance.
+        rim.edges[1].tolerance = 0.01;
+        rim.edges[1].curve = quadrant(1.0, 0.001);
+        assert!(crate::fill::planar_boundary(&rim, &edges, 0.01).is_some());
+        assert_eq!(continuity(&rim), Continuity::G1);
     }
 
     /// #37221: a plate with a hole and no bottom came back closed with the bottom drawn over the hole and

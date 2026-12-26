@@ -1438,7 +1438,7 @@ pub struct Hole {
     pub faces: Vec<usize>,
     /// A point halfway along each of its edges: Patch's `edges`.
     pub edges: Vec<Vec3>,
-    /// How a patch meets the faces around it: G0 (the plane they lie in) or G1 (curved neighbours).
+    /// How a patch meets the faces around it: G0 (the rim's plane) or G1 (tangent to the neighbours).
     pub continuity: crate::continuity::Continuity,
     /// The patch was made and sewn in.
     pub patched: bool,
