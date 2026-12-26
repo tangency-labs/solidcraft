@@ -283,10 +283,28 @@ fn general_fill(
     };
     let spec =
         IsoSpec { tol: face_tolerance(body), angle_tol: PATCH_ANGLE_TOL_DEG.to_radians(), crown, corner_turn: CORNER_TURN_DEG.to_radians(), points };
-    let fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec)
+    let mut fill = solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, &spec)
         .map_err(|e| if crate::watch::stopped() { crate::watch::cancelled_error("patch") } else { spline_error(e) })?;
-    let made = quilt_body(body, record, &pieces, &fill, face_tolerance(body))?;
-    refuse_flat_corners(&made)?;
+    let sheet = |fill: &IsoFill| {
+        let made = quilt_body(body, record, &pieces, fill, face_tolerance(body))?;
+        refuse_flat_corners(&made).map(|()| made)
+    };
+    let mut made = sheet(&fill);
+    // A fill that stands in for the plain one and does not sew to the body is no better, where the
+    // plain one does: the shared edges are then off one of the faces they join.
+    if let Some(plain) = fill.plain.take() {
+        let sews = |made: &Body| crate::validation::validating(crate::Validation::EachStep, || crate::surfaces::stitch(&[body, made], 0.0)).0.is_ok();
+        if !made.as_ref().is_ok_and(sews)
+            && let Ok(other) = sheet(&plain)
+            && (made.is_err() || sews(&other))
+        {
+            (fill, made) = (*plain, Ok(other));
+        }
+        if crate::watch::stopped() {
+            return Err(crate::watch::cancelled_error("patch"));
+        }
+    }
+    let made = made?;
     let a = fill.achieved;
     let report = PatchReport {
         general: true,
