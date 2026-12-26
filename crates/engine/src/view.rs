@@ -2623,7 +2623,7 @@ mod tests {
         }
         let plane = json!({"origin": [0, 15, 0], "normal": [0, -1, 0]});
         let cam = home_camera(&s).unwrap();
-        let mut hatches = |show: &str| {
+        let hatches = |show: &str| {
             s.execute("inspect.section", &json!({"plane": plane, "show_as": show})).unwrap();
             scene(&s, &cam).unwrap().meshes.iter().map(|m| m.hatch).collect::<Vec<_>>()
         };
