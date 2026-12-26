@@ -196,8 +196,9 @@ Errors are `{"error": "<what went wrong, in words>"}` with `400` (a bad path or 
 `403` (an origin not allowed, a file marked read-only on disk, or a folder the server can't write),
 `404`, `409` (a folder where a file was named, or the other way),
 `411` (no `Content-Length`), `412`, `413` (too large), `415` (not a design file's extension), `503`
-(too many connections or sessions, or the folder itself can't be read, for example because its disk
-isn't mounted).
+(too many connections or sessions, or the folder itself can't be read, for example because it was
+deleted). The server can't tell that a disk isn't mounted when its empty mount point can still be read, so
+start it only once the disk is there.
 
 **Saves are in place and atomic.** The body goes to a new hidden temporary file in the same folder
 (`.upload-…`), is flushed to disk, then renamed over the file, which keeps its permissions. A crash or a dropped
