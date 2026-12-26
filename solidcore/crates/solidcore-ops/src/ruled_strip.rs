@@ -63,6 +63,20 @@ pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
     kernel::cut_away(vec(step), vec(direction), eps)
 }
 
+/// Whether a strip `length` long still lies within `tol` of a face at its far edge, read at a
+/// point of it `off` the face and `out` from the point `start` of its edge, `foot` the face's
+/// point nearest `start` ([`kernel::stays_along`]).
+#[must_use]
+pub fn stays_along(
+    [off, out]: [f64; 2],
+    start: Point,
+    foot: Option<Point>,
+    length: f64,
+    tol: f64,
+) -> bool {
+    kernel::stays_along([off, out], vec3(start), foot.map(vec3), length, tol)
+}
+
 /// `v` made unit ([`kernel::unit_direction`]); `None` where it has no length, or one that is not
 /// finite.
 #[must_use]

@@ -15,10 +15,10 @@
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
-use super::{ruling_on_face, FaceBeside};
+use super::cut::Cut;
+use super::{ruling_on_face, sum, FaceBeside};
 use crate::blend::fillet_section::interval::{round_down, round_up};
 use crate::eval::normal_section::normal_section;
-use crate::eval::query::bezier_spans;
 use crate::eval::spline::{affine, linear};
 use crate::eval::vec::VecExt;
 use crate::eval::{uv, EvalSurface, SurfaceEval};
@@ -60,6 +60,8 @@ pub struct Look {
 struct Foot {
     uv: [f64; 2],
     at: Vec3,
+    /// The point itself, from its foot.
+    over: Vec3,
     normal: Vec3,
     /// The gradients of the two parameters along the surface.
     climb: [Vec3; 2],
@@ -83,7 +85,8 @@ fn face_beside(surface: &SurfaceEval, q: Vec3, along: Vec3, within: f64) -> Opti
         .normalized()
         .and_then(bend)
         .map_or(0.0, |s| s.curvature);
-    let height = (q - at).dot(normal);
+    let over = q - at;
+    let height = over.dot(normal);
     let face = FaceBeside {
         height,
         slope,
@@ -92,6 +95,7 @@ fn face_beside(surface: &SurfaceEval, q: Vec3, along: Vec3, within: f64) -> Opti
     Some(Foot {
         uv,
         at,
+        over,
         normal,
         climb,
         face,
@@ -153,12 +157,13 @@ pub fn ruling_copies_face<E>(
         .zip(read.iter().skip(1))
         .map(|(a, b)| [*a, *b])
         .collect();
+    let far = |s: f64| sum(p) + s;
     while let Some([a, b]) = open.pop() {
         let off = |s: f64| tol * (s / reach).max(1.0);
         match (a.1, b.1) {
             (None, None) => continue,
             (Some(f), Some(g)) => {
-                if lies_between(surface, [&f, &g], along, off(b.0), within) {
+                if lies_between(surface, [&f, &g], along, [off(b.0), within], far(b.0)) {
                     continue;
                 }
                 if b.0 - a.0 <= clear {
@@ -193,13 +198,14 @@ pub fn ruling_copies_face<E>(
 ///   out than both feet, by more than `within`.
 ///
 /// The bounds hold their own rounding ([`extent`]). That of the ruling's points, of their heights
-/// and of the plane's normal, at most 32 operations on their coordinates, is taken off both tests.
+/// and of the plane's normal, at most 64 operations on coordinates no larger than `far`, is taken
+/// off both tests.
 fn lies_between(
     surface: &SurfaceEval,
     [f, g]: [&Foot; 2],
     along: Vec3,
-    tol: f64,
-    within: f64,
+    [tol, within]: [f64; 2],
+    far: f64,
 ) -> bool {
     let SurfaceEval::Eval(form, _) = surface else {
         return false;
@@ -218,8 +224,8 @@ fn lies_between(
     let [Some(u), Some(v)] = ways else {
         return false;
     };
-    let height = f.face.height;
-    let rounding = gamma(32) * (sum(f.at) + sum(g.at) + height.abs() + within);
+    let height = f.over.dot(normal);
+    let rounding = gamma(64) * (far + sum(f.over) + sum(g.over) + within);
     let room = tol - rounding;
     let flat = |[from, to]: [f64; 2]| from >= height - room && to <= height + room;
     if !extent(form, &u.parts(), &v.parts(), f.at, normal).is_some_and(flat) {
@@ -374,11 +380,6 @@ fn extent(
     bounds
 }
 
-/// The sum of the sizes of a vector's coordinates: no less than its length.
-fn sum(v: Vec3) -> f64 {
-    v.x.abs() + v.y.abs() + v.z.abs()
-}
-
 /// The sums of the sizes of `m`'s linear entries, which it lengthens no vector by more than, and
 /// of its shift's.
 fn sizes(m: &[[f64; 4]; 3]) -> [f64; 2] {
@@ -387,65 +388,6 @@ fn sizes(m: &[[f64; 4]; 3]) -> [f64; 2] {
         sizes(|[x, y, z, _]| x.abs() + y.abs() + z.abs()),
         sizes(|[_, _, _, shift]| shift.abs()),
     ]
-}
-
-/// Homogeneous control points `(w x, w y, w z, w)` with what they may be off by.
-struct Cut {
-    points: Vec<[f64; 4]>,
-    /// The error of each of their first three coordinates, at most.
-    off: f64,
-    /// The error of each weight, at most.
-    weight_off: f64,
-}
-
-impl Cut {
-    /// The control points `ctrl` seen from `q`: `w x − w q`, a product and a difference.
-    fn moved(ctrl: &[[f64; 4]], q: Vec3) -> Cut {
-        let points = ctrl
-            .iter()
-            .map(|[x, y, z, w]| [x - w * q.x, y - w * q.y, z - w * q.z, *w]);
-        let stored = |[x, y, z, w]: &[f64; 4]| {
-            let place = x.abs().max(y.abs()).max(z.abs());
-            place + w.abs() * sum(q)
-        };
-        Cut {
-            points: points.collect(),
-            off: gamma(4) * ctrl.iter().map(stored).fold(0.0, f64::max),
-            weight_off: 0.0,
-        }
-    }
-
-    /// The Bézier control points over `range` of the spline on `knots` with these control points.
-    /// `None` where it is no such spline, a weight is not positive, or `range` misses it.
-    ///
-    /// Cutting inserts knots: each insertion replaces a point by a mean of two, at most 14
-    /// roundings of the larger one and 5 more on the error they carry. No point goes through
-    /// more of them than the degree at each end and at each knot between two pieces.
-    fn over(&self, knots: &[f64], range: [f64; 2]) -> Option<Cut> {
-        let spans = bezier_spans(knots, &self.points, range)?;
-        let degree = knots.len().checked_sub(self.points.len() + 1)?;
-        let rounding = gamma(20 * degree * (spans.len() + 2));
-        let largest = |of: fn(&[f64; 4]) -> f64| self.points.iter().map(of).fold(0.0, f64::max);
-        let place = largest(|[x, y, z, _]| x.abs().max(y.abs()).max(z.abs()));
-        let weight = largest(|[_, _, _, w]| w.abs());
-        let grown = 1.0 + rounding;
-        (!spans.is_empty()).then(|| Cut {
-            points: spans.into_iter().flat_map(|(_, c)| c).collect(),
-            off: grown * self.off + rounding * place,
-            weight_off: grown * self.weight_off + rounding * weight,
-        })
-    }
-
-    /// The point of `c`, one of these, and how far it may be off, as a length. `None` where its
-    /// weight may be 0.
-    fn point(&self, c: &[f64; 4]) -> Option<(Vec3, f64)> {
-        let [x, y, z, w] = *c;
-        let least = w - self.weight_off;
-        let at = Vec3::new(x / w, y / w, z / w);
-        // Each coordinate, `(x + a) / (w + b) − x / w`; the division rounds once.
-        let off = (2.0 * self.off + sum(at) * self.weight_off) / least + gamma(4) * sum(at);
-        (least > 0.0).then_some((at, off))
-    }
 }
 
 /// The Bézier control points of the part over the box `u` × `v` of the tensor spline on `knots`
@@ -491,6 +433,7 @@ fn patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::spline_projection::segment;
     use crate::eval::{Axes, Domain, EvalCurve};
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
@@ -680,9 +623,9 @@ mod tests {
                         assert!(from <= h && h <= to, "{part:?}: {h} not in {from}…{to}");
                         assert!(to - from < 1e-11 + 1e-13 * place, "{from}…{to}");
                     }
-                    let cut = bezier_spans(&ends, &[[0.0, 0.0, h, 1.0]; 2], part).unwrap();
-                    let cut = cut.iter().flat_map(|(_, c)| c).map(|c| c[2] / c[3]);
-                    let cut: Vec<f64> = cut.collect();
+                    let points = [[0.0, 0.0, h, 1.0]; 2];
+                    let (_, cut) = segment(1, &ends, &points, part[0], part[1]).unwrap();
+                    let cut: Vec<f64> = cut.iter().map(|c| c[2] / c[3]).collect();
                     missed += u32::from(cut.iter().all(|z| *z < h) || cut.iter().all(|z| *z > h));
                 }
             }

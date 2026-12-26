@@ -3512,12 +3512,10 @@ fn lies_however_short(
 }
 
 /// Whether a law strip `length` long off `chain`, `p` a point inside it, runs along a face of
-/// `body`: `p` lies within `tol` of the face, and what it has risen off it from the edges, `rise`
-/// over `out`, carried on to the strip's far edge is within `tol` too. The rulings are straight
-/// and start on the edges, so a strip on the face whose far edge passes within `tol` of the
-/// rulings' ends ([`law_strip_within`]) has risen no more than that share of `tol` at `p`. The
-/// edge's own distance from the face (an imported edge may lie off it, within the body's
-/// tolerance) is no rise.
+/// `body`: `p` lies within `tol` of the face, and so does the strip's far edge by what `p` has
+/// risen off the face from the edges ([`solidcore_ops::ruled_strip::stays_along`]). The rulings
+/// are straight and start on the edges, so a strip on the face whose far edge passes within `tol`
+/// of the rulings' ends ([`law_strip_within`]) has risen no more than its share of `tol` at `p`.
 fn runs_along(body: &Body, chain: &LawChain, p: Vec3, length: f64, tol: f64) -> Result<bool> {
     let Some((off, face)) = body.face_and_dist_at(p, tol) else { return Ok(false) };
     let form = body.ops_body().ok_or_else(|| failed("Angle strip", "the body has no solidcore form"))?;
@@ -3530,9 +3528,8 @@ fn runs_along(body: &Body, chain: &LawChain, p: Vec3, length: f64, tol: f64) -> 
         }
     }
     let Some((out, at)) = start else { return Ok(true) };
-    let edge_off = body.point_lies_on_face(face, at, tol)?.map_or(0.0, |foot| foot.dist(at));
-    let rise = (off - edge_off).max(0.0);
-    Ok(rise * length <= tol * out)
+    let foot = body.point_lies_on_face(face, at, tol)?;
+    Ok(solidcore_ops::ruled_strip::stays_along([off, out], at, foot, length, tol))
 }
 
 /// How a law extension's strips are ruled, as `opts` says: along its direction, else at its angle

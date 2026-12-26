@@ -17,6 +17,8 @@
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
 //!   halved ([`crate::nurbs::knots::span_midpoints`]), at most [`MAX_HALVINGS`] times.
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
+//! - Lying along a face: whether a strip near its edge on a face is still there at its far edge
+//!   ([`stays_along`]).
 //! - A copy: a strip whose rulings lie on a face beside its edge wherever they are beside it
 //!   ([`ruling_copies_face`]: read at points of a ruling by [`ruling_on_face`], and proved
 //!   between them).
@@ -25,11 +27,16 @@
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
+use crate::eval::query::{halves, HALVING_UNDERFLOW};
 use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
+use crate::nurbs::math::{gamma, UNIT};
 use crate::prism::profile::{derivative, product};
 
+mod cut;
 mod face;
+
+use cut::{spans, Cut};
 
 pub use face::{ruling_copies_face, Look, MOST_READS};
 
@@ -113,38 +120,47 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Option<bo
 /// The edge reverses only where it runs along the direction, where its tangent's part square to
 /// the direction (its side) vanishes, or at a corner of its own that folds straight back
 /// ([`fold_back`]). The sides over a Bézier span are a Bernstein polynomial, so a span whose
-/// coefficients all lie on one side of a plane through the origin has no such point in it: that
-/// proves it, over the whole span. A span not proved is halved, and one still not proved when all
-/// its coefficients are within [`ALONG_SINE`] of none, or after [`TURN_HALVINGS`], is taken to
-/// run along the direction: what is not proved clear turns back.
+/// coefficients all lie on one side of a plane through the origin, by more than [`ALONG_SINE`] of
+/// its longest tangent, has no such point in it: that proves it, over the whole span. A span not
+/// proved is halved, and one still not proved when all its sides are within that of none, or after
+/// [`TURN_HALVINGS`], is taken to run along the direction: what is not proved clear turns back.
+///
+/// Each part is measured by its own tangents, so an edge whose parameter runs a million times
+/// slower at one end than at the other is read there as closely as anywhere. What the
+/// coefficients may be off by ([`Tangents::off`]) is held apart from the angle.
 #[must_use]
 pub fn turns_back(knots: &[f64], ctrl: &[[f64; 4]], direction: Vec3) -> Option<bool> {
     let d = direction * (1.0 / direction.length());
     if !(d.x.is_finite() && d.y.is_finite() && d.z.is_finite()) {
         return None;
     }
-    let degree = knots.len().checked_sub(ctrl.len() + 1)?;
-    let mut last: Option<Vec3> = None;
-    for span in crate::curve::spline_projection::bezier_spans(degree, knots, ctrl).ok()? {
-        let (sides, none) = sides(&span, d)?;
-        let first = vec3(sides.first()?);
-        if last.is_some_and(|l| fold_back(l, first)) {
+    let mut last: Option<(Vec3, f64)> = None;
+    for span in spans(knots, ctrl, [f64::NEG_INFINITY, f64::INFINITY])? {
+        // About the span's first point, so a span far out loses nothing but to its place.
+        let &[x, y, z, w] = span.points.first()?;
+        let own = Cut::moved(span.points, Vec3::new(x / w, y / w, z / w));
+        let whole = Tangents::of(&own.over(span.knots, span.range)?)?;
+        let rounding = whole.rounding();
+        let first = vec3(whole.at.first()?).cross(d);
+        if last.is_some_and(|l| fold_back(l, (first, rounding))) {
             return Some(true);
         }
-        last = sides.last().map(vec3);
-        let mut parts = vec![(sides, 0)];
+        last = whole.at.last().map(|t| (vec3(t).cross(d), rounding));
+        let mut parts = vec![(whole, 0)];
         while let Some((part, halvings)) = parts.pop() {
-            let mean = part
+            let sides: Vec<Vec3> = part.at.iter().map(|t| vec3(t).cross(d)).collect();
+            let none = ALONG_SINE * part.longest() + part.rounding();
+            let mean = sides
                 .iter()
-                .fold(Vec3::new(0.0, 0.0, 0.0), |m, s| m + vec3(s));
+                .fold(Vec3::new(0.0, 0.0, 0.0), |sum, s| sum + *s);
             let clear = none * mean.length();
-            if part.iter().all(|s| vec3(s).dot(mean) > clear) {
+            if sides.iter().all(|s| s.dot(mean) > clear) {
                 continue;
             }
-            if halvings >= TURN_HALVINGS || part.iter().all(|s| vec3(s).length() <= none) {
+            if halvings >= TURN_HALVINGS || sides.iter().all(|s| s.length() <= none) {
                 return Some(true);
             }
-            let (a, b) = crate::eval::query::halves(&part);
+            let (a, b) = part.halves();
             parts.push((a, halvings + 1));
             parts.push((b, halvings + 1));
         }
@@ -152,47 +168,100 @@ pub fn turns_back(knots: &[f64], ctrl: &[[f64; 4]], direction: Vec3) -> Option<b
     Some(false)
 }
 
-/// The sides of the Bézier span `ctrl` (homogeneous) along the unit `d`: the Bernstein
-/// coefficients of its tangent (the numerator `P' w − P w'` of the derivative of `P / w`, a
-/// positive multiple of it) crossed with `d`, and the length at or under which one counts as
-/// none: [`ALONG_SINE`] of the longest tangent coefficient, and the products' rounding.
-fn sides(ctrl: &[[f64; 4]], d: Vec3) -> Option<(Vec<[f64; 3]>, f64)> {
-    // About the span's first point, so a span far out loses nothing to its place.
-    let &[x0, y0, z0, w0] = ctrl.first()?;
-    let origin = [x0 / w0, y0 / w0, z0 / w0];
-    let w: Vec<f64> = ctrl.iter().map(|h| h[3]).collect();
-    let dw = derivative(&w);
-    let mut rounding = 0.0;
-    let mut tangents = vec![[0.0; 3]; 2 * ctrl.len() - 2];
-    for (axis, at) in origin.iter().enumerate() {
-        let p: Option<Vec<f64>> = ctrl
-            .iter()
-            .map(|h| Some(h.get(axis)? - at * h[3]))
-            .collect();
-        let p = p?;
-        let ((up, e), (down, f)) = (product(&derivative(&p), &w)?, product(&p, &dw)?);
-        rounding += e + f;
-        for (t, (a, b)) in tangents.iter_mut().zip(up.iter().zip(&down)) {
-            *t.get_mut(axis)? = a - b;
-        }
-    }
-    let longest = tangents
-        .iter()
-        .fold(0.0_f64, |m, t| m.max(vec3(t).length()));
-    let across = |t: &[f64; 3]| {
-        let s = vec3(t).cross(d);
-        [s.x, s.y, s.z]
-    };
-    Some((
-        tangents.iter().map(across).collect(),
-        ALONG_SINE * longest + rounding,
-    ))
+/// Whether two sides, before and after a corner of an edge, point against each other (within
+/// [`ALONG_SINE`]): the edge, seen along the direction, folds straight back there. Each side comes
+/// with what it may be off by, and is asked within that too.
+fn fold_back((a, off): (Vec3, f64), (b, other): (Vec3, f64)) -> bool {
+    let rounding = (a.length() + off) * other + off * b.length();
+    a.dot(b) < 0.0 && a.cross(b).length() <= ALONG_SINE * a.length() * b.length() + rounding
 }
 
-/// Whether two sides, before and after a corner of an edge, point against each other (within
-/// [`ALONG_SINE`]): the edge, seen along the direction, folds straight back there.
-fn fold_back(a: Vec3, b: Vec3) -> bool {
-    a.dot(b) < 0.0 && a.cross(b).length() <= ALONG_SINE * a.length() * b.length()
+/// The tangents of a Bézier span or a part of one: the Bernstein coefficients of the numerator
+/// `P' w − P w'` of the derivative of `P / w`, a positive multiple of it.
+struct Tangents {
+    at: Vec<[f64; 3]>,
+    /// How far each may be off, as a length.
+    off: f64,
+}
+
+impl Tangents {
+    /// Those of the span with the homogeneous Bézier control points `span`.
+    fn of(span: &Cut) -> Option<Tangents> {
+        let axis = |k: usize, off: f64| {
+            let at: Option<Vec<f64>> = span.points.iter().map(|h| h.get(k).copied()).collect();
+            at.map(|at| Coefficients { at, off })
+        };
+        let w = axis(3, span.weight_off)?;
+        let dw = w.derivative();
+        let mut at = vec![[0.0; 3]; (2 * span.points.len()).checked_sub(2)?];
+        let mut off = 0.0;
+        for k in 0..3 {
+            let p = axis(k, span.off)?;
+            let (up, down) = (p.derivative().times(&w)?, p.times(&dw)?);
+            off += up.off + down.off + gamma(2) * (up.largest() + down.largest());
+            for (t, (a, b)) in at.iter_mut().zip(up.at.iter().zip(&down.at)) {
+                *t.get_mut(k)? = a - b;
+            }
+        }
+        Some(Tangents { at, off })
+    }
+
+    /// The longest coefficient: no tangent of the part is longer.
+    fn longest(&self) -> f64 {
+        self.at.iter().fold(0.0, |m, t| m.max(vec3(t).length()))
+    }
+
+    /// What a side taken from one of these may be off by, with what comparing it with a plane
+    /// rounds: the coefficient's own error, and at most 16 operations on it (the unit direction,
+    /// the cross product with it and the dot product with the plane's normal).
+    fn rounding(&self) -> f64 {
+        gamma(16) * self.longest() + 2.0 * self.off
+    }
+
+    /// The two halves of the part. Each level of the halving rounds each coordinate once and may
+    /// underflow ([`HALVING_UNDERFLOW`]); a vector is off by no more than twice that.
+    fn halves(&self) -> (Tangents, Tangents) {
+        let level = 2.0 * (UNIT * self.longest() + HALVING_UNDERFLOW);
+        let off = self.off + self.at.len() as f64 * level;
+        let (a, b) = halves(&self.at);
+        (Tangents { at: a, off }, Tangents { at: b, off })
+    }
+}
+
+/// Bernstein coefficients, and how far each may be off.
+struct Coefficients {
+    at: Vec<f64>,
+    off: f64,
+}
+
+impl Coefficients {
+    fn largest(&self) -> f64 {
+        self.at.iter().fold(0.0, |m, x| m.max(x.abs()))
+    }
+
+    /// Those of the derivative: `n (b − a)` of two neighbours, each off by its own error, rounded
+    /// twice.
+    fn derivative(&self) -> Coefficients {
+        let n = self.at.len().saturating_sub(1) as f64;
+        Coefficients {
+            at: derivative(&self.at),
+            off: 2.0 * n * (self.off + gamma(4) * self.largest()),
+        }
+    }
+
+    /// Those of the product with `other`: each is a mean of products of one coefficient of either,
+    /// `(a + e) (b + f) − a b`, and rounds as [`product`] says.
+    fn times(&self, other: &Coefficients) -> Option<Coefficients> {
+        let (at, rounding) = product(&self.at, &other.at)?;
+        let carried = self.off * (other.largest() + other.off) + self.largest() * other.off;
+        let off = rounding + (1.0 + gamma(8)) * carried;
+        Some(Coefficients { at, off })
+    }
+}
+
+/// The sum of the sizes of a vector's coordinates: no less than its length.
+fn sum(v: Vec3) -> f64 {
+    v.x.abs() + v.y.abs() + v.z.abs()
 }
 
 fn vec3(a: &[f64; 3]) -> Vec3 {
@@ -260,6 +329,26 @@ pub fn length_between(lo: f64, hi: f64) -> f64 {
 #[must_use]
 pub fn cut_away(step: Vec3, direction: Vec3, eps: f64) -> bool {
     step.dot(direction) <= eps
+}
+
+/// Whether a strip `length` long still lies along a face at its far edge, as read at one point of
+/// it: `off` the face, and `out` from the point `start` of the edge the strip leaves. `foot` is
+/// the face's point nearest `start`; `None` where the edge has none near it.
+///
+/// A strip's rulings are straight, so what the point has risen off the face since the edge grows
+/// with the length: carried on to the far edge it must be within `tol`. The edge's own distance
+/// from the face (an imported edge may lie off it) is no rise.
+#[must_use]
+pub fn stays_along(
+    [off, out]: [f64; 2],
+    start: Vec3,
+    foot: Option<Vec3>,
+    length: f64,
+    tol: f64,
+) -> bool {
+    let edge_off = foot.map_or(0.0, |foot| (foot - start).length());
+    let rise = off - edge_off;
+    rise <= 0.0 || rise * length <= tol * out
 }
 
 /// `v` made unit, for a strip's fixed direction or the direction its angle is measured from.
@@ -515,6 +604,25 @@ mod tests {
         assert_eq!(strip_folds(|_| None), None);
     }
 
+    /// A strip 10 long read 0.5 out, 1e-4 off a face: at its far edge, 20 times as far out, it is
+    /// 2e-3 off, past 1e-3. Off by 4e-5 it is 8e-4 off there, within it. Where its edge lies 8e-5
+    /// off the face itself, the point has risen 2e-5 since, 4e-4 at the far edge; where the edge
+    /// is farther off than the point, nothing. At the edge itself any rise is too much.
+    #[test]
+    fn a_strip_that_rises_off_a_face_leaves_it_by_its_far_edge() {
+        let start = Vec3::new(3.0, 4.0, 20.0);
+        let above = |z: f64| Some(start - Vec3::new(0.0, 0.0, z));
+        let stays = |off, out, foot| stays_along([off, out], start, foot, 10.0, 1e-3);
+        assert!(!stays(1e-4, 0.5, None));
+        assert!(!stays(1e-4, 0.5, above(0.0)));
+        assert!(stays(4e-5, 0.5, None));
+        assert!(stays(1e-4, 0.5, above(8e-5)));
+        assert!(stays(1e-4, 0.5, above(3e-4)));
+        assert!(!stays(1e-9, 0.0, None));
+        assert!(stays(0.0, 0.0, None));
+        assert!(!stays(f64::NAN, 0.5, None));
+    }
+
     /// [`turns_back`] on one Bézier span with weights 1 through `points`.
     fn span_turns_back(points: &[[f64; 3]], d: Vec3) -> Option<bool> {
         let n = points.len();
@@ -601,6 +709,50 @@ mod tests {
         };
         assert_eq!(bent([0.0, 0.0, 2.0, 1.0]), Some(true));
         assert_eq!(bent([1.0, 1.0, 2.0, 1.0]), Some(false));
+    }
+
+    /// A straight edge along x, square to z, that starts slowly: from 0 through `slow` to 1e5, its
+    /// tangent 2 `slow` at the start and 2e5 at the end. How its parameter runs along it does not
+    /// turn it back, so neither does the middle point's place; along x it runs all the way.
+    #[test]
+    fn a_straight_edge_with_a_slow_start_does_not_turn_back() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for slow in [1.0, 1e-3, 1e-5, 1e-7] {
+            let edge = [[0.0, 0.0, 0.0], [slow, 0.0, 0.0], [1e5, 0.0, 0.0]];
+            assert_eq!(span_turns_back(&edge, z), Some(false), "{slow}");
+            let far = edge.map(|p| [p[0], p[1] + 1e3, p[2]]);
+            assert_eq!(span_turns_back(&far, z), Some(false), "{slow}");
+            let x = Vec3::new(1.0, 0.0, 0.0);
+            assert_eq!(span_turns_back(&edge, x), Some(true), "{slow}");
+        }
+    }
+
+    /// Straight edges exactly along the direction, 10⁵ to 10⁶ out and up to 0.03 long:
+    /// cubics on unclamped knots, so each is cut at both ends. Their stored points are exact, but
+    /// the points cut from them are an ulp of their place off the line, 10⁻⁸ of their tangents and
+    /// more: enough to look clear of the direction all along, if that rounding is left out.
+    #[test]
+    fn an_edge_along_the_direction_turns_back_however_far_out() {
+        let knots = [0.0, 3.0, 5.0, 11.0, 13.0, 18.0, 25.0, 26.0];
+        for place in [131_072.0, 1_048_576.0] {
+            for k in 1..=8 {
+                let k = f64::from(k);
+                let along = Vec3::new(1.0, 1.0 + k % 5.0, 3.0 + k % 7.0);
+                let ctrl: Vec<[f64; 4]> = (0..4)
+                    .map(|i| {
+                        let s = f64::from(i) / 1024.0;
+                        [
+                            place + k + along.x * s,
+                            2.0 * place + k + along.y * s,
+                            3.0 * place + k + along.z * s,
+                            1.0,
+                        ]
+                    })
+                    .collect();
+                let turns = turns_back(&knots, &ctrl, along);
+                assert_eq!(turns, Some(true), "{along:?} at {place}");
+            }
+        }
     }
 
     /// A far edge 1e-4 off its rulings' ends in the middle only (f = 1/2): it strays past 5e-5,
