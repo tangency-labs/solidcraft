@@ -1100,8 +1100,8 @@ fn a_page_lists_no_layer_for_a_kind_it_only_has_pictures_of() {
 #[test]
 fn text_is_its_outlines_filled_nonzero() {
     use solidcraft_sketch::{TextStyle, paper_text};
-    let (runs, fonts) = paper_text("Ø12 ±0.1", None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
-    let loops: usize = runs.iter().map(|r| r.outlines(&fonts[0]).count()).sum();
+    let (runs, fonts) = paper_text("⌀12 ±0.1", None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
+    let loops: usize = runs.iter().map(|r| r.outlines(fonts.iter().find(|f| f.id == r.font).unwrap()).count()).sum();
     let count = runs.len();
     let sheet = Scene {
         fonts,
@@ -1324,9 +1324,9 @@ fn text_is_real_text_in_an_embedded_font_that_extracts() {
     let mut fonts = Vec::new();
     let mut said = String::new();
     let mut origins = Vec::new();
-    for (row, words) in ["Ø12 ±0.1", "HOLE A, 4 PLACES"].into_iter().enumerate() {
+    for (row, words) in ["⌀12 ±0.1", "HOLE A, 4 PLACES"].into_iter().enumerate() {
         let (runs, more) = paper_text(words, None, "", p(20.0, 30.0 + 10.0 * row as f64), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
-        said.push_str(&runs.iter().map(|r| r.text.as_str()).collect::<String>());
+        said.push_str(words);
         origins.extend(runs.iter().flat_map(|r| r.glyphs.iter().map(|g| r.origin.x + g.x)));
         items.extend(runs.into_iter().map(Item::Text));
         fonts.extend(more);
