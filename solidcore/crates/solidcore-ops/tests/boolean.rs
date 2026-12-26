@@ -1481,6 +1481,54 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
     }
 }
 
+/// A bar 10 x 10 x 5 and a cylinder across it, a hair wider than the bar and with its axis a hair
+/// above the bar's top (#41364). On the bar's ends the cylinder's circle leaves through the two top
+/// corners, past each by less than the contact tolerance: it crossed no side there, and one point of
+/// it, off the bar, spoke for the whole circle. So Intersect gave the bar back whole, 500, and
+/// Subtract and Union failed. With the axis at z = c above the top, the shared section is the
+/// strip |x| <= 5 between the circle's lower half and the top: 10·(5 - c) + 5·√(r² - 25) +
+/// r²·asin(5/r).
+#[test]
+fn a_bar_and_a_cylinder_a_hair_wider_share_its_round_bottom() {
+    all_fixes();
+    let (length, bar) = (30.0, 500.0);
+    for (over, up) in [(1e-7, 1e-4), (1e-6, 1e-3), (1e-7, 0.0)] {
+        let (r, c) = (5.0 + over, 5.0 + up);
+        let bodies = || {
+            let b = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 5.0]).unwrap();
+            let t = solidcore_ops::make_cylinder([0.0; 3], r, length).unwrap();
+            // rows: the images of x, y, z; row 3 the translation (p' = p·A + t)
+            t.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, -15.0, c, 1.0],
+            ])
+            .unwrap();
+            (b, t)
+        };
+        let half = 5.0 * (r * r - 25.0).sqrt() + r * r * det::asin(5.0 / r);
+        let shared = 10.0 * (10.0 * (5.0 - c) + half);
+        let whole = PI * r * r * length;
+        for (op, want) in [
+            (BooleanOp::Intersect, shared),
+            (BooleanOp::Subtract, bar - shared),
+            (BooleanOp::Union, bar + whole - shared),
+        ] {
+            let (b, t) = bodies();
+            let made = boolean(b, t, op)
+                .unwrap_or_else(|e| panic!("{over} wider, {up} above, {op:?}: {e:?}"))
+                .unwrap();
+            let got = volume(&made);
+            assert!(
+                (got - want).abs() <= 2e-3,
+                "{over} wider, {up} above, {op:?}: {got}, not {want}"
+            );
+            assert!(made.is_manifold_solid().unwrap(), "{over}, {up}, {op:?}");
+        }
+    }
+}
+
 /// #30012: a boss (a circle swept with its seam at 0.6131 rad, as SolidCraft builds a
 /// cylinder) joined onto a block's top face, its axis `r - h` from the block's edge at x = 0,
 /// so that it overhangs the edge by `h`. Past the tolerance sum (2e-5) the union keeps the
