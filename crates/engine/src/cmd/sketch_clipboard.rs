@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PASTE_CONTRACT)
         .output(output_schema_for::<Pasted>)
         .params(concat!(
-        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another",
+        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another; auto_name?: bool (default false; the sketch tools send the Sketch preference): a pasted driven dimension gets the next dN as its read-only parameter, as sketch.dimension gives a new one; without it, it has no name; ignored in a sheet sketch and on an annotation plane",
         sketch_target_doc!(),
     )),
     CommandSpec::new("sketch.replace", "Replace Sketch", crate::checked!("sketch.replace", replace))
@@ -586,7 +586,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut p = p.clone();
     p["sketch"] = json!(target);
     let same_sketch = clip.source_sketch == Some(target);
-    let ((curves, lone, constraints, _), info) = edit(s, &p, cmd, false, |sk, doc| paste_clip(sk, doc, &clip, t, same_sketch, false))?;
+    let auto_name = super::sketch_driven_name::asked(s, &p, cmd);
+    let ((curves, lone, constraints, _), info) = edit(s, &p, cmd, false, |sk, doc| paste_clip(sk, doc, &clip, t, same_sketch, false, auto_name))?;
     if !positioned
         && target == clip.sketch
         && let Some(c) = s.sketch_clipboard.as_mut()
@@ -709,7 +710,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         *sk = fresh;
         // With `keep_ids` the new contents take the source's curve and point ids instead (#21550):
         // the caller asked for a reference to `l1` to find the new `l1`.
-        paste_clip(sk, doc, &clip, Vec2::ZERO, false, keep_ids)
+        paste_clip(sk, doc, &clip, Vec2::ZERO, false, keep_ids, false)
     })?;
     if s.active_sketch == Some(target) {
         s.clear_selection();
@@ -729,7 +730,15 @@ type PastedIds = (Vec<String>, Vec<String>, Vec<String>, BTreeMap<String, String
 /// constraints referencing curves left behind in the source sketch are re-attached where those
 /// curves still exist by id. When `keep_ids` is `true`, each copied curve and point takes its
 /// source id where `sk` has no entity of that id yet (a fresh id otherwise).
-fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, same_sketch: bool, keep_ids: bool) -> Result<PastedIds> {
+fn paste_clip(
+    sk: &mut Sketch,
+    doc: &mut Document,
+    clip: &SketchClip,
+    t: Vec2,
+    same_sketch: bool,
+    keep_ids: bool,
+    auto_name: bool,
+) -> Result<PastedIds> {
     if sk.curves.len().saturating_add(clip.curves.len()) > solidcraft_sketch::limits::max_curves() {
         return Err(solidcraft_sketch::SketchError::TooLarge.into());
     }
@@ -820,6 +829,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         let id = sk.add_constraint(kind, param)?;
         if let Some(nc) = sk.constraints.last_mut() {
             nc.driven = c.driven;
+            nc.driven_param = (auto_name && c.driven && nc.kind.is_dimension()).then(|| d_names.next_driven());
             nc.text = c.text;
             nc.tolerance.clone_from(&c.tolerance);
             nc.role = c.role;

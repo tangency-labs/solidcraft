@@ -192,7 +192,7 @@ fn both(sk: &Sketch, doc: &Document, clip: &SketchClip, t: Vec2, same_sketch: bo
     let old_ms = ms(start);
     let old = take();
     let start = Instant::now();
-    let new_out = paste_clip(&mut new_sk, &mut new_doc, clip, t, same_sketch, keep_ids);
+    let new_out = paste_clip(&mut new_sk, &mut new_doc, clip, t, same_sketch, keep_ids, false);
     let new_ms = ms(start);
     let new = take();
     match (&old_out, &new_out) {

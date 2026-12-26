@@ -74,6 +74,11 @@ pub struct PasteParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "PastePoint")]
     pub translate: Option<PastePoint>,
+    /// Give each pasted driven dimension the next `dN` as its read-only parameter name, as
+    /// `sketch.dimension` does for a new one. Ignored in a sheet sketch and on an annotation plane.
+    /// Default: false, without a name.
+    #[serde(default)]
+    pub auto_name: Option<bool>,
     /// The sketch to paste into (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchRef>,

@@ -584,11 +584,7 @@ impl Document {
     /// The name a driven dimension named automatically takes: `dN`, one past the highest number
     /// there is or that an expression still refers to, so it never fills the gap a deleted one left.
     pub fn next_driven_name(&self) -> String {
-        // Past the highest number there can be, no name is left there: then a gap serves.
-        match self.d_numbers().into_iter().max().map_or(Some(1), |highest| highest.checked_add(1)) {
-            Some(n) => format!("d{n}"),
-            None => self.next_d_name(),
-        }
+        self.new_d_names().next_driven()
     }
 
     /// The numbers of the `dN` names there are, and of those an expression still refers to though
@@ -610,7 +606,8 @@ impl Document {
     /// The names of [`Self::free_d_names`] for a loop that makes one parameter after another.
     pub fn new_d_names(&self) -> NewDNames {
         let taken = self.d_numbers();
-        NewDNames { taken, next: 1 }
+        let highest = taken.iter().max().copied().unwrap_or(0);
+        NewDNames { taken, next: 1, highest }
     }
 
     /// The names of the sketches' named driven dimensions (read-only parameters).
@@ -3459,9 +3456,11 @@ pub(crate) fn numbers_after<'a>(base: &str, names: impl Iterator<Item = &'a str>
 
 /// The `dN` names a loop gives the parameters it makes ([`Document::new_model_param_from`]): the
 /// numbers taken when it started, and those it takes and its expressions refer to on the way.
+/// It names the driven dimensions of the loop too, so none shares a number with a driving one.
 pub struct NewDNames {
     taken: std::collections::HashSet<u64>,
     next: u64,
+    highest: u64,
 }
 
 impl NewDNames {
@@ -3470,12 +3469,38 @@ impl NewDNames {
         while !self.taken.insert(self.next) {
             self.next = self.next.checked_add(1).unwrap_or(1);
         }
-        let name = format!("d{}", self.next);
-        let referenced = expr::references(expr);
-        for n in numbers_after("d", referenced.iter().map(String::as_str)) {
-            self.taken.insert(n);
+        let n = self.next;
+        self.highest = self.highest.max(n);
+        for name in expr::references(expr) {
+            self.keep(&name);
         }
-        name
+        format!("d{n}")
+    }
+
+    /// The name of a driven dimension, as [`Document::next_driven_name`] gives it: one past the
+    /// highest number.
+    pub fn next_driven(&mut self) -> String {
+        let n = match self.highest.checked_add(1) {
+            Some(n) => n,
+            // No number is left past the highest there can be: a gap serves.
+            None => (1..u64::MAX).find(|n| !self.taken.contains(n)).unwrap_or(1),
+        };
+        self.taken.insert(n);
+        self.highest = self.highest.max(n);
+        format!("d{n}")
+    }
+
+    /// `name` is in use from here on, when it is a `dN` name.
+    pub fn keep(&mut self, name: &str) {
+        for n in numbers_after("d", std::iter::once(name)) {
+            self.taken.insert(n);
+            self.highest = self.highest.max(n);
+        }
+    }
+
+    /// Whether `name` has the form `dN`: one the design gave, and not a person.
+    pub fn is_one(name: &str) -> bool {
+        !numbers_after("d", std::iter::once(name)).is_empty()
     }
 }
 

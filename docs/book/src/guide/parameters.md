@@ -259,7 +259,12 @@ the name, for example, or a configuration sets it), the old parameter stays as i
 dimension gets a new name. You can rename any of them at any time.
 
 Commands and scripts don't read this preference. They ask for a name with `auto_name: true` on
-`sketch.dimension`, `sketch.toggle_driven` or `sketch.draw.dimensioned`.
+`sketch.dimension`, `sketch.toggle_driven`, `sketch.draw.dimensioned` or `sketch.paste`.
+
+A copied sketch or component gives its driven dimensions names of their own, whatever the
+preference says: a copy of `d3` gets the next number, and a copy of `width` becomes `width_2`. What
+is copied along with it uses the new name. A driven dimension pasted inside a sketch gets a name
+only with the preference on.
 
 ## Checking a design across a parameter's range
 

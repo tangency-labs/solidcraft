@@ -4131,3 +4131,45 @@ fn a_deleted_driven_dimensions_name_is_not_given_away_while_it_is_used() {
     let failed = s.model.results.iter().find(|r| r.id == block).and_then(|r| r.error.clone());
     assert!(failed.as_ref().is_some_and(|e| e.contains("d6")), "it goes on saying what is missing: {failed:?}");
 }
+
+/// A pasted sketch's driven dimension named `dN` takes the next number, past the pasted driving
+/// ones, with or without automatic names; one named by a person is numbered after its name. The
+/// extrude pasted with it uses the new name, and one undo takes the paste away.
+#[test]
+fn a_pasted_features_driven_dimensions_are_numbered_past_the_highest() {
+    let mut s = Session::default();
+    plate_sketch(&mut s);
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "auto_name": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true, "name": "span"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "d3 / 2", "body_name": "Block"}));
+    let names = |s: &Session| -> Vec<String> {
+        let features = s.doc.features.iter().flat_map(|f| f.param_names.clone());
+        s.doc.params.iter().map(|p| p.name.clone()).chain(s.doc.driven_params().into_iter().map(|d| d.name)).chain(features).collect()
+    };
+    let number = |name: &str| name.strip_prefix('d').and_then(|n| n.parse::<u64>().ok());
+    let (before, steps, old) = (s.doc.to_json(), s.undo.len(), names(&s));
+    run(&mut s, "timeline.copy", json!({"features": ["Sketch1", "Extrude1"]}));
+    let pasted = run(&mut s, "timeline.paste", json!({}))["pasted"].clone();
+    let id = |k: usize| pasted[k]["id"].as_u64().unwrap();
+    let copy = s.doc.sketch(id(0)).unwrap().clone();
+    let driven = copy.driven_dimension_params();
+    assert_eq!(driven[1], "span_2", "{driven:?}");
+    let highest = old.iter().chain(copy.dimension_params()).filter_map(|n| number(n)).max().unwrap();
+    assert_eq!(number(driven[0]), Some(highest + 1), "{driven:?}, {old:?}");
+    let all = names(&s);
+    assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len(), "no two share a name: {all:?}");
+    let distance = s.doc.feature(id(1)).unwrap().param_names[0].clone();
+    assert_eq!(expr_of(&mut s, &distance), format!("{} / 2", driven[0]));
+    // The copy follows its own diagonal: 60 x 40 mm and 72.11 mm across, beside the 30 x 40 one.
+    let width = copy.dimension_params()[0].clone();
+    run(&mut s, "parameters.change", json!({"name": width, "expression": "60 mm"}));
+    let long = (60.0_f64 * 60.0 + 40.0 * 40.0).sqrt();
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert!((row(&list, driven[0])["value"].as_f64().unwrap() - long).abs() < 1e-6, "{list}");
+    assert!((row(&list, &distance)["value"].as_f64().unwrap() - long / 2.0).abs() < 1e-6, "{list}");
+    assert!((row(&list, "d3")["value"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{list}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps), "one undo for the change and one for the paste");
+}

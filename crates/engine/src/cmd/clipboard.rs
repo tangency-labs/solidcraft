@@ -562,18 +562,22 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             for param in sketch.driven_dimension_params_mut() {
                 if let Some(pn) = param.clone() {
                     let mut n = 2usize;
-                    let fresh = loop {
-                        let cand = format!("{pn}_{n}");
-                        let taken = doc.param(&cand).is_some()
-                            || doc.text_param(&cand).is_some()
-                            || doc.is_driven_param(&cand)
-                            || doc.features.iter().any(|x| x.param_names.iter().any(|y| y == &cand))
-                            || taken_driven.contains(&cand);
-                        if !taken {
-                            break cand;
+                    // A copy of `d3` takes the next number; one of `width` is `width_2`.
+                    let numbered = solidcraft_doc::NewDNames::is_one(&pn).then(|| d_names.next_driven());
+                    let fresh = numbered.unwrap_or_else(|| {
+                        loop {
+                            let cand = format!("{pn}_{n}");
+                            let taken = doc.param(&cand).is_some()
+                                || doc.text_param(&cand).is_some()
+                                || doc.is_driven_param(&cand)
+                                || doc.features.iter().any(|x| x.param_names.iter().any(|y| y == &cand))
+                                || taken_driven.contains(&cand);
+                            if !taken {
+                                break cand;
+                            }
+                            n += 1;
                         }
-                        n += 1;
-                    };
+                    });
                     taken_driven.insert(fresh.clone());
                     parameters.insert(pn, fresh.clone());
                     *param = Some(fresh);

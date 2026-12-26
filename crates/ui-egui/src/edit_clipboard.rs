@@ -580,11 +580,12 @@ pub fn paste_sketch(app: &mut SolveApp, at: Option<Pos2>, how: SketchPaste) -> b
     // `sketch` is cleared by a cut; `source_sketch` stays.
     let same_sketch = clip.sketch == active || clip.source_sketch == Some(active);
     let in_place = how == SketchPaste::InPlace || (how == SketchPaste::Key && !same_sketch);
-    let params = match (in_place, sketch_point(app, at)) {
+    let mut params = match (in_place, sketch_point(app, at)) {
         (true, _) => json!({ "translate": [0.0, 0.0] }),
         (false, Some(p)) => json!({ "at": p }),
         (false, None) => json!({}),
     };
+    crate::dim_view::name_if_driven(app, &mut params);
     let Ok(out) = app.run("sketch.paste", params) else { return false };
     let n = out.get("curves").and_then(Value::as_array).map_or(0, Vec::len) + out.get("points").and_then(Value::as_array).map_or(0, Vec::len);
     app.set_status(format!("Pasted {n} sketch entities (selected: drag them, or press M to move them)"), false);

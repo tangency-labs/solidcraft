@@ -1300,7 +1300,11 @@ fn build_to(
                             || used.contains(cand)
                     };
                     let new = if origin.other_design && !is_taken(name, &used_driven) {
+                        d_names.keep(name);
                         name.clone()
+                    } else if solidcraft_doc::NewDNames::is_one(name) {
+                        // A copy of `d3` takes the next number; one of `width` is `width_2`.
+                        d_names.next_driven()
                     } else {
                         let mut n = 2usize;
                         loop {
