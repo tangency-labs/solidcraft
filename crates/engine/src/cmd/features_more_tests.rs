@@ -13760,6 +13760,44 @@ fn a_closed_loft_through_half_a_ring_closes() {
     assert!((area("Half") - area("Sheet")).abs() < 1e-9 * area("Half"));
 }
 
+/// #34056: the half ring of the last test at the origin, its two ends drawn as one plane's sketches
+/// are, facing the same way: a ring, solid and sheet, from either end (`2 π R r² A` again). Listed
+/// from the middle the two ends come one after the other, and the loft is refused by name as an
+/// open one through them is.
+#[test]
+fn a_closed_loft_through_half_a_ring_starts_at_either_end() {
+    let mut s = Session::default();
+    for (name, origin, x_dir) in
+        [("E0", [50.0, 0.0, 0.0], [1.0, 0.0, 0.0]), ("Mid", [0.0, 50.0, 0.0], [0.0, 1.0, 0.0]), ("E1", [-50.0, 0.0, 0.0], [1.0, 0.0, 0.0])]
+    {
+        let plane = json!({"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let through = |order: [&str; 3]| order.iter().map(|name| json!({"sketch": name})).collect::<Vec<_>>();
+    let want = 2500.0 * std::f64::consts::PI * (79.0 + 52.0 * 2f64.sqrt()) / 70.0;
+    for (i, order) in [["E0", "Mid", "E1"], ["E1", "Mid", "E0"]].into_iter().enumerate() {
+        let (half, sheet) = (format!("Half{i}"), format!("Sheet{i}"));
+        run(&mut s, "solid.loft", json!({"sections": through(order), "closed": true, "operation": "new", "body_name": half}));
+        run(&mut s, "surface.loft", json!({"sections": through(order), "closed": true, "body_name": sheet}));
+        let v = body_volume(&s, &half);
+        assert!((v - want).abs() < 1e-6 * want, "{order:?}: {v} (want {want})");
+        let st = s.model.state();
+        let area = |name: &str| solidcraft_kernel::measure(&st.body(name).unwrap().body).unwrap().area;
+        assert!((area(&half) - area(&sheet)).abs() < 1e-9 * area(&half), "{order:?}");
+    }
+    for (order, pair) in [(["Mid", "E1", "E0"], "2 and 3"), (["E1", "E0", "Mid"], "1 and 2")] {
+        for (cmd, params) in [
+            ("solid.loft", json!({"sections": through(order), "closed": true, "operation": "new"})),
+            ("surface.loft", json!({"sections": through(order), "closed": true})),
+        ] {
+            let e = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(e.contains(&format!("loft sections {pair} lie in the same plane")), "{cmd} {order:?}: {e}");
+        }
+    }
+}
+
 /// #34056: a closed ring is a body like another: cut, then saved and opened again. The issue's
 /// ring cut level at z = 2: at each height its section is the curve's area `61/20` times
 /// `ρ₂² − ρ₁² = 4 R √(r² − z²)`, so `610 √(25 − z²)` integrated from −5 to 2,
@@ -13814,6 +13852,8 @@ fn a_closed_loft_refuses_what_has_ends() {
             "a closed loft along a centerline",
         ),
         ("surface.loft", json!({"sections": four, "closed": true, "keep_between": [0, 2]}), "a closed surface loft: keep the whole loft"),
+        // the first and the last section are the whole of an open loft only
+        ("surface.loft", json!({"sections": four, "closed": true, "keep_between": [0, 3]}), "a closed surface loft: keep the whole loft"),
         ("solid.loft", json!({"sections": four, "closed": "yes"}), "true or false"),
     ] {
         let e = s.execute(cmd, &p).unwrap_err().to_string();

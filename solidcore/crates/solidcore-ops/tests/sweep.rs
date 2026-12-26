@@ -9149,6 +9149,58 @@ fn a_closed_loft_through_half_a_ring_closes_whichever_way_it_is_turned() {
     }
 }
 
+/// #34056: a closed loft is the same ring whichever of its sections is given first and whichever
+/// way each is drawn. The half ring of the last test, of circles of R5 and of squares (corners 5
+/// out along the radius and the axis: area 50), given from each of its three sections on, each
+/// section drawn either way round. The step across the ring lies in the planes of both its ends and
+/// tells nothing of which way they face: taken between two sections, not last, it turned one by
+/// rounding, or started it on the wrong side, and the loft was refused as folding or twisted. The
+/// first section is also moved 1e-8 off the common plane, either way. `R A_s 2 A`, `A_s` the
+/// section's area, by the divergence theorem as in [`ring_area_volume`].
+#[test]
+fn a_closed_loft_is_one_ring_whichever_section_comes_first() {
+    let (big_r, r) = (50.0, 5.0);
+    let around = 2.0 * big_r * (79.0 + 52.0 * 2f64.sqrt()) / 70.0;
+    // The section at `k` quarter turns, `off` along its normal, drawn the other way if `turned`.
+    let section = |k: i32, round: bool, off: f64, turned: bool| -> Vec<Curve> {
+        let a = FRAC_PI_2 * f64::from(k);
+        let (c, s) = (det::cos(a), det::sin(a));
+        let centre = [big_r * c - off * s, big_r * s + off * c, 0.0];
+        let way = if turned { -1.0 } else { 1.0 };
+        if round {
+            return vec![circle(centre, [-way * s, way * c, 0.0], [c, s, 0.0], r)];
+        }
+        let corner = |out: f64, up: f64| [centre[0] + out * c, centre[1] + out * s, up];
+        let corners = [
+            corner(r, 0.0),
+            corner(0.0, -way * r),
+            corner(-r, 0.0),
+            corner(0.0, way * r),
+        ];
+        polygon(&corners)
+    };
+    for round in [true, false] {
+        let area = if round { PI * r * r } else { 2.0 * r * r };
+        for first in 0..3 {
+            for drawn in 0..8 {
+                for off in [0.0, 1e-8, -1e-8] {
+                    let sections: Vec<Vec<Curve>> = (0..3)
+                        .map(|i| (first + i) % 3)
+                        .map(|k| {
+                            let off = if k == 0 { off } else { 0.0 };
+                            section(k, round, off, (drawn >> k) & 1 == 1)
+                        })
+                        .collect();
+                    let what = format!("round {round}, from {first}, drawn {drawn:03b}, {off} off");
+                    let v = checked_ring(&sections, &what).volume(1e-10).unwrap();
+                    let want = area * around;
+                    assert!(rel(v, want) < 1e-6, "{what}: volume {v} ({want})");
+                }
+            }
+        }
+    }
+}
+
 /// The area enclosed by the periodic cubic spline through `points`, its steps as long as the
 /// chords between them (the closing one too): with second derivatives `m` at the points, solving
 /// `h₋ m₋ / 6 + (h₋ + h₊) m / 3 + h₊ m₊ / 6 = (p₊ − p) / h₊ − (p − p₋) / h₋` round the points, a

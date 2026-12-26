@@ -264,6 +264,74 @@ fn faces_back(before: f64, after: f64, within: f64) -> bool {
     (before < -within && after > within) || (before > within && after < -within)
 }
 
+/// How near a section's plane the end of a closed skin's `step` counts as in it (not upstream):
+/// the B-rep's `tolerance`, or [`EFF_ZERO_DEG`] over the step's length.
+fn facing_within(tolerance: f64, step: Vec3) -> f64 {
+    tolerance.max(step.length() * EFF_ZERO_DEG.to_radians())
+}
+
+/// The normal of section `face`'s surface at the middle of its box.
+fn section_normal(a: &impl PrimitiveAccess, brep: BrepId, face: FaceRef) -> Result<Vec3> {
+    let domain = crate::topology::face::p2::uv_domain(a.brep(face.0)?, face.1)?;
+    section_surface(a, face)?.evaluate_normal(
+        a.kernel(brep)?,
+        domain.evaluate(0.5, 0.5),
+        Side::Left,
+        Side::Left,
+    )
+}
+
+/// The section of a closed skin its sections are wound and started from, each by the one before
+/// it (not upstream, #34056): the one after the last step that lies in the plane of a section it
+/// joins ([`facing_within`]). Such a step (across a half ring, whose two ends share a plane) says
+/// nothing of which way a section faces. Followed last, as the step that closes the chain, it is
+/// not asked, and the loft is the same whichever section is given first. 0, the first given,
+/// where every step tells, where the closing step already is such a one, and for sections not
+/// all planar.
+fn closed_chain_start(
+    a: &mut impl PrimitiveAccess,
+    brep: BrepId,
+    faces: &[FaceRef],
+) -> Result<usize> {
+    let mut planes = Vec::new();
+    for &face in faces {
+        let surface = section_surface(a, face)?;
+        if !matches!(
+            surface.kind(),
+            crate::surface::surface::SurfaceKind::Plane(_)
+        ) {
+            return Ok(0);
+        }
+        let normal = section_normal(a, brep, face)?;
+        planes.push((integrated_centroid(a, face)?, normal));
+    }
+    let tolerance = a.brep(brep)?.tolerance();
+    let silent = |from: &(Point3, Vec3), to: &(Point3, Vec3)| {
+        let step = to.0 - from.0;
+        let within = facing_within(tolerance, step);
+        from.1.dot(step).abs() <= within || to.1.dot(step).abs() <= within
+    };
+    if let (Some(first), Some(last)) = (planes.first(), planes.last()) {
+        if silent(last, first) {
+            return Ok(0);
+        }
+    }
+    let mut start = 0;
+    for (i, (from, to)) in planes.iter().zip(planes.iter().skip(1)).enumerate() {
+        if silent(from, to) {
+            start = i + 1;
+        }
+    }
+    Ok(start)
+}
+
+/// `items` with the first `by` of them moved to the end, in order.
+fn moved_round<T>(items: Vec<T>, by: usize) -> Vec<T> {
+    let mut rest = items.into_iter();
+    let head: Vec<T> = rest.by_ref().take(by).collect();
+    rest.chain(head).collect()
+}
+
 /// The centre of a loop that is one full circle (one segment, a circle of a whole turn); `None`
 /// for any other loop.
 fn loop_circle_centre(composite: &CompositeCurve) -> Option<Point3> {
@@ -1105,14 +1173,16 @@ impl PrimitiveCreation {
         // integrated or a polygon's)
         let mut section_radii: Vec<f64> = Vec::new();
         let mut previous_radius = 0.0;
-        for (i, &face) in faces.iter().enumerate() {
-            let domain = crate::topology::face::p2::uv_domain(a.brep(face.0)?, face.1)?;
-            let normal = section_surface(a, face)?.evaluate_normal(
-                a.kernel(brep)?,
-                domain.evaluate(0.5, 0.5),
-                Side::Left,
-                Side::Left,
-            )?;
+        // Not upstream (#34056): a closed skin's sections are followed from the one its facing
+        // is told from, then put back in the order given.
+        let chain_start = if closed {
+            closed_chain_start(a, brep, faces)?
+        } else {
+            0
+        };
+        let chain = moved_round(faces.to_vec(), chain_start);
+        for (i, &face) in chain.iter().enumerate() {
+            let normal = section_normal(a, brep, face)?;
             let planar = matches!(
                 section_surface(a, face)?.kind(),
                 crate::surface::surface::SurfaceKind::Plane(_)
@@ -1150,7 +1220,7 @@ impl PrimitiveCreation {
                 // integrated, as upstream takes them
                 let margin = radius + previous_radius;
                 if margin > 0.0 && !(before.abs() > margin && after.abs() > margin) {
-                    if let Some(&previous_face) = i.checked_sub(1).and_then(|j| faces.get(j)) {
+                    if let Some(&previous_face) = i.checked_sub(1).and_then(|j| chain.get(j)) {
                         point = integrated_centroid(a, previous_face)?;
                         if let Some(Some(plane)) =
                             i.checked_sub(1).and_then(|j| section_planes.get_mut(j))
@@ -1174,7 +1244,13 @@ impl PrimitiveCreation {
                     before = previous_normal.dot(direction);
                     after = normal.dot(direction);
                 }
-                reverse = faces_back(before, after, 0.0);
+                // (a closed skin's steps are all judged as the one that closes it)
+                let within = if closed {
+                    facing_within(a.brep(brep)?.tolerance(), direction)
+                } else {
+                    0.0
+                };
+                reverse = faces_back(before, after, within);
                 // Preserve the caller's correspondence byte for byte on ordinary
                 // parallel sections. Turns need a new seam as well as winding.
                 align = reverse || !previous_normal.is_parallel_to(normal, EFF_ZERO_DEG);
@@ -1254,8 +1330,8 @@ impl PrimitiveCreation {
         if closed && layer_count > 1 {
             return Err(SolidError::sweep(OP, SweepFailure::LoftClosedHoles));
         }
-        // Not upstream (#34056): the closing step, from the last section back to the first, is
-        // judged as each step was: a section facing back from the one before is turned round,
+        // Not upstream (#34056): the closing step, from the chain's last section back to its first,
+        // is judged as each step was: a section facing back from the one before is turned round,
         // but the first section is paired with the second as given, so a last section that
         // faces back from it would fold the skin where it closes.
         if closed {
@@ -1269,7 +1345,7 @@ impl PrimitiveCreation {
                 let margin = section_radii.first().copied().unwrap_or(0.0)
                     + section_radii.last().copied().unwrap_or(0.0);
                 if margin > 0.0 && !(before.abs() > margin && after.abs() > margin) {
-                    if let (Some(&first_face), Some(&last_face)) = (faces.first(), faces.last()) {
+                    if let (Some(&first_face), Some(&last_face)) = (chain.first(), chain.last()) {
                         first = integrated_centroid(a, first_face)?;
                         last = integrated_centroid(a, last_face)?;
                         step = first - last;
@@ -1278,14 +1354,17 @@ impl PrimitiveCreation {
                 }
                 // A half ring's last section lies in its first one's plane, facing the other way,
                 // so the closing step lies in both: which side rounding puts it on says nothing.
-                let within = a
-                    .brep(brep)?
-                    .tolerance()
-                    .max(step.length() * EFF_ZERO_DEG.to_radians());
+                let within = facing_within(a.brep(brep)?.tolerance(), step);
                 if faces_back(before, after, within) {
                     return Err(SolidError::sweep(OP, SweepFailure::LoftClosedFacesBack));
                 }
             }
+        }
+        if chain_start > 0 {
+            // (one loop a section: holes were refused above)
+            let back = faces.len().saturating_sub(chain_start);
+            skin_curves = moved_round(skin_curves, back);
+            loop_spans = moved_round(loop_spans, back);
         }
         if faces.is_empty() {
             skin_curves.extend_from_slice(profiles);

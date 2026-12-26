@@ -1389,6 +1389,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // How its sections are spaced (#33625): a loft saved before keeps the spacing it had.
             let homogeneous_spacing = !*measured_spacing;
             use kernel::Continuity::{G0, G1};
+            let asked_to_keep = keep_between.is_some();
             let keep_between = loft_keep_between(*keep_between, sections.len())?;
             // Kept between two sections: only where the walls are skinned through the sections
             // exactly, each section a line of its walls' surfaces.
@@ -1413,8 +1414,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if centerline.is_some() {
                     return Err(DocError::Invalid("not supported yet: a closed loft along a centerline".into()));
                 }
-                // (its walls run on past the last section, so two sections part it in two)
-                if keep_between.is_some() {
+                // (its walls run on past the last section, so two sections part it in two, the
+                // first and the last too: they are no whole loft here)
+                if asked_to_keep {
                     return Err(DocError::Invalid(
                         "not supported yet: keeping the part between two sections of a closed surface loft: keep the whole loft, or open it".into(),
                     ));
