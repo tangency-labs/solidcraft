@@ -137,6 +137,29 @@ impl SpatialIndex {
         }
         self.select(|node| !bbox.are_disjoint(node, tol))
     }
+    /// The boxes with a part within `tol` of the plane through `origin` with unit normal `n`,
+    /// and possibly some up to a rounding farther off; all of them where a number is not
+    /// finite. A box lies within its centre's distance less its half sizes along the normal,
+    /// so a node that is off the plane holds no box that is not.
+    pub(crate) fn near_plane(&self, origin: Point3, n: Point3, tol: f64) -> Vec<usize> {
+        let at = [origin.x, origin.y, origin.z];
+        let n = [n.x, n.y, n.z];
+        if !at.iter().chain(&n).chain([&tol]).all(|x| x.is_finite()) || tol < 0.0 {
+            return (0..self.len).collect();
+        }
+        self.select(|b| {
+            let (mut centre, mut half, mut size) = (0.0_f64, 0.0_f64, tol);
+            for (axis, (o, n)) in at.iter().zip(&n).enumerate() {
+                let (lo, hi) = (b.min_at(axis), b.max_at(axis));
+                centre += ((lo - o) + (hi - o)) * 0.5 * n;
+                half += (hi - lo) * 0.5 * n.abs();
+                size = size.max(lo.abs()).max(hi.abs()).max(o.abs());
+            }
+            // (a difference that overflows, to infinity or NaN, keeps the box)
+            let off = centre.abs() - half;
+            !off.is_finite() || off <= tol + 1e-12 * size
+        })
+    }
     pub(crate) fn near_point(&self, p: Point3, tol: f64) -> Vec<usize> {
         if ![p.x, p.y, p.z, tol].iter().all(|x| x.is_finite()) || tol < 0.0 {
             return (0..self.len).collect();
@@ -183,6 +206,60 @@ mod tests {
 #[cfg(test)]
 mod numeric_tests {
     use super::*;
+    /// A box with a corner within the tolerance of the plane, or corners on both sides, is
+    /// given; most boxes off the plane are not.
+    #[test]
+    fn plane_pruning_keeps_every_box_that_reaches_the_plane() {
+        let boxes: Vec<_> = (0..20_u32)
+            .flat_map(|i| (0..20_u32).map(move |j| (f64::from(i), f64::from(j))))
+            .map(|(x, y)| {
+                Extent3d::from_points(
+                    Point3::new(x, y, 0.1 * x),
+                    Point3::new(x + 0.7, y + 0.4, 0.1 * x + 1.0),
+                )
+            })
+            .collect();
+        let index = SpatialIndex::new(boxes.iter().copied().map(Some));
+        for n in [[1.0, 0.0, 0.0], [0.6, -0.8, 0.0], [0.48, 0.6, 0.64]] {
+            let n = Point3::new(n[0], n[1], n[2]);
+            for at in [0.0, 5.0, 7.7, 100.0] {
+                let origin = n * at;
+                for tol in [0.0, 1e-6, 0.3] {
+                    let given = index.near_plane(origin, n, tol);
+                    for (i, b) in boxes.iter().enumerate() {
+                        let distances: Vec<f64> = (0..8_usize)
+                            .map(|c| {
+                                let side = |axis: usize| {
+                                    if c >> axis & 1 == 0 {
+                                        b.min_at(axis)
+                                    } else {
+                                        b.max_at(axis)
+                                    }
+                                };
+                                (Point3::new(side(0), side(1), side(2)) - origin).dot(n)
+                            })
+                            .collect();
+                        let reaches = distances.iter().any(|d| *d <= tol)
+                            && distances.iter().any(|d| *d >= -tol);
+                        assert!(
+                            !reaches || given.contains(&i),
+                            "{n:?} at {at}, {tol}: {b:?}"
+                        );
+                    }
+                    assert!(given.len() < boxes.len() / 2, "{}", given.len());
+                }
+            }
+        }
+        assert_eq!(
+            index.near_plane(Point3::ZERO, Point3::X, f64::NAN).len(),
+            400
+        );
+        // The distance of this box from the plane overflows to infinity.
+        let far = Extent3d::from_point(Point3::new(f64::MAX, 0.0, 0.0));
+        let index = SpatialIndex::new([Some(far)]);
+        let origin = Point3::new(-f64::MAX, 0.0, 0.0);
+        assert_eq!(index.near_plane(origin, Point3::X, 0.0), [0]);
+    }
     #[test]
     fn spatial_pruning_never_removes_a_native_closer_than_match() {
         let values = [

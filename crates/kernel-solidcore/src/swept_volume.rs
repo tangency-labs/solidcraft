@@ -156,14 +156,13 @@ mod tests {
         }
     }
 
-    /// #39912, two turns 0.71.0 builds. A six-sided prism turned half a degree about a line 3.6
-    /// degrees off its own: some walls leave its sides at so small an angle that whether they cross
-    /// there is read either way (#35332). A box turned half a turn: a crossing ends beside a point
-    /// where two faces touch, on their side or just short of it (#38458). By the newer reading the
-    /// parts of each do not join, so the sweep is done again by the older one. The volumes agree
-    /// with the integral of `r` times the angle covered over the axis' half plane.
+    /// #39912, two turns that 0.71.0 builds and that were refused for a while. A six-sided prism
+    /// turned half a degree about a line 3.6 degrees off its own: some walls leave its sides at so
+    /// small an angle that whether they cross there can be read either way. A box turned half a
+    /// turn: a crossing ends beside a point where two faces touch. The volumes agree with the
+    /// integral of `r` times the angle covered over the axis' half plane.
     #[test]
-    fn a_turn_refused_with_an_added_end_is_done_again_without() {
+    fn a_prism_barely_turned_and_a_box_turned_by_half_build() {
         use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         let v = solidcore_record::Vec3::new;
         let corners = [

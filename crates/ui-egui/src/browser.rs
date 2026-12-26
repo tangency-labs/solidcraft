@@ -699,6 +699,11 @@ impl TreeState {
 
     fn remember(&mut self, key: &str) {
         self.content.current_mut().remember(key);
+        self.name_row(key);
+    }
+
+    /// Note a row's key by its identity in the panel, for a Shift range that names it.
+    pub(crate) fn name_row(&mut self, key: &str) {
         self.node_keys.entry(node_id(key)).or_insert_with(|| key.to_owned());
     }
 }
@@ -1699,6 +1704,13 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool
     true
 }
 
+/// The joints whose rows these are, in the rows' order: the design's Joints folder keys a row
+/// `joint:<id>`, a placement's `<folder>/joint:<id>` ([`TreeState::name_row`]).
+pub(crate) fn joints_of_rows(app: &SolveApp, rows: &[NodeId]) -> Vec<u64> {
+    let key = |row: &NodeId| app.tree.node_keys.get(row);
+    rows.iter().filter_map(key).filter_map(|k| k.rsplit('/').next()?.strip_prefix("joint:")?.parse().ok()).collect()
+}
+
 fn sel_of_key(k: &str) -> Option<Sel> {
     if let Some(name) = k.strip_prefix("joint-origin:") {
         return Some(Sel::JointOrigin { name: name.to_string() });
@@ -2044,7 +2056,7 @@ impl Lit {
                 // A picked face, edge or vertex lights the feature it belongs to (see
                 // `browser::features`), not the whole body as if the body were selected; its body
                 // keeps a faint bar. The origin's vertex belongs to no body.
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                Sel::Face { body, .. } | Sel::CutFace { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
                     if !body.is_empty() {
                         holding.insert(Thing::Body(body.clone()));
                     }
@@ -2081,7 +2093,9 @@ impl Lit {
             selected.insert(thing);
         }
         let hovered = match &app.viewport.hover {
-            Some(Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => Some(Thing::Body(body.clone())),
+            Some(Hit::Face { body, .. } | Hit::CutFace { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => {
+                Some(Thing::Body(body.clone()))
+            }
             Some(
                 Hit::SketchPoint { sketch, .. }
                 | Hit::PlacedSketchPoint { sketch, .. }
@@ -3390,6 +3404,7 @@ fn occurrence_rows_inner(
         d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
     });
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
+    let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
         let _ = app.run("component.activate", params);
     } else if r.double && !takes_components && !app.session.doc.parts.contains_key(&placement.component) {
@@ -3823,6 +3838,12 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         {
             d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
+            if r.clicked
+                && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::cumulative::picking_frame(d))
+            {
+                d.pick(&app.session, sel);
+                continue;
+            }
             if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
                 app.tree.picked_canvases.clear();
                 app.tree.picked_joints.clear();
@@ -4807,6 +4828,18 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     for name in saved {
         let shown = saved_section_shown(app, &name);
         let key = format!("saved_section:{name}");
+        let stale = app
+            .session
+            .doc
+            .saved_sections
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.planes.iter().filter_map(|p| p.attachment.as_ref()).find(|a| a.stale))
+            .map(|a| crate::ui_kit::StatusTip {
+                head: app.session.section_support_label(&a.support),
+                warning: Some(tr!("section.stale").into()),
+                ..Default::default()
+            });
         let r = node_row(
             rows,
             Spec { key: &key, ..Default::default() },
@@ -4818,6 +4851,8 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
                 name: true,
                 rename: true,
                 dim: !shown || !folder_shown,
+                status: stale.as_ref().map(|_| Status::Warning),
+                status_tip: stale.as_ref(),
                 ..Default::default()
             },
         );

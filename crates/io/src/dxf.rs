@@ -2438,7 +2438,8 @@ mod tests {
         for field in ["6\nByLayer\n", "6\nByBlock\n", "6\nContinuous\n", "6\nCUSTOM\n", "62\n7\n", "48\n1\n", "60\n1\n", "420\n123\n"] {
             let text = format!("0\nSECTION\n2\nENTITIES\n0\nLINE\n{field}10\n0\n20\n0\n11\n1\n21\n0\n0\nENDSEC\n0\nEOF\n");
             assert!(read_dxf_file(&text).unwrap_err().to_string().contains("not supported yet"), "{field}");
-            assert_eq!(read_dxf(&text).unwrap().len(), 1, "legacy importer unchanged");
+            // Insert DXF draws the line whatever its style is, except where group 60 hides it.
+            assert_eq!(read_dxf(&text).unwrap().len(), usize::from(field != "60\n1\n"), "{field}");
         }
     }
 
@@ -2852,6 +2853,23 @@ mod tests {
                 if near(*c, 2.0, 0.0) && near(*a, 3.0, 0.0) && near(*b, 1.0, 0.0) && near(*p, 3.0, 0.0) && near(*q, 3.0, 5.0)),
             "{polyline:?}"
         );
+    }
+
+    /// An entity whose group 60 is 1 is hidden: it is not drawn, in the drawing or in a block, and
+    /// not counted as left out. A hidden polyline takes its vertices with it.
+    #[test]
+    fn hidden_entities_are_not_drawn() {
+        let read = |blocks: &str, entities: &str| {
+            read_dxf_counting(&format!("{blocks}0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap()
+        };
+        let line = |hidden: u8, y: u8| format!("0~LINE~8~0~60~{hidden}~10~0~20~{y}~11~10~21~{y}~");
+        let polyline = |hidden: u8| format!("0~POLYLINE~60~{hidden}~66~1~70~0~0~VERTEX~10~5~20~5~0~VERTEX~10~6~20~5~0~SEQEND~");
+        let shown = (vec![Geom2::Line(Vec2::ZERO, Vec2::new(10.0, 0.0))], Vec::new());
+        assert_eq!(read("", &format!("{}{}{}", line(1, 3), polyline(1), line(0, 0))), shown);
+        assert_eq!(read("", &format!("{}{}", polyline(0), line(0, 0))).0.len(), 2, "group 60 of 0 is shown");
+        let block = format!("0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~{}{}0~ENDBLK~0~ENDSEC~", line(0, 0), line(1, 3));
+        assert_eq!(read(&block, "0~INSERT~2~B~10~0~20~0~"), shown);
+        assert_eq!(read(&block, "0~INSERT~2~B~60~1~10~0~20~0~").0, []);
     }
 
     /// The same reversed Z axis on the other entities that have one. An old-style polyline's
