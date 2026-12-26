@@ -434,7 +434,7 @@ fn hole_refusal(e: solidcraft_smlib::Error) -> KernelError {
 /// piece); turned round where the loop runs against the edge. A traced intersection curve is read
 /// along its leader, the curve its record holds within the edge's own tolerance of it, on the
 /// same parameter.
-fn loop_curves(record: &b::Brep, edges: &[b::OrientedEdge], what: &str) -> Result<Vec<Curve>> {
+pub(crate) fn loop_curves(record: &b::Brep, edges: &[b::OrientedEdge], what: &str) -> Result<Vec<Curve>> {
     let mut out = Vec::new();
     for u in edges {
         let e = record.edges.get(u.edge as usize).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
