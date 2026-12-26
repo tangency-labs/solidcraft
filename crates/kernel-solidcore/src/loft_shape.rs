@@ -20,7 +20,7 @@ use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 
 use crate::{KernelError, Result};
 
-pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown};
+pub use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, UnitedKnots};
 
 /// An end as solidcore takes it: the angle in radians. The one place degrees become radians.
 fn leave_ops(leave: LoftLeave) -> OpsLeave {

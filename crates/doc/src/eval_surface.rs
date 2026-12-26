@@ -1390,7 +1390,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let homogeneous_spacing = !*measured_spacing;
             // A loft saved before #34057 keeps the exact union of its sections' knots, so an Edit
             // Face made on its net still finds it.
-            let united_knots = *union_knots;
+            let united_knots = super::loft_shape::united_knots(*union_knots);
             use kernel::Continuity::{G0, G1};
             let keep_between = loft_keep_between(*keep_between, sections.len())?;
             // Kept between two sections: only where the walls are skinned through the sections

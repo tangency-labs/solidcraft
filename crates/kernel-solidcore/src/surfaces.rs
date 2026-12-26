@@ -27,7 +27,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
-use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
+use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins, UnitedKnots};
 use crate::{KernelError, OffsetKeptApart, Result, record};
 
 impl Body {
@@ -3688,7 +3688,7 @@ pub fn loft_sheet_square_ends(
     continuity: [crate::Continuity; 2],
     crown: [f64; 2],
     homogeneous_spacing: bool,
-    united_knots: bool,
+    united_knots: UnitedKnots,
     control_point_ends: bool,
     steady: bool,
 ) -> Result<Body> {
@@ -3793,7 +3793,7 @@ pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
 /// with rails, and a closed 3D section with a curve square to its mean plane or a rational
 /// curve of degree 3 or more.
 pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet_space(sections, None, rails, fit, true, false, false, false)
+    lofted_sheet_space(sections, None, rails, fit, true, false, UnitedKnots::No, false)
 }
 
 /// [`loft_sheet_space_with_rails`] where the pieces of one drawn curve are one curve for the loft,
@@ -3808,7 +3808,7 @@ pub fn loft_sheet_space_with_rails_joined(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
-    united_knots: bool,
+    united_knots: UnitedKnots,
     steady: bool,
 ) -> Result<Body> {
     lofted_sheet_space(sections, Some(joins), rails, fit, true, homogeneous_spacing, united_knots, steady)
@@ -3822,7 +3822,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
-    united_knots: bool,
+    united_knots: UnitedKnots,
     steady: bool,
 ) -> Result<Body> {
     lofted_sheet_space(sections, Some(joins), rails, fit, false, homogeneous_spacing, united_knots, steady)
@@ -4000,7 +4000,7 @@ fn lofted_sheet_space(
     fit: crate::RailFit,
     faced: bool,
     homogeneous_spacing: bool,
-    united_knots: bool,
+    united_knots: UnitedKnots,
     steady: bool,
 ) -> Result<Body> {
     if sections.len() < 2 || sections.len() > 50 {
@@ -5188,7 +5188,7 @@ pub fn loft_sheet_space_connected(
     connectors: &[Vec<SpaceLoftPoint>],
     faced: bool,
     homogeneous_spacing: bool,
-    united_knots: bool,
+    united_knots: UnitedKnots,
     steady: bool,
 ) -> Result<Body> {
     let (given, matched) = space_connected_match(sections, joins, connectors, steady)?;
@@ -6195,12 +6195,13 @@ mod imp {
     pub(super) fn lofted_end_frames(
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
         homogeneous_spacing: bool,
-        united_knots: bool,
+        united_knots: UnitedKnots,
     ) -> Result<[crate::LoftEndFrame; 2]> {
         let (curves, degree) = sheet_skin(sections);
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
-        let frames = solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2], homogeneous_spacing, united_knots)
-            .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
+        let frames =
+            solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2], homogeneous_spacing, united_knots == UnitedKnots::Every)
+                .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
         Ok(frames.map(loft_shape::end_frame))
     }
 
@@ -6249,7 +6250,7 @@ mod imp {
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
-        united_knots: bool,
+        united_knots: UnitedKnots,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let build = |homogeneous| lofted_with_ends_spaced(sections, ends, homogeneous, united_knots);
         if homogeneous_spacing || !spacing_matters(sections) {
@@ -6263,16 +6264,16 @@ mod imp {
         sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
-        united_knots: bool,
+        united_knots: UnitedKnots,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (curves, _) = sheet_skin(sections);
-        let (body, sources) =
-            crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends, homogeneous_spacing, united_knots)).map_err(
-                |e| match e {
-                    solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
-                    e => failed(format!("surface loft: {e}")),
-                },
-            )?;
+        let (body, sources) = crate::watch::under_stop(|| {
+            solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends, homogeneous_spacing, united_knots == UnitedKnots::Every)
+        })
+        .map_err(|e| match e {
+            solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
+            e => failed(format!("surface loft: {e}")),
+        })?;
         let (r, _) = body.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
         let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
         if !check.is_valid() {
@@ -6286,7 +6287,7 @@ mod imp {
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
         reversed: bool,
         homogeneous_spacing: bool,
-        united_knots: bool,
+        united_knots: UnitedKnots,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let build = |homogeneous| lofted_spaced(sections, leaves, reversed, homogeneous, united_knots);
         if homogeneous_spacing || !spacing_matters(sections) {
@@ -6301,13 +6302,14 @@ mod imp {
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
         reversed: bool,
         homogeneous_spacing: bool,
-        united_knots: bool,
+        united_knots: UnitedKnots,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (curves, degree) = sheet_skin(sections);
         let ops = |e: solidcore_ops::Error| failed(format!("surface loft: {e}"));
-        let (body, sources) =
-            crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves, homogeneous_spacing, united_knots))
-                .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
+        let (body, sources) = crate::watch::under_stop(|| {
+            solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves, homogeneous_spacing, united_knots == UnitedKnots::Every)
+        })
+        .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
         let (r, _) = body.to_record().map_err(ops)?;
         let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
         if !check.is_valid() {
@@ -7579,7 +7581,7 @@ mod tests {
             let matched = [section(0.0, 0), section(height, 1)];
             let rows: Vec<_> = matched.iter().map(|s| s.curves.clone()).collect();
             let build = |faced: bool| {
-                let (r, sources) = imp::lofted(&rows, [Default::default(); 2], false, false, false).unwrap();
+                let (r, sources) = imp::lofted(&rows, [Default::default(); 2], false, false, UnitedKnots::No).unwrap();
                 named_sheet(r, sources, &matched, false, faced).unwrap()
             };
             // each face's wall (by its place in `walls`) and its normal there

@@ -173,6 +173,12 @@ pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEnd
     Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave), ..Default::default() })
 }
 
+/// Which columns of a surface loft's sections keep the exact union of their knots: every one in a
+/// loft `saved` with its mark (`union_knots`).
+pub(crate) fn united_knots(saved: bool) -> kernel::UnitedKnots {
+    if saved { kernel::UnitedKnots::Every } else { kernel::UnitedKnots::No }
+}
+
 /// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
 /// place of each in `connectors`, and why each other one is left out.
 fn kernel_shape_kept(
@@ -829,7 +835,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             // same knots.
             let fit = super::kernel_rail_fit(*rail_fit);
             let (frame_joins, frame_rails) = (joins.clone(), rails.clone());
-            let (homogeneous_spacing, united_knots) = (!*measured_spacing, *union_knots);
+            let (homogeneous_spacing, united_knots) = (!*measured_spacing, united_knots(*union_knots));
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
                 let shape = kernel::LoftShape { homogeneous_spacing, united_knots, ..shape.clone() };
                 kernel::loft_sheet_end_frames(secs, &frame_joins, &frame_rails, fit, &shape).ok()
