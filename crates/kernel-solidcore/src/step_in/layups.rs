@@ -1,13 +1,13 @@
 //! The layups a STEP file describes for its composite parts ([`solidcore_step::layups`]), with the
 //! bodies the import made of those parts and how the file places them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::layups;
 use solidcraft_kernel_api::import::{LayupBody, PartLayup, ReadLayups};
 
-use super::{ImportedBody, LiveReading, Planned, Reader, check_class, linear_det, p21, step_import_selection_shared_mode};
+use super::{LiveReading, Reader, StepNode, check_class, linear_det, p21, retain_step_body, step_import_selection_shared_mode};
 use crate::{KernelError, Result};
 
 /// The layups of `text`, a STEP file imported with `body_index` and `closed_surface_models` as
@@ -31,23 +31,34 @@ pub fn step_read_layups(text: &str, body_index: Option<usize>, closed_surface_mo
     rd.watch = crate::watch::current();
     rd.index();
     rd.own_representations();
-    LiveReading::structure(&mut rd);
+    let mut tree = LiveReading::structure(&mut rd);
     if rd.cancelled || rd.watch.as_ref().is_some_and(|w| w.cancelled()) {
         return Err(crate::watch::cancelled_error("STEP layup"));
     }
     if let Some(index) = body_index {
         rd.plan = std::mem::take(&mut rd.plan).into_iter().skip(index).take(1).collect();
+        tree.retain_mut(|node| retain_step_body(node, index));
     }
-    // Every solid the walk finds is a body, unless one could not be read: then the bodies say
-    // which they are.
-    let made: Vec<Option<usize>> = if rd.plan.len() == bodies {
-        (0..bodies).map(Some).collect()
+    // Every solid the walk finds is a body, in its order, unless one could not be read or
+    // triangles may stand in for one, which come after all others: then the import says which
+    // body it made of which solid.
+    let may_stand_in = rd.plan.iter().any(|planned| rd.shown_exactly.contains_key(&planned.item));
+    let made: Vec<(usize, usize)> = if rd.plan.len() == bodies && !may_stand_in {
+        (0..bodies).map(|index| (index, index)).collect()
     } else {
-        rd.planned_of(&step_import_selection_shared_mode(text, body_index, closed_surface_models)?.bodies)
+        let import = step_import_selection_shared_mode(text, body_index, closed_surface_models)?;
+        let mut made = Vec::new();
+        // A product with nothing in it is not in the import's tree.
+        tree.retain(|node| !node.bodies.is_empty() || !node.children.is_empty());
+        bodies_made(&tree, &import.tree, &mut made);
+        let of_item = |index: usize, at: usize| Some(import.bodies.get(index)?.source_item == rd.plan.get(at)?.item);
+        made.retain(|(index, at)| of_item(*index, *at) == Some(true));
+        made.sort_unstable();
+        made
     };
     let mut of_part: HashMap<u64, Vec<LayupBody>> = HashMap::new();
-    for (index, at) in made.into_iter().enumerate() {
-        let Some(batch) = at.and_then(|at| rd.plan.get(at)).and_then(|planned| rd.batches.get(planned.batch)) else { continue };
+    for (index, at) in made {
+        let Some(batch) = rd.plan.get(at).and_then(|planned| rd.batches.get(planned.batch)) else { continue };
         let Some(part) = batch.owner else { continue };
         let mirrored = linear_det(&batch.m) < 0.0;
         // A mirror alone keeps every length.
@@ -70,19 +81,14 @@ pub fn step_read_layups(text: &str, body_index: Option<usize>, closed_surface_mo
     Ok(out)
 }
 
-impl Reader {
-    /// Which of `plan` each of `bodies`, the import's, was made from: they are in its order.
-    fn planned_of(&self, bodies: &[ImportedBody]) -> Vec<Option<usize>> {
-        let made = |planned: &Planned, body: &ImportedBody| {
-            planned.item == body.source_item && self.batches.get(planned.batch).is_some_and(|b| b.path == body.path && b.instance == body.instance)
-        };
-        let mut next = 0;
-        let mut find = |body: &ImportedBody| {
-            let rest = self.plan.get(next..)?;
-            let at = next + rest.iter().position(|planned| made(planned, body))?;
-            next = at + 1;
-            Some(at)
-        };
-        bodies.iter().map(&mut find).collect()
+/// Each body of an import with the planned solid it was made of. `planned` is the file's product
+/// tree with the planned solids of each product, `made` the import's: the same products, with the
+/// bodies made and the places of the solids that gave none.
+fn bodies_made(planned: &[StepNode], made: &[StepNode], out: &mut Vec<(usize, usize)>) {
+    for (planned, made) in planned.iter().zip(made) {
+        let left_out: HashSet<usize> = made.left_out.iter().map(|l| l.at).collect();
+        let solids = planned.bodies.iter().enumerate().filter(|(at, _)| !left_out.contains(at)).map(|(_, solid)| *solid);
+        out.extend(made.bodies.iter().copied().zip(solids));
+        bodies_made(&planned.children, &made.children, out);
     }
 }

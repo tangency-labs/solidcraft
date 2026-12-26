@@ -161,14 +161,20 @@ A table that is not read is still listed, with the finding `table_not_read`.
 |---|---|
 | `broken_chain` | The chain of layers has a gap, a loop or a fork. The list ends there. |
 | `angle_without_reference` | An angle, and no direction it starts from |
+| `ambiguous` | The file says two things that cannot both be right, or does not say which one is meant: two angles from one direction, several lengths of a ply, or an area tied to several plies. No angle or thickness is chosen. An area is given with the first ply, and the others are named. |
 | `material_without_name` | A material without a name |
 | `count_differs` | The file states another count of plies, layers or tables than was read |
 | `no_place` | An area whose place the file does not give |
+| `too_many` | The file has more of something than is read, so the rest is left out |
 | `mirrored_part` | The part is mirrored, in the file or in the design |
 
 A mirrored part gets this message and no table, because its angles turn the other way. If a design
 has a part and its mirror image, the table is given for the part. The reply of `inspect.layups`
 names every kind in its schema.
+
+The import warns about properties it skips and about products that no top-level product reaches. It
+does not warn about a property whose value is in this list, nor about a ply that the list has. A ply
+with a solid of its own is still named, because its solid is left out.
 
 The list says what the file states. SolidCraft does not compare it with the shape, nor with what
 the design changes later. Of a core it reads the name and the material only. Not read: outlines of

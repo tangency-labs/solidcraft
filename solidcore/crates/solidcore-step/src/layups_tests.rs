@@ -2,8 +2,8 @@
 //! schemas. Each expected value is one the file's text states, or a sum of such values.
 
 use super::{
-    AreaExtent, ConstituentKind, FileLayups, LayupFinding, LayupFindingKind as Kind, LayupPly, LayupTable, LayupTableKind, MAX_COUNTS, MAX_ROWS,
-    MAX_WORK, ReferenceKind, StatedLayup, areas, mentioned, plies, read,
+    AreaExtent, ConstituentKind, FileLayups, LayupArea, LayupFinding, LayupFindingKind as Kind, LayupPly, LayupTable, LayupTableKind, MAX_COUNTS,
+    MAX_ROWS, MAX_WORK, ReferenceKind, StatedLayup, areas, mentioned, plies, properties_read, read,
 };
 use crate::p21;
 
@@ -252,6 +252,34 @@ fn an_angle_without_its_direction_is_said_on_the_ply() {
     assert_eq!(missing.plies[2].findings[0].detail, "the direction its angle starts from cannot be read: #39 is not in the file");
 }
 
+/// Two angles from one direction, in one representation or in two, or two from none: the file does
+/// not say which is right, so none is given. One angle written twice is one, and one that cannot be
+/// read beside one that can is said.
+#[test]
+fn angles_that_contradict_are_not_chosen_from() {
+    let first = |file: String| table(&file).plies[0].clone();
+    let second = |value: &str| format!("#113,#117),#6);\n#117=MEASURE_REPRESENTATION_ITEM('angle',PLANE_ANGLE_MEASURE({value}),#2);\n");
+    let beside = |value: &str| with(&panel(), "#113),#6);\n", &second(value));
+    let apart = panel()
+        + "#120=PROPERTY_DEFINITION('orientation','',#104);\n#121=PROPERTY_DEFINITION_REPRESENTATION(#120,#122);\n\
+           #122=PLY_ANGLE_REPRESENTATION('',(#123),#6);\n#123=MEASURE_REPRESENTATION_ITEM('angle',PLANE_ANGLE_MEASURE(30.),#2);\n\
+           #124=PLY_ORIENTATION_ANGLE('','',#30,#122);\n";
+    let untied = with(&beside("30."), "#115=PLY_ORIENTATION_ANGLE('','',#30,#112);\n", "");
+    for (file, from) in [(beside("30."), "from one direction"), (apart.clone(), "from one direction"), (untied, "and no direction for them")] {
+        let ply = first(file);
+        assert_eq!((ply.angle, ply.reference, ply.thickness), (None, None, Some(0.125)));
+        assert_eq!(kinds(&ply.findings), [Kind::Ambiguous]);
+        assert!(ply.findings[0].detail.contains(&format!("several angles {from}, 0° and 30° among them")), "{}", ply.findings[0].detail);
+    }
+    let twice = first(beside("0."));
+    assert_eq!((twice.angle, twice.findings.len()), (Some(0.0), 0));
+    // The same angle and another direction: each is right from its own.
+    let two = apart.replace("('','',#30,#122)", "('','',#38,#122)") + "#38=REINFORCEMENT_ORIENTATION_BASIS('other',(#31),#6);\n";
+    assert_eq!((first(two.clone()).angle, first(two).findings.len()), (Some(0.0), 0));
+    let unreadable = first(beside("1.E999"));
+    assert_eq!((unreadable.angle, kinds(&unreadable.findings)), (Some(0.0), vec![Kind::NotRead]));
+}
+
 /// An angle from a direction the table does not name is given with it, and said.
 #[test]
 fn a_direction_of_another_table_is_said() {
@@ -426,6 +454,74 @@ fn areas_with_a_rule_are_listed() {
     assert_eq!((read.tables[0].plies.len(), read.tables[0].findings.len()), (4, 0));
 }
 
+/// An area the file ties to several plies or tables is given with the first, and the others are
+/// named. What a relationship says goes before a shape the area shares.
+#[test]
+fn an_area_of_several_plies_says_so() {
+    let area = |ties: &str| layup(&(panel() + "#900=NO_SPLICE_AREA('no splice','',#11,#9);\n" + ties)).areas[0].clone();
+    let tie = |id: u64, to: u64| format!("#{id}=PRODUCT_DEFINITION_RELATIONSHIP('','','',#900,#{to});\n");
+    let found = |area: &LayupArea, kind: Kind| area.findings.iter().find(|f| f.kind == kind).map(|f| f.detail.clone());
+    let one = area(&(tie(901, 204) + &tie(902, 204)));
+    assert_eq!((one.ply, found(&one, Kind::Ambiguous)), (Some(204), None));
+    let two = area(&(tie(901, 204) + &tie(902, 304)));
+    let said = "the file ties it to 2 plies: the first is given here, not \"Ply 3\" (#304)";
+    assert_eq!((two.ply, two.layer, found(&two, Kind::Ambiguous).as_deref()), (Some(204), Some(2), Some(said)));
+    // The shape of ply 3, and a relationship with ply 2 or with the table.
+    let shape = "#910=PRODUCT_DEFINITION_SHAPE('','',#304);\n#911=SHAPE_DEFINITION_REPRESENTATION(#910,#912);\n\
+                 #912=SHAPE_REPRESENTATION('',(#32),#6);\n#913=PRODUCT_DEFINITION_SHAPE('','',#900);\n#914=SHAPE_DEFINITION_REPRESENTATION(#913,#912);\n";
+    assert_eq!(area(shape).ply, Some(304));
+    let both = area(&(tie(901, 204) + shape));
+    assert_eq!((both.ply, found(&both, Kind::Ambiguous)), (Some(204), None));
+    let of_table = area(&(tie(901, 20) + shape));
+    assert_eq!((of_table.table, of_table.ply), (Some(20), None));
+}
+
+/// A place whose one point the file gives twice, as the aspect's shape and as an item of it, is
+/// still that point. A document given twice is one.
+#[test]
+fn what_an_area_names_twice_is_one() {
+    let twice = "\
+#900=NO_SPLICE_AREA('no splice','',#11,#9);
+#901=PRODUCT_DEFINITION_SHAPE('','',#900);
+#902=SHAPE_ASPECT('hole','',#901,.F.);
+#903=PRODUCT_DEFINITION_SHAPE('','',#902);
+#904=SHAPE_DEFINITION_REPRESENTATION(#903,#905);
+#905=SHAPE_REPRESENTATION('',(#32),#6);
+#906=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#902,#905,#32);
+#910=DOCUMENT('DOC-7','Splice rules','',$);
+#911=DOCUMENT('DOC-8','More rules','',$);
+#912=APPLIED_DOCUMENT_REFERENCE(#910,'',(#900));
+#913=APPLIED_DOCUMENT_REFERENCE(#911,'',(#900));
+#914=APPLIED_DOCUMENT_REFERENCE(#910,'',(#900));
+";
+    let area = layup(&(panel() + twice)).areas[0].clone();
+    assert_eq!((area.places[0].point, area.places[0].geometry.len()), (Some([1.0, 2.0, 3.0]), 1));
+    assert_eq!(area.documents.iter().map(|d| d.number.as_str()).collect::<Vec<_>>(), ["DOC-7", "DOC-8"]);
+}
+
+/// The properties whose values the list has are known, so that an import calls no other one read:
+/// not a second length of a ply that states its thickness, and none of a table that is not read.
+#[test]
+fn the_properties_in_the_list_are_known() {
+    let of = |file: &str| {
+        let mut read: Vec<u64> = properties_read(&p21::parse(&text(file)).unwrap()).into_iter().collect();
+        read.sort_unstable();
+        read
+    };
+    let whole = [35, 107, 111, 207, 211, 307, 311, 407, 411];
+    assert_eq!(of(&panel()), whole);
+    let width = "#120=PROPERTY_DEFINITION('roll width','',#104);\n#121=PROPERTY_DEFINITION_REPRESENTATION(#120,#122);\n\
+                 #122=REPRESENTATION('',(#123),#6);\n#123=MEASURE_REPRESENTATION_ITEM('',LENGTH_MEASURE(300.),#1);\n";
+    assert_eq!(of(&(panel() + width)), whole);
+    let counted = panel() + &stated(900, 12, "number of plies", "4") + &stated(910, 12, "number of holes", "4");
+    assert_eq!(of(&counted), [&whole[..], &[900]].concat());
+    // On the shape of the ply rather than on the ply itself.
+    let on_shape = with(&panel(), "#107=PROPERTY_DEFINITION('thickness','',#104)", "#107=PROPERTY_DEFINITION('thickness','',#125)")
+        + "#125=PRODUCT_DEFINITION_SHAPE('','',#104);\n";
+    assert_eq!(of(&on_shape), whole);
+    assert_eq!(of(&with(&panel(), "=PLY_LAMINATE_TABLE(", "=PERCENTAGE_LAMINATE_TABLE(")), Vec::<u64>::new());
+}
+
 /// A rule the file calls its own is "user defined", in its words. A record this reader does not
 /// know is shown by its name and never as one of those. One tied to nothing says so.
 #[test]
@@ -576,6 +672,9 @@ fn many_plies_on_one_list_do_not_run_on() {
     let table = &read.parts[0].tables[0];
     assert_eq!((table.plies.len(), kinds(&table.findings)), (n as usize + 1, vec![Kind::TooMany]));
     assert!(read.not_read.iter().any(|n| n.contains("more often than is followed")), "{:?}", read.not_read);
+    // What was not looked at is not called missing.
+    assert!(kinds(&table.plies[n as usize].findings).contains(&Kind::TooMany));
+    assert!(!kinds(&table.plies[n as usize].findings).contains(&Kind::NoAngle));
 }
 
 /// What one ply, material, part or place lists is capped too, as every row that names it repeats

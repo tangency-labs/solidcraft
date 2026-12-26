@@ -33,6 +33,8 @@ const MATERIALS: [&str; 7] = [
 
 /// Most angles read of one ply. A ply that several tables share has one to a direction of each.
 const MAX_ANGLES: usize = 100;
+/// Two angles this close (in radians) are one that the file writes twice.
+const SAME_ANGLE: f64 = 1e-9;
 /// Most documents read of one material.
 pub(super) const MAX_SPECIFICATIONS: usize = 8;
 
@@ -94,6 +96,14 @@ impl Book<'_> {
         // A ply several tables share may state its angle to a direction of each.
         let of_table = |a: &&Angle| a.basis.is_some_and(|b| rosettes.contains(&b));
         let Some(angle) = facts.angles.iter().find(of_table).or_else(|| facts.angles.first()) else { return row };
+        // Two angles to one direction, or to none: the file does not say which is right.
+        if let Some(other) = facts.angles.iter().find(|a| a.basis == angle.basis && (a.value - angle.value).abs() > SAME_ANGLE) {
+            let [one, two] = [angle.value, other.value].map(|a| (a.to_degrees() * 1e6).round() / 1e6 + 0.0);
+            let from = if angle.basis.is_some() { "from one direction" } else { "and no direction for them" };
+            let detail = format!("the file gives it several angles {from}, {one}° and {two}° among them, and does not say which is right");
+            row.findings.push(finding(LayupFindingKind::Ambiguous, detail));
+            return row;
+        }
         let known = rosettes.is_empty() || of_table(&angle);
         if !known && facts.angles.len() > 1 {
             let n = facts.angles.len();
@@ -124,8 +134,10 @@ impl Book<'_> {
 
     /// The directions table `#id` gives for its plies' angles.
     pub(super) fn rosettes(&mut self, id: u64) -> HashSet<u64> {
-        let given = self.representations_of(id);
-        given.into_iter().map(|(_, r)| r).filter(|r| self.ex.get(*r).is_some_and(|e| e.has("REINFORCEMENT_ORIENTATION_BASIS"))).collect()
+        let mut given = self.representations_of(id);
+        given.retain(|(_, r)| self.ex.get(*r).is_some_and(|e| e.has("REINFORCEMENT_ORIENTATION_BASIS")));
+        self.used.extend(given.iter().map(|(property, _)| *property));
+        given.into_iter().map(|(_, r)| r).collect()
     }
 
     /// Whether `#id` is a piece of a ply.
@@ -210,46 +222,67 @@ impl Book<'_> {
 
     /// The thickness and the angles of ply `#id`.
     fn read_measures(&mut self, id: u64, facts: &mut Facts) {
-        // Each length, and whether the file calls it a thickness.
-        let mut lengths: Vec<(bool, Result<f64, String>)> = Vec::new();
-        let mut unreadable_angle: Option<String> = None;
+        // Each length, whether the file calls it a thickness, and the property it is from.
+        let mut lengths: Vec<(Result<f64, String>, bool, u64)> = Vec::new();
+        // The properties the angles are from, and whether they tie them to a direction.
+        let mut angles_from: Vec<(u64, bool)> = Vec::new();
+        // Why an angle cannot be read, whether it is called the ply's, and its property.
+        let mut unreadable_angle: Option<(String, bool, u64)> = None;
         for (property, representation) in self.representations_of(id) {
-            let property = self.property_name(property).to_ascii_lowercase();
+            let property_name = self.property_name(property).to_ascii_lowercase();
             // Those hold what a reader checks itself by, such as the length of the ply's outline.
-            if property.contains("validation property") {
+            if property_name.contains("validation property") {
                 continue;
             }
             let Some(e) = self.ex.get(representation) else { continue };
             let is_angle_of_ply = e.has("PLY_ANGLE_REPRESENTATION");
             let bases = Index::of(&self.index.bases, representation);
             let called = |text: &str| text.to_ascii_lowercase().contains("thickness");
-            let of_thickness = called(&property) || called(&own_name(e, "REPRESENTATION"));
+            let of_thickness = called(&property_name) || called(&own_name(e, "REPRESENTATION"));
             for item in self.items(representation) {
                 let Some(item) = self.ex.get(item) else { continue };
+                let is_thickness = of_thickness || called(&own_name(item, "REPRESENTATION_ITEM"));
                 match self.measured(item) {
-                    Some(Measured::Length(mm)) => lengths.push((of_thickness || called(&own_name(item, "REPRESENTATION_ITEM")), Ok(mm))),
-                    Some(Measured::Unreadable { is_angle: false, why }) => {
-                        lengths.push((of_thickness || called(&own_name(item, "REPRESENTATION_ITEM")), Err(why)));
-                    }
+                    Some(Measured::Length(mm)) => lengths.push((Ok(mm), is_thickness, property)),
+                    Some(Measured::Unreadable { is_angle: false, why }) => lengths.push((Err(why), is_thickness, property)),
                     Some(Measured::Angle(value)) => {
                         let room = MAX_ANGLES.saturating_sub(facts.angles.len());
                         let untied = bases.is_empty().then_some(None);
                         let tied = bases.iter().copied().map(Some).chain(untied);
                         facts.angles.extend(tied.take(room).map(|basis| Angle { value, basis }));
+                        angles_from.push((property, !bases.is_empty()));
                     }
-                    Some(Measured::Unreadable { is_angle: true, why }) => unreadable_angle = Some(why),
-                    None if is_angle_of_ply => unreadable_angle = Some("it is no angle".into()),
+                    Some(Measured::Unreadable { is_angle: true, why }) => unreadable_angle = Some((why, is_angle_of_ply, property)),
+                    None if is_angle_of_ply => {
+                        unreadable_angle = unreadable_angle.or(Some(("it is no angle".into(), false, property)));
+                    }
                     None => {}
                 }
             }
         }
-        // An angle tied to a direction says more than the same one that is not.
+        // Not all of it was looked at, so what is not there may only not have been reached.
+        if self.work_done() {
+            facts.angles.clear();
+            let detail = "the file's records refer to one another more often than is followed: its angle and thickness are left out";
+            return facts.findings.push(finding(LayupFindingKind::TooMany, detail));
+        }
+        // An angle tied to a direction says more than one that is not.
         if facts.angles.iter().any(|a| a.basis.is_some()) {
             facts.angles.retain(|a| a.basis.is_some());
+            angles_from.retain(|(_, tied)| *tied);
         }
-        if facts.angles.is_empty() {
+        self.used.extend(angles_from.into_iter().map(|(property, _)| property));
+        if !facts.angles.is_empty() {
+            if let Some((why, true, property)) = unreadable_angle {
+                self.used.insert(property);
+                facts.findings.push(finding(LayupFindingKind::NotRead, format!("another angle of it cannot be read: {why}")));
+            }
+        } else {
             facts.findings.push(match (unreadable_angle, self.found.old_directions) {
-                (Some(why), _) => finding(LayupFindingKind::NotRead, format!("its angle cannot be read: {why}")),
+                (Some((why, _, property)), _) => {
+                    self.used.insert(property);
+                    finding(LayupFindingKind::NotRead, format!("its angle cannot be read: {why}"))
+                }
                 (None, Some(record)) => finding(
                     LayupFindingKind::NotRead,
                     format!(
@@ -259,17 +292,18 @@ impl Book<'_> {
                 (None, None) => finding(LayupFindingKind::NoAngle, "the file gives it no angle"),
             });
         }
-        if lengths.iter().any(|(named, _)| *named) {
-            lengths.retain(|(named, _)| *named);
+        if lengths.iter().any(|(_, named, _)| *named) {
+            lengths.retain(|(_, named, _)| *named);
         }
-        lengths.dedup();
+        self.used.extend(lengths.iter().map(|(_, _, property)| *property));
+        lengths.dedup_by(|a, b| a.0 == b.0);
         let detail = match lengths.as_slice() {
-            [(_, Ok(mm))] if *mm > 0.0 => {
+            [(Ok(mm), ..)] if *mm > 0.0 => {
                 facts.thickness = Some(*mm);
                 return;
             }
-            [(_, Ok(mm))] => (LayupFindingKind::NotRead, format!("its thickness is {mm} mm, which is not above zero")),
-            [(_, Err(why))] => (LayupFindingKind::NotRead, format!("its thickness cannot be read: {why}")),
+            [(Ok(mm), ..)] => (LayupFindingKind::NotRead, format!("its thickness is {mm} mm, which is not above zero")),
+            [(Err(why), ..)] => (LayupFindingKind::NotRead, format!("its thickness cannot be read: {why}")),
             [] => (LayupFindingKind::NoThickness, "the file gives it no thickness".into()),
             several => (LayupFindingKind::Ambiguous, format!("the file gives it {} lengths and does not say which is its thickness", several.len())),
         };

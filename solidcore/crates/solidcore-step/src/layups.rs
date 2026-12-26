@@ -107,28 +107,23 @@ pub fn holds_plies(e: &Entity) -> bool {
     e.records.iter().any(|r| [LAYER, ASSEMBLY_LAYER].contains(&r.name.as_str()) || TABLES.iter().any(|(t, _)| *t == r.name))
 }
 
-/// Whether this module reads the property `name` that `representation` gives, one of a ply or of a
-/// table: an angle, the direction angles start from, a thickness or a stated count.
+/// The properties (`PROPERTY_DEFINITION` ids) whose values the layups of `ex` give or say something
+/// of: the angles, directions and thicknesses of listed plies and the counts that are compared.
 #[must_use]
-pub fn reads_property(name: &str, representation: &Entity) -> bool {
-    representation.has("PLY_ANGLE_REPRESENTATION")
-        || representation.has("REINFORCEMENT_ORIENTATION_BASIS")
-        || name.to_ascii_lowercase().contains("thickness")
-        || states_counts(name)
-}
-
-/// Whether the property `name`, of a part or of a table, holds counts a reader can check itself by.
-#[must_use]
-pub fn states_counts(name: &str) -> bool {
-    name.eq_ignore_ascii_case(VALIDATION)
+pub fn properties_read(ex: &Exchange) -> HashSet<u64> {
+    read_with_properties(ex).1
 }
 
 /// Every layup `ex` describes.
 #[must_use]
 pub fn read(ex: &Exchange) -> FileLayups {
+    read_with_properties(ex).0
+}
+
+fn read_with_properties(ex: &Exchange) -> (FileLayups, HashSet<u64>) {
     let found = Found::scan(ex);
     if found.is_empty() {
-        return FileLayups::default();
+        return <(FileLayups, HashSet<u64>)>::default();
     }
     let index = Index::new(ex, &found);
     let mut book = Book::new(ex, &found, &index);
@@ -177,7 +172,7 @@ pub fn read(ex: &Exchange) -> FileLayups {
         out.not_read.truncate(MAX_NOTES);
         out.not_read.push(format!("and {more} more"));
     }
-    out
+    (out, book.used)
 }
 
 /// What a layup is of.
@@ -424,6 +419,8 @@ struct Book<'a> {
     /// References followed so far.
     work: usize,
     rows: usize,
+    /// The properties whose values are in what was read.
+    used: HashSet<u64>,
     /// What each constituent says of itself.
     facts: HashMap<u64, Rc<plies::Facts>>,
     references: HashMap<u64, Result<AngleReference, String>>,
@@ -445,6 +442,7 @@ impl<'a> Book<'a> {
             index,
             work: 0,
             rows: 0,
+            used: HashSet::new(),
             facts: HashMap::new(),
             references: HashMap::new(),
             units: HashMap::new(),
@@ -758,7 +756,7 @@ impl<'a> Book<'a> {
         ];
         let mut out: Vec<(&'static str, i64)> = Vec::new();
         for (property, representation) in self.representations_of(id) {
-            if !states_counts(&self.property_name(property)) {
+            if !self.property_name(property).eq_ignore_ascii_case(VALIDATION) {
                 continue;
             }
             for item in self.items(representation) {
@@ -771,12 +769,11 @@ impl<'a> Book<'a> {
                 };
                 let label = name(label).to_ascii_lowercase();
                 let Some((_, what)) = COUNTED.iter().find(|(n, _)| *n == label) else { continue };
-                if let Some(stated) = value.and_then(Param::as_i64)
-                    && out.len() < MAX_COUNTS
-                    && !out.contains(&(*what, stated))
-                {
-                    out.push((*what, stated));
+                let Some(stated) = value.and_then(Param::as_i64).map(|stated| (*what, stated)) else { continue };
+                if out.len() < MAX_COUNTS && !out.contains(&stated) {
+                    out.push(stated);
                 }
+                self.used.insert(property);
             }
         }
         out

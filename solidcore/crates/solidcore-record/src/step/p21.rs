@@ -895,10 +895,11 @@ fn long_name(name: String) -> String {
     }
 }
 
-/// Whether a file's text has a record called one of `names` (long names, in upper case), under its
-/// long or its short name. The text is looked through once and not parsed, so that a reader of
-/// something few files have can leave the others alone. A name inside a string may count too, and
-/// so may one in a file that does not parse: the parse has the last word.
+/// Whether a file's text has the name of one of the records `names` (long names, in upper case), as
+/// its long or its short name. The text is looked through once and not parsed, so that a reader of
+/// something few files have can leave the others alone. A name in a string or a comment counts
+/// too: where those begin and end is for the parse to say, which has the last word, and a guess at
+/// it here could miss a record.
 pub fn names_any(text: &str, names: &[&str]) -> bool {
     let short = |long: &str| {
         SHORT_NAMES
@@ -906,64 +907,20 @@ pub fn names_any(text: &str, names: &[&str]) -> bool {
             .find(|(_, l)| *l == long)
             .map(|(short, _)| *short)
     };
-    let wanted: Vec<&str> = names
+    let wanted: Vec<&[u8]> = names
         .iter()
         .flat_map(|long| [Some(*long), short(long)])
         .flatten()
+        .map(str::as_bytes)
         .collect();
-    let is_wanted = |word: &[u8]| {
-        wanted
-            .iter()
-            .any(|w| w.len() == word.len() && w.as_bytes().eq_ignore_ascii_case(word))
+    let lengths = wanted.iter().map(|w| w.len());
+    let (Some(shortest), Some(longest)) = (lengths.clone().min(), lengths.max()) else {
+        return false;
     };
-    let in_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
-    let mut rest = text.as_bytes();
-    while let Some(at) = rest.iter().position(|c| *c == b'=') {
-        rest = after_blanks(rest.get(at + 1..).unwrap_or(&[]));
-        let complex = rest.first() == Some(&b'(');
-        // A complex instance names its records anywhere up to its end.
-        loop {
-            let word = rest.iter().take_while(|c| in_word(c)).count();
-            if word > 0 {
-                if is_wanted(rest.get(..word).unwrap_or(&[])) {
-                    return true;
-                }
-                rest = rest.get(word..).unwrap_or(&[]);
-            }
-            if !complex {
-                break;
-            }
-            let Some(skip) = rest.iter().position(|c| in_word(c) || *c == b';') else {
-                return false;
-            };
-            rest = rest.get(skip..).unwrap_or(&[]);
-            if rest.first() == Some(&b';') {
-                rest = after_blanks(rest.get(1..).unwrap_or(&[]));
-                // A semicolon inside a string is not the end: after that comes the next instance
-                // or the end of the section.
-                let section_ends = rest
-                    .get(..6)
-                    .is_some_and(|w| w.eq_ignore_ascii_case(b"ENDSEC"));
-                if section_ends || rest.first().is_none_or(|c| *c == b'#') {
-                    break;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// `text` without the blanks and comments it starts with.
-fn after_blanks(mut text: &[u8]) -> &[u8] {
-    loop {
-        let blanks = text.iter().take_while(|c| c.is_ascii_whitespace()).count();
-        text = text.get(blanks..).unwrap_or(&[]);
-        if !text.starts_with(b"/*") {
-            return text;
-        }
-        let end = text.windows(2).skip(2).position(|w| w == b"*/");
-        text = end.and_then(|at| text.get(at + 4..)).unwrap_or(&[]);
-    }
+    text.as_bytes()
+        .split(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+        .filter(|word| (shortest..=longest).contains(&word.len()))
+        .any(|word| wanted.iter().any(|w| w.eq_ignore_ascii_case(word)))
 }
 
 /// Decode the Part 21 string escapes (`\X\hh`, `\X2\…\X0\`, `\X4\…\X0\`, `\S\c`, `\\`).
@@ -2328,7 +2285,8 @@ ENDSEC;END-ISO-10303-21;",
     }
 
     /// A record is found by its long and its short name, alone and inside a complex instance, past
-    /// comments and strings with a semicolon; a parameter or a longer name is not one.
+    /// comments and past strings that hold what looks like the start of a comment or the end of an
+    /// instance. A longer name is another one.
     #[test]
     fn a_record_name_is_found_without_parsing() {
         let names = ["PLY_LAMINATE_TABLE", "NO_SPLICE_AREA"];
@@ -2337,11 +2295,25 @@ ENDSEC;END-ISO-10303-21;",
         assert!(found("#1 =\n /* the table */ PLLMTB('','',#2,#3);"));
         assert!(found("#1=(A('x; y',#2)NSPAR()B());"));
         assert!(found("#1=A();#2=(A(1.)\nNO_SPLICE_AREA());"));
-        assert!(!found("#1=A(PLY_LAMINATE_TABLE);"));
+        for text in [
+            "=/* no end",
+            "x; /* no end",
+            "it's =/*",
+            "/*",
+            "*/",
+            ";#2=(",
+        ] {
+            assert!(
+                found(&format!("#1=(A('{text}')B());#2=NO_SPLICE_AREA();")),
+                "{text}"
+            );
+            assert!(
+                found(&format!("#1=A('{text}');#2=(A()NO_SPLICE_AREA());")),
+                "{text}"
+            );
+        }
         assert!(!found("#1=PLY_LAMINATE_TABLES();#2=(A()B());"));
         assert!(!found("#1=NO_SPLICE_AREA_LLAI_SPECIFICATION('','',#2,#3);"));
-        for cut in ["", "#1=", "#1=(", "#1=(A", "#1=(A;", "#1=/*", "="] {
-            assert!(!names_any(cut, &names), "{cut}");
-        }
+        assert!(!names_any("", &names) && !names_any("NO_SPLICE_AREA", &[]));
     }
 }

@@ -5,9 +5,10 @@
 //! Each is a `PRODUCT_DEFINITION` of its own kind. Its shape's `SHAPE_ASPECT`s are the places it
 //! applies at, which a file may leave out. A `PRODUCT_DEFINITION_RELATIONSHIP` ties it to a document
 //! that specifies it. The table or ply it belongs to is the one another relationship ties it to,
-//! else the one whose shape it uses, else the only table of its `PRODUCT_DEFINITION_FORMATION`.
+//! else the one whose shape it uses, else the only table of its `PRODUCT_DEFINITION_FORMATION`. Of
+//! several the first is given, and the others are named in a finding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     AreaExtent, AreaPlace, Book, Chain, Index, LayupArea, LayupDocument, LayupFindingKind, LayupTableKind, Owner, finding, is_specification, name,
@@ -48,6 +49,8 @@ pub(super) const RECORDS: [(&str, Option<AreaExtent>); 22] = [
 const USER_DEFINED: &str = "USER_DEFINED_LLAI";
 /// Most kinds of geometry named of one place.
 pub(super) const MAX_GEOMETRY: usize = 20;
+/// Most plies or tables named in a finding.
+const MAX_NAMED: usize = 5;
 /// How many of [`RECORDS`] say a rule.
 const RULES: usize = 18;
 
@@ -80,6 +83,35 @@ struct Tie {
     table: Option<u64>,
     layer: Option<usize>,
     ply: Option<u64>,
+    /// The plies, layers or tables the file ties it to just as much, and what they are.
+    others: Vec<u64>,
+    what: &'static str,
+}
+
+impl Rows {
+    /// What of these records is a ply, else a layer, else a table.
+    fn tie(&self, records: &[u64]) -> Option<Tie> {
+        let mut seen = HashSet::new();
+        let records: Vec<u64> = records.iter().copied().filter(|r| seen.insert(*r)).collect();
+        let of_kind = |is: &dyn Fn(&u64) -> bool| {
+            let mut of = records.iter().copied().filter(is);
+            Some((of.next()?, of.collect::<Vec<u64>>()))
+        };
+        if let Some((ply, others)) = of_kind(&|r| self.plies.contains_key(r)) {
+            let places = self.plies.get(&ply)?;
+            // The part's own table rather than a zone's; none when there are several.
+            let place = places.of_part.unwrap_or_else(|| (!places.several).then_some(places.first));
+            let owner = self.tables.get(&place.unwrap_or(places.first).0).copied();
+            return Some(Tie { owner, table: place.map(|(t, _)| t), layer: place.map(|(_, l)| l), ply: Some(ply), others, what: "plies" });
+        }
+        if let Some((layer, others)) = of_kind(&|r| self.layers.contains_key(r)) {
+            let (table, layer) = *self.layers.get(&layer)?;
+            let owner = self.tables.get(&table).copied();
+            return Some(Tie { owner, table: Some(table), layer: Some(layer), ply: None, others, what: "layers" });
+        }
+        let (table, others) = of_kind(&|r| self.tables.contains_key(r))?;
+        Some(Tie { owner: self.tables.get(&table).copied(), table: Some(table), others, what: "tables", ..Tie::default() })
+    }
 }
 
 impl Book<'_> {
@@ -135,12 +167,25 @@ impl Book<'_> {
         let (kind, record, extent) = e.map_or_else(|| (String::new(), String::new(), None), rule);
         let mut findings = Vec::new();
         let tie = self.tie(id);
-        if tie.table.is_none() && tie.ply.is_none() {
-            findings.push(finding(LayupFindingKind::NotTied, "the file does not say which table or ply it belongs to"));
-        }
         let places = self.places(id);
-        if places.is_empty() {
-            findings.push(finding(LayupFindingKind::NoPlace, "no place given"));
+        if self.work_done() {
+            let detail = "the file's records refer to one another more often than is followed: what it belongs to or its places may be missing";
+            findings.push(finding(LayupFindingKind::TooMany, detail));
+        } else {
+            if tie.table.is_none() && tie.ply.is_none() {
+                findings.push(finding(LayupFindingKind::NotTied, "the file does not say which table or ply it belongs to"));
+            }
+            if places.is_empty() {
+                findings.push(finding(LayupFindingKind::NoPlace, "no place given"));
+            }
+        }
+        if !tie.others.is_empty() {
+            let named: Vec<String> = tie.others.iter().take(MAX_NAMED).map(|other| self.called(*other)).collect();
+            let more = tie.others.len() - named.len();
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            let detail =
+                format!("the file ties it to {} {}: the first is given here, not {}{more}", tie.others.len() + 1, tie.what, named.join(", "));
+            findings.push(finding(LayupFindingKind::Ambiguous, detail));
         }
         // Its product has the name, unless that is the part's own.
         let of_part = tie.owner.is_some_and(|owner| match owner {
@@ -172,26 +217,16 @@ impl Book<'_> {
         self.spend(related.len());
         let shapes = self.shapes_of(id);
         let rows = &self.places;
-        let shared = shapes.iter().filter_map(|shape| rows.shapes.get(shape).copied().flatten());
-        let others: Vec<u64> = related.iter().copied().chain(shared).collect();
-        if let Some((ply, places)) = others.iter().find_map(|o| Some((*o, rows.plies.get(o)?))) {
-            // The part's own table rather than a zone's; none when there are several.
-            let place = places.of_part.unwrap_or_else(|| (!places.several).then_some(places.first));
-            let owner = rows.tables.get(&place.unwrap_or(places.first).0).copied();
-            return Tie { owner, table: place.map(|(t, _)| t), layer: place.map(|(_, l)| l), ply: Some(ply) };
-        }
-        if let Some((table, layer)) = others.iter().find_map(|o| rows.layers.get(o)).copied() {
-            return Tie { owner: rows.tables.get(&table).copied(), table: Some(table), layer: Some(layer), ply: None };
-        }
-        if let Some((table, owner)) = others.iter().find_map(|o| Some((*o, *rows.tables.get(o)?))) {
-            return Tie { owner: Some(owner), table: Some(table), ..Tie::default() };
+        let shared: Vec<u64> = shapes.iter().filter_map(|shape| rows.shapes.get(shape).copied().flatten()).collect();
+        if let Some(tie) = rows.tie(related).or_else(|| rows.tie(&shared)) {
+            return tie;
         }
         let formation = self.formation(id);
         if let Some([table]) = formation.and_then(|f| rows.by_formation.get(&f)).map(Vec::as_slice) {
             return Tie { owner: rows.tables.get(table).copied(), table: Some(*table), ..Tie::default() };
         }
         // No table: the part, where a relationship or the formation names one.
-        let part = others.iter().find(|o| self.is_part(**o)).map(|part| Owner::Part(*part));
+        let part = related.iter().chain(&shared).find(|o| self.is_part(**o)).map(|part| Owner::Part(*part));
         let of_formation = formation.and_then(|f| index.parts.get(&f)).map(|part| Owner::Part(*part));
         Tie { owner: part.or(of_formation), ..Tie::default() }
     }
@@ -225,6 +260,9 @@ impl Book<'_> {
             self.spend(listed.len());
             items.extend(listed.iter().filter_map(Param::as_ref_id).map(|item| (item, shape.unwrap_or(0))));
         }
+        // The file may give one item both ways.
+        let mut seen = HashSet::new();
+        items.retain(|(item, _)| seen.insert(*item));
         let mut geometry: Vec<String> = Vec::new();
         for record in items.iter().filter_map(|(item, _)| self.ex.get(*item)).map(record_name) {
             if geometry.len() < MAX_GEOMETRY && !geometry.contains(&record) {
@@ -271,7 +309,9 @@ impl Book<'_> {
                 .filter_map(|d| self.ex.get(*d)?.record("DOCUMENT"))
                 .map(|p| LayupDocument { number: name(p.first()), name: name(p.get(1)) }),
         );
-        out.dedup();
+        // One document may be given both ways.
+        let mut seen = HashSet::new();
+        out.retain(|d| seen.insert((d.number.clone(), d.name.clone())));
         out
     }
 }
