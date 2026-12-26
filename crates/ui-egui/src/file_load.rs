@@ -42,6 +42,17 @@ use crate::control::ControlResponse;
 use crate::operations::Outcome;
 use crate::ui_kit;
 
+/// What the window says once an export is written ([`say_export`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportReport {
+    /// Where the chosen file went, with what it leaves out.
+    File,
+    /// The same for a model written as a folder, which the reply names (`.sdf` dropped).
+    Folder,
+    /// Export URDF with Options: each warning in the output as well ([`crate::dialogs_urdf::report`]).
+    Urdf,
+}
+
 /// What a file operation does with its file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -66,7 +77,8 @@ pub enum Kind {
     /// when writing saved selections as face names). With
     /// `status_error`, a failure is said again on the status line after the command's own
     /// message, as File › Export always said it; the right-click one leaves the command's.
-    Export { command: &'static str, status_error: bool },
+    /// `report` is how the written file is said.
+    Export { command: &'static str, status_error: bool, report: ExportReport },
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
@@ -1177,12 +1189,14 @@ fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
 /// was: with a save under way, a file operation holding the design ("Wait for files to open"), or
 /// a tab showing its saved model while it rebuilds, it goes through `run`.
 pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error: bool) {
-    export_command(app, path, "file.export", params, status_error);
+    export_command(app, path, "file.export", params, status_error, ExportReport::File);
 }
 
-pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static str, params: Value, status_error: bool) {
+/// [`export`] with another export `command`, or said in another way (`report`): the exports with a
+/// dialog of their own (STEP, URDF with options, SDF).
+pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static str, params: Value, status_error: bool, report: ExportReport) {
     let Value::Object(options) = params else { return };
-    let mut request = Request::new(path, Kind::Export { command, status_error });
+    let mut request = Request::new(path, Kind::Export { command, status_error, report });
     request.options = options;
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
@@ -1202,11 +1216,18 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 /// What File › Export and the right-click Export… say once the export has run: where the file
 /// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
-    let Kind::Export { status_error, .. } = request.kind else { return };
+    let Kind::Export { status_error, report, .. } = request.kind else { return };
     match r {
         Ok(result) => {
             let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
-            crate::toolbar::exported(app, &request.path, result, visible_only)
+            match report {
+                ExportReport::File => crate::toolbar::exported(app, &request.path, result, visible_only),
+                ExportReport::Folder => {
+                    let folder = result.get("path").and_then(Value::as_str).unwrap_or(&request.path);
+                    crate::toolbar::exported(app, folder, result, visible_only)
+                }
+                ExportReport::Urdf => crate::dialogs_urdf::report(app, &request.path, result),
+            }
         }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}

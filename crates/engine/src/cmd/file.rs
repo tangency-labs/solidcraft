@@ -6750,6 +6750,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     for t in std::iter::once(&dir).chain(&subfolders).chain(targets.iter().map(|(t, _)| t)) {
         solidcraft_io::vfs::check_new(t).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(t, &e)))?;
     }
+    refuse_cancelled_export()?;
     // Missing folders above the model folder are made too: checked as a new destination, as the
     // files were above, so an allowed folder's new subfolders are in scope.
     for d in std::iter::once(&dir).chain(&subfolders) {
@@ -9451,6 +9452,29 @@ Shape { geometry Box { size 2 2 2 } }",
             assert!(matches!(r, Err(EngineError::Cancelled(_))), "{format}: {r:?}");
             let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
             assert!(left.is_empty(), "{format}: {left:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An SDF export cancelled while its files are made makes no model folder, with the links and
+    /// joints (as File › Export SDF Model writes it) or as one link.
+    #[test]
+    fn a_cancelled_sdf_export_leaves_no_folder() {
+        use solidcraft_doc::progress::{Progress, watch};
+        let dir = std::env::temp_dir().join(format!("solidcraft-cancelled-sdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        for kinematics in [true, false] {
+            let path = dir.join("Robot").to_string_lossy().to_string();
+            let progress = std::sync::Arc::new(Progress::default());
+            progress.cancel();
+            let r = watch(progress, || s.execute("file.export", &json!({"path": path, "format": "sdf", "kinematics": kinematics})));
+            assert!(matches!(r, Err(EngineError::Cancelled(_))), "kinematics {kinematics}: {r:?}");
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+            assert!(left.is_empty(), "kinematics {kinematics}: {left:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
