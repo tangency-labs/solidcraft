@@ -114,6 +114,10 @@ impl Pick {
                 };
                 let mut picked = serde_json::to_value(&geometry).ok()?;
                 picked["body"] = json!(now);
+                // The name can have been another placement's. A body of the design itself is in none.
+                if !path.is_empty() {
+                    picked["path"] = json!(path);
+                }
                 *body = now;
                 Some(json!({ key: picked }))
             }
@@ -570,6 +574,41 @@ mod tests {
         h.frames(3);
         assert!(h.widget("The picked geometry is no longer there: pick it again").is_some() && about(&h).is_null());
         assert!(!shows_centre(&h) && h.widget("About this axis").is_none());
+    }
+
+    /// #10998: with the first placement deleted the second one's bodies get the part's own names. A pick made
+    /// on the second one is still its own then, and follows a change of the part's size. A copy made after the
+    /// second one was deleted too, which gets its number, is not taken for it.
+    #[test]
+    fn a_pick_stays_on_its_placement_when_the_names_pass_on() {
+        let (mut h, component, first) = block();
+        let copy = |h: &mut Harness, x: f64| {
+            h.app.run("occurrence.copy", json!({"component": component, "translate": [x, 0, 0]})).unwrap()["occurrence"].clone()
+        };
+        let second = copy(&mut h, 100.0);
+        let body = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|name| name != "Block").unwrap();
+        crate::design_properties::open_object(&mut h.app, "component.properties", &json!({"component": 0}), String::new());
+        h.frames(2);
+        let end = [edge(&h, &body, [140.0, 10.0, 0.0]), Sel::Vertex { body, point: cad_values::Vec3::new(140.0, 0.0, 0.0) }];
+        for sel in end {
+            pick(&mut h, sel);
+            let at = |h: &Harness| if about(h)["point"].is_array() { about(h)["point"][0].clone() } else { about(h)["axis"]["origin"][0].clone() };
+            near(&at(&h), 140.0);
+            h.app.run("selection.delete", json!({"occurrences": [first]})).unwrap();
+            h.app.run("parameters.change", json!({"name": "long", "expression": "60 mm"})).unwrap();
+            h.frames(3);
+            assert!(h.app.menu.props_about.refused.is_none(), "{:?}", h.app.menu.props_about.refused);
+            near(&at(&h), 160.0);
+            for _ in 0..2 {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            h.frames(3);
+        }
+
+        h.app.run("selection.delete", json!({"occurrences": [second]})).unwrap();
+        copy(&mut h, 300.0);
+        h.frames(3);
+        assert!(h.widget("The picked geometry is no longer there: pick it again").is_some() && about(&h).is_null());
     }
 
     /// #10998: the pick stays when its body is renamed, and when that is undone.

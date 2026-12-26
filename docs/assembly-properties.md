@@ -142,7 +142,10 @@ The reply has it in `total`, beside the other totals (left out here, and the rad
 A picked point is in world coordinates, where the design has the part; an exploded view does not
 move it. Of a part placed several times, the pick is on the placement it touches. Where two of
 them touch, `"body"` beside the pick, with the body's name as the view shows it (`Block
-(Block:2)`), says which. A sketch line or construction geometry
+(Block:2)`), says which. When a placement is deleted, another one can get its bodies' names;
+`"path"` beside the pick, the placement's occurrence ids from the top of the design (`[5]`, or
+`[2, 7]` inside an assembly), stays its own. A saved pick (`{"type", "at", "name"}`) with it follows
+the placement as it is moved and as the part changes size. A sketch line or construction geometry
 of the part measured is the one of the placement measured; of any other part it is where the
 view draws it. A 3D sketch line that an older design keeps in world coordinates stays there for
 every placement. A pick that finds no edge, face or vertex, or an edge with no axis, is

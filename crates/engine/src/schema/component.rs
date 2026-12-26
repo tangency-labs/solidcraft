@@ -994,7 +994,7 @@ impl JsonSchema for About {
         let point = generator.subschema_for::<Point3>();
         let axis = generator.subschema_for::<PatternAxis>();
         json_schema!({
-            "description": "A point in mm, {\"point\": …} or {\"axis\": …}. A picked vertex, edge or face is a point on it in world mm; `body` beside it, the body's name as the view shows it (\"Block (Block:2)\"), says which placement of a part is meant.",
+            "description": "A point in mm, {\"point\": …} or {\"axis\": …}. A picked vertex, edge or face is a point on it in world mm; `body` beside it, the body's name as the view shows it (\"Block (Block:2)\"), says which placement of a part is meant. `path`, the placement's occurrence ids from the top of the design, says it also after a placement was deleted, which can pass its bodies' names on to another.",
             "anyOf": [
                 point,
                 {"type": "object", "properties": {"axis": axis}, "required": ["axis"], "additionalProperties": false},

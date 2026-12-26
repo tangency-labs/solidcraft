@@ -2152,6 +2152,56 @@ fn a_saved_pick_is_not_the_copys_that_got_its_placements_number() {
     }
 }
 
+/// #10998: a pick with its placement's `path` is that placement's whatever its bodies are called: it follows
+/// a change of the part's size also once the first placement is deleted, which passes the part's own names
+/// on, and is not found on a copy made after its own placement was deleted.
+#[test]
+fn a_saved_pick_with_its_placements_path_stays_on_that_placement() {
+    for (components, inner, label) in [(&["Part"][..], None, " (Part:2)"), (&["Assembly", "Part"][..], Some("Part:1"), " (Assembly:2/Part:1)")] {
+        let mut s = Session::default();
+        let placed = block_and_pin(&mut s, components);
+        let copy = |s: &mut Session, x: f64| {
+            let params = json!({"component": placed["component"], "translate": [x, 0, 0]});
+            run(s, "occurrence.copy", params)["occurrence"].as_u64().unwrap()
+        };
+        let second = copy(&mut s, 100.0);
+        let path: Vec<u64> =
+            std::iter::once(second).chain(s.doc.occurrences.iter().filter(|o| Some(o.name.as_str()) == inner).map(|o| o.id)).collect();
+        let named = saved_on_placement(&s, 100.0, label);
+        let with_path = |picks: &[(&'static str, Value)]| -> Vec<(&'static str, Value)> {
+            let mut picks = picks.to_vec();
+            for (what, pick) in &mut picks {
+                pick[if *what == "vertex" { "point" } else { "axis" }]["path"] = json!(path);
+            }
+            picks
+        };
+        let known = with_path(&named);
+        found_at(&mut s, &known, 140.0, 120.0, "as they were saved");
+        run(&mut s, "selection.delete", json!({"occurrences": [placed["occurrence"]]}));
+        assert!(s.world_state().unwrap().body("Pin").is_some(), "the second placement has the part's own names");
+        resize_block_and_pin(&mut s, "60 mm", "8 mm");
+        found_at(&mut s, &known, 160.0, 120.0, "20 mm longer, with the names it was saved with");
+        // As the Properties window asks, with the names the bodies have now. Without the path nothing tells
+        // that they weren't the first placement's when the pick was made.
+        let mut now = named.clone();
+        for (what, pick) in &mut now {
+            pick[if *what == "vertex" { "point" } else { "axis" }]["body"] = json!(if *what == "face" { "Pin" } else { "Block" });
+        }
+        found_at(&mut s, &with_path(&now), 160.0, 120.0, "20 mm longer, with the names it has now");
+        refused_as_gone(&mut s, &now, "20 mm longer, without the path");
+
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [50, 0, 0], "capture": false}));
+        found_at(&mut s, &known, 210.0, 170.0, "moved");
+        copy(&mut s, 300.0);
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        refused_as_gone(&mut s, &known, "its placement deleted");
+    }
+    let mut s = Session::default();
+    inertia_block(&mut s);
+    let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": {"edge": [20, 0, 0], "path": "1"}}}));
+    assert!(error.unwrap_err().to_string().contains("`path` must list"));
+}
+
 /// #10998: a sketch line and a construction axis of a part placed twice are those of the placement
 /// measured, whichever one is active. For the whole design they are where the view draws them.
 #[test]

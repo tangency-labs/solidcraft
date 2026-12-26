@@ -5456,7 +5456,7 @@ mod tests {
         ] {
             let body = on.map(|on: &str| crate::BodyName(on.into()));
             let pick = GeoRef::Face { at: Vec3::new(at, 0.0, 10.0), name: Some(format!("F1:face:{wall}")), body };
-            let (origin, _) = measured_axis(&doc, st, &pick).unwrap();
+            let (origin, _) = measured_axis(&doc, st, &pick, false).unwrap();
             assert!((origin.x - x).abs() < 1e-9, "{on:?} at {at}: {origin}");
         }
         assert!(one.bodies.iter().chain(&two.bodies).all(|b| b.cached_mesh().is_none()), "a body was meshed");
@@ -5490,7 +5490,7 @@ mod tests {
         let doc = crate::Document::new("Pins");
         let axis = |st: &ModelState, name: &str, x: f64, on: Option<&str>| {
             let body = on.map(|on| crate::BodyName(on.into()));
-            measured_axis(&doc, st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some(name.into()), body })
+            measured_axis(&doc, st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some(name.into()), body }, false)
         };
         let saved = "F1:side#[F5:side:l1,F5:side:l2]";
         for (st, x, on, want) in [
@@ -5542,7 +5542,7 @@ mod tests {
         let axis = |second: f64, x: f64, on: Option<&str>| {
             let st = ModelState::default().with_bodies(vec![pin("Pin", 0.0), pin("Pin (Pin:2)", second)]);
             let body = on.map(|on| crate::BodyName(on.into()));
-            measured_axis(&doc, &st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some("F1:side#1".into()), body })
+            measured_axis(&doc, &st, &GeoRef::Face { at: Vec3::new(x, 0.0, 10.0), name: Some("F1:side#1".into()), body }, false)
         };
         for (second, x, on, want) in [
             (10.005, 5.0, None, 0.0),
@@ -5571,7 +5571,7 @@ mod tests {
         for order in [[0, 1], [1, 0]] {
             let st = ModelState::default().with_bodies(order.map(|i| bodies[i].clone()).into());
             let pick = GeoRef::Face { at: Vec3::new(40.01, 20.0, 5.0), name: None, body: None };
-            let (origin, _) = measured_axis(&doc, &st, &pick).unwrap();
+            let (origin, _) = measured_axis(&doc, &st, &pick, false).unwrap();
             assert!((origin.x - 45.01).abs() < 1e-9 && (origin.y - 20.0).abs() < 1e-9, "{order:?}: {origin}");
         }
     }

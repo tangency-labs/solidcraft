@@ -1296,22 +1296,24 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
 /// about a neighbour. An edge or face kept by its name that several bodies have (a part placed
 /// twice) is the one the point lies on and is nearest to, on its exact curve or trimmed surface too.
 /// Where the point lies on none, the body with the pick is taken only if it can't be another placement
-/// that got its name ([`name_may_have_passed`]).
-pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
+/// that got its name ([`name_may_have_passed`]). With `placement_known`, `st` has the bodies of the
+/// placement picked alone, and what the pick names is found there wherever its point is now.
+pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef, placement_known: bool) -> Result<(Vec3, Vec3)> {
     let at = match g {
         GeoRef::Edge { at, name: None } => at,
-        GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(doc, st, *at, name),
+        GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(doc, st, *at, name, placement_known),
         GeoRef::Face { at, name: None, .. } => return measured_face_axis(st, *at),
         GeoRef::Face { at, name: Some(name), body } => {
             // As for a feature: on the body it was saved on, else on the one that has the face now. There
             // the point must lie on it, or it can be the face of another placement than the one picked.
             let on = body.as_ref().map(|b| b.0.as_str());
             let named = |on: Option<&str>| crate::name_lookup::named_face_at(st, on, name, *at);
-            let lies_on = |body: &ModelBody, face: usize| {
-                crate::name_lookup::face_distance(body, face, *at).is_some_and(|distance| distance <= crate::name_lookup::pick_reach(body))
+            let is_picked = |body: &ModelBody, face: usize| {
+                placement_known
+                    || crate::name_lookup::face_distance(body, face, *at).is_some_and(|distance| distance <= crate::name_lookup::pick_reach(body))
             };
             if let Some((body, face)) = named(on) {
-                if name_may_have_passed(doc, body) && !lies_on(body, face) {
+                if !is_picked(body, face) && name_may_have_passed(doc, body) {
                     return Err(DocError::reselect(name));
                 }
                 return oriented_axis(line_of_face(body, face)?);
@@ -1321,7 +1323,7 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
             let owner = bodies(st).find(|b| on == Some(b.name.as_str()) && crate::name_lookup::has_part_of_face(b, name));
             let elsewhere = on.and_then(|_| named(None)).filter(|(b, _)| owner.is_none() || crate::name_lookup::body_has_exact_face_named(b, name));
             if let Some((body, face)) = elsewhere {
-                if !lies_on(body, face) {
+                if !is_picked(body, face) {
                     return Err(DocError::reselect(name));
                 }
                 return oriented_axis(line_of_face(body, face)?);
@@ -1333,7 +1335,7 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
                 };
                 let (body, face) =
                     crate::name_lookup::recovered_axis_face_at(st, on, name, *at).or_else(located).ok_or_else(|| DocError::reselect(name))?;
-                if name_may_have_passed(doc, body) && !lies_on(body, face) {
+                if !is_picked(body, face) && name_may_have_passed(doc, body) {
                     return Err(DocError::reselect(name));
                 }
                 return oriented_axis(line_of_face(body, face)?);
@@ -1363,14 +1365,14 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
 /// [`measured_axis`] for an edge kept by its name. A feature's lookup reads every edge of the name
 /// within its reach as holding the point, so it can't tell two placements that near apart
 /// ([`on_picked_body`]).
-fn measured_named_edge(doc: &Document, st: &ModelState, at: Vec3, name: &str) -> Result<(Vec3, Vec3)> {
+fn measured_named_edge(doc: &Document, st: &ModelState, at: Vec3, name: &str, placement_known: bool) -> Result<(Vec3, Vec3)> {
     let found: Vec<(&ModelBody, usize, f64)> = bodies(st)
         .filter_map(|b| {
             let edge = crate::name_lookup::locate_supporting_edge(b, name, at).ok()?.edge;
             Some((b, edge, kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(f64::INFINITY)))
         })
         .collect();
-    let (body, edge) = on_picked_body(doc, found).ok_or_else(|| DocError::reselect(name))?;
+    let (body, edge) = on_picked_body(doc, found, placement_known).ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, edge)?)
 }
 
@@ -1378,11 +1380,12 @@ fn measured_named_edge(doc: &Document, st: &ModelState, at: Vec3, name: &str) ->
 /// one that was picked. The only one has it wherever the pick is now, unless it can be another
 /// placement than the one picked ([`name_may_have_passed`]). Of several it is the nearest, within
 /// [`crate::name_lookup::pick_reach`]: a pick on none of them was on a placement that is gone.
-fn on_picked_body<'a, T>(doc: &Document, found: Vec<(&'a ModelBody, T, f64)>) -> Option<(&'a ModelBody, T)> {
+/// With `placement_known` they are all of the placement picked.
+fn on_picked_body<'a, T>(doc: &Document, found: Vec<(&'a ModelBody, T, f64)>, placement_known: bool) -> Option<(&'a ModelBody, T)> {
     let several = found.len() > 1;
     found
         .into_iter()
-        .filter(|(b, _, distance)| *distance <= crate::name_lookup::pick_reach(b) || !(several || name_may_have_passed(doc, b)))
+        .filter(|(b, _, distance)| *distance <= crate::name_lookup::pick_reach(b) || !(several || !placement_known && name_may_have_passed(doc, b)))
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(b, what, _)| (b, what))
 }
@@ -1417,7 +1420,8 @@ fn measured_face_axis(st: &ModelState, at: Vec3) -> Result<(Vec3, Vec3)> {
 /// the vertex `at` lies on (within [`crate::name_lookup::pick_reach`]). Never another one
 /// near it, which a feature's vertex falls back to: a measurement whose vertex is gone says so.
 /// The edges meet to the body's own tolerance, however far from the origin the body is placed.
-pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<&[String]>) -> Result<Vec3> {
+/// `placement_known` is as [`measured_axis`] takes it.
+pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<&[String]>, placement_known: bool) -> Result<Vec3> {
     if let Some(names) = edges {
         let found: Vec<(&ModelBody, Vec3, f64)> = bodies(st)
             .filter_map(|b| {
@@ -1425,7 +1429,7 @@ pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<
                 Some((b, vertex, vertex.dist(at)))
             })
             .collect();
-        return on_picked_body(doc, found).map(|(_, vertex)| vertex).ok_or_else(|| DocError::reselect(names.join(", ")));
+        return on_picked_body(doc, found, placement_known).map(|(_, vertex)| vertex).ok_or_else(|| DocError::reselect(names.join(", ")));
     }
     bodies(st)
         .flat_map(|b| {
