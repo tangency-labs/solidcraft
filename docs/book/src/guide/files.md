@@ -280,6 +280,12 @@ with a `slicer`, which sends without a dialog. They can start only the slicers i
 list and programs you added under **Custom…**; any other program path is refused, and an AI agent's
 request to save a mesh or send it to a slicer asks first and names the slicer.
 
+The bodies of one placed component go to the slicer as one object, each body a part of it, so a
+print-in-place design keeps its parts where they are. Tick **Each body as its own object** (3MF only)
+to send every body as an object of its own instead, laid on its own print face, which the slicer can
+then move, turn and arrange apart. The window remembers it for the next send. Scripts pass
+`objects: "body"` to `file.send_to_slicer`.
+
 **The Linux Flatpak can't open slicers installed on your computer.** It runs in a sandbox, and a
 program added with **Custom…** is started inside that sandbox too. An AppImage slicer doesn't open
 there, because the sandbox has no FUSE, even though SolidCraft says the file was sent
