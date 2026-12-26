@@ -3378,7 +3378,8 @@ pub(crate) mod tests {
     pub(crate) fn run_behind(session: &mut solidcraft_engine::Session, id: &str, params: Value) -> Result<Value, String> {
         let mut h = crate::scenario::Harness::new();
         let mut bg = super::BackgroundContext {
-            preferences: &h.app.preferences,
+            preferences: &mut h.app.preferences,
+            library_places: &mut h.app.library_places,
             policy: &h.app.policy,
             keymap: &h.app.keymap,
             viewport_dark: false,
@@ -3396,6 +3397,7 @@ pub(crate) mod tests {
             saved_events: Vec::new(),
             saved_recent_paths: Vec::new(),
             revoked_plugins: Vec::new(),
+            starred_look: false,
             read_answers: None,
         };
         let (mut cam, mut big, mut sketch_views) = (h.app.cam, false, crate::SketchLastViews::default());
