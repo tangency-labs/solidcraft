@@ -2461,6 +2461,38 @@ mod native {
         assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
     }
 
+    /// A run that turns Compare Bodies' map off turns off the one shown, and leaves another analysis
+    /// on. One that only compares the bodies leaves the map as it is.
+    #[test]
+    fn a_plugin_clears_the_map_of_two_bodies_only_when_it_says_so() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["inspect.compare"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Forward the entry's JSON argument to inspect.compare and return the command's reply.
+        let source = component_template()
+            .replace("solid.box", "inspect.compare")
+            .replace("      call $box\n      call $box\n", "      i32.const 512 i32.const 15 local.get 2 local.get 3 i32.const 0 call $run\n");
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":20,"width":30,"height":4,"body_name":"A"})).unwrap();
+        s.execute("solid.move", &json!({"bodies":["A"],"translate":[0,0,0],"copy":true})).unwrap();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let plugin = |s: &mut Session, params: Value| {
+            s.execute("plugin.run", &json!({"path":f.path(),"approval":approval,"entry":"make","params":params})).unwrap();
+        };
+        s.execute("inspect.compare", &json!({"a":"A","b":"A (2)","map":{"only":true}})).unwrap();
+        plugin(&mut s, json!({"a":"A","b":"A (2)"}));
+        assert!(s.distances_asked().is_some(), "the run did not touch the map");
+        plugin(&mut s, json!({"clear":true}));
+        assert!(s.analysis.is_none() && s.distances_asked().is_none(), "{:?}", s.analysis);
+        s.execute("inspect.zebra", &json!({})).unwrap();
+        let zebra = s.analysis;
+        plugin(&mut s, json!({"clear":true}));
+        assert!(zebra.is_some() && s.analysis == zebra, "another analysis stays on");
+    }
+
     /// The same for a run that also changes the design, which is accepted on another path.
     #[test]
     fn plugin_surface_analysis_stays_on_after_a_run_that_adds_a_body() {

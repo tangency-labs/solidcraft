@@ -85,6 +85,18 @@ impl DocSlot {
     pub(crate) fn clear_forms(&mut self) {
         self.forms = None;
     }
+
+    /// The view it shows when its tab is shown, by id.
+    pub(crate) fn active_view(&self) -> u64 {
+        self.views.active().id
+    }
+
+    /// Show what an agent's request answered on a copy turned on, in the view it was asked in.
+    pub(crate) fn show_answered(&mut self, shows: &crate::control_job::Shows) {
+        if self.session.uid == shows.design {
+            change_inspected(&mut self.session, &self.views, &mut self.inspect, shows.view, |session| shows.show(session));
+        }
+    }
 }
 
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
@@ -1162,6 +1174,30 @@ pub(crate) fn change_views<T>(app: &mut SolveApp, change: impl FnOnce(&mut ViewS
 /// The section and analyses each view of a design shows, by view id: a view that was never left
 /// has none and shows what the design shows now.
 pub(crate) type ViewInspect = std::collections::HashMap<u64, solidcraft_engine::InspectState>;
+
+/// Change what the view `id` of a design shows, whichever of `views` is shown now, in whichever of
+/// its windows; a view closed meanwhile shows nothing.
+fn change_inspected(session: &mut Session, views: &ViewSet, kept: &mut ViewInspect, id: u64, change: impl FnOnce(&mut Session)) {
+    if views.active().id == id {
+        return change(session);
+    }
+    let Some(state) = views.window_of(id).and_then(|_| kept.get(&id)).cloned() else { return };
+    let shown = session.inspect();
+    session.set_inspect(state);
+    change(session);
+    kept.insert(id, session.inspect());
+    session.set_inspect(shown);
+}
+
+/// Show what an agent's request answered on a copy turned on, in the view of the design it was
+/// asked in, whichever tab that is in now.
+pub(crate) fn show_answered(app: &mut SolveApp, shows: &crate::control_job::Shows) {
+    if app.session.uid == shows.design {
+        change_inspected(&mut app.session, &app.docs.views, &mut app.docs.inspect, shows.view, |session| shows.show(session));
+    } else if let Some(slot) = app.docs.background_slot_mut(shows.design) {
+        slot.show_answered(shows);
+    }
+}
 
 /// Runtime navigation state belongs to the view, including a gesture or animation in progress.
 type ViewNavigation = std::collections::HashMap<u64, ViewLook>;

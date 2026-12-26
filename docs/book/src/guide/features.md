@@ -849,6 +849,74 @@ across). Large bodies are sampled more coarsely, at about `max_points` (eight mi
 each; `sampling.spacing_mm` says what was used, and a larger `max_points` (up to 50 million)
 samples them finer, at the cost of time.
 
+The same part often lies somewhere else, such as a supplier's STEP file with its own origin. `align`
+lines the second body up with the first for the comparison: three points on each, the first of
+`points_b` belonging to the first of `points_a` and so on, in world coordinates and in mm.
+
+```json
+{"command": "inspect.compare", "params": {"a": "Plate", "b": "Plate (STEP)", "align": {
+  "points_a": [[0, 0, 0], [40, 0, 0], [0, 20, 0]],
+  "points_b": [[100, 0, 0], [140, 0, 0], [100, 20, 0]]}}}
+```
+
+The first point goes onto the first, the second onto the line through the first two, and the third
+into their plane, so pick points that are easy to hit and far apart: corners or hole centres. The
+comparison runs on a copy of `b`. Both bodies, their joints and the undo steps stay as they are.
+Everything the reply says of `b`, the differences and the regions then hold for the copy where it
+lies on `a`, and `alignment` says how it was moved: `translation` (how far its first point moved),
+`angle_deg` (the turn about that point) and `point_error_mm` (how far the second or the third point
+still is from its own). Points that do not match within `tolerance` make a warning. Three points on
+one line, or two that are the same, are refused. The copy is only turned and moved, never mirrored,
+so a left-hand part against its right-hand one shows the differences. Mesh bodies are lined up the
+same way. Without `align` the bodies are compared as placed; `map` needs them so and does not take
+`align`.
+
+To see how far one surface lies from the other, select the two bodies and start **Inspect → Check →
+Compare Bodies**. The first body is coloured by its distance to the second: plus on the side the
+second body's normals point to (outside a solid), minus on the other. A ring with a label marks the
+largest distance on each side, and the second body is left out of the view while the first is drawn,
+as it would cover the colours. Esc stops the measuring until the bodies are compared again. Click
+the analysis at the bottom of the view for the colour key and to type the range the colours run
+between; by default it reaches as far as the largest distance, the same both ways. **Limit** leaves
+out what is further away than the length typed under **Within**. What has nothing of the second body
+opposite it, past that length or past the edge of a surface body, is hatched grey and counts neither
+in the largest distance nor in the mean. The colours change nothing in the design and are no undo
+step; the × of the analysis turns them off.
+
+A command gets the same with `map`:
+
+```json
+{"command": "inspect.compare", "params": {"a": "Rebuilt", "b": "Original", "map": {"range_mm": [-0.1, 0.1]}}}
+```
+
+`map` takes `true` or `range_mm`, `within_mm` (the limit) and `only` (`true`: the map without the
+regions). Its reply gives the range, the largest distance on each side with the point of `a` it is
+at (`at`), the face of `a` that point is on (`face`) and the nearest point of `b` (`closest`), the
+mean with its sign by area, the area compared and what was not compared (`not_compared`: its area
+and the faces it is on). The distances are measured from points of `a`'s exact faces to `b`'s exact
+faces, about `spacing` apart and at most about 20 000 of them; the triangles the view draws carry
+colours alone. A mesh body has no exact faces, so `map` refuses it. `clear` turns the colours off.
+An agent's comparison shows in the window once it has succeeded, unless another analysis was chosen
+there meanwhile.
+
+Two curves compare the same way: select two edges, or curves of a sketch or 3D sketch, in any mix,
+and start **Compare Bodies**. The first is coloured along its length by its distance to the second,
+and a label at the largest distance gives that and the mean. A curve in space has no side, so the
+distances have no sign and the colours run from zero to the largest. What lies past an end of the
+second curve, or further away than the limit, is not compared: it is drawn in the plain body colour
+and counts in neither number. For a command, `a` and `b` name the curves:
+
+```json
+{"command": "inspect.compare", "params": {"a": {"edge": [20, 0, 10.3], "body": "Rebuilt"}, "b": {"sketch": "Outline", "curve": "w1"}, "map": true}}
+```
+
+`edge` is a point on or near the edge; without `body` the nearest edge of any body is taken. The
+reply has `curves`: the largest distance with its point (`at`) and the nearest point of the other
+curve (`closest`), the mean by length, the length compared and the length that is not. Without `map`
+it gives the numbers alone and leaves the view as it is. The distances are measured between the
+exact curves, about `spacing` apart. An edge or sketch curve without an exact form, such as one
+traced where two free-form faces meet, is refused.
+
 When editing an Extrude in the UI, the Browser's bodies, sketches, construction objects and
 feature rows follow the history marker before that feature. Later objects return when editing
 ends. Rolling back manually keeps feature rows listed, so they remain available to edit.

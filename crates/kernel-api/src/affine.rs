@@ -4,6 +4,7 @@
 //! and the planar angle and curve helpers placement reads. Every value is plain numbers or the
 //! record's (`solidcore_record`), so the application holds no kernel type.
 
+pub use cad_geom::affine::{NoTriangle, PointsOnto, PointsRefused};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::Backend;

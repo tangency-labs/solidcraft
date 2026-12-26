@@ -8,21 +8,25 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use super::check::whole;
+use super::compare_curves::CompareItem;
+use super::compare_map::{CompareMap, DistanceMap};
+use super::types::Point3;
 
 /// Compare two bodies laid over each other, in world placement: measure both, sample each
 /// surface's distance to the other, and find, measure and (with `color`) colour the places where
 /// only one of them has material. It works from the two surfaces, without a boolean of the
-/// bodies, so near-identical bodies compare too.
+/// bodies, so near-identical bodies compare too. Two edges or sketch curves in their place: the
+/// distance from the first to the second along its length, the largest and the mean, in `curves`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CompareParams {
-    /// The first body, by name. Give both `a` and `b`, or neither: then the two selected bodies,
-    /// or the design's only two.
-    #[serde(default, deserialize_with = "body_name")]
-    pub a: Option<String>,
-    /// The second body, by name.
-    #[serde(default, deserialize_with = "body_name")]
-    pub b: Option<String>,
+    /// The first body, by name, or curve. Give both `a` and `b`, or neither: then the two selected
+    /// bodies, with `map` the two selected edges or sketch curves, or the design's only two bodies.
+    #[serde(default)]
+    pub a: Option<CompareItem>,
+    /// The second body or curve.
+    #[serde(default)]
+    pub b: Option<CompareItem>,
     /// Surfaces closer than this agree, in mm: 0.001 to 10 (default 0.01).
     #[serde(default, deserialize_with = "tolerance")]
     #[schemars(schema_with = "tolerance_schema")]
@@ -41,6 +45,8 @@ pub struct CompareParams {
     #[schemars(schema_with = "max_regions_schema")]
     pub max_regions: Option<f64>,
     #[serde(default)]
+    pub align: Option<CompareAlign>,
+    #[serde(default)]
     pub color: Option<CompareColor>,
     /// Measure each region's volume, centre and box exactly, on the cuts a − b and b − a (default
     /// true). false skips the cuts: the regions and deviations, found from the surfaces, are given
@@ -48,6 +54,23 @@ pub struct CompareParams {
     /// budget, for bodies whose surfaces lie almost on each other.
     #[serde(default, deserialize_with = "measure_regions")]
     pub measure_regions: Option<bool>,
+    #[serde(default)]
+    pub map: Option<CompareMap>,
+    /// true turns the colours of `map` off and compares nothing (default false).
+    #[serde(default, deserialize_with = "clear")]
+    pub clear: Option<bool>,
+}
+
+/// The handler's message for a `clear` that is not a boolean.
+pub(crate) const CLEAR_MESSAGE: &str = "`clear` must be true or false";
+
+/// `clear`, as [`measure_regions`] reads its own.
+fn clear<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole(CLEAR_MESSAGE))),
+    }
 }
 
 /// The handler's message for a `measure_regions` that is not a boolean.
@@ -59,15 +82,6 @@ fn measure_regions<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::E
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(b)),
         _ => Err(D::Error::custom(whole(MEASURE_REGIONS_MESSAGE))),
-    }
-}
-
-/// A body name, with the handler's message for anything else; `null` is none.
-fn body_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    match Value::deserialize(d)? {
-        Value::Null => Ok(None),
-        Value::String(s) => Ok(Some(s)),
-        _ => Err(D::Error::custom("must be a body name")),
     }
 }
 
@@ -95,6 +109,80 @@ ranged!(tolerance, tolerance_schema, 0.001, 10.0);
 ranged!(spacing, spacing_schema, 0.01, 1000.0);
 ranged!(max_points, max_points_schema, 1e4, 5e7);
 ranged!(max_regions, max_regions_schema, 1.0, 1000.0);
+
+const ALIGN_SHAPE: &str = "`align` must be {points_a, points_b}: three points on each body, [x, y, z] in mm";
+const ALIGN_AUTO: &str = "`align: \"auto\"` is not available yet: give {points_a, points_b}, three points on each body";
+
+/// Three points on each body, in world coordinates in mm, the first of one belonging to the first of the
+/// other and so on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlignPoints {
+    pub points_a: [[f64; 3]; 3],
+    pub points_b: [[f64; 3]; 3],
+}
+
+impl AlignPoints {
+    /// The points in an `align` parameter: `None` where it asks for no alignment. The error is the
+    /// message for the parameter.
+    pub(crate) fn read(v: Option<&Value>) -> Result<Option<AlignPoints>, String> {
+        let o = match v {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(s)) if s == "auto" => return Err(ALIGN_AUTO.into()),
+            Some(Value::Object(o)) if o.keys().all(|k| k == "points_a" || k == "points_b") => o,
+            Some(_) => return Err(ALIGN_SHAPE.into()),
+        };
+        let points = |key: &str| {
+            let given = o.get(key).and_then(Value::as_array).map(Vec::as_slice);
+            let Some([p, q, r]) = given else {
+                let count = given.map(|g| format!(" (got {})", g.len())).unwrap_or_default();
+                return Err(format!("`align.{key}` must be three points [x, y, z] in mm{count}"));
+            };
+            let point = |v: &Value| {
+                crate::params::vec3(v)
+                    .map(<[f64; 3]>::from)
+                    .ok_or_else(|| format!("`align.{key}`: each point must be [x, y, z] of numbers in mm, each below 1e9 in size"))
+            };
+            Ok([point(p)?, point(q)?, point(r)?])
+        };
+        Ok(Some(AlignPoints { points_a: points("points_a")?, points_b: points("points_b")? }))
+    }
+}
+
+/// `inspect.compare`'s `align`: the points of the two bodies that belong together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompareAlign(pub Option<AlignPoints>);
+
+impl<'de> Deserialize<'de> for CompareAlign {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        AlignPoints::read(Some(&v)).map(CompareAlign).map_err(|message| D::Error::custom(whole(message)))
+    }
+}
+
+impl JsonSchema for CompareAlign {
+    fn schema_name() -> Cow<'static, str> {
+        "CompareAlign".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut points = |of: &str| {
+            json_schema!({
+                "description": format!("Three points on {of}, not on one line, in world coordinates in mm."),
+                "type": "array", "items": generator.subschema_for::<Point3>(), "minItems": 3, "maxItems": 3
+            })
+        };
+        let (points_a, points_b) = (points("`a`"), points("`b`"));
+        json_schema!({
+            "description": "Compare a copy of `b` lined up with `a`: the same part somewhere else, turned or not. The three points `points_b` go onto `points_a` in their order: the first onto the first, the second onto the line through the first two, the third into their plane. Neither body moves and there is no undo step. The copy is only turned and moved, never mirrored. Everything the reply says of `b` is then of the lined-up copy, and `alignment` says how it was moved. Not together with `map`. Default: the bodies as they are placed.",
+            "type": "object",
+            "properties": {"points_a": points_a, "points_b": points_b},
+            "required": ["points_a", "points_b"],
+            "additionalProperties": false
+        })
+    }
+}
 
 /// Colour the faces that hold a region: `true` for red where only `a` has material and green
 /// where only `b` has, or `{only_in_a?, only_in_b?}` to choose either colour (`"#rrggbb"` or
@@ -155,7 +243,7 @@ impl JsonSchema for CompareColor {
 pub struct Comparison {
     /// `a`'s measures, as `inspect.measure` gives a body's.
     pub a: Map<String, Value>,
-    /// `b`'s measures, as `inspect.measure` gives a body's.
+    /// `b`'s measures, as `inspect.measure` gives a body's; with `align`, of the copy lined up.
     pub b: Map<String, Value>,
     /// `b` less `a`.
     pub difference: Difference,
@@ -167,6 +255,9 @@ pub struct Comparison {
     pub identical: bool,
     /// The comparison in a sentence.
     pub verdict: String,
+    /// With `align`: how the copy of `b` that was compared was moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<Alignment>,
     /// The regions where only one body has material, largest first.
     pub regions: Vec<Region>,
     /// The regions with material only in `a`, and their volume together.
@@ -177,16 +268,41 @@ pub struct Comparison {
     pub unlisted_regions: usize,
     /// What makes the comparison less certain: a body with faces that don't mesh (the comparison
     /// reads its surface without them), a cut that couldn't be made or was stopped (after 30 s or
-    /// at its work budget), a body that encloses no volume.
+    /// at its work budget), a body that encloses no volume, points of `align` that do not match.
     pub warnings: Vec<String>,
     /// How the surfaces were sampled.
     pub sampling: Sampling,
     /// With `color`: how many faces were coloured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub colored_faces: Option<usize>,
+    /// With `map`: the distance from `a`'s surface to `b`, as the view colours it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map: Option<DistanceMap>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// How `b`'s copy was moved onto `a`: turned about its first point, then moved. `b` itself stays
+/// where it is.
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+pub struct Alignment {
+    pub method: AlignMethod,
+    /// How far its first point moved (mm).
+    pub translation: [f64; 3],
+    /// How far it was turned, 0 to 180.
+    pub angle_deg: f64,
+    /// How far the second or the third point still is from the one it belongs to, whichever is
+    /// further (mm): 0 when the points are as far apart on both bodies.
+    pub point_error_mm: f64,
+}
+
+/// How an alignment was found.
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignMethod {
+    /// From three points on each body.
+    ThreePoints,
 }
 
 /// `b` less `a`; `null` where either has no such measure.

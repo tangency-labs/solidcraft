@@ -14,28 +14,33 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
+use super::compare_align::LineUp;
 use crate::params::bad;
 use crate::schema::compare::{
     Bounds, CompareParams, CompareSide, Comparison, Deviation, Deviations, Difference, MEASURE_REGIONS_MESSAGE, MeasuredBy, Region, Resolution,
     Sampling, SideTotal,
 };
+use crate::schema::compare_map::CompareReply;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Sel, Session};
 
 const CONTRACT: TypedContract<CompareParams> = TypedContract::new();
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Compare Bodies", crate::checked!("inspect.compare", compare_bodies))
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Compare Bodies", crate::checked!("inspect.compare", compare_command))
     .icon("compare")
     .contract(&CONTRACT)
-    .output(output_schema_for::<Comparison>)
+    .output(output_schema_for::<CompareReply>)
     .params(
-    "a, b: body names (default: the two selected bodies, or the design's only two), in world placement; tolerance?: mm (0.001 to 10, default 0.01): \
+    "a, b: body names (default: the two selected bodies, or the design's only two), in world placement, or two curves (below); tolerance?: mm (0.001 to 10, default 0.01): \
      surfaces closer than this agree; spacing?: mm (0.01 to 1000, default 0.5): the largest piece of a face sampled as one point, coarser for a body that \
      would need more than max_points? (10 000 to 50 million, default 8 million) samples; max_regions? (1 to 1000, default 50): the most regions listed \
      and measured, chosen by the volume their surfaces suggest; the rest are counted in unlisted_regions; color?: true | {only_in_a?, only_in_b?: \"#rrggbb\"} \
      (colours the faces that hold a region, red where only a has material and green where only b has: the faces mostly beyond the tolerance, else the \
      one with the largest share; an undo step); measure_regions?: (default true) false skips the exact cuts a − b and b − a, so the regions' \
-     volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
+     volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget); \
+     align?: {points_a, points_b}, three points [x, y, z] (mm, world) on each body, not on one line: compares a copy of b with points_b moved onto points_a (the first onto the \
+     first, the second onto the line through the first two, the third into their plane), for the same part somewhere else; no body moves, there is no undo step, the \
+     copy is never mirrored, and not together with map (default: as placed) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
      tolerance_mm: the tolerance used; deviation: a_to_b, b_to_a (max_mm, mean_mm, at, area_beyond_mm2, area_mm2 sampled, points: how many samples), max_mm: \
      the larger maximum; regions, largest first: index (from 1), side (only_in_a | only_in_b), material_of (the body that has the material), volume_mm3, \
      center and bbox (measured_by: \"boolean\": exact, the pieces of a − b or \
@@ -45,8 +50,17 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      unlisted_regions: the regions past max_regions, counted but not measured; identical: true only with no region listed or unlisted; verdict, which \
      adds \"(and N more, not measured)\" for unlisted regions; warnings (a body whose surface does not enclose what it measures, lines left out, a cut \
      that could not be made or was stopped); sampling: spacing_mm, chord_mm (a quarter of the tolerance), triangles_a, triangles_b; colored_faces, with \
-     color: how many faces were coloured. The regions are found from the two \
-     surfaces, so near-identical bodies compare too",
+     color: how many faces were coloured; alignment, with align: method (three_points), translation (mm, how far b's first point moved), angle_deg (the turn about \
+     it), point_error_mm (how far the second or third point still is from its own); b, difference and the places are then of the lined-up copy. The regions are found from the two \
+     surfaces, so near-identical bodies compare too. map?: true | {range_mm?: [low, high], within_mm?, only?} colours a in the view by its distance to b, \
+     measured from points of a's exact faces, plus on the side b's normals point to (view only, no undo step; the view leaves b out meanwhile): range_mm: \
+     where the colours end (default: the largest distance, both ways); within_mm: further than this counts as nothing opposite; only: true skips the regions \
+     and replies map alone → map: range_mm, measuring (the desktop app is still at it: call again), measured: largest_positive and largest_negative \
+     (distance_mm, at, closest, face), mean_mm (signed, by area), compared_area_mm2, not_compared (area_mm2, faces: grey, past a free edge of b or beyond \
+     within_mm), points, spacing_mm; clear?: true turns the colours off and replies map: null. Two curves: a, b: {edge: [x, y, z], body?} | {sketch, curve} (with map, default: the two \
+     selected edges or sketch curves) measures along a how far it lies from b, on the exact curves and without a sign (a curve in space has no side) → \
+     curves: a, b, measured: largest (distance_mm, at, closest), mean_mm (by length), compared_length_mm, not_compared_length_mm (past an end of b by more \
+     than tolerance, or beyond within_mm), points, spacing_mm; map colours a along its length",
 )];
 
 /// Default colours: red for material only `a` has, green for material only `b` has.
@@ -61,7 +75,7 @@ fn side_of(s: Side) -> CompareSide {
 }
 
 /// A number parameter in `range`, `default` when absent.
-fn number(cmd: &str, p: &Value, key: &str, default: f64, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
+pub(super) fn number(cmd: &str, p: &Value, key: &str, default: f64, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
@@ -72,7 +86,7 @@ fn number(cmd: &str, p: &Value, key: &str, default: f64, range: std::ops::RangeI
 }
 
 /// The two bodies: `a` and `b`, else the two selected bodies, else the design's only two.
-fn pair(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, cmd: &str) -> Result<(String, String)> {
+pub(super) fn pair(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, cmd: &str) -> Result<(String, String)> {
     let given = |k: &str| -> Result<Option<String>> {
         match p.get(k) {
             None | Some(Value::Null) => Ok(None),
@@ -88,7 +102,7 @@ fn pair(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, cmd: &str) -> R
             let all: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
             match (selected.as_slice(), all.as_slice()) {
                 ([a, b], _) | (_, [a, b]) => (a.clone(), b.clone()),
-                _ => return Err(bad(cmd, "give `a` and `b` (or select two bodies)")),
+                _ => return Err(bad(cmd, "give `a` and `b` (or select two bodies, or with `map` two edges or sketch curves)")),
             }
         }
         _ => return Err(bad(cmd, "give both `a` and `b`")),
@@ -534,7 +548,15 @@ fn deviation(d: &compare::Deviation) -> Deviation {
     Deviation { max_mm: d.max, mean_mm: d.mean, at: d.at.into(), area_beyond_mm2: d.beyond_area, area_mm2: d.area, points: d.points }
 }
 
-fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+fn compare_command(s: &mut Session, p: &Value) -> Result<Value> {
+    let line_up = super::compare_align::asked(p)?;
+    if let Some(reply) = super::compare_map::alone(s, p)? {
+        return Ok(reply);
+    }
+    compare_bodies(s, p, line_up)
+}
+
+fn compare_bodies(s: &mut Session, p: &Value, line_up: Option<LineUp>) -> Result<Value> {
     let cmd = "inspect.compare";
     let tolerance = number(cmd, p, "tolerance", 0.01, 0.001..=10.0)?;
     let spacing = number(cmd, p, "spacing", 0.5, 0.01..=1000.0)?;
@@ -549,6 +571,9 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let (na, nb) = pair(s, &st, p, cmd)?;
     let (Some(ba), Some(bb)) = (st.body(&na), st.body(&nb)) else { return Err(bad(cmd, "no such body")) };
+    super::compare_map::check(p, [(&na, ba), (&nb, bb)])?;
+    let copy = line_up.as_ref().map(|l| l.copy(bb)).transpose()?;
+    let bb = copy.as_ref().unwrap_or(bb);
     // Meshed within a quarter of the tolerance (the kernel goes no finer than a millionth of a
     // body's size), so two meshes of one surface agree well within it.
     if caller_cancelled() {
@@ -684,6 +709,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     if measure_regions {
         warnings.extend(exact_notes);
     }
+    warnings.extend(line_up.as_ref().and_then(|l| l.warning(tolerance)));
     let format_side_vol = |v: Option<f64>, sampled: bool| match (v, sampled) {
         (Some(v), true) => format!("{v:.3} mm³ (sampled)"),
         (Some(v), false) => format!("{v:.3} mm³"),
@@ -701,6 +727,9 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             format_side_vol(vb, sampled_b),
         )
     };
+    if line_up.is_some() {
+        verdict += &format!(", `{nb}` lined up with `{na}` by three points");
+    }
     if !warnings.is_empty() {
         verdict += &format!(" ({} warning{})", warnings.len(), if warnings.len() == 1 { "" } else { "s" });
     }
@@ -708,6 +737,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         Some(colors) => Some(color_regions(s, &c, [&na, &nb], colors)?),
         None => None,
     };
+    let map = super::compare_map::show(s, p, &na, &nb)?;
     let out = Comparison {
         difference: difference(&measure_a, &measure_b),
         a: measure_a.as_object().cloned().unwrap_or_default(),
@@ -716,6 +746,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         deviation: Deviations { a_to_b: deviation(&c.a_to_b), b_to_a: deviation(&c.b_to_a), max_mm: worst },
         identical,
         verdict,
+        alignment: line_up.map(|l| l.alignment),
         regions,
         only_in_a: SideTotal { regions: ca, volume_mm3: va },
         only_in_b: SideTotal { regions: cb, volume_mm3: vb },
@@ -723,6 +754,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         warnings,
         sampling: Sampling { spacing_mm: c.spacing, chord_mm: chord, triangles_a: mesh_a.triangles.len(), triangles_b: mesh_b.triangles.len() },
         colored_faces,
+        map,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))

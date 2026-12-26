@@ -253,13 +253,7 @@ impl CombBodyPick {
 
     fn placed_body<'a>(&self, world: &'a ModelState, names: Option<&PlacedNames>) -> Option<&'a ModelBody> {
         let name = match names {
-            Some(names) => names.get(&(self.body.clone(), self.path.clone())).or_else(|| {
-                // A placement put into another component, or taken out of one, has a path that ends
-                // in the old one, or the old one in it. Another copy's path does neither.
-                let regrouped = |path: &Vec<u64>| path.ends_with(&self.path) || self.path.ends_with(path);
-                let mut moved = names.iter().filter(|((body, path), _)| *body == self.body && regrouped(path));
-                moved.next().filter(|_| moved.next().is_none()).map(|(_, name)| name)
-            })?,
+            Some(names) => crate::occurrences::name_in_placement(names, &self.body, &self.path)?,
             None if self.path.is_empty() => &self.body,
             None => return None,
         };

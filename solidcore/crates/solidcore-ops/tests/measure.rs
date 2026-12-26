@@ -3062,3 +3062,150 @@ fn normals_past_an_angle_on_a_holed_block() {
         .normals_past(&order, &faces, [0.0, 0.0, 1.0], 4.0)
         .is_err());
 }
+
+/// The rectangle from (0, 0) to (`x`, `y`) at height 0 as a sheet, its face's normal turned to +z.
+fn level_sheet(x: f64, y: f64) -> (Body, Order) {
+    let (a, b, c, d) = ([0.0; 3], [x, 0.0, 0.0], [x, y, 0.0], [0.0, y, 0.0]);
+    let sides =
+        [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| SweepCurve::Line { start, end });
+    let sheet = planar_faces(&sides).unwrap();
+    let order = sheet.own_order();
+    (sheet, order)
+}
+
+/// #40207: a point's distance to an open sheet has the side of the sheet's normal, and a point
+/// past the sheet's free edge lies beside it. Over the 40 x 30 sheet, 0.3 up and 0.3 down the
+/// distances differ in their sign alone. Past x = 40, a point 0.005 to the side is still measured
+/// square to the sheet (0.3, not the 0.30004 to the edge) with 0.01 allowed, and one 3 to the side
+/// and 4 up, 5 from the edge, is beside the sheet; past a corner, too.
+#[test]
+fn side_distances_tell_the_side_of_a_sheet_and_where_it_ends() {
+    all_fixes();
+    let (sheet, order) = level_sheet(40.0, 30.0);
+    let up = sheet
+        .face_normal_at_point(&order, 0, [20.0, 15.0, 0.0])
+        .unwrap()
+        .unwrap()
+        .value[2];
+    assert!((up.abs() - 1.0).abs() < 1e-12, "{up}");
+    let at = [
+        [20.0, 15.0, 0.3],
+        [20.0, 15.0, -0.3],
+        [40.005, 15.0, 0.3],
+        [43.0, 15.0, 4.0],
+        [43.0, 34.0, 0.3],
+        [40.0, 30.0, 0.3],
+    ];
+    let got: Vec<_> = sheet
+        .side_distances(&order, &at, 0.01)
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    for (i, want) in [(0, 0.3), (1, -0.3), (2, 0.3), (5, 0.3)] {
+        let d = got[i];
+        assert!(near(d.signed, up * want, 1e-9) && !d.beside, "{i}: {d:?}");
+        assert_eq!(d.face, 0);
+    }
+    assert!(close(got[0].foot, [20.0, 15.0, 0.0]), "{:?}", got[0]);
+    for i in [3, 4] {
+        assert!(got[i].beside, "{i}: {:?}", got[i]);
+    }
+    assert!(close(got[3].foot, [40.0, 15.0, 0.0]), "{:?}", got[3]);
+    // With 3.5 allowed to the side, the one 3 past the edge is measured, 4 over the sheet's plane.
+    let wide = sheet.side_distances(&order, &at[3..5], 3.5).unwrap();
+    let (first, second) = (wide[0].unwrap(), wide[1].unwrap());
+    assert!(
+        near(first.signed, up * 4.0, 1e-9) && !first.beside,
+        "{first:?}"
+    );
+    assert!(second.beside, "5 past the corner: {second:?}");
+    assert!(sheet.side_distances(&order, &at, -1.0).is_err());
+    assert!(sheet
+        .side_distances(&order, &[[f64::NAN, 0.0, 0.0]], 0.0)
+        .is_err());
+}
+
+/// Out of a block the distance is positive and in it negative, over its faces, past an edge
+/// (3 and 4 to the sides: 5) and past a corner (1, 2 and 2: 3), where it is the distance to the
+/// foot; nothing is ever beside a closed body.
+#[test]
+fn side_distances_of_a_block_are_positive_outside_it() {
+    all_fixes();
+    let block = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let order = block.own_order();
+    for (p, want) in [
+        ([5.0, 10.0, 33.0], 3.0),
+        ([5.0, 10.0, 28.0], -2.0),
+        ([13.0, 24.0, 15.0], 5.0),
+        ([11.0, 22.0, 32.0], 3.0),
+        ([-1.0, 10.0, 15.0], 1.0),
+        ([5.0, 20.0, 15.0], 0.0),
+    ] {
+        let d = block.side_distances(&order, &[p], 0.0).unwrap()[0].unwrap();
+        assert!(near(d.signed, want, 1e-9) && !d.beside, "{p:?}: {d:?}");
+    }
+}
+
+/// The side past a cylinder's rim and over its wall: the wall of the ⌀20 cylinder reads 0.1 at
+/// radius 10.1 all round, across its seam as elsewhere, and -0.1 at radius 9.9.
+#[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
+fn side_distances_round_a_cylinder_cross_its_seam() {
+    all_fixes();
+    let c = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let order = c.own_order();
+    for r in [10.1, 9.9] {
+        let points: Vec<[f64; 3]> = (0..24)
+            .map(|i| {
+                let a = f64::from(i) * PI / 12.0;
+                [r * a.cos(), r * a.sin(), 10.0]
+            })
+            .collect();
+        for (p, d) in points
+            .iter()
+            .zip(c.side_distances(&order, &points, 0.0).unwrap())
+        {
+            let d = d.unwrap();
+            assert!(near(d.signed, r - 10.0, 1e-8) && !d.beside, "{p:?}: {d:?}");
+        }
+    }
+}
+
+/// Two chains of record curves (#40207): a line of 40 in two pieces against a line 0.3 off that
+/// stops at 30, measured to 0.01 past its end; the mean and the largest are of what is compared.
+/// The pieces go in as they are, whatever their order, and a bad one is an argument error.
+#[test]
+fn curves_apart_measure_one_chain_against_another() {
+    use solidcore_ops::curves_apart::{curves_apart, ApartAsked};
+    let line = |start, end| (Curve::Line { start, end }, [0.0, 1.0]);
+    let a = [
+        line([20.0, 0.0, 0.0], [40.0, 0.0, 0.0]),
+        line([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]),
+    ];
+    let b = [line([0.0, 0.0, 0.3], [30.0, 0.0, 0.3])];
+    let asked = ApartAsked {
+        spacing: 0.5,
+        past: 0.01,
+        within: None,
+    };
+    let g = curves_apart(&a, &b, asked).unwrap();
+    let largest = g.stations[g.largest.unwrap()];
+    assert!(near(largest.distance, 0.3, 1e-12) && near(largest.foot.z, 0.3, 1e-12));
+    assert!(near(g.mean.unwrap(), 0.3, 1e-12));
+    assert!(near(g.length, 40.0, 1e-9) && near(g.compared, 30.01, 1e-6));
+    let refused = |a: &[(Curve, [f64; 2])], b: &[(Curve, [f64; 2])], asked| {
+        assert!(matches!(curves_apart(a, b, asked), Err(Error::Argument)));
+    };
+    refused(&[line([f64::NAN; 3], [0.0; 3])], &b, asked);
+    refused(&a, &[], asked);
+    refused(&a, &[(b[0].0.clone(), [1.0, 0.0])], asked);
+    refused(
+        &a,
+        &b,
+        ApartAsked {
+            spacing: 0.0,
+            ..asked
+        },
+    );
+}

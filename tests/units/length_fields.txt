@@ -591,6 +591,10 @@ frame.trim .gap LengthExpr
 inspect.classify_points .face<FaceRef> Point3
 inspect.classify_points .face<FaceRef>.point Point3
 inspect.classify_points .points[] Point3
+inspect.compare .a<CompareItem>.edge Point3
+inspect.compare .align.points_a[] Point3
+inspect.compare .align.points_b[] Point3
+inspect.compare .b<CompareItem>.edge Point3
 inspect.continuity .edges[]<EdgePick> Point3
 inspect.control_net .faces[] Point3
 inspect.control_net_check .face Point3

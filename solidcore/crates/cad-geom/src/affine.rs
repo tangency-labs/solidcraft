@@ -1192,6 +1192,102 @@ pub fn match_frames(
     then(&about(p, a, b, c), &translation(travel)?)
 }
 
+/// Three points place a body only when they span a triangle: one whose height over its longest side
+/// is at most this share of that side is a line. A point typed to a thousandth of a millimetre
+/// leaves a line of 10 mm by no more.
+pub const TRIANGLE_LEAN: f64 = 1.0e-4;
+
+/// Why three points place nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoTriangle {
+    /// A number, or a distance between two of the points, is not finite.
+    NotFinite,
+    /// Two of them are the same point.
+    SamePoint,
+    /// They lie on one line ([`TRIANGLE_LEAN`]).
+    OnOneLine,
+}
+
+/// Which three points [`points_onto`] refuses, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointsRefused {
+    /// The points moved.
+    From(NoTriangle),
+    /// The points they are moved onto.
+    Onto(NoTriangle),
+}
+
+/// How [`points_onto`] moves three points onto three others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointsOnto {
+    /// The motion: a turn and a move, never a reflection.
+    pub motion: Matrix,
+    /// How far the first point moves. The motion is the turn about that point, then this move.
+    pub shift: [f64; 3],
+    /// How far the second or the third point still is from the one it is moved onto, whichever is
+    /// further: 0, but for rounding, where the two triangles are congruent.
+    pub error: f64,
+}
+
+/// The frame of three points: its origin on the first, x towards the second and the third in the
+/// half of the xy-plane where y is positive.
+fn triangle_frame([p, q, r]: [[f64; 3]; 3]) -> Result<Matrix, NoTriangle> {
+    let sides = [vector::sub(q, p), vector::sub(r, p), vector::sub(r, q)];
+    if !sides.iter().all(|&side| finite3(side)) {
+        return Err(NoTriangle::NotFinite);
+    }
+    let mut units = [([0.0; 3], 0.0); 3];
+    for (unit, side) in units.iter_mut().zip(sides) {
+        let (length, along) = vector::length_and_unit(side)
+            .filter(|(length, _)| *length > crate::frame::DIRECTION_EPS)
+            .ok_or(NoTriangle::SamePoint)?;
+        *unit = (along, length);
+    }
+    let [(x, to_q), (to_third, to_r), (_, between)] = units;
+    // Twice the triangle's area over its longest side is its height there.
+    let sine = vector::length(vector::cross(x, to_third));
+    let longest = to_q.max(to_r).max(between);
+    if !longest.is_finite() {
+        return Err(NoTriangle::NotFinite);
+    }
+    if sine * (to_q / longest) * (to_r / longest) <= TRIANGLE_LEAN {
+        return Err(NoTriangle::OnOneLine);
+    }
+    let [x, y, z] = crate::frame::frame(x, to_third).ok_or(NoTriangle::OnOneLine)?;
+    let mut placed = about([0.0; 3], x, y, z);
+    placed[3] = [p[0], p[1], p[2], 1.0];
+    Ok(placed)
+}
+
+/// The rigid motion of the points `from` onto the points `onto`, each in its order: the first
+/// point goes onto the first, the second onto the line from there through the second, and the
+/// third into the half-plane that line bounds on the third's side. Three points have no handedness,
+/// so the motion takes a triangle onto its mirror image too, and what else moves along stays the
+/// hand it was.
+///
+/// # Errors
+/// [`PointsRefused`]: three points that span no triangle, or numbers that are not finite.
+pub fn points_onto(from: [[f64; 3]; 3], onto: [[f64; 3]; 3]) -> Result<PointsOnto, PointsRefused> {
+    let source = triangle_frame(from).map_err(PointsRefused::From)?;
+    let target = triangle_frame(onto).map_err(PointsRefused::Onto)?;
+    let motion = match_frames(&source, &target, true, 0.0, [true; 6])
+        .map_err(|_| PointsRefused::Onto(NoTriangle::NotFinite))?;
+    let ([p, q, r], [p_onto, q_onto, r_onto]) = (from, onto);
+    // The scaled length: squaring what is left of points as far out as 1e200 would overflow.
+    let left = |p, onto| match vector::sub(apply_point(&motion, p), onto) {
+        [0.0, 0.0, 0.0] => Ok(0.0),
+        rest => vector::length_and_unit(rest)
+            .map(|(length, _)| length)
+            .filter(|length| length.is_finite())
+            .ok_or(PointsRefused::Onto(NoTriangle::NotFinite)),
+    };
+    Ok(PointsOnto {
+        motion,
+        shift: vector::sub(p_onto, p),
+        error: left(q, q_onto)?.max(left(r, r_onto)?),
+    })
+}
+
 /// The part of the way from the rigid map `from` to the rigid map `to` that an eased move shows
 /// at `t` (0 to 1 of its time), eased out (`1 - (1 - t)^3`): the turn by the shortest arc, and
 /// `centre` (the moved bodies' middle) along a straight line. At `t >= 1`, `to` itself; before 0,
@@ -1454,5 +1550,114 @@ mod turned_about_axis_tests {
         assert!(cone_meridian([0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0], 1e-9).is_none());
         let reach = bounds_reach([0.0; 3], [0.0; 3], [3.0, 4.0, 0.0]).unwrap();
         assert!((reach - 5.0).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod points_onto_tests {
+    use super::*;
+
+    const TRIANGLE: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [0.0, 20.0, 0.0]];
+
+    fn near(a: [f64; 3], b: [f64; 3]) -> bool {
+        vector::length(vector::sub(a, b)) < 1e-12
+    }
+
+    /// Moved by -100 mm along X alone, the motion is that translation to the last bit.
+    #[test]
+    fn a_shifted_triangle_is_only_moved() {
+        let from = TRIANGLE.map(|p| vector::add(p, [100.0, 0.0, 0.0]));
+        let got = points_onto(from, TRIANGLE).unwrap();
+        assert_eq!(got.motion, translation_of([-100.0, 0.0, 0.0]));
+        assert_eq!((got.shift, got.error), ([-100.0, 0.0, 0.0], 0.0));
+    }
+
+    /// Turned 30° about Z, then 15° about X, and moved: the motion undoes all of it, off the
+    /// points' plane too.
+    #[test]
+    fn a_turned_triangle_is_turned_back() {
+        let third = std::f64::consts::FRAC_PI_6;
+        let turn = concat(
+            &rotation([3.0, -2.0, 1.0], [0.0, 0.0, 1.0], third).unwrap(),
+            &rotation([0.0; 3], [1.0, 0.0, 0.0], third / 2.0).unwrap(),
+        );
+        let placed = concat(&turn, &translation_of([-7.0, 55.0, 12.0]));
+        let got = points_onto(TRIANGLE.map(|p| apply_point(&placed, p)), TRIANGLE).unwrap();
+        assert!(got.error < 1e-13, "{}", got.error);
+        assert!(near(
+            vector::add(apply_point(&placed, TRIANGLE[0]), got.shift),
+            TRIANGLE[0]
+        ));
+        for p in [[0.0, 0.0, 5.0], [40.0, 20.0, 0.0], [-9.0, 3.0, 17.0]] {
+            let back = apply_point(&got.motion, apply_point(&placed, p));
+            assert!(near(back, p), "{p:?} -> {back:?}");
+        }
+    }
+
+    /// A triangle and its mirror image fit each other by a half turn, never a reflection: what is
+    /// above the one is below the other.
+    #[test]
+    fn a_mirrored_triangle_is_turned_over() {
+        let got = points_onto(TRIANGLE.map(|[x, y, z]| [-x, y, z]), TRIANGLE).unwrap();
+        assert_eq!(got.error, 0.0);
+        assert!((linear_determinant(&got.motion) - 1.0).abs() < 1e-15);
+        assert!(near(
+            apply_point(&got.motion, [-1.0, 2.0, 5.0]),
+            [1.0, 2.0, -5.0]
+        ));
+    }
+
+    /// Triangles that are not congruent: the first points meet, the second lies on its line 3 mm
+    /// short and the third in its plane 4 mm off, so 4 mm is what is left.
+    #[test]
+    fn triangles_that_differ_leave_an_error() {
+        let from = [[0.0, 0.0, 0.0], [37.0, 0.0, 0.0], [0.0, 16.0, 0.0]];
+        let got = points_onto(from, TRIANGLE).unwrap();
+        assert_eq!(got.motion, IDENTITY);
+        assert!((got.error - 4.0).abs() < 1e-12, "{}", got.error);
+        // The same with coordinates whose squares overflow.
+        let far = |points: [[f64; 3]; 3]| points.map(|p| vector::scaled(p, 1e200));
+        let got = points_onto(far(from), far(TRIANGLE)).unwrap();
+        assert!((got.error / 1e200 - 4.0).abs() < 1e-12, "{}", got.error);
+        assert_eq!(points_onto(far(from), far(from)).unwrap().error, 0.0);
+    }
+
+    /// Points that span no triangle say which three they are and why, whichever two of them are
+    /// close and however far away or large they are.
+    #[test]
+    fn points_without_a_triangle_are_refused() {
+        use NoTriangle::{NotFinite, OnOneLine, SamePoint};
+        for (points, why) in [
+            ([[1.0; 3]; 3], SamePoint),
+            ([[0.0; 3], [0.0; 3], [0.0, 20.0, 0.0]], SamePoint),
+            ([[0.0; 3], [40.0, 0.0, 0.0], [0.0; 3]], SamePoint),
+            ([[0.0; 3], [40.0, 0.0, 0.0], [40.0, 0.0, 0.0]], SamePoint),
+            ([[0.0; 3], [40.0, 0.0, 0.0], [20.0, 0.0, 0.0]], OnOneLine),
+            ([[0.0; 3], [10.0, 0.0, 0.0], [5.0, 0.001, 0.0]], OnOneLine),
+            ([[0.0; 3], [0.001, 0.0, 0.0], [0.0, 40.0, 0.0]], OnOneLine),
+            ([[0.0; 3], [f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]], NotFinite),
+            (
+                [[f64::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                NotFinite,
+            ),
+            (
+                [[-f64::MAX, 0.0, 0.0], [f64::MAX, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                NotFinite,
+            ),
+        ] {
+            assert_eq!(
+                points_onto(points, TRIANGLE),
+                Err(PointsRefused::From(why)),
+                "{points:?}"
+            );
+            assert_eq!(
+                points_onto(TRIANGLE, points),
+                Err(PointsRefused::Onto(why)),
+                "{points:?}"
+            );
+        }
+        // A long thin part is one: 5 mm wide and 2 m long.
+        let rail = [[0.0; 3], [2000.0, 0.0, 0.0], [0.0, 5.0, 0.0]];
+        assert_eq!(points_onto(rail, rail).unwrap().motion, IDENTITY);
     }
 }

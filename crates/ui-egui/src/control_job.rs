@@ -41,12 +41,13 @@
 //! In a configured native host, Form CAD reads share an immutable producer input and a bounded
 //! awaiting queue regardless of the agent preference, including when the answer slots are full.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 
+use solidcraft_engine::InspectState;
 use solidcraft_engine::doc::KeptResults;
 use solidcraft_engine::doc::progress::Progress;
 
@@ -426,6 +427,51 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
+/// What a reading a batch starts with, answered ahead on a copy ([`reads_ahead`]), turns on in the
+/// view, turned on here as the batch takes the answer: the view is the window's, and the copy is
+/// gone. That is Compare Bodies' map. One sent alone shows as [`Shows`].
+pub(crate) fn shows_in_the_view(session: &mut solidcraft_engine::Session, id: &str, params: &Value) {
+    if id == "inspect.compare" {
+        session.show_compare_map(params);
+    }
+}
+
+/// What an agent's Compare Bodies, answered on a copy, shows in the view it was asked in: its map,
+/// or none where it clears the map. The view is the window's and follows once the command has
+/// succeeded, so a refused or stopped one leaves it as it was.
+pub(crate) struct Shows {
+    params: Value,
+    /// The design, by its session.
+    pub(crate) design: u64,
+    /// Its view.
+    pub(crate) view: u64,
+    /// When it was asked ([`solidcraft_engine::Session::next_analysis_choice`]).
+    choice: u64,
+    /// What the copy showed once the command had succeeded there.
+    copy: Arc<OnceLock<InspectState>>,
+}
+
+impl Shows {
+    /// Those of command `id`, asked now in `view` of the design of `session`; `None` for one that
+    /// shows nothing.
+    fn asked(session: &solidcraft_engine::Session, view: u64, id: &str, params: &Value) -> Option<Shows> {
+        (id == "inspect.compare").then(|| Shows {
+            params: params.clone(),
+            design: session.uid,
+            view,
+            choice: solidcraft_engine::Session::next_analysis_choice(),
+            copy: Arc::default(),
+        })
+    }
+
+    /// Show it on `session`, which shows the view it was asked in.
+    pub(crate) fn show(&self, session: &mut solidcraft_engine::Session) {
+        if let Some(copy) = self.copy.get() {
+            session.show_compared(&self.params, copy, self.choice);
+        }
+    }
+}
+
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
@@ -662,8 +708,8 @@ enum Work {
         evaluated: ComputedModel,
         answers: Option<Arc<ReadAnswers>>,
     },
-    /// Run on a copy; the reply comes from there.
-    Answer { inspection: Option<(u64, usize)>, writes_file: bool },
+    /// Run on a copy; the reply comes from there, and what it shows in the view.
+    Answer { inspection: Option<(u64, usize)>, writes_file: bool, shows: Option<Shows> },
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
@@ -2018,7 +2064,7 @@ impl SolveApp {
             let job = ControlJob {
                 label: label(self, "ui.render"),
                 req,
-                work: Work::Answer { inspection: None, writes_file },
+                work: Work::Answer { inspection: None, writes_file, shows: None },
                 done,
                 started: crate::now_ms(),
                 steps: None,
@@ -2134,6 +2180,8 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let shows = Shows::asked(&self.session, self.docs.views.active().id, id, &params);
+        let shown = shows.as_ref().map(|shows| shows.copy.clone());
         let mut copy = copy_session_for_read(&self.session, id);
         if let Some(level) = level {
             copy.param_check = level;
@@ -2151,6 +2199,9 @@ impl SolveApp {
             }
             let mut reply = match copy.execute(id, &params) {
                 Ok(mut v) => {
+                    if let Some(shown) = shown {
+                        let _ = shown.set(copy.inspect());
+                    }
                     if let (Some((undo, redo, path)), Some(o)) = (own, v.as_object_mut()) {
                         o.insert("undo".into(), json!(undo));
                         o.insert("redo".into(), json!(redo));
@@ -2170,7 +2221,7 @@ impl SolveApp {
         let job = ControlJob {
             label: label(self, id),
             req,
-            work: Work::Answer { inspection, writes_file },
+            work: Work::Answer { inspection, writes_file, shows },
             done: rx,
             started: crate::now_ms(),
             steps: None,
@@ -2216,7 +2267,7 @@ impl SolveApp {
         let job = ControlJob {
             label: label(self, &first),
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, shows: None },
             done: rx,
             started: crate::now_ms(),
             steps: None,
@@ -2237,7 +2288,9 @@ impl SolveApp {
     /// An export's or a reading's reply, from its copy, with the echo an export leaves when it
     /// runs here.
     fn answered(&mut self, job: ControlJob, reply: Option<Value>) {
-        answered_on(&mut self.session, &mut self.plugins.inspection_versions, &self.preferences, job, reply);
+        if let Some(shows) = answered_on(&mut self.session, &mut self.plugins.inspection_versions, &self.preferences, job, reply) {
+            crate::documents::show_answered(self, &shows);
+        }
     }
 
     fn poll_answering(&mut self, ctx: &egui::Context, target: JobTarget) {
@@ -2737,7 +2790,7 @@ impl SolveApp {
                         match slot.jobs.chat_jobs.answering.get(i).and_then(ControlJob::poll).or_else(|| cancelled.then_some(None)) {
                             Some(reply) => {
                                 let job = slot.jobs.chat_jobs.answering.remove(i);
-                                answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply);
+                                answered_for(slot, &mut bg, job, reply);
                                 need_repaint = true;
                                 check_idle_release = true;
                             }
@@ -3250,30 +3303,37 @@ impl SolveApp {
     }
 }
 
+/// [`answered_on`] for a background tab, which then shows what the answer turned on.
+fn answered_for(slot: &mut crate::documents::DocSlot, bg: &mut crate::control::BackgroundContext<'_>, job: ControlJob, reply: Option<Value>) {
+    if let Some(shows) = answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply) {
+        slot.show_answered(&shows);
+    }
+}
+
 /// An export's or a reading's reply, from its copy, with the echo an export leaves when it runs
-/// on `session`.
+/// on `session`; what it shows in the view it was asked in, once it has succeeded.
 fn answered_on(
     session: &mut solidcraft_engine::Session,
     inspection_versions: &mut std::collections::BTreeMap<(u64, String), usize>,
     preferences: &crate::prefs::Prefs,
     job: ControlJob,
     reply: Option<Value>,
-) {
+) -> Option<Shows> {
     // What the copy evaluated to answer is done with: its bodies let go of their kernel
     // forms now, not at this session's next command (#19629).
     session.release_left();
     #[cfg(not(target_arch = "wasm32"))]
     if matches!(job.work, Work::FormValidation { replied: true }) {
-        return;
+        return None;
     }
     if job.req.refuse_cancelled_chat() {
-        return;
+        return None;
     }
     let export = executed(&job.req.params).and_then(|(command, _)| spec_id(command)).is_some_and(|id| ANSWERED_ON_A_COPY.contains(&id));
     let writes_file = export || matches!(job.work, Work::Answer { writes_file: true, .. });
     if !job.req.ticket.back() {
         let _ = job.req.reply.send(stopped_reply(&job.label, writes_file));
-        return;
+        return None;
     }
     let mut reply = reply.unwrap_or_else(|| json!({"ok": false, "error": format!("`{}` ended without a reply", job.label)}));
     // Inspection runs on a scratch session. Retain its inert registration so namespaced
@@ -3306,7 +3366,12 @@ fn answered_on(
         let language = solidcraft_ui_text::Locale::for_language(&preferences.language);
         session.echo(tr!(language, "ui.command_done", command = job.label.as_str()));
     }
+    let succeeded = reply["ok"] == true;
     let _ = job.req.reply.send(reply);
+    match job.work {
+        Work::Answer { shows, .. } if succeeded => shows,
+        _ => None,
+    }
 }
 
 /// Apply the last camera/view request from a background tab's plugin run to its stored camera.
@@ -3345,6 +3410,8 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    let shows = Shows::asked(&slot.session, slot.active_view(), id, &params);
+    let shown = shows.as_ref().map(|shows| shows.copy.clone());
     let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;
@@ -3361,6 +3428,9 @@ fn answer_on_a_copy_for(
         }
         let mut reply = match copy.execute(id, &params) {
             Ok(mut v) => {
+                if let Some(shown) = shown {
+                    let _ = shown.set(copy.inspect());
+                }
                 if let (Some((undo, redo, path)), Some(o)) = (own, v.as_object_mut()) {
                     o.insert("undo".into(), json!(undo));
                     o.insert("redo".into(), json!(redo));
@@ -3380,13 +3450,13 @@ fn answer_on_a_copy_for(
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
-        work: Work::Answer { inspection, writes_file },
+        work: Work::Answer { inspection, writes_file, shows },
         done: rx,
         started: crate::now_ms(),
         steps: None,
     };
     match within_wait_duration(apply_off_thread, &job.done) {
-        Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+        Some(reply) => answered_for(slot, bg, job, reply),
         None => {
             job.req.ticket.computing(writes_file);
             slot.jobs.chat_jobs.answering.push(job);
@@ -3589,9 +3659,10 @@ fn offload_background_chat_control(
             return Some(req);
         };
         let label = label_for(&bg.preferences.language, "ui.render");
-        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
+        let job =
+            ControlJob { label, req, work: Work::Answer { inspection: None, writes_file, shows: None }, done, started: crate::now_ms(), steps: None };
         match within_wait_duration(apply_off_thread, &job.done) {
-            Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
+            Some(reply) => answered_for(slot, bg, job, reply),
             None => {
                 job.req.ticket.computing(writes_file);
                 slot.jobs.chat_jobs.answering.push(job);
@@ -3820,7 +3891,7 @@ mod tests {
         let (_worker, done) = std::sync::mpsc::channel();
         h.app.control_job = Some(ControlJob {
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, shows: None },
             done,
             started: 0.0,
             label: String::new(),
@@ -3852,7 +3923,7 @@ mod tests {
         let (_worker, done) = std::sync::mpsc::channel();
         h.app.control_job = Some(ControlJob {
             req,
-            work: Work::Answer { inspection: None, writes_file: false },
+            work: Work::Answer { inspection: None, writes_file: false, shows: None },
             done,
             started: 0.0,
             label: String::new(),
@@ -4074,7 +4145,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None, writes_file: false },
+                work: Work::Answer { inspection: None, writes_file: false, shows: None },
                 done,
                 started: 0.0,
                 steps: None,
@@ -4138,7 +4209,7 @@ mod tests {
             h.app.control_answering.push(ControlJob {
                 label: String::new(),
                 req: dummy_req,
-                work: Work::Answer { inspection: None, writes_file: false },
+                work: Work::Answer { inspection: None, writes_file: false, shows: None },
                 done,
                 started: 0.0,
                 steps: None,

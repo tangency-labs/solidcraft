@@ -69,6 +69,8 @@ pub mod canvas;
 pub mod cell_grid;
 pub mod clearance;
 pub mod compare;
+pub mod compare_curves;
+pub mod compare_map;
 pub mod component;
 pub mod component_link;
 pub mod config;

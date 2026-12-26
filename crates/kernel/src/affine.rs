@@ -13,7 +13,9 @@ use solidcraft_kernel_api::record::{Loop2, Region2, Seg2, Vec2};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::{Affine, Probes};
 
-pub use solidcraft_kernel_api::affine::{AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea};
+pub use solidcraft_kernel_api::affine::{
+    AffineRefused, AxisRefusal, LoopPlacement, Matrix, NoTriangle, OffsetQuad, PointsOnto, PointsRefused, SignedArea,
+};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -129,6 +131,16 @@ pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matri
 /// The translation that brings `from` to `to`.
 pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
     cad_geom::affine::translation_between(from, to).map_err(|r| AffineRefused(r.to_string()))
+}
+
+/// The rigid motion of the points `from` onto the points `onto`, each in its order: the first onto
+/// the first, the second onto the line from there through the second, the third into their plane.
+/// It never reflects, and says how far the second or the third point still is from its place.
+///
+/// # Errors
+/// Three points that span no triangle, or numbers that are not finite.
+pub fn points_onto(from: [[f64; 3]; 3], onto: [[f64; 3]; 3]) -> Result<PointsOnto, PointsRefused> {
+    cad_geom::affine::points_onto(from, onto)
 }
 
 /// Whether `matrix` is a rotation or reflection and a translation, with the axis and

@@ -534,9 +534,12 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
     let analysis = computed.analysis;
     let limits = computed.thickness_limits.clone();
+    // The bodies compared, by their names after the run.
+    let compared = computed.distances_ask().cloned();
+    let cleared = computed.map_cleared_for(live);
     if changed_by(live, &computed) {
         live.accept_computed(computed)?;
-        adopt_analysis(live, analysis, limits);
+        adopt_analysis(live, analysis, limits, compared, cleared);
         return Ok(());
     }
     if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
@@ -544,7 +547,7 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();
     }
-    adopt_analysis(live, analysis, limits);
+    adopt_analysis(live, analysis, limits, compared, cleared);
     live.plugin_state.link_changes = computed.plugin_state.link_changes;
     std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
     for message in computed.log {
@@ -555,10 +558,25 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
 
 /// A surface analysis the run turned on stays on, as after the same command called directly: the
 /// activation counts even when the settings match the live ones, which decides what a later
-/// single-analysis policy keeps. (The run starts with none, so it cannot be seen turning one off.)
-fn adopt_analysis(live: &mut Session, analysis: Option<crate::SurfaceAnalysis>, limits: [Option<String>; 3]) {
-    let Some(analysis) = analysis else { return };
+/// single-analysis policy keeps. (The run starts with none, so it cannot be seen turning one off:
+/// Compare Bodies' map says when it was, `cleared`.)
+fn adopt_analysis(
+    live: &mut Session,
+    analysis: Option<crate::SurfaceAnalysis>,
+    limits: [Option<String>; 3],
+    compared: Option<crate::cmd::compare_map::DistanceAsk>,
+    cleared: Option<u64>,
+) {
+    let Some(analysis) = analysis else {
+        if let Some(choice) = cleared {
+            live.clear_map(choice);
+        }
+        return;
+    };
     live.analysis = Some(analysis);
+    if compared.is_some() {
+        live.distances.show(compared);
+    }
     if matches!(analysis, crate::SurfaceAnalysis::Thickness { .. }) {
         // The limits' expressions go with their values, so they follow the parameters.
         live.thickness_limits = limits;

@@ -198,6 +198,7 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Environment => "inspect.environment_map",
             SurfaceAnalysis::Access { .. } => "inspect.accessibility",
             SurfaceAnalysis::Thickness { .. } => "inspect.thickness",
+            SurfaceAnalysis::Distance { .. } => "inspect.compare",
         }
     }
 }
@@ -246,6 +247,7 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
         SurfaceAnalysis::Environment => contract::Analysis::Environment,
         SurfaceAnalysis::Access { dir } => contract::Analysis::Access { dir: vector(dir) },
         SurfaceAnalysis::Thickness { min, max, method, focus, edge_margin } => contract::Analysis::Thickness { min, max, method, focus, edge_margin },
+        SurfaceAnalysis::Distance { range } => contract::Analysis::Distance { range },
     })
 }
 

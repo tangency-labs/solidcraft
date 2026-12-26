@@ -8,7 +8,8 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
 use solidcore_record::curve_query::{
-    Crossing, CubicPiece, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlaneSection,
+    ApartAsked, Crossing, CubicPiece, CurvePoint, CurveRayPoint, CurvesApart, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest,
+    PlaneSection,
 };
 use solidcore_record::projection::PlanarSpline;
 
@@ -217,6 +218,13 @@ pub trait Curves: Backend {
     /// common domain: a certified bound, every rounding counted. For a caller that fits a curve
     /// of its own and must know it lies within a tolerance of what it fits.
     fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused>;
+    /// How far curve `a` lies from curve `b` all along `a`, each given as the exact pieces it is
+    /// made of, in any order, with their intervals ([`CurvesApart`]): stations at even steps of its
+    /// length with their nearest points of `b`, the largest and the mean distance, and the stretches
+    /// that are not compared, past an end of `b` or farther than asked. No distance has a sign: a
+    /// curve in space has no side. Refused where a piece is a traced intersection curve, and for a
+    /// stop of the work over this thread.
+    fn curves_apart(&self, a: &[(Curve, [f64; 2])], b: &[(Curve, [f64; 2])], asked: ApartAsked) -> Result<CurvesApart, CurveRefused>;
     /// The elliptical arc of the conic from `a` to `b` with control point `apex` and middle
     /// weight `w` (ends weighted 1), from its conjugate semi-diameters
     /// `(m - centre) / w` and `(b - m) / sin(acos w)` (`m` the chord's midpoint,

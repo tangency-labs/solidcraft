@@ -599,6 +599,11 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     return solid_shaded(i, front, k, ndv, fw);
 }
 
+/// Distances from here on stand for none (`AnalysisMode::Distance`): under the value of a corner
+/// without one (`solidcraft_viewport::NOT_COMPARED`), so that a triangle with such a corner has
+/// none but next to its others.
+const NOT_COMPARED: f32 = 1e24;
+
 /// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
 fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (!front && sectioned()) { return cap_color(i); }
@@ -609,7 +614,10 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
             if (thickness_shaded(i)) {
                 return analysis(i, k);
             }
-        } else if (u.ana.x < 6.5 || overhanging(i)) {
+        } else if (u.ana.x < 6.5) {
+            // By distances alone (`ana.w`): a triangle without any keeps its body's own colour.
+            if (u.ana.x < 5.5 || u.ana.w < 0.5 || (i.hv == 1u && i.v < NOT_COMPARED)) { return analysis(i, k); }
+        } else if (overhanging(i)) {
             return analysis(i, k);
         }
     }
@@ -622,6 +630,11 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
         c = lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
     } else {
         c = lit(i, occlusion(i));
+        // Compared with a body that has nothing opposite here: dark hatching over its own colour,
+        // which alone could be taken for the middle of the ramp.
+        if (u.ana.x > 5.5 && u.ana.x < 6.5 && u.ana.w > 0.5 && i.hv == 1u && i.v >= NOT_COMPARED) {
+            c = vec4<f32>(clip_hatch(i, c.rgb, vec3<f32>(0.0), 1.0), c.a);
+        }
     }
     // Silhouettes (styles with edges): where a curved surface turns away from the eye, a line
     // about 1.5 px wide, on the visible surface only (depth-correct).
