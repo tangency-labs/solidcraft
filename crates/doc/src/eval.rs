@@ -18078,6 +18078,10 @@ fn apply_traced_with(
             // Not yet: a cut that splits one piece of such a body still splits all of them; keeping
             // the untouched ones together needs each new piece traced to the piece it came from.
             let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
+            // A name a suppressed feature still holds is not free (#4302, #41001): a piece made
+            // while that feature is off must not take it, or a later Move follows the wrong piece
+            // once the feature is back.
+            taken.extend(state.reserved_body_names.iter().cloned());
             // The pieces past the first belong to this feature, like a split's pieces (#10123):
             // `body.rename` stores their names in this feature's `body_names`, in this order, so a
             // renamed piece keeps its own name through a rebuild instead of landing on a sibling
@@ -18573,6 +18577,9 @@ fn separate_touching(
     let parts: Vec<Vec<usize>> = std::iter::once(kept).chain(groups.into_iter().zip(&stays).filter(|(_, s)| !**s).map(|(g, _)| g)).collect();
     let pieces = mb.body.parts(&parts)?;
     let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
+    // Same reserved names as a cut (#41001): a join made while an earlier join is suppressed
+    // must not reuse the name that join stored for its piece.
+    taken.extend(state.reserved_body_names.iter().cloned());
     let mut named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
     for (piece, touching) in named.iter_mut().skip(1).zip(touching_pieces) {
         if touching {
@@ -18728,10 +18735,12 @@ fn kept_pieces(
 }
 
 /// The bodies the pieces of `mb` become: the first keeps its name, the others are numbered after
-/// it ("Bar (1)") on past the names already `taken`. Each piece's faces are named after the
-/// whole's, worked out once for the whole (so pieces of one face in different bodies are told
-/// apart). The pieces past the first are `feature`'s, and take the names stored from `stored`,
-/// from the place `extra` keeps (#10123), where one is set and free.
+/// it ("Bar (1)") on past the names already `taken`. `taken` also holds the names reserved for
+/// suppressed features (#41001), so a piece made while such a feature is off does not take its
+/// name. Each piece's faces are named after the whole's, worked out once for the whole (so pieces
+/// of one face in different bodies are told apart). The pieces past the first are `feature`'s, and
+/// take the names stored from `stored`, from the place `extra` keeps (#10123), where one is set
+/// and free.
 fn named_pieces_of(
     mb: &ModelBody,
     pieces: Vec<Body>,
@@ -39718,7 +39727,9 @@ fn eval_feature_kind(
             }
             let had = mb.body.material_region_count().max(1);
             let remade = mb.remade(nb);
-            let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
+            let mut taken: std::collections::BTreeSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+            // A shell that splits a body names the pieces as a cut does (#41001).
+            taken.extend(st.reserved_body_names.iter().cloned());
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
             // a wall left thicker than asked: never silently (#36479)
