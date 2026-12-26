@@ -101,9 +101,56 @@ pub(crate) fn map<T: Sync, R: Send>(
     items.iter().map(one).collect()
 }
 
+/// Items from which [`runs`] shares one job's work out: a surface evaluation takes a good part of
+/// a microsecond, so this many keep a thread busy for milliseconds, and waking the pool costs
+/// tens of microseconds.
+pub(crate) const SHARED: usize = 4096;
+
+/// Items a thread takes at a time in [`runs`].
+const RUN: usize = 1024;
+
+/// `f` over the items `0..n` in runs of neighbours, the results in item order: on the pool where
+/// there are at least [`SHARED`] of them, else as one run on the calling thread. For the many
+/// small, independent questions of one big job (a face with a hundred thousand triangles), which
+/// would otherwise keep one thread busy while the others have nothing left to do. A run that
+/// panics on a worker is worked out again here, so the panic is the caller's own, as it would be
+/// without the pool.
+pub(crate) fn runs<R: Send>(
+    what: &'static str,
+    n: usize,
+    f: impl Fn(std::ops::Range<usize>) -> R + Sync,
+) -> Vec<R> {
+    if n < SHARED {
+        return vec![f(0..n)];
+    }
+    let mut parts = Vec::new();
+    let mut from = 0usize;
+    while from < n {
+        let to = from.saturating_add(RUN).min(n);
+        parts.push(from..to);
+        from = to;
+    }
+    let done = map(what, &parts, true, |part| Ok(f(part.clone())));
+    parts
+        .iter()
+        .zip(done)
+        .map(|(part, r)| r.unwrap_or_else(|_| f(part.clone())))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runs cover every item once and come back in order, below the shared count, at it and
+    /// past a whole number of runs.
+    #[test]
+    fn runs_cover_every_item_once_in_order() {
+        for n in [0, 1, SHARED - 1, SHARED, SHARED + 1, 5 * RUN + 7] {
+            let seen: Vec<usize> = runs("test", n, Iterator::collect::<Vec<_>>).concat();
+            assert_eq!(seen, (0..n).collect::<Vec<_>>(), "{n} items");
+        }
+    }
 
     #[test]
     fn keeps_order_and_errors() {

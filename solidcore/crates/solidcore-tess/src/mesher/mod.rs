@@ -223,6 +223,28 @@ pub(crate) struct SplitSide {
     at: Vec<f64>,
 }
 
+/// Whether a face may ask for the boundary sides under its turned triangles to be halved
+/// ([`turned_sides_of`]) instead of being planned, and whether it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Halving {
+    /// It is planned with the sides it has.
+    No,
+    /// It may ask.
+    May,
+    /// It asked: the sides are what it returned ([`Planned::Split`]).
+    Asked,
+}
+
+/// How often a face of the mesh path may ask for its turned sides to be halved. Each halving
+/// takes a chord's sag to about a quarter. An edge's chords lie within the tolerance of it, so a
+/// facet that is still turned after three passes its side by about a 64th of the tolerance at most.
+const MESH_HALVINGS: u8 = 3;
+
+/// The height of a turned triangle the mesh path leaves as it is, as a share of the chord
+/// tolerance: one this flat is turned by rounding, and a node for it would change a mesh nobody
+/// can tell from the one without.
+const TURNED_LEAST: f64 = 1e-3;
+
 /// Most rounds of splitting the edge segments where a face's sampled boundary crosses itself:
 /// each round inserts curve nodes at the crossing events, shared by every incident face.
 const MAX_UNTANGLE: u32 = 16;
@@ -361,7 +383,7 @@ fn plan_with_stations(
         .count();
     // One face for `purpose`: its plan, oriented, with its poles of higher order; or the boundary
     // sides the mesh path's shaping split.
-    let plan_one = |fi: usize, purpose, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
+    let plan_one = |fi: usize, purpose, boundaries: &[Boundary], halving: &mut Halving| -> Result<(Planned, PlanStats)> {
         if let Some(Some(e)) = why.get(fi) {
             return Err(e.clone());
         }
@@ -388,7 +410,7 @@ fn plan_with_stations(
             fb.reach,
             refused,
             purpose,
-            may_split && matches!(purpose, Purpose::Display),
+            halving,
         );
         // A point whose poles the kernel could not tell refuses the face: nothing is taken for
         // its answer. Read before the plan's own error, which may be a later symptom of it.
@@ -437,6 +459,8 @@ fn plan_with_stations(
     let mut kept = vec![false; faces.len()];
     let mut capped = vec![false; faces.len()];
     let mut columns = vec![Columns::Own; faces.len()];
+    // How often each face of the mesh path had its turned sides halved.
+    let mut halved = vec![0_u8; faces.len()];
     let mut todo: Vec<usize> = (0..faces.len()).collect();
     // One round past the last that splits sides: for the faces found there to want their columns.
     for round in 0..=MAX_SPLIT_ROUNDS + 1 {
@@ -470,8 +494,18 @@ fn plan_with_stations(
                 // nodes on that side do not mend either, and each further round plans every face of
                 // the edges again: on the reporter's ball screw, 17 faces asking round after round
                 // took the display plan from 0.28 s to 9 s, against 0.46 s with one round.
-                let may_split = shape.is_none() && round == 0;
-                let planned = plan_one(fi, purpose, &boundaries, may_split)?;
+                // The mesh path's rounds plan faces again anyway, for their shape. A face whose
+                // shaping is done asks up to [`MESH_HALVINGS`] times, and only in the first half of
+                // the rounds, so the faces beside it have rounds left to shape round the new nodes.
+                let may_halve = if shape.is_none() {
+                    round == 0
+                } else {
+                    round < MAX_SPLIT_ROUNDS / 2
+                        && capped.get(fi) == Some(&false)
+                        && halved.get(fi).is_some_and(|n| *n < MESH_HALVINGS)
+                };
+                let mut halving = if may_halve { Halving::May } else { Halving::No };
+                let planned = plan_one(fi, purpose, &boundaries, &mut halving)?;
                 // Asked of finished triangles only: a side that still splits its edges may yet
                 // follow its spline, and one that does keeps them.
                 let across = match (&planned.0, evals.get(fi), boundaries.get(fi)) {
@@ -480,7 +514,7 @@ fn plan_with_stations(
                     }
                     _ => false,
                 };
-                Ok((planned, across))
+                Ok((planned, across, halving == Halving::Asked))
             },
         );
         // The new nodes of each edge (curve parameters), in edge order.
@@ -489,22 +523,30 @@ fn plan_with_stations(
         let mut again: Vec<usize> = Vec::new();
         for (&fi, r) in todo.iter().zip(done) {
             let r = match r {
-                Ok(((Planned::Face(fp), s), across)) => {
+                Ok(((Planned::Face(fp), s), across, _)) => {
                     if across && let Some(c) = columns.get_mut(fi) {
                         *c = Columns::Shared;
                         again.push(fi);
                     }
                     Ok((fp, s))
                 }
-                Ok(((Planned::Split(sides), _), _)) => {
+                Ok(((Planned::Split(sides), _), _, asked)) => {
                     let on = faces
                         .get(fi)
                         .map_or_else(Vec::new, |f| on_edges(f, &nodes, &sides));
                     if on.is_empty() {
-                        if let Some(k) = kept.get_mut(fi) {
+                        // Asked again over the same boundary, the face would ask for the same sides:
+                        // it is planned with them as they are. Turned sides do not end its shaping.
+                        if asked {
+                            if let Some(n) = halved.get_mut(fi) {
+                                *n = MESH_HALVINGS;
+                            }
+                        } else if let Some(k) = kept.get_mut(fi) {
                             *k = true;
                         }
                         again.push(fi);
+                    } else if asked && let Some(n) = halved.get_mut(fi) {
+                        *n += 1;
                     }
                     for (e, t) in on {
                         split.entry(e).or_default().push(t);
@@ -827,7 +869,7 @@ fn plan_with_stations(
                         }),
                         None => Purpose::Display,
                     };
-                    plan_one(fi, purpose, &boundaries, false)
+                    plan_one(fi, purpose, &boundaries, &mut Halving::No)
                 },
             );
             for (&fi, r) in affected.iter().zip(redone) {
@@ -918,19 +960,20 @@ fn plan_with_stations(
     Ok((plan, stats))
 }
 
-/// The boundary sides of display plan `fp` on `s` under a triangle turned over against the
+/// The boundary sides of plan `fp` on `s` under a triangle turned over against the
 /// surface: its facet faces away from the surface's normal at its middle, by its winding in
 /// (u, v). Each side between two of its boundary nodes is asked to be halved ([`plan_at`] keeps
 /// only those on an edge); a triangle with fewer than two boundary nodes asks for none.
 #[cfg(test)]
 fn turned_sides(s: &poles::Face, fp: &FacePlan) -> Vec<SplitSide> {
     let fixed: Vec<Vec3> = fp.fixed.iter().map(|&p| Vec3::from(p)).collect();
-    turned_sides_of(s, &fixed, &fp.uv, &fp.triangles)
+    turned_sides_of(s, &fixed, &fp.uv, &fp.triangles, 0.0)
 }
 
 /// [`turned_sides`] of a triangulation still being planned: boundary nodes `fixed` (they come
-/// first among the nodes), every node's (u, v) in `uv`, and `triangles`, read in place.
-fn turned_sides_of(s: &poles::Face, fixed: &[Vec3], uv: &[[f64; 2]], triangles: &[[u32; 3]]) -> Vec<SplitSide> {
+/// first among the nodes), every node's (u, v) in `uv`, and `triangles`, read in place. A triangle
+/// no higher over its longest side than `least` (mm) asks for none.
+fn turned_sides_of(s: &poles::Face, fixed: &[Vec3], uv: &[[f64; 2]], triangles: &[[u32; 3]], least: f64) -> Vec<SplitSide> {
     let nb = fixed.len();
     let at = |i: u32| {
         fixed.get(i as usize).copied().or_else(|| {
@@ -954,7 +997,12 @@ fn turned_sides_of(s: &poles::Face, fixed: &[Vec3], uv: &[[f64; 2]], triangles: 
         let Some((_, su, sv)) = s.derivs(middle[0], middle[1]).map(crate::vec::k3) else {
             continue;
         };
-        if (pb - pa).cross(pc - pa).dot(su.cross(sv)) * area >= 0.0 {
+        let facet = (pb - pa).cross(pc - pa);
+        if facet.dot(su.cross(sv)) * area >= 0.0 {
+            continue;
+        }
+        let longest = (pb - pa).len().max((pc - pb).len()).max((pa - pc).len());
+        if facet.len() <= least * longest {
             continue;
         }
         for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -3041,7 +3089,7 @@ fn keep_narrow_faces_open(
     let reach = 2.0 * rules.tol;
     let gaps = edge_gaps(b, nodes, reach);
     let thin = thin_loop_edges(b, nodes);
-    let mut kept = Vec::new();
+    let mut narrow: Vec<(usize, f64, size::Rules)> = Vec::new();
     for (e, &gap) in gaps.iter().enumerate() {
         // A loop of fewer than three segments (a lens of two arcs) is split evenly on all its
         // edges by [`split_thin_loops`]; a node added to one of them here would make it a
@@ -3059,10 +3107,19 @@ fn keep_narrow_faces_open(
             tol: (gap * NARROW_SHARE).max(rules.tol * NARROW_FLOOR),
             ..*rules
         };
+        narrow.push((e, h, tight));
+    }
+    let solved = narrow.iter().filter(|(e, ..)| b.edges.get(*e).is_some_and(|e| matches!(e.curve, Curve::SurfaceIntersection { .. }))).count();
+    let dense = narrow.iter().filter_map(|(e, ..)| nodes.get(*e)).map(|n| n.points.len()).sum::<usize>() >= crate::par::SHARED;
+    let finer = crate::par::map("narrow edges", &narrow, dense || solved >= PARALLEL_CURVES || narrow.len() >= PARALLEL_EDGES, |(e, h, tight)| {
+        edges::sample_edge_sized(b, *e, tight, *h, size_at, true)
+    });
+    let mut kept = Vec::new();
+    for ((e, ..), finer) in narrow.into_iter().zip(finer) {
         // An edge whose finer sampling fails keeps the nodes it has (valid, only coarser than
         // the band asks), named with why.
         if let Some(slot) = nodes.get_mut(e) {
-            match edges::sample_edge_sized(b, e, &tight, h, size_at, true) {
+            match finer {
                 Ok(n) => {
                     if let Some(reason) = take_finer(slot, n) {
                         kept.push(crate::RefusedEdge { edge: e, reason });
@@ -3133,12 +3190,15 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
     let meet = |e: usize, k: usize| ends(k).iter().any(|v| ends(e).contains(v));
     let boxes: Vec<EdgeBox> = nodes.iter().map(|n| EdgeBox::new(&n.points, reach)).collect();
     let (boundaries, _) = edge_faces_map(b, nodes.len());
-    for es in &boundaries {
+    // The gaps found on one face. No face needs another's, and a node's nearest chord no other
+    // node's, so a body with many nodes has them looked for on the worker pool: a long thread's
+    // flanks alone have tens of thousands.
+    let on_face = |es: &Vec<usize>| {
         let mut es = es.clone();
         es.sort_unstable();
         es.dedup();
         if !es.iter().any(|&e| curved(e)) {
-            continue;
+            return Vec::new();
         }
         // Each edge to measure, and every edge near one: the only chords that can be the nearest.
         let mut near = std::collections::BTreeSet::new();
@@ -3150,11 +3210,21 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
         let near: Vec<usize> = near.into_iter().collect();
         let asking: Vec<usize> = near.iter().copied().filter(|&e| curved(e)).collect();
         if asking.is_empty() {
-            continue;
+            return Vec::new();
         }
         let index = ChordIndex::new(&near, nodes, reach);
-        for e in asking {
-            let gap = index.nearest(nodes.get(e).map_or(&[][..], |n| &n.points[..]), reach, |k| k != e && !meet(e, k));
+        let gap = |e: usize| {
+            let points = nodes.get(e).map_or(&[][..], |n| &n.points[..]);
+            crate::par::runs("edge gaps", points.len(), |run| index.nearest(points.get(run).unwrap_or_default(), reach, |k| k != e && !meet(e, k)))
+                .into_iter()
+                .fold(reach, f64::min)
+        };
+        asking.into_iter().map(|e| (e, gap(e))).collect()
+    };
+    let many = nodes.iter().map(|n| n.points.len()).sum::<usize>() >= crate::par::SHARED;
+    let found = crate::par::map("face gaps", &boundaries, many, |es| Ok(on_face(es)));
+    for (es, found) in boundaries.iter().zip(found) {
+        for (e, gap) in found.unwrap_or_else(|_| on_face(es)) {
             if let Some(slot) = gaps.get_mut(e) {
                 *slot = slot.min(gap);
             }
@@ -3233,7 +3303,7 @@ const MAX_CHORD_CELLS: f64 = 4096.0;
 struct ChordIndex {
     cell: f64,
     chords: Vec<(Vec3, Vec3, usize)>,
-    grid: HashMap<(i64, i64, i64), Vec<usize>>,
+    grid: crate::hash::BitsMap<[i64; 3], Vec<usize>>,
     /// Chords too long to file in every cell they cross (over [`MAX_CHORD_CELLS`] half cells):
     /// every query measures them, so no point near one is missed. A face has few of them.
     long: Vec<usize>,
@@ -3254,7 +3324,7 @@ impl ChordIndex {
         let total = chords.iter().map(|(a, b, _)| (*b - *a).length()).sum::<f64>();
         let mean = if chords.is_empty() { 0.0 } else { total / chords.len() as f64 };
         let cell = reach.max(mean);
-        let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+        let mut grid: crate::hash::BitsMap<[i64; 3], Vec<usize>> = crate::hash::BitsMap::default();
         let mut long = Vec::new();
         for (i, &(a, b, _)) in chords.iter().enumerate() {
             let wanted = ((b - a).length() / (0.5 * cell)).ceil();
@@ -3281,8 +3351,8 @@ impl ChordIndex {
         ChordIndex { cell, chords, grid, long }
     }
 
-    fn key(cell: f64, p: Vec3) -> (i64, i64, i64) {
-        ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64)
+    fn key(cell: f64, p: Vec3) -> [i64; 3] {
+        [p.x, p.y, p.z].map(|x| (x / cell).floor() as i64)
     }
 
     /// The first and last cell along each axis that can hold a filing of a chord within `reach`
@@ -3312,11 +3382,14 @@ impl ChordIndex {
             for &(a, b, _) in self.long.iter().filter_map(|&c| self.chords.get(c)).filter(|ch| keep(ch.2)) {
                 gap = gap.min(to_chord(p, a, b));
             }
-            let [x, y, z] = self.cells_near(p, reach);
+            // Only a chord nearer than the nearest so far can change the answer, so only its cells
+            // are searched: along a narrow band the first nodes find it, and the rest look round
+            // themselves alone.
+            let [x, y, z] = self.cells_near(p, gap);
             for i in x.0..=x.1 {
                 for j in y.0..=y.1 {
                     for k in z.0..=z.1 {
-                        for &c in self.grid.get(&(i, j, k)).map_or(&[][..], |v| &v[..]) {
+                        for &c in self.grid.get(&[i, j, k]).map_or(&[][..], |v| &v[..]) {
                             if let Some(&(a, b, _)) = self.chords.get(c).filter(|ch| keep(ch.2)) {
                                 gap = gap.min(to_chord(p, a, b));
                             }
@@ -3625,7 +3698,7 @@ fn plan_or_fill(
     refused: Option<&str>,
     purpose: Purpose<'_>,
 ) -> Result<(Planned, PlanStats)> {
-    plan_or_fill_split(fi, kind, s, loops, lines, rules, size, reach, refused, purpose, false)
+    plan_or_fill_split(fi, kind, s, loops, lines, rules, size, reach, refused, purpose, &mut Halving::No)
 }
 
 /// One face, planned by [`plan_face`]; a face it refuses because its loops cross in (u, v) is
@@ -3635,7 +3708,7 @@ fn plan_or_fill(
 /// boundary still crosses itself after [`untangle`] (two edges meeting tangentially at a cusp,
 /// whose chords cross however often they are halved), filled leniently straight away with that
 /// reason. On the mesh path ([`Purpose::Mesh`]) nothing is filled leniently: the first refusal
-/// is the error. `may_split`: as [`plan_face_split`] takes it.
+/// is the error. `halving`: as [`plan_face_split`] takes it.
 #[allow(clippy::too_many_arguments)]
 fn plan_or_fill_split(
     fi: usize,
@@ -3648,7 +3721,7 @@ fn plan_or_fill_split(
     reach: f64,
     refused: Option<&str>,
     purpose: Purpose<'_>,
-    may_split: bool,
+    halving: &mut Halving,
 ) -> Result<(Planned, PlanStats)> {
     let mut stats = PlanStats::default();
     let strict = match refused {
@@ -3665,7 +3738,7 @@ fn plan_or_fill_split(
             &mut stats,
             Lenient::No,
             purpose,
-            may_split,
+            halving,
         ),
     };
     if let Purpose::Mesh(_) = purpose {
@@ -3687,7 +3760,7 @@ fn plan_or_fill_split(
                 &mut stats,
                 Lenient::Yes,
                 purpose,
-                may_split,
+                halving,
             ) {
                 Ok(fp) => {
                     stats.lenient.push(RefusedFace {
@@ -4633,7 +4706,7 @@ fn plan_face(
     lenient: Lenient,
     purpose: Purpose<'_>,
 ) -> Result<Planned> {
-    plan_face_split(fi, kind, s, loops, lines, rules, size, reach, stats, lenient, purpose, false)
+    plan_face_split(fi, kind, s, loops, lines, rules, size, reach, stats, lenient, purpose, &mut Halving::No)
 }
 
 /// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
@@ -4641,8 +4714,8 @@ fn plan_face(
 /// `reach`: how near a pole a point is taken as one ([`Boundary::reach`]). `lines`: the nodes of
 /// its edges straight in (u, v) ([`Boundary::lines`]). `lenient`: the last resort
 /// for a face no method could plan (see [`Lenient`]). `purpose`: on the mesh path every face goes
-/// to constrained Delaunay ([`cdt::mesh`]), however it suits a cheaper layout. `may_split`: a
-/// display face that may halve its turned boundary sides asks for that before its sag refinement.
+/// to constrained Delaunay ([`cdt::mesh`]), however it suits a cheaper layout. `halving`: a face
+/// that may have its turned boundary sides halved asks for that before its sag refinement.
 #[allow(clippy::too_many_arguments)]
 fn plan_face_split(
     fi: usize,
@@ -4656,9 +4729,13 @@ fn plan_face_split(
     stats: &mut PlanStats,
     lenient: Lenient,
     purpose: Purpose<'_>,
-    may_split: bool,
+    halving: &mut Halving,
 ) -> Result<Planned> {
     let tol = rules.tol;
+    let least = match purpose {
+        Purpose::Display => 0.0,
+        Purpose::Mesh(_) => TURNED_LEAST * tol,
+    };
     let (h, speed) = size;
     // The memory bounds that limit this face, if any ([`crate::Cap`]).
     let mut caps: Vec<crate::Cap> = Vec::new();
@@ -5262,25 +5339,26 @@ fn plan_face_split(
                 Purpose::Mesh(_) => uv::domain(s).period,
             },
         };
-        // A display face that may split its turned sides asks for the split before its sag
+        // A face that may have its turned sides halved asks for that before its sag
         // refinement: the refinement keeps the boundary and so cannot mend a turned side, and
         // the plan is thrown away when the face asks (it is planned again with the side's new
         // node). On the reporter's ball screw (#33085) this skipped a refinement of about
         // 160 ms on face 340, and the sides asked for, and so the plan, are the same.
-        if may_split {
-            let sides = turned_sides_of(s, &fixed, &all, &triangles);
+        if *halving == Halving::May {
+            let sides = turned_sides_of(s, &fixed, &all, &triangles, least);
             if !sides.is_empty() {
+                *halving = Halving::Asked;
                 return Ok(Planned::Split(sides));
             }
         }
-        let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
+        let mut refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
         }
         // The mesh path's triangles are the surface's Delaunay ones, shaped in 3D: flips toward
         // the surface's normals, for shading, would undo their shape.
         if matches!(purpose, Purpose::Display) {
-            sag::flip_with_pos(s, tol, &poles, &refinement.pos, &all, &mut triangles);
+            sag::flip_with_pos(s, tol, &poles, &mut refinement, &all, &mut triangles);
         }
         // Measure finished triangles with their held positions when a bound or a remaining
         // departure involving the shared boundary can leave them outside the tolerance.
@@ -5323,15 +5401,17 @@ fn plan_face_split(
             });
         }
     }
-    // A display triangle turned over on a boundary side: the side's chord passes beyond a node
+    // A triangle turned over on a boundary side: the side's chord passes beyond a node
     // inside the face (a strip narrower than the chord's sag, #33085), which no flip mends,
     // since a boundary side has one triangle. The side is halved on its edge, so both faces
     // take the node, as Ruppert refinement splits a side a point encroaches on. Read in the
     // chart the triangles were built in, before the wrap below: a triangle across a closed
-    // surface's seam would read turned in wrapped parameters (#34285 review).
-    if may_split {
-        let sides = turned_sides_of(s, &fixed, &all, &triangles);
+    // surface's seam would read turned in wrapped parameters (#34285 review). A flat face of the
+    // mesh path has none to mend: its triangles lie in its plane.
+    if *halving == Halving::May && !(planar && matches!(purpose, Purpose::Mesh(_))) {
+        let sides = turned_sides_of(s, &fixed, &all, &triangles, least);
         if !sides.is_empty() {
+            *halving = Halving::Asked;
             return Ok(Planned::Split(sides));
         }
     }
@@ -5691,7 +5771,7 @@ fn closed_boundary(
     }
     // By value: −0.0 and 0.0 are one point.
     let key = |q: &[f64; 2]| [(q[0] + 0.0).to_bits(), (q[1] + 0.0).to_bits()];
-    let mut first: HashMap<[u64; 2], u32> = HashMap::with_capacity(uvs.len());
+    let mut first: crate::hash::BitsMap<[u64; 2], u32> = crate::hash::BitsMap::default();
     for (i, q) in uvs.iter().enumerate().take(fixed.len()) {
         let i = i as u32;
         let f = *first.entry(key(q)).or_insert(i);
@@ -5703,7 +5783,7 @@ fn closed_boundary(
         let (ra, rb) = (root(&one, a), root(&one, b));
         (ra != rb).then_some((ra < rb, (ra.min(rb), ra.max(rb))))
     };
-    let mut sides: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
+    let mut sides: crate::hash::BitsMap<(u32, u32), u32> = crate::hash::BitsMap::with_capacity_and_hasher(triangles.len() * 2, std::hash::BuildHasherDefault::default());
     for t in triangles {
         // On two copies of one vertex, its other two sides are one side both ways: it bounds nothing.
         if (0..3).map(|e| rot3(*t, e)).any(|[a, b, _]| side(a, b).is_none()) {
