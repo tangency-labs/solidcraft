@@ -3327,10 +3327,7 @@ pub(crate) mod tests {
             saved_events: Vec::new(),
             saved_recent_paths: Vec::new(),
             revoked_plugins: Vec::new(),
-            invalidate_dedicated_lock_cache: false,
             read_answers: None,
-            batch_save: super::BatchSave::Here,
-            save_gate: None,
         };
         let (mut cam, mut big, mut sketch_views) = (h.app.cam, false, crate::SketchLastViews::default());
         super::execute_background(session, &mut cam, &mut big, &mut sketch_views, &mut bg, id, params)
