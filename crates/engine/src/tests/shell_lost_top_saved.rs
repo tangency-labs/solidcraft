@@ -95,7 +95,7 @@ fn a_shell_that_loses_a_pocket_of_its_hollow_is_refused() {
     }
     if let Some(got) = hollow(&holes, [20.191866416856527, 12.932747584628798, 19.32], 2.04) {
         // by hand: the section less the slot and the holes, each grown by the wall, times its depth
-        assert!((got - 3167.594_431).abs() < 1e-4, "hollow {got}");
+        assert!((got - 3_167.594_431).abs() < 1e-4, "hollow {got}");
     }
     let got = hollow(&notches, [0.8670277918759961, 7.8400631471074895, 12.76], 1.44).expect("a right shell is built");
     assert!((got - 742.270).abs() < 2e-3, "hollow {got}");
