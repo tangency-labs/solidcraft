@@ -11,6 +11,7 @@
 //! | [`Curve::proved_near`]     | a line, a B-spline, and a conic by its rational B-spline |
 //! | [`Curve::proved_together`] | both ways                                               |
 //! | [`Curve::proved_overlap`]  | where two curves run together, the run proved both ways |
+//! | [`Curve::proved_beside`]   | how far a curve goes on beside the end of another        |
 //!
 //! **A tube.** A piece of a curve is enclosed by its chord and a radius `rho`: every point
 //! of the piece lies within `rho` of the chord's segment. A line's piece is its segment,
@@ -548,6 +549,21 @@ fn tube_from_hull(pts: &[Vec3], rounding: f64) -> Option<Tube> {
         b: last,
         rho,
     })
+}
+
+impl Tube {
+    /// Whether the piece is sure to lie within `radius` of `p` and not past the plane through `p`
+    /// square to the unit vector `ends`: both of its chord's ends do, `rho` inside of either. The
+    /// two are convex, so the whole chord does. The difference, the dot product with a vector of
+    /// length 1 to its rounding, and the length round by `gamma(8)`.
+    fn is_beside(&self, p: Vec3, ends: Vec3, radius: f64) -> bool {
+        [self.a, self.b].into_iter().all(|q| {
+            let d = q - p;
+            let off = d.length();
+            let slack = self.rho + gamma(8) * (off + q.length() + p.length());
+            d.dot(ends) + slack <= 0.0 && off + slack <= radius
+        })
+    }
 }
 
 /// Converts a [`Tube`] into its enclosing ball `(centre, radius)` (bit-identical to
@@ -2320,6 +2336,61 @@ impl Curve {
         )
     }
 
+    /// How far this curve is proved to go on beside `p`, the end of another curve that runs out of
+    /// it along the unit vector `ends`: a parameter from the first of `past` on towards the second
+    /// (either way along the curve), all of the curve up to which lies within `radius` of `p` and
+    /// not past the plane through `p` square to `ends`. The curve is taken knot span by knot span; a
+    /// piece whose tube does not lie there is halved, at most [`DEPTH`] times, and the first one
+    /// still not proved ends it, so a curve that passes the plane or leaves the ball is followed to
+    /// within its span over `2^DEPTH` of there. The first of `past` where nothing is proved, as for
+    /// a curve of a kind without a hull (module docs).
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation; an unported evaluation; a malformed B-spline.
+    pub(crate) fn proved_beside(
+        &self,
+        k: &Kernel,
+        past: [f64; 2],
+        (p, ends): (Vec3, Vec3),
+        radius: f64,
+    ) -> Result<f64> {
+        let [from, to] = past;
+        let Some(form) = form(self).filter(|_| (to - from).abs() > 0.0) else {
+            return Ok(from);
+        };
+        // the pieces not looked at yet, the nearest to `from` last: near end, far end, halvings
+        let mut left: Vec<(f64, f64, usize)> = form
+            .breaks(from.min(to), from.max(to))?
+            .windows(2)
+            .filter_map(|w| {
+                let &[a, b] = w else { return None };
+                Some(if from < to { (a, b, 0) } else { (b, a, 0) })
+            })
+            .collect();
+        if from < to {
+            left.reverse();
+        }
+        let mut reached = from;
+        for _ in 0..MAX_PIECES {
+            k.check_cancelled("curve::proximity::proved_beside")?;
+            let Some((near, far, halved)) = left.pop() else {
+                break;
+            };
+            let tube = soft(form.tube(near.min(far), near.max(far)))?.flatten();
+            if tube.is_some_and(|t| t.is_beside(p, ends, radius)) {
+                reached = far;
+            } else if halved < DEPTH {
+                let middle = 0.5 * (near + far);
+                left.push((middle, far, halved + 1));
+                left.push((near, middle, halved + 1));
+            } else {
+                break;
+            }
+        }
+        Ok(reached)
+    }
+
     /// Whether `ending`, an end of which has its foot at `foot` of `over`, goes on past `over`'s
     /// end there (module docs, "Where a run ends"): the foot is an end of `over`, and that end's
     /// own foot on `ending` lies inside it. Points within the scaled zero are one. The drops only
@@ -2466,6 +2537,46 @@ mod tests {
             // At the stored horizontal y = fl(1/40), x = 16y is strictly inside
             // both pieces. This is an exact intersection of the stored inputs.
             assert!(!curve.proved_disjoint(&k, left, &crossing, domain).unwrap());
+        }
+    }
+
+    /// A polyline up the y axis, y = 0, 0.3, 0.5, 0.9, 1 at t = 0, 1/4 .. 1, goes on beside a point
+    /// up to the plane through it, over several knot spans and either way along the curve: to
+    /// y = 0.7 at t = 1/2 + (0.2 / 0.4) / 4, back to y = 0.4 at t = 1/4 + (0.1 / 0.2) / 4. A point
+    /// 0.1 beside it at y = 0.6 whose plane it never passes is left where the distance is 0.2, at
+    /// y = 0.6 + sqrt(0.2^2 - 0.1^2). It falls short of each by a span over `2^DEPTH`, never past
+    /// it. Nothing is proved from past the plane, from outside the radius or over no length.
+    #[test]
+    fn a_curve_is_followed_beside_an_end_to_the_plane_or_the_radius() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let points = [0.0, 0.3, 0.5, 0.9, 1.0].map(|y| CPoint::new(0.0, y, 0.0, NOW));
+        let knots = vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let curve = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(points.to_vec(), 1, knots).unwrap(),
+            3,
+            false,
+        ));
+        let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let left_at = 0.5 + (0.1 + 0.03_f64.sqrt()) / 0.4 * 0.25;
+        for (past, p, ends, radius, want) in [
+            ([0.1, 1.0], at(0.0, 0.7), Vec3::Y, 2.0, 0.625),
+            ([1.0, 0.0], at(0.0, 0.4), Vec3::Y * -1.0, 2.0, 0.375),
+            ([0.5, 1.0], at(0.1, 0.6), Vec3::X, 0.2, left_at),
+            ([0.0, 1.0], at(0.0, 2.0), Vec3::Y, 3.0, 1.0),
+            ([0.9, 1.0], at(0.0, 0.7), Vec3::Y, 2.0, 0.9),
+            ([0.0, 1.0], at(0.0, 0.7), Vec3::Y, 0.5, 0.0),
+            ([0.3, 0.3], at(0.0, 0.7), Vec3::Y, 2.0, 0.3),
+        ] {
+            let reached = curve.proved_beside(&k, past, (p, ends), radius).unwrap();
+            let short = (want - reached) * (past[1] - past[0]).signum();
+            assert!(
+                (0.0..=1e-9).contains(&short),
+                "{past:?}, {p:?}: {reached} against {want}"
+            );
         }
     }
 

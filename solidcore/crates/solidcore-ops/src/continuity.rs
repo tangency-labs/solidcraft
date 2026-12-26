@@ -31,7 +31,7 @@ use solidcore::query::api_queries::face_closest_point_in_shape;
 use solidcore::query::brep::{BrepQuery, LiveBrepObjects};
 use solidcore::query::continuity::{
     beside_run_ends, closed_seam_along, continuity_along, continuity_between, edge_comb, edge_part,
-    iso_comb, ContinuityStation, CurvatureAt,
+    iso_comb, lies_beside, ContinuityStation, CurvatureAt,
 };
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::p1 as eu1;
@@ -747,7 +747,7 @@ pub fn sheet_seams_along(
                 let interval = edge::interval(b, e.edge)?;
                 for (along, beside) in left_over(&e.covered) {
                     let length = edge_part(k, curve, interval, along, 0, LENGTH_ACCURACY)?.length;
-                    if length - beside <= tolerances.gap_mm {
+                    if lies_beside(length, beside, tolerances.gap_mm) {
                         continue;
                     }
                     if let Err(err) = spend(&mut left, stations) {
@@ -853,7 +853,7 @@ fn meeting(
         stations,
     )?;
     Ok(Ok(Meeting::Measured {
-        beside: beside_run_ends(k, [ca, cb], &run, zone_mm)?,
+        beside: beside_run_ends(k, [(ca, va), (cb, vb)], &run, zone_mm, LENGTH_ACCURACY)?,
         length_mm: edge_part(k, ca, va, run.fractions[0], 0, LENGTH_ACCURACY)?.length,
         run,
         stations: measured,
@@ -862,8 +862,8 @@ fn meeting(
 
 /// The parts of an edge (fractions of it, 0 to 1) the parts `covered` leave over, in order along
 /// it, each with how much of it still lies beside the edges the covered parts next to it run
-/// along.
-fn left_over(covered: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], f64)> {
+/// along, from either of its ends.
+fn left_over(covered: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], [f64; 2])> {
     let mut parts = covered.to_vec();
     parts.sort_by(|(a, _), (b, _)| a[0].total_cmp(&b[0]));
     let mut out = Vec::new();
@@ -871,14 +871,14 @@ fn left_over(covered: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], f64)> {
     let (mut reached, mut beside) = (0.0_f64, 0.0_f64);
     for ([low, high], [before, after]) in parts {
         if low > reached {
-            out.push(([reached, low], beside + before));
+            out.push(([reached, low], [beside, before]));
         }
         if high > reached {
             (reached, beside) = (high, after);
         }
     }
     if reached < 1.0 {
-        out.push(([reached, 1.0], beside));
+        out.push(([reached, 1.0], [beside, 0.0]));
     }
     out
 }

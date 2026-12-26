@@ -35,9 +35,14 @@
 //! at its foot `q` on the other edge. Where the two lean from each other, `q` lies short of the
 //! point of the other edge level with `p` (in the plane through `p` square to the edge that ends
 //! there): of two edges cut off side by side one goes on past the run, though not past the other
-//! edge's end. [`beside_run_ends`] gives that length on the edge's tangent at `q`, `(p - q) · t_p /
-//! (t_q · t_p)`, as far as it stays within the radius the run was sought in. Edges that run
-//! parallel there have none, whatever lies between them: what goes on past `q` goes on past `p`.
+//! edge's end. [`beside_run_ends`] gives how much of that edge from `q` on lies beside the end, on
+//! the edge's own curve and not on its tangent at `q`: up to where it first passes that plane, or
+//! leaves the radius about `p` the run was sought in, or ends. Edges that run parallel there have
+//! none, whatever lies between them: what goes on past `q` goes on past `p`.
+//!
+//! That length is never too long: [`Curve::proved_beside`] proves each piece of the curve it takes,
+//! as the run was proved, and falls short of where the curve passes the plane by about its knot
+//! span over `2^DEPTH` ([`DEPTH`](crate::curve::proximity::DEPTH)).
 //!
 //! A face closed on itself has its seam inside one face, which no pair of face uses reaches:
 //! [`closed_seam_along`] measures it the same way, between the two halves of the face's surface
@@ -777,42 +782,46 @@ pub fn continuity_between(
     Ok(out)
 }
 
-/// How far each of two `edges` still lies beside the other past the ends of their `run`
-/// ([`Curve::proved_overlap`] within `radius`): for the first edge, then for the second, the arc
-/// length past the low and past the high end of its part of the run that is within `radius` of the
-/// other edge's end there and not past it (module docs, "Beside the end of a run"), read on the
-/// edge's tangent there. 0 where the edges run parallel, lean towards each other or have no
-/// tangent.
+/// How far each of two `edges` (its curve and interval) still lies beside the other past the ends
+/// of their `run` ([`Curve::proved_overlap`] within `radius`): for the first edge, then for the
+/// second, the arc length ([`Curve::length`] at `accuracy`) past the low and past the high end of
+/// its part of the run that is within `radius` of the other edge's end there and not past it,
+/// followed along the edge's curve (module docs, "Beside the end of a run"): that length or less,
+/// never more. 0 where the edges run parallel, lean towards each other or have no tangent.
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a run or a radius not finite; those of the evaluations.
+/// [`SolidError::InvalidInput`] for a run or a radius not finite; those of the evaluations and of
+/// the length; a cancellation.
 pub fn beside_run_ends(
     k: &Kernel,
-    edges: [&Curve; 2],
+    edges: [(&Curve, Extent1d); 2],
     run: &Run,
     radius: f64,
+    accuracy: f64,
 ) -> Result<[[f64; 2]; 2]> {
     if !radius.is_finite() {
         return Err(SolidError::invalid_input(OP, "a radius that is not finite"));
     }
-    let ([first, second], [mine, theirs]) = (edges, run.intervals);
+    let ([(first, whole), (second, other_whole)], [mine, theirs]) = (edges, run.intervals);
     let end = |part: &Extent1d, high: bool| if high { part.max() } else { part.min() };
     // at the low or the high end of the first edge's part: the first edge's length, the second's
     let at = |high: bool| -> Result<[f64; 2]> {
         let other_high = high == run.same_sense;
-        let (Some((p, u)), Some((q, w))) = (
-            station_on(k, first, end(&mine, high))?,
-            station_on(k, second, end(&theirs, other_high))?,
-        ) else {
+        let (t, s) = (end(&mine, high), end(&theirs, other_high));
+        let (Some((p, u)), Some((q, w))) = (station_on(k, first, t)?, station_on(k, second, s)?)
+        else {
             return Ok([0.0; 2]);
         };
         // each tangent turned to run out of the run
         let out = |t: Vec3, high: bool| if high { t } else { t * -1.0 };
         let (u, w) = (out(u, high), out(w, other_high));
+        // what each edge has past the run's end, to its own end that way
+        let past = [t, end(&whole, high)];
+        let other_past = [s, end(&other_whole, other_high)];
         Ok([
-            beside_end((p, u), (q, w), radius),
-            beside_end((q, w), (p, u), radius),
+            beside_end(k, (first, past), (p, u), (q, w), radius, accuracy)?,
+            beside_end(k, (second, other_past), (q, w), (p, u), radius, accuracy)?,
         ])
     };
     let ([a_low, b_low], [a_high, b_high]) = (at(false)?, at(true)?);
@@ -824,20 +833,35 @@ pub fn beside_run_ends(
     Ok([[a_low, a_high], second])
 }
 
-/// How far the line from `q` along the unit vector `along` stays within `radius` of `p` and
-/// before the plane through `p` square to the unit vector `ends`; 0 where it starts past the
-/// plane or farther off than the radius, or does not run towards the plane.
-fn beside_end((q, along): (Point3, Vec3), (p, ends): (Point3, Vec3), radius: f64) -> f64 {
-    let to_end = p - q;
-    // how far the plane lies ahead of `q`, and how much of each step along the line goes there
-    let (ahead, toward) = (to_end.dot(ends), along.dot(ends));
-    // the square of the radius left at `q`
-    let room = radius * radius - to_end.dot(to_end);
-    if !(ahead > 0.0 && toward > 0.0 && room >= 0.0) {
-        return 0.0;
+/// Whether a piece of an edge `length` long lies beside the edges that run along it at either end
+/// but for `tolerance`: less how much of it does from each of its ends on ([`beside_run_ends`]).
+pub fn lies_beside(length: f64, beside: [f64; 2], tolerance: f64) -> bool {
+    let [before, after] = beside;
+    length - (before + after) <= tolerance
+}
+
+/// The length of `curve` from the first parameter of `past` on towards the second, starting at `q`
+/// along the unit vector `along`, that stays within `radius` of `p` and before the plane through
+/// `p` square to the unit vector `ends`, or less ([`Curve::proved_beside`]); 0 where it starts past
+/// the plane or farther off than the radius, or does not run towards the plane.
+fn beside_end(
+    k: &Kernel,
+    (curve, past): (&Curve, [f64; 2]),
+    (q, along): (Point3, Vec3),
+    (p, ends): (Point3, Vec3),
+    radius: f64,
+    accuracy: f64,
+) -> Result<f64> {
+    if !((p - q).dot(ends) > 0.0 && along.dot(ends) > 0.0) {
+        return Ok(0.0);
     }
-    let nearest = to_end.dot(along);
-    (ahead / toward).min(nearest + (room + nearest * nearest).sqrt())
+    let [from, _] = past;
+    let to = curve.proved_beside(k, past, (p, ends), radius)?;
+    let proved = Extent1d::from_min_max(from.min(to), from.max(to));
+    if !(proved.max() > proved.min()) {
+        return Ok(0.0);
+    }
+    curve.length(k, &proved, accuracy)
 }
 
 /// A part of an edge's curve ([`edge_part`]).
@@ -1254,7 +1278,8 @@ mod tests {
             let Overlap::Proved(run) = overlap else {
                 panic!("{overlap:?}");
             };
-            let beside = beside_run_ends(&k, [&upright, &leaning], &run, 0.5).unwrap();
+            let edges = [(&upright, ours), (&leaning, theirs)];
+            let beside = beside_run_ends(&k, edges, &run, 0.5, 1e-9).unwrap();
             for (got, want) in beside
                 .iter()
                 .flatten()
@@ -1262,7 +1287,87 @@ mod tests {
             {
                 assert!((got - want).abs() <= 1e-9, "{beside:?} against {second:?}");
             }
-            assert!(beside_run_ends(&k, [&upright, &leaning], &run, f64::NAN).is_err());
+            assert!(beside_run_ends(&k, edges, &run, f64::NAN, 1e-9).is_err());
+        }
+    }
+
+    /// Beside the line from (0, 0.49) up to `p` = (0, 1), arcs through `q`, their foot of `p`, whose
+    /// tangent there leans from the line by `atan(1 / 2)`: `p - q` runs along (-2, 1), and the arcs'
+    /// centres lie on that line. What lies beside `p` is measured on the arc, not on its tangent at
+    /// `q` (solidcraft#40234), and is never more than that:
+    /// - of radius 3.2 about a centre to the left, up to y = 1.002: it turns up, towards the plane
+    ///   y = 1, and is `3.2 (atan(1 / 2) - asin((c_y - 1) / 3.2))` = 0.2200 long to there, where the
+    ///   tangent is `0.2 sqrt(5) / 2` = 0.2236;
+    /// - of radius 1 about one to the right: it turns away, and is
+    ///   `asin(1 - c_y) - atan(1 / 2)` = 0.1764 long to y = 1, where the tangent is 0.1677;
+    /// - of radius 3.2 about one to the right: it leaves the half millimetre about `p` before it
+    ///   gets to y = 1, at the angle `acos((d^2 + 3.2^2 - 0.5^2) / (2 * 3.2 d))` from `q` about its
+    ///   centre, `d = 3.2 + |p - q|` from `p` (the law of cosines): 0.2095.
+    #[test]
+    fn what_lies_beside_an_end_is_measured_on_a_curved_edge() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::curve::line::Line;
+        use crate::curve::proximity::Overlap;
+        use crate::math::det::{acos, asin, atan};
+        type Length<'f> = &'f dyn Fn(Point3, f64, Point3) -> f64;
+
+        let k = Kernel::new(&KernelOptions::default());
+        let radius = 0.5;
+        let p = Point3::new(0.0, 1.0, 0.0);
+        let line = Curve::from(Line::from_points(Point3::new(0.0, 0.49, 0.0), p, 3));
+        let lean = atan(0.5);
+        let left = |_: Point3, r: f64, c: Point3| r * (lean - asin((c.y - 1.0) / r));
+        let right = |_: Point3, r: f64, c: Point3| r * (asin((1.0 - c.y) / r) - lean);
+        let leaves = |q: Point3, r: f64, _: Point3| {
+            let d = r + (p - q).length();
+            r * acos((d * d + r * r - radius * radius) / (2.0 * r * d))
+        };
+        let rows: [(&str, [f64; 2], f64, f64, Length<'_>); 3] = [
+            ("towards", [0.4, 0.8], 3.2, -1.0, &left),
+            ("away", [0.3, 0.85], 1.0, 1.0, &right),
+            ("too far", [0.4, 0.8], 3.2, 1.0, &leaves),
+        ];
+        for (name, [x, y], r, side, length) in rows {
+            let q = Point3::new(x, y, 0.0);
+            let to_centre = side * r / 5.0_f64.sqrt();
+            let c = q + Vec3::new(2.0, -1.0, 0.0) * to_centre;
+            // the angles about the centre at y = 0.49 and at y = 1.002, counter-clockwise: upwards
+            // on the right of a centre, downwards on its left
+            let angle = |y: f64| {
+                let a = asin((y - c.y) / r).to_degrees();
+                if side < 0.0 {
+                    a
+                } else {
+                    180.0 - a
+                }
+            };
+            let (a, b) = (angle(0.49), angle(1.002));
+            let turn = Extent1d::from_min_max(a.min(b), a.max(b));
+            let opts = EllipseOptions::default();
+            let arc = Ellipse::new_circle(&k, c, Vec3::X, Vec3::Y, turn, r, &opts).unwrap();
+            let arc = Curve::from(arc);
+            let (ours, theirs) = (line.natural_interval(), arc.natural_interval());
+            let overlap = line
+                .proved_overlap(&k, &ours, &arc, &theirs, radius)
+                .unwrap();
+            let Overlap::Proved(run) = overlap else {
+                panic!("{name}: {overlap:?}");
+            };
+            assert_eq!(run.same_sense, side < 0.0, "{name}");
+            let edges = [(&line, ours), (&arc, theirs)];
+            let [on_line, on_arc] = beside_run_ends(&k, edges, &run, radius, 1e-9).unwrap();
+            let [other, past] = if run.same_sense {
+                on_arc
+            } else {
+                [on_arc[1], on_arc[0]]
+            };
+            let want = length(q, r, c);
+            assert!(
+                past <= want + 1e-12 && want - past <= 1e-9,
+                "{name}: {past} against {want}"
+            );
+            // the line ends at `p` and both start at y = 0.49: nothing lies past the other three ends
+            assert_eq!((on_line, other), ([0.0; 2], 0.0), "{name}");
         }
     }
 

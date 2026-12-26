@@ -558,6 +558,7 @@ fn what_an_edge_leaves_over_is_open_however_far_off_the_other_runs() {
 /// 2.52 / sqrt(64.09) = 0.3148 are open. The same whichever way the leaning edge is drawn and
 /// whichever wall is first.
 #[test]
+#[allow(clippy::disallowed_methods)] // the leaning edge's length, not ops computing geometry
 fn edges_that_lean_and_end_side_by_side_leave_nothing_open() {
     let length = 64.09_f64.sqrt();
     let (bottom, top) = ([20.0, 0.1, 0.0], [20.0, 0.4, 8.0]);
@@ -578,6 +579,69 @@ fn edges_that_lean_and_end_side_by_side_leave_nothing_open() {
                     }
                 };
                 assert!(as_expected, "{height}, {line:?}: {r:?}");
+            }
+        }
+    }
+}
+
+/// The parts of a curved edge beside the other's end are measured on the curve, not on its tangent
+/// (solidcraft#40234). Beside an edge from (0, 0.49) to p = (0, 1), arcs from y = 0.49 up, whose foot
+/// `q` of p has p - q along (-2, 1), towards their centre or from it, so that their tangent there
+/// leans by atan(1 / 2):
+/// - of radius 3.2 through q = (0.4, 0.8), turning up: to y = 1 it is
+///   `3.2 (atan(1 / 2) - asin((c_y - 1) / 3.2))` = 0.2200 long, less than the 0.2236 of the tangent.
+///   Trimmed at y = 1.002, all it has past q is 0.2222, shorter than the tangent's part, and it goes
+///   0.0022 past p, more than a micron: open. Trimmed level with p, it is not.
+/// - of radius 1 through q = (0.3, 0.85), turning away: to y = 1 it is
+///   `asin(1 - c_y) - atan(1 / 2)` = 0.1764 long, 0.0087 more than the tangent. Trimmed level with p
+///   nothing is open; trimmed at y = 1.002, the piece past q is.
+///
+/// The same whichever sheet is first.
+#[test]
+#[allow(clippy::disallowed_methods)] // the arcs' angles, not ops computing geometry
+fn a_curved_edge_is_open_where_it_goes_past_the_others_end() {
+    let straight = skinned_from([[0.0, 0.49, 0.0], [0.0, 1.0, 0.0]], [0.0, 0.0, -5.0]);
+    let lean = 0.5_f64.atan();
+    for (name, q, r, side) in [
+        ("up", [0.4, 0.8], 3.2, -1.0),
+        ("away", [0.3, 0.85], 1.0, 1.0),
+    ] {
+        let to_centre = side * r / 5.0_f64.sqrt();
+        let c = [q[0] + 2.0 * to_centre, q[1] - to_centre];
+        // the angle about the centre at `y`: to the right of a centre on the left, else to its left
+        let angle = |y: f64| {
+            let a = ((y - c[1]) / r).asin();
+            if side < 0.0 {
+                a
+            } else {
+                std::f64::consts::PI - a
+            }
+        };
+        for (top, is_open) in [(1.0, false), (1.002, true)] {
+            let (a, b) = (angle(0.49), angle(top));
+            let curved = ruled(5.0, |z| Curve::Arc {
+                center: [c[0], c[1], z],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: a.min(b),
+                end: a.max(b),
+            });
+            let past = r * (((top - c[1]) / r).asin() + side * -lean).abs();
+            for (at, result) in [
+                (1, between(&straight, &curved)),
+                (0, between(&curved, &straight)),
+            ] {
+                assert_eq!(result.seams.len(), 1, "{name}, {top}: {result:?}");
+                let found = open_lengths(&result);
+                let as_expected = if is_open {
+                    found.len() == 1
+                        && (found[0] - past).abs() <= 1e-9
+                        && result.open[0].sheet == at
+                } else {
+                    found.is_empty()
+                };
+                assert!(as_expected, "{name}, {top}, {past}: {result:?}");
             }
         }
     }
