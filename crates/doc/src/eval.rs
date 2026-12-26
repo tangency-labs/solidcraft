@@ -22936,12 +22936,23 @@ fn hole_reach(
         && !floor_under(st, at(bottom), dir, |b| !b.body.is_mesh() || in_hole_scope(mesh_scope, b));
     // Its bore runs on past the exit face as it does above the entry, never to the material
     // beyond: a floor ending on that face, which is rarely square to the axis to the last 1e-5 rad,
-    // crossed it and the cut left half of it across the exit (#17873).
+    // crossed it and the cut left half of it across the exit (#17873). As at the entry, it runs on
+    // past all of a slanted or curved exit face, or a wedge of it is left across the exit; where
+    // material beyond is in that longer way, past the face's level at the axis only. So too where
+    // material comes back nearer than the face rises (a flange just past it), which a run sized
+    // for the rise would take for the face's own.
     let bore_end = match (exits && from_position.is_none()).then(|| Plane::from_normal(at(bottom), dir)).flatten() {
-        Some(exit) => match hole_run_on(st, &exit, r, (size * 0.01).max(0.1), cut) {
-            (run, near) if near.is_empty() => bottom - run,
-            _ => bottom,
-        },
+        Some(exit) => {
+            let past = (size * 0.01).max(0.1);
+            let clear = |(run, near): (f64, Vec<(Body, f64)>)| near.is_empty().then_some(bottom - run);
+            let rise = entry_face_rise(st, &at(bottom), &exit, r);
+            let comes_back = rise > 0.0 && !hole_run_on(st, &exit, r, rise, cut).1.is_empty();
+            (!comes_back)
+                .then(|| hole_run_on_clearing(st, &exit, r, past + rise, rise, cut))
+                .and_then(clear)
+                .or_else(|| clear(hole_run_on(st, &exit, r, past, cut)))
+                .unwrap_or(bottom)
+        }
         None => bottom,
     };
     let exit = match far {

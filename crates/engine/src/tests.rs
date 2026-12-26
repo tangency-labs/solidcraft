@@ -5280,6 +5280,8 @@ fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
     }
 }
 
+mod leftover_wedge_at_hole_exit_saved;
+
 /// The default normal and the accepted numeric vector forms still make the same blind hole.
 #[test]
 fn hole_direction_accepts_numeric_vectors_and_the_default() {
