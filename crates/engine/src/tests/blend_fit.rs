@@ -4334,6 +4334,7 @@ fn a_round_between_a_cylinder_and_a_leaning_flat_builds_beside_the_seam() {
 /// foot, at 180 on the far side. The volumes are integrated apart from the kernel: at each height the
 /// ball that touches the wall and the flat from inside, of radius `d tan(a / 2)`, `a` the angle between
 /// them there, and the straight line between the two contacts. The turn changes none of them.
+/// The parts at 0 test the fix; `main` builds the turned ones right already, and they guard that.
 #[test]
 fn a_chamfer_between_a_cylinder_and_a_leaning_flat_has_one_size_wherever_the_seam_is() {
     for turn in [0.0, 20.0, 35.13, 45.0, 180.0] {

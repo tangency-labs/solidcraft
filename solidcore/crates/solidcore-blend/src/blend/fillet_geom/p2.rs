@@ -1682,7 +1682,8 @@ pub(crate) fn corner_section_contact(
 /// A chamfer that keeps one offset along its edge ([`keeps_one_offset`]) takes no section across the
 /// seam: where the wedge varies its setback is not the size asked but where the wedge was measured,
 /// and it is made so only where it always was, not where the seam alone had it refused. One 5 wide
-/// came out from 4 to 6.8 wide so (solidcraft#39942).
+/// came out from 4 to 6.8 wide so (solidcraft#39942). One offset on a wedge that doesn't vary is exact,
+/// but nothing here tells the two apart, so on purpose it goes without as well.
 ///
 /// # Errors
 ///
