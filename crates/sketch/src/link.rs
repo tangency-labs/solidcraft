@@ -186,7 +186,9 @@ pub enum LinkSource {
     /// goes on along the face's surface continued until the curve ends (#34823); without, it
     /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
     /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
-    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it. `fitted_turns`: where the curve
+    /// turns behind the face is told on the fitted projection alone, which can lose a part of it
+    /// (a design saved by 0.70.0, whose curves stay as they were made).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -198,6 +200,8 @@ pub enum LinkSource {
         past_edge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fitted_turns: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
