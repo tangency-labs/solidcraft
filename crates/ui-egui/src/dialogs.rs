@@ -8353,7 +8353,10 @@ fn auto_operation(app: &SolveApp, d: &mut Dialog) {
     if !matches!(d.kind, Kind::Extrude { auto_op: true, .. }) {
         return;
     }
-    let Some(params) = dialog_commands(app, d).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p) else { return };
+    // In the design's unit, as OK sends them: a bare -0.025 is -0.635 mm in an inch design.
+    let Some(params) = dialog_commands(app, &with_lengths_in_unit(app, d.clone())).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p) else {
+        return;
+    };
     // A new start (From Object, a start offset) puts the extrude somewhere else: the latch was
     // decided for the old one (#467). So does a profile moved by its offset, which can stand over
     // another body than the drawn one (#36512).
@@ -8431,7 +8434,7 @@ fn point_cut_into_body(app: &SolveApp, d: &mut Dialog) {
         return;
     }
     let cuts = |d: &Dialog| {
-        let params = dialog_commands(app, d).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p)?;
+        let params = dialog_commands(app, &with_lengths_in_unit(app, d.clone())).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p)?;
         solidcraft_engine::auto_operation(&app.session, &params).ok().flatten()
     };
     if cuts(d) == Some("cut") {
@@ -11598,6 +11601,15 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     commands_for_apply(app, d, false)
 }
 
+/// `d` with its bare lengths read in the design's unit, as every command made from it takes them.
+fn with_lengths_in_unit(app: &SolveApp, mut d: Dialog) -> Dialog {
+    for value in crate::length_input::fields(&app.session.doc, &mut d.kind) {
+        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
+    }
+    crate::length_input::extra(&mut d.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    d
+}
+
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
@@ -11616,10 +11628,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     // it has when editing one; an edit that gives another name renames it after the rebuild.
     let rename = feature_dialog_rename(app, &mut normalized)?;
     normalized.sync_material(&app.session);
-    for value in crate::length_input::fields(&app.session.doc, &mut normalized.kind) {
-        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
-    }
-    crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    let normalized = with_lengths_in_unit(app, normalized);
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
     apply_body_name(app, d, &mut cmds);

@@ -215,6 +215,10 @@ fn a_changed_profile_offset_decides_the_operation_again() {
     assert_eq!(set(&mut h, "-3", ""), (0, JOIN, true), "the drawn pad's middle is beside the block");
     assert_eq!(set(&mut h, "-3", "-0.6 mm"), (0, CUT, true), "the moved one's is over it");
     assert_eq!(set(&mut h, "-3", ""), (0, JOIN, true), "as drawn again");
+    // A bare number is in the design's unit, as OK sends it: -0.025 in is -0.635 mm, and the tail
+    // is gone. Asked with -0.025 mm the answer was Join (#36952 review).
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    assert_eq!(set(&mut h, "-3 mm", "-0.025"), (0, CUT, true), "in inches");
 }
 
 /// Press Pull on a hole's wall shows an arrow along the wall's normal: dragged 2 mm towards the
