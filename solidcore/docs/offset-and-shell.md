@@ -701,8 +701,7 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   no other second try, and share one limit of work (`second_try::within_its_work`), counted in the
   kernel's checks for a cancellation: a shell that needs more stays refused. The wall may be nearer
   than asked only at an edge past which the hollow opens square (`wall_kept_but_at_rims`): a corner
-  left 1.045 of a wall of 2 beside the end of an open slot side (solidcraft#40813). An inset that
-  kept a short wall because the one beside it closes first is measured so too.
+  left 1.045 of a wall of 2 beside the end of an open slot side (solidcraft#40813).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex

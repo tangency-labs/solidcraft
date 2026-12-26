@@ -1952,7 +1952,6 @@ pub(super) fn closes(
                 asked: false,
             }));
             if outlives(&links, d, tol, parallel) == Some(true) {
-                k.short_walls.note_outlived();
                 return Ok(false);
             }
         }

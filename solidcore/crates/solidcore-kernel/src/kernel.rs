@@ -923,7 +923,6 @@ impl InsetCrossings {
 pub struct ShortWalls {
     left_alone: Cell<bool>,
     met: Cell<bool>,
-    outlived: Cell<bool>,
     cut_off: Cell<bool>,
     slivers: Cell<bool>,
 }
@@ -945,16 +944,6 @@ impl ShortWalls {
     pub fn leave_alone(&self, leave: bool) -> bool {
         self.left_alone.set(leave);
         self.met.replace(false)
-    }
-
-    /// Notes that one stayed because a wall beside it closes first (tangency-labs/solidcraft#37404).
-    pub fn note_outlived(&self) {
-        self.outlived.set(true);
-    }
-
-    /// Whether one stayed for that since this was last called.
-    pub fn take_outlived(&self) -> bool {
-        self.outlived.replace(false)
     }
 
     /// Whether the slivers beside walls short over a part of their length are cut off.

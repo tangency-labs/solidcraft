@@ -6324,11 +6324,9 @@ fn shell_tracing_regions(
     let wall = -options.offset.distance;
     kernel.inside_out_regions.keep(false);
     kernel.walls_apart.trace(false);
-    kernel.short_walls.take_outlived();
     let first = shell_cutting_zones(kernel, original, options, faces);
     let dropped = kernel.inside_out_regions.keep(false);
     let met = kernel.walls_apart.trace(false);
-    let first = shell_measured_beside(kernel, original, faces, wall, first);
     let refused = match first {
         // (the rules for a touching wall are a second try at the whole shell already)
         Err(e)
@@ -6373,31 +6371,6 @@ fn shell_tracing_regions(
 /// but one took fewer than 360,000, and that one 740,000: 2 s. Blocks that stay refused can take 3
 /// million, 10 s.
 const REGION_TRIES_POLLS: u64 = 800_000;
-
-/// The shell `made`, refused where a short wall was left in its inset because one beside it closes
-/// first and its `wall` is thinner than asked. Such an inset was refused at that wall before, so
-/// what else is wrong in it never showed: a slot's roof one step under an open one's, with the
-/// hollow over both.
-fn shell_measured_beside(
-    kernel: &mut Kernel,
-    original: &Brep,
-    faces: &[FaceId],
-    wall: f64,
-    made: Result<SimpleShell>,
-) -> Result<SimpleShell> {
-    use crate::offset::wall_room::wall_kept_but_at_rims;
-    let made = made?;
-    if kernel.short_walls.take_outlived()
-        && !wall_kept_but_at_rims(kernel, original, &made.shell, faces, wall)?
-    {
-        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
-        return Err(SolidError::offset(
-            OP_SHELL,
-            OffsetFailure::Unsound { what },
-        ));
-    }
-    Ok(made)
-}
 
 /// Whether a shell was refused because the walls its inset was made with did not close: the merge
 /// failed over them, or the body it built is not sound. A refusal that names a face or a wall
