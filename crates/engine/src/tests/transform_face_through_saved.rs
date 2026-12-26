@@ -183,6 +183,95 @@ fn a_round_top_wider_than_its_wall_keeps_its_bulge_when_moved_down() {
     }
 }
 
+/// The part of the review of #39008's fix: a shallow ball top on a block about 18 x 18 x 27, tilted
+/// about its apex. 0.73.0 builds it; with the ball moved by the shift of its centre alone, 16.7
+/// sideways at 20 degrees, its pole left the top and the move was refused. The volumes are the
+/// ball's height integrated over the block's outline.
+#[test]
+fn a_ball_top_is_tilted_about_its_apex() {
+    let top = 27.010_771_659_387_69;
+    for (angle, want) in [(5, 8_509.356_549_756), (10, 8_505.057_439_201), (20, 8_486.049_058_259), (45, 8_289.196_939_080)] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-9.004645701102978, -8.93075160438223, 0], "length": 18.009291402205957, "width": 17.86150320876446, "height": top, "body_name": "B"}),
+        );
+        run(
+            &mut s,
+            "solid.sphere",
+            json!({"center": [0, 0, -21.853545909563646], "radius": 48.864317568951336, "operation": "intersect", "targets": ["B"]}),
+        );
+        run(
+            &mut s,
+            "solid.transform_face",
+            json!({"body": "B", "face": [0, 0, top], "translate": [0, 0, 0], "origin": [0, 0, top], "axis": [1, 0, 0], "angle": format!("{angle} deg")}),
+        );
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{angle}: {:?}", s.model.results);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{angle}: {} not {want}", volume(&mut s));
+    }
+}
+
+/// A block 24 high under a cylinder's round top, `length` x `width`, the cylinder along `axis` with
+/// its top line at 24.
+fn block_under_a_cylinder(length: f64, width: f64, radius: f64, axis: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-length / 2.0, -width / 2.0, 0], "length": length, "width": width, "height": 24, "body_name": "B"}));
+    let [x, y, z] = axis;
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": radius, "height": 120, "base": [-60.0 * x, -60.0 * y, 24.0 - radius - 60.0 * z], "axis": axis, "operation": "intersect", "targets": ["B"]}),
+    );
+    s
+}
+
+/// The same with a cylinder's round top (#39008), rolled about its top line: 0.73.0 builds these, and
+/// with the cylinder shifted alone its seam came to lie on the top, which was refused. Across the
+/// block the height is `h + sqrt(r^2 - (y - m)^2)`, `m` and `h` the axis after the roll.
+#[test]
+fn a_cylinder_top_is_rolled_about_its_top_line() {
+    for (width, r, degrees) in [(16.0, 16.0, -20.0), (16.0, 18.0, -30.0), (20.0, 15.0, -10.0), (24.0, 20.0, -20.0), (16.0, 16.0, 20.0)] {
+        let mut s = block_under_a_cylinder(20.0, width, r, [1.0, 0.0, 0.0]);
+        run(
+            &mut s,
+            "solid.transform_face",
+            json!({"body": "B", "face": [0, 0, 24], "translate": [0, 0, 0], "origin": [0, 0, 24], "axis": [1, 0, 0], "angle": format!("{degrees} deg")}),
+        );
+        let what = format!("{width} wide, radius {r}, {degrees} degrees");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+        let turn = degrees / 180.0 * PI;
+        let (m, h) = (r * cad_geom::det::sin(turn), 24.0 - r * cad_geom::det::cos(turn));
+        let area = |y: f64| h * y + ((y - m) * (r * r - (y - m) * (y - m)).sqrt() + r * r * ((y - m) / r).det_asin()) / 2.0;
+        let want = 20.0 * (area(width / 2.0) - area(-width / 2.0));
+        assert!(rel(volume(&mut s), want) < 1e-9, "{what}: {} not {want}", volume(&mut s));
+    }
+}
+
+/// A round top of radius 18 that runs across a 16 x 16 block from corner to corner, moved sideways
+/// so far that the cylinder's own seam lies across one of the block's upright edges. The cylinder
+/// ended there, and a flat of its own took off the corner without a message: 5715.749 mm³ and a
+/// seventh face, where the part has 5717.173 (0.73.0, and `main` of 26 December 2026). Now the move is
+/// refused and the block stays as it was. Moved the other way, which gives the same part turned
+/// round, the seam is not in the way and the corner is the cylinder's.
+#[test]
+fn a_round_top_moved_past_its_seam_does_not_lose_a_corner() {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let faces = |s: &mut Session| {
+        let faces = run(s, "model.faces", json!({"body": "B"}));
+        faces.as_array().or_else(|| faces["faces"].as_array()).unwrap().len()
+    };
+    for (x, y, want) in [(1.0, -1.0, Some(5_969.505_849_594)), (4.0, -4.0, None), (-4.0, 4.0, Some(5_717.172_838_130))] {
+        let mut s = block_under_a_cylinder(16.0, 16.0, 18.0, [half, half, 0.0]);
+        let before = volume(&mut s);
+        let moved = s.execute("solid.transform_face", &json!({"body": "B", "face": [0, 0, 24], "translate": [x, y, 0]}));
+        assert_eq!(moved.is_err(), want.is_none(), "({x}, {y}): {moved:?}");
+        assert_eq!(faces(&mut s), 6, "({x}, {y})");
+        let want = want.unwrap_or(before);
+        assert!(rel(volume(&mut s), want) < 1e-9, "({x}, {y}): {} not {want}", volume(&mut s));
+    }
+}
+
 /// `transform-face-round-top-bulb-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run
 /// --save`): that wall with its top moved up 5, which 0.71.0 made 111.232 mm³ too large, the two
 /// parts of the cylinder outside the walls (#39008). It opens as saved, the rebuild says the wall

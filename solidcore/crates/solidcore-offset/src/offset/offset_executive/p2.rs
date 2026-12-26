@@ -5975,23 +5975,44 @@ pub fn local_operation_simple(
 }
 
 /// (not upstream) [`local_operation_simple`] of one face onto its support moved
-/// ([`crate::topology::brep::local_operation::transformed_face_surface`]).
+/// ([`crate::topology::brep::local_operation::transformed_face_surface`]): onto
+/// [`MovedSupport::surface`], and where that is refused onto [`MovedSupport::as_asked`], the same
+/// points with the poles and the seam elsewhere. Each is built by the same rules and held to the
+/// same checks, and what the first builds stays as it is.
 ///
 /// # Errors
 ///
-/// Those of [`local_operation_simple`].
+/// Those of [`local_operation_simple`]: the first's, where both are refused.
 pub fn local_operation_moved(
     kernel: &mut Kernel,
     b: &mut Brep,
     face: FaceId,
     onto: MovedSupport,
 ) -> Result<()> {
-    let how = Moves {
-        turned_over: onto.turned_over,
-        rigid: true,
-        ..Moves::default()
+    let MovedSupport {
+        surface,
+        turned_over,
+        as_asked,
+    } = onto;
+    let mut onto = |surface, turned_over| {
+        let how = Moves {
+            turned_over,
+            rigid: true,
+            ..Moves::default()
+        };
+        local_operation_simple_for_thread(kernel, b, &[face], vec![surface], how).map(drop)
     };
-    local_operation_simple_for_thread(kernel, b, &[face], vec![onto.surface], how).map(drop)
+    let refused = match onto(surface, turned_over) {
+        Err(e) if !e.is_unported_or_cancelled() => e,
+        done => return done,
+    };
+    let Some(asked) = as_asked else {
+        return Err(refused);
+    };
+    match onto(asked, false) {
+        Err(e) if !e.is_unported_or_cancelled() => Err(refused),
+        done => done,
+    }
 }
 
 /// [`local_operation_simple`], and whether it moved a skin of the body over another whole

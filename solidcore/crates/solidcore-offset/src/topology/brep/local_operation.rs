@@ -4984,6 +4984,10 @@ pub struct MovedSupport {
     /// direction on the face and the same direction moved may then be opposite, so comparing the
     /// two tells nothing (`OffsetExecutive::set_turned_over`, solidcraft#39008).
     pub turned_over: bool,
+    /// The support of a ball or a cylinder moved by the whole motion, where `surface` leaves out
+    /// a turn onto itself of less than a right angle: the same points with the poles and the seam
+    /// elsewhere. [`local_operation_moved`] takes it where `surface` is refused.
+    pub as_asked: Option<Surface>,
 }
 
 /// Not upstream (solidcraft#39008): `motion` as it moves the support `own` of a face whose middle
@@ -5159,9 +5163,27 @@ pub fn transformed_face_surface(
         }
         return Ok(None);
     }
+    // (solidcraft#39008) a tilt of a shallow ball top about its apex shifts the ball's centre far
+    // sideways, and shifted only, its pole leaves the top, where the turn as asked holds it: the
+    // extended offset keeps a pole and a seam where the face has them. So a cylinder's seam. From a
+    // right angle on, a direction on the face and the same one turned tell nothing of each other,
+    // and the wrong side of the ball was taken without a message
+    let ball = matches!(
+        AnalyticSupport::of(own),
+        Some(AnalyticSupport::Sphere { .. })
+    );
+    let turned_onto_itself = left.is_some() && det::cos(angle) > 0.0;
+    let as_asked = if turned_onto_itself && (ball || cylinder_axis(own).is_some()) {
+        let mut asked = own.copy(k)?;
+        asked.transform(k, &motion.placement, None)?;
+        Some(asked)
+    } else {
+        None
+    };
     Ok(Some(MovedSupport {
         surface: moved,
         turned_over,
+        as_asked,
     }))
 }
 
