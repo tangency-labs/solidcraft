@@ -11480,13 +11480,17 @@ fn a_projection_in_an_older_design_is_known_from_when_it_opens() {
         let was = [hangs_at(&s, "B"), hangs_at(&s, "C")];
         let mut s = saved_by_an_older_release(&s);
         edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
-        edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [40, 14]}));
         if what == "frozen" {
             run(&mut s, "sketch.resume_link", json!({"sketch": "B", "links": ["j1"]}));
         }
-        for (name, was) in ["B", "C"].into_iter().zip(was) {
-            let is = hangs_at(&s, name);
-            assert!(is.dist(was) < 1e-6 && said(&s).is_empty(), "{what}, {name}: {was:?} went to {is:?}, {:?}", said(&s));
+        for step in ["reversed", "refined"] {
+            if step == "refined" {
+                edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [40, 14]}));
+            }
+            for (name, was) in ["B", "C"].into_iter().zip(was) {
+                let is = hangs_at(&s, name);
+                assert!(is.dist(was) < 1e-6 && said(&s).is_empty(), "{what}, {step}, {name}: {was:?} went to {is:?}, {:?}", said(&s));
+            }
         }
     }
 }
