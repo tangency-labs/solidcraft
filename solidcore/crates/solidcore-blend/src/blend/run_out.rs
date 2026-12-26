@@ -58,6 +58,7 @@ use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
+use crate::kernel::CancelToken;
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
@@ -3214,16 +3215,24 @@ pub struct ChamferCutSeparation {
 
 impl ChamferCutSeparation {
     /// Indices of the pairs that need a proof their clipped pieces are separate.
-    pub fn pairs(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
+    pub fn pairs<'a>(
+        &'a self,
+        stop: Option<&'a CancelToken>,
+    ) -> impl Iterator<Item = Result<[usize; 2]>> + 'a {
         self.picks.iter().enumerate().flat_map(move |(i, (a, da))| {
             self.picks
                 .iter()
                 .enumerate()
                 .skip(i + 1)
                 .filter_map(move |(j, (b, db))| {
+                    if let Some(error) =
+                        stop.and_then(|stop| stop.check("blend::run_out::chamfer_cut_pairs").err())
+                    {
+                        return Some(Err(error));
+                    }
                     (!a.vertices.iter().any(|v| b.vertices.contains(v))
                         && chamfer_sections_near(a, b, [*da, *db], self.tolerance))
-                    .then_some([i, j])
+                    .then_some(Ok([i, j]))
                 })
         })
     }
@@ -3317,6 +3326,7 @@ pub fn plan_chamfer_cut(
     let mut check_separation = false;
     for (i, (a, da)) in picks.iter().enumerate() {
         for (j, (b, db)) in picks.iter().enumerate().skip(i + 1) {
+            k.check_cancelled("blend::run_out::plan_chamfer_cut")?;
             if !chamfer_sections_near(a, b, [*da, *db], tolerance) {
                 continue;
             }
@@ -5224,6 +5234,24 @@ mod tests {
             .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
         let i = usize::from(w.normals[0].z < 0.5);
         Ok((w, w.faces[i], w.into[i]))
+    }
+
+    #[test]
+    fn chamfer_pair_scan_polls_even_when_the_pair_is_skipped() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        let separation = ChamferCutSeparation {
+            picks: vec![(w, 0.5), (w, 0.5)],
+            tolerance: 1e-8,
+        };
+        assert!(separation.pairs(None).next().is_none());
+        let spent = CancelToken::with_fuel(0);
+        assert!(matches!(
+            separation.pairs(Some(&spent)).next(),
+            Some(Err(SolidError::OutOfFuel { .. }))
+        ));
+        Ok(())
     }
 
     /// A short excursion between the samples of `is_linear` does not cover the line.

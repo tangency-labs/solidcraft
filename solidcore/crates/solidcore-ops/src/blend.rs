@@ -11401,7 +11401,8 @@ fn blend_running_out(
         return Ok(None);
     };
     if let Some(separation) = separation {
-        if !chamfer_cuts_are_apart(&snapshot, &plans, separation.pairs())? {
+        let stop = crate::cancel::current();
+        if !chamfer_cuts_are_apart(&snapshot, &plans, separation.pairs(stop.as_ref()))? {
             return Ok(None);
         }
     }
@@ -12285,13 +12286,14 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
 fn chamfer_cuts_are_apart(
     body: &Body,
     plans: &[solidcore::blend::run_out::RunOut],
-    pairs: impl Iterator<Item = [usize; 2]>,
+    pairs: impl Iterator<Item = solidcore::Result<[usize; 2]>>,
 ) -> Result<bool> {
     use std::collections::hash_map::Entry;
 
     let tolerance = body.tolerance()?;
     let mut cuts = HashMap::new();
-    for [a, b] in pairs {
+    for pair in pairs {
+        let [a, b] = pair.map_err(status)?;
         for index in [a, b] {
             if let Entry::Vacant(slot) = cuts.entry(index) {
                 let Some(plan) = plans.get(index) else {
