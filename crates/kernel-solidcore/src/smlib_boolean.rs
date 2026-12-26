@@ -157,14 +157,16 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
-    /// a spherical face still fails, up to three times more with its sphere read another way
-    /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]). Where an
-    /// edge that grazes a face crossed it twice close together, the answer is held against points of
-    /// the two bodies ([`disproved`]): where all that fails or a point proves it wrong, all of it is
-    /// tried again with one vertex for both ([`solidcore_ops::session::settling_grazes`], #37299),
-    /// and that answer is to pass the same ([`agrees`]).
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where a curve ends
+    /// beside a pole with its end put on it ([`solidcore_ops::session::settling_poles`],
+    /// #29854), and where a body with a spherical face still fails, up to three times more with its
+    /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
+    /// less than one of its pieces is tried again too, and refused where no try holds them
+    /// ([`lost_a_piece`]). Where an edge that grazes a face crossed it twice close together, the
+    /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
+    /// point proves it wrong, it is tried again with one vertex for both
+    /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
+    /// ([`agrees`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
@@ -176,11 +178,14 @@ mod smlib {
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips, 0.0).map(Err),
             )
         };
+        let passes = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let integrates = |r: &Result<Option<Body>>| passes(r) && r.as_ref().map_or(true, |made| made.as_ref().is_none_or(integrates));
+        let attempt = || solidcore_ops::session::settling_poles(contacts, integrates);
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the second way now, and so is one that may be wrong however it is judged, for two
             // crossings kept apart
-            let (made, apart) = solidcore_ops::session::noting_grazes(contacts);
+            let (made, apart) = solidcore_ops::session::noting_grazes(attempt);
             match &made {
                 Ok(_) if apart => {}
                 Ok(Some(body)) => {
@@ -197,10 +202,9 @@ mod smlib {
                 Err(_) => {}
             }
         }
-        let taken = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
         let made = solidcore_ops::session::settling_grazes(
-            || settled(&[a, b], contacts, taken),
-            taken,
+            || settled(&[a, b], attempt, passes),
+            passes,
             |r| disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err),
             |r| agrees(a, b, op, r.as_ref().map(Option::as_ref)),
         );
@@ -384,7 +388,14 @@ mod smlib {
     /// measures 0. Its volume is integrated, and kept with the body, only where the cheap answer
     /// does not settle it. `true` for stopped work, which is not to be tried again.
     fn measures(body: &Body) -> bool {
-        crate::blend::clearly_encloses_volume(body) || body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
+        crate::blend::clearly_encloses_volume(body) || integrates(body)
+    }
+
+    /// Whether the volume of `body` integrates. Beside a pole a trim within its tolerance can
+    /// still sweep far round it, and a body that passes the check then has no measure (#29854).
+    /// `true` for stopped work, which is not to be tried again.
+    fn integrates(body: &Body) -> bool {
+        body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
     }
 
     /// Whether `made` is in no more pieces than `of`, the body it was made from (or is no body).
@@ -550,13 +561,14 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
-        let taken = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
-        let attempt = || settled(bodies, contacts, taken);
+        let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
+        let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
+        let attempt = || settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
         // (only the union of two can be held against points of its pieces)
         let made = match bodies {
             [a, b] => solidcore_ops::session::settling_grazes(
                 attempt,
-                taken,
+                passes,
                 |r| disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err),
                 |r| agrees(a, b, BoolOp::Union, r.as_ref().map(Some)),
             ),

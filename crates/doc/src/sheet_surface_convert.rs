@@ -68,7 +68,7 @@ use solidcraft_kernel::{Body, FaceSurface, face_surface};
 use crate::sheet::FlatWork;
 
 use crate::sheet::{BendReliefShape, ReliefShape};
-use crate::sheet_surface::{ConvertedEdge, Piece, PieceSource, Pieces, RegionOrigins, Regions, charge_sources, entry, split_sources};
+use crate::sheet_surface::{ConvertedEdge, ON_LINE, Piece, PieceSource, Pieces, RegionOrigins, Regions, charge_sources, entry, split_sources};
 use crate::{DocError, ModelBody, Result};
 
 /// Normals closer than this (radians) meet smoothly: the sheet runs on across their edge.
@@ -3897,11 +3897,27 @@ fn tear_slits(sheet: &Sheet, dev: &Development, torn: &[(usize, usize, bool)], d
     out
 }
 
-/// The stretches of the cut `[a, b]` that lie in the material of the flat `regions`: the line split
-/// where it crosses their loops, each piece kept where its middle lies inside an outline and in
-/// none of its holes. A notch through a junction's far edge leaves the cut from the bend line out
-/// to the notch's edge; where it takes the whole line, no cut is left.
+/// The stretches of the cut `[a, b]` that lie in the material of the flat `regions`: the line less
+/// what runs along an edge of their loops, split where it crosses them, each piece kept where its
+/// middle lies inside an outline and in none of its holes. A notch through a junction's far edge
+/// leaves the cut from the bend line out to the notch's edge; where it takes the whole line, no
+/// cut is left. Along an edge the blank is cut already, and whether a point on it is inside is a
+/// toss-up: a tear ends where the plate does, not at the end of the flange's free side (#39416).
 pub(crate) fn in_material(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
+    let cut = Seg2::Line { a, b };
+    let edges = regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs);
+    let along: Vec<Seg2> = edges.filter_map(|edge| cut.shared_with(edge, ON_LINE)).collect();
+    cut.uncovered_by(&along, ON_LINE)
+        .iter()
+        .flat_map(|piece| between_crossings(regions, [piece.start(), piece.end()]))
+        // A rounding at a piece's end is no cut.
+        .filter(|[p, q]| p.dist(*q) > ON_LINE)
+        .collect()
+}
+
+/// The stretches of `[a, b]`, which runs along no edge of the flat `regions`, inside them (see
+/// [`in_material`]).
+fn between_crossings(regions: &[Region2], [a, b]: [Vec2; 2]) -> Vec<[Vec2; 2]> {
     let line = [Seg2::Line { a, b }];
     let mut at = vec![0.0, 1.0];
     for l in regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)) {
@@ -5599,12 +5615,25 @@ impl SurfaceSheet {
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by
-    /// the panels' order). None where no panel does.
+    /// the panels' order). None where no panel does. Laid flat, the plane is read straight onto
+    /// the flat, whatever the regions lie on: a panel, a bend or a roll.
     pub fn flat_of(&self, plane: &Plane, regions: &[Region2]) -> Option<Vec<Region2>> {
+        let normal = plane.normal();
+        let parallel = |z: Vec3| z.cross(normal).len() <= 1e-6;
+        if self.unfolded {
+            if !parallel(self.flat.z) {
+                return None;
+            }
+            let inv = self.flat.inverse();
+            let map = |p: Vec2| {
+                let q = inv.point(plane.to_world(p));
+                Vec2::new(q.x, q.y)
+            };
+            return Some(regions.iter().map(|r| rigid_region(r, map)).collect());
+        }
         let dev = self.develop().ok()?;
         let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
         let first = regions.first()?.interior_point();
-        let normal = plane.normal();
         let chart = |frame: &Rigid3, p: Vec2| {
             let q = frame.inverse().point(plane.to_world(p));
             Vec2::new(q.x, q.y)
@@ -5613,7 +5642,7 @@ impl SurfaceSheet {
         let mut best: Option<(f64, &Panel, Rigid2, Rigid3)> = None;
         for (i, (panel, frame)) in self.sheet.panels.iter().zip(&frames).enumerate() {
             let (Surface::Plane, Some(frame), Some(Some(at))) = (&panel.surface, frame, dev.placements.get(i)) else { continue };
-            if frame.z.cross(normal).len() > 1e-6 || !crate::sheet_surface_cuts::holds(&panel.region.outer, chart(frame, first)) {
+            if !parallel(frame.z) || !crate::sheet_surface_cuts::holds(&panel.region.outer, chart(frame, first)) {
                 continue;
             }
             let d = (frame.shift - plane.origin).dot(normal).abs();
@@ -6459,6 +6488,48 @@ mod tests {
         let got = extent_across(&arch, (Vec2::new(-1.0, 1.0), Vec2::X));
         assert!(got.is_some_and(|g| near(g, (3.0 - reach, 3.0 + reach))), "{got:?}");
         assert_eq!(extent_across(&arch, (Vec2::new(-1.0, 3.0), Vec2::X)), None);
+    }
+
+    /// A cut keeps to the material: not along an edge, on whichever side of it the material lies, for
+    /// all of the edge or a part of it, nor through a hole (#39416). An L, 10 x 10 less its corner
+    /// past (4, 4), with a hole x 1 … 2, y 1 … 3; and a strip with a round hole of radius 1.
+    #[test]
+    fn a_cut_keeps_to_the_material_and_off_the_outline() {
+        use super::in_material;
+        use solidcraft_geom::Vec2Geom;
+        let v = Vec2::new;
+        let l = Region2 {
+            outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(4.0, 4.0), v(4.0, 10.0), v(0.0, 10.0)]),
+            holes: vec![Loop2::polygon(&[v(1.0, 1.0), v(1.0, 3.0), v(2.0, 3.0), v(2.0, 1.0)])],
+        };
+        let disc = Loop2 { segs: vec![Seg2::Arc { center: v(7.0, 2.0), radius: 1.0, start: 0.0, sweep: 2.0 * PI }] };
+        let round = Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(0.0, 4.0)]), holes: vec![disc] };
+        let check = |r: &Region2, cut: [Vec2; 2], want: &[[Vec2; 2]]| {
+            // Run either way, a cut keeps the same stretches.
+            for back in [false, true] {
+                let [a, b] = if back { [cut[1], cut[0]] } else { cut };
+                let mut got = in_material(std::slice::from_ref(r), [a, b]);
+                if back {
+                    got = got.into_iter().rev().map(|[p, q]| [q, p]).collect();
+                }
+                let near = got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(p, q)| p.dist(*q) < 1e-9);
+                assert!(near, "{cut:?}, back {back}: {got:?}, not {want:?}");
+            }
+        };
+        // Up to the inside corner, then along the edge above it (material left of it) or beside it
+        // (material below it), and on past the outline.
+        check(&l, [v(4.0, 1.0), v(4.0, 12.0)], &[[v(4.0, 1.0), v(4.0, 4.0)]]);
+        check(&l, [v(1.0, 4.0), v(12.0, 4.0)], &[[v(1.0, 4.0), v(4.0, 4.0)]]);
+        // On a part of an edge only, and along the outline's own sides.
+        check(&l, [v(4.0, 5.0), v(4.0, 7.0)], &[]);
+        check(&l, [v(0.0, 0.0), v(10.0, 0.0)], &[]);
+        check(&l, [v(0.0, 2.0), v(0.0, 9.0)], &[]);
+        // Past a hole, along its side: what lies before it and after it; and through it.
+        check(&l, [v(2.0, 0.0), v(2.0, 10.0)], &[[v(2.0, 0.0), v(2.0, 1.0)], [v(2.0, 3.0), v(2.0, 10.0)]]);
+        check(&l, [v(0.0, 2.0), v(10.0, 2.0)], &[[v(0.0, 2.0), v(1.0, 2.0)], [v(2.0, 2.0), v(10.0, 2.0)]]);
+        // Through a round hole 0.6 above its centre, where it is 1.6 across, and clear of every edge.
+        check(&round, [v(5.0, 2.6), v(9.0, 2.6)], &[[v(5.0, 2.6), v(6.2, 2.6)], [v(7.8, 2.6), v(9.0, 2.6)]]);
+        check(&round, [v(1.0, 1.0), v(4.0, 3.0)], &[[v(1.0, 1.0), v(4.0, 3.0)]]);
     }
 
     /// #21829: a cone frustum roll must be recognized and converted at any sweep angle (not only

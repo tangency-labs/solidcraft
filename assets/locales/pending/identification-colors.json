@@ -1,0 +1,56 @@
+{
+  "en": {
+    "cmd.appearance.identification_color": "Identification Color",
+    "ui.identification_color.hint": "Show this color in Component Colors only. Physical Material and Appearance stay unchanged.",
+    "ui.identification_color.uniform": "Show one color",
+    "ui.identification_color.uniform_hint": "Temporarily hide individual colors. Uncheck to show them again."
+  },
+  "en-GB": {
+    "cmd.appearance.identification_color": "Identification Colour",
+    "ui.identification_color.hint": "Show this colour in Component Colours only. Physical Material and Appearance stay unchanged.",
+    "ui.identification_color.uniform": "Show one colour",
+    "ui.identification_color.uniform_hint": "Temporarily hide individual colours. Untick to show them again."
+  },
+  "ar": {
+    "cmd.appearance.identification_color": "لون التمييز",
+    "ui.identification_color.hint": "يظهر هذا اللون في ألوان المكونات فقط. تبقى المادة الفيزيائية والمظهر دون تغيير.",
+    "ui.identification_color.uniform": "إظهار لون واحد",
+    "ui.identification_color.uniform_hint": "إخفاء الألوان الفردية مؤقتًا. ألغِ التحديد لإظهارها مجددًا."
+  },
+  "de": {
+    "cmd.appearance.identification_color": "Kennfarbe",
+    "ui.identification_color.hint": "Die Kennfarbe ist nur bei aktivierten Komponentenfarben sichtbar. Physikalisches Material und Erscheinungsbild bleiben unverändert.",
+    "ui.identification_color.uniform": "Einheitliche Farbe anzeigen",
+    "ui.identification_color.uniform_hint": "Einzelfarben vorübergehend ausblenden. Entferne das Häkchen, um sie wieder anzuzeigen."
+  },
+  "he": {
+    "cmd.appearance.identification_color": "צבע זיהוי",
+    "ui.identification_color.hint": "הצבע מוצג רק בצבעי רכיבים. החומר הפיזיקלי והמראה נשארים ללא שינוי.",
+    "ui.identification_color.uniform": "הצגת צבע אחיד",
+    "ui.identification_color.uniform_hint": "הסתרה זמנית של צבעים נפרדים. ביטול הסימון יציג אותם שוב."
+  },
+  "ja": {
+    "cmd.appearance.identification_color": "識別色",
+    "ui.identification_color.hint": "コンポーネントの色分けを有効にしたときだけこの色を表示します。物理マテリアルと外観は変わりません。",
+    "ui.identification_color.uniform": "単色で表示",
+    "ui.identification_color.uniform_hint": "個別の色を一時的に非表示にします。チェックを外すと再び表示します。"
+  },
+  "ko": {
+    "cmd.appearance.identification_color": "식별 색상",
+    "ui.identification_color.hint": "구성 요소 색상을 켰을 때만 이 색상을 표시합니다. 물리 재질과 외관은 변경되지 않습니다.",
+    "ui.identification_color.uniform": "한 가지 색상으로 표시",
+    "ui.identification_color.uniform_hint": "개별 색상을 일시적으로 숨깁니다. 선택을 해제하면 다시 표시됩니다."
+  },
+  "vi": {
+    "cmd.appearance.identification_color": "Màu nhận dạng",
+    "ui.identification_color.hint": "Chỉ hiển thị màu này khi bật Màu cụm chi tiết. Vật liệu vật lý và vẻ ngoài không thay đổi.",
+    "ui.identification_color.uniform": "Hiển thị một màu",
+    "ui.identification_color.uniform_hint": "Tạm ẩn các màu riêng. Bỏ chọn để hiển thị lại."
+  },
+  "zh": {
+    "cmd.appearance.identification_color": "标识颜色",
+    "ui.identification_color.hint": "仅在启用组件颜色时显示此颜色。物理材质和外观保持不变。",
+    "ui.identification_color.uniform": "显示统一颜色",
+    "ui.identification_color.uniform_hint": "暂时隐藏各自的颜色。取消勾选可再次显示这些颜色。"
+  }
+}
