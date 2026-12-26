@@ -1403,9 +1403,9 @@ pub(crate) fn measure_items(s: &Session, items: &Value, outside_angle: bool) -> 
             let normal = |sel: Option<&Sel>| matches!(sel, Some(Sel::Face { .. } | Sel::Plane { .. } | Sel::Profile { .. }));
             let angle = if normal(sels.first()) == normal(sels.get(1)) { to_normal } else { 90.0 - to_normal };
             out.angle_deg = Some(json!(angle));
-            // Only a corner has an outside. Lines apart or crossing are read by the angle of
-            // their directions, faces by that of their normals: neither is one side of a corner.
-            out.outside_angle = corner.filter(|corner| outside_angle && corner.plane().is_some()).map(|corner| OutsideAngle {
+            // Only a corner whose lines meet has an outside. Lines apart or crossing are read by the
+            // angle of their directions, faces by that of their normals: neither is one side of a corner.
+            out.outside_angle = corner.filter(|corner| outside_angle && corner.is_closed() && corner.plane().is_some()).map(|corner| OutsideAngle {
                 angle_deg: 360.0 - angle,
                 vertex: corner.vertex.into(),
                 legs: corner.legs.map(Into::into),

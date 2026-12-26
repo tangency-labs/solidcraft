@@ -9,6 +9,9 @@ use crate::vec_geom::Vec3Geom;
 /// that), are one corner.
 const SAME_END: f64 = 1e-6;
 
+/// Two ends this near (mm) are one point, as a sketch joins them, whatever the segments' length.
+const SAME_POINT: f64 = 1e-6;
+
 /// The least sine of the angle between two legs that lie in one plane only.
 const LEAST_SINE: f64 = 1e-6;
 
@@ -19,6 +22,8 @@ pub struct SharedCorner {
     pub vertex: Vec3,
     /// The unit direction of each segment away from the corner.
     pub legs: [Vec3; 2],
+    /// How far the second segment's end is from the first one's.
+    pub gap: f64,
 }
 
 impl SharedCorner {
@@ -38,7 +43,15 @@ impl SharedCorner {
         Some(Self {
             vertex: p,
             legs: [(end_a - p).normalized()?, (end_b - q).normalized()?],
+            gap: p.dist(q),
         })
+    }
+
+    /// Whether the ends meet in one point. The ends of long segments count as a corner from
+    /// farther apart ([`Self::of`]), but with a gap between them no side is closed off.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.gap <= SAME_POINT
     }
 
     /// The cosine of the angle between the legs.
@@ -107,6 +120,22 @@ mod tests {
         ] {
             assert_eq!(SharedCorner::of(line, other), None, "{other:?}");
         }
+    }
+
+    /// Two segments 1000 long: ends 0.0005 apart are still read as a corner, but not a closed one.
+    #[test]
+    fn a_corner_is_closed_only_where_the_ends_meet() {
+        let line = [v(0.0, 0.0, 0.0), v(1000.0, 0.0, 0.0)];
+        for (gap, closed) in [(0.0, true), (5e-7, true), (2e-6, false), (5e-4, false)] {
+            let corner =
+                SharedCorner::of(line, [v(0.0, gap, 0.0), v(-600.0, 800.0 + gap, 0.0)]).unwrap();
+            assert!((corner.cosine() + 0.6).abs() < 1e-12 && (corner.gap - gap).abs() < 1e-15);
+            assert_eq!(corner.is_closed(), closed, "{gap} apart");
+        }
+        assert_eq!(
+            SharedCorner::of(line, [v(0.0, 2e-3, 0.0), v(-600.0, 800.0, 0.0)]),
+            None
+        );
     }
 
     /// Straight on (180 degrees) and doubled back (0 degrees) there is a corner but no outside.

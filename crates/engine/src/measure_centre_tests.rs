@@ -241,6 +241,16 @@ fn items_without_a_corner_have_no_outside_angle() {
         let r = outside(&mut s, &items);
         assert!(close(&r["angle_deg"], want, 1e-9) && r.get("outside_angle").is_none(), "{r}");
     }
+    // Long lines 0.0005 mm apart: read as a corner's angle, 126.87°, but there is a gap between them.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for points in [json!([[0, 0], [1000, 0]]), json!([[0, 0.0005], [-600, 800.0005]])] {
+        run(&mut s, "sketch.line", json!({ "points": points }));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let r = outside(&mut s, &[line("l1"), line("l2")]);
+    assert!(close(&r["distance_mm"], 0.0005, 1e-9) && close(&r["angle_deg"], (-0.6f64).det_acos().to_degrees(), 1e-6), "{r}");
+    assert!(r.get("outside_angle").is_none(), "{r}");
 }
 
 /// A face or edge named by body and index alone measures as it does with a point on it (#14011).
