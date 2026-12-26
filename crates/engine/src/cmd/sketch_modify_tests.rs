@@ -13496,3 +13496,44 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     assert!(both.contains("unknown curve `l1`"), "{both}");
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
 }
+
+/// #39672: deleting one copy of a sketch pattern turns the others into ordinary geometry; the reply
+/// names the pattern, from the Delete key's command too. Deleting every copy, the whole pattern or
+/// something outside it releases nothing.
+#[test]
+fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
+    let drawn = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 40], [10, 40]], "ids": ["apart"]}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 4, "spacing": 10}));
+        let id = made["pattern"].as_str().unwrap().to_string();
+        let sketch = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        let copies: Vec<String> = sketch.patterns[0].instances.iter().flat_map(|i| i.curves.clone()).filter(|c| c != "c1").collect();
+        assert_eq!(copies.len(), 3);
+        (s, id, copies)
+    };
+    let (_, _, copies) = drawn();
+    let everything: Vec<String> = copies.iter().cloned().chain(["c1".to_string()]).collect();
+    for (gone, releases) in [
+        (vec![copies[1].clone()], true),
+        (vec!["c1".to_string()], true),
+        (copies.clone(), false),
+        (everything, false),
+        (vec!["apart".to_string()], false),
+    ] {
+        let items: Vec<Value> = gone.iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+        for (command, params) in [("sketch.delete", json!({"entities": gone})), ("selection.delete", json!({"items": items}))] {
+            let (mut s, id, _) = drawn();
+            let reply = run(&mut s, command, params);
+            let named = reply.get("released_patterns").cloned();
+            assert_eq!(named, releases.then(|| json!([id])), "{command} {gone:?}: {reply}");
+        }
+    }
+    // The sketch goes in the same delete, and the copies left with it: nothing is released.
+    let (mut s, _, copies) = drawn();
+    let items = json!([{"type": "sketch_curve", "id": copies[1]}, {"type": "feature", "id": s.active_sketch.unwrap()}]);
+    let reply = run(&mut s, "selection.delete", json!({"items": items}));
+    assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
+}
