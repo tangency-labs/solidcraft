@@ -1,8 +1,11 @@
 //! The holes a STEP file describes (the hole records of ISO 10303-242), as plain values: what the
 //! file states of each, in millimetres and radians, nothing worked out from the shape.
-//! `solidcore-step`'s `holes` reads them.
+//! `solidcore-step`'s `holes` reads them. An [`ExportHole`] is one to write, which `write::holes`
+//! there does.
 
 use serde::{Deserialize, Serialize};
+
+use super::protocol::Ap242Edition;
 
 /// What the file says a hole is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -220,5 +223,78 @@ impl StatedHole {
         self.diameter
             .iter()
             .chain(self.steps.iter().filter_map(|s| s.diameter.as_ref()))
+    }
+}
+
+/// What a hole to write has at its entry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HoleEntry {
+    /// Nothing: it is one round hole.
+    Plain,
+    /// A counterbore.
+    Counterbore {
+        /// Its diameter.
+        diameter: HoleSize,
+        /// Its depth (mm).
+        depth: f64,
+    },
+    /// A countersink.
+    Countersink {
+        /// Its diameter on the face the hole starts on.
+        diameter: HoleSize,
+        /// The angle between its sides (radians).
+        angle: f64,
+    },
+}
+
+impl HoleEntry {
+    /// The kind of hole it makes.
+    pub fn kind(&self) -> HoleKind {
+        match self {
+            Self::Plain => HoleKind::Simple,
+            Self::Counterbore { .. } => HoleKind::Counterbore,
+            Self::Countersink { .. } => HoleKind::Countersink,
+        }
+    }
+}
+
+/// A hole to write to a STEP file as a hole: its lengths in millimetres, its angles in radians and
+/// its place in the coordinates of its part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportHole {
+    /// Its name in the file.
+    pub name: String,
+    /// What it has at its entry.
+    pub entry: HoleEntry,
+    /// The diameter of the hole itself, below any wider part.
+    pub diameter: HoleSize,
+    /// Its depth, from where it starts to where its wall ends; `None` for one that goes through.
+    pub depth: Option<f64>,
+    /// The shape of a blind hole's bottom, where the file is to state it.
+    pub bottom: Option<HoleBottom>,
+    /// Where it starts, and which way it runs into the material.
+    pub placement: HolePlacement,
+    /// Its faces: the body's index in the part, and the face's in the body's record.
+    pub faces: Vec<(usize, usize)>,
+}
+
+impl Ap242Edition {
+    /// Whether a file of this edition can state a hole of `kind` on a part of a design. Edition 1
+    /// can state none: its hole records (`INSTANCED_FEATURE`) may only be on the part's
+    /// manufacturing planning view (its rule `machining_feature_life_cycle`), and it has no other.
+    pub fn states_hole(self, kind: HoleKind) -> bool {
+        match kind {
+            HoleKind::Simple => self >= Self::Third,
+            HoleKind::Counterbore
+            | HoleKind::Countersink
+            | HoleKind::Counterdrill
+            | HoleKind::Spotface => self >= Self::Second,
+        }
+    }
+
+    /// Whether a file of this edition can state the shape of a hole's bottom
+    /// (`ROUND_HOLE_BOTTOM_CONDITION`).
+    pub fn states_hole_bottom(self) -> bool {
+        self >= Self::Fourth
     }
 }
