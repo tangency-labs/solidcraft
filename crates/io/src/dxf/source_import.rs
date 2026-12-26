@@ -307,6 +307,12 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                 _ => omitted(&entity.kind)?,
             }
         };
+        // Group 60 of 1 hides an entity (DXF reference, common group codes): AutoCAD keeps the
+        // unused visibility states of a dynamic block so. It is no part of the drawing, and not left
+        // out of it either. A polyline has read its vertices by now.
+        if !paper && entity.get(60) == Some(1.0) {
+            continue;
+        }
         // Retain only actual source text; missing or paper-space geometry is
         // still counted by its omitted record without keeping unrelated fields.
         let source = if !paper && matches!(geometry, DxfShape::Text { .. }) {
