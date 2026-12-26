@@ -5345,9 +5345,61 @@ fn directional_move_rejects_a_round_edge_and_a_curved_target() {
     d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
     d.inputs[2].items = vec![crate::dialogs::edge_sel(&h.app.session, Vec3::new(49.0, 20.0, 10.0)).unwrap()];
     d.inputs[3].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(49.0, 20.0, 5.0)).unwrap()];
+    near(travel_point(&h.app, &d, items(&d, 2).first()).unwrap(), Vec3::new(45.0, 20.0, 10.0));
     assert_eq!(travel_results(&h.app, &d).unwrap_err(), "move.along_axis");
     assert!(commands(&h.app, &d).is_err());
     set_travel(&mut d, 2);
     assert_eq!(travel_results(&h.app, &d).unwrap_err(), "move.along_face");
     assert!(commands(&h.app, &d).is_err());
+}
+
+#[test]
+fn directional_move_uses_a_straight_sketch_line_as_its_axis() {
+    let h = box_and_sketch_line(None);
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    let mut d = Dialog::for_command(&h.app, "solid.move").unwrap();
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    d.inputs[0].items = vec![body("Body1")];
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    set_travel(&mut d, PICK_DIRECTION);
+    let hit = crate::viewport::Hit::SketchCurve { sketch, id: "l".into(), straight: true, point: Vec3::new(65.0, 0.0, 0.0), ink_frame: None };
+    let axis = d.inputs[2].accepts(&hit, None, |_, _| false).unwrap();
+    d.pick(&h.app.session, axis);
+    d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::new(8.0, 3.0, 5.0) });
+    let (target, distance) = travel_results(&h.app, &d).unwrap()[0];
+    near(target, Vec3::new(8.0, 0.0, 0.0));
+    assert!((distance - 8.0).abs() < 1e-9);
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_ok());
+}
+
+#[test]
+fn directional_move_accepts_an_ellipse_midpoint_but_not_its_edge_as_an_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Oval"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center":[0,0],"major":[20,0],"minor_radius":10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Oval","distance":10,"body_name":"Post"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let post = &state.body("Post").unwrap().body;
+    let index = (0..post.edge_count()).find(|&i| post.edge_line(i).is_none() && solidcraft_engine::kernel::edge_circle(post, i).is_none()).unwrap();
+    let mid = solidcraft_engine::kernel::edge_middle(post, index).unwrap().unwrap();
+    let hit = crate::viewport::Hit::Edge { body: "Post".into(), index, mid, point: Vec3::ZERO };
+    let mut d = Dialog::for_command(&h.app, "solid.move").unwrap();
+    switch_type(&h.app, &mut d, POINT_TO_POINT);
+    d.inputs[0].items = vec![body("Post")];
+    let edge = d.inputs[1].accepts(&hit, None, |_, _| false).unwrap();
+    d.inputs[1].items = vec![edge.clone()];
+    d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: mid + Vec3::new(4.0, 3.0, 0.0) }];
+    set_travel(&mut d, 1);
+    let (target, distance) = travel_results(&h.app, &d).unwrap()[0];
+    near(target, mid + Vec3::new(4.0, 0.0, 0.0));
+    assert!((distance - 4.0).abs() < 1e-9);
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_ok());
+
+    set_travel(&mut d, PICK_DIRECTION);
+    d.inputs[2].items = vec![edge];
+    assert_eq!(travel_results(&h.app, &d).unwrap_err(), "move.along_axis");
+    assert!(commands(&h.app, &d).is_err());
+    d.inputs[1].items = vec![Sel::Edge { body: "Post".into(), index: post.edge_count(), point: mid }];
+    assert_eq!(travel_results(&h.app, &d).unwrap_err(), "move.along_from");
 }

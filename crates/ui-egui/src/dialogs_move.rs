@@ -202,7 +202,7 @@ fn travel_axis(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
         2 => Some(Vec3::Y),
         3 => Some(Vec3::Z),
         PICK_DIRECTION => match items(d, 2).first()? {
-            sel @ Sel::Axis { .. } => Some(crate::dialogs::picked_axis(app, sel)?.1),
+            sel @ (Sel::Axis { .. } | Sel::SketchCurve { .. }) => Some(crate::dialogs::picked_axis(app, sel)?.1),
             sel @ Sel::Edge { body, index, .. } => {
                 let state = crate::open_meshing::session_world(&app.session);
                 let dir = state.body(body)?.body.edge_line(*index)?.direction;
@@ -225,10 +225,14 @@ fn travel_point(app: &SolveApp, d: &Dialog, pick: Option<&Sel>) -> Option<Vec3> 
     let Some(sel @ Sel::Edge { body, index, point }) = pick else { return sel_point(app, d, pick) };
     let state = crate::open_meshing::session_world(&app.session);
     let b = state.body(body)?;
+    if *index >= b.body.edge_count() {
+        return None;
+    }
     if let Some(circle) = solidcraft_engine::kernel::edge_circle(&b.body, *index) {
         return Some(carried(d, on_moved(&bodies_of(app, d), sel), circle.center));
     }
-    b.body.edge_line(*index).map(|_| *point)
+    // The picker already stored the midpoint, including on ellipses and splines.
+    Some(*point)
 }
 
 fn travel_target(app: &SolveApp, d: &Dialog, from: Vec3, to: &Sel) -> Result<(Vec3, f64), &'static str> {
