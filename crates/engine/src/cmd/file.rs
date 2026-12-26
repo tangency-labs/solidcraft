@@ -59,6 +59,20 @@ thread_local! {
     static HOST_SAVE: std::cell::RefCell<Option<HostSave>> = const { std::cell::RefCell::new(None) };
 }
 
+// Add the notice once at the command boundary, including when the writer runs
+// on a scratch copy to model threads. Keep any warnings from the writer.
+fn explicit_export(s: &mut Session, p: &Value, run: super::Run) -> Result<Value> {
+    let mut reply = run(s, p)?;
+    if let Some(file) = &s.doc.newer_file
+        && file.any_unread_field_in("features", |_| true)
+        && let Some(fields) = reply.as_object_mut()
+        && let Some(warnings) = fields.entry("warnings").or_insert_with(|| json!([])).as_array_mut()
+    {
+        warnings.extend(file.warnings().into_iter().map(Value::String));
+    }
+    Ok(reply)
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("file.new", "New Design", crate::checked!("file.new", new_doc))
         .any_part()
@@ -251,7 +265,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RECOVERY_DISCARD_CONTRACT)
         .output(output_schema_for::<RecoveryDiscardResult>)
         .params("id, or all: true; dir?"),
-    CommandSpec::new("file.export", "Export", crate::checked!("file.export", export))
+    CommandSpec::new("file.export", "Export", |s, p| explicit_export(s, p, crate::checked!("file.export", export)))
         .icon("export")
         .noundo()
         .contract(&EXPORT_CONTRACT)
@@ -260,7 +274,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     // One command per format, so each File › Export item can have a key of its own; started
     // from a key or command search, the app opens the save picker (the mesh dialog for STL and
     // 3MF). Each takes `file.export`'s parameters for its format, without `format`.
-    CommandSpec::new("file.export_step", "Export STEP", crate::checked!("file.export_step", export_step))
+    CommandSpec::new("file.export_step", "Export STEP", |s, p| explicit_export(s, p, crate::checked!("file.export_step", export_step)))
         .icon("export")
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
@@ -278,7 +292,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tolerance?: length expression (default 0.05 mm); ",
             "→ {input, path, bytes, format, converted_bodies}: converts the STL in a temporary design, leaving the open design unchanged",
         )),
-    CommandSpec::new("file.export_stl", "Export STL", crate::checked!("file.export_stl", export_stl))
+    CommandSpec::new("file.export_stl", "Export STL", |s, p| explicit_export(s, p, crate::checked!("file.export_stl", export_stl)))
         .icon("mesh_export")
         .noundo()
         .contract(&EXPORT_STL_CONTRACT)
@@ -293,7 +307,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "ascii?: bool (default false: true writes ASCII STL); ",
             "solids?: body|face (default body; face, with ascii: true only: one named solid per B-rep face, as file.export) → {path, bytes, format, print_faces?, skipped?, warnings?}: STL (binary unless ascii), whatever the path's extension",
         )),
-    CommandSpec::new("file.export_3mf", "Export 3MF", crate::checked!("file.export_3mf", export_3mf))
+    CommandSpec::new("file.export_3mf", "Export 3MF", |s, p| explicit_export(s, p, crate::checked!("file.export_3mf", export_3mf)))
         .icon("mesh_export")
         .noundo()
         .contract(&EXPORT_3MF_CONTRACT)
@@ -307,7 +321,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "objects?: body|component (as file.export); ",
             "lay_on_print_faces?: bool (default false: as file.export) → {path, bytes, format, print_faces?, skipped?, warnings?}: 3MF, whatever the path's extension",
         )),
-    CommandSpec::new("file.export_obj", "Export OBJ", crate::checked!("file.export_obj", export_obj_cmd))
+    CommandSpec::new("file.export_obj", "Export OBJ", |s, p| explicit_export(s, p, crate::checked!("file.export_obj", export_obj_cmd)))
         .icon("export")
         .noundo()
         .contract(&EXPORT_OBJ_CONTRACT)
@@ -386,7 +400,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "the whole assembly as a MuJoCo model, at its current joint values (or the reference pose), with STL meshes written next to it; ",
             "docs/mjcf.md",
         )),
-    CommandSpec::new("file.save_mesh", "Save As Mesh", crate::checked!("file.save_mesh", save_mesh))
+    CommandSpec::new("file.save_mesh", "Save As Mesh", |s, p| explicit_export(s, p, crate::checked!("file.save_mesh", save_mesh)))
         .at("INSERT", "FILES")
         .icon("mesh_export")
         .noundo()
@@ -403,7 +417,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); ",
             "lay_on_print_faces?: bool (default false: each body with a print face (body.print_face) is saved laid on it; a file sent to `slicer` is laid on them whatever this says)",
         )),
-    CommandSpec::new("file.send_to_slicer", "Send to Slicer", send_to_slicer)
+    CommandSpec::new("file.send_to_slicer", "Send to Slicer", |s, p| explicit_export(s, p, send_to_slicer))
         .enabled(starts_programs)
         .at("INSERT", "FILES")
         .icon("mesh_export")
@@ -419,7 +433,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "copy_to?: a folder to keep the file in instead (made if missing): it is named after the design, or the body when one is sent, with the next free -v<N>, and the reply has `version` and `copy`; ",
             "copy_overwrite?: bool (default false; with copy_to: one file named after the design or the one body, replaced each time) → saves the bodies in this user's slicer folder and opens the file in the slicer. The file name stays the same for the same design and bodies, so sending again replaces it (use the slicer's Reload from disk); with copy_to the slicer opens the file in that folder instead",
         )),
-    CommandSpec::new("file.send_to_app", "Send to App", crate::checked!("file.send_to_app", send_to_app))
+    CommandSpec::new("file.send_to_app", "Send to App", |s, p| explicit_export(s, p, crate::checked!("file.send_to_app", send_to_app)))
         .enabled(starts_apps)
         .at("INSERT", "FILES")
         .icon("mesh_export")
@@ -441,7 +455,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&APPS_CONTRACT)
         .output(output_schema_for::<AppsResult>)
         .params("→ the apps the user added in Send to App: [{id, name, kind, program, args, formats, default_format, found}]; pass an id or a name as file.send_to_app's `target`"),
-    CommandSpec::new("file.open_in_easyprint", "Open with EasyPrint", easyprint::open_in_easyprint)
+    CommandSpec::new("file.open_in_easyprint", "Open with EasyPrint", |s, p| explicit_export(s, p, easyprint::open_in_easyprint))
         .icon("mesh_export")
         .noundo()
         .params(concat!(
@@ -10240,6 +10254,63 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(session.execute("file.save", &json!({})).is_err(), "the next save would replace the original through its backup");
         assert_eq!(std::fs::read(&source).unwrap(), original);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Simulate a reader one version behind a new Parting Draft input. A native save
+    /// preserves it, but a derivative of the visible solid would lose its taper.
+    #[test]
+    fn unread_parting_draft_input_protects_the_parameter_and_sibling_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mold.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":30,"corner":[-20,-15,-10]})).unwrap();
+        s.execute("parameters.add", &json!({"name":"back","expression":"6 deg"})).unwrap();
+        s.execute("solid.parting_draft", &json!({"plane":"XY","angle":3,"method":"shrink"})).unwrap();
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        let open = |v: &Value| Session::opened(Document::from_json(&v.to_string()).unwrap(), None);
+        // A newer version by itself is fine.
+        open(&file).execute("file.export", &json!({"path":path.with_extension("step")})).unwrap();
+        file["features"][1]["future_angle"] = json!("2 * back");
+        file["future_metadata"] = json!("front");
+        let mut opened = open(&file);
+        opened.execute("parameters.add", &json!({"name":"front","expression":"3 deg"})).unwrap();
+        opened.execute("parameters.rename", &json!({"name":"front","new_name":"top_angle"})).unwrap();
+        let rename = json!({"name":"back","new_name":"tilt"});
+        let err = opened.execute("parameters.rename", &rename).unwrap_err();
+        assert!(err.to_string().contains("unread input"), "{err}");
+        for (ext, command) in [("step", "file.export_step"), ("stl", "file.export_stl"), ("3mf", "file.export_3mf")] {
+            let sibling = path.with_extension(ext);
+            for cmd in ["file.export", command] {
+                let reply = opened.execute(cmd, &json!({"path":sibling})).unwrap();
+                let warnings = reply["warnings"].as_array().unwrap();
+                assert!(warnings.iter().any(|w| w.as_str().is_some_and(|line| line.contains("future_angle"))), "{reply}");
+                assert!(std::fs::metadata(&sibling).unwrap().len() > 0);
+            }
+            std::fs::write(&sibling, b"previous export").unwrap();
+        }
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = sent.clone();
+        opened.easyprint_upload = Some(std::sync::Arc::new(move |_name, bytes| {
+            log.lock().unwrap().push(bytes);
+            Ok(())
+        }));
+        let bodies: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let reply = opened.execute("file.open_in_easyprint", &json!({"consent":true,"bodies":bodies})).unwrap();
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|line| line.contains("future_angle"))), "{reply}");
+        assert!(matches!(sent.lock().unwrap().as_slice(), [file] if !file.is_empty()), "{reply}");
+        let reply = opened.execute("file.save_as", &json!({"path":path,"also_export":["step","stl","3mf"]})).unwrap();
+        let exports = reply["also_exported"].as_array().unwrap();
+        assert_eq!(exports.len(), 3);
+        assert!(exports.iter().all(|e| e["error"].as_str().is_some_and(|s| s.contains("feature inputs"))), "{reply}");
+        for ext in ["step", "stl", "3mf"] {
+            assert_eq!(std::fs::read(path.with_extension(ext)).unwrap(), b"previous export");
+        }
+        let saved = solidcraft_io::read_design(&std::fs::read(path).unwrap()).unwrap();
+        let raw: Value = serde_json::from_str(&saved.to_json()).unwrap();
+        assert_eq!(raw["features"][1]["future_angle"], "2 * back");
+        assert_eq!(raw["params"][0]["name"], "back");
     }
 
     #[test]
