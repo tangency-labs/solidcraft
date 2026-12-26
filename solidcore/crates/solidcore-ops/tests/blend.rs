@@ -17607,6 +17607,117 @@ fn an_angle_on_a_ball_s_rim_split_at_its_seams_is_measured_along_the_ball() {
     }
 }
 
+/// #20162: a chamfer whose foot on the flat face is nearer the edge than the ball has come in by
+/// at its other foot is the size asked. On a dome of radius 5 cut square at its widest, 2 along
+/// the ball puts the foot there `2^2 / 10 = 0.4` in and `sqrt(3.84) = 1.96` up, and 20 degrees
+/// from that foot meets the flat 0.295 in: 12.757 mm^3 is taken. The point that stands off both
+/// feet is then past the ball, by an offset that puts its foot on the ball's tangent line behind
+/// the edge. The rim's own wedge holds no such chamfer, so the sizes were taken on that tangent
+/// line instead, with no warning, and 46.8 mm^3 went. The same for the two distances 2 and 0.3
+/// there, for a bored ball's rim, for a rim turned off the axes and for a flat along a rod. Each
+/// takes off its closed form ([`ball_segment_rim_angle_chamfer`], [`bored_ball_rim_chamfer`]).
+#[test]
+fn a_shallow_chamfer_on_a_ball_s_rim_is_the_size_asked_on_both_faces() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    // the ball between the heights of the two feet, less the frustum left standing there
+    let distances_take = |on_ball: f64, on_flat: f64| {
+        let t = 2.0 * det::asin(on_ball / 10.0);
+        let (sin, cos) = det::sin_cos(t);
+        let (q, p) = (5.0 * cos, 5.0 - on_flat);
+        let ball = 25.0 * 5.0 * sin - det::powi(5.0 * sin, 3) / 3.0;
+        PI * (ball - 5.0 * sin * (q * q + q * p + p * p) / 3.0)
+    };
+    let angle = |degrees: f64| ChamferSecond::Angle(degrees.to_radians());
+    let by_angle =
+        |d: f64, degrees: f64| ball_segment_rim_angle_chamfer(0.0, d, degrees.to_radians(), true);
+    let moved = turn_about(0, 37.0);
+    for (d, second, want) in [
+        (2.0, angle(20.0), by_angle(2.0, 20.0)),
+        (2.0, angle(15.0), by_angle(2.0, 15.0)),
+        (1.0, angle(10.0), by_angle(1.0, 10.0)),
+        (2.0, ChamferSecond::Distance(0.3), distances_take(2.0, 0.3)),
+        (
+            1.0,
+            ChamferSecond::Distance(0.05),
+            distances_take(1.0, 0.05),
+        ),
+    ] {
+        for turned in [false, true] {
+            let case = format!("dome, {d} and {second:?}, turned {turned}");
+            let ball = make_sphere([0.0; 3], 5.0).unwrap();
+            let above = make_box([-10.0, -10.0, 0.0], [20.0; 3]).unwrap();
+            let body = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+            let (mut at, mut down) = ([3.0, 4.0, 0.0], [0.6, 0.8, 0.0]);
+            if turned {
+                body.transform(&moved).unwrap();
+                let (sin, cos) = det::sin_cos(37.0_f64.to_radians());
+                at = [3.0, 4.0 * cos, 4.0 * sin];
+                down = [0.6, 0.8 * cos, 0.8 * sin];
+            }
+            let before = body.volume(1e-12).unwrap();
+            let rim = nearest_edge(&body, at);
+            chamfer_sides_facing(&body, &[rim], d, second, down)
+                .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let taken = before - body.volume(1e-12).unwrap();
+            assert!(rel(taken, want) <= 1e-9, "{case}: took {taken}, not {want}");
+        }
+    }
+    // half a rod 10 long: its section is the dome's, so what goes is 10 times the triangle of the
+    // edge and the feet (0.3 along the flat, sqrt(3.84) off it) and the round's sliver over the chord
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let beyond = make_box([0.0, -10.0, -5.0], [20.0; 3]).unwrap();
+    let body = boolean(rod, beyond, BooleanOp::Subtract).unwrap().unwrap();
+    let before = body.volume(1e-12).unwrap();
+    let edge = nearest_edge(&body, [0.0, 5.0, 5.0]);
+    chamfer_sides_facing(
+        &body,
+        &[edge],
+        2.0,
+        ChamferSecond::Distance(0.3),
+        [0.0, 1.0, 0.0],
+    )
+    .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let turn = 2.0 * det::asin(0.2);
+    let want = 10.0 * (0.15 * 3.84_f64.sqrt() + 12.5 * (turn - det::sin(turn)));
+    let taken = before - body.volume(1e-12).unwrap();
+    assert!(
+        rel(taken, want) <= 1e-9,
+        "half a rod: took {taken}, not {want}"
+    );
+    let root21 = 21f64.sqrt();
+    let rim_at = [2.0 * 0.6, 2.0 * 0.8, root21];
+    for (on_ball, down_bore) in [(3.0, 1.0), (2.0, 0.5), (2.0, 0.3)] {
+        let case = format!("bored ball, {on_ball} on the ball, {down_bore} down the bore");
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        let body = boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let rim = nearest_edge(&body, rim_at);
+        let second = ChamferSecond::Distance(down_bore);
+        chamfer_sides_facing(&body, &[rim], on_ball, second, [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let got = [body.volume(1e-12).unwrap(), body.area(1e-12).unwrap()];
+        let (volume, area) = bored_ball_rim_chamfer(on_ball, down_bore);
+        assert!(
+            rel(got[0], volume) <= 1e-9,
+            "{case}: volume {} not {volume}",
+            got[0]
+        );
+        assert!(
+            rel(got[1], area) <= 1e-9,
+            "{case}: area {} not {area}",
+            got[1]
+        );
+    }
+}
+
 /// What a two-distance round (a tangent conic) of the bored ball's upper rim takes off: the
 /// ball of radius 5 with a bore of radius 2, `on_ball` along the ball (the chord from the rim, as
 /// a chamfer's) and `down_bore` down the bore. In the half plane `(rho, z)` the region between

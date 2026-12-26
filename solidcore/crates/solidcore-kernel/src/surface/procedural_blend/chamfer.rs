@@ -467,6 +467,26 @@ impl ChamferDefinition {
         )
     }
 
+    /// The chamfer of `offsets`, at least one of them positive, at a wedge that holds them, for
+    /// offsets the edge's own wedge does not ([`Self::of_offsets`] refuses them there). On faces
+    /// that bend towards each other the offsets' point can have both feet on the faces while the
+    /// foot it has on one of their tangent lines is behind the edge. The definition keeps the
+    /// offsets, so any wedge `w` at which both setbacks `(r_2 + r_1 cos w) / sin w` and
+    /// `(r_1 + r_2 cos w) / sin w` are positive describes the same chamfer. With `r` the larger
+    /// offset and `-q r` the other, those are the wedges whose cosine is above `q` (above -1 or
+    /// so for two positive ones); the cosine taken is halfway from there, or from 0 for two
+    /// positive ones, to 1.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::new`]: `InvalidInput` where no wedge holds them (a negative offset as
+    /// long as the positive one, or none positive).
+    pub fn of_signed_offsets(offsets: [f64; 2]) -> Result<Self> {
+        let [r1, r2] = offsets;
+        let least = (-r1.min(r2) / r1.max(r2)).max(0.0);
+        Self::of_offsets(offsets, det::acos((0.5 * (1.0 + least)).min(1.0)))
+    }
+
     /// The setbacks from the edge along supports 1 and 2.
     #[must_use]
     pub fn setbacks(&self) -> [f64; 2] {
@@ -619,6 +639,25 @@ mod tests {
         )
         .unwrap();
         assert!(close(c.setbacks()[1], 3.0 * det::tan(PI / 6.0)));
+    }
+
+    /// Offsets of either sign are held at some wedge as long as the positive one is the longer:
+    /// both setbacks there are positive and the definition gives the offsets back, in either
+    /// order. A negative offset as long as the positive one, or two negative ones, are held at
+    /// none.
+    #[test]
+    fn signed_offsets_are_held_at_a_wedge_of_their_own() {
+        for q in [-1.0, -0.3, 0.0, 0.05, 0.5, 0.99] {
+            for r in [[-2.0 * q, 2.0], [2.0, -2.0 * q]] {
+                let c = ChamferDefinition::of_signed_offsets(r).unwrap();
+                let [d1, d2] = c.setbacks();
+                assert!(d1 > 0.0 && d2 > 0.0, "{r:?}: {d1} {d2}");
+                assert!(c.holds_signed(r), "{r:?}: {:?}", c.offsets());
+            }
+        }
+        for r in [[-1.0, 1.0], [-2.0, 1.0], [-1.0, -2.0], [f64::NAN, 1.0]] {
+            assert!(ChamferDefinition::of_signed_offsets(r).is_err(), "{r:?}");
+        }
     }
 
     #[test]

@@ -2477,9 +2477,9 @@ impl FilletSession<'_> {
                                 return Err(size_invalid(id));
                             }
                             chamfer_section::Section::NoChamfer(_) => {
-                                let landing = chamfer_section::blocked_by(wedge, bends, size)
-                                    .zip(asked.offsets().ok())
-                                    .and_then(|(on, r)| {
+                                let in_the_way = chamfer_section::blocked_by(wedge, bends, size);
+                                let landing =
+                                    in_the_way.zip(asked.offsets().ok()).and_then(|(on, r)| {
                                         let foot =
                                             chamfer_section::foot_of_offsets(wedge, bends, r, on)?;
                                         Some((on, foot))
@@ -2498,7 +2498,20 @@ impl FilletSession<'_> {
                                         return Err(self.larger_than_face(id, face));
                                     }
                                 }
-                                None
+                                // a chamfer on the exact section whose offsets this wedge cannot
+                                // hold, a narrower one can: the size asked, where the straight
+                                // section's would be another
+                                let past = if in_the_way.is_none() {
+                                    chamfer_section::offsets_past_the_edge(wedge, bends, size)?
+                                } else {
+                                    None
+                                };
+                                past.and_then(|along_first| {
+                                    let [r0, r1] = along_first;
+                                    let r = if on_second { [r1, r0] } else { along_first };
+                                    let c = ChamferDefinition::of_signed_offsets(r).ok()?;
+                                    Some((c, along_first))
+                                })
                             }
                         }
                     }

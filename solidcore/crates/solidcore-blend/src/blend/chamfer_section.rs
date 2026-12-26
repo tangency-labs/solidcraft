@@ -17,7 +17,8 @@
 //! Sizes with no chamfer on that section (an angle's line that misses the other face, distances
 //! whose feet leave the wedge, a chord longer than the faces allow, offsets whose setbacks on the
 //! straight section fold at the wedge) are not an error: [`Section::NoChamfer`] says so, and
-//! the caller measures the size on the straight section instead.
+//! the caller measures the size on the straight section instead. The last of those are a chamfer all
+//! the same, only not one the edge's own wedge can hold: [`offsets_past_the_edge`] gives them.
 //!
 //! A cone's section square to an edge is no circle, and it changes along the edge as the cone
 //! narrows. Beside a flat its two distances are measured on that section itself, at the one
@@ -195,12 +196,14 @@ fn stand_off(
 }
 
 /// The offsets of the point that stands off `a` and `b` at the feet `fa`, `fb` (arc lengths),
-/// at a wedge whose sine and cosine are `sin_cos`.
-fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -> Section {
-    let [ra, rb] = match stand_off(a, b, fa, fb) {
-        Ok(r) => r,
-        Err(why) => return Section::NoChamfer(why),
-    };
+/// each foot its nearest point of the face's circle.
+fn unfolded(
+    a: &Support,
+    b: &Support,
+    fa: f64,
+    fb: f64,
+) -> std::result::Result<[f64; 2], &'static str> {
+    let [ra, rb] = stand_off(a, b, fa, fb)?;
     // An offset may be negative: the point stands off that face on its far side (a bored
     // ball's rim chamfered 1 on the ball and 2 down the bore puts it inside the bore), and its
     // foot there is still the nearest point of the face's circle while the point has not passed
@@ -208,10 +211,18 @@ fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -
     // towards the other face). A positive offset is taken as before.
     let stands_off = |f: &Support, r: f64| r > 0.0 || (r < 0.0 && 1.0 - f.kappa * r > 0.0);
     if !(ra.is_finite() && rb.is_finite() && stands_off(a, ra) && stands_off(b, rb)) {
-        return Section::NoChamfer(
-            "the chamfer's distances fold on the faces' curves: its feet leave the wedge",
-        );
+        return Err("the chamfer's distances fold on the faces' curves: its feet leave the wedge");
     }
+    Ok([ra, rb])
+}
+
+/// The offsets of the point that stands off `a` and `b` at the feet `fa`, `fb` (arc lengths),
+/// at a wedge whose sine and cosine are `sin_cos`.
+fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -> Section {
+    let [ra, rb] = match unfolded(a, b, fa, fb) {
+        Ok(r) => r,
+        Err(why) => return Section::NoChamfer(why),
+    };
     // The offsets are held as the setbacks on the straight section that give them
     // (`ChamferDefinition::of_offsets`): `(r_b + r_a cos w) / sin w` and `(r_a + r_b cos w) /
     // sin w`. Past a right angle one of them can fall to 0 or below, and no chamfer of the
@@ -276,24 +287,69 @@ fn chord_at(a: &Support, b: &Support, d: f64) -> Option<f64> {
 ///
 /// `InvalidInput` for a wedge outside `(0, pi)` or a size that is not finite and positive.
 pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<Section> {
+    let [a, b] = supports(wedge, kappa);
+    Ok(match feet(&a, &b, wedge, size)? {
+        Ok([fa, fb]) => offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)),
+        Err(why) => Section::NoChamfer(why),
+    })
+}
+
+/// The offsets of a chamfer [`offsets`] has none for only because the edge's own wedge cannot
+/// hold them (a setback on the straight section would be behind the edge), and which a narrower
+/// wedge holds ([`ChamferDefinition::of_signed_offsets`]). Both feet are on their faces'
+/// circles, each the nearest point there to the offsets' point, so the chamfer is the one asked.
+/// It is common where a face bends towards the other: on a dome of radius 5 cut square, 2 along
+/// the ball at 20 degrees puts the flat's foot nearer the edge than the `2^2 / 10` the ball has
+/// come in by there. `None` where the sizes have no chamfer or [`offsets`] gives it.
+///
+/// # Errors
+///
+/// Those of [`offsets`].
+///
+/// [`ChamferDefinition::of_signed_offsets`]:
+///     crate::surface::procedural_blend::chamfer::ChamferDefinition::of_signed_offsets
+pub(crate) fn offsets_past_the_edge(
+    wedge: f64,
+    kappa: [f64; 2],
+    size: ChamferSize,
+) -> Result<Option<[f64; 2]>> {
+    let [a, b] = supports(wedge, kappa);
+    let Ok([fa, fb]) = feet(&a, &b, wedge, size)? else {
+        return Ok(None);
+    };
+    if let Section::Fits(_) = offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)) {
+        return Ok(None);
+    }
+    Ok(unfolded(&a, &b, fa, fb).ok())
+}
+
+/// The feet (arc lengths) of a chamfer of `size` on the supports `a` and `b`, the first size
+/// along `a`, or why it has none.
+///
+/// # Errors
+///
+/// Those of [`offsets`].
+fn feet(
+    a: &Support,
+    b: &Support,
+    wedge: f64,
+    size: ChamferSize,
+) -> Result<std::result::Result<[f64; 2], &'static str>> {
     if !(wedge.is_finite() && wedge > 0.0 && wedge < crate::math::PI) {
         return Err(invalid("the wedge is between 0 and pi"));
     }
-    let [a, b] = supports(wedge, kappa);
     let (fa, fb) = match size {
         ChamferSize::Distances([da, db]) => match (a.arc_at(da), b.arc_at(db)) {
             (Some(fa), Some(fb)) => (fa, fb),
-            _ => return Ok(Section::NoChamfer(LONGER_THAN_ACROSS)),
+            _ => return Ok(Err(LONGER_THAN_ACROSS)),
         },
         ChamferSize::DistanceAngle { distance, angle } => {
             let Some(fa) = a.arc_at(distance) else {
-                return Ok(Section::NoChamfer(LONGER_THAN_ACROSS));
+                return Ok(Err(LONGER_THAN_ACROSS));
             };
             let from = a.point(fa);
-            let Some(db) = ray_meets(&b, from, a.leaving(fa, angle)) else {
-                return Ok(Section::NoChamfer(
-                    "the chamfer's line does not meet the other face",
-                ));
+            let Some(db) = ray_meets(b, from, a.leaving(fa, angle)) else {
+                return Ok(Err("the chamfer's line does not meet the other face"));
             };
             (fa, db)
         }
@@ -308,16 +364,14 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
             let mut hi = (c / (2.0 * det::sin(0.5 * wedge))).min(across);
             let mut grown = 0;
             loop {
-                match chord_at(&a, &b, hi) {
+                match chord_at(a, b, hi) {
                     Some(x) if x >= c => break,
                     Some(_) if hi < across && grown < 60 && (2.0 * hi).is_finite() => {
                         hi = (2.0 * hi).min(across);
                         grown += 1;
                     }
                     _ => {
-                        return Ok(Section::NoChamfer(
-                            "the chamfer's chord does not fit the faces",
-                        ));
+                        return Ok(Err("the chamfer's chord does not fit the faces"));
                     }
                 }
             }
@@ -325,7 +379,7 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
             for _ in 0..200 {
                 let mid = 0.5 * (lo + hi);
                 // up to `hi` every setback has its feet, and the chord grows with it there
-                if chord_at(&a, &b, mid).is_some_and(|x| x < c) {
+                if chord_at(a, b, mid).is_some_and(|x| x < c) {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -334,14 +388,14 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
             let d = 0.5 * (lo + hi);
             match (a.arc_at(d), b.arc_at(d)) {
                 (Some(fa), Some(fb)) => (fa, fb),
-                _ => return Ok(Section::NoChamfer(LONGER_THAN_ACROSS)),
+                _ => return Ok(Err(LONGER_THAN_ACROSS)),
             }
         }
     };
     if !(fa.is_finite() && fb.is_finite() && fa > 0.0 && fb > 0.0) {
         return Err(invalid("the chamfer's setbacks are positive"));
     }
-    Ok(offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)))
+    Ok(Ok([fa, fb]))
 }
 
 /// The offsets of a knife edge's chamfer of distances `[d_1, d_2]` (the first along support 1),
@@ -561,6 +615,7 @@ pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usiz
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-12 * (1.0 + b.abs())
@@ -815,6 +870,49 @@ mod tests {
         );
         assert!(matches!(past, Ok(Section::NoChamfer(_))), "{past:?}");
         assert!(offsets(4.0, [0.0, 0.0], ChamferSize::Distances([1.0, 1.0])).is_err());
+    }
+
+    /// A dome of radius 5 cut square, 2 along the ball (the first face) and 0.3 along the flat:
+    /// the ball's foot is `2^2 / 10 = 0.4` in from the rim and `sqrt(4 - 0.4^2)` up, the flat's
+    /// 0.3 in. The line from the centre through the ball's foot, `(4.6, sqrt 3.84)`, is over the
+    /// flat's foot `4.7 / 4.6` of 5 out, so the offsets are `5 (1 - 4.7 / 4.6)` from the ball and
+    /// `sqrt(3.84) 4.7 / 4.6` from the flat. At the rim's own square wedge the first would be the
+    /// setback on the flat, and it is negative: no chamfer of that wedge has these offsets, and
+    /// one of a narrower wedge has. 2 at 20 degrees to the ball at its foot meets the flat
+    /// `2 sin(20 degrees - b) / cos(20 degrees - 2 b)` in, `sin b = 0.2`, in the same way. Sizes
+    /// the rim's own wedge holds, and sizes with no chamfer, are not given here.
+    #[test]
+    fn a_foot_nearer_than_the_ball_comes_in_has_offsets_past_the_edge() {
+        let square = 0.5 * crate::math::PI;
+        let dome = [0.2, 0.0];
+        let past = |size| offsets_past_the_edge(square, dome, size).unwrap();
+        let up = 3.84_f64.sqrt();
+        let b = det::asin(0.2);
+        let turn = 20.0_f64.to_radians();
+        let across = 2.0 * det::sin(turn - b) / det::cos(turn - 2.0 * b);
+        let shallow = ChamferSize::DistanceAngle {
+            distance: 2.0,
+            angle: turn,
+        };
+        for (size, foot) in [(ChamferSize::Distances([2.0, 0.3]), 0.3), (shallow, across)] {
+            assert!(matches!(
+                offsets(square, dome, size),
+                Ok(Section::NoChamfer(_))
+            ));
+            let r = past(size).unwrap();
+            let out = (5.0 - foot) / 4.6;
+            assert!(
+                close(r[0], 5.0 * (1.0 - out)) && close(r[1], up * out),
+                "{size:?}: {r:?}"
+            );
+            assert!(ChamferDefinition::of_offsets(r, square).is_err());
+            let held = ChamferDefinition::of_signed_offsets(r).unwrap();
+            let back = held.offsets().unwrap();
+            assert!(close(back[0], r[0]) && close(back[1], r[1]), "{back:?}");
+        }
+        for size in [[2.0, 0.5], [2.0, 2.0], [11.0, 1.0]] {
+            assert_eq!(past(ChamferSize::Distances(size)), None, "{size:?}");
+        }
     }
 
     /// The cone of radius 12 at z = 0 narrowing by 4 in 30 about the z axis.

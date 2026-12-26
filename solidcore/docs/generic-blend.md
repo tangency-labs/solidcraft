@@ -79,6 +79,11 @@ or a law r(t).
   square to the edge: on the faces' circles where that section is the same all along the edge, and
   between a cone and a flat on the cone's own section at the edge's middle, from where the distances
   drift to the ends as the cone narrows (`blend::chamfer_section`, #38176).
+  Where a face bends towards the other, a shallow chamfer's foot on that other face can be nearer
+  the edge than the bending face has come in by at its own foot (2 along a dome of radius 5 has come
+  in 0.4). The point that stands off both feet is then past the bending face, and no chamfer of the
+  edge's own wedge has its offsets. A narrower wedge has them, and the definition keeps that one
+  (`chamfer_section::offsets_past_the_edge`, `ChamferDefinition::of_signed_offsets`).
   A smooth chain can also connect planar edges with different wedges. Each planar strip keeps
   its requested setbacks. For equal setbacks the curved strips solve for the rolling radius
   at each pair of support feet. The local tangent planes give the radius from their wedge and
