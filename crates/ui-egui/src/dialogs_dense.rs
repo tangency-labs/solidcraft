@@ -3567,6 +3567,14 @@ mod tests {
             assert_eq!(cmds[0].0, cmd_id);
             assert_eq!(cmds[0].1["refs"], json!([{"feature": pat}]));
         }
+
+        // A non-body feature (sketch) selected in the timeline opens Project in normal Geometry mode.
+        let sk_id = h.app.session.active_sketch.unwrap();
+        h.app.session.selection = vec![Sel::Feature { id: sk_id }];
+        h.app.start("sketch.project");
+        let dialog = h.app.dialog.take().unwrap();
+        assert!(matches!(dialog.kind, Kind::SketchProject { bodies: false, .. }));
+        assert!(crate::tools::projection_preselection(&h.app.session.doc, &[Sel::Feature { id: sk_id }]).is_none());
     }
 
     #[test]

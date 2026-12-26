@@ -750,6 +750,16 @@ pub(super) fn pick(
             }
             Ok((src, Some(LinkPlacement { source: found.path, author, seen: None })))
         }
+        LinkSource::FeatureBodies { feature } => {
+            if explicit.is_some() {
+                return Err(bad(cmd, "a `path` cannot be given for a feature reference"));
+            }
+            let comp = doc.feature(*feature).map(|f| f.component).unwrap_or(0);
+            if comp != receiver && comp != 0 && !is_singly_placed(doc, comp) {
+                return Err(bad(cmd, "a feature of a component placed more than once cannot be projected dynamically; pick a placed body instead"));
+            }
+            Ok((src, None))
+        }
         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             let comp = doc.feature(*sketch).map(|f| f.component).unwrap_or(0);
             let author = author_path(s, doc, id, sk)?;

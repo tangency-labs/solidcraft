@@ -9057,4 +9057,37 @@ fn feature_body_selection_sketch_project_and_intersect() {
     s.execute("sketch.edit", &json!({"sketch": sk_int})).unwrap();
     assert!(s.execute("sketch.project", &json!({"refs": [{"feature": sk_proj}]})).is_err());
     s.execute("sketch.finish", &json!({})).unwrap();
+
+    // 3. Singly-placed component projects cleanly; multi-placed component is refused with placement error.
+    let mut s_comp = crate::session();
+    let comp_a = s_comp.execute("component.create", &json!({"name": "PartA", "activate": true})).unwrap()["component"].as_u64().unwrap();
+    let stock_a = s_comp
+        .execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Stock", "body_name": "PartABox", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s_comp.execute("component.activate", &json!({"component": 0})).unwrap();
+    let sk_once = s_comp.execute("sketch.create", &json!({"plane": "XY", "name": "SkOnce"})).unwrap()["sketch"].as_u64().unwrap();
+    s_comp.execute("sketch.project", &json!({"refs": [{"feature": stock_a}]})).unwrap();
+    s_comp.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s_comp.model.state().sketch(sk_once).unwrap().sketch.curves.len(), 4);
+
+    // Place PartA a second time: projecting its feature from outside must be refused.
+    s_comp.execute("occurrence.copy", &json!({"component": comp_a, "translate": [30, 0, 0]})).unwrap();
+    let _sk_twice = s_comp.execute("sketch.create", &json!({"plane": "XY", "name": "SkTwice"})).unwrap()["sketch"].as_u64().unwrap();
+    let err = s_comp.execute("sketch.project", &json!({"refs": [{"feature": stock_a}]})).unwrap_err().to_string();
+    assert!(err.contains("placed more than once"), "expected multi-placement refusal: {err}");
+    s_comp.execute("sketch.finish", &json!({})).unwrap();
+
+    // 4. Component-scoped name lookup: component B's sketch projecting `"Stock"` picks B's Stock, not A's.
+    let _comp_b = s_comp.execute("component.create", &json!({"name": "PartB", "activate": true})).unwrap()["component"].as_u64().unwrap();
+    let stock_b = s_comp
+        .execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Stock", "body_name": "PartBBox", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let sk_b = s_comp.execute("sketch.create", &json!({"plane": "XY", "name": "SkB"})).unwrap()["sketch"].as_u64().unwrap();
+    s_comp.execute("sketch.project", &json!({"refs": [{"feature": "Stock"}]})).unwrap();
+    s_comp.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s_comp.doc.sketch(sk_b).unwrap().links[0].source, solidcraft_sketch::LinkSource::FeatureBodies { feature: stock_b });
 }

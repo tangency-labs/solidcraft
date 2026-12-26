@@ -1377,7 +1377,7 @@ pub(crate) fn seed_dimension_preselection(app: &SolveApp, tool: &mut Tool) -> bo
     true
 }
 
-pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
+pub(crate) fn projection_preselection(doc: &solidcraft_engine::doc::Document, selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
     use solidcraft_engine::Sel;
     // The projection command processes at most 1000 references; never consume a subset.
     if selection.is_empty() || selection.len() > 1000 {
@@ -1388,7 +1388,7 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
         .map(|item| {
             Some(match item {
                 Sel::Body { name } => json!({"body":name}),
-                Sel::Feature { id } => json!({"feature":id}),
+                Sel::Feature { id } if doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()) => json!({"feature":id}),
                 Sel::ExternalSketchCurve { sketch, id } => json!({"sketch":sketch,"curve":id}),
                 // A straight line of another sketch, picked into the dialog, names its sketch
                 // (#3726): the same reference the external pick stands for (#10291).

@@ -1713,7 +1713,11 @@ impl Dialog {
                 d
             }
             "sketch.intersect" => {
-                let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. } | Sel::Feature { .. }));
+                let bodies = s.selection.iter().any(|sel| match sel {
+                    Sel::Body { .. } => true,
+                    Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
+                    _ => false,
+                });
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
                     Kind::SketchIntersect { bodies, projection_link: true, construction },
@@ -1724,7 +1728,11 @@ impl Dialog {
                 )
             }
             "sketch.project" => {
-                let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. } | Sel::Feature { .. }));
+                let bodies = s.selection.iter().any(|sel| match sel {
+                    Sel::Body { .. } => true,
+                    Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
+                    _ => false,
+                });
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
                     Kind::SketchProject { bodies, projection_link: true, construction },
@@ -13576,8 +13584,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::SketchProject { projection_link, construction, .. } => {
             need(0, "geometry or bodies")?;
-            let refs =
-                crate::tools::projection_preselection(sels(d, 0)).ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
+            let refs = crate::tools::projection_preselection(&s.doc, sels(d, 0))
+                .ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
         Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),

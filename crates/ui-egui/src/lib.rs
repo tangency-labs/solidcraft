@@ -4567,7 +4567,7 @@ impl SolveApp {
                 return;
             }
             if id == "sketch.project"
-                && let Some(refs) = tools::projection_preselection(&self.session.selection)
+                && let Some(refs) = tools::projection_preselection(&self.session.doc, &self.session.selection)
             {
                 if self.run(id, json!({"refs":refs})).is_ok() {
                     let _ = self.session.execute("select.clear", &json!({}));
