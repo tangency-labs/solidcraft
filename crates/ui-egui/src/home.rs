@@ -346,7 +346,8 @@ fn checked_thumbnail(bytes: Vec<u8>) -> Result<PreviewImage, String> {
 }
 
 /// Imported STEP/mesh files open as unsaved designs, with no session path. Cache their
-/// pictures under the source file identity too, so Home need not reimport them on each launch.
+/// pictures under the source file identity too: Home shows them, and never imports such a file
+/// for a picture itself ([`make_unless`]).
 pub(crate) fn remember_file(s: &Session, key: &str) -> Option<PreviewImage> {
     #[cfg(not(target_arch = "wasm32"))]
     let identity = cache_path(key);
@@ -380,7 +381,7 @@ fn remember_at(s: &Session, key: &str, #[cfg(not(target_arch = "wasm32"))] ident
 /// window is going, and a picture still on the GPU as the process exits can crash the driver.
 /// They are told to stop first: the design being built stops at its next feature and the cold
 /// recent files after it are left alone, so closing waits for one picture at most, not for every
-/// recent design to be imported and rebuilt (#8398).
+/// recent design to be rebuilt (#8398).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_pictures(h: &mut HomeState, within: std::time::Duration) {
     h.stop.cancel();
@@ -532,9 +533,11 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
             s.mark_saved();
             ok
         }),
-        // A recent STEP file that may need more memory than the machine can spare is not imported
-        // for its picture: Home's card shows its placeholder, and opening it stays the person's choice (#28021).
-        None if too_big_for_a_picture(key) => false,
+        // A recent STEP, mesh or other imported file is never imported just for its picture: a
+        // large one takes minutes and gigabytes at start (#35636), more than the machine may have
+        // (#28021). Its card shows its placeholder until opening the file stores a picture.
+        // Designs and drawings are SolidCraft's own files and are still opened.
+        None if !(solidcraft_engine::io::is_design_path(key) || solidcraft_engine::io::is_drawing_path(key)) => false,
         None => s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok(),
     };
     if !built || stopped() {
@@ -551,14 +554,8 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
     (key.to_string(), img, sample.map(|_| s))
 }
 
-/// A file Home must not import just to draw its card: a STEP file the machine may not have the
-/// memory to read ([`solidcraft_engine::io::limits::memory_short`]). The same file still opens when asked for.
-fn too_big_for_a_picture(key: &str) -> bool {
-    solidcraft_engine::io::vfs::len(key).ok().and_then(|size| solidcraft_engine::io::limits::memory_short(key, size)).is_some()
-}
-
 /// Send every readable picture before starting any cold model work. A portable picture in a
-/// later file must not wait for an earlier STEP import or legacy design rebuild.
+/// later file must not wait for an earlier design rebuild.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_pictures(keys: Vec<String>, tx: &std::sync::mpsc::Sender<Made>) -> Option<Vec<String>> {
     let mut cold = Vec::new();
@@ -1946,23 +1943,22 @@ mod tests {
         std::fs::remove_file(png).unwrap();
     }
 
-    /// #28021: a recent STEP file that may need more memory than there is for it is not imported
-    /// at startup to draw its card; its card settles on the placeholder.
+    /// #35636: a recent STEP file is not imported at startup to draw its card, however much memory
+    /// the machine has; its card settles on the placeholder.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_recent_step_file_too_big_for_the_memory_is_not_imported_for_its_picture() {
+    fn a_recent_step_file_is_not_imported_for_its_picture() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let path = std::env::temp_dir().join(format!("solidcraft-too-big-{}-{nonce}.step", std::process::id()));
+        let path = std::env::temp_dir().join(format!("solidcraft-cold-import-{}-{nonce}.step", std::process::id()));
         let key = path.to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
         let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
-        // As if the machine could spare 1 MB: the file is over it.
-        let (made, _, rebuilt) = solidcraft_kernel::step_with_memory_to_spare(1, || make_watched(&key, &stop));
+        let (made, picture, rebuilt) = make_watched(&key, &stop);
         assert_eq!(made, key);
-        assert!(rebuilt.is_none());
         assert_eq!(stop.features().1, 0, "the file was imported for its picture");
+        assert!(picture.is_none() && rebuilt.is_none());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1993,7 +1989,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Closing the app with cold recent files still being imported for their pictures stops
+    /// Closing the app with cold recent designs still being built for their pictures stops
     /// them: it does not wait for each to be built, and nothing built part way is cached (#8398).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2003,9 +1999,10 @@ mod tests {
         part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         let keys: Vec<String> = (0..4)
             .map(|n| {
-                let path = std::env::temp_dir().join(format!("solidcraft-closing-cold-{}-{nonce}-{n}.step", std::process::id()));
+                let path = std::env::temp_dir().join(format!("solidcraft-closing-cold-{}-{nonce}-{n}.sc", std::process::id()));
                 let key = path.to_string_lossy().into_owned();
-                part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
+                // The design alone: a saved picture would leave nothing to build.
+                std::fs::write(&path, solidcraft_engine::io::write_design_container(&part.doc).unwrap()).unwrap();
                 key
             })
             .collect();

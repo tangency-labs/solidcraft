@@ -1523,7 +1523,9 @@ Recent thumbnails are 240 × 150 PNG files in `SolidCraft/thumbnails` under the 
 cache directory (`LOCALAPPDATA` on Windows). Their keys include the source path, file size
 and modification time. Open and Save render from the model already in memory. Cached
 recents decode the PNG without reading or rebuilding a document, and run before cold
-recents and sample thumbnails. Missing or invalid pictures fall back to a background rebuild.
+recents and sample thumbnails. A design or drawing with a missing or invalid picture is rebuilt
+in the background. A recent STEP, mesh or other imported file is never imported just for its
+picture: without a stored or portable one its card shows a placeholder until it is opened.
 No thumbnail or base64 image is added to the design JSON. A regression test verifies the
 source bytes remain unchanged, a cached picture works even without a parseable source
 file, and changing the source invalidates the cache.
