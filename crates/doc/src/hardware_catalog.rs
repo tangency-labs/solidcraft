@@ -84,6 +84,7 @@ use HardwareKind::{FlushNut, Nut, Standoff, Stud};
 
 /// Sorted by kind, then by size.
 const TABLE: &[HardwareSize] = &[
+    row(Nut, "M2", 4.25, 0.8, 4.8),
     row(Nut, "M2.5", 4.25, 0.8, 4.8),
     row(Nut, "M3", 4.25, 0.8, 4.8),
     row(Nut, "M4", 5.4, 0.8, 6.9),
@@ -153,6 +154,12 @@ mod tests {
         let m3 = hardware_size(HardwareKind::Nut, "m3").unwrap();
         assert_eq!((m3.hole, m3.min_sheet, m3.edge), (4.25, 0.8, 4.8));
         assert_eq!(m3.part(), "nut.m3");
+        // An M2 nut has the M3's shank, so the same hole; M2 comes as a nut only.
+        let m2 = hardware_size(HardwareKind::Nut, "M2x0.4").unwrap();
+        assert_eq!((m2.part().as_str(), m2.hole, m2.min_sheet, m2.edge), ("nut.m2", 4.25, 0.8, 4.8));
+        for kind in [HardwareKind::FlushNut, HardwareKind::Stud, HardwareKind::Standoff] {
+            assert_eq!(hardware_size(kind, "M2"), None);
+        }
         assert_eq!(hardware_size(HardwareKind::FlushNut, "M5").unwrap().part(), "flush-nut.m5");
         // Fine pitch is another size; a thread the kind lacks, or not metric, has no row.
         assert_eq!(hardware_size(HardwareKind::Nut, "M3x0.35"), None);

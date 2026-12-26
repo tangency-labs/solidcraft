@@ -1982,6 +1982,18 @@ fn press_in_hardware_cuts_its_mounting_hole_and_records_the_hardware() {
     assert_eq!(flat_circles(&mut s).len(), 1);
 }
 
+/// #41109: an M2 nut takes the hole two makers print for it, 4.25 mm.
+#[test]
+fn an_m2_nut_cuts_its_mounting_hole() {
+    let mut s = plate();
+    let v0 = exact_volume(&s);
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M2", "position": [50, 30, T]}));
+    assert_eq!(reply["hardware"]["part"], "nut.m2");
+    assert_eq!(warning(&reply), "", "a centre 30 mm from every edge");
+    let want = v0 - PI * 2.125 * 2.125 * T;
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+}
+
 /// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
 /// what the command answered, and not as 1 mm less 5.08 mm.
 #[test]
@@ -2080,6 +2092,7 @@ fn press_in_hardware_refuses_what_the_table_or_the_sheet_cannot_hold() {
     };
     assert!(p(json!({"kind": "nut", "thread": "M7"})).contains("the table has no nut in `M7`"));
     assert!(p(json!({"kind": "standoff", "thread": "M6", "length": "8 mm"})).contains("its sizes are M3, M4, M5"));
+    assert!(p(json!({"kind": "flush_nut", "thread": "M2"})).contains("its sizes are M2.5, M3, M4, M5, M6"));
     assert!(p(json!({"kind": "nut", "thread": "1/4-20 UNC"})).contains("the table has no nut"));
     assert!(p(json!({"kind": "nut", "thread": "M3", "diameter": "4.5 mm"})).contains("an M3 nut takes a hole of 4.25 to 4.33 mm"));
     assert!(
