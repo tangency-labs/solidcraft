@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
+use solidcraft_kernel::Ap242Edition;
 
 use super::check::whole;
 use super::sketch_import::{AngleDegrees, DrawingAlign};
@@ -83,7 +84,8 @@ pub enum UsdPurpose {
     /// For another CAD program: each body's exact shape beside its mesh (the default).
     #[default]
     Interchange,
-    /// For a viewer, a game engine or a store: meshes only, with the pictures shown on the model.
+    /// For a viewer (an iPhone's AR Quick Look among them), a game engine or a store: meshes only,
+    /// with the pictures shown on the model, and Y up (Z up when `physics` is written).
     Distribution,
 }
 
@@ -130,8 +132,9 @@ pub enum StepStructureParam {
     Products,
 }
 
-/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
-/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
+/// Export bodies as a STEP file. By default a design with components exports as an assembly, with
+/// `bodies` only of the components those are in, and a design without as one product. The file is
+/// STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -176,6 +179,47 @@ pub struct ExportStepParams {
     /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
     #[serde(default)]
     pub instance_suffix: Option<bool>,
+    /// The edition of AP242 the file declares, for a receiver that asks for a later one. The model
+    /// and PMI records are the same in each. Default: 1.
+    #[serde(default)]
+    pub ap242_edition: Option<StepEditionParam>,
+}
+
+/// The AP242 edition a STEP export declares, by its number.
+#[derive(Clone, Copy, Debug)]
+pub struct StepEditionParam(pub Ap242Edition);
+
+impl<'de> Deserialize<'de> for StepEditionParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let edition = step_edition(Some(&Value::deserialize(d)?)).map_err(refuse::<D::Error>)?;
+        Ok(StepEditionParam(edition.unwrap_or_default()))
+    }
+}
+
+impl JsonSchema for StepEditionParam {
+    fn schema_name() -> Cow<'static, str> {
+        "StepEditionParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "1 (ISO 10303-242:2014, the default), 3 (2022) or 4 (2025)",
+            "type": "integer",
+            "enum": [1, 3, 4]
+        })
+    }
+}
+
+/// `ap242_edition` as `file.export_step` reads it: `None` when left out (Edition 1).
+pub(crate) fn step_edition(value: Option<&Value>) -> Result<Option<Ap242Edition>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(1) => Ok(Some(Ap242Edition::First)),
+            Some(3) => Ok(Some(Ap242Edition::Third)),
+            Some(4) => Ok(Some(Ap242Edition::Fourth)),
+            _ => Err(format!("`ap242_edition` must be 1, 3 or 4, not {v}")),
+        },
+    }
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -617,8 +661,9 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
-    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
-    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// True writes only the bodies the view shows, leaving hidden bodies out. When a body is
+    /// hidden, STEP by SolidCraft's own writer keeps the components of the bodies shown, and the
+    /// other formats write those bodies as they write a list of `bodies`. Refused with a
     /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
     /// URDF, MJCF and SDF. Default: false, every body.
     #[serde(default)]
@@ -690,9 +735,10 @@ pub struct ExportParams {
     #[serde(default)]
     pub physics: Option<bool>,
     /// OpenUSD only: what the file is for. `interchange` (for another CAD program: each body's
-    /// exact shape beside its mesh) or `distribution` (for a viewer or a game engine: meshes only,
-    /// with the pictures shown on the model). `exact_brep` and `images` override it. Default:
-    /// interchange.
+    /// exact shape beside its mesh, Z up) or `distribution` (for a viewer, such as AR Quick Look on
+    /// an iPhone, or a game engine: meshes only, with the pictures shown on the model, a grey
+    /// material on each body with no colour, Y up unless `physics` is written). `exact_brep` and
+    /// `images` override what it holds. Default: interchange.
     #[serde(default)]
     pub purpose: Option<UsdPurpose>,
     /// OpenUSD only: write each body's exact shape (B-rep) beside its mesh. Default: from
@@ -1193,6 +1239,9 @@ pub struct ExportResult {
     /// STEP with `stamp: true`: the provenance stamp its header carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<super::export_stamp::StampReport>,
+    /// STEP with `ap242_edition`: the edition the file declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ap242_edition: Option<u8>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
@@ -1992,7 +2041,8 @@ pub struct OpenedFile {
     pub errors: usize,
     /// The bodies the file made, by name.
     pub bodies: Vec<String>,
-    /// What the reading could not carry over.
+    /// What the reading could not carry over, then each part SMLib's check of the parts finds
+    /// needs repair (when the session waits for that check).
     pub warnings: Vec<String>,
     /// The component made for the file (its id); it is the one being worked in.
     pub component: u64,

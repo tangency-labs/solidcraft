@@ -27,6 +27,7 @@ const MAX_GROUP_ROWS: usize = 20;
 /// One row a filter judges.
 pub(super) struct Row<'a> {
     pub kind: JointKind,
+    /// Whether it places nothing now: suppressed itself, or on a part that is not placed.
     pub suppressed: bool,
     /// The occurrences it ties: a joint's two ends.
     pub ends: &'a [u64],
