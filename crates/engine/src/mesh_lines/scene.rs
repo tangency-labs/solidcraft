@@ -752,26 +752,38 @@ fn index_limited(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex, always: u
     // its own is indexed alone, each step refused once it needs more than is left.
     let triangles = scene.meshes.iter().map(|m| m.triangles.len()).fold(0usize, usize::saturating_add);
     let budget = index_budget();
-    let mut held = 0usize;
-    let mut shared: Vec<Arc<Shared>> = Vec::with_capacity(scene.meshes.len());
     let progress = Stage::new("dxf_index", scene.meshes.len());
-    let found: &KeptIndex = kept;
-    while let Some(rest) = scene.meshes.get(shared.len()..).filter(|rest| !rest.is_empty()) {
+    // The indexes the last draw left are already gone from the free memory: they take no room.
+    let last: &KeptIndex = kept;
+    let mut shared = parallel(&scene.meshes, |m| {
+        let found = last.find(m, eps);
+        progress.advance(usize::from(found.is_some()))?;
+        Ok(found)
+    })?;
+    let mut held = 0usize;
+    loop {
+        let missing: Vec<(usize, &Arc<Mesh>)> =
+            shared.iter().zip(&scene.meshes).enumerate().filter(|(_, (s, _))| s.is_none()).map(|(i, (_, m))| (i, m)).collect();
+        if missing.is_empty() {
+            break;
+        }
         let left = budget.saturating_sub(held);
         let room = Room(if triangles <= always { usize::MAX } else { left });
-        let count = together(rest.iter().map(|m| Shared::most_bytes(m)), left);
-        let made = parallel(rest.get(..count).unwrap_or(rest), |m| {
+        let count = together(missing.iter().map(|(_, m)| Shared::most_bytes(m)), left);
+        let made = parallel(missing.get(..count).unwrap_or(&missing), |(i, m)| {
             progress.check()?;
-            let shared = match found.find(m, eps) {
-                Some(shared) => shared,
-                None => Arc::new(Shared::new(m, eps, room, &progress)?),
-            };
+            let made = Arc::new(Shared::new(m, eps, room, &progress)?);
             progress.advance(1)?;
-            Ok(shared)
+            Ok((*i, made))
         })?;
-        held = made.iter().map(|s| s.index_bytes()).fold(held, usize::saturating_add);
-        shared.extend(made);
+        for (i, made) in made {
+            held = held.saturating_add(made.index_bytes());
+            if let Some(slot) = shared.get_mut(i) {
+                *slot = Some(made);
+            }
+        }
     }
+    let shared: Vec<Arc<Shared>> = shared.into_iter().flatten().collect();
     // Each placement's projected tree bounds: half what the meshes may take ([`mesh_budget`]).
     let nodes_bytes = mesh_budget() / 2;
     let count = scene.placements.iter().try_fold(0usize, |n, p| n.checked_add(shared.get(p.mesh)?.tree.nodes.len()));
@@ -1249,6 +1261,34 @@ mod tests {
         let lines = |index: &Index| canonical(drawing_from(&scene, index, &[], &view, true, false).unwrap().0.lines);
         assert!(!lines(&all).is_empty());
         assert_eq!(lines(&all), lines(&few));
+    }
+
+    /// The indexes kept from the last draw are not counted against the memory free now, which they
+    /// are already gone from: when one of two bodies changes, the view draws wherever the changed
+    /// body alone fits (#33179).
+    #[test]
+    fn an_index_kept_from_the_last_draw_takes_no_room() {
+        const STEP: u64 = 64 << 10;
+        let (kept_body, before) = (loose_sheet(60, 0.), loose_sheet(60, 0.));
+        let mut changed = loose_sheet(60, 0.);
+        changed.positions[3000].x += 0.25;
+        let made = |free: u64, scene: &Scene, kept: &mut KeptIndex| {
+            solidcraft_kernel::with_available_memory_for_test(Some(free), || index_limited(scene, &[], kept, 0))
+        };
+        // The least free memory the changed body alone is indexed in.
+        let alone = sheets(vec![changed.clone()]);
+        let least = (1..4096).map(|n| n * STEP).find(|free| made(*free, &alone, &mut KeptIndex::default()).is_ok()).unwrap();
+        assert!(least > STEP);
+
+        let mut kept = KeptIndex::default();
+        let first = made(1 << 30, &sheets(vec![kept_body.clone(), before]), &mut kept).unwrap();
+        assert!(first.shared[0].index_bytes() as u64 > STEP);
+        let now = sheets(vec![kept_body, changed]);
+        assert!(matches!(made(least, &now, &mut KeptIndex::default()), Err(Refused::IndexMemory(_))));
+        let index = made(least, &now, &mut kept).unwrap();
+        assert!(Arc::ptr_eq(&index.shared[0], &first.shared[0]));
+        assert_eq!(index.shared.len(), 2);
+        assert!(!Arc::ptr_eq(&index.shared[1], &first.shared[1]));
     }
 
     /// The tree has as many nodes as it asked room for.
