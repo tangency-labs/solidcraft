@@ -337,6 +337,26 @@ fn far_side_reach(
     Ok((reach > generator + slack).then_some(reach))
 }
 
+/// (not upstream) The turn about the pole `pole` (on the sphere about `centre`) from the
+/// meridian through `from` to the meridian through `to`, in degrees, 0 to 180: the angle of a
+/// three-arc sphere's triangle at its pole, where `from` and `to` are the ends of the side
+/// opposite it.
+///
+/// `CreateSphereFromArcs` sweeps the generator, the meridian through `from`, by the length of
+/// that side and 10% more. The side runs through every meridian of this turn and no other (each
+/// side is less than half a great circle), so the sweep must be at least the turn. The two are
+/// equal where the sides at the pole are quarter turns, as on a box's corner. On shorter ones
+/// the turn is the larger: between the normals of a block's top and of two chamfers on its
+/// edges, (0, 0, 1), (1, 0, 1) and (0, 1, 1), it is `acos(1 / sqrt 3)`, 54.74 degrees, where
+/// the side is 45 and the sweep was 49.5, so the sphere ended short of the third normal and the
+/// two sides there lay up to 0.0646 of the radius off it (solidcraft#39663).
+fn turn_at_pole(centre: Point3, pole: Point3, from: Point3, to: Point3) -> f64 {
+    let axis = pole - centre;
+    // (both square to the axis, a quarter turn on from their meridians)
+    let (a, b) = (axis.cross(from - centre), axis.cross(to - centre));
+    crate::math::det::atan2(a.cross(b).length(), a.dot(b)).to_degrees()
+}
+
 /// (not upstream) The generator of a three-arc sphere run on along its great circle, from
 /// the pole `pole` past its other end `other` to `reach` degrees from the pole and 10% on
 /// (as the sweep's angle takes 10% on), short of the antipode, in the generator's own
@@ -721,7 +741,8 @@ impl BSplineSurface {
     /// The sphere through three arcs of a common center and radius (within `tol_3d`)
     /// (`CreateSphereFromArcs`): the largest arc is revolved about the axis through
     /// the center and the point it does not share with its larger neighbour, by 110%
-    /// of the neighbour's span (at most 360 degrees).
+    /// of the neighbour's span (at most 360 degrees), or of the triangle's angle at that point
+    /// where the first would end short of it (not upstream, solidcraft#39663).
     ///
     /// Upstream's centre check compares the current frame's origin with a reference to
     /// itself, so it never fires and the sphere is built about the last examined arc's
@@ -939,6 +960,17 @@ impl BSplineSurface {
         // farther from the pole than the generator does ([`far_side_reach`])
         let from_pole = non_common_pnt.distance(st1) < tol_3d;
         let other_end = if from_pole { end1 } else { st1 };
+        // not upstream: the sweep runs on where the side opposite the pole turns farther about
+        // it than the sweep does ([`turn_at_pole`])
+        let far_end = if other_end.distance(st2) < tol_3d {
+            end2
+        } else {
+            st2
+        };
+        let turn = turn_at_pole(ref_frame.origin(), non_common_pnt, other_end, far_end);
+        if turn > angle_span {
+            angle_span = turn * 1.1;
+        }
         let reach = far_side_reach(
             k,
             ref_frame.origin(),
@@ -2609,6 +2641,88 @@ mod tests {
                     s.x * e.y - s.y * e.x > 0.0,
                     "{order:?} {reversed:?}: arc {i} of the loop runs clockwise"
                 );
+            }
+        }
+    }
+
+    /// solidcraft#39663: the sphere made from three arcs holds all three, in every order and
+    /// direction they are given. The arcs join the unit normals of three faces at a corner. The
+    /// sweep about the pole was the length of the side opposite it and 10% more, which ends
+    /// short of the third normal wherever the triangle's angle at the pole is larger: a block's
+    /// top and two chamfers (54.74 degrees against 49.5; a point of a side is up to 0.0646 off),
+    /// steeper chamfers, and three faces 10 degrees off one plane (60.8 against 19). The last,
+    /// a regular tetrahedron's corner, was held before too. Every point is on the unit sphere,
+    /// so its distance from the surface is 0 where the surface reaches it. The arcs' ends are
+    /// left out: one is the pole, where the surface is singular.
+    #[test]
+    fn a_sphere_from_three_arcs_holds_every_side() {
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::DropPointOptions;
+        let k = Kernel::default();
+        let shallow = |i: i32| {
+            let (tilt, turn) = (10f64.to_radians(), f64::from(120 * i).to_radians());
+            [
+                det::sin(tilt) * det::cos(turn),
+                det::sin(tilt) * det::sin(turn),
+                det::cos(tilt),
+            ]
+        };
+        for normals in [
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]],
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]],
+            [shallow(0), shallow(1), shallow(2)],
+            [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0]],
+        ] {
+            let n = normals.map(|v| {
+                let v = Vec3::new(v[0], v[1], v[2]).unitize().unwrap();
+                [v.x, v.y, v.z]
+            });
+            let side = |i: usize, reversed: bool| {
+                let (a, b) = (n[i], n[(i + 1) % 3]);
+                let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                let c = [0, 1, 2].map(|j| (a[j] + b[j]) / (1.0 + cos));
+                let w = det::cos(det::acos(cos) / 2.0);
+                if reversed {
+                    arc3(b, c, w, a)
+                } else {
+                    arc3(a, c, w, b)
+                }
+            };
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                for flips in 0..8 {
+                    let arcs = order.map(|i| side(i, (flips >> i) & 1 == 1));
+                    let made = BSplineSurface::create_sphere_from_arcs(&k, &arcs, 1e-6).unwrap();
+                    let surface = crate::surface::surface::Surface::from(made.sphere);
+                    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                    for (i, arc) in order.iter().zip(&arcs) {
+                        let ivl = arc.natural_interval();
+                        for step in 1..8 {
+                            let p = arc
+                                .evaluate_point(&k, ivl.evaluate(f64::from(step) / 8.0))
+                                .unwrap();
+                            let drop = surface
+                                .drop_point::<NoObject>(
+                                    &k,
+                                    p,
+                                    &domain,
+                                    &DropPointOptions::default(),
+                                )
+                                .unwrap();
+                            assert!(
+                                drop.success && drop.gap < 1e-6,
+                                "{normals:?} {order:?} {flips}: side {i} at {step}/8 is {:e} off",
+                                drop.gap
+                            );
+                        }
+                    }
+                }
             }
         }
     }

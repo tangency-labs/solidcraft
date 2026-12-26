@@ -1450,6 +1450,58 @@ fn a_half_torus_with_a_blind_hole_shells_open_at_its_bottom() {
     );
 }
 
+/// #39663: the 40 x 30 x 15 block with the two top edges at its corner (40, 30) chamfered by `c`,
+/// grown by `d` with round edges. The ball between the top's and the two chamfers' normals ended
+/// short of two of its sides, by 0.0646 of its radius, so two edges and three vertices took
+/// tolerances of 0.129 `d` and the grown body failed its own check from `d` = 0.08 on. The block
+/// is convex, so by Steiner's formula its parallel body at `d` has the volume
+/// `V + S d + M d^2 + 4/3 pi d^3`, `S` the block's area and `M` half the sum over its edges of the
+/// length times the angle between the faces' normals. The two chamfers cut the prisms
+/// `c^2 / 2` by 30 and by 40, which share `c^3 / 3`; they meet in an edge `sqrt 3 c` long, their
+/// normals 60 degrees apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_block_with_two_chamfers_meeting_grows_to_a_valid_solid() {
+    all_fixes();
+    for (c, d) in [
+        (1.0, 0.05),
+        (1.0, 0.08),
+        (1.0, 0.25),
+        (1.0, 0.5),
+        (1.0, 2.0),
+        (3.0, 0.5),
+    ] {
+        let slant = 2.0_f64.sqrt() * c;
+        let v = 18_000.0 - 35.0 * c * c + c * c * c / 3.0;
+        // the top, the bottom, the two sides under the chamfers, the two they end on, themselves
+        let s = (40.0 - c) * (30.0 - c) + 1200.0 + 70.0 * (15.0 - c) + 1050.0 - c * c
+            + slant * (70.0 - c);
+        // square edges: the bottom's four, the uprights, the top's two whole ones, the
+        // chamfers' ends; then each chamfer's two long edges at 45 degrees
+        let square = 140.0 + (60.0 - 3.0 * c) + (70.0 - 2.0 * c) + 2.0 * slant;
+        let long = 140.0 - 2.0 * c;
+        let m = 0.5 * (PI / 2.0 * square + PI / 4.0 * long + PI / 3.0 * 3.0_f64.sqrt() * c);
+        let grown = v + s * d + m * d * d + 4.0 / 3.0 * PI * d * d * d;
+
+        let b = make_box([0.0; 3], [40.0, 30.0, 15.0]).unwrap();
+        let edges = [
+            edge_at(&b, [40.0, 15.0, 15.0]),
+            edge_at(&b, [20.0, 30.0, 15.0]),
+        ];
+        blend(&b, Blend::Chamfer, &edges, &[c, c], &[], Corners::Filled).unwrap();
+        assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+        offset_solid(&b, d, true).unwrap_or_else(|e| panic!("{c} {d}: {e:?}"));
+        b.check_solid().unwrap_or_else(|e| panic!("{c} {d}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{c} {d}: {}", report.text);
+        assert!(
+            rel(volume(&b), grown) < 1e-9,
+            "{c} {d}: {} against {grown}",
+            volume(&b)
+        );
+    }
+}
+
 /// `f` integrated over `[a, b]` by 5-point Gauss-Legendre on 400 pieces, after
 /// `x = a + (b - a) (3 u^2 - 2 u^3)`, which makes an integrand vanishing as a power 3/2 at
 /// either end (a lens opening from, or closing to, a point) smooth in `u`.

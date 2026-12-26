@@ -1,0 +1,1 @@
+offset: a corner's ball (three arcs whose triangle's angle at the pole is larger than the side opposite it, as between a block's top and two chamfers) is swept far enough to hold that side, so its edges keep their tolerance (#39663)
