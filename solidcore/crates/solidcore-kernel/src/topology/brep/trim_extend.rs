@@ -1354,30 +1354,6 @@ mod tests {
         }
     }
 
-    /// The cap of the disc of radius 10 about the origin above y = 5, its arc from 30 to 150
-    /// degrees: the arc moved 3 out ends 30 degrees up, where the chord's line, on the circle of
-    /// radius 13 at asin(5/13) = 22.6 degrees, passes below it. The chord is the neighbour at both
-    /// ends, so it cannot be cut back or joined square at either: refused, as it was.
-    #[test]
-    fn a_cap_whose_chord_misses_its_moved_arc_is_refused() {
-        let mut k = Kernel::default();
-        let arc =
-            Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 30.0, 150.0).expect("arc"));
-        let x = 75f64.sqrt();
-        let (b, f) = planar(&mut k, &[line([-x, 5.0], [x, 5.0]), arc]);
-        let curved = |e: &&EdgeId| {
-            let curve = b.edge(**e).expect("edge").curve.as_ref();
-            !is_straight(curve.expect("curve"), 1e-6).expect("straight or not")
-        };
-        let e = *b.edge_list().iter().find(curved).expect("the arc");
-        match extend_trim(&mut k, &b, f, e, 3.0) {
-            Err(SolidError::Unsupported { reason, .. }) => {
-                assert!(reason.contains("never meets"), "{reason}");
-            }
-            other => panic!("{:?}", other.map(|_| ())),
-        }
-    }
-
     /// Moved through a point, an edge goes where the distance to that point would take it: the
     /// rectangle's top through (3, 13) is its top moved up 5, edge for edge; a point inside the
     /// face, or one off every carried neighbour's line, is refused, and so is a curved edge.

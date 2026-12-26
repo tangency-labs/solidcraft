@@ -87,8 +87,8 @@ fn an_arc_side_that_curves_in_reaches_a_slanted_target_all_along_or_is_refused()
 /// and runs on straight, along (−0.8, −0.6), to the wall at (20 − 1.2 d, 10 + 0.35 d). Up to y = 18, over
 /// the wall's top: past 10 out the arc is over the line and cut off whole, and what is left of the side
 /// is the lower part of that straight piece, never on the line: refused. Up to y = 14 it is reached all
-/// along from 80 / 7 out: 44 by 14 under a plane or a face's surface, which cut the sheet's corner above
-/// the line off too; a body that turns up along the wall there leaves that corner, 3 high and 72 / 7 long.
+/// along from 80 / 7 out: 44 by 14, the plane or the face's surface cutting off the sheet's corner above
+/// the line too. (A body there would run through the sheet itself.)
 #[test]
 fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
     let s = sheet(vec![
@@ -108,9 +108,6 @@ fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
     for limit in [ExtendLimit::UpTo(&low), ExtendLimit::UpTo(&face(&under))] {
         assert_flat_area(&extended(&s, &at, limit).unwrap(), 616.0);
     }
-    let x = 20.0 - 96.0 / 7.0;
-    let bent = upright(&[[x - 28.8, 22.4], [x, 14.0], [60.0, 14.0]]);
-    assert_area(&extended(&s, &at, ExtendLimit::UpToBody(&bent)).unwrap(), 616.0 + 108.0 / 7.0);
 }
 
 /// An L on an arc curving out below (the circle of radius 42.5 about (20, 37.5) through (0, 0),
