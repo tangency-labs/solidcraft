@@ -78,12 +78,10 @@ pub fn slide_face(k: &mut Kernel, b: &mut Brep, face: FaceId, by: Vec3) -> Resul
     let Some(slide) = plan(b, face, by)? else {
         return Ok(false);
     };
-    if passes_a_skin(k, b, face, slide.by)? {
-        return Ok(false);
-    }
     let made = b.with_rollback_untouched(
         |b| {
-            if !runs_smoothly_on(k, b, &slide)? {
+            // (reading a face's reach can build a surface's cache, so this is asked in here too)
+            if passes_a_skin(k, b, face, slide.by)? || !runs_smoothly_on(k, b, &slide)? {
                 return Ok(false);
             }
             let mut input = InputStanding::of(b)?;
