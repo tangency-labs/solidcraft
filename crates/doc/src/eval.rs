@@ -5411,6 +5411,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the next panel's too and left a slit in the bend (#37412): they rebuild once, with the
         // features after them.
         "sheet-unfolded-cut-on-own-panel-37412".hash(&mut h);
+        // Those cut by a flared hole in a bend were cut by a plain one as wide as its wide end,
+        // which is refused now (#37943): they rebuild once too.
+        "sheet-unfolded-flare-in-bend-37943".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
