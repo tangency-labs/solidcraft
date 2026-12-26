@@ -1909,21 +1909,25 @@ impl<'a> SurfaceInput<'a> {
         }
     }
 
-    /// The plane this is drawn in when `at` lies in it: a sketch's own, or for a model edge the
-    /// one through `at` square to `along`, the projection, when the whole edge lies in that.
-    fn plane_through(&self, at: Vec3, along: Vec3, tolerance: f64) -> Option<Plane> {
-        match self {
-            Self::Sketch { plane, .. } => {
-                let off = solidcraft_kernel::affine::distance_along(plane.origin.into(), plane.normal().into(), at.into());
-                (off.abs() <= tolerance).then_some(**plane)
-            }
+    /// The plane this is drawn in, and how far `at` is from it along its normal: a sketch's own,
+    /// or for a model edge that starts at `from` the one square to `along`, the projection, when
+    /// the whole edge lies in that.
+    fn plane_from(&self, at: Vec3, from: Vec3, along: Vec3) -> Option<(Plane, f64)> {
+        let plane = match self {
+            Self::Sketch { plane, .. } => **plane,
             Self::Edge { edge, .. } => {
-                let plane = Plane::from_normal(at, along)?;
+                let plane = Plane::from_normal(from, along)?;
                 let met = solidcraft_kernel::curves::plane_section(edge.parameters(), edge.interval, &plane).ok()?;
-                matches!(met, solidcraft_kernel::curves::PlaneSection::InPlane).then_some(plane)
+                matches!(met, solidcraft_kernel::curves::PlaneSection::InPlane).then_some(plane)?
             }
-        }
+        };
+        Some((plane, solidcraft_kernel::affine::distance_along(plane.origin.into(), plane.normal().into(), at.into())))
     }
+}
+
+/// How far a projection's source counts as on a face of `target` it is near.
+fn on_source(target: &crate::ModelBody) -> f64 {
+    4.0 * target.display_tol()
 }
 
 /// Project along the chosen normal toward the selected face. Keep the near pieces
@@ -1956,14 +1960,18 @@ fn projected_wires(
     };
     let tolerance = 1e-9 * size.max(1.0);
     let side = (at - from).dot(normal);
-    // A pick in the plane the projection starts on tells no side: the way the face lies does.
-    let start = if side.abs() <= tolerance { input.plane_through(at, normal, tolerance) } else { None };
-    let lies = match &start {
-        Some(plane) => side_of_touching_face(target, face, at, plane)?
-            .map(|way| solidcraft_kernel::form_maths::component_along(way, normal))
-            .filter(|along| along.abs() > 1e-9),
+    // On a bent wall the pick tells no side when the source lies in the wall's touching plane or
+    // cuts just into the wall, as one a rounding short of the radius does: between the lines it
+    // cuts, the wall is in front of it. The way the wall bends does, and the projection starts
+    // where a source that only touches the wall would, so all of the near side is ahead of it.
+    let reach = on_source(target);
+    let near = input.plane_from(at, from, normal).filter(|(_, off)| off.abs() <= reach);
+    let touch = match &near {
+        Some((plane, _)) => source_on_wall(target, face, at, plane)?.filter(|touch| touch.past.abs() <= reach),
         None => None,
     };
+    let lies = touch.map(|touch| solidcraft_kernel::form_maths::component_along(touch.toward, normal)).filter(|along| along.abs() > 1e-9);
+    let back = touch.filter(|_| lies.is_some()).map_or(Vec3::ZERO, |touch| touch.back(tolerance));
     let toward = if lies.unwrap_or(side) < 0.0 { -normal } else { normal };
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
@@ -1990,7 +1998,7 @@ fn projected_wires(
                 curves
             }
         };
-        joined_wires(first_hits(target, face, curves, dir, input, turns == TurnsTold::WithTheSource)?, size * 1e-6)
+        joined_wires(first_hits(target, face, curves, dir, input, back, turns == TurnsTold::WithTheSource)?, size * 1e-6)
     };
     let project = |dir| -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
         let SurfaceInput::Sketch { plane, segs, past_edge: true, .. } = input else {
@@ -1999,7 +2007,7 @@ fn projected_wires(
         };
         // A continuation that fails for any reason but a stop leaves the projection as it is without
         // `past_edge`, cut at the face's edge, and says so.
-        match past_face_wires(target, face, at, input, plane, segs, dir, size, &smooth) {
+        match past_face_wires(target, face, at, input, back, plane, segs, dir, size, &smooth) {
             Ok((wires, exact, cut)) if !wires.is_empty() => Ok((wires, exact, cut)),
             // Every part is hidden at its middle: judged whole, as without `past_edge`. A closed ring
             // round the face passes no edge; any other curve stops at the ones it meets.
@@ -2017,46 +2025,35 @@ fn projected_wires(
     };
     let made = project(toward)?;
     // Where the face told no side either (a cut, a saddle), the curves can lie the other way.
-    if made.0.is_empty() && start.is_some() {
+    if made.0.is_empty() && near.is_some_and(|(_, off)| off.abs() <= tolerance) {
         return project(-toward);
     }
     Ok(made)
 }
 
-/// Which way face `face` lies from `plane`, which it meets at its point `at`: against its outward
-/// normal where the material is round there, along it where it is hollow (a bore). `None` where
-/// the face goes on to both sides of the plane or the kernel cannot tell: it cuts through the plane
-/// at `at`, is flat or a saddle there, or has no normal or bend (an apex).
-fn side_of_touching_face(target: &crate::ModelBody, face: usize, at: Vec3, plane: &Plane) -> Result<Option<Vec3>> {
+/// How `plane`, near the point `at` of face `face`, lies against the face as it bends there
+/// ([`cad_geom::wall_touch::against_wall`]). `None` where the face is flat or a saddle, or the
+/// kernel has no normal or bend (an apex).
+fn source_on_wall(target: &crate::ModelBody, face: usize, at: Vec3, plane: &Plane) -> Result<Option<cad_geom::wall_touch::Touch>> {
     use crate::kernel::{FaceSurface, face_surface};
     use solidcraft_kernel::api::KernelError;
-    use solidcraft_kernel::form_maths::component_along;
-    let known = target.body.face_normal_at(face, at).and_then(|out| Ok((out, target.body.face_principal_curvatures_at(face, at)?)));
-    let (out, [most, least]) = match known {
+    let known = target.body.face_normal_at(face, at).and_then(|out| Ok((out, target.body.face_principal_bends_at(face, at)?)));
+    let (out, bends) = match known {
         Ok((Some(out), Some(bends))) => (out, bends),
-        // A ball bends the same everywhere, at its poles too, where the kernel gives no curvature.
-        Ok((Some(out), None)) => match face_surface(&target.body, face) {
-            Some(FaceSurface::Sphere { center, .. }) => {
-                let round = solidcraft_kernel::affine::distance_along(center.into(), out.into(), at.into());
-                (out, [round.recip(); 2])
+        // A ball bends the same every way, at its poles too, where the kernel gives no curvature.
+        Ok((Some(out), None)) => match (face_surface(&target.body, face), Plane::from_normal(at, out)) {
+            (Some(FaceSurface::Sphere { center, .. }), Some(tangent)) => {
+                let bend = solidcraft_kernel::affine::distance_along(center.into(), out.into(), at.into()).recip();
+                (out, [(bend, tangent.x), (bend, tangent.y)])
             }
             _ => return Ok(None),
         },
         Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
         Ok((None, _)) | Err(_) => return Ok(None),
     };
-    // About 0.08 degrees: a pick within the tolerance of the plane is that near the touching point
-    // on any wall with a radius of more than a thousandth of its body's size.
-    if component_along(out, plane.normal()).abs() < 1.0 - 1e-6 {
-        return Ok(None);
-    }
     // Less bend than this keeps the face within the projection's own tolerance of its tangent plane.
     let flat = 1e-6 / target.body.size().max(1e-9);
-    Ok(match (most > flat, least < -flat) {
-        (true, false) => Some(-out),
-        (false, true) => Some(out),
-        _ => None,
-    })
+    Ok(cad_geom::wall_touch::against_wall(plane, at, out, bends, flat))
 }
 
 /// The past-edge arm of [`projected_wires`]: each piece on the face continued on its surface.
@@ -2066,6 +2063,7 @@ fn past_face_wires(
     face: usize,
     at: Vec3,
     input: &SurfaceInput<'_>,
+    back: Vec3,
     plane: &Plane,
     segs: &[Seg2],
     toward: Vec3,
@@ -2083,7 +2081,7 @@ fn past_face_wires(
     // was made.
     for piece in crate::kernel::project_past_face(&target.body, at, plane, segs, toward)? {
         let made = piece.on_face.len();
-        let kept = first_hits(target, face, uncut(piece.on_face, smooth), toward, input, true)?;
+        let kept = first_hits(target, face, uncut(piece.on_face, smooth), toward, input, back, true)?;
         if kept.is_empty() {
             continue;
         }
@@ -2128,7 +2126,7 @@ fn hidden_behind(
     toward: Vec3,
     source: &Plane,
 ) -> Result<bool> {
-    match crate::kernel::projection_hidden(&target.body, face, source, piece, toward, 4.0 * target.display_tol()) {
+    match crate::kernel::projection_hidden(&target.body, face, source, piece, toward, on_source(target)) {
         Ok(hidden) => Ok(hidden),
         Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => Err(e.into()),
         Err(_) => Ok(false),
@@ -2136,33 +2134,35 @@ fn hidden_behind(
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the
-/// projection meets first: SMLib gives every curve where the projecting lines cross the face
-/// (both sides of a sphere), and a projection onto a surface is where they first hit it, going
-/// on from the projected curve. The ray through a piece's middle starts at the source edge
-/// or on its sketch plane. A piece is kept when it is ahead of that start and no face is
-/// between them. A source on the body or inside it (a sketch on a pocket's floor, projected onto a
-/// face beyond it) is not hidden by the body behind it. A face other than `face` (the
-/// picked one) met at the source is the face the source lies on, and the line goes on through it;
-/// the picked face met there is the projection's first hit, so a source just outside a wall keeps
-/// only that wall's curve. A line that runs in the source's plane has no start there: it is
+/// projection meets first: SMLib gives every curve where the projecting lines cross the face (both
+/// sides of a sphere), and a projection onto a surface is where they first hit it, going on from
+/// the projected curve. The ray through a piece's middle starts at the source edge or on its sketch
+/// plane. A piece is kept when it is ahead of that start and no face is between them. `back` moves
+/// that start: to where a source that cuts just into the wall would only touch it, so the wall in
+/// front of it is ahead too. A source on the body or inside it (a sketch on a pocket's floor,
+/// projected onto a face beyond it) is not hidden by the body behind it. A face other than `face`
+/// (the picked one) met at the source is the face the source lies on, and the line goes on through
+/// it; the picked face met there is the projection's first hit, so a source just outside a wall
+/// keeps only that wall's curve. A line that runs in the source's plane has no start there: it is
 /// followed from outside the body, as when the source is out of reach. A curve that runs on past
-/// the face's outline seen along `toward` is cut where it turns there
-/// (the parameters it comes with, [`crate::kernel::project_onto_face_with_turns`]) and each piece
-/// judged on its own, so the half of a line across a whole cylinder that lies behind it is not kept
-/// with the half in front. A curve that comes with no turns is judged whole, and so is one no piece
-/// of which is kept: something hanging in front of the near piece's middle hides that piece, not
-/// the curve. `exact` tells the near side from the far one by [`hidden_behind`] as well.
+/// the face's outline seen along `toward` is cut where it turns there (the parameters it comes
+/// with, [`crate::kernel::project_onto_face_with_turns`]) and each piece judged on its own, so the
+/// half of a line across a whole cylinder that lies behind it is not kept with the half in front. A
+/// curve that comes with no turns is judged whole, and so is one no piece of which is kept:
+/// something hanging in front of the near piece's middle hides that piece, not the curve. `exact`
+/// tells the near side from the far one by [`hidden_behind`] as well.
 fn first_hits(
     target: &crate::ModelBody,
     face: usize,
     curves: Vec<((solidcraft_kernel::api::record::brep::Curve, [f64; 2]), Vec<f64>)>,
     toward: Vec3,
     source: &SurfaceInput<'_>,
+    back: Vec3,
     exact: bool,
 ) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
     let Some(dir) = toward.normalized() else { return Ok(curves.into_iter().map(|(c, _)| c).collect()) };
     let reach = 2.0 * target.body.size().max(1e-9);
-    let slack = 4.0 * target.display_tol();
+    let slack = on_source(target);
     // The plane the projection starts on where it meets `curve` first, over `interval`, judged by
     // its middle; `None` where it does not.
     let first = |curve: &solidcraft_kernel::api::record::brep::Curve, interval: [f64; 2]| -> Result<Option<Plane>> {
@@ -2170,7 +2170,7 @@ fn first_hits(
         let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
         // How far the curve lies past the source along the projection; from outside the body when
         // the line runs in the source's plane or the source is out of the body's reach.
-        let from = match source {
+        let mut from = match source {
             SurfaceInput::Sketch { plane, .. } => **plane,
             SurfaceInput::Edge { body, index, .. } => {
                 // A circle or spline can cross this ray again outside the selected edge.
@@ -2179,6 +2179,7 @@ fn first_hits(
                 square
             }
         };
+        from.origin = from.origin + back;
         let distance = match solidcraft_kernel::points::line_plane_point(&from, mid, dir) {
             Some(start) => {
                 let apart = solidcraft_kernel::points::point_distance(start.into(), mid.into())
@@ -2194,11 +2195,11 @@ fn first_hits(
             None => reach,
         };
         // The line is followed from just before the source, or from just past it when the source
-        // lies on another face than the picked one; `back` is how far before the source it starts.
+        // lies on another face than the picked one; `before` is how far before the source it starts.
         let start = mid - dir * distance;
         let on_other_face = target.body.face_within(start, slack)?.is_some_and(|f| f != face);
-        let back = if on_other_face { -slack } else { slack };
-        let ahead = target.body.fire_ray(start - dir * back, dir)?.is_none_or(|hit| hit.depth >= distance + back - slack);
+        let before = if on_other_face { -slack } else { slack };
+        let ahead = target.body.fire_ray(start - dir * before, dir)?.is_none_or(|hit| hit.depth >= distance + before - slack);
         Ok(ahead.then_some(from))
     };
     let mut kept = Vec::with_capacity(curves.len());

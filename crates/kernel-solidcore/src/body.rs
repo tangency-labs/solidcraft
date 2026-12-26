@@ -5317,13 +5317,23 @@ impl Body {
     /// [`KernelError::Invalid`] where the face has no side that faces out (material on both
     /// sides); [`KernelError::Failed`] for the kernel's failure.
     pub fn face_principal_curvatures_at(&self, face_index: usize, point: Vec3) -> Result<Option<[f64; 2]>> {
+        Ok(self.face_principal_bends_at(face_index, point)?.map(|bends| bends.map(|(k, _)| k)))
+    }
+
+    /// [`Body::face_principal_curvatures_at`], each curvature with the unit direction along the
+    /// face the surface has it in.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Body::face_principal_curvatures_at`].
+    pub fn face_principal_bends_at(&self, face_index: usize, point: Vec3) -> Result<Option<[(f64, Vec3); 2]>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
         match body.face_principal_curvatures_at(order, face_index, [point.x, point.y, point.z]) {
-            Ok(found) => Ok(found.map(|p| [p.k1, p.k2])),
+            Ok(found) => Ok(found.map(|p| [(p.k1, p.d1.into()), (p.k2, p.d2.into())])),
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
             Err(e) => Err(KernelError::Failed(format!("face curvature: {e}"))),

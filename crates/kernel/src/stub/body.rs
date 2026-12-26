@@ -870,6 +870,14 @@ impl Body {
         refused("face curvature")
     }
 
+    /// Face `face_index`'s principal curvatures at `point`, each with its direction.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_principal_bends_at(&self, _face_index: usize, _point: Vec3) -> Result<Option<[(f64, Vec3); 2]>> {
+        refused("face curvature")
+    }
+
     /// How far face `face` strays along `direction`.
     ///
     /// # Errors
