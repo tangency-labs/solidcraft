@@ -349,3 +349,21 @@ fn a_hole_that_breaks_through_a_cones_seam_all_the_way_once_both_walls_move_is_k
         assert!(rel(volume(&mut s), want) < 1e-9, "{}, not {want}", volume(&mut s));
     }
 }
+
+/// The hole's wall alone moved out, by 0.1. The short piece of the edge between the seam and the top closes
+/// to nothing on the way, its ends then in either order to rounding. It was taken for the rest of the loop
+/// round the hole, and the move refused at every distance, though 0.73.0 built it.
+#[test]
+fn a_hole_over_a_cones_seam_is_widened_past_the_corner_beside_the_seam() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base": [0, 0, -6], "axis": [0, 0, 1], "radius": 7, "top_radius": 5, "height": 12, "body_name": "B"}));
+    for z in [3.5, -122.0] {
+        run(&mut s, "solid.box", json!({"corner": [-60, -60, z], "length": 120, "width": 120, "height": 120, "operation": "cut"}));
+    }
+    run(&mut s, "solid.cylinder", json!({"base": [6, -0.4, -22], "axis": [0, 0, 1], "radius": 0.7, "height": 120, "operation": "cut"}));
+    let far = 6f64.det_hypot(0.4);
+    let on = [6.0 * (1.0 - 0.7 / far), -0.4 * (1.0 - 0.7 / far), 0.75];
+    run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [on], "distance": -0.1}));
+    let want = 593.333_979_708_6;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}, not {want}", volume(&mut s));
+}

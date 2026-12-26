@@ -7200,6 +7200,9 @@ impl OffsetGeometryCreation {
         // end, held until the second is asked: at a seam it may wait or be undecided, and then the
         // edge is left open for a later step, as any such edge is
         let mut elsewhere: Option<SolidError> = None;
+        // (not upstream, #39008) every place of the curve where it passes through a neighbour's
+        // extended surface at either end
+        let mut passes: Vec<f64> = Vec::new();
         // for two iterations - find a one 3DCurve trim point
         for i in 0..2 {
             let mut solutions: SolutionArray<O> = SolutionArray::with_capacity(16);
@@ -8034,6 +8037,7 @@ impl OffsetGeometryCreation {
                                 tol_3d,
                             )?);
                     if angle_deg < 85.0 || angle_deg > 95.0 || crosses {
+                        passes.push(sol.start.param(0)?);
                         if let (Some(was), Some(side), Some((_, runs))) = (was, third_side, &along)
                         {
                             let t = sol.start.param(0)?;
@@ -8586,10 +8590,27 @@ impl OffsetGeometryCreation {
                     }
                     (told, _) => told,
                 };
-                let outside = match onward {
-                    Some(onward) => onward != (ends[0] <= ends[1]),
-                    None => distance(out_mid, base_mid) < distance(in_mid, base_mid),
+                // An arc that passes through a neighbour of one of its ends on its way is not the
+                // edge: it stops at the first. Then the edge has closed to nothing, as one that ends
+                // at a chart's seam can while the body stays whole, and which of its ends comes
+                // first is a matter of rounding: it is the short arc between them, not the way round.
+                let told = match onward.map(|onward| onward != (ends[0] <= ends[1])) {
+                    Some(outer) => {
+                        let curve = curve_of(brep, curve_3d)?;
+                        let mut stopped = false;
+                        for &t in &passes {
+                            let inner = trim_ivl.min() < t && t < trim_ivl.max();
+                            let at = curve.evaluate_point(k, t)?;
+                            stopped |= inner != outer
+                                && distance(at, lo) > 10.0 * tol
+                                && distance(at, hi) > 10.0 * tol;
+                        }
+                        (!stopped).then_some(outer)
+                    }
+                    None => None,
                 };
+                let outside = told
+                    .unwrap_or_else(|| distance(out_mid, base_mid) < distance(in_mid, base_mid));
                 if other_arc && outside {
                     let curve = curve_of(brep, curve_3d)?;
                     let seam = curve.evaluate_point(k, nat_ivl.min())?;
