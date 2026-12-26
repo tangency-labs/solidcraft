@@ -520,7 +520,7 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     drop(state);
     let d = next.doc_mut();
     for (id, faces, edges) in features {
-        if let Some(f) = d.features.iter_mut().find(|f| f.id == id) {
+        if let Some(f) = d.features.find_mut(|f| f.id == id) {
             f.face_names = faces;
             f.edge_names = edges;
         }
@@ -1259,7 +1259,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     let d = s.doc_mut();
     // An inserted import owns its component tree. Detach imports on the extracted component
     // and those pulled in from outside so deleting their history keeps the components they own.
-    for f in d.features.iter_mut().filter(|f| f.made_component.is_some() && sc.inside.contains(&f.id)) {
+    for f in d.features.filter_mut(|f| f.made_component.is_some() && sc.inside.contains(&f.id)) {
         if f.component == sc.comp || sc.pulled.contains(&f.id) {
             f.made_component = None;
         }
@@ -4390,7 +4390,7 @@ mod tests {
         let names = ["A", "B", "C"];
         let (one, two) = (boxes(&names), boxes(&names));
         let (was, now) = (one.model.state(), two.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         assert!(!was[0].body.same(&now[0].body) && same_record(&was[0].body, &now[0].body));
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
@@ -4422,7 +4422,7 @@ mod tests {
         };
         let (one, two, more) = (row(70), row(70), row(72));
         let (was, now, more) = (one.model.state(), two.model.state(), more.model.state());
-        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.clone(), now.bodies.clone());
+        let (was, mut now): (Vec<ModelBody>, Vec<ModelBody>) = (was.bodies.to_vec(), now.bodies.to_vec());
         fn refs(v: &[ModelBody]) -> Vec<&ModelBody> {
             v.iter().collect()
         }

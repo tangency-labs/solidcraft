@@ -25,6 +25,8 @@ solidcore = ["solidcraft-kernel/solidcore"]
 mesh-convert = ["solidcraft-feature-mesh-fit/mesh-convert"]
 
 [dependencies]
+# a timeline's run of features read as a slice without unsafe code (feature_list.rs)
+ref-cast = "1.0.27"
 solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }

@@ -167,7 +167,7 @@ impl Session {
         let b = match body {
             Some(name) => st.body(name),
             None => match st.bodies.as_slice() {
-                [only] => Some(only),
+                [only] => Some(only.as_ref()),
                 _ => None,
             },
         };

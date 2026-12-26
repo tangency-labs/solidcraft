@@ -2284,7 +2284,7 @@ fn compute_file(
     // The display meshes are made once the design is in the window, which shows its bodies as
     // they come ([`crate::open_meshing`]): framing, picking and drawing never mesh on the UI.
     // Its outlines frame it in the window until it is meshed: measured here, not there.
-    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+    solidcraft_engine::kernel::for_each_on_threads(world.bodies.as_slice(), 16, |b| {
         let _ = b.outline_bounds();
     });
     drop(world);

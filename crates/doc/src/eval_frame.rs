@@ -65,7 +65,7 @@ pub(super) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     if let Ok(lines) = members_of_bodies(doc, st, f, &picked)
         && lines.len() == names.len()
     {
-        for (body, line) in st.bodies.iter_mut().filter(|b| b.feature == f.id).zip(lines) {
+        for (body, line) in st.bodies.filter_mut(|b| b.feature == f.id).zip(lines) {
             body.frame_member_line = line.map(Into::into);
         }
     }
@@ -3648,7 +3648,7 @@ pub(super) fn cope(doc: &Document, f: &Feature, st: &mut ModelState) -> Result<(
     let mut body = ModelBody::traced_new(mb.name.clone(), traced, mb.feature);
     body.component = mb.component;
     body.certify_round_member(data);
-    let slot = st.bodies.iter_mut().find(|b| b.name == mb.name).ok_or(DocError::Unknown(mb.name))?;
+    let slot = st.bodies.find_mut(|b| b.name == mb.name).ok_or(DocError::Unknown(mb.name))?;
     *slot = body;
     Ok(())
 }

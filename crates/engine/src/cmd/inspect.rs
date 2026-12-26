@@ -1034,7 +1034,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         // Only bodies given in full are measured; names alone never need their geometry measured.
         let with_measure = bool_(p, "measure").unwrap_or(false) && bodies_detail == BodiesDetail::Full;
         let mut measured =
-            if with_measure { solidcraft_kernel::map_on_threads(page, 16, |b| measure_sheet(b, Some(&definitions))) } else { Vec::new() }.into_iter();
+            if with_measure { solidcraft_kernel::map_on_threads(page.as_slice(), 16, |b| measure_sheet(b, Some(&definitions))) } else { Vec::new() }
+                .into_iter();
         let list = match bodies_detail {
             BodiesDetail::Full => {
                 let bodies: Vec<DocumentBody> = page
@@ -1805,7 +1806,7 @@ fn face_at(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> bool {
 /// Each body's exact box grown by twice its pick tolerance; `None` when the box is not known. The
 /// reference mesh a pick reads lies on the body's faces, inside that box, so a point outside the
 /// grown box is farther than the tolerance from every triangle (the second tolerance is margin).
-fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geom::Aabb3>> {
+fn pick_reach(bodies: &solidcraft_doc::BodySlice) -> Vec<Option<solidcraft_geom::Aabb3>> {
     bodies
         .iter()
         .map(|b| {
@@ -1818,7 +1819,7 @@ fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geo
 
 /// The body with a face at `p` nearest to it, the first of them on a tie. Only a body whose
 /// `reach` (from [`pick_reach`]) does not hold a finite `p` is left untested.
-fn body_at(bodies: &[solidcraft_doc::ModelBody], reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
+fn body_at(bodies: &solidcraft_doc::BodySlice, reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
     let near = |i: usize| !p.is_finite() || reach.get(i).copied().flatten().is_none_or(|bb| bb.contains(p));
     bodies
         .iter()
@@ -2281,7 +2282,7 @@ mod appearance_pick_tests {
     }
 
     /// The search before #29370: every body is tested for a face at the point.
-    fn every_body(bodies: &[solidcraft_doc::ModelBody], p: Vec3) -> Option<String> {
+    fn every_body(bodies: &solidcraft_doc::BodySlice, p: Vec3) -> Option<String> {
         bodies
             .iter()
             .filter(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some())

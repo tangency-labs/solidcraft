@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 use solidcraft_kernel as kernel;
 
 use super::{
-    CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
-    IMPORT_HEALS, IMPORT_LAST, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
-    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
-    own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
+    BodyList, CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureComponents, FeatureKind,
+    FeatureResult, FrameBodies, IMPORT_HEALS, IMPORT_LAST, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Start, Value,
+    absorb_sheet_cuts, along, append_warning, check_kept, copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity,
+    note_cut_removed, note_join_apart, now, overlap, own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -187,7 +187,8 @@ pub(super) fn prefetch_imports(
     let last = std::cell::OnceCell::new();
     let depth_before = |id: u64| {
         let last: &HashMap<u64, usize> = last.get_or_init(|| prev_results.iter().enumerate().map(|(j, r)| (r.id, j)).collect());
-        last.get(&id).and_then(|j| j.checked_sub(1)).and_then(|j| prev_results.get(j)).map_or(0, |r| depth_digest(&r.state))
+        let before = last.get(&id).and_then(|j| j.checked_sub(1)).and_then(|j| prev_results.get(j));
+        before.map_or(0, |r| depth_digest(along::Along::of(&r.state, &doc.body_components).past_limit()))
     };
     let mut jobs: Vec<ImportJob> = Vec::new();
     let mut by_digest: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
@@ -214,7 +215,7 @@ pub(super) fn prefetch_imports(
         if prev_reusable {
             continue;
         }
-        if primed.iter().any(|p| p.results.contains_key(&f.id)) || rolled_results.get(&f.id).is_some_and(|(c, _, _)| *c == ctx) {
+        if primed.iter().any(|p| p.results.get(f.id).is_some()) || rolled_results.get(&f.id).is_some_and(|(c, _, _)| *c == ctx) {
             continue;
         }
         // An import's change is held for its feature outside the other changes
@@ -523,6 +524,9 @@ fn eval_component_chain(
     // copies: a copy of a source whose own result changed the model it is built against is built
     // where the source was built (see `replay`).
     let mut before_states: SourceStates = SourceStates::new();
+    // The rows of its bodies ([`along::Along`]), and the bodies whose owners are marked.
+    let (mut along, mut marked) = (along::Along::default(), BodyList::new());
+    let components = FeatureComponents::new(doc);
     for step in &chain.steps {
         if kernel::watch::cancelled() || crate::progress::cancelled() {
             break;
@@ -538,10 +542,13 @@ fn eval_component_chain(
         // the copy where the feature was built, when the model it is built against no longer
         // holds what the feature was built from (see `replay`).
         before_states.insert(f.id, state.clone());
-        let key = EvalKey::new(doc, vals, f, 0, ctx, shared_ctx, &state, import_digests, constructions, component_digests);
-        let Some((reads_key, read)) = key.reads.as_ref() else {
+        let along = along.at(&state, &doc.body_components);
+        let start = Start { state: &state, along, digest: state.digest_along(along) };
+        let key = EvalKey::from_start(doc, vals, f, 0, ctx, shared_ctx, start, import_digests, constructions, component_digests, &components);
+        let Some(reads) = key.reads.as_ref() else {
             break;
         };
+        let read = &reads.read;
         if !read.import && key.relative.is_none() {
             break;
         }
@@ -550,15 +557,15 @@ fn eval_component_chain(
         // component can still run in parallel.
         let cached_change = if read.import {
             // An import's change is held for its feature ([`EvalCache::imports`]).
-            cache.lock().ok().and_then(|m| m.peek_change(*reads_key).cloned())
+            cache.lock().ok().and_then(|m| m.peek_change(reads.key(f, start)).cloned())
         } else {
             key.relative.and_then(|k| cache.lock().ok().and_then(|m| m.changes.map.get(&k).map(|s| s.value.clone())))
         };
         if let Some(c) = cached_change {
-            let replayed = if read.import { state.with_change(&c.state, f.id) } else { state.with_relative(&c.state, f.id) };
+            let replayed = if read.import { state.with_change(&c.state, f.id) } else { state.with_relative(along, &c.state, f.id) };
             let Some(mut next) = replayed else { break };
-            let stamp_key = if read.import { *reads_key } else { key.relative.unwrap_or(*reads_key) };
-            stamp_local(doc, vals, &state, &mut next, f, stamp_key, envelopes, feature_component);
+            let stamp_key = key.relative.filter(|_| !read.import).unwrap_or_else(|| reads.key(f, start));
+            stamp_local(doc, vals, &state, along, &mut next, f, stamp_key, &mut marked, envelopes, feature_component);
             state = Arc::new(next);
             continue;
         }
@@ -569,9 +576,7 @@ fn eval_component_chain(
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
         next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
-        for b in &mut next.bodies {
-            b.made = crate::lineage::Made::Before;
-        }
+        next.bodies_as_before();
         let mut warning = None;
         let mut import_report = None;
         let mut repair = None;
@@ -651,7 +656,7 @@ fn eval_component_chain(
             // Stage 1 already decoded the import payload; advance local state so subsequent
             // parametric features in this component can pre-evaluate, and let the main loop apply
             // the import itself in microseconds.
-            stamp_local(doc, vals, &state, &mut next, f, *reads_key, envelopes, feature_component);
+            stamp_local(doc, vals, &state, along, &mut next, f, reads.key(f, start), &mut marked, envelopes, feature_component);
             state = Arc::new(next);
             continue;
         }
@@ -683,20 +688,24 @@ fn eval_component_chain(
                 counts,
             },
         ));
-        stamp_local(doc, vals, &state, &mut next, f, rel_key, envelopes, feature_component);
+        stamp_local(doc, vals, &state, along, &mut next, f, rel_key, &mut marked, envelopes, feature_component);
         state = Arc::new(next);
     }
     emitted
 }
 
+/// Stamp `next`, what `f` made of `before` (`along`: the rows of its bodies), as the timeline does.
+/// `marked` holds the bodies of the last state of the chain stamped so.
 #[allow(clippy::too_many_arguments)]
 fn stamp_local(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     before: &Arc<ModelState>,
+    along: &along::Along,
     next: &mut ModelState,
     f: &Feature,
     stamp_key: u64,
+    marked: &mut BodyList,
     envelopes: &HashSet<u64>,
     feature_component: &HashMap<u64, u64>,
 ) {
@@ -711,13 +720,9 @@ fn stamp_local(
         _ => mats,
     };
     let named = naming_feature(vals, f);
-    next.stamp(doc, before, &named, stamp_key, mats);
-    for b in &mut next.bodies {
-        b.envelope = envelopes.contains(&b.feature);
-        if !b.transferred {
-            b.component = super::stamped_component(&doc.body_components, feature_component, b);
-        }
-    }
+    next.stamp(doc, before, along, &named, stamp_key, mats);
+    next.mark_owners(marked, envelopes, &doc.body_components, feature_component);
+    marked.clone_from(&next.bodies);
 }
 
 #[cfg(test)]

@@ -146,8 +146,8 @@ fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> (Vec<Point
 /// the entry of `left` a body draws on, or `None` to pass it by, and `visit` gets the body, that
 /// entry and the face's index. The points of a face come from its exact shape (by
 /// `solidcraft_engine::snap`), so a budget keeps a large model from stalling the press.
-pub(crate) fn for_each_face(
-    bodies: &[ModelBody],
+pub(crate) fn for_each_face<'a>(
+    bodies: impl IntoIterator<Item = &'a ModelBody>,
     left: &mut [usize],
     budget: impl Fn(&ModelBody) -> Option<usize>,
     mut visit: impl FnMut(&ModelBody, usize, usize),

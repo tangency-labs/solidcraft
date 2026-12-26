@@ -8509,8 +8509,8 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(deserialize_with = "crate::format::deserialize_features")]
-    pub features: Vec<Feature>,
+    #[serde(deserialize_with = "crate::feature_list::deserialize")]
+    pub features: crate::feature_list::FeatureList,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<usize>,
@@ -9064,8 +9064,8 @@ pub struct TimelineGroup {
 
 /// The first feature-history folder whose own and nested features do not form one
 /// uninterrupted run in the timeline.
-pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGroup]) -> Option<ObjectId> {
-    let positions: std::collections::BTreeMap<u64, usize> = features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
+pub fn non_contiguous_timeline_group<'a>(features: impl IntoIterator<Item = &'a Feature>, groups: &[TimelineGroup]) -> Option<ObjectId> {
+    let positions: std::collections::BTreeMap<u64, usize> = features.into_iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
     let mut stats = std::collections::BTreeMap::new();
     let mut children = std::collections::BTreeMap::new();
     for group in groups {
@@ -9323,7 +9323,7 @@ impl Document {
             params: Vec::new(),
             text_params: Vec::new(),
             user_parameter_groups: Default::default(),
-            features: Vec::new(),
+            features: crate::feature_list::FeatureList::new(),
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
@@ -10090,7 +10090,8 @@ impl Document {
         let owners = self.model_body_components(state);
         let face_overrides = authored_faces.then(|| self.face_overrides_by_body());
         let creators = BodyCreators::indexed(self);
-        for (b, owner) in st.bodies.iter_mut().zip(owners) {
+        for (i, owner) in owners.into_iter().enumerate() {
+            let Some(b) = state.bodies.get(i) else { break };
             let look = self.model_body_look_in(b, owner, &creators);
             let c = look.as_ref().map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color));
             let face_colors = match &face_overrides {
@@ -10110,9 +10111,7 @@ impl Document {
             // The browser folder it sits in goes as its layer (a STEP layer), so it comes back as a folder.
             let layer = self.model_body_folder(b);
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
-            if c != b.body.color() || b.body.paint() != Some(&paint) {
-                b.body = b.body.clone().with_color(c).with_paint(Some(paint));
-            }
+            let mut painted = (c != b.body.color() || b.body.paint() != Some(&paint)).then(|| b.body.clone().with_color(c).with_paint(Some(paint)));
             // Its physical material, unless it is the default, goes as a STEP material property, so
             // it comes back on import and another program can weigh the part (#25169). A body with
             // an assignment (or a copy's inherited one) under its own name has that; a placed copy
@@ -10124,14 +10123,19 @@ impl Document {
                 .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
                 .flatten();
             if b.body.material() != material.as_ref() {
-                b.body = b.body.clone().with_material(material);
+                painted = Some(painted.unwrap_or_else(|| b.body.clone()).with_material(material));
+            }
+            if let Some(body) = painted
+                && let Some(b) = st.bodies.get_mut(i)
+            {
+                b.body = body;
             }
         }
         st
     }
 
     /// The active timeline [`BodyCreators`] reads: the features before the marker.
-    fn lineage_features(&self) -> &[Feature] {
+    fn lineage_features(&self) -> &crate::feature_list::FeatureSlice {
         let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
         &self.features[..limit]
     }
@@ -10729,7 +10733,7 @@ impl Document {
         self.features.iter().find(|f| f.id == id)
     }
     pub fn feature_mut(&mut self, id: u64) -> Option<&mut Feature> {
-        self.features.iter_mut().find(|f| f.id == id)
+        self.features.find_mut(|f| f.id == id)
     }
     pub fn feature_index(&self, id: u64) -> Option<usize> {
         self.features.iter().position(|f| f.id == id)
@@ -12078,7 +12082,7 @@ pub(crate) enum CopyMaterialSources<'a> {
 /// every body indexes it once instead ([`BodyCreators::indexed`]), as searching it for each
 /// body and each seed it was copied from grew with the bodies times the timeline.
 pub(crate) struct BodyCreators<'a> {
-    features: &'a [Feature],
+    features: &'a crate::feature_list::FeatureSlice,
     has_occurrences: bool,
     /// The index, built on the first lookup; `None` searches the timeline for each lookup.
     index: Option<std::cell::OnceCell<std::collections::HashMap<&'a str, (&'a Feature, usize)>>>,

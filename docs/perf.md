@@ -1273,6 +1273,54 @@ rules, canvases or placements, or a message that quotes the old name, is still e
 feature evaluated) to 1.2 ms (none); with the plate's width a sketch dimension's parameter, from
 18660 ms to 1.4 ms.
 
+## A long design: what keeps its commands fast and its memory small (2026-12-23, #27041)
+
+A command used to pay for every feature and every body its design already had, and each state and
+each undo step kept most of them again: the time and the memory of a session grew with the square
+of its commands. Eight measures end that. Each stands in the code under a marker (`git grep
+"Speed #27041"`), and a test fails when it is lost:
+
+| | Measure | Where | Without it | Test (`crates/doc`) |
+|---|---|---|---|---|
+| S1 | An evaluation goes on where the last one ended | `eval.rs`, `Tail` | every command walks every feature | `speed_27041_a_command_at_the_end_costs_what_it_adds` |
+| S2 | The states share their records of the features, in blocks of 32 | `shared_map.rs` | every state holds every record before it | `memory_27041_a_session_holds_each_body_and_each_feature_once` |
+| S3 | The states share the bodies a feature left alone, also in a design opened again and after a rename | `eval.rs`, `BodyList`; `shared_list.rs`, `Together` | every state and undo step copies every body | the same, `memory_27041_an_opened_a_cancelled_and_an_uncached_design_hold_no_more`, `memory_27041_a_rename_holds_the_body_and_the_sketch_once` |
+| S4 | The undo steps share the features a command left alone | `feature_list.rs` | every command and undo step copies every feature | `speed_27041_a_command_at_the_end_costs_what_it_adds` |
+| S5 | What the states hold is read along the timeline, by what two neighbours do not share | `eval_release.rs`, `apart` | every evaluation looks at every body of every state | `speed_27041_an_early_edit_costs_each_feature_a_few_reads` |
+| S6 | What a feature asks of all the bodies lies in rows, brought from state to state | `eval_along.rs` | every feature evaluated reads every body before it | the same |
+| S7 | The undo steps are measured along the timeline too | `eval_step_ledger.rs` | every command reads every body of every undo step | `speed_27041_undo_and_redo_cost_each_feature_a_few_reads` |
+| S8 | A resumed evaluation caches a whole model once per 32 features | `eval.rs`, `RESUMED_CHECKPOINT` | every command caches a copy of the model | `features_added_one_by_one_keep_a_whole_model_once_per_checkpoint` |
+
+The guards (`speed_27041_*`, `memory_27041_*`) count and do not time, so they give one answer on
+every machine. Each builds its designs at 16, 32 and 64 parts, of boxes moved, of components, of
+parameters and of extruded sketches, and allows a command a few reads for each feature, never one
+for each feature and body. A small design hides such a loss: at 800 parts it is the difference
+below.
+
+`solidcraft-cli run` of the scripts that `scripts/dev/long-design-cases.py` writes, `profiling`
+builds of `main` (684b27326a) and of this change run alternately, medians of three runs, on a Ryzen
+9 9950X3D2 (Windows). Time of the whole script and the most memory the process held:
+
+| Script | Time, `main` | Time, now | Memory, `main` | Memory, now |
+|---|---:|---:|---:|---:|
+| `boxes_moves_800` | 8.5 s | 3.9 s | 1990 MB | 462 MB |
+| `components_800` | 3.0 s | 1.8 s | 786 MB | 235 MB |
+| `edits_800` | 22.3 s | 3.5 s | 955 MB | 334 MB |
+| `params_800` | 17.7 s | 6.6 s | 683 MB | 332 MB |
+| `undo_redo_800` | 12.7 s | 5.9 s | 1599 MB | 422 MB |
+
+When a long design is slow again, or its memory grows:
+
+1. Run the guards: `cargo test -p solidcraft-doc --lib -- 27041
+   features_added_one_by_one_keep_a_whole_model_once_per_checkpoint` (one line; the second name is
+   the guard of S8). A failure names the measure that was lost, and its marker says what it does.
+2. If they pass, the loss is in something they do not count. Write the scripts
+   (`python3 scripts/dev/long-design-cases.py target/long-design 400 800 1600`) and run each kind at
+   its three sizes (`solidcraft-cli run target/long-design/edits_800.json --quiet --timings`). The
+   kind whose time or memory grows four times when the design doubles shows the part that is lost.
+3. Bisect on that script between a build that was fast and the slow one, then profile it
+   ("Where the time goes", above). Add the count that would have caught it to the guards.
+
 ## Boundary Surface through 3D sketch splines: each side proved once a span (2026-12-04, #26358)
 
 A boundary surface through a network of 3D sketch splines took tens of seconds, and the time

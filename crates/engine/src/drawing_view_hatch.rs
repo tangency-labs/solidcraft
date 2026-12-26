@@ -1082,7 +1082,7 @@ mod tests {
             cut_map.insert(i, telling);
         }
         let mut state = ModelState::default();
-        state.bodies = model_bodies;
+        state.bodies = model_bodies.into();
         let state = Arc::new(state);
         let set = ShownSet {
             state,

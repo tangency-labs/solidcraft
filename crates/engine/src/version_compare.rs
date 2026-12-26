@@ -140,7 +140,12 @@ fn unmeasured(label: &str, name: &str, e: impl std::fmt::Display) -> String {
 
 /// The bodies of one version, grouped by name, each measured on its exact faces. `label` names
 /// the side in messages.
-fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool, warnings: &mut Vec<String>) -> Result<Vec<Body<'a>>, String> {
+fn bodies<'a>(
+    models: impl IntoIterator<Item = &'a ModelBody>,
+    label: &str,
+    limited: &mut bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Body<'a>>, String> {
     let mut groups: BTreeMap<&str, Vec<&ModelBody>> = BTreeMap::new();
     for m in models {
         groups.entry(m.name.as_str()).or_default().push(m);
@@ -508,7 +513,11 @@ fn piece(side: Side, body: &str, change: Change, tris: &[Tri]) -> Piece {
 /// Compares two versions' evaluated bodies (bodies with one name are one body). `tolerance`: None
 /// = 0.1% of the combined box diagonal, clamped to [0.001, 1.0] mm. Stops with an error when the
 /// work it runs under is stopped ([`compare_design_bytes`]'s time limit, or a cancel).
-pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>) -> Result<VersionCompare, String> {
+pub fn compare_versions<'a>(
+    a: impl IntoIterator<Item = &'a ModelBody>,
+    b: impl IntoIterator<Item = &'a ModelBody>,
+    tolerance: Option<f64>,
+) -> Result<VersionCompare, String> {
     let (mut limited, mut warnings) = (false, Vec::new());
     let bodies_a = bodies(a, "A", &mut limited, &mut warnings)?;
     let bodies_b = bodies(b, "B", &mut limited, &mut warnings)?;

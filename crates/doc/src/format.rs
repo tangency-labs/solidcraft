@@ -3628,7 +3628,7 @@ mod tests {
         for kind in [sketch, sphere, torus, input_repair_box()] {
             kinds_doc.add_feature(kind, None).unwrap();
         }
-        let kinds = kinds_doc.features;
+        let kinds = kinds_doc.features.to_vec();
         assert_eq!(kinds.iter().map(|f| f.kind.inputs().len()).collect::<Vec<_>>(), [0, 1, 2, 3]);
         let names = |d: &Document| d.features.iter().map(|f| f.param_names.clone()).collect::<Vec<_>>();
         let mut draws = Draws(0x9e37_79b9_7f4a_7c15);

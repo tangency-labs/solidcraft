@@ -7,7 +7,7 @@ use crate::ui_kit::Menu;
 use egui::{FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::{Document, Feature, FeatureKind, Model, ModelBody, ModelState};
+use solidcraft_engine::doc::{BodySlice, Document, Feature, FeatureKind, Model, ModelState};
 use solidcraft_engine::geom::Vec3Geom;
 use solidcraft_theme::Tokens;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -70,7 +70,7 @@ impl ComponentTracks {
         let states = self
             .states
             .get(&f.id)
-            .map(|&(before, after)| (before.map_or(&[][..], |b| results[b].state.bodies.as_slice()), results[after].state.bodies.as_slice()));
+            .map(|&(before, after)| (before.map_or_else(Default::default, |b| &*results[b].state.bodies), &*results[after].state.bodies));
         let affected = affected_components(&session.doc, f, states, before_state, Some(final_state));
         for &cid in &affected {
             let first = self.first_use.entry(cid).or_insert(i);
@@ -2199,7 +2199,7 @@ fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, tar
 pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Feature) -> Vec<u64> {
     let before = model.map(|m| m.state_before(f.id));
     let after = model.and_then(|m| m.result(f.id));
-    let states = before.as_ref().zip(after).map(|(a, b)| (a.bodies.as_slice(), b.state.bodies.as_slice()));
+    let states = before.as_ref().zip(after).map(|(a, b)| (&*a.bodies, &*b.state.bodies));
     let final_state = model.map(Model::state);
     affected_components(doc, f, states, before.as_deref(), final_state.as_deref())
 }
@@ -2212,7 +2212,7 @@ thread_local! {
 fn affected_components(
     doc: &Document,
     f: &Feature,
-    states: Option<(&[ModelBody], &[ModelBody])>,
+    states: Option<(&BodySlice, &BodySlice)>,
     before_state: Option<&ModelState>,
     final_state: Option<&ModelState>,
 ) -> Vec<u64> {

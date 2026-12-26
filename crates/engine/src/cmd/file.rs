@@ -7467,7 +7467,7 @@ pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, nam
     assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{name}: {saved}");
     let bytes = std::fs::read(path("shown.sc")).unwrap();
     assert!(DesignContainerReader::new(Cursor::new(&bytes[..])).unwrap().has_model_cache(), "{name}");
-    let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+    let boxes = |bodies: &solidcraft_doc::BodySlice| {
         let r = |x: f64| (x * 1e4).round() / 1e4;
         let mut out: Vec<_> = bodies
             .iter()
@@ -10819,7 +10819,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "an exploded view shown");
         let placements = |d: &Document| d.occurrences.iter().map(|o| (o.name.clone(), o.transform)).collect::<Vec<_>>();
         // Each body by name with its box rounded to 0.1 µm, in the model and placed in the world.
-        let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+        let boxes = |bodies: &solidcraft_doc::BodySlice| {
             let r = |x: f64| (x * 1e4).round() / 1e4;
             let mut out: Vec<_> = bodies
                 .iter()

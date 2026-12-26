@@ -729,9 +729,9 @@ mod tests {
         };
         // A saved state may have repeated names. A lookup by name still takes its first match.
         Arc::make_mut(&mut s.model.results[0].state).bodies =
-            vec![body(&previous, "Gone", 1), body(&previous, "Moved", 2), body(&previous, "Same", 3)];
+            vec![body(&previous, "Gone", 1), body(&previous, "Moved", 2), body(&previous, "Same", 3)].into();
         Arc::make_mut(&mut s.model.results[1].state).bodies =
-            vec![body(&previous, "Same", 3), body(&current, "Moved", 4), body(&previous, "Moved", 5), body(&previous, "New", 6)];
+            vec![body(&previous, "Same", 3), body(&current, "Moved", 4), body(&previous, "Moved", 5), body(&previous, "New", 6)].into();
         let f = &s.doc.features[1];
         assert_eq!(canvas::feature_affected_components(&s.doc, Some(&s.model), f), [0, 1, 2, 4, 6]);
         let (rows, _) = canvas::discover_component_tracks(&h.app);

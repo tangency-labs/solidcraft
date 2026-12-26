@@ -671,7 +671,7 @@ pub struct CopiedModel {
     pub results: std::collections::BTreeMap<u64, CopiedFeatureResult>,
 }
 
-fn model_state_with_bodies(bodies: Vec<solidcraft_doc::ModelBody>) -> Arc<solidcraft_doc::ModelState> {
+fn model_state_with_bodies(bodies: solidcraft_doc::BodyList) -> Arc<solidcraft_doc::ModelState> {
     let mut state = solidcraft_doc::ModelState::default();
     state.bodies = bodies;
     Arc::new(state)
@@ -692,7 +692,7 @@ impl CopiedModel {
         if names.is_empty() {
             return None;
         }
-        let bodies: Vec<_> = state.bodies.iter().filter(|b| names.contains(&b.name)).cloned().collect();
+        let bodies = state.bodies.only(|b| names.contains(&b.name));
         if bodies.is_empty() {
             return None;
         }
@@ -718,8 +718,7 @@ impl CopiedModel {
         let owned_all: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_all.contains(&f.component)).map(|f| f.id).collect();
         let full_state = session.model.state();
         let source_body_count = full_state.bodies.len();
-        let slim_bodies: Vec<_> =
-            full_state.bodies.iter().filter(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature)).cloned().collect();
+        let slim_bodies = full_state.bodies.only(|b| selected_all.contains(&body_comp(b)) || owned_all.contains(&b.feature));
         let mut external_body_names: BTreeSet<String> = BTreeSet::new();
         for selected_i in &selected_sets {
             let owned_i: BTreeSet<u64> = session.doc.features.iter().filter(|f| selected_i.contains(&f.component)).map(|f| f.id).collect();
@@ -976,12 +975,12 @@ impl ForeignCopy {
             Arc::new(solidcraft_doc::ModelState::default())
         } else {
             let full = session.world_state()?;
-            let mut copied_bodies = Vec::with_capacity(bodies.len());
+            let mut copied_bodies = solidcraft_doc::BodyList::default();
             for seen in &bodies {
-                if let Some(body) = full.body(seen)
-                    && !copied_bodies.iter().any(|existing: &solidcraft_doc::ModelBody| existing.name == body.name)
+                if let Some(body) = full.bodies.as_slice().iter().find(|body| body.name == *seen)
+                    && !copied_bodies.iter().any(|existing| existing.name == body.name)
                 {
-                    copied_bodies.push(body.clone());
+                    copied_bodies.push_shared(body.clone());
                 }
             }
             model_state_with_bodies(copied_bodies)
@@ -9778,12 +9777,22 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
 /// leave it, instead of failing on an unknown curve. A wall that would follow none keeps its
 /// curves, and its error names the one missing.
 pub(crate) fn follow_thin_copies(
-    features: &mut [solidcraft_doc::Feature],
+    features: &mut solidcraft_doc::feature_list::FeatureSlice,
     sketch: u64,
     before: &[solidcraft_sketch::SketchPattern],
     after: &solidcraft_sketch::Sketch,
 ) {
-    for f in features {
+    // Only the thin extrudes on this sketch are taken mutably: every other feature stays shared
+    // with the copies of the list an undo step holds (#34422 review). Pinned by
+    // `following_pattern_copies_leaves_unrelated_features_shared`.
+    let on_sketch: Vec<usize> = features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(_), .. } if on.0 == sketch))
+        .map(|(i, _)| i)
+        .collect();
+    for i in on_sketch {
+        let Some(f) = features.get_mut(i) else { continue };
         let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
         if on.0 != sketch {
             continue;

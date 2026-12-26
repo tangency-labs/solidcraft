@@ -9425,7 +9425,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
 }
 
 /// `items` grouped by `key`, each group in the order of `items`.
-fn group_by_key<'a, T>(items: &'a [T], key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
+fn group_by_key<'a, T: 'a>(items: impl IntoIterator<Item = &'a T>, key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
     let mut groups: std::collections::HashMap<&str, Vec<&T>> = std::collections::HashMap::new();
     for item in items {
         groups.entry(key(item)).or_default().push(item);

@@ -57,7 +57,7 @@ pub(super) fn construct(s: &mut Session, p: &Value, cmd: &str, build: fn(&mut Se
     let made = create(s, component_name(p)).and_then(|component| {
         let mut reply = build(s, p)?;
         // The component is new, so only the feature just made belongs to it, wherever the history marker put it.
-        for feature in s.doc_mut().features.iter_mut().filter(|f| f.component == component) {
+        for feature in s.doc_mut().features.filter_mut(|f| f.component == component) {
             feature.started_component = component;
         }
         if let Some(map) = reply.as_object_mut() {

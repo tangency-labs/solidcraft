@@ -602,7 +602,7 @@ impl Document {
         // Each feature's attachments, then, for a linked source, each canvas's and decal's: what
         // they are said to be, the component they are in, and the anchors with their picks.
         let mut attached: Vec<(String, u64, Vec<(&mut FaceAnchor, Vec3)>)> = Vec::new();
-        for f in self.features.iter_mut().filter(|f| moves(f.id)) {
+        for f in self.features.filter_mut(|f| moves(f.id)) {
             let mut targets = Vec::new();
             f.kind.walk_geometry_mut(&mut |g| match g {
                 Geo::Plane(p) => plane(p, 0, &mut targets),

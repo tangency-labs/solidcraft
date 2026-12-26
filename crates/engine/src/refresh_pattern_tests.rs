@@ -596,3 +596,51 @@ fn a_copy_held_by_its_own_joint_stays_where_the_joint_puts_it() {
     assert_xyz(world_xyz(&s2, pin2), (0.0, 0.0, 0.0), "second refresh keeps seed at z=0 in indirect chain");
     assert_xyz(world_xyz(&s2, copy_via_link), (30.0, 0.0, 12.0), "indirectly jointed copy stays at z=12");
 }
+
+/// #34422 review: following a sketch pattern's copies takes only the thin extrudes on that sketch
+/// mutably; every other feature stays shared with a copy of the list taken before (an undo step
+/// holds one), instead of being copied. On the old walk over every feature mutably, each shared
+/// feature was copied before its kind was read.
+#[test]
+fn following_pattern_copies_leaves_unrelated_features_shared() {
+    let mut doc = Document::new("thin copies");
+    for k in 0..3 {
+        let x = 20.0 * f64::from(k);
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    }
+    let before = doc.features.clone();
+    crate::follow_thin_copies(&mut doc.features, 999, &[], &solidcraft_sketch::Sketch::new());
+    let shared = doc.features.as_slice().iter().zip(before.as_slice()).filter(|(a, b)| std::sync::Arc::ptr_eq(a, b)).count();
+    assert_eq!(shared, 3, "every feature stays shared with the copy taken before");
+}
+
+/// #34422 review: the thin extrudes on the sketch whose pattern changed follow it, and only they
+/// are taken mutably. Sketch 7's pattern had one copy, `c2`, that is no longer made: the wall on
+/// sketch 7 that ran along `c1` and `c2` keeps `c1`, while a box and a wall on sketch 8 with the
+/// same curves stay shared with the copy of the list taken before (an undo step holds one). A
+/// walk that took every feature mutably once one matched would copy those two as well.
+#[test]
+fn following_pattern_copies_changes_only_the_walls_on_that_sketch() {
+    let mut doc = Document::new("thin copies");
+    let wall = |sketch: u64| serde_json::json!({"type": "extrude", "sketch": sketch, "profiles": {"type": "all"}, "extent": {"distance": "5"}, "thin": {"curves": ["c1", "c2"], "thickness": "1"}});
+    let boxed = serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    for f in [boxed, wall(7), wall(8)] {
+        doc.add_feature(serde_json::from_value(f).unwrap(), None).unwrap();
+    }
+    let before = doc.features.clone();
+    let pattern: solidcraft_sketch::SketchPattern = serde_json::from_value(serde_json::json!({
+        "id": "p1", "entities": ["c1"], "kind": {"type": "circular", "center": "o", "count": 2, "angle": 360.0},
+        "instances": [{"index": [1, 0], "curves": ["c2"], "points": [], "constraints": []}]
+    }))
+    .unwrap();
+    crate::follow_thin_copies(&mut doc.features, 7, &[pattern], &solidcraft_sketch::Sketch::new());
+    let curves = |i: usize| match doc.features.as_slice().get(i).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Extrude { thin: Some(t), .. }) => t.curves.clone(),
+        _ => Vec::new(),
+    };
+    assert_eq!(curves(1), ["c1"], "the wall on sketch 7 leaves the copy no longer made");
+    assert_eq!(curves(2), ["c1", "c2"], "the wall on sketch 8 keeps its curves");
+    let shared: Vec<bool> = doc.features.as_slice().iter().zip(before.as_slice()).map(|(a, b)| std::sync::Arc::ptr_eq(a, b)).collect();
+    assert_eq!(shared, [true, false, true], "only the wall on sketch 7 is copied");
+}

@@ -5554,7 +5554,7 @@ mod tests {
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("solid.extrude", json!({"sketch": "Plan", "distance": 5, "operation": "new", "name": "Pad"})).unwrap();
         h.frames(2);
-        type Edit = fn(&mut Vec<solidcraft_engine::doc::Feature>);
+        type Edit = fn(&mut solidcraft_engine::doc::feature_list::FeatureList);
         // Each edit, and whether the revision is counted up after it as a command does.
         let edits: [(&str, Edit, bool); 10] = [
             ("a rename", |f| f[1].name = "Renamed".to_string(), true),

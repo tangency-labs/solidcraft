@@ -483,7 +483,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
     let block = json!([
         {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
@@ -492,7 +493,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
     ]);
     s.run_script(&block).unwrap();
-    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [joined] = state.bodies.as_slice() else { panic!("one body") };
     assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
     let v = volume(&s, &name);
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
@@ -633,7 +635,8 @@ fn a_revolved_ring_segment_joins_its_face_revolved_the_other_way() {
         .unwrap();
     let nine = volume(&s, "Body1");
     s.run_script(&json!([{"command": "solid.revolve", "params": {"angle": "9 deg", "axis": "Z", "face": [234.7708341243822, 0, 33.90317822940949], "face_body": "Body1", "operation": "join"}}])).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let joined = volume(&s, "Body1");
     assert!((joined - 2.0 * nine).abs() < 1e-6 * joined, "{joined} vs 2 × {nine}");
@@ -667,7 +670,8 @@ fn a_cut_from_a_side_face_across_a_slot_cut_in_five_regions_builds() {
         {"command": "solid.extrude", "params": {"sketch": "Side", "distance": "80 mm", "direction": "negative", "operation": "cut"}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let slot = std::f64::consts::PI * 256.0 + 38.0 * 32.0;
     let want = 80.0 * 75.0 * 48.0 - slot * 75.0 - (80.0 * 65.0 * 36.0 - slot * 65.0);

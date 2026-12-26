@@ -1056,7 +1056,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     }
     let mut result = if let Some(id) = editing_feature {
         let feature =
-            s.doc_mut().features.iter_mut().find(|f| f.id == id).ok_or_else(|| EngineError::Other("the edited Form feature was removed".into()))?;
+            s.doc_mut().features.find_mut(|f| f.id == id).ok_or_else(|| EngineError::Other("the edited Form feature was removed".into()))?;
         feature.kind = kind;
         if let Some(names) = recaptured {
             feature.face_names = names;

@@ -552,7 +552,7 @@ pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_d
 /// point on a displayed triangle, which on a curved face lies up to one chord off the surface;
 /// the second chord is the margin. A point farther off is refused naming the nearest face.
 fn emboss_face_at<'a>(
-    bodies: &'a [solidcraft_doc::ModelBody],
+    bodies: &'a solidcraft_doc::BodySlice,
     targets: &[String],
     at: Vec3,
     local: Vec3,

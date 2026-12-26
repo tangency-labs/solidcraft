@@ -1110,7 +1110,7 @@ fn sort_group_features(doc: &mut solidcraft_doc::Document) {
     sort_folder_features(&doc.features, &mut doc.timeline_groups);
 }
 
-fn sort_folder_features(features: &[Feature], folders: &mut [solidcraft_doc::TimelineGroup]) {
+fn sort_folder_features(features: &solidcraft_doc::feature_list::FeatureSlice, folders: &mut [solidcraft_doc::TimelineGroup]) {
     let positions: std::collections::BTreeMap<u64, usize> = features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
     for group in folders {
         group.features.sort_by_key(|feature| positions.get(feature).copied().unwrap_or(usize::MAX));
@@ -6152,7 +6152,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             // the unfold, the model lacks what the unfold saw, so nothing is assumed.
             let built = s.doc.marker.is_none_or(|marker| idx < marker);
             named == body.as_ref().map(|b| b.0.as_str())
-                || (body.is_none() && built && matches!(&s.model.state().bodies[..], [only] if Some(only.name.as_str()) == named))
+                || (body.is_none() && built && matches!(s.model.state().bodies.as_slice(), [only] if Some(only.name.as_str()) == named))
         }
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));

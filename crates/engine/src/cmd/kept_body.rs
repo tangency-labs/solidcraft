@@ -920,7 +920,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         // sketch drawn on the rebuilt body would.
         let unedited = s.kept_watch.first.get(&k.base).map(|first| {
             let mut then = (*before).clone();
-            if let Some(b) = then.bodies.iter_mut().find(|b| b.name == k.rebuilt) {
+            if let Some(b) = then.bodies.find_mut(|b| b.name == k.rebuilt) {
                 let (name, source_name) = (b.name.clone(), b.source_name.clone());
                 *b = first.clone();
                 (b.name, b.source_name) = (name, source_name);
@@ -933,7 +933,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         }
         for body in called {
             let mut from = (*base.state).clone();
-            if let Some(b) = from.bodies.iter_mut().find(|b| b.name == k.body) {
+            if let Some(b) = from.bodies.find_mut(|b| b.name == k.body) {
                 b.name = body.to_string();
             }
             for after in unedited.iter().chain([&*before]) {

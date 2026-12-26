@@ -656,7 +656,7 @@ fn trial(
     // with the removed features left out (suppressed), and keep their sketches where they were.
     let renamed: BTreeMap<String, String> = map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
     let mut first = doc.clone();
-    for f in first.features.iter_mut().filter(|f| gone.contains(&f.id)) {
+    for f in first.features.filter_mut(|f| gone.contains(&f.id)) {
         f.suppressed = true;
     }
     // Evaluated only when an attachment on the body's faces is moved: most bodies have none,
@@ -673,7 +673,7 @@ fn trial(
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
     let later: BTreeSet<u64> = doc.features.iter().skip(at.saturating_add(1)).map(|f| f.id).collect();
-    for f in doc.features.iter_mut().filter(|f| later.contains(&f.id) && !gone.contains(&f.id)) {
+    for f in doc.features.filter_mut(|f| later.contains(&f.id) && !gone.contains(&f.id)) {
         moved(f, &rename)?;
     }
     for joint in &mut doc.assembly.joints {

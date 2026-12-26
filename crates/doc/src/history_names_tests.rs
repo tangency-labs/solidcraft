@@ -840,7 +840,7 @@ fn a_planar_face_piece_stays_resolved_when_an_adjacent_cut_shortens() {
     let mut overlap_body = after_body.clone();
     overlap_body.name = "OverlapBody".into();
     let mut mixed = crate::ModelState::default();
-    mixed.bodies = vec![overlap_body, exact_body];
+    mixed.bodies = vec![overlap_body, exact_body].into();
     assert_eq!(crate::name_lookup::face_body(&mixed, &stored).map(|b| b.name.as_str()), Some("ExactBody"));
 
     // Splitting the main +x piece itself so two pieces each keep one hole must stay ambiguous.

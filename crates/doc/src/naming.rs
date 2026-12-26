@@ -308,8 +308,9 @@ impl Drop for NameCell {
         while let Some(ancestor) = pending.pop() {
             match ancestor {
                 NamingAncestor::State(state) => {
-                    if let Some(mut state) = Arc::into_inner(state) {
-                        for body in &mut state.bodies {
+                    if let Some(state) = Arc::into_inner(state) {
+                        // (a body another state still holds goes with that one)
+                        for mut body in state.bodies.into_shared().filter_map(Arc::into_inner) {
                             body.names.detach_ancestors(&mut pending);
                         }
                     }
@@ -337,12 +338,15 @@ pub use crate::piece_names::parent_piece;
 /// Deeper chains than this are named by position only (bounded work and stack).
 pub(crate) const MAX_DEPTH: usize = 400;
 
-/// How deep the bodies a feature makes on `before` are in the chain of features that named them.
+/// How deep the bodies a feature makes on `before` are in the chain of features that named them: what
+/// the evaluation keeps for its state ([`crate::eval`]'s `Along`), worked out from every body.
+#[cfg(test)]
 pub(crate) fn depth_after(before: &ModelState) -> usize {
     before.bodies.iter().filter_map(|b| b.names.depth()).max().unwrap_or(0) + 1
 }
 
 /// Whether the bodies a feature makes on `before` are past [`MAX_DEPTH`], named by position.
+#[cfg(test)]
 pub(crate) fn past_limit(before: &ModelState) -> bool {
     depth_after(before) >= MAX_DEPTH
 }

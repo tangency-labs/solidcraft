@@ -66,7 +66,7 @@ fn key(doc: &Document, model: &Model, i: usize, components: Option<&FeatureCompo
     })
     .feature_maps;
     let k = built.expect("the key is built");
-    ((k.whole, k.reached, k.reads.map(|(h, _)| h), k.relative), maps)
+    ((k.whole, k.reached, k.reads_key(doc, f, st), k.relative), maps)
 }
 
 fn keys(doc: &Document, model: &Model, i: usize, components: Option<&FeatureComponents>) -> Fields {

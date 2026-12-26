@@ -703,7 +703,7 @@ impl TabSlotMade {
     /// Writes the changed plates to `st` and the feature's warning to `warning`.
     pub(crate) fn commit(self, st: &mut ModelState, warning: &mut Option<String>) -> TabSlotReport {
         for (name, made, traced) in self.changed {
-            if let Some(mb) = st.bodies.iter_mut().find(|b| b.name == name)
+            if let Some(mb) = st.bodies.find_mut(|b| b.name == name)
                 && !mb.body.same(&made)
             {
                 // A plate whose history could not be followed is named from geometry, as before.

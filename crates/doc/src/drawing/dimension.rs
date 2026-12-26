@@ -1416,7 +1416,7 @@ impl Document {
     /// Why no exact body called `body` is among `bodies` (#30345): a mesh body of that name has no
     /// exact faces; otherwise there is no body of that name, and the message names the bodies there
     /// are, and says so when `body` is the name of a feature rather than of a body.
-    fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
+    fn no_exact_body(&self, bodies: &crate::BodySlice, body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
             return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
         }
