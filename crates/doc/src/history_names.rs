@@ -1556,10 +1556,17 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     }
     // A pattern copy's faces carry their instance after the name (`…@F9.1`, after any
     // qualifier): the names compare as the original's do, within the same copy only.
-    let ((name, at), (current, here)) = (instance_suffix(name), instance_suffix(current));
-    if at != here {
+    let ((name_core, at), (current_core, here)) = (instance_suffix(name), instance_suffix(current));
+    // A copy's face split after it was copied has its instance before the qualifier (`…@F9.1#[…]`):
+    // the names of one copy are then compared with the instance as part of the face's name (#41120).
+    let copy = |n| instance_suffix(crate::naming::strip_piece(n)).1;
+    let (name, current) = if at == here {
+        (name_core, current_core)
+    } else if copy(name) == copy(current) {
+        (name, current)
+    } else {
         return None;
-    }
+    };
     // The named face (or piece) was split further: this is one of its pieces.
     if descends(current, name) {
         return Some(Match::Piece);
