@@ -41,9 +41,9 @@
 //! a whole file is bounded (shared shells count each time a solid uses them).
 
 use crate::vec::Vec3Geom as _;
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
 pub use crate::assembly::Solid;
 use crate::assembly::{
@@ -59,7 +59,7 @@ use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform,
 use crate::p21::{Entity, Exchange, Param};
 use crate::read::{R, Reader};
 use crate::units;
-use solidcore::math::det;
+use solidcore::math::{EFF_ZERO, det};
 
 pub(crate) mod swept;
 
@@ -79,6 +79,12 @@ pub const MAX_BOUNDS: usize = 10_000;
 pub const MAX_FILE_FACES: usize = 5_000_000;
 /// Most solid items read from one file.
 pub const MAX_SOLIDS: usize = 100_000;
+/// Most threads a file's solids are read on.
+#[cfg(not(target_arch = "wasm32"))]
+const MOST_READERS: usize = 16;
+/// Their stack: no less than a main thread's, which reads a file of one solid.
+#[cfg(not(target_arch = "wasm32"))]
+const READER_STACK: usize = 16 << 20;
 /// Deepest nesting of ORIENTED_EDGE in ORIENTED_EDGE, ORIENTED_FACE in ORIENTED_FACE.
 const MAX_NESTING: usize = 4;
 /// Samples along a curve when projecting a vertex onto it.
@@ -258,7 +264,7 @@ impl Index {
 /// spline) on a cylinder, cone, sphere or torus; any other refuses its solid:
 /// [`read_solids_with`] has a kernel make those.
 pub fn read_solids(ex: &Exchange) -> Solids {
-    read_solids_in(ex, Some(&IntersectionTrims))
+    read_solids_in(ex, Some(&IntersectionTrims), readers(), MAX_FILE_FACES)
 }
 
 /// The [`Trims`] of a read with none given: [`KernelTrims`], for the intersection curves a
@@ -279,15 +285,34 @@ impl Trims for IntersectionTrims {
 /// [`read_solids`], with `trims` making the pcurves of uses that have no closed form. [`KernelTrims`]
 /// makes any of them, those on spline surfaces included, which [`read_solids`] refuses.
 pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
-    read_solids_in(ex, Some(trims))
+    read_solids_in(ex, Some(trims), readers(), MAX_FILE_FACES)
+}
+
+/// The threads a file's solids are read on: one where the calling thread's cancel token counts
+/// its polls, which several threads would count in another order.
+fn readers() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if solidcore_ops::cancel::current().is_some_and(|t| t.counts_polls()) {
+            return 1;
+        }
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_READERS))
+    }
 }
 
 // Raw EDGE_CURVE endpoints are independent of the reader's units. Index
 // them once, lazily, for all bodies in an exchange. Exact coincidence is
 // still checked in each builder's own geometry context.
-type EdgePartners = OnceCell<HashMap<u64, HashSet<u64>>>;
+type EdgePartners = OnceLock<HashMap<u64, HashSet<u64>>>;
 
-fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+/// Every solid in the file's order, read on up to `threads` threads with at most `budget` faces
+/// in all. A solid read on another thread is the one this thread would read: it depends on the
+/// exchange, its units and `trims` alone.
+fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut budget: usize) -> Solids {
     let edge_partners = EdgePartners::new();
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
     solids.sort_unstable();
@@ -308,7 +333,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
         }
     }
     let mut out = Solids::default();
-    let mut budget = MAX_FILE_FACES;
+    let mut ahead = read_ahead(ex, &items, &index, trims, &edge_partners, threads, budget);
     let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
     for (n, item) in items.into_iter().enumerate() {
         if n >= MAX_SOLIDS {
@@ -322,7 +347,15 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
             (Reader::new(ex, c.units), c)
         });
         let context = *context;
-        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners) {
+        let read = match ahead.remove(&item) {
+            // (it had faces enough of its own: it is the same where what is left holds them)
+            Some((read, faces)) if faces <= budget => {
+                budget -= faces;
+                read
+            }
+            _ => read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners),
+        };
+        match read {
             Ok(mut s) => {
                 s.product = index.product.get(&item).cloned();
                 if s.name.is_empty()
@@ -344,6 +377,94 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 fn joined_tolerance(a: [f64; 3], a_tol: f64, b: [f64; 3], b_tol: f64) -> Option<f64> {
     let apart = Vec3::from(a).dist(Vec3::from(b));
     solidcore_ops::vertex_meet::points_meet(a, a_tol, b, b_tol).map(|t| t.min(MAX_TOLERANCE.max(apart)))
+}
+
+/// The solids of `items` read on up to `threads` threads, each with the faces it took, the items
+/// of most faces first so that a large one does not run alone at the end. Only the first items
+/// whose faces `budget` holds together are read, each with its own faces as its budget, so no
+/// more is made than the caller would make of them itself (shells the items share count each
+/// time). An item is missing past those, where it took more faces than it lists, and where its read was
+/// cancelled or panicked, and all are with one thread or one item: the caller reads those itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_ahead(
+    ex: &Exchange,
+    items: &[u64],
+    index: &Index,
+    trims: Option<&dyn Trims>,
+    edge_partners: &EdgePartners,
+    threads: usize,
+    budget: usize,
+) -> HashMap<u64, (R<Solid>, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if threads < 2 {
+        return HashMap::new();
+    }
+    let faces = |item: u64| -> usize {
+        let shells = item_shells(ex, item).map(|(shells, _)| shells).unwrap_or_default();
+        shells.iter().filter_map(|&s| Some(shell_faces(ex, s).ok()?.0.len())).fold(0, usize::saturating_add)
+    };
+    let mut left = budget;
+    let mut order: Vec<(usize, u64)> = Vec::new();
+    for &item in items.iter().take(MAX_SOLIDS) {
+        let faces = faces(item);
+        let Some(rest) = left.checked_sub(faces) else { break };
+        left = rest;
+        order.push((faces, item));
+    }
+    let threads = threads.min(order.len());
+    if threads < 2 {
+        return HashMap::new();
+    }
+    order.sort_by(|a, b| b.cmp(a));
+    // (a new thread starts with the defaults: each reads under the caller's token, fuel and
+    // "Certify geometry", which the pcurves the kernel makes go by)
+    let (token, fuel, certify) = (solidcore_ops::cancel::current(), solidcore_ops::fuel::current(), solidcore_ops::session::certifies());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut made = Vec::new();
+        let mut read = || {
+            let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
+            while !solidcore_ops::cancel::is_cancelled() {
+                let Some(&(faces, item)) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                let ctx = index.context.get(&item).copied();
+                let (reader, context) = readers.entry(ctx.unwrap_or(0)).or_insert_with(|| {
+                    let c = ctx.map(|c| units::context(ex, c)).unwrap_or_default();
+                    (Reader::new(ex, c.units), c)
+                });
+                // (one more than it lists, so that only a count that fell short leaves none)
+                let given = faces.saturating_add(1);
+                let (context, mut left) = (*context, given);
+                let solid = read_with(ex, reader, item, context, &mut left, trims, &HashSet::new(), false, edge_partners);
+                // (a cancelled kernel call may have ended as another failure)
+                if left > 0 && !solidcore_ops::cancel::is_cancelled() {
+                    made.push((item, (solid, given.saturating_sub(left))));
+                }
+            }
+        };
+        // (the solids are beside each other already: their gap proofs do not share pieces of
+        // tens of microseconds over the kept pool as well)
+        solidcore::among_workers(|| {
+            solidcore_ops::session::certifying(certify, || {
+                solidcore_ops::fuel::within(fuel, || match &token {
+                    Some(t) => solidcore_ops::cancel::within(t, read),
+                    None => read(),
+                });
+            });
+        });
+        made
+    };
+    std::thread::scope(|scope| {
+        let started: Vec<_> = (0..threads)
+            .filter_map(|_| std::thread::Builder::new().name("step-solids".to_owned()).stack_size(READER_STACK).spawn_scoped(scope, work).ok())
+            .collect();
+        started.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+    })
+}
+
+/// One thread reads every solid.
+#[cfg(target_arch = "wasm32")]
+fn read_ahead(_: &Exchange, _: &[u64], _: &Index, _: Option<&dyn Trims>, _: &EdgePartners, _: usize, _: usize) -> HashMap<u64, (R<Solid>, usize)> {
+    HashMap::new()
 }
 
 /// Read one solid item in the given context.
@@ -815,7 +936,7 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             let made = b.face(f, 0);
             let carried = b.asm.carried.clone();
-            let read = made.and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
+            let read = made.and_then(|(face, forward)| b.finish_alone(item, (face, forward != flip)));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
                 Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried },
@@ -1542,6 +1663,14 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.asm.finish(item, name, shells, kind)
     }
 
+    /// [`Self::finish`] for one face read on its own: refused where its spline surface, closed as
+    /// far as it meets itself, is ([`Assembly::finish`]).
+    fn finish_alone(mut self, item: u64, face: (u32, bool)) -> R<Solid> {
+        self.join_vertices()?;
+        self.asm.source_bytes = self.ex.source_bytes as u64;
+        self.asm.finish_as_closed(item, String::new(), vec![vec![face]], Kind::Model)
+    }
+
     /// A use's start and end vertices, each its joined set's root ([`Builder::meet`]).
     fn ends(&mut self, (edge, forward): (u32, bool)) -> R<[u32; 2]> {
         let e = self.asm.edges.get(edge as usize).ok_or("edge reference")?;
@@ -2016,17 +2145,46 @@ fn map_bspline_surface(b: &BSplineSurface) -> R<BSurface> {
 /// outward-rounded displacement bound includes the control points and weights. A face on
 /// the repaired surface reads as on any
 /// closed surface (a seam where its loops wind round it, its pcurves on one side of where the
-/// surface starts). Only where the knots are clamped at both ends of that parameter (elsewhere
-/// the end lines are not the surface's ends), and only where the surface moves by at most `tol`,
-/// weights included. A surface no wider than a few `tol` across that parameter, one meeting
-/// itself both ways, or one the kernel already takes as closed is left as it is (`None`).
+/// surface starts). A ring meets itself along both, and each is closed so (#38635). Only where
+/// the knots are clamped at both ends of that parameter (elsewhere the end lines are not the
+/// surface's ends), and only where the surface moves by at most `tol` in all, weights included.
+/// Along a parameter the surface is no wider than a few `tol` across it is left as it is; `None`
+/// where that leaves nothing to close. Ends no farther apart than rounding ([`EFF_ZERO`]) are one
+/// for every reader of the surface. Between that and a billionth of its size only some take it as
+/// closed (`SurfaceEval` does, the kernel's trims do not, and a trim across the seam came out
+/// running back round the ring), so those are made one as well.
 pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
-    close_spline_within(s, tol, None).map(|(surface, _)| surface)
+    let u = close_spline_in(s, tol, 0, None, EFF_ZERO);
+    let v = close_spline_in(s, tol, 1, None, EFF_ZERO);
+    match (u, v) {
+        (Some((first, by_u)), Some(_)) => {
+            // The four corners change twice. Bound the second repair on the
+            // actual intermediate surface and charge both to one tolerance.
+            let (both, by_v) = close_spline_in(&first, tol, 1, None, EFF_ZERO)?;
+            (solidcore_nurbs::next_up(by_u + by_v) <= tol).then_some(both)
+        }
+        (Some((one, _)), None) | (None, Some((one, _))) => Some(one),
+        _ => None,
+    }
 }
 
-/// A known seam may also use main's weight-ratio check when its repair exceeds file tolerance.
+/// The single-direction repair for a surface the evaluator does not already wrap.
+pub(crate) fn closed_one_way(s: &BSurface, tol: f64) -> Option<BSurface> {
+    let (d, repaired) = match (close_spline_in(s, tol, 0, None, 0.), close_spline_in(s, tol, 1, None, 0.)) {
+        (Some((one, _)), None) => (0, one),
+        (None, Some((one, _))) => (1, one),
+        _ => return None,
+    };
+    SurfaceEval::new(s).ok()?.domain().period.get(d)?.is_none().then_some(repaired)
+}
+
+/// A known seam may also use the weight-ratio check when its repair exceeds file tolerance.
+pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: (usize, bool)) -> Option<(BSurface, f64)> {
+    close_spline_in(s, tol, seam.0, Some(seam.1), 0.)
+}
+
 /// Return the repaired patch and a conservative bound on its displacement in millimetres.
-pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, bool)>) -> Option<(BSurface, f64)> {
+fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart: f64) -> Option<(BSurface, f64)> {
     use solidcore_nurbs::next_up;
     use solidcore_nurbs::plan::uv::{seam_displacement_upper, seam_norm_upper, seam_point_bounds};
 
@@ -2060,140 +2218,130 @@ pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, b
     }
     let size = seam_norm_upper(hi.into_iter().zip(lo).map(|(high, low)| next_up(high - low)));
     let least_weight = rows.iter().flatten().map(|h| h[3]).fold(f64::INFINITY, f64::min);
-    // Each direction's two end lines and a line across the middle, as lists of control points.
-    let columns = transposed(&rows);
-    let lines = |d: usize| -> Option<(&Vec<[f64; 4]>, &Vec<[f64; 4]>, &Vec<[f64; 4]>)> {
-        let set = if d == 0 { &rows } else { &columns };
-        Some((set.first()?, set.get(set.len() / 2)?, set.last()?))
+    let columns;
+    let net = if d == 0 {
+        &rows
+    } else {
+        columns = transposed(&rows);
+        &columns
     };
+    let (a, mid, b) = (net.first()?, net.get(net.len() / 2)?, net.last()?);
+    let compatible = known == Some(true);
     let mean = |x: &[f64; 4], y: &[f64; 4]| [0.5 * (x[0] + y[0]), 0.5 * (x[1] + y[1]), 0.5 * (x[2] + y[2]), 0.5 * (x[3] + y[3])];
-    let repair = |d: usize, compatible: bool| {
-        let (a, mid, b) = lines(d)?;
-        if a.len() != b.len() || a.is_empty() || !ends_clamped.get(d).copied().unwrap_or(false) {
-            return None;
+    if a.len() != b.len() || a.is_empty() || !ends_clamped.get(d).copied().unwrap_or(false) {
+        return None;
+    }
+    // For a known seam, average at a common homogeneous scale, then put each row
+    // back at its own scale. A row's scale matters to the surface away from the seam.
+    // On a pole-to-pole seam with compatible weights, use the interior controls
+    // for the scale. A rounding error in a pole weight must not rescale the
+    // entire meridian. A line with no interior controls cannot span a whole face.
+    let weight_scale = |line: &[[f64; 4]]| line.iter().map(|h| h[3]).fold(0.0_f64, f64::max);
+    let pole_seam = compatible && a.len() > 2;
+    let scale = if pole_seam {
+        weight_scale(b.get(1..b.len() - 1)?) / weight_scale(a.get(1..a.len() - 1)?)
+    } else if known.is_some() {
+        weight_scale(b) / weight_scale(a)
+    } else {
+        1.0
+    };
+    if !(scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    // A product of two rational curves has proportional weight rows.
+    // Preserve a matching meridian at its original homogeneous scale when
+    // the two scales agree to the reader's weight tolerance. A distinct
+    // scale belongs to the surface and must survive closing the seam.
+    let interior = || net.iter().skip(1).take(net.len().saturating_sub(2));
+    let proportional = |line: &[[f64; 4]], other: &[[f64; 4]]| {
+        let (w, v) = (weight_scale(line), weight_scale(other));
+        line.iter().zip(other).all(|(p, q)| {
+            let (x, y) = (p[3] / w, q[3] / v);
+            x > 0.0 && y > 0.0 && (x - y).abs() <= 4.0 * f64::EPSILON * x.max(y)
+        })
+    };
+    let matches_profile = |line: &[[f64; 4]]| interior().all(|other| proportional(line, other));
+    // A translated meridian also moves its poles. Compare both with the
+    // collapsed sides so reversing the parameter keeps the same meridian.
+    let pole_gap = |line: &[[f64; 4]]| -> Option<f64> {
+        let mut gap = 0.0_f64;
+        for other in interior() {
+            gap = gap.max(point(line.first()?)?.dist(point(other.first()?)?)).max(point(line.last()?)?.dist(point(other.last()?)?));
         }
-        // For a known seam, average at a common homogeneous scale, then put each row
-        // back at its own scale. A row's scale matters to the surface away from the seam.
-        // On a pole-to-pole seam with compatible weights, use the interior controls
-        // for the scale. A rounding error in a pole weight must not rescale the
-        // entire meridian. A line with no interior controls cannot span a whole face.
-        let weight_scale = |line: &[[f64; 4]]| line.iter().map(|h| h[3]).fold(0.0_f64, f64::max);
-        let pole_seam = compatible && a.len() > 2;
-        let scale = if pole_seam {
-            weight_scale(b.get(1..b.len() - 1)?) / weight_scale(a.get(1..a.len() - 1)?)
-        } else if seam.is_some() {
-            weight_scale(b) / weight_scale(a)
-        } else {
-            1.0
-        };
-        if !(scale > 0.0 && scale.is_finite()) {
-            return None;
-        }
-        // A product of two rational curves has proportional weight rows.
-        // Preserve a matching meridian at its original homogeneous scale when
-        // the two scales agree to the reader's weight tolerance. A distinct
-        // scale belongs to the surface and must survive closing the seam.
-        let net = if d == 0 { &rows } else { &columns };
-        let interior = || net.iter().skip(1).take(net.len().saturating_sub(2));
-        let proportional = |line: &[[f64; 4]], other: &[[f64; 4]]| {
-            let (w, v) = (weight_scale(line), weight_scale(other));
-            line.iter().zip(other).all(|(p, q)| {
-                let (x, y) = (p[3] / w, q[3] / v);
-                x > 0.0 && y > 0.0 && (x - y).abs() <= 4.0 * f64::EPSILON * x.max(y)
-            })
-        };
-        let matches_profile = |line: &[[f64; 4]]| interior().all(|other| proportional(line, other));
-        // A translated meridian also moves its poles. Compare both with the
-        // collapsed sides so reversing the parameter keeps the same meridian.
-        let pole_gap = |line: &[[f64; 4]]| -> Option<f64> {
-            let mut gap = 0.0_f64;
-            for other in interior() {
-                gap = gap.max(point(line.first()?)?.dist(point(other.first()?)?)).max(point(line.last()?)?.dist(point(other.last()?)?));
-            }
-            Some(gap)
-        };
-        // Disjoint weight errors can spoil both profiles. Only combine controls
-        // at coincident positions, using a shared weight to set the scale.
-        let combined = || {
-            let k = a.iter().zip(b).position(|(x, y)| x[3] == y[3])?;
-            let factor = a.get(k)?[3] / mid.get(k)?[3];
-            let mut line = Vec::new();
-            for ((x, y), m) in a.iter().zip(b).zip(mid) {
-                let (p, q) = (point(x)?, point(y)?);
-                if p.dist(q) > 4.0 * f64::EPSILON * p.len().max(q.len()) {
-                    return None;
-                }
-                let target = m[3] * factor;
-                line.push(if (y[3] - target).abs() < (x[3] - target).abs() { *y } else { *x });
-            }
-            matches_profile(&line).then_some(line)
-        };
-        // Even a small common factor is evidence of a distinct row scale.
-        let copy = if pole_seam && (scale == 1. || ((scale - 1.).abs() <= 1e-9 && !proportional(a, b))) {
-            match (matches_profile(a), matches_profile(b)) {
-                (true, true) if pole_gap(b)? < pole_gap(a)? => Some(b.clone()),
-                (true, _) => Some(a.clone()),
-                (false, true) => Some(b.clone()),
-                (false, false) => combined(),
-            }
-        } else {
-            None
-        };
-        let (mut gap, mut moved, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-        let mut positions_differ = false;
-        let mut first = Vec::new();
-        let mut last = Vec::new();
-        for (i, ((x, y), m)) in a.iter().zip(b).zip(mid).enumerate() {
-            let (p, q, r) = (point(x)?, point(y)?, point(m)?);
-            let pole = pole_seam && (i == 0 || i + 1 == a.len());
-            let (left, right) = match &copy {
-                Some(line) => (*line.get(i)?, *line.get(i)?),
-                None => {
-                    let left = if pole { *x } else { mean(x, &y.map(|v| v / scale)) };
-                    (left, left.map(|v| v * scale))
-                }
-            };
-            if !left.iter().chain(&right).all(|v| v.is_finite()) {
+        Some(gap)
+    };
+    // Disjoint weight errors can spoil both profiles. Only combine controls
+    // at coincident positions, using a shared weight to set the scale.
+    let combined = || {
+        let k = a.iter().zip(b).position(|(x, y)| x[3] == y[3])?;
+        let factor = a.get(k)?[3] / mid.get(k)?[3];
+        let mut line = Vec::new();
+        for ((x, y), m) in a.iter().zip(b).zip(mid) {
+            let (p, q) = (point(x)?, point(y)?);
+            if p.dist(q) > 4.0 * f64::EPSILON * p.len().max(q.len()) {
                 return None;
             }
-            // Outward rounding can give a positive bound even for identical
-            // Cartesian controls. It limits a repair, never requests one.
-            positions_differ |= p != q;
-            // Unit weights need no projection. Keep the inclusive comparison
-            // for Cartesian gaps exactly equal to the file uncertainty.
-            gap = gap.max(if x[3] == 1. && y[3] == 1. { p.dist(q) } else { seam_displacement_upper(*x, *y, [p.x, p.y, p.z])? });
-            moved = moved.max(seam_displacement_upper(*x, left, [p.x, p.y, p.z])?).max(seam_displacement_upper(*y, right, [q.x, q.y, q.z])?);
-            width = width.max(p.dist(r));
-            for (old, new) in [(x[3], left[3]), (y[3], right[3])] {
-                let change = (old - new).abs();
-                if change > 0.0 {
-                    // Bound each changed weight against its own denominator:
-                    // sum N_i |dw_i| / sum N_i w'_i <= max_i |dw_i| / w'_i.
-                    let denominator = if copy.is_some() { new } else { least_weight.min(new) };
-                    weights = weights.max(next_up(next_up(change) / denominator));
-                }
-            }
-            first.push(left);
-            last.push(right);
+            let target = m[3] * factor;
+            line.push(if (y[3] - target).abs() < (x[3] - target).abs() { *y } else { *x });
         }
-        // Keeping the old points, changing the weights shifts their convex blend by at
-        // most the relative weight change times the net's diameter. Then moving the
-        // points contributes at most the largest point displacement. The stored minimum
-        // is exact, while the weight differences and the arithmetic round outward here.
-        let weight_movement = if weights == 0.0 { 0.0 } else { next_up(weights * size) };
-        let movement = next_up(moved + weight_movement);
-        let bounded = (positions_differ || (seam.is_some() && weights > 0.0)) && width > 10.0 * tol && movement <= tol;
-        (gap <= tol && movement.is_finite() && (bounded || compatible)).then_some((d, first, last, movement))
+        matches_profile(&line).then_some(line)
     };
-    let (d, first, last, movement) = match seam {
-        Some((d, compatible)) => repair(d, compatible)?,
-        None => match (repair(0, false), repair(1, false)) {
-            (Some(repaired), None) | (None, Some(repaired)) => repaired,
-            _ => return None,
-        },
+    // Even a small common factor is evidence of a distinct row scale.
+    let copy = if pole_seam && (scale == 1. || ((scale - 1.).abs() <= 1e-9 && !proportional(a, b))) {
+        match (matches_profile(a), matches_profile(b)) {
+            (true, true) if pole_gap(b)? < pole_gap(a)? => Some(b.clone()),
+            (true, _) => Some(a.clone()),
+            (false, true) => Some(b.clone()),
+            (false, false) => combined(),
+        }
+    } else {
+        None
     };
-    // Already closed as the kernel takes it (its ends the same to rounding).
-    if seam.is_none() && SurfaceEval::new(s).ok()?.domain().period.get(d).copied().flatten().is_some() {
+    let (mut gap, mut moved, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut positions_differ = false;
+    let mut first = Vec::new();
+    let mut last = Vec::new();
+    for (i, ((x, y), m)) in a.iter().zip(b).zip(mid).enumerate() {
+        let (p, q, r) = (point(x)?, point(y)?, point(m)?);
+        let pole = pole_seam && (i == 0 || i + 1 == a.len());
+        let (left, right) = match &copy {
+            Some(line) => (*line.get(i)?, *line.get(i)?),
+            None => {
+                let left = if pole { *x } else { mean(x, &y.map(|v| v / scale)) };
+                (left, left.map(|v| v * scale))
+            }
+        };
+        if !left.iter().chain(&right).all(|v| v.is_finite()) {
+            return None;
+        }
+        // Outward rounding can give a positive bound even for identical
+        // Cartesian controls. It limits a repair, never requests one.
+        positions_differ |= p.dist(q) > apart;
+        // Unit weights need no projection. Keep the inclusive comparison
+        // for Cartesian gaps exactly equal to the file uncertainty.
+        gap = gap.max(if x[3] == 1. && y[3] == 1. { p.dist(q) } else { seam_displacement_upper(*x, *y, [p.x, p.y, p.z])? });
+        moved = moved.max(seam_displacement_upper(*x, left, [p.x, p.y, p.z])?).max(seam_displacement_upper(*y, right, [q.x, q.y, q.z])?);
+        width = width.max(p.dist(r));
+        for (old, new) in [(x[3], left[3]), (y[3], right[3])] {
+            let change = (old - new).abs();
+            if change > 0.0 {
+                // Bound each changed weight against its own denominator:
+                // sum N_i |dw_i| / sum N_i w'_i <= max_i |dw_i| / w'_i.
+                let denominator = if copy.is_some() { new } else { least_weight.min(new) };
+                weights = weights.max(next_up(next_up(change) / denominator));
+            }
+        }
+        first.push(left);
+        last.push(right);
+    }
+    // Keeping the old points, changing the weights shifts their convex blend by at
+    // most the relative weight change times the net's diameter. Then moving the
+    // points contributes at most the largest point displacement. The stored minimum
+    // is exact, while the weight differences and the arithmetic round outward here.
+    let weight_movement = if weights == 0.0 { 0.0 } else { next_up(weights * size) };
+    let movement = next_up(moved + weight_movement);
+    let bounded = (positions_differ || (known.is_some() && weights > 0.0)) && width > 10.0 * tol && movement <= tol;
+    if !(gap <= tol && movement.is_finite() && (bounded || compatible)) {
         return None;
     }
     let mut rows = rows;
