@@ -213,7 +213,8 @@ fn the_portable_zip_swaps_both_executables() {
     assert_eq!(out, Outcome::Restart(exe.clone()));
     assert_eq!(std::fs::read(&exe).unwrap(), b"new app");
     assert_eq!(std::fs::read(dir.join("solidcraft-cli.exe")).unwrap(), b"new cli");
-    assert!(!dir.join("staging").join(name).exists(), "the zip is removed");
+    assert_eq!(names(&dir.join("staging")), [""; 0], "the zip and its folder are removed");
+    assert_eq!(names(&dir), ["solidcraft-cli.exe", "solidcraft.exe", "staging"], "nothing is left beside the program");
     // A zip without the app is refused and changes nothing.
     std::fs::write(dir.join("empty.zip"), {
         let mut b = Vec::new();
@@ -223,10 +224,289 @@ fn the_portable_zip_swaps_both_executables() {
     .unwrap();
     assert!(apply(&Method::PortableZip(exe.clone()), &dir.join("empty.zip")).is_err());
     assert_eq!(std::fs::read(&exe).unwrap(), b"new app");
-    // The moved-aside executable of an update goes at the next start.
-    std::fs::write(dir.join("solidcraft.exe.old"), b"x").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A `.old` file beside the program that no update made (a copy the user kept) stays, at a start
+/// and through an update.
+#[test]
+fn an_old_file_of_the_users_is_kept() {
+    let dir = scratch("own-old");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, b"app 1").unwrap();
+    for name in ["solidcraft.exe.old", "solidcraft-cli.exe.old"] {
+        std::fs::write(dir.join(name), b"my copy").unwrap();
+    }
     clean_up_after_update(Some(&exe));
-    assert!(!dir.join("solidcraft.exe.old").exists());
+    std::fs::write(dir.join("new"), b"app 2").unwrap();
+    swap(&exe, &dir.join("new")).unwrap();
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"app 2");
+    assert_eq!(names(&dir), ["solidcraft-cli.exe.old", "solidcraft.exe", "solidcraft.exe.old"]);
+    assert_eq!(std::fs::read(dir.join("solidcraft.exe.old")).unwrap(), b"my copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A portable zip with these files in it, as releases have them.
+fn portable_zip(path: &Path, files: &[(&str, &[u8])]) {
+    let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for (name, bytes) in files {
+        z.start_file(format!("solidcraft-9.9.9-windows-x64-portable/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(bytes).unwrap();
+    }
+    z.finish().unwrap();
+}
+
+/// When the second program of a portable update can't be replaced, the first is put back: never a
+/// new app beside an old CLI, and no part of the update is left.
+#[test]
+fn a_portable_update_that_stops_halfway_is_undone() {
+    let dir = scratch("halfway");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, b"old app").unwrap();
+    std::fs::write(dir.join("solidcraft-cli.exe"), b"old cli").unwrap();
+    // A file that is no record stops the CLI's replacement.
+    let block = dir.join("solidcraft-cli.exe.update-old");
+    std::fs::write(&block, b"mine").unwrap();
+    let zip = dir.join("package.zip");
+    let update = || {
+        portable_zip(&zip, &[("solidcraft.exe", b"new app"), ("solidcraft-cli.exe", b"new cli")]);
+        apply(&Method::PortableZip(exe.clone()), &zip)
+    };
+    let error = update().unwrap_err();
+    assert!(error.contains("solidcraft-cli.exe"), "{error}");
+    assert_eq!(names(&dir), ["solidcraft-cli.exe", "solidcraft-cli.exe.update-old", "solidcraft.exe"]);
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old app");
+    assert_eq!(std::fs::read(dir.join("solidcraft-cli.exe")).unwrap(), b"old cli");
+    // Without what stopped it, the same update goes through.
+    std::fs::remove_file(&block).unwrap();
+    assert_eq!(update().unwrap(), Outcome::Restart(exe.clone()));
+    assert_eq!(names(&dir), ["solidcraft-cli.exe", "solidcraft.exe"]);
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new app");
+    assert_eq!(std::fs::read(dir.join("solidcraft-cli.exe")).unwrap(), b"new cli");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same while the app runs, as it does when it updates itself: Windows lets the running file
+/// take its name back.
+#[cfg(windows)]
+#[test]
+fn a_halfway_portable_update_is_undone_while_the_app_runs() {
+    let dir = scratch("halfway-running");
+    let exe = dir.join("solidcraft.exe");
+    let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+    std::fs::copy(&cmd, &exe).unwrap();
+    std::fs::write(dir.join("solidcraft-cli.exe"), b"old cli").unwrap();
+    std::fs::write(dir.join("solidcraft-cli.exe.update-old"), b"mine").unwrap();
+    let mut running = std::process::Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let zip = dir.join("package.zip");
+    portable_zip(&zip, &[("solidcraft.exe", b"new app"), ("solidcraft-cli.exe", b"new cli")]);
+    let result = apply(&Method::PortableZip(exe.clone()), &zip);
+    let (left, app) = (names(&dir), std::fs::read(&exe).unwrap());
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(result.is_err());
+    assert_eq!(left, ["solidcraft-cli.exe", "solidcraft-cli.exe.update-old", "solidcraft.exe"]);
+    assert_eq!(app, std::fs::read(&cmd).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program moved aside with nothing in its place is the last copy: it stays until an update has
+/// put a program there.
+#[test]
+fn the_last_copy_of_a_program_is_kept() {
+    let dir = scratch("last-copy");
+    let cli = dir.join("solidcraft-cli.exe");
+    let old = dir.join("solidcraft-cli.exe.old");
+    std::fs::write(&old, b"cli 1").unwrap();
+    let header = "Files the SolidCraft update moved aside, deleted at the next start (size, time, name):";
+    let record = format!("{header}\n5 {} solidcraft-cli.exe.old\n", super::install::file_ticks(&old).unwrap());
+    std::fs::write(dir.join("solidcraft-cli.exe.update-old"), record).unwrap();
+    let kept = ["solidcraft-cli.exe.old", "solidcraft-cli.exe.update-old"];
+    clean_up_after_update(Some(&dir.join("solidcraft.exe")));
+    assert_eq!(names(&dir), kept, "at a start");
+    // An update that can't put the new program in place either.
+    assert!(swap(&cli, &dir.join("missing")).is_err());
+    assert_eq!(names(&dir), kept, "after a failed update");
+    assert_eq!(std::fs::read(&old).unwrap(), b"cli 1");
+    // A folder of the program's name is not a program.
+    std::fs::create_dir(&cli).unwrap();
+    clean_up_after_update(Some(&dir.join("solidcraft.exe")));
+    assert!(old.exists());
+    std::fs::remove_dir(&cli).unwrap();
+    std::fs::write(dir.join("new"), b"cli 2").unwrap();
+    swap(&cli, &dir.join("new")).unwrap();
+    assert_eq!(names(&dir), ["solidcraft-cli.exe"]);
+    assert_eq!(std::fs::read(&cli).unwrap(), b"cli 2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record that can't be written stops the update before anything is moved, and leaves no part.
+#[test]
+fn a_record_that_cannot_be_written_changes_nothing() {
+    let dir = scratch("record-fails");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, b"app 1").unwrap();
+    std::fs::write(dir.join("new"), b"app 2").unwrap();
+    // A folder where the record is prepared makes the write fail.
+    std::fs::create_dir(dir.join("solidcraft.exe.update-old.new")).unwrap();
+    assert!(swap(&exe, &dir.join("new")).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"app 1");
+    assert_eq!(names(&dir), ["new", "solidcraft.exe", "solidcraft.exe.update-old.new"]);
+    std::fs::remove_dir(dir.join("solidcraft.exe.update-old.new")).unwrap();
+    swap(&exe, &dir.join("new")).unwrap();
+    assert_eq!(names(&dir), ["solidcraft.exe"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program that is a link is still updated; the link stays under the old name.
+#[cfg(unix)]
+#[test]
+fn a_linked_program_is_still_updated() {
+    let dir = scratch("linked");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(dir.join("real"), b"app 1").unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), &exe).unwrap();
+    std::fs::write(dir.join("new"), b"app 2").unwrap();
+    swap(&exe, &dir.join("new")).unwrap();
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"app 2");
+    assert_eq!(names(&dir), ["real", "solidcraft.exe", "solidcraft.exe.old"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows keeps a running program's file: it is deleted at a later start, once it has ended, and
+/// only while it is still the file the update moved aside.
+#[cfg(windows)]
+#[test]
+fn a_program_that_still_runs_is_deleted_at_a_later_start() {
+    let dir = scratch("running-old");
+    let exe = dir.join("solidcraft.exe");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let swap_while_running = || {
+        std::fs::copy(system.join("cmd.exe"), &exe).unwrap();
+        // Waits for a line on its input, which never comes.
+        let mut running = std::process::Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::fs::write(dir.join("new"), b"new app").unwrap();
+        swap(&exe, &dir.join("new")).unwrap();
+        clean_up_after_update(Some(&exe));
+        assert_eq!(names(&dir), ["solidcraft.exe", "solidcraft.exe.old", "solidcraft.exe.update-old"], "still running");
+        running.kill().unwrap();
+        running.wait().unwrap();
+    };
+    swap_while_running();
+    // Windows can hold the file a moment longer than the process.
+    for _ in 0..100 {
+        clean_up_after_update(Some(&exe));
+        if !dir.join("solidcraft.exe.old").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(names(&dir), ["solidcraft.exe"]);
+    std::fs::remove_file(&exe).unwrap();
+    swap_while_running();
+    // The user put another file there since.
+    let old = dir.join("solidcraft.exe.old");
+    for _ in 0..100 {
+        if std::fs::write(&old, b"my copy").is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&old).unwrap(), b"my copy");
+    assert_eq!(names(&dir), ["solidcraft.exe", "solidcraft.exe.old"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The record names files; only one the update could have made, unchanged, is deleted.
+#[test]
+fn a_record_of_other_files_deletes_nothing() {
+    let dir = scratch("record");
+    let exe = dir.join("solidcraft.exe");
+    let record = dir.join("solidcraft.exe.update-old");
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    for name in ["solidcraft.exe", "notes.txt", "solidcraft.exe.old"] {
+        std::fs::write(dir.join(name), b"12345").unwrap();
+    }
+    let ticks = |name: &str| super::install::file_ticks(&dir.join(name)).unwrap();
+    let header = "Files the SolidCraft update moved aside, deleted at the next start (size, time, name):";
+    let kept = ["notes.txt", "solidcraft.exe", "solidcraft.exe.old", "sub"];
+    for line in [
+        format!("5 {} notes.txt", ticks("notes.txt")),
+        format!("5 {} solidcraft.exe", ticks("solidcraft.exe")),
+        format!("5 {} solidcraft.exe.old/../notes.txt", ticks("notes.txt")),
+        format!("6 {} solidcraft.exe.old", ticks("solidcraft.exe.old")),
+        "5 1 solidcraft.exe.old".into(),
+        "junk".into(),
+    ] {
+        std::fs::write(&record, format!("{header}\n{line}\n")).unwrap();
+        clean_up_after_update(Some(&exe));
+        assert_eq!(names(&dir), kept, "{line}");
+    }
+    // The file it does describe goes, and the record with it.
+    std::fs::write(&record, format!("{header}\n5 {} solidcraft.exe.old\n", ticks("solidcraft.exe.old"))).unwrap();
+    clean_up_after_update(Some(&exe));
+    assert_eq!(names(&dir), ["notes.txt", "solidcraft.exe", "sub"]);
+    // A file of the record's name that is not one is left alone, and stops the update unchanged.
+    std::fs::write(&record, b"mine").unwrap();
+    clean_up_after_update(Some(&exe));
+    std::fs::write(dir.join("new"), b"new app").unwrap();
+    assert!(swap(&exe, &dir.join("new")).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"12345");
+    assert_eq!(std::fs::read(&record).unwrap(), b"mine");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every installer download gets a new folder; a refused one leaves nothing, and what earlier
+/// updates left goes after a day.
+#[test]
+fn each_installer_is_downloaded_into_a_folder_of_its_own() {
+    let dir = scratch("own-folder");
+    let staging = dir.join("staging");
+    let name = "solidcraft-windows-x64.msi";
+    let r = release_with(&[(name, 3), (SUMS, 100)]);
+    let m = Method::Msi { per_user: false };
+    let install = |sums: String| {
+        let n = net(vec![(name.into(), b"msi".to_vec()), (SUMS.into(), sums.into_bytes())]);
+        run(&r, &InstallKind::WindowsMsi, &m, "x86_64", &n, &staging, &Progress::default())
+    };
+    assert!(install(format!("{}  {name}\n", hex(b"other"))).unwrap_err().contains("doesn't match"));
+    assert_eq!(names(&staging), [""; 0]);
+    let package = || match install(format!("{}  {name}\n", hex(b"msi"))).unwrap() {
+        Outcome::Installer(_, args) => PathBuf::from(&args[1]),
+        other => panic!("{other:?}"),
+    };
+    let (first, second) = (package(), package());
+    assert_ne!(first.parent(), second.parent());
+    for p in [&first, &second] {
+        assert_eq!(p.parent().unwrap().parent(), Some(staging.as_path()));
+        assert_eq!(std::fs::read(p).unwrap(), b"msi", "the installer still has to read it");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+    // A day later the next update clears them, and nothing else that is there.
+    #[cfg(unix)]
+    {
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        std::fs::create_dir(staging.join("mine")).unwrap();
+        for d in [first.parent().unwrap(), &staging.join("mine")] {
+            std::fs::File::open(d).unwrap().set_modified(long_ago).unwrap();
+        }
+        let third = package();
+        assert!(!first.exists() && second.exists() && third.exists() && staging.join("mine").exists());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
