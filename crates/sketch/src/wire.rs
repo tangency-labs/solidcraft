@@ -497,6 +497,7 @@ impl Sketch {
         let id = if geom.is_empty() {
             let id = self.fresh("j")?;
             self.links.push(Link::new(id.clone(), kind, source));
+            self.keep_source_now(&id);
             id
         } else {
             self.add_link(kind, source, geom)?

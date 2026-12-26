@@ -835,7 +835,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         omit_edges: Vec::new(),
         scan_fit: false,
         read_planes: None,
-        source_runs: None,
+        made_from: None,
     });
     let ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
     assert_eq!(ids.len(), 2, "the saved link holds the pair");
@@ -2988,6 +2988,27 @@ fn sketch_curve(curve: &str) -> LinkSource {
     LinkSource::SketchCurve { sketch: 1, curve: curve.into() }
 }
 
+/// The points `ids` of a source, for the next reading of it.
+fn points_now(ids: &[&str], closed: bool) -> SourceNow {
+    SourceNow(Some(SourcePoints { points: ids.iter().map(|id| (*id).to_string()).collect(), closed, replaced: 0 }))
+}
+
+/// The ids of the points of a source that has `n` now and runs as it did.
+fn as_it_ran(n: usize) -> SourceNow {
+    let ids: Vec<String> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                "p1".into()
+            } else if i + 1 == n {
+                "p3".into()
+            } else {
+                format!("q{i}")
+            }
+        })
+        .collect();
+    points_now(&ids.iter().map(String::as_str).collect::<Vec<_>>(), false)
+}
+
 /// The arch the tests below refine: from (-30, 0) over (0, 14) to (30, 0).
 const ARCH: [[f64; 2]; 3] = [[-30.0, 0.0], [0.0, 14.0], [30.0, 0.0]];
 
@@ -2996,6 +3017,7 @@ const ARCH: [[f64; 2]; 3] = [[-30.0, 0.0], [0.0, 14.0], [30.0, 0.0]];
 /// spline's id, the line's and the second point's.
 fn projected_arch() -> (Sketch, String, String, String, String) {
     let mut sk = Sketch::new();
+    sk.source_now = points_now(&["p1", "p2", "p3"], false);
     let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&ARCH)]).unwrap();
     let spline = sk.link_curves(&link)[0];
     let (start, end) = sk.curves[spline].kind.ends().unwrap();
@@ -3041,8 +3063,9 @@ fn a_projected_spline_keeps_its_curve_and_constraints_when_its_source_gains_or_l
     for (what, fresh, at_rail) in cases {
         let (mut sk, link, spline, line, held) = projected_arch();
         let constraints: Vec<String> = sk.constraints.iter().map(|k| k.id.clone()).collect();
+        sk.source_now = as_it_ran(fresh.len());
         let update = sk.update_link_detail(&link, &[fit(fresh)]).unwrap();
-        assert_eq!(update.dropped, Vec::<String>::new(), "{what}");
+        assert_eq!((update.dropped, update.direction_guessed), (Vec::<String>::new(), false), "{what}");
         assert_eq!(sk.constraints.iter().map(|k| k.id.clone()).collect::<Vec<_>>(), constraints, "{what}");
         assert_eq!(sk.link_curves(&link).len(), 1, "{what}");
         let (first, last) = (fresh[0], fresh[fresh.len() - 1]);
@@ -3053,56 +3076,111 @@ fn a_projected_spline_keeps_its_curve_and_constraints_when_its_source_gains_or_l
         let held = sk.points[sk.point_index(&held).unwrap()].pos;
         assert!(held.dist(Vec2::new(0.0, at_rail)) < 1e-6, "{what}: {held:?}");
         // The same reading again changes nothing.
+        sk.source_now = as_it_ran(fresh.len());
         assert!(!sk.update_link_detail(&link, &[fit(fresh)]).unwrap().rebuilt, "{what}");
     }
 }
 
 /// The arch is its own mirror image, so mirrored and refined it reads as it does reversed and
-/// refined: its ends in each other's places. A copy that runs as its source does says that it was
-/// mirrored, and what joined an end goes with it. Where a release may have left the copy when the
-/// source was reversed, that is as likely: what joined an end stays at that place, and the update
-/// says that it guessed. Either way the copy runs as its source does from then on.
+/// refined: its ends in each other's places. The points of the source say that it was mirrored, and
+/// what joined an end goes with it. Where they aren't known, that is as likely as the other: what
+/// joined an end stays at that place, and the update says that it guessed. So it is where the sketch
+/// of the source was replaced and its ids are other points, and where the copy isn't where it was
+/// made. Either way the copy keeps the points of its source from then on.
 #[test]
-fn a_mirrored_arch_is_known_from_a_reversed_one_unless_a_release_left_the_copy() {
+fn a_mirrored_arch_is_known_from_a_reversed_one_by_the_points_of_its_source() {
     let (left, right) = (Vec2::new(-30.0, 0.0), Vec2::new(30.0, 0.0));
-    for (doubted, runs) in [(false, [left, right]), (true, [right, left])] {
+    for (what, guess) in [("known", false), ("nothing known", true), ("replaced", true), ("stored again elsewhere", true)] {
         let (mut sk, link, spline, line, _) = projected_arch();
-        if doubted {
-            sk.doubt_link_directions();
-            assert_eq!(sk.links[0].source_runs, Some(SourceRuns::Unknown));
+        sk.source_now = points_now(&["p3", "p2", "p4", "p1"], false);
+        match what {
+            "known" => sk.source_now = points_now(&["p1", "p2", "p4", "p3"], false),
+            "nothing known" => sk.set_made_from(&link, None),
+            "replaced" => sk.source_now.0.as_mut().unwrap().replaced = 1,
+            _ => {
+                let made = sk.links[0].made_from.as_mut().unwrap();
+                made.ends = Some([right, left]);
+                assert!(sk.made_from(&link).is_none());
+            }
         }
+        let now = sk.source_now.0.clone();
         let update = sk.update_link_detail(&link, &[fit(&[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]])]).unwrap();
-        assert!(update.rebuilt && update.dropped.is_empty(), "{update:?}");
-        assert_eq!(ends_of(&sk, &spline), [right, left], "it reads from the right");
-        assert_eq!(ends_of(&sk, &line), runs, "doubted: {doubted}");
-        assert_eq!((update.direction_guessed, update.turned), (doubted, if doubted { vec![spline] } else { Vec::new() }));
-        assert_eq!(sk.links[0].source_runs, None);
+        assert!(update.rebuilt && update.dropped.is_empty(), "{what}: {update:?}");
+        assert_eq!(ends_of(&sk, &spline), [right, left], "{what}: it reads from the right");
+        assert_eq!(ends_of(&sk, &line), if guess { [right, left] } else { [left, right] }, "{what}");
+        assert_eq!(update.direction_guessed, guess, "{what}");
+        assert_eq!(sk.made_from(&link).map(|made| made.source.clone()), now, "{what}");
+        assert!(sk.source_now.0.is_none(), "{what}: the points are for one update");
     }
 }
 
-/// A source that is reversed while its projection is frozen leaves the copy as it is and marks it.
-/// Reversed twice it runs as the copy again. Resumed, the copy turns in place, and the source as it
-/// is now, with a point more, is what it was: the line stays on its ends.
+/// A frozen copy stays as it is while its source is reversed. When it is read again, the points of the
+/// source say so, also where that has one more by then: the line stays on its ends. Reversed twice, the
+/// source runs as it did.
 #[test]
-fn a_frozen_copy_turns_when_it_is_resumed() {
-    let (mut sk, link, spline, line, _) = projected_arch();
-    sk.set_link_frozen(&link, true).unwrap();
-    let frozen = sk.clone();
-    sk.follow_reversed_source(&link);
-    assert_eq!(sk.links[0].source_runs, Some(SourceRuns::OtherWay));
-    assert_eq!((&sk.points, &sk.curves, &sk.constraints), (&frozen.points, &frozen.curves, &frozen.constraints));
-    assert_eq!(sk.reversed_while_frozen(std::slice::from_ref(&link)), vec![spline.clone()]);
-    let marked = sk.clone();
-    sk.follow_reversed_source(&link);
-    assert_eq!(sk, frozen, "reversed twice");
-
-    let mut sk = marked;
+fn a_frozen_copy_turns_when_it_is_read_again() {
     let (left, right) = (Vec2::new(-30.0, 0.0), Vec2::new(30.0, 0.0));
-    sk.set_link_frozen(&link, false).unwrap();
-    assert_eq!((sk.links[0].source_runs, ends_of(&sk, &spline), ends_of(&sk, &line)), (None, [right, left], [right, left]));
-    let update = sk.update_link_detail(&link, &[fit(&[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]])]).unwrap();
-    assert!(update.rebuilt && update.dropped.is_empty() && update.turned.is_empty() && !update.direction_guessed, "{update:?}");
-    assert_eq!((ends_of(&sk, &spline), ends_of(&sk, &line)), ([right, left], [right, left]));
+    for (points, fresh, turns) in [
+        (["p3", "p2", "p1"].as_slice(), [[30.0, 0.0], [0.0, 14.0], [-30.0, 0.0]].as_slice(), true),
+        (&["p3", "p2", "p4", "p1"], &[[30.0, 0.0], [0.0, 14.0], [-15.0, 9.0], [-30.0, 0.0]], true),
+        (&["p1", "p2", "p3"], &ARCH, false),
+    ] {
+        let (mut sk, link, spline, line, _) = projected_arch();
+        sk.set_link_frozen(&link, true).unwrap();
+        let before = sk.clone();
+        sk.set_link_frozen(&link, false).unwrap();
+        sk.source_now = points_now(points, false);
+        let update = sk.update_link_detail(&link, &[fit(fresh)]).unwrap();
+        assert!(update.dropped.is_empty() && !update.direction_guessed, "{points:?}: {update:?}");
+        assert_eq!(ends_of(&sk, &spline), if turns { [right, left] } else { [left, right] }, "{points:?}");
+        assert_eq!(ends_of(&sk, &line), [right, left], "{points:?}");
+        assert_eq!(sk.turned_since(&before, &[link]), if turns { vec![spline] } else { Vec::new() }, "{points:?}");
+    }
+}
+
+/// Which way a spline runs, by the points that both readings have: `now` against p1 p2 p3 p4.
+#[test]
+fn the_points_of_a_spline_say_whether_it_was_reversed() {
+    let points = |ids: &str, closed: bool| SourcePoints { points: ids.split_whitespace().map(str::to_string).collect(), closed, replaced: 0 };
+    let cases = [
+        ("the same", "p1 p2 p3 p4", false, Some(false)),
+        ("reversed", "p4 p3 p2 p1", false, Some(true)),
+        ("a point before the start and one after the end", "p9 p1 p2 p3 p4 p8", false, Some(false)),
+        ("reversed, both ends removed", "p3 p7 p2", false, Some(true)),
+        ("one point left", "p7 p2 p8", false, None),
+        ("none left", "q1 q2 q3", false, None),
+        ("closed, starting elsewhere", "p3 p4 p1 p2", true, Some(false)),
+        ("closed, reversed", "p4 p3 p2 p1", true, Some(true)),
+        ("closed, reversed from the same start", "p1 p4 p3 p2 p1", true, Some(true)),
+        ("closed, two points left", "p1 q1 p3 q2", true, None),
+    ];
+    for (what, now, closed, turned) in cases {
+        assert_eq!(points("p1 p2 p3 p4", closed).turned_to(&points(now, closed)), turned, "{what}");
+    }
+    let replaced = SourcePoints { replaced: 1, ..points("p4 p3 p2 p1", false) };
+    assert_eq!(points("p1 p2 p3 p4", false).turned_to(&replaced), None, "other points under the same ids");
+    assert_eq!(points("", false).turned_to(&points("", false)), Some(false), "a drawn 3D curve");
+}
+
+/// A copy of a copy goes by the points of the copy, so those keep the order of the source's: here it is
+/// mirrored and refined at once, and every inner point is where another one was.
+#[test]
+fn the_points_of_a_copy_stay_those_of_the_same_points_of_its_source() {
+    let mut sk = Sketch::new();
+    let points: Vec<[f64; 2]> = (0..8).map(|i| [f64::from(i) * 10.0 - 35.0, if i % 2 == 0 { 0.0 } else { 9.0 }]).collect();
+    sk.source_now = points_now(&["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"], false);
+    let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[fit(&points)]).unwrap();
+    let spline = sk.curves[sk.link_curves(&link)[0]].id.clone();
+    let ids = |sk: &Sketch| sk.source_points(&spline).unwrap().points;
+    let was = ids(&sk);
+    let mut fresh: Vec<[f64; 2]> = points.iter().map(|p| [-p[0], p[1]]).collect();
+    fresh.insert(1, [30.0, 5.0]);
+    sk.source_now = points_now(&["p1", "p9", "p2", "p3", "p4", "p5", "p6", "p7", "p8"], false);
+    assert!(sk.update_link_detail(&link, &[fit(&fresh)]).unwrap().rebuilt);
+    let mut now = ids(&sk);
+    assert!(!was.contains(&now[1]), "{now:?}");
+    now.remove(1);
+    assert_eq!(now, was);
 }
 
 /// An offset of a projected spline follows it through a refinement: its ends are the distance
@@ -3132,12 +3210,13 @@ fn an_offset_of_a_projected_spline_follows_a_refined_source() {
 fn a_projected_spline_repaired_to_another_spline_keeps_its_curve() {
     let (mut sk, link, spline, line, held) = projected_arch();
     sk.links[0].source = sketch_curve("s2");
+    let before = sk.clone();
     let update = sk.relink(&link, &[fit(&[[30.0, 40.0], [0.0, 54.0], [-15.0, 49.0], [-30.0, 40.0]])], &[]).unwrap();
     assert!(update.rebuilt && update.dropped.is_empty(), "{update:?}");
     let (left, right) = (Vec2::new(-30.0, 40.0), Vec2::new(30.0, 40.0));
     assert_eq!(ends_of(&sk, &spline), [right, left]);
     assert_eq!(ends_of(&sk, &line), [right, left], "each end by its place");
-    assert_eq!((update.turned, update.direction_guessed), (vec![spline], false));
+    assert_eq!((sk.turned_since(&before, &[link]), update.direction_guessed), (vec![spline], false));
     assert!(solve(&mut sk).ok());
     assert!(sk.points[sk.point_index(&held).unwrap()].pos.dist(Vec2::new(0.0, 54.0)) < 1e-6);
 }
@@ -3193,7 +3272,6 @@ fn a_share_of_a_projected_spline_stays_in_place_when_its_source_is_reversed_and_
         assert!(solve(&mut sk).ok());
         let id = sk.points[p].id.clone();
         assert!(sk.points[p].pos.x < -10.0);
-        sk.doubt_link_directions();
         let update = if picked { sk.relink(&link, &[fit(&back)], &[]) } else { sk.update_link_detail(&link, &[fit(&back)]) }.unwrap();
         assert!(update.rebuilt && update.dropped.is_empty(), "{picked}: {update:?}");
         assert!(matches!(sk.constraints[0].kind, ConstraintKind::PointAlong { at, .. } if at == 0.75), "{picked}");
@@ -3204,10 +3282,10 @@ fn a_share_of_a_projected_spline_stays_in_place_when_its_source_is_reversed_and_
 }
 
 /// Half a turn about the middle between a spline's ends puts each end where the other was, as
-/// reversing it does. A copy that runs as its source does says that it was turned: the point at a
-/// quarter stays at a quarter, whatever the curve, with no guess.
+/// reversing it does. The points of the source say that it was turned: the point at a quarter stays
+/// at a quarter, whatever the curve, with no guess.
 ///
-/// Where a release may have left the copy, the curve in between tells: a turned source runs as it
+/// Where they aren't known, the curve in between tells: a turned source runs as it
 /// did, so the point at a quarter stays at a quarter and goes round with it, by (x, y) -> (-x, -y).
 /// A reversed one is still where it was, also when a fit point of it was moved a little: the point
 /// stays in place, at three quarters now. A curve that half a turn takes onto itself is taken for a
@@ -3276,6 +3354,11 @@ fn a_source_turned_half_round_and_refined_is_not_taken_for_a_reversed_one() {
     let doubted = cases.map(|(what, source, fresh, start, share)| (what, source, fresh, start, share, true));
     for (what, source, fresh, start, share, doubt) in known.into_iter().chain(doubted) {
         let mut sk = Sketch::new();
+        let points = |geom: &LinkGeom| if let LinkGeom::Spline { pts, .. } = geom { as_it_ran(pts.len()) } else { SourceNow(None) };
+        let (then, now) = (points(&source), points(&fresh));
+        if !doubt {
+            sk.source_now = then;
+        }
         let link = sk.add_link(LinkKind::Project, sketch_curve("s1"), &[source]).unwrap();
         let spline = sk.link_curves(&link)[0];
         let was = crate::solver::point_along(&sk, spline, start).unwrap();
@@ -3283,12 +3366,14 @@ fn a_source_turned_half_round_and_refined_is_not_taken_for_a_reversed_one() {
         sk.add_constraint(ConstraintKind::PointAlong { p, c: spline, at: start }, None).unwrap();
         assert!(solve(&mut sk).ok(), "{what}");
         let id = sk.points[p].id.clone();
-        if doubt {
-            sk.doubt_link_directions();
-        }
+        sk.source_now = now;
         let update = sk.update_link_detail(&link, &[fresh]).unwrap();
         assert!(update.rebuilt && update.dropped.is_empty(), "{what}: {update:?}");
-        assert_eq!(update.direction_guessed, doubt && (what.starts_with("the same after half a turn") || what == "teeth reversed"), "{what}, {doubt}");
+        assert_eq!(
+            update.direction_guessed,
+            doubt && (what.starts_with("the same after half a turn") || what == "teeth reversed"),
+            "{what}, {doubt}"
+        );
         assert!(matches!(sk.constraints[0].kind, ConstraintKind::PointAlong { at, .. } if at == share), "{what}: {:?}", sk.constraints[0]);
         // The rest is where the point is; a reversed curve read as the one it was has it elsewhere.
         if !doubt {
@@ -3361,7 +3446,7 @@ fn a_projected_control_point_spline_keeps_its_curve_when_its_source_loses_a_poin
     assert_eq!(ends_of(&sk, &line), [Vec2::new(30.0, 5.0), Vec2::new(50.0, 0.0)]);
 }
 
-/// Builds up to 0.73.0 gave a refined projection a new id each time the design was evaluated. A
+/// Builds up to 0.74.0 gave a refined projection a new id each time the design was evaluated. A
 /// design that names that id outside the sketch gets it still, with everything else as those builds
 /// had it, and again for the next refinement of the same saved sketch. When the sketch is saved
 /// with the new curve, that is the curve kept from then on. A name of anything else changes nothing.
@@ -3571,13 +3656,13 @@ fn an_offset_of_a_turned_copy_stays_on_its_side() {
     }
 }
 
-/// Which way a reading runs. The same curve runs as it did, whatever is seen of it. `unsure`: the same
+/// Which way a reading runs by what is seen of it. `unsure`: the same
 /// curve, which may have been reversed since: its shape tells, and where that doesn't, whether its
 /// ends are found in each other's places. `picked`: another curve in its
 /// place, of which nothing is known where the ends or the turn of a closed one don't tell.
 #[test]
 fn a_reading_runs_the_other_way_where_its_ends_or_its_turn_say_so() {
-    use super::direction::{ReadFrom, turned};
+    use super::direction::turned;
     let hill = fit(&[[-30.0, 0.0], [-20.0, 16.0], [30.0, 0.0]]);
     let ring = [[20.0, 0.0], [5.0, 12.0], [-20.0, 0.0], [0.0, -10.0], [20.0, 0.0]];
     let ring_back: Vec<[f64; 2]> = ring.iter().rev().map(|p| [p[0] + 50.0, p[1]]).collect();
@@ -3619,10 +3704,9 @@ fn a_reading_runs_the_other_way_where_its_ends_or_its_turn_say_so() {
         ("a line", LinkGeom::Line(Vec2::ZERO, Vec2::new(1.0, 0.0)), hill, None, None),
     ];
     for (what, old, new, unsure, picked) in cases {
-        let way = |from| turned(&old, &new, from).map(|t| (t.other_way, t.guess));
-        assert_eq!(way(ReadFrom::UnsureCurve), unsure.map(|other| (other, false)), "{what}, unsure");
-        assert_eq!(way(ReadFrom::PickedCurve), picked.map(|other| (other, false)), "{what}, picked");
-        assert_eq!(way(ReadFrom::SameCurve), unsure.map(|_| (false, false)), "{what}");
+        let way = |anew| turned(&old, &new, anew).map(|t| (t.other_way, t.guess));
+        assert_eq!(way(false), unsure.map(|other| (other, false)), "{what}, unsure");
+        assert_eq!(way(true), picked.map(|other| (other, false)), "{what}, picked");
     }
 }
 
@@ -3657,12 +3741,12 @@ fn a_projected_spline_repaired_to_one_drawn_the_other_way_keeps_what_joins_its_e
 
 /// A source that a release reversed left its copies as they were. When it then got two points more
 /// and was moved by 1, its ends are in each other's places but for that 1, and what joined an end is
-/// on the end that is there. With the points it had, its start is read for the start, as 0.73.0
+/// on the end that is there. With as many points as it had, its start is read for the start, as 0.74.0
 /// does, so a design saved that way looks as it did.
 #[test]
 fn a_copy_left_unturned_keeps_what_joins_its_ends_where_the_ends_are() {
     let (mut saved, link, spline, line, _) = projected_arch();
-    saved.doubt_link_directions();
+    saved.set_made_from(&link, None);
     let mut sk = saved.clone();
     let fresh = [[31.0, 0.0], [16.0, 9.0], [1.0, 14.0], [-14.0, 9.0], [-29.0, 0.0]];
     let update = sk.update_link_detail(&link, &[fit(&fresh)]).unwrap();

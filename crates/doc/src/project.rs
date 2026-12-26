@@ -2105,9 +2105,10 @@ fn readers(doc: &Document) -> impl Iterator<Item = (u64, &Sketch)> {
 /// Curve `curve` of sketch `sketch` now runs the other way along the same path: what is taken from
 /// it keeps its place. A curve of another sketch that follows this one (projected, included or offset
 /// from it) turns round with it, and so do the ones that follow that:
-/// - the copy that a sketch stores of a curve projected from it is turned, with all that is held on
-///   it ([`Sketch::follow_reversed_source`]). A frozen link keeps its copy as it is until it is
-///   resumed, and what is taken from that copy keeps to it;
+/// - the copy that a sketch stores of a curve projected from it finds that by itself when the curve
+///   is read again ([`solidcraft_sketch::MadeFrom`]). One that keeps no record of what it was made
+///   from is turned here. A frozen link keeps its copy as it is until it is resumed, and what is
+///   taken from that copy keeps to it;
 /// - an offset curve on a face keeps to a side, left or right along the curve, so that is swapped;
 /// - a loft connector's point is at a fraction of the curve from its start, so it gets the rest from
 ///   the other end ([`Document::turn_loft_connectors`]).
@@ -2127,9 +2128,11 @@ pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
                     }
                     _ => continue,
                 }
-                links.push((id, link.id.clone()));
                 if link.frozen {
                     continue;
+                }
+                if reader.made_from(&link.id).is_none() {
+                    links.push((id, link.id.clone()));
                 }
                 let curves = reader.link_curves(&link.id).into_iter().filter_map(|c| reader.curves.get(c)).map(|c| &c.id);
                 let wires = reader.link_wires(&link.id).into_iter().filter_map(|w| reader.wires.get(w)).map(|w| &w.id);
@@ -2144,7 +2147,7 @@ pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
     }
     for (id, link) in links {
         if let Ok(reader) = doc.sketch_mut(id) {
-            reader.follow_reversed_source(&link);
+            reader.turn_link_curves(&link);
         }
     }
     for (id, link) in swapped {
@@ -2159,30 +2162,11 @@ pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
     doc.turn_loft_connectors(&turned);
 }
 
-/// Whether the curve of another sketch that `source` names runs as it was drawn, through however
-/// many sketches it is projected: only Reverse turns such a curve, and that turns every copy of it
-/// ([`turn_followers`]). A curve that is read from the model (a projected edge, a section) can come
-/// back the other way with any change of the model.
-fn runs_as_drawn(doc: &Document, source: &LinkSource) -> bool {
-    let mut source = source;
-    for _ in 0..=doc.features.len() {
-        let (LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. }) = source else {
-            let LinkSource::FaceOffset { from, .. } = source else { return false };
-            source = from;
-            continue;
-        };
-        let Ok(sketch) = doc.sketch(*sketch) else { return false };
-        let link = match sketch.curve_index(curve) {
-            Some(ci) => sketch.curves.get(ci).and_then(|c| c.link.as_ref()),
-            None => sketch.wire_index(curve).and_then(|wi| sketch.wires.get(wi)).and_then(|w| w.link.as_ref()),
-        };
-        // A frozen one isn't read, so it stays as it is.
-        match link.and_then(|id| sketch.link(id)) {
-            Some(link) if !link.frozen => source = &link.source,
-            _ => return true,
-        }
-    }
-    false
+/// The points that the spline of another sketch which `source` follows has in `st`, as the link to it
+/// keeps them ([`Sketch::source_now`]). `None` for any other source.
+pub fn source_points(st: &ModelState, source: &LinkSource) -> Option<solidcraft_sketch::SourcePoints> {
+    let (sketch, curve) = crate::projected_ids::followed_curve(source)?;
+    st.sketch(sketch)?.sketch.source_points(curve)
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
@@ -4478,10 +4462,8 @@ pub(crate) fn refresh_sketch_links_with(
                         && sk.link_spline_changes(&l.id, &geom)
                     {
                         sk.named_outside = named_outside.get_or_init(|| doc.named_outside(id)).clone();
-                        if !runs_as_drawn(doc, &l.source) {
-                            sk.doubt_link_direction(&l.id);
-                        }
                     }
+                    sk.source_now.0 = source_points(st, &l.source);
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
@@ -4542,6 +4524,8 @@ pub(crate) fn refresh_sketch_links_with(
                                     p.pos = m.point(p.pos);
                                 }
                             }
+                            let made = sk.link(&l.id).and_then(|l| l.made_from.as_ref()).map(|made| made.source.clone());
+                            sk.set_made_from(&l.id, made);
                         }
                         if let (Some(now), Some(link)) = (relative, sk.links.iter_mut().find(|link| link.id == l.id))
                             && let Some(placement) = link.placement.as_mut()
@@ -4550,7 +4534,7 @@ pub(crate) fn refresh_sketch_links_with(
                         }
                         if update.direction_guessed {
                             warn.push(format!(
-                                "projected {}: the curve was reversed, mirrored or turned round since this sketch was last edited, and the design \
+                                "projected {}: the curve was reversed, mirrored, turned round or replaced since this sketch was last edited, and the design \
                                  doesn't say which; it is taken as reversed, so what is on its ends stayed in place: check it",
                                 l.source.describe_with(&|id| doc.feature_label(id))
                             ));

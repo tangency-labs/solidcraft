@@ -1194,6 +1194,8 @@ pub(super) struct NewLink {
     pub edge_name: Option<String>,
     /// The transform from the source's frame into the sketch's it was read with.
     pub seen: solidcraft_doc::Mat,
+    /// The points of the sketch spline it is a copy of ([`solidcraft_sketch::MadeFrom`]).
+    pub source_points: Option<solidcraft_sketch::SourcePoints>,
 }
 
 /// Resolve a reference to an exact placement of another component for sketch `id`, against
@@ -1236,7 +1238,8 @@ fn resolve_new_placed_fit(
         _ => None,
     };
     let edge_name = solidcraft_doc::project::resolved_edge_name(&raw, &r);
-    Ok(NewLink { resolved: r, face_name, edge_name, seen: relative })
+    let source_points = solidcraft_doc::project::source_points(&raw, &r.source);
+    Ok(NewLink { resolved: r, face_name, edge_name, seen: relative, source_points })
 }
 
 /// The source edges each of `links` (of sketch `id`) is made of now, with the geometry each
@@ -1356,6 +1359,7 @@ fn add_link_unless_present(
                 return Ok(Added::Present(sk.links_showing(&old.resolved.geom, kind)));
             }
         }
+        sk.source_now.0 = new.source_points;
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
         sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
         sk.set_link_wire_curves(&link, &r.exact)?;
@@ -1428,6 +1432,7 @@ fn add_link_unless_present(
     };
     let cut_at_edge = r.cut_at_edge;
     let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
+    sk.source_now.0 = solidcraft_doc::project::source_points(&st, &r.source);
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).

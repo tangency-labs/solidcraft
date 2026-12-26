@@ -30,7 +30,7 @@ mod loops;
 #[path = "link_rebuild.rs"]
 mod rebuild;
 
-pub use direction::SourceRuns;
+pub use direction::{MadeFrom, SourceNow, SourcePoints};
 pub use kept::NameNow;
 
 /// Most entities a single link may produce.
@@ -524,10 +524,10 @@ pub struct Link {
     /// meant (#37144). None: the edge is taken by its number alone, as in an older design.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_planes: Option<String>,
-    /// For a copy of a spline of another sketch: which way that spline runs, where it may not be the
-    /// way the copy does. None: the copy runs as its source does.
+    /// For a copy of a spline of another sketch: the points of the spline it was made from, which tell
+    /// whether that was reversed since. Read it with [`Sketch::made_from`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_runs: Option<SourceRuns>,
+    pub made_from: Option<MadeFrom>,
 }
 
 /// Most members one link may leave out.
@@ -596,7 +596,7 @@ impl Link {
             omit_edges: Vec::new(),
             scan_fit: false,
             read_planes: None,
-            source_runs: None,
+            made_from: None,
         }
     }
 }
@@ -1590,9 +1590,7 @@ pub struct LinkUpdate {
     pub rebuilt: bool,
     /// Constraints on geometry the rebuild took away (their ids); they were removed.
     pub dropped: Vec<String>,
-    /// Curves of the link that run the other way now (their ids).
-    pub turned: Vec<String>,
-    /// They were taken to run the other way, and another answer was as good: a source that was
+    /// The source was taken to run the other way now, and another answer was as good: one that was
     /// mirrored or turned half round reads the same as one that was reversed.
     pub direction_guessed: bool,
 }
@@ -1890,6 +1888,7 @@ impl Sketch {
         let id = self.fresh("j")?;
         self.links.push(Link::new(id.clone(), kind, source));
         self.build_link(&id, &lay)?;
+        self.keep_source_now(&id);
         Ok(id)
     }
 
@@ -2641,13 +2640,15 @@ impl Sketch {
         // A closed group's replacement outline and captured frame are one edit, including
         // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
         let saved = self.is_closed_group_text_link(id).then(|| self.clone());
+        let direction_guessed = self.face_source(id, geom, picked);
         let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
         self.named_outside.0.clear();
-        let result = result.and_then(|updated| {
-            // The copy is its source as it is now.
-            if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
-                link.source_runs = None;
-            }
+        if result.is_ok() {
+            self.keep_source_now(id);
+        }
+        self.source_now.0 = None;
+        let result = result.and_then(|mut updated| {
+            updated.0.direction_guessed = direction_guessed;
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
                 return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
             }
@@ -2789,16 +2790,8 @@ impl Sketch {
             None => false,
         };
         // Pieces that exact face names pair with others than the ones in the same place are not
-        // the same entities read again: they are taken to their faces' curves by the rebuild. A
-        // spline picked in place of the old one (Repair Link) that runs the other way has its start
-        // where the old one ended: the rebuild pairs what joined the ends by their places.
-        let reversed_pick = || {
-            let (true, [ci], [_]) = (picked && one_for_one, curves.as_slice(), lay.curves.as_slice()) else { return false };
-            let of_sketch = self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
-            let ways = self.curve_link_geom(*ci).zip(direction::spline_of(&lay, 0)).filter(|_| of_sketch);
-            ways.and_then(|(old, new)| direction::turned(&old, &new, direction::ReadFrom::PickedCurve)).is_some_and(|t| t.other_way)
-        };
-        let same = same && !(by_face && one_for_one) && !reversed_pick();
+        // the same entities read again: they are taken to their faces' curves by the rebuild.
+        let same = same && !(by_face && one_for_one);
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {
             l.lost = false;
         }
@@ -3227,18 +3220,18 @@ impl Sketch {
             && matches!(cur, Some([LCurve::Spline(..)]))
             && matches!(lay.curves.as_slice(), [LCurve::Spline(..)])
             && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
-        let followed = match self.link(id).and_then(|l| l.source_runs) {
-            _ if picked => rebuild::PairedBy::PickedCurve,
-            Some(_) => rebuild::PairedBy::UnsureCurve,
-            None => rebuild::PairedBy::SketchCurve,
-        };
+        // Its curve runs as the reading does by now ([`Sketch::face_source`]), but for a picked one of
+        // which nothing told.
+        let held = curves.first().and_then(|ci| self.curve_link_geom(*ci)).filter(|_| one_spline && picked);
+        let told = held.zip(direction::spline_of(&lay, 0)).is_none_or(|(old, new)| direction::turned(&old, &new, true).is_some());
+        let inner = if one_spline && !picked { cur.and_then(|cur| self.inner_points(id, cur, &lay)) } else { None };
+        let followed = rebuild::PairedBy::SketchCurve { told, inner: inner.as_deref() };
         let (identities, by) = if one_spline && !self.new_ids_named(id, &lay, &points, &curves, cur, followed, depths.as_ref()) {
             (rebuild::ONE_CURVE, followed)
         } else {
             (identities, by)
         };
-        let rebuild::Rebuilt { turned, direction_guessed } =
-            self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, by, depths.as_ref())?;
+        self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, by, depths.as_ref())?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
         let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();
@@ -3257,7 +3250,7 @@ impl Sketch {
             }
         }
         self.release_cut_pieces();
-        Ok((LinkUpdate { rebuilt: true, dropped, turned, direction_guessed }, in_order()))
+        Ok((LinkUpdate { rebuilt: true, dropped, direction_guessed: false }, in_order()))
     }
 
     /// Where this sketch's points were in `stored`, the same sketch before its links were
@@ -3455,15 +3448,10 @@ impl Sketch {
         }
     }
 
-    /// Freeze a link (its geometry stays as it is and its source is not read) or resume it. A copy of
-    /// a source that was reversed meanwhile turns when it is resumed, in place.
+    /// Freeze a link (its geometry stays as it is and its source is not read) or resume it.
     pub fn set_link_frozen(&mut self, id: &str, frozen: bool) -> Result<()> {
         let link = self.links.iter_mut().find(|l| l.id == id).ok_or_else(|| SketchError::Unknown(id.into()))?;
         link.frozen = frozen;
-        if !frozen && link.source_runs == Some(SourceRuns::OtherWay) {
-            link.source_runs = None;
-            self.follow_reversed_source(id);
-        }
         Ok(())
     }
 

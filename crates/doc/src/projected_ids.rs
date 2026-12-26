@@ -1,7 +1,7 @@
 //! Ids that a design has from builds that made a refined projection anew (#40082).
 //!
 //! A spline projected from another sketch is one curve, whatever number of points its source has.
-//! Builds up to 0.73.0 made it anew when that number changed, with a new id (`s2` where the saved
+//! Builds up to 0.74.0 made it anew when that number changed, with a new id (`s2` where the saved
 //! sketch has `s1`), each time the design was evaluated. A feature made after that names the new
 //! id, and so do the names of the faces it made (`F3:side:s2`), so the projection must have it for
 //! the design to build. The saved sketch doesn't say so. When such a projection is updated,
@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use solidcraft_sketch::{CurveKind, LinkSource, NamedOutside, Sketch, SourceRuns};
+use solidcraft_sketch::{CurveKind, Link, LinkSource, NamedOutside, Sketch, SourcePoints};
 
 use crate::{Document, Expr, Feature, FeatureKind};
 
@@ -89,13 +89,90 @@ fn out_of_step(doc: &Document, sketch: &Sketch) -> bool {
     sketch.links.iter().any(|l| link_out_of_step(doc, sketch, l))
 }
 
-/// Whether evaluating `sketch` has to tell by the shape which way the source of one of its
-/// projections runs: one that is out of step and marked so ([`SourceRuns::Unknown`]).
-pub(crate) fn direction_unknown(doc: &Document, sketch: &Sketch) -> bool {
-    sketch.links.iter().any(|l| !l.frozen && l.source_runs == Some(SourceRuns::Unknown) && link_out_of_step(doc, sketch, l))
+/// The curve of another sketch that `source` follows, by its sketch and id.
+pub(crate) fn followed_curve(source: &LinkSource) -> Option<(u64, &str)> {
+    match source {
+        LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. } => Some((*sketch, curve.as_str())),
+        LinkSource::FaceOffset { from, .. } => followed_curve(from),
+        _ => None,
+    }
 }
 
-fn link_out_of_step(doc: &Document, sketch: &Sketch, l: &solidcraft_sketch::Link) -> bool {
+/// What tells which way the sources of the projections of `sketch` run, for the fingerprint of its
+/// evaluation: a link's record where that isn't what the stored sketches say anyway, and nothing for
+/// one that is out of step without a record, which the shape tells.
+pub(crate) fn told_by<'a>(doc: &Document, sketch: &'a Sketch) -> Vec<(&'a str, Option<String>)> {
+    let telling = |l: &'a Link| match &l.made_from {
+        Some(made) => {
+            let stored = stored_source(doc, &l.source).map(|(points, _)| points);
+            (stored.as_ref() != Some(&made.source) || sketch.made_from(&l.id).is_none()).then(|| Some(format!("{made:?}")))
+        }
+        None => link_out_of_step(doc, sketch, l).then_some(None),
+    };
+    sketch.links.iter().filter_map(|l| Some((l.id.as_str(), telling(l)?))).collect()
+}
+
+/// The points that evaluating `doc` gives the curve which `source` follows while nothing changes, and
+/// the curve's own shape. `None` where the stored sketches don't tell: for an offset, and for a copy
+/// that is itself out of step with its source, unless it is frozen.
+fn stored_source(doc: &Document, source: &LinkSource) -> Option<(SourcePoints, Shape)> {
+    let mut source = source;
+    for _ in 0..=doc.features.len() {
+        let (from, curve) = followed_curve(source)?;
+        let sketch = doc.sketch(from).ok()?;
+        if let Some(ci) = sketch.curve_index(curve) {
+            let c = sketch.curves.get(ci)?;
+            let known = match &c.link {
+                Some(link) => sketch.link(link)?.frozen || sketch.made_from(link).is_some(),
+                None => sketch.offsets.is_empty() && sketch.freeform_offsets.is_empty() && sketch.freeform_chain_offsets.is_empty(),
+            };
+            return known.then_some((sketch.source_points(curve)?, shape(&c.kind)?));
+        }
+        // A 3D curve is made anew from its source each time.
+        let link = sketch.link(sketch.wires.get(sketch.wire_index(curve)?)?.link.as_ref()?)?;
+        if link.frozen {
+            return None;
+        }
+        source = &link.source;
+    }
+    None
+}
+
+/// Say of each copy of a spline of another sketch in `doc` that doesn't, or no longer, keep what it was
+/// made from ([`solidcraft_sketch::MadeFrom`]): the points its source has now, where it has as many.
+/// Releases up to 0.74.0 stored it, and read such a copy start to start whatever happened to its
+/// source, so that is what the design showed. Where the numbers differ nothing tells, and the sketch
+/// goes by the shape. The sketches are taken in order: a copy of a copy goes by that one.
+pub(crate) fn note_sources(doc: &mut Document) {
+    let sketches = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id);
+    let ids: Vec<u64> = sketches.chain(doc.annotations.planes.iter().map(|plane| plane.id)).collect();
+    for id in ids {
+        let Ok(sketch) = doc.sketch(id) else { continue };
+        let source = |l: &Link| {
+            if !matches!(l.source, LinkSource::SketchCurve { .. }) || sketch.made_from(&l.id).is_some() {
+                return None;
+            }
+            let curves = sketch.link_curves(&l.id);
+            let [ci] = curves.as_slice() else { return None };
+            let held = shape(&sketch.curves.get(*ci)?.kind)?;
+            let (points, (n, control, periodic)) = stored_source(doc, &l.source)?;
+            // In a plane at an angle a spline through points is read as the control points of the
+            // same cubic, two more, and one more again where it is closed smoothly.
+            let tilted = (!control).then_some((n + 2 + usize::from(periodic), true, false));
+            (held == (n, control, periodic) || Some(held) == tilted).then(|| (l.id.clone(), points))
+        };
+        let found: Vec<(String, SourcePoints)> = sketch.links.iter().filter_map(source).collect();
+        if found.is_empty() {
+            continue;
+        }
+        let Ok(sketch) = doc.sketch_mut(id) else { continue };
+        for (link, points) in found {
+            sketch.set_made_from(&link, Some(points));
+        }
+    }
+}
+
+fn link_out_of_step(doc: &Document, sketch: &Sketch, l: &Link) -> bool {
     let LinkSource::SketchCurve { sketch: from, curve } = &l.source else { return false };
     let held: Vec<Shape> = sketch.link_curves(&l.id).into_iter().filter_map(|i| shape(&sketch.curves.get(i)?.kind)).collect();
     !held.is_empty() && {
@@ -324,7 +401,7 @@ mod tests {
 
     /// A loft's side is named by the curve of one section, so only that section's sketch is asked
     /// for it, whatever the others have. Sketch 2 is a projection stored as `s1`, which releases up
-    /// to 0.73.0 made anew as `s2`; sketch 4 has a spline `s2` of its own. The side `F5:side:s2` is
+    /// to 0.74.0 made anew as `s2`; sketch 4 has a spline `s2` of its own. The side `F5:side:s2` is
     /// of the loft's first section and `F5:side:s1.s2` of its second.
     #[test]
     fn a_lofts_side_is_of_the_section_that_names_it() {
