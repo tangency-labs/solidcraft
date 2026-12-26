@@ -637,7 +637,7 @@ fn read_entry_file(bytes: &[u8], kind: Kind, library_id: &str) -> Result<EntryFi
     struct Shape {
         card: Option<serde::de::IgnoredAny>,
     }
-    if serde_json::from_slice::<Shape>(bytes).is_ok_and(|shape| shape.card.is_some()) {
+    if serde_json::from_slice::<Shape>(without_byte_order_mark(bytes)).is_ok_and(|shape| shape.card.is_some()) {
         return if kind == Kind::Material { decode(bytes).map(EntryFile::Card) } else { Err(Reason::WrongKind) };
     }
     read_entry(bytes, kind, library_id).map(EntryFile::Entry)

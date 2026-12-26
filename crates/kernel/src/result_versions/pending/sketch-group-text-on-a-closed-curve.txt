@@ -1,1 +1,0 @@
-sketch: text on a circle or another closed curve in a turned sketch group turns with the group, where it stayed at the top of the curve (#36957)
