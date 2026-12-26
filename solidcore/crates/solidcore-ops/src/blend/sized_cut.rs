@@ -360,6 +360,34 @@ mod tests {
         );
     }
 
+    /// Chamfers that meet at a corner are not cut one after the other: where the executives' lie
+    /// elsewhere the chamfer is refused, and the body left alone. Each of two edges that meet
+    /// nowhere is cut at its size.
+    #[test]
+    fn chamfers_that_meet_and_come_out_at_another_size_are_refused() {
+        let (part, edge) = shaft();
+        let pick = |at: [f64; 3]| crate::pick::edges(&part, &[at], 1e-6).unwrap().unwrap()[0];
+        let (across, far) = (pick([0.0, 0.0, 0.0]), pick([-1.953_047_618_5, 0.0, 2.5]));
+        let (meeting, clear) = ([edge, across], [edge, far]);
+        let asked = |edges| Asked {
+            body: &part,
+            order: None,
+            edges,
+            along: Along::Facing([0.0, 1.0, 0.0]),
+            size: side_size(0.359, ChamferSecond::Distance(0.4)),
+            contract: Contract::Closed,
+        };
+        let before = part.edits_now();
+        assert_eq!(
+            at_the_size_asked(asked(&meeting), |_, _| Ok(())),
+            Err(Error::Unsupported(super::NOT_TOGETHER))
+        );
+        assert_eq!(part.edits_now(), before, "left alone");
+        let volume = part.volume(1e-9).unwrap();
+        assert_eq!(at_the_size_asked(asked(&clear), |_, _| Ok(())), Ok(()));
+        assert!(part.volume(1e-9).unwrap() < volume - 0.5);
+    }
+
     /// An angle outside 0 to 180 degrees is refused before anything is cut. 8.281822894658362
     /// radians meets the round face where 1.9986375874787754, which fits, does.
     #[test]

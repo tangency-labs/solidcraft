@@ -43,6 +43,56 @@ fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
     }
 }
 
+/// #41202: both edges of a flat in one chamfer, which came out up to ten times too large with no
+/// message. Each is the chamfer of one edge
+/// ([`a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked`]), and the two are clear of
+/// each other. The first distance is on the flat, or on the shaft with the edges picked the other way
+/// round.
+#[test]
+fn both_edges_of_a_flat_in_one_chamfer_are_built_at_the_size_asked() {
+    for (r, c, first, second) in [(2.97f64, 1.83f64, 0.41f64, 1.77f64), (9.35, 3.28, 0.639, 7.601), (15.09, -3.18, 0.629, 9.404)] {
+        let x = (r * r - c * c).sqrt();
+        let one = |flat: f64, round: f64| {
+            let between = (c / r).det_acos() - (round / (2.0 * r)).det_asin();
+            flat * round * between.det_sin() / 2.0 + sliver(r, round)
+        };
+        for (sides, want) in [([x, -x], one(first, second)), ([-x, x], one(second, first))] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
+            run(&mut s, "solid.box", json!({"corner": [-25, 0, -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+            let before = volume(&mut s);
+            let edges = sides.map(|x| [x, 0.0, 5.0]);
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": first, "distance2": second}));
+            let cut = before - volume(&mut s);
+            assert!((cut - 20.0 * want).abs() < 1e-4, "{r}, {c}, {sides:?}: {cut} against {}", 20.0 * want);
+        }
+    }
+}
+
+/// #41202: the four edges of two flats across a shaft from each other, in one chamfer.
+#[test]
+fn the_edges_of_two_flats_in_one_chamfer_are_built_at_the_size_asked() {
+    let (r, first, second) = (4.85f64, 0.19f64, 1.661f64);
+    let flats = [3.95f64, -1.2f64];
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, flats[0], -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, flats[1] - 25.0, -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+    let before = volume(&mut s);
+    let x = flats.map(|y| (r * r - y * y).sqrt());
+    let edges = [[x[0], flats[0], 5.0], [-x[0], flats[0], 5.0], [-x[1], flats[1], 5.0], [x[1], flats[1], 5.0]];
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": first, "distance2": second}));
+    let cut = before - volume(&mut s);
+    let want: f64 = flats
+        .iter()
+        .map(|y| {
+            let between = (-y.abs() / r).det_acos() - (second / (2.0 * r)).det_asin();
+            20.0 * (first * second * between.det_sin() / 2.0 + sliver(r, second))
+        })
+        .sum();
+    assert!((cut - want).abs() < 1e-4, "{cut} against {want}");
+}
+
 /// A step after such a chamfer finds it again when the part is built anew: a round of 0.2 on the
 /// chamfer's edge on the flat, with the shaft made longer and the chamfer wider after it. The round
 /// takes off, over the whole length, what lies between its arc and the corner of the two flats.
