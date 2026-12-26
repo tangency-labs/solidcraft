@@ -438,6 +438,9 @@ struct Undoable {
     /// Which call ([`backend::ChatBackend::tool_call`]).
     call: u64,
     checkpoint: u64,
+    /// One the call took just before, of the same design (Conjure's, around a batch): its way back
+    /// again once `checkpoint` is used up.
+    outer: Option<u64>,
     /// The list that holds the checkpoint (`Session::checkpoint_list`): each open design numbers
     /// its own, and one that takes another's place in a tab keeps them.
     list: u64,
@@ -447,6 +450,8 @@ struct Undoable {
     steps: usize,
     /// Something else changed the design since the checkpoint.
     changed_meanwhile: bool,
+    /// It asked to go back and was refused for that change.
+    refused: bool,
 }
 
 /// What going back to a checkpoint would change: the design and the Form being edited.
@@ -479,6 +484,7 @@ impl Undoable {
         self.changed_meanwhile |= self.is_in(session) && Seen::of(session) != self.seen;
         let expected = json!(self.seen.revision);
         if self.changed_meanwhile || params["params"].get("expected_revision").is_some_and(|own| *own != expected) {
+            self.refused = self.changed_meanwhile;
             return false;
         }
         params["params"]["expected_revision"] = expected;
@@ -513,6 +519,7 @@ pub(crate) fn refuses_going_back(chat: &mut AgentChat, session: &mut solidcraft_
     if req.params["params"]["forget"] != true {
         c.changed_meanwhile |= Seen::of(session) != c.seen;
         if c.changed_meanwhile {
+            c.refused = true;
             return Some(format!("{} the design was changed in the meantime", solidcraft_control::NOT_RUN));
         }
     }
@@ -520,15 +527,24 @@ pub(crate) fn refuses_going_back(chat: &mut AgentChat, session: &mut solidcraft_
 }
 
 /// `req` ran on `session` and answered `reply`: the first checkpoint a call takes is the one it
-/// can go back to. Only one it asked for, by the number it was given.
+/// can go back to. Only one it asked for, by the number it was given. One held right after it, before
+/// any step, is of the same design: the call goes back to that one, and has the first again after it.
 pub(crate) fn checkpoint_taken(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, req: &ControlRequest, reply: &Value) {
     if !gate::takes_checkpoint(&req.method, &req.params) || !is_own_turn(chat, req.chat_turn.as_ref()) {
         return;
     }
     let Some(call) = chat.backend.as_ref().and_then(|b| b.tool_call()) else { return };
     let Some(checkpoint) = reply["result"]["checkpoint"].as_u64().filter(|id| session.checkpoints().any(|held| held == *id)) else { return };
-    let Some(turn) = chat.turn.as_mut().filter(|turn| turn.call.as_ref().is_none_or(|c| c.call != call)) else { return };
-    let new = Undoable { call, checkpoint, list: session.checkpoint_list(), seen: Seen::of(session), steps: 0, changed_meanwhile: false };
+    let (list, seen) = (session.checkpoint_list(), Seen::of(session));
+    let Some(turn) = chat.turn.as_mut() else { return };
+    if let Some(c) = turn.call.as_mut().filter(|c| c.call == call) {
+        let same_design = c.list == list && c.steps == 0 && !c.changed_meanwhile && c.seen == seen;
+        if same_design && c.outer.is_none() && reply["result"]["held"] == true {
+            c.outer = Some(std::mem::replace(&mut c.checkpoint, checkpoint));
+        }
+        return;
+    }
+    let new = Undoable { call, checkpoint, outer: None, list, seen, steps: 0, changed_meanwhile: false, refused: false };
     if let Some(earlier) = turn.call.replace(new) {
         chat.leave_behind(earlier);
     }
@@ -554,15 +570,26 @@ fn after_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, be
     let Some(c) = turn.call.as_mut().filter(|c| c.is_in(session)) else { return };
     let now = Seen::of(session);
     if !session.checkpoints().any(|id| id == c.checkpoint) {
-        // Gone back to, not forgotten: the design changed with it.
-        let undone = c.steps;
-        let told = (chat.stopped || chat.steering) && undone > 0 && c.seen != now;
-        turn.call = None;
-        if told {
-            let text = if undone == 1 {
+        // Gone back to, not forgotten: the design changed with it. Forgotten after a refusal, the
+        // steps stay, which nothing would say later.
+        let (steps, back, kept) = (c.steps, c.seen != now, c.seen == now && c.refused);
+        match c.outer.take().filter(|outer| session.checkpoints().any(|id| id == *outer)) {
+            Some(outer) => {
+                c.checkpoint = outer;
+                c.seen = now;
+                if back || kept {
+                    c.steps = 0;
+                }
+            }
+            None => turn.call = None,
+        }
+        if (chat.stopped || chat.steering) && steps > 0 && (back || kept) {
+            let text = if kept {
+                tr!("ui.agent_chat_stopped_kept_changed").to_string()
+            } else if steps == 1 {
                 tr!("ui.agent_chat_stopped_undone_one").to_string()
             } else {
-                tr!("ui.agent_chat_stopped_undone", n = &undone.to_string())
+                tr!("ui.agent_chat_stopped_undone", n = &steps.to_string())
             };
             chat.notice(text, false);
         }

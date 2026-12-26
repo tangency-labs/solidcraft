@@ -3371,14 +3371,46 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 /// Go back to checkpoint `id`, also when the client's cancel is what ends the call (#39579). The
 /// app is told to cancel whatever this client has running, on a connection of its own: coming
 /// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
-/// asked once more; and waiting for it no longer looks at the call's cancel flag.
+/// asked once more; and waiting for it no longer looks at the call's cancel flag. When it is refused
+/// (the user changed the design meanwhile), nothing goes back to it any more: it is not held on.
 fn restore(b: &mut dyn Backend, id: u64) -> Result<Value, String> {
     b.set_cancel_flag(None);
     let params = json!({"checkpoint": id});
-    match exec(b, "edit.restore_checkpoint", params.clone()) {
+    let back = match exec(b, "edit.restore_checkpoint", params.clone()) {
         Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
         back => back,
+    };
+    if back.as_ref().is_err_and(|e| !e.contains("no checkpoint")) {
+        forget_checkpoint(b, Some(id));
     }
+    back
+}
+
+/// Take the checkpoint a tool itself goes back to: a held one, so it takes no place of the 16
+/// checkpoints the caller can keep, pushes out none of any kind, and is pushed out by none of those
+/// taken while the tool runs (#40374). `edit.checkpoint`'s reply. `steps`: those that run before it
+/// goes back, where they are known.
+fn own_checkpoint(b: &mut dyn Backend, steps: &[Value]) -> Result<Value, String> {
+    let mut taken = exec(b, "edit.checkpoint", json!({"internal": true, "held": true}));
+    // An older app that checks parameters strictly refuses a key it does not know and took none: it
+    // is asked for an internal one, then for an ordinary one.
+    for params in [json!({"internal": true}), json!({})] {
+        if taken.as_ref().is_err_and(|e| e.contains("`held`") || e.contains("`internal`")) {
+            taken = exec(b, "edit.checkpoint", params);
+        }
+    }
+    let taken = taken?;
+    // An older app keeps it among the internal ones, 16 of them: with enough steps that take one to
+    // push it out, or the one Conjure took before it, an ordinary one, as such a batch always took.
+    let internal = |step: &&Value| {
+        let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(solidcraft_engine::find_command).map(|spec| spec.id);
+        id == Some("edit.checkpoint") && step["params"]["internal"] == json!(true)
+    };
+    if taken["held"] != json!(true) && steps.iter().filter(internal).count() >= 15 {
+        forget_checkpoint(b, taken["checkpoint"].as_u64());
+        return exec(b, "edit.checkpoint", json!({}));
+    }
+    Ok(taken)
 }
 
 /// How a failed batch goes back to where it started.
@@ -3392,8 +3424,9 @@ pub(crate) enum Undo {
 }
 
 impl Undo {
-    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
-        match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+    /// `steps`: those of the batch, where they are known before it runs.
+    pub(crate) fn begin(b: &mut dyn Backend, steps: &[Value]) -> Undo {
+        match own_checkpoint(b, steps).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => Undo::Checkpoint(id),
             None => undo_depth(b).map_or(Undo::None, Undo::Depth),
         }
@@ -3988,7 +4021,7 @@ fn batch_run(
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
     let dry_checkpoint = if dry_run {
-        match exec(b, "edit.checkpoint", json!({})) {
+        match own_checkpoint(b, steps) {
             Ok(v) => match v["checkpoint"].as_u64() {
                 Some(id) => Some(id),
                 None => {
@@ -4122,7 +4155,7 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
-    let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
+    let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b, steps) } else { Undo::None };
     // Every feature's error before the first step, to name the features the batch leaves failing.
     // (An app that runs the whole batch names them itself.) Not when a step opens, starts or
     // switches to another design: feature ids say nothing across designs.
@@ -4688,13 +4721,12 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
     if let Err(e) = known_parameters(b, &changes) {
         return text_result(&Value::String(e), true, opts);
     }
-    let Some(id) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) else {
+    let Some(id) = own_checkpoint(b, &[]).ok().and_then(|v| v["checkpoint"].as_u64()) else {
         let e = "check_parameters: this app has no edit.checkpoint to put the design back with; use set_parameter and measure, and set the values back yourself";
         return text_result(&json!(e), true, opts);
     };
     let outcome = try_parameters(b, &changes, &reports, &narrow);
-    let restore = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id}));
-    match (outcome, restore) {
+    match (outcome, restore(b, id)) {
         (Ok(mut reply), Ok(_)) => {
             reply["restored"] = json!(true);
             text_result(&reply, false, opts)
