@@ -1732,8 +1732,13 @@ fn convert_to_sheet(
         );
     }
     // Under a rule with the body's own thickness and bends, the sheet is the body: where neither
-    // the corners cut above nor those cut on a diagonal tell of another volume, say so.
+    // the corners cut above nor those cut on a diagonal tell of another volume, say so. A corner the
+    // body has sharp is rounded by its bend, another volume by itself.
+    let sharp = |(j, joint): (usize, &solidcraft_feature_sheet_metal::Joint)| {
+        matches!(joint.kind, solidcraft_feature_sheet_metal::JointKind::Bend(_)) && !conversion.modelled_radii.iter().any(|(m, _)| *m == j)
+    };
     if keep_body.is_none()
+        && !conversion.sheet.joints.iter().enumerate().any(sharp)
         && !conversion.diagonals
         && conversion.cut_corners.is_empty()
         && own_rule

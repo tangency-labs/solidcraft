@@ -580,7 +580,8 @@ the rule's bend radius, whatever the body's, and the feature's warning says wher
 A flange set back from the end of its edge keeps its ends where the body has them, and its corner
 stays open. Where such flanges meet all the same, their bends overlapping in the flat or their
 walls touching, no sheet has the body's shape: Recognize refuses the body, or closes the corner and
-warns. Under a rule with the body's own thickness and bend radius, a warning says how much volume
+warns. Where the body has all its bends rounded, and under a rule with its own thickness and bend
+radius, a warning says how much volume
 the sheet has more or less than the body; where corners of an opening are cut on the diagonal, it
 gives the volume of those cuts alone.
 To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
