@@ -3983,8 +3983,9 @@ fn apply_feature_body_renames(
             let derived = format!("{old} (");
             let any = s.doc.features.iter().any(|f| {
                 unbuilt.contains(&f.id)
-                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
-                    && f.body_names.iter().any(|n| n.starts_with(&derived))
+                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. }
+                        if bodies.iter().any(|b| b.0 == *old) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == *old))
+                    && f.body_names.iter().chain(f.inactive_pattern_pieces.iter().flat_map(|p| p.names())).any(|n| n.starts_with(&derived))
             });
             any.then(|| (old.clone(), target.clone(), derived))
         })
@@ -4119,16 +4120,20 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
+    let mut remapped_inactive: Vec<u64> = Vec::new();
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
+        let mut piece_renames: BTreeMap<String, String> = BTreeMap::new();
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
         if !follows.is_empty() && unbuilt.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. }) {
             // The renames of one call are simultaneous (A -> B with B -> C): each copy follows its
             // own source once, from the name it had before, so a copy of A ends as B's, not C's.
             let before = f.body_names.clone();
+            let before_pieces: Vec<String> = f.inactive_pattern_pieces.as_ref().map(|p| p.names().to_vec()).unwrap_or_default();
             for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
                 if !*named_elsewhere
-                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
+                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. }
+                        if bodies.iter().any(|b| b.0 == *old) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == *old))
                 {
                     let renamed: Vec<(usize, String)> = before
                         .iter()
@@ -4142,11 +4147,26 @@ fn apply_feature_body_renames(
                             }
                         }
                     }
+                    let piece_derived: Vec<(usize, String)> = before_pieces
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
+                        .collect();
+                    if piece_derived.iter().all(|(i, new)| before_pieces.get(*i) == Some(new) || !taken.contains(new)) {
+                        for (i, new) in piece_derived {
+                            if let Some(orig) = before_pieces.get(i)
+                                && orig != &new
+                            {
+                                piece_renames.insert(orig.clone(), new);
+                            }
+                        }
+                    }
                 }
             }
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
+                    piece_renames.entry(orig.clone()).or_insert_with(|| final_name.clone());
                 }
             }
         }
@@ -4161,6 +4181,9 @@ fn apply_feature_body_renames(
         }
         if first_ref.values().all(|from| *from <= i) {
             remap_feature_bodies(f, cmd, renames, has_chain)?;
+            for (o, t) in renames {
+                piece_renames.entry(o.clone()).or_insert_with(|| t.clone());
+            }
         } else {
             let own: BTreeMap<String, String> = renames
                 .iter()
@@ -4169,7 +4192,16 @@ fn apply_feature_body_renames(
                 .collect();
             if !own.is_empty() {
                 remap_feature_bodies(f, cmd, &own, has_chain)?;
+                for (o, t) in &own {
+                    piece_renames.entry(o.clone()).or_insert_with(|| t.clone());
+                }
             }
+        }
+        if !piece_renames.is_empty()
+            && let Some(pieces) = f.inactive_pattern_pieces.as_mut()
+            && std::sync::Arc::make_mut(pieces).remap_bodies(&piece_renames)
+        {
+            remapped_inactive.push(f.id);
         }
     }
     d.rename_body_keys_batch(pairs);
@@ -4181,6 +4213,9 @@ fn apply_feature_body_renames(
     logged.extend(pairs.iter().cloned());
     logged.extend(renamed_copies);
     d.note_body_renames(logged);
+    for id in remapped_inactive {
+        s.forget_noted_pattern(id);
+    }
     Ok(())
 }
 

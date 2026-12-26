@@ -1665,6 +1665,37 @@ fn names_by_place(s: &Session, f: &Feature) -> bool {
     }
 }
 
+/// A body Pattern's copy names move with the bodies they copy (#12114). Both
+/// timeline edits take explicit names in the order the copies are made.
+fn edit_pattern_names(s: &mut Session, old: &Feature, edited: &mut Feature, names_given: bool) {
+    let FeatureKind::Pattern { bodies, .. } = &old.kind else { return };
+    if names_given || !solidcraft_doc::names_follow_copies(edited) {
+        // A skipped build would otherwise save the old pieces again from the session.
+        edited.inactive_pattern_pieces = None;
+        s.forget_noted_pattern(old.id);
+    }
+    if names_given {
+        edited.pattern_names_in_order = edited.pins_every_body_name();
+        edited.pattern_names_by_place = false;
+        return;
+    }
+    edited.pattern_names_by_place = names_by_place(s, old);
+    // A pattern made in memory may not have stored its copies' names yet. Take
+    // them from the last build before moving them with their sources.
+    if old.pins_every_body_name()
+        && !old.pattern_names_in_order
+        && let Some(r) = s.model.result(old.id).filter(|r| r.error.is_none() && !r.skipped)
+    {
+        let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == old.id).map(|b| b.name.clone()).collect();
+        let left_out = r.state.pattern_left_out(old.id);
+        let pinned = old.pattern_pins(&made, left_out, r.state.pattern_body_layout(old.id)).map_or(made, |(names, _)| names);
+        if !pinned.is_empty() && pinned.len() != edited.body_names.len() {
+            edited.body_names = pinned;
+        }
+    }
+    edited.keep_pattern_names_with_sources(bodies);
+}
+
 /// The sheet metal changes a later feature drops, as (feature that made the change, feature that
 /// drops it) over the results in history order: a sheet's mark (`SurfaceSheet::altered_by`) turns
 /// on at the feature that made the change and off at the one that rebuilds the body from its sheet.
@@ -2680,6 +2711,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = hole_position_expressions(set, &f.kind);
     let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
+    // A Pattern constructor takes body_name as the first of body_names. Check and
+    // store either spelling through the same list when editing the definition.
+    if matches!(f.kind, FeatureKind::Pattern { .. })
+        && let Some(fields) = set.as_object_mut()
+        && let Some(name) = fields.remove("body_name")
+    {
+        let names = fields.entry("body_names").or_insert_with(|| Value::Array(Vec::new()));
+        names.as_array_mut().ok_or_else(|| bad(cmd, "body_names must be a list"))?.insert(0, name);
+    }
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
     let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };
@@ -3166,35 +3206,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
-    // A body Pattern's copy names move with the bodies they copy (#12114). Names the edit gives
-    // are in the order the copies are made, as they always were: they are read that way, not
-    // moved by source, and stored source by source once the pattern has run. A pattern of several
-    // bodies whose names were not yet stored as its copies have them (a design made in memory,
-    // before a command stored them) takes its copies' names first, so each moves with its own.
-    if let FeatureKind::Pattern { bodies: old, .. } = &f.kind {
-        if set.get("body_names").is_some() {
-            nf.pattern_names_in_order = nf.pins_every_body_name();
-            nf.pattern_names_by_place = false;
-        } else {
-            nf.pattern_names_by_place = names_by_place(s, &f);
-            if f.pins_every_body_name() && !f.pattern_names_in_order {
-                let pinned: Vec<String> = s
-                    .model
-                    .result(id)
-                    .filter(|r| r.error.is_none() && !r.skipped)
-                    .map(|r| {
-                        let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
-                        let left_out = r.state.pattern_left_out(id);
-                        f.pattern_pins(&made, left_out, r.state.pattern_body_layout(id)).map_or(made, |(names, _)| names)
-                    })
-                    .unwrap_or_default();
-                if !pinned.is_empty() && pinned.len() != nf.body_names.len() {
-                    nf.body_names = pinned;
-                }
-            }
-            nf.keep_pattern_names_with_sources(old);
-        }
-    }
+    edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
         && nf.body_names.len() == old.len()
@@ -6770,30 +6782,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         std::collections::HashMap::new()
     };
-    let placed = names_by_place(s, &old);
-    let pattern_pinned: Vec<String> = if matches!(old.kind, FeatureKind::Pattern { .. })
-        && params.get("body_name").is_none()
-        && params.get("body_names").is_none()
-        && old.pins_every_body_name()
-        && !old.pattern_names_in_order
-    {
-        s.model
-            .result(id)
-            .filter(|r| r.error.is_none() && !r.skipped)
-            .map(|r| {
-                let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
-                let left_out = r.state.pattern_left_out(id);
-                old.pattern_pins(&made, left_out, r.state.pattern_body_layout(id)).map_or(made, |(names, _)| names)
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let names_given = params.get("body_name").is_some() || params.get("body_names").is_some();
     // An edit that leaves `keep_removed` out keeps the feature's own, while it still cuts.
     let keep_removed = if params.get("keep_removed").is_some_and(|v| !v.is_null()) { new.keep_removed } else { old.keep_removed && new_cuts };
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
         slot.suppressed = old.suppressed;
-        if params.get("body_name").is_some() || params.get("body_names").is_some() {
+        if names_given {
             if keep_removed {
                 // A cut that keeps what it removes names the kept bodies (#29393), in their own
                 // list: the pieces it splits a body into keep their names. An edit that leaves
@@ -6849,21 +6843,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         slot.require_sheet_faces = old.require_sheet_faces || (matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind);
         slot.kind = kind;
-        if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
-            if params.get("body_names").is_some() {
-                slot.pattern_names_in_order = slot.pins_every_body_name();
-                slot.pattern_names_by_place = false;
-            } else if params.get("body_name").is_none() {
-                slot.pattern_names_by_place = placed;
-                if !pattern_pinned.is_empty() && pattern_pinned.len() != slot.body_names.len() {
-                    slot.body_names = pattern_pinned;
-                }
-                slot.keep_pattern_names_with_sources(old_bodies);
-            }
-        }
+        edit_pattern_names(s, &old, slot, names_given);
         if let FeatureKind::Mirror { bodies: old_bodies, combine: false, .. } = &old.kind
-            && params.get("body_name").is_none()
-            && params.get("body_names").is_none()
+            && !names_given
             && slot.body_names.len() == old_bodies.len()
         {
             slot.keep_pattern_names_with_sources(old_bodies);
@@ -6951,7 +6933,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // The pieces of a joined Pattern keep their names, for the checks below. The names given with the
     // edit are kept as they are.
     s.note_pattern_pieces();
-    if params.get("body_name").is_none() && params.get("body_names").is_none() {
+    if !names_given {
         trial.take_noted_patterns(s);
         if trial.follow_pattern_names(id) {
             built_alone += trial.model.last_recomputed;

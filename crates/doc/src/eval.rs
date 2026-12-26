@@ -6575,6 +6575,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         section_face_order,
         pattern_names_in_order,
         pattern_names_by_place,
+        inactive_pattern_pieces: _,
         made_component,
         link_faces,
         link_threads,
@@ -6645,6 +6646,7 @@ fn import_json(f: &Feature, step: &Arc<str>, digest: u64, of_records: Option<u64
     import_fingerprint_tests::count_written();
     let mut g = f.clone();
     g.requested_body_names.clear();
+    g.inactive_pattern_pieces = None;
     if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
         *kept = None;
         *text = match of_records {
@@ -6661,13 +6663,14 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // Strip provenance for every kind, including imports and sketches, without changing
     // document serialization or the full Feature equality used by history and script replay.
     let definition;
-    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() {
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && f.inactive_pattern_pieces.is_none() {
         f
     } else {
         definition = {
             let mut feature = f.clone();
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
+            feature.inactive_pattern_pieces = None;
             feature
         };
         &definition

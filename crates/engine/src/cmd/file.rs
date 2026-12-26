@@ -4567,7 +4567,13 @@ impl Session {
         if let Some(marker) = self.sketch_restore_marker() {
             let marker = marker.filter(|m| *m < design.features.len());
             if design.marker != marker {
-                design.to_mut().marker = marker;
+                let saved = design.to_mut();
+                saved.marker = marker;
+                // Only the editing session needs the pieces hidden by this rollback.
+                let end = marker.unwrap_or(saved.features.len());
+                for f in saved.features.iter_mut().take(end).filter(|f| !f.suppressed) {
+                    f.inactive_pattern_pieces = None;
+                }
             }
         }
         design

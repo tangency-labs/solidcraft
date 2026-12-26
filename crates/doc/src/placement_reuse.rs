@@ -1524,6 +1524,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         closed_surface_models,
         pattern_names_in_order,
         pattern_names_by_place,
+        inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
         link_threads,

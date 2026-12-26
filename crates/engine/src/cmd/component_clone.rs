@@ -1472,6 +1472,13 @@ fn build_to(
         };
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
+        if f.suppressed && solidcraft_doc::names_follow_copies(&f) {
+            if let Some(pieces) = &mut f.inactive_pattern_pieces {
+                std::sync::Arc::make_mut(pieces).remap_bodies(&bodies);
+            }
+        } else {
+            f.inactive_pattern_pieces = None;
+        }
         // The copy's kept material takes the names the copied features after it use (#29393).
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
