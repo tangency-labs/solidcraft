@@ -2692,6 +2692,21 @@ pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<
         let uv = if d == 0 { [at, mid] } else { [mid, at] };
         eval.pole_within(uv, 0.0).is_ok_and(|flags| flags.get(1 - d).copied().unwrap_or(false))
     };
+    // The rounding the kernel's own exact test allows a pole row (`find_singularities`:
+    // `exact_tol = EFF_ZERO * (1 + size_along)`, `size_along` the surface's own extent): a side
+    // whose points are one point to no more than this is a pole already, and the body's check
+    // passes it. A side collapsed to less than that but not exactly is one the check still calls
+    // only approximately singular, so it is snapped here.
+    let exact = {
+        let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(-f64::MAX, -f64::MAX, -f64::MAX));
+        for h in rows.iter().flatten() {
+            let p = point(h);
+            lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let extent = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
+        EFF_ZERO * (1.0 + extent)
+    };
     let mut made = 0;
     for d in 0..2 {
         let n = if d == 0 { nu } else { nv };
@@ -2703,13 +2718,17 @@ pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<
             if !ends.get(d).and_then(|e| e.get(end)).copied().unwrap_or(false) {
                 continue;
             }
-            if is_pole(d, end) {
+            let side = line(&rows, d, i);
+            let (centroid, side_spread) = spread(&side);
+            // A side the kernel already takes as a pole is left alone where it is one point to
+            // the rounding its own exact test allows; one collapsed further than that but not
+            // exactly is snapped below, which is the "tightened to exactly singular" the check
+            // asks of it.
+            if is_pole(d, end) && side_spread <= exact {
                 continue;
             }
-            let side = line(&rows, d, i);
             // The farthest of the side's control points from `p`.
             let farthest = |p: Vec3| side.iter().map(|h| point(h).dist(p)).fold(0.0, f64::max);
-            let (centroid, _) = spread(&side);
             let at_vertex = vertices.iter().map(|&v| (v, farthest(v))).min_by(|a, b| a.1.total_cmp(&b.1));
             let (c, far) = match at_vertex {
                 Some((v, far)) if far <= tol => (v, far),

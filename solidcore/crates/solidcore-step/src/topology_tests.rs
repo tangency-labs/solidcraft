@@ -8193,6 +8193,27 @@ fn a_spline_side_that_closes_to_a_point_within_the_tolerance_is_made_an_exact_po
     }
 }
 
+/// A sliver face whose pole row is one point to the rounding the surface's own classifier allows,
+/// but not exactly, is snapped: the body's check measures a boundary against the surface's own
+/// extent (`find_singularities`: `exact_tol = EFF_ZERO * (1 + size_along)`), which on a small face
+/// read far from the origin is far tighter than that classifier's rounding. A row the classifier
+/// calls a pole can therefore still be one the check refuses as only approximately singular
+/// (ticket T-8269, face 486: a face 0.57 mm across, its row's points 4.5e-12 apart while the
+/// check's tolerance for it is 1.6e-12).
+#[test]
+fn a_sliver_faces_pole_row_one_to_coordinate_rounding_is_made_exact() {
+    let tol = 1e-3;
+    // A 2 x 2 net 0.57 mm across, read at z = -314 mm. The u = 1 side is one point to 4.5e-12.
+    let wide = vec![[87.0, 0.0, -314.0], [87.0, 0.0, -313.43]];
+    let pole_row = vec![[87.0, 0.0, -314.0], [87.0, 0.0, -314.0 + 4.5e-12]];
+    let near = BSurface::Spline { u_knots: vec![0.0, 0.0, 1.0, 1.0], v_knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![wide, pole_row] };
+    let (poled, sides) = poles_within(&near, tol, &[]).expect("a side one point to rounding, but not exactly");
+    assert_eq!(sides, 1);
+    let BSurface::Spline { points, .. } = &poled else { panic!("a spline") };
+    assert_eq!(points[1][0], points[1][1], "the side is one point exactly");
+    assert_eq!(points[0], vec![[87.0, 0.0, -314.0], [87.0, 0.0, -313.43]], "the other side stays");
+}
+
 /// A tetrahedron A B C D whose face A B D (on y = 0) is a degree 1 spline whose side at v = 1
 /// should be the vertex D, but whose control point over A lies 2e-4 mm off it, in a file of
 /// uncertainty 1e-3 mm. That side is made an exact pole when the face is read (noted), so the
