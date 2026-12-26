@@ -529,7 +529,7 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
         answer
     };
     let before = ContactReadings::choosing_as_before();
-    FIRST_DIPS.with(|d| d.take());
+    FIRST_DIPS.with(std::cell::RefCell::take);
     let kept = choosing(&before, false);
     if (!before.chose_apart() && before.other_choices().is_empty()) || stands(&kept.0) {
         return put_back(kept);
