@@ -98,6 +98,10 @@ pub enum ChainError {
     BadGap,
     /// The chain may end on its start, where a distance has no derivative.
     NoDirection,
+    /// Not one finite factor for each link; the index is the first bad or missing one.
+    BadFactor(usize),
+    /// The numbers are so large that rounding could decide a comparison.
+    TooCoarse,
     /// The numbers are too large for a finite result.
     NotFinite,
 }
@@ -120,6 +124,8 @@ impl std::fmt::Display for ChainError {
             Self::NoDirection => {
                 f.write_str("the chain ends on its start, where a distance has no derivative")
             }
+            Self::BadFactor(link) => write!(f, "link {link} has no finite factor"),
+            Self::TooCoarse => f.write_str("the chain's numbers are too large to compare"),
             Self::NotFinite => f.write_str("the chain's numbers are too large"),
         }
     }
@@ -214,6 +220,8 @@ pub enum Verdict {
 pub struct Chain {
     links: Vec<Link>,
     inputs: usize,
+    /// What each link multiplies its input by; none when every link takes it as it is.
+    factors: Vec<f64>,
 }
 
 /// A link's numbers on one part of the input box.
@@ -289,9 +297,16 @@ fn turned(v: Box3, axis: Box3, sin: Ivl, cos: Ivl) -> Box3 {
 }
 
 impl Step {
-    fn new(link: &Link, inputs: &[Ivl]) -> Self {
+    fn new(link: &Link, factor: f64, inputs: &[Ivl]) -> Self {
         // The chain's constructor checked every index; the whole line proves nothing.
-        let of = |input: usize| inputs.get(input).copied().unwrap_or(Ivl::whole());
+        let of = |input: usize| {
+            let input = inputs.get(input).copied().unwrap_or(Ivl::whole());
+            if factor == 1.0 {
+                input
+            } else {
+                input.mul_ulp(Ivl::from(factor))
+            }
+        };
         match *link {
             Link::Fixed(place) => Self::Fixed {
                 axes: [place.x, place.y, place.z].map(|v| box3::boxed(v.into())),
@@ -428,7 +443,30 @@ impl Chain {
                 }
             }
         }
-        Ok(Self { links, inputs })
+        Ok(Self {
+            links,
+            inputs,
+            factors: Vec::new(),
+        })
+    }
+
+    /// The same chain with each link taking its input times its factor, so that links which share
+    /// an input may use it at different scales. A [`Link::Fixed`] ignores its own.
+    ///
+    /// # Errors
+    /// [`ChainError::BadFactor`]: not one finite factor for each link.
+    pub fn with_factors(self, factors: Vec<f64>) -> Result<Self, ChainError> {
+        if let Some(link) = factors.iter().position(|f| !f.is_finite()) {
+            return Err(ChainError::BadFactor(link));
+        }
+        if factors.len() != self.links.len() {
+            return Err(ChainError::BadFactor(factors.len().min(self.links.len())));
+        }
+        Ok(Self { factors, ..self })
+    }
+
+    fn factor(&self, link: usize) -> f64 {
+        self.factors.get(link).copied().unwrap_or(1.0)
     }
 
     /// The chain's links.
@@ -448,7 +486,9 @@ impl Chain {
         let mut frame = Rigid3::IDENTITY;
         self.links
             .iter()
-            .map(|link| {
+            .enumerate()
+            .map(|(i, link)| {
+                let of = |input: usize| of(input) * self.factor(i);
                 let step = match *link {
                     Link::Fixed(place) => place,
                     Link::Shift { axis, input } => Rigid3 {
@@ -592,9 +632,10 @@ impl Chain {
         let mut steps: Vec<(Step, Box3)> = self
             .links
             .iter()
+            .enumerate()
             .rev()
-            .map(|link| {
-                let step = Step::new(link, inputs);
+            .map(|(i, link)| {
+                let step = Step::new(link, self.factor(i), inputs);
                 end = step.point(end);
                 (step, end)
             })
@@ -612,7 +653,8 @@ impl Chain {
             }
         };
         let mut by_input = vec![Ivl::from(0.0); self.inputs];
-        for (step, before) in steps {
+        for (i, (step, before)) in steps.into_iter().enumerate() {
+            let factor = self.factor(i);
             let effect = match step {
                 Step::Fixed { .. } => None,
                 Step::Shift { axis, input, .. } => Some((input, box3::dot(gradient, axis))),
@@ -627,6 +669,11 @@ impl Chain {
             if let Some((input, effect)) = effect
                 && let Some(sum) = by_input.get_mut(input)
             {
+                let effect = if factor == 1.0 {
+                    effect
+                } else {
+                    effect.mul_ulp(Ivl::from(factor))
+                };
                 *sum = sum.add_ulp(effect);
             }
             gradient = step.gradient(gradient);
@@ -963,6 +1010,33 @@ mod tests {
         let corner = chain(&[shift(X, 0), shift(Y, 0)], 1);
         let effects = corner.effects(Measure::Distance, &[7.0]).expect("effects");
         assert!((effects.by_input[0].mid() - std::f64::consts::SQRT_2).abs() < 1e-14);
+    }
+
+    /// Links that take one input at different scales stay one quantity: 2 a - a/2 along X is 1.5 a.
+    #[test]
+    fn a_link_may_scale_its_input() {
+        let two = || chain(&[shift(X, 0), shift(X, 0)], 1);
+        let scaled = two().with_factors(vec![2.0, -0.5]).expect("factors");
+        let along = Measure::Along(X);
+        let effects = scaled.effects(along, &[7.0]).expect("effects");
+        assert_holds(effects.value, 10.5, 1e-13);
+        assert_holds(effects.by_input[0], 1.5, 1e-13);
+        assert_eq!(
+            scaled.placements(&[7.0]).expect("placements")[1].shift.x,
+            10.5
+        );
+        let inputs = [Ivl::new(6.0, 8.0)];
+        let range = scaled
+            .range(along, &inputs, Search::default())
+            .expect("range");
+        assert_extreme(&range.lowest, 9.0, 1e-14);
+        assert_extreme(&range.highest, 12.0, 1e-14);
+        for (factors, link) in [(vec![1.0], 1), (vec![1.0, f64::NAN], 1), (vec![1.0; 3], 2)] {
+            assert_eq!(
+                two().with_factors(factors),
+                Err(ChainError::BadFactor(link))
+            );
+        }
     }
 
     /// 10 mm along X, a quarter turn about Y (X goes to -Z), 5 mm along the turned X, then a fixed

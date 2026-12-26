@@ -1,0 +1,18 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-tolerance"
+description = "SolidCraft tolerance analysis: tolerance stacks and studies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# limited_chain, linear_range, tolerance_stack and process_spread: chains of moves and turns, sums of
+# limited dimensions, stacks and their distributions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
+cad-values = { workspace = true }
+thiserror = { workspace = true }
