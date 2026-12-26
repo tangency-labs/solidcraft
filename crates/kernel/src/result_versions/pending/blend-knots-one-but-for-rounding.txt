@@ -1,1 +1,0 @@
-blend: only knots of an edge that coincide but for rounding are taken for one in a trim, so a chamfer round the rim of an ellipse-cut plate builds as in 0.71.0 (#39078)

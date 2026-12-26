@@ -1,1 +1,0 @@
-blend: a line within 0.0001 degrees of a plane that comes through it inside the face meets it there, where it counted as a miss and a point just inside the body could be taken for outside (#38403)
