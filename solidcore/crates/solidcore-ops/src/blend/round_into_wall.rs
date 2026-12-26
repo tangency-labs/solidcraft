@@ -44,8 +44,9 @@
 //!
 //! (T-7242) An open run of planar walls with one leaning over the face (an overhang) is
 //! planned too, each wall carried on through the face along its own slope: its column is the
-//! slab below the face cut to the walls' half-spaces, their common part or their union. As a
-//! caller's last try (`square_runs`, [`super::BlendOptions::square_wall_runs`]), so is an open
+//! slab below the face cut to the walls' half-spaces, their common part or their union. A round
+//! wall whose axis lies along the face joins such a run, carried on as its whole cylinder. As a
+//! caller's last try ([`LastWalls::SquareRuns`], [`super::BlendOptions::square_wall_runs`]), so is an open
 //! run of walls all square to the face that a straight picked edge runs into at its end (a
 //! window's sides): then the edges the first blends find must run no further than the picked
 //! edges' ends ([`run_no_further`]), and where that gives nothing the outlines are drawn in
@@ -108,6 +109,20 @@ pub(super) enum IntoWalls {
     /// the construction failed with this error (a sweep's or a boolean's, or the check of the
     /// body built refusing it). No refusal of the size: the error is the blend's.
     Failed(Error),
+}
+
+/// Which more walls [`blend_into_walls`] plans as the last answer to a refusal, the build without
+/// them having been tried first.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum LastWalls {
+    /// None: not the last answer.
+    No,
+    /// The open runs of walls all square to the face. `only`: with those runs alone, for a blend
+    /// refused beside such a wall and not as running into one: the part's other walls, on which
+    /// it may end, stay.
+    SquareRuns { only: bool },
+    /// The round walls whose axis lies along the face.
+    Round,
 }
 
 /// Which edges [`blend_into_walls`] blends where the cut that took the walls away parted a picked
@@ -468,12 +483,9 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// face, T-7242, or one whose foot is left open, ending on the picked edge,
 /// tangency-labs/solidcraft#18424), and not with the loops' columns alone: a refusal beside
 /// walls square to the face on feet that close into loops stands. `split`: the End split along
-/// a notch's line the blends are built with ([`SplitEnds`]). `square_runs`: the last answer to
-/// the refusal, with the open runs of walls all square to the face planned too; `None` where
-/// none is planned (the build without them was tried first). `square_only`: with those runs
-/// alone, for a blend refused beside such a wall and not as running into one: the part's other
-/// walls, on which it may end, stay. `pieces`: which
-/// edges are blended where the cut parts a picked one ([`Pieces`]).
+/// a notch's line the blends are built with ([`SplitEnds`]). `last`: the walls planned too as the
+/// last answer to the refusal ([`LastWalls`]); `None` where none of them is planned. `pieces`:
+/// which edges are blended where the cut parts a picked one ([`Pieces`]).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -487,10 +499,12 @@ pub(super) fn blend_into_walls(
     options: BlendOptions,
     no_room: bool,
     split: SplitEnds,
-    square_runs: bool,
-    square_only: bool,
+    last: LastWalls,
     pieces: Pieces<'_>,
 ) -> Result<Option<IntoWalls>> {
+    let square_runs = matches!(last, LastWalls::SquareRuns { .. });
+    let square_only = last == LastWalls::SquareRuns { only: true };
+    let round_walls = last == LastWalls::Round;
     let Some(&size) = each.first() else {
         return Ok(None);
     };
@@ -521,7 +535,10 @@ pub(super) fn blend_into_walls(
                 return Ok(Ok(None));
             }
         }
-        let mut columns = plan(k, b, &picked, size, square_runs)?;
+        let mut columns = plan(k, b, &picked, size, square_runs, round_walls)?;
+        if round_walls && !columns.iter().any(WallColumn::round) {
+            return Ok(Ok(None));
+        }
         if square_only {
             columns.retain(|c| !c.half_spaces.is_empty() && !c.leans());
         }
@@ -564,6 +581,20 @@ pub(super) fn blend_into_walls(
         // and, where a wall's foot is left open, every other picked edge next, on what
         // those left. `None` where no order builds them all
         let order = turns(b, &picked, &columns)?;
+        // material given back in a round wall's column must not undo a blend made before it
+        if let Some(order) = &order {
+            let first: Vec<EdgeId> = order
+                .first
+                .iter()
+                .flatten()
+                .filter_map(|&i| picked.get(i).copied())
+                .collect();
+            for column in columns.iter().filter(|c| c.round()) {
+                if column.holds_above(k, b, &first, size)? {
+                    return Ok(Ok(None));
+                }
+            }
+        }
         let mut mids = Vec::with_capacity(picked.len());
         for &e in &picked {
             match edge_point(k, b, e)? {
@@ -790,7 +821,7 @@ pub(super) fn separate_square_runs(
         if run.iter().all(|&r| r == 0) {
             return Ok(Ok(None));
         }
-        let square = plan(k, b, &picked, size, true)?
+        let square = plan(k, b, &picked, size, true, false)?
             .iter()
             .any(|c| !c.half_spaces.is_empty() && !c.leans());
         Ok(Ok::<_, Error>(square.then_some(run)))
