@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Left View</title>
+  <path d="M28.32 7L8.57 18.4L8.57 41.2L28.32 29.8Z" fill="#236ead"/>
+  <path d="M28.32 7L8.57 18.4L8.57 41.2L28.32 29.8Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M15.97 22.67L35.72 34.07L35.72 56.87L15.97 45.47Z" fill="#b8c3cf"/>
+  <path d="M55.47 22.67L35.72 34.07L35.72 56.87L55.47 45.47Z" fill="#8e9faf"/>
+  <path d="M35.72 11.27L55.47 22.67L35.72 34.07L15.97 22.67Z" fill="#e2e8ef"/>
+  <path d="M35.72 11.27L55.47 22.67L55.47 45.47L35.72 56.87L15.97 45.47L15.97 22.67Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M15.97 22.67L35.72 34.07L55.47 22.67" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M35.72 34.07L35.72 56.87" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

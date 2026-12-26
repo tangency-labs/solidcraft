@@ -1,1 +1,0 @@
-blend: a blend between two edges pairs their ends by the kernel's rule for both ends together, so edges of different lengths are not twisted (#35705)
