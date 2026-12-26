@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::fit_limits::{Deviations, NoLimits, fit_deviations};
+
 /// The largest deviation a tolerance may give, in internal units.
 pub const MAX_DEVIATION: f64 = 1e6;
 /// The largest limit a tolerance may give, in internal units: the largest number a design saves.
@@ -188,48 +190,66 @@ pub fn check_annotation(role: DimensionRole, tolerance: Option<&DimensionToleran
 /// Whether `class` is an ISO 286 fit code: a permitted letter code in one case, and grade 01, 0 or
 /// 1 to 18.
 pub fn valid_fit(class: &str) -> bool {
+    fit_code(class).is_some()
+}
+
+/// An ISO 286 fit code taken apart.
+pub(crate) struct FitCode {
+    /// The letter code in lower case.
+    pub letters: String,
+    /// Whether it was in upper case: a hole's class, not a shaft's.
+    pub hole: bool,
+    /// The grade; -1 is the grade written 01, the one finer than 0.
+    pub grade: i32,
+}
+
+/// `class` taken apart, or `None` when it isn't an ISO 286 fit code (see `valid_fit`).
+pub(crate) fn fit_code(class: &str) -> Option<FitCode> {
     // The longest accepted code is two ASCII letters and a two-digit grade.
     // Refuse hostile strings before allocating or scanning their contents.
     if class.len() > 4 {
-        return false;
+        return None;
     }
     let code = class.trim_end_matches(|c: char| c.is_ascii_digit());
-    let grade = class.get(code.len()..).unwrap_or_default();
-    let upper = code.to_ascii_uppercase();
-    let uniform_case = code == upper || code == code.to_ascii_lowercase();
-    uniform_case
-        && matches!(
-            upper.as_str(),
-            "A" | "B"
-                | "C"
-                | "CD"
-                | "D"
-                | "E"
-                | "EF"
-                | "F"
-                | "FG"
-                | "G"
-                | "H"
-                | "J"
-                | "JS"
-                | "K"
-                | "M"
-                | "N"
-                | "P"
-                | "R"
-                | "S"
-                | "T"
-                | "U"
-                | "V"
-                | "X"
-                | "Y"
-                | "Z"
-                | "ZA"
-                | "ZB"
-                | "ZC"
-        )
-        && matches!(
-            grade,
-            "01" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18"
-        )
+    let letters = code.to_ascii_lowercase();
+    let hole = code == code.to_ascii_uppercase();
+    let permitted = matches!(
+        letters.as_str(),
+        "a" | "b"
+            | "c"
+            | "cd"
+            | "d"
+            | "e"
+            | "ef"
+            | "f"
+            | "fg"
+            | "g"
+            | "h"
+            | "j"
+            | "js"
+            | "k"
+            | "m"
+            | "n"
+            | "p"
+            | "r"
+            | "s"
+            | "t"
+            | "u"
+            | "v"
+            | "x"
+            | "y"
+            | "z"
+            | "za"
+            | "zb"
+            | "zc"
+    );
+    if !permitted || !(hole || code == letters) {
+        return None;
+    }
+    let grade = match class.get(code.len()..)? {
+        "01" => -1,
+        digits if digits.len() > 1 && digits.starts_with('0') => return None,
+        digits => digits.parse().ok().filter(|grade| (0..=18).contains(grade))?,
+    };
+    Some(FitCode { letters, hole, grade })
 }
