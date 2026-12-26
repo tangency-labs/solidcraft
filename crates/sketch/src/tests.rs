@@ -6200,6 +6200,93 @@ fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
     assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
     let sp2_val = sk.constraints.iter().find(|c| c.id == sp2).unwrap().kind.value().unwrap();
     assert!((sp2_val - 30.0).abs() < 1e-6, "driven spacing measures 2x: {sp2_val}");
+
+    // Free-scale group carrying `SpacingExtent` (occupied span 20, authored extent 25 mm) and
+    // `CountList` (count 2, full cycle `[10 mm, 20 mm]`): scaling by 2x scales the authored
+    // extent to `50 mm` (not `40 mm`) and preserves the complete `[20 mm, 40 mm]` spacing cycle.
+    let mut sk = Sketch::new();
+    let c1 = sk.add_circle(v(0.0, 0.0), 1.0, None, None).unwrap();
+    let c1_id = sk.curves[c1].id.clone();
+    let se_id = sk.fresh("pat").unwrap();
+    let se_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: crate::pattern::SketchPatternRow {
+            distance: crate::pattern::PatternDistance::SpacingExtent,
+            extent: Some("25 mm".into()),
+            spacing_list: Vec::new(),
+            copy_at_end: false,
+            offsets: vec![0.0, 10.0, 20.0],
+        },
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: se_id,
+        entities: vec![c1_id.clone()],
+        kind: se_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, se_kind).unwrap();
+
+    let c2 = sk.add_circle(v(0.0, 15.0), 1.0, None, None).unwrap();
+    let c2_id = sk.curves[c2].id.clone();
+    let cl_id = sk.fresh("pat").unwrap();
+    let cl_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: crate::pattern::SketchPatternRow {
+            distance: crate::pattern::PatternDistance::CountList,
+            extent: None,
+            spacing_list: vec!["10 mm".into(), "20 mm".into()],
+            copy_at_end: false,
+            offsets: vec![0.0, 10.0],
+        },
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: cl_id,
+        entities: vec![c2_id.clone()],
+        kind: cl_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(1, cl_kind).unwrap();
+
+    let made = sk.make_group(&[c1_id, c2_id], GroupScale::Free, None, None).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let l0 = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: l0 * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+    let SketchPatternKind::Rectangular { row: se_row, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert_eq!(se_row.extent.as_deref(), Some("50 mm"), "SpacingExtent must scale authored extent 25->50, not occupied span 40");
+    let SketchPatternKind::Rectangular { row: cl_row, .. } = &sk.patterns[1].kind else { panic!("rect") };
+    assert_eq!(cl_row.spacing_list, vec!["20 mm", "40 mm"], "CountList must preserve and scale the complete authored cycle");
 }
 
 /// Circular pattern inside a sketch group (#38115): a free loose center point is adopted into

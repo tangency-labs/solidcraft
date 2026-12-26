@@ -6750,25 +6750,6 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
                         *stored = staged;
                         return true;
                     }
-                } else {
-                    let mut rebuilt_ok = true;
-                    for pattern in &solved.patterns {
-                        let Some(index) = staged.patterns.iter().position(|p| p.id == pattern.id) else {
-                            rebuilt_ok = false;
-                            break;
-                        };
-                        if staged.update_pattern(index, pattern.kind.clone()).is_err() {
-                            rebuilt_ok = false;
-                            break;
-                        }
-                        if let Some(slot) = staged.patterns.get_mut(index) {
-                            slot.expressions.clone_from(&pattern.expressions);
-                        }
-                    }
-                    if rebuilt_ok && staged.patterns == solved.patterns && adopt_solution(&mut staged, solved) {
-                        *stored = staged;
-                        return true;
-                    }
                 }
             }
         }

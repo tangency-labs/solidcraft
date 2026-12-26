@@ -796,7 +796,8 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
     if !entities || dialog.active != 0 {
         return false;
     }
-    let items: Vec<Sel> = if let Ok(sk) = app.session.doc.sketch(sketch)
+    let items: Vec<Sel> = if matches!(&dialog.kind, Kind::SketchModify(Mod::PatternRect { .. } | Mod::PatternCirc { .. }))
+        && let Ok(sk) = app.session.doc.sketch(sketch)
         && let Some(group) = sk.closed_group_with(&id)
     {
         group.curves.iter().map(|cid| Sel::SketchCurve { id: cid.clone(), sketch: None }).collect()

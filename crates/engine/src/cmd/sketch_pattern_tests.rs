@@ -1699,4 +1699,57 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     }
     assert!(sketch(&multi).constraints.iter().any(|c| c.id == pin_id), "axis constraint on surviving copy group must remain");
     check_relations(&multi);
+
+    // Mixed pattern `[l1, l2, l3]` where the group owns `[l1, l3]` and `l2` is plain: renaming the
+    // group keeps canonical entity order so a later count-only edit preserves surviving copy IDs.
+    let mut mixed = new_sketch();
+    run(&mut mixed, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut mixed, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["l2"]}));
+    run(&mut mixed, "sketch.line", json!({"points": [[0, 20], [10, 20]], "ids": ["l3"]}));
+    let mg = run(&mut mixed, "sketch.group.make", json!({"curves": ["l1", "l3"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let mpat = run(&mut mixed, "sketch.pattern.rectangular", json!({"entities": [&mg, "l2"], "count": 2, "spacing": 25}));
+    let mpat_id = mpat["pattern"].as_str().unwrap().to_string();
+    let mcopy_before = ids(&mpat["groups"]);
+    assert_eq!(sketch(&mixed).patterns[0].entities, ["l1", "l2", "l3"]);
+    run(&mut mixed, "sketch.group.edit", json!({"group": &mg, "name": "Renamed"}));
+    assert_eq!(sketch(&mixed).patterns[0].entities, ["l1", "l2", "l3"]);
+    let mpat_after = run(&mut mixed, "sketch.pattern.rectangular", json!({"pattern": &mpat_id, "count": 3}));
+    let mcopy_after = ids(&mpat_after["groups"]);
+    assert!(mcopy_after.contains(&mcopy_before[0]), "count-only edit after rename must keep surviving copy group: {mcopy_after:?}");
+    check_relations(&mixed);
+
+    // Shared-endpoint mixed pattern: group owns `[s1, s2]` and plain sibling `s3` shares `s2`'s
+    // end point. Removing `s2` from the seed group retains the shared endpoint mapping and adds a
+    // `PatternPoint` relation so the copied plain sibling stays constrained to the seed.
+    let mut shared = new_sketch();
+    run(&mut shared, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["s1"]}));
+    run(&mut shared, "sketch.line", json!({"points": [[10, 0], [10, 10]], "ids": ["s2"]}));
+    run(&mut shared, "sketch.line", json!({"points": [[10, 10], [20, 10]], "ids": ["s3"]}));
+    let sg = run(&mut shared, "sketch.group.make", json!({"curves": ["s1", "s2"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let spat = run(&mut shared, "sketch.pattern.rectangular", json!({"entities": [&sg, "s3"], "count": 2, "spacing": 30}));
+    let copy_s3_id = ids(&spat["curves"]).last().unwrap().clone();
+    run(&mut shared, "sketch.group.edit", json!({"group": &sg, "remove": ["s2"]}));
+    check_relations(&shared);
+    let shared_sk = sketch(&shared);
+    let seed_s3_a = shared_sk.curves[shared_sk.curve_index("s3").unwrap()].kind.ends().unwrap().0;
+    let copy_s3_a = shared_sk.curves[shared_sk.curve_index(&copy_s3_id).unwrap()].kind.ends().unwrap().0;
+    let seed_s3_a_id = shared_sk.points[seed_s3_a].id.clone();
+    let copy_s3_a_id = shared_sk.points[copy_s3_a].id.clone();
+    assert!(
+        shared_sk.patterns[0].instances[0].points.iter().any(|(s, q)| *s == seed_s3_a_id && *q == copy_s3_a_id),
+        "shared endpoint mapping must survive when `s2` leaves the group"
+    );
+    assert!(
+        shared_sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PatternPoint { p, q, .. } if p == seed_s3_a && q == copy_s3_a)),
+        "shared endpoint must gain a PatternPoint relation after leaving the copy group"
+    );
+    run(&mut shared, "sketch.drag", json!({"entity": "s3.start", "from": [10, 10], "to": [12, 14]}));
+    check_relations(&shared);
+    let moved_sk = sketch(&shared);
+    let seed_pos = moved_sk.points[moved_sk.point_index(&seed_s3_a_id).unwrap()].pos;
+    let copy_pos = moved_sk.points[moved_sk.point_index(&copy_s3_a_id).unwrap()].pos;
+    assert!(
+        copy_pos.dist(seed_pos + Vec2::new(30.0, 0.0)) < 1e-5,
+        "plain sibling copy must keep following seed: seed={seed_pos:?} copy={copy_pos:?}"
+    );
 }

@@ -1,8 +1,8 @@
 //! Sketch groups can carry sketch patterns, and closed sketch groups can be patterned (#38115).
 //! Each `SketchGroup` saves `patterns` (omitted when empty): one entry per carried pattern with
-//! its pattern id and captured direction and spacing in the group's frame. Each `SketchPattern`
-//! saves `groups` (omitted when empty) for its seed group ids, and each `PatternInstance` saves
-//! `groups` (omitted when empty) for its `(seed, copy)` group id pairs. Older designs have none
+//! its pattern id and captured direction, spacing, offsets, extent and spacing list in the group's
+//! frame. Each `SketchPattern` saves `groups` (omitted when empty) for its seed group ids, and each
+//! `PatternInstance` saves `groups` (omitted when empty) for its `(seed, copy)` group id pairs. Older designs have none
 //! of these fields, so they default to empty and nothing changes for them. The last release opens
 //! a design that has them with a warning about the newer format number, keeps them as unknown
 //! fields when saving (`crates/doc/src/newer_file.rs`), and opens the sketch; there a closed

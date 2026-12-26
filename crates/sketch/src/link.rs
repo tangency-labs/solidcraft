@@ -3325,6 +3325,9 @@ impl Sketch {
             && self.curves.iter().zip(&solved.curves).all(|(c, d)| c.id == d.id);
         let texts: Vec<&str> = changed.iter().filter_map(|i| self.links.get(*i)).map(|l| l.id.as_str()).collect();
         let (self_copy_groups, solved_copy_groups) = (text_copy_groups(self, &texts), text_copy_groups(solved, &texts));
+        if self_copy_groups != solved_copy_groups {
+            return false;
+        }
         let self_copy_curves: std::collections::HashSet<&str> =
             self.groups.iter().filter(|b| self_copy_groups.contains(b.id.as_str())).flat_map(|b| b.curves.iter().map(String::as_str)).collect();
         let solved_copy_curves: std::collections::HashSet<&str> =
@@ -3452,6 +3455,7 @@ impl Sketch {
                 if (pat.groups.iter().any(|g| adopted_seed_groups.contains(g))
                     || pat.instances.iter().any(|inst| inst.groups.iter().any(|(_, c)| adopted_copy_groups.contains(c))))
                     && let Some(sp) = solved.patterns.iter().find(|p| p.id == pat.id)
+                    && pat.instances.len() == sp.instances.len()
                 {
                     pat.entities.clone_from(&sp.entities);
                     pat.instances.clone_from(&sp.instances);

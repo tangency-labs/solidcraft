@@ -1883,13 +1883,14 @@ impl<'de> Visitor<'de> for SketchPatternsSeed<'_, 'de> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         let mut count = 0usize;
-        let (mut points, mut curves, mut constraints) = (0usize, 0usize, 0usize);
+        let (mut points, mut curves, mut constraints, mut groups) = (0usize, 0usize, 0usize, 0usize);
         while seq
             .next_element_seed(PatternItemSeed {
                 summary: self.summary,
                 points: &mut points,
                 curves: &mut curves,
                 constraints: &mut constraints,
+                groups: &mut groups,
                 error: self.error,
             })?
             .is_some()
@@ -1908,6 +1909,7 @@ struct PatternItemSeed<'a, 'de> {
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -1970,8 +1972,11 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                 }
                 "groups" => {
                     let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
-                    if is_arr && len > solidcraft_sketch::CEILING_CURVES {
-                        groups_ok = false;
+                    if is_arr {
+                        *self.groups = self.groups.saturating_add(len);
+                        if *self.groups > solidcraft_sketch::CEILING_CURVES {
+                            groups_ok = false;
+                        }
                     }
                 }
                 "instances" => {
@@ -1980,6 +1985,7 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                         points: self.points,
                         curves: self.curves,
                         constraints: self.constraints,
+                        groups: self.groups,
                         error: self.error,
                     })?);
                 }
@@ -2250,7 +2256,7 @@ impl<'de> Visitor<'de> for GroupPatternItemSeed<'_, 'de> {
         let mut too_large = false;
         while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
             match key.0.as_ref() {
-                "offsets" | "offsets2" => {
+                "offsets" | "offsets2" | "spacing_list" | "spacing_list2" => {
                     let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
                     if is_arr && len > 500 {
                         too_large = true;
@@ -2273,6 +2279,7 @@ struct PatternInstancesSeed<'a, 'de> {
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2324,6 +2331,7 @@ impl<'de> Visitor<'de> for PatternInstancesSeed<'_, 'de> {
                 points: self.points,
                 curves: self.curves,
                 constraints: self.constraints,
+                groups: self.groups,
                 error: self.error,
             })?
             .is_some()
@@ -2339,6 +2347,7 @@ struct PatternInstanceItemSeed<'a, 'de> {
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2404,8 +2413,8 @@ impl<'de> Visitor<'de> for PatternInstanceItemSeed<'_, 'de> {
                 }
                 "groups" => {
                     let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
-                    if is_arr && len > solidcraft_sketch::CEILING_CURVES && self.summary.size_err.is_none() {
-                        self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+                    if is_arr {
+                        *self.groups = self.groups.saturating_add(len);
                     }
                 }
                 _ => {
@@ -2415,7 +2424,8 @@ impl<'de> Visitor<'de> for PatternInstanceItemSeed<'_, 'de> {
         }
         if (*self.points > solidcraft_sketch::CEILING_POINTS
             || *self.curves > solidcraft_sketch::CEILING_CURVES
-            || *self.constraints > solidcraft_sketch::CEILING_CONSTRAINTS)
+            || *self.constraints > solidcraft_sketch::CEILING_CONSTRAINTS
+            || *self.groups > solidcraft_sketch::CEILING_CURVES)
             && self.summary.size_err.is_none()
         {
             self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
