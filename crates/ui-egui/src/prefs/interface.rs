@@ -595,6 +595,13 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
             );
             layout_check(
                 ui,
+                tr!(app, "prefs.drawing_dimension_card"),
+                tr!(app, "prefs.drawing_dimension_card_help"),
+                &mut app.preferences.drawing_dimension_card,
+                "drawing_dimension_card",
+            );
+            layout_check(
+                ui,
                 tr!(app, "prefs.history_in_browser"),
                 tr!(app, "prefs.history_in_browser_note"),
                 &mut app.preferences.history_in_browser,

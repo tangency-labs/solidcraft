@@ -17,6 +17,12 @@ Source today: Interface page (`prefs/interface.rs`, `prefs/navbar.rs`).
 
 ## Panels
 
+### Drawing dimensions
+
+**Use a card for drawing dimensions** (`drawing_dimension_card`, off by default)
+moves placement options to a tool card with Finish. With the option off, placement
+uses the docked panel with Cancel. Editing an existing dimension stays docked.
+
 ### History
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |

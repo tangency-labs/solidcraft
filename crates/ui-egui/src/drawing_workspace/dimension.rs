@@ -42,7 +42,7 @@ use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_fl
 use crate::{
     SolveApp,
     drawing_sheet_page::{OnScreen, text_snap::TextSnap},
-    ui_kit::Action,
+    ui_kit::{self, Action, Button},
 };
 
 const COMMAND: &str = "drawing.dimension.add";
@@ -539,7 +539,12 @@ fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     }
 }
 
-pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) enum Host<'a> {
+    Docked(&'a mut egui::Ui),
+    Card(&'a egui::Context),
+}
+
+pub(super) fn show(app: &mut SolveApp, host: Host<'_>) {
     let picked = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty());
     let refused = refusal(app).map(str::to_owned);
     let waits = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::waits_for_second);
@@ -563,17 +568,41 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
         app.drawing_workspace.dimension.as_ref().filter(|draft| !(slots && slot_centres) && draft.offers_round_end(app)).map(|draft| draft.round_end);
     let previous = (overall, slot_centres);
     let mut chosen = round_end.and_then(|end| ROUND_ENDS.iter().position(|one| *one == end));
-    let title = super::Tool::Dimension(None).title();
-    let answer = crate::drawing_tool_panel::placing(app, ctx, "drawing:dimension", "drawing.dimension", title, None, |app, body| {
-        crate::drawing_tool_panel::dimension_fields(
-            body,
-            (key, &text),
-            &mut app.drawing_workspace.prefer_hidden_dimension,
-            straight.then_some(&mut overall),
-            slots.then_some(&mut slot_centres),
-            chosen.as_mut(),
-        );
-    });
+    let answer = match host {
+        Host::Docked(ui) => super::inset(ui, |ui| {
+            ui_kit::text(ui, &text, ui_kit::Text::Note(key));
+            ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
+            if straight {
+                ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall);
+            }
+            if slots {
+                ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.slot_centre"), &mut slot_centres);
+            }
+            if let Some(index) = &mut chosen {
+                let labels = [
+                    tr!("ui.drawing_dimension_tool.round_end.centre"),
+                    tr!("ui.drawing_dimension_tool.round_end.near"),
+                    tr!("ui.drawing_dimension_tool.round_end.far"),
+                ];
+                ui_kit::choice_row(ui, tr!("ui.drawing_dimension_tool.round_end"), "drawing:dimension:round-end", index, &labels);
+            }
+            ui.separator();
+            ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked().then_some(Action::Cancel)
+        }),
+        Host::Card(ctx) => {
+            let title = super::Tool::Dimension(None).title();
+            crate::drawing_tool_panel::placing(app, ctx, "drawing:dimension", "drawing.dimension", title, None, |app, body| {
+                crate::drawing_tool_panel::dimension_fields(
+                    body,
+                    (key, &text),
+                    &mut app.drawing_workspace.prefer_hidden_dimension,
+                    straight.then_some(&mut overall),
+                    slots.then_some(&mut slot_centres),
+                    chosen.as_mut(),
+                );
+            })
+        }
+    };
     if overall != previous.0 {
         set_overall(app, overall);
     }

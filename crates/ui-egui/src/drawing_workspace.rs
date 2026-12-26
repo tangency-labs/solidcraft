@@ -602,7 +602,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// hand for the next one ([`centre_line::finish_set`]). Only Cancel (Escape, the card's close
 /// button) drops picks. Whether a panel closed.
 pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
-    if placing_dimension(app) && dimension::has_picks(app) {
+    if placing_dimension(app) && app.preferences.drawing_dimension_card && dimension::has_picks(app) {
         if let Some(reason) = dimension::refusal(app) {
             app.set_status(reason.to_owned(), true);
             return false;
@@ -1642,9 +1642,9 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
 /// The card of the drawing tool in hand, or of the placed object being edited, for each tool drawn
 /// as a card ([`Tool::carded`]) rather than in the drawing's docked panel.
 pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
-    match app.drawing_workspace.options.filter(|_| active(app)) {
+    match app.drawing_workspace.options.filter(|tool| active(app) && tool.carded(app)) {
         Some(Tool::Detail(view)) => detail::card(app, ctx, view),
-        Some(Tool::Dimension(None)) => dimension::card(app, ctx),
+        Some(Tool::Dimension(None)) => dimension::show(app, dimension::Host::Card(ctx)),
         Some(Tool::CentreMark) => centre_mark::card(app, ctx),
         Some(Tool::CentreLine) => centre_line::card(app, ctx),
         Some(Tool::Image) => insert_image::card(app, ctx),
@@ -1837,7 +1837,7 @@ pub(crate) fn inspector_visible(app: &SolveApp) -> bool {
 /// Whether the drawing's docked panel has something to show: the sheet's settings, or a tool's
 /// options. A tool drawn as its own card ([`Tool::carded`]) is not shown there too.
 fn docked(app: &SolveApp) -> bool {
-    app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some_and(|tool| !tool.carded())
+    app.drawing_workspace.settings_open || app.drawing_workspace.options.is_some_and(|tool| !tool.carded(app))
 }
 
 pub(crate) fn inspector_title(app: &SolveApp) -> &str {
@@ -1930,6 +1930,8 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if export::panel(app, ui) {
             close_panel(app);
         }
+    } else if placing_dimension(app) {
+        dimension::show(app, dimension::Host::Docked(ui));
     } else if let Some(Tool::Dimension(Some(placed))) = app.drawing_workspace.options {
         if panels::dimension_editor(app, ui, placed) {
             close_panel(app);
@@ -4232,6 +4234,7 @@ mod tests {
     #[test]
     fn dimension_card_finishes_without_changing_the_selected_dimension() {
         let mut h = Harness::new();
+        h.call("ui.prefs", serde_json::json!({"drawing_dimension_card": true}));
         let object = toleranced_dimension_open(&mut h, "mm", serde_json::json!({"plus": 0.1, "minus": 0.2}));
         assert!(docked(&h.app));
         let drawing = h.app.session.open_drawing.unwrap();

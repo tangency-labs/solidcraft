@@ -1691,8 +1691,10 @@ Drawing currently exposes the native UI scaffold with a blank canvas. Planned
 operations refuse engine execution; `ui.start` can inspect the agreed Base View,
 Projected View, Dimension, Note and Revision Tag option layouts. `ui.prefs` accepts
 `drawing_sheet_dock` (`top`, `bottom`, `under_browser`), `drawing_panel_side`
-(`left`, `right`) and `drawing_panel_width` (240–560). These preferences do not
-edit the source design.
+(`left`, `right`), `drawing_panel_width` (240–560) and `drawing_dimension_card`
+(boolean, default `false`). Enable the latter to place dimensions with a card and
+Finish instead of the docked panel and Cancel. Editing stays docked. These
+preferences do not edit the source design.
 See [Drawing UI implementation](drawing-workspace-ui.md).
 
 `ui.inspect.render.live` reads automatic image feedback without launching or pumping

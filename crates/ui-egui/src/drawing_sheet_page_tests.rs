@@ -3853,9 +3853,24 @@ fn record_of(read: &Value) -> Value {
 }
 
 #[test]
+fn dimension_placement_defaults_to_the_docked_panel() {
+    let (mut h, _) = holed_plate_dimensioning();
+    assert!(crate::drawing_workspace::inspector_visible(&h.app));
+    assert!(crate::scenario::rect_of("dialog:card").is_none());
+    let before = h.app.session.undo.len();
+    click_paper(&mut h, 125.0, 175.0);
+    assert!(crate::drawing_workspace::dimension::has_picks(&h.app));
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_dimension(&h.app));
+    assert_eq!(h.app.session.undo.len(), before);
+}
+
+#[test]
 fn dimension_finish_waits_for_a_preview_then_places_it_once() {
     use crate::drawing_workspace::{dimension, finish_tool, placing_dimension};
     let (mut h, _) = holed_plate_dimensioning();
+    h.app.preferences.drawing_dimension_card = true;
     let count = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     let before = (count(&h), h.app.session.undo.len());
     click_paper(&mut h, 125.0, 175.0);
@@ -3877,6 +3892,7 @@ fn dimension_finish_waits_for_a_preview_then_places_it_once() {
 fn dimension_finish_keeps_both_picks_and_reports_a_refused_preview() {
     use crate::drawing_workspace::{dimension, placing_dimension};
     let mut h = rod_dimensioning();
+    h.app.preferences.drawing_dimension_card = true;
     let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     click_paper(&mut h, 140.0, 183.0);
     click_paper(&mut h, 140.0, 177.0);
