@@ -30,6 +30,7 @@ use solidcore::curve::curve::CurveKind;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
+use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::{
     carry_edge_attributes, construct_offset_sheet,
@@ -66,6 +67,7 @@ use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
+use crate::measure::{locate_points, Located};
 use crate::order::{self, Order};
 use crate::session::{read_body, with_body, with_body_proof};
 use crate::trim::{cut_edges, KernelCutAt};
@@ -2015,9 +2017,13 @@ fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>
 /// (the plain call's contract, [`finish_closed`]: its faces are offset surfaces, as
 /// [`thicken`]'s are).
 ///
+/// A solid grown outward contains the one it came from, so a result that leaves a vertex of
+/// `body` outside and is smaller than `body` is refused, not returned.
+///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, or a body that is not a
-/// closed manifold solid; the kernel's refusals; those of [`finish_closed`].
+/// closed manifold solid; the kernel's refusals; those of [`finish_closed`];
+/// [`Error::Refused`] for a grown body that does not contain `body`.
 pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
@@ -2026,6 +2032,11 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
         if !is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
+        let corners = if distance > 0.0 {
+            vertex_points(b)?
+        } else {
+            Vec::new()
+        };
         let options = OffsetOptions {
             extend_convex_edges: !round,
             ..offset_options(distance)
@@ -2057,10 +2068,48 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             made => made,
         };
         match made {
-            Ok(made) => replace_closed(k, b, made, Expect::SOLID),
+            Ok(mut made) => {
+                // Very near the new surface a corner can be placed on its wrong side, so the
+                // volumes have to say it too: a grown body is never the smaller one.
+                if leaves_outside(k, &made, &corners)
+                    && brep_volume_default(k, &mut made, 1e-6)? < brep_volume_default(k, b, 1e-6)?
+                {
+                    return Ok(Err(Error::Refused {
+                        operation: "offset",
+                        reason: "the grown body does not contain the body it was grown from",
+                    }));
+                }
+                replace_closed(k, b, made, Expect::SOLID)
+            }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// Where each vertex of `b` lies.
+fn vertex_points(b: &Brep) -> solidcore::Result<Vec<[f64; 3]>> {
+    b.vertex_list()
+        .iter()
+        .map(|&v| {
+            let p = b.vertex(v)?.point;
+            Ok([p.x, p.y, p.z])
+        })
+        .collect()
+}
+
+/// Whether the kernel places any of `points` in empty space of `b` (outside it, or in a
+/// cavity of it). A point it cannot place is no proof of that.
+fn leaves_outside(k: &Kernel, b: &Brep, points: &[[f64; 3]]) -> bool {
+    !points.is_empty()
+        && locate_points(k, b, points).into_iter().any(|at| {
+            matches!(
+                at,
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            )
+        })
 }
 
 /// The largest draft angle a draft takes, radians, not included (SolidCraft's: a turn short of
