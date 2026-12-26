@@ -286,6 +286,31 @@ fn two_opposite_corner_rounds_between_a_rounded_floor_and_a_rounded_upper_edge_a
     }
 }
 
+/// An L-shaped pocket with two outer corners and the inner one rounded with 8, then its upper edge with 2
+/// and its floor with 2.5. The three corners don't come off together yet, so the pick is refused and the
+/// part stays: the floor's round came back in pieces, 19.6 mm³ off, in a body that checked valid.
+#[test]
+fn an_l_shaped_pockets_corner_rounds_between_two_later_rounds_are_not_built_wrong() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 90, "width": 80, "height": 22, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 22], [32, 22], [32, 50], [0, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 12, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[60, 0, 6], [32, 22, 6], [0, 50, 6]], "radius": 8}));
+    for (z, radius) in [(12, 2.0), (0, 2.5)] {
+        let edges = [[30, 0, z], [60, 11, z], [46, 22, z], [32, 36, z], [16, 50, z], [0, 25, z]];
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": radius}));
+    }
+    let before = volume(&mut s, "P");
+    // 8 (1 - 1/sqrt 2) off both walls
+    let h = 8.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks = [[60.0 - h, h, 6.0], [32.0 + h, 22.0 + h, 6.0], [h, 50.0 - h, 6.0]];
+    let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks})).unwrap_err().to_string();
+    assert!(refused.contains("the corner of a round made after it"), "{refused}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
 /// #40019: that part saved by the released 0.71.0, 2.721 mm³ short in one corner. Opened now, the
 /// rebuild says that it came out differently and keeps it as saved, and Undo shows it whole.
 #[test]
