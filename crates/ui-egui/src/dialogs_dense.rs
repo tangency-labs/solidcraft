@@ -1282,7 +1282,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
-            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation, true);
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
@@ -1671,6 +1671,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
+            // finished hole.
+            if let Some(note) = app.preview.hole_past_body.as_deref() {
+                render(host, [Field::hint("hole_past_body", note)]);
+            }
         }
         _ => enter |= additional_rows(app, d, host),
     }
@@ -2378,39 +2383,43 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
-            // What the length below is (#32876): the gap from one copy to the next, or the way
-            // from the first copy to the last, which the command takes as `distance` and
-            // divides by the quantity. A pitch is not an extent, so each type keeps the length
-            // typed for it and gets it back on return; the first visit starts at the dialog's
-            // own length (owner, 2026-12-17: a mode switch never relabels a value).
-            let extent = d.extra.contains_key("distance");
-            let mut distance_type = usize::from(extent);
-            render(
-                host,
-                [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
-            );
-            if (distance_type == 1) != extent {
-                d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
-                if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
-                    std::mem::swap(spacing, other);
+            // An evenly spaced pattern works its step out from the path: no step, extent or
+            // straight measure to type, all of which the command would refuse beside it.
+            if !even_path_spacing(&d.extra) {
+                // What the length below is (#32876): the gap from one copy to the next, or the way
+                // from the first copy to the last, which the command takes as `distance` and
+                // divides by the quantity. A pitch is not an extent, so each type keeps the length
+                // typed for it and gets it back on return; the first visit starts at the dialog's
+                // own length (owner, 2026-12-17: a mode switch never relabels a value).
+                let extent = d.extra.contains_key("distance");
+                let mut distance_type = usize::from(extent);
+                render(
+                    host,
+                    [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
+                );
+                if (distance_type == 1) != extent {
+                    d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
+                    if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
+                        std::mem::swap(spacing, other);
+                    }
+                    if extent {
+                        d.extra.remove("distance");
+                    } else {
+                        d.extra.insert("distance".into(), json!(spacing));
+                    }
                 }
-                if extent {
-                    d.extra.remove("distance");
-                } else {
-                    d.extra.insert("distance".into(), json!(spacing));
-                }
+                enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
+                // Along the path, or in a straight line from one copy's start on the path to the next
+                // one's: links of a chain on their pins, which stay a pitch apart round a bend.
+                extra_choice(
+                    host,
+                    &mut d.extra,
+                    "pattern.spacing_measured",
+                    "pp_spacing_measured",
+                    "spacing_measured",
+                    &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
+                );
             }
-            enter |= render(host, [Field::expr("spacing", if d.extra.contains_key("distance") { "Distance" } else { "Spacing" }, spacing, "")]);
-            // Along the path, or in a straight line from one copy's start on the path to the next
-            // one's: links of a chain on their pins, which stay a pitch apart round a bend.
-            extra_choice(
-                host,
-                &mut d.extra,
-                "pattern.spacing_measured",
-                "pp_spacing_measured",
-                "spacing_measured",
-                &[("pattern.spacing_along_path", "along_path"), ("pattern.spacing_straight", "straight")],
-            );
             // Where along the path the original sits: a distance, or a fraction of the path's
             // length that keeps its place as the path changes. Empty: the path's start.
             let mut mode = usize::from(*fraction);
@@ -2768,19 +2777,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 host.request_repaint();
             }
         }
-        Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+        Kind::Section { .. } => {
             if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
                 render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
             }
+            enter |= section::rows(app, d, host);
+            let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
-            let mut fields = vec![
-                Field::expr("distance", "Distance", offset, ""),
-                Field::expr("section_rx", "X Angle", rx, ""),
-                Field::expr("section_ry", "Y Angle", ry, ""),
-                Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP),
-            ];
+            let mut fields = vec![Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP)];
             if *slice {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
@@ -2803,6 +2809,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             saved_section_rows(app, d, host);
+            enter |= section::pivot_rows(app, d, host);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=

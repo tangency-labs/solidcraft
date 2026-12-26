@@ -9,7 +9,7 @@
 //! A design whose rebuild matches is left exactly as it opened.
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
-//! ([`super::kept_body::settle_built_again`]).
+//! ([`super::kept_body::settle_built_again`]), as part of the open, so Undo never brings it back.
 //! A body the rebuild has and the saved model has not is shown, and said.
 //! A step that built when the design was saved and fails now is named. The bodies it works on that
 //! the saved model no longer has, such as the tool of a Combine, were used up by it: a Remove
@@ -1203,12 +1203,9 @@ impl Session {
     /// kept a body whose feature it could not read and this build makes again
     /// ([`super::kept_body::settle_built_again`]), for a caller that goes on with the rebuild (the
     /// command line's `--in`). To be asked before [`Session::rebuilt_differently`]. Returns what to
-    /// say. It is part of reading the design: no undo step.
+    /// say.
     pub fn leave_out_doubled(&mut self, saved: &SavedModel) -> Vec<String> {
-        let steps = self.undo.len();
-        let said = super::kept_body::settle_built_again(self, saved, &self.doc.clone());
-        self.undo.truncate(steps);
-        said
+        super::kept_body::settle_built_again(self, saved, &self.doc.clone())
     }
 
     /// What came out differently in this design as this build rebuilt it, against `saved`, the
@@ -1268,17 +1265,11 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
         return Vec::new();
     }
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
-    let steps = s.undo.len();
     let mut said = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
-    let settled = s.undo.len() > steps;
     let (opened, built, rebuilt) = (s.doc.clone(), saved.built_features(), s.model.state());
     let new = new_bodies(&opened, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
     said.extend(keep_bodies(s, (saved, &opened), &saved_state, &built, None).0);
     said.extend(shown_new(&new, &rebuilt, s, str::to_string));
-    // One undo step for all of it.
-    if settled {
-        s.undo.truncate(steps + 1);
-    }
     said
 }
 
@@ -1368,6 +1359,16 @@ fn add_split_pieces(removed: &mut BTreeSet<String>, saved: &ModelState, rebuilt:
         if !changed {
             break;
         }
+    }
+}
+
+/// How the notice of a kept body calls it: by its name, with the Midsurface that made it in the
+/// saved model where one did (#39192).
+fn said_of(doc: &Document, saved: &ModelState, name: &str) -> String {
+    let maker = saved.body(name).and_then(|body| doc.feature(body.feature));
+    match maker.filter(|f| matches!(f.kind, FeatureKind::SurfaceMidsurface { .. })) {
+        Some(f) => format!("{name}, the midsurface of {},", f.name),
+        None => name.to_string(),
     }
 }
 
@@ -1488,10 +1489,11 @@ fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebu
 /// they were saved, where they would have been kept had the rebuild ended before the edit, after
 /// the features the design opened with and before those added since. A feature added since that
 /// fails on a saved shape is an edit of it too: then none is kept. Only a step that failed before
-/// the edit too is one this version refuses ([`keep_bodies`]). Returns what to say, and the
-/// rebuilt bodies from before the edit, by the base feature each kept body got.
-fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, ModelBody>) {
-    let Ok(original) = early.saved.final_state() else { return Default::default() };
+/// the edit too is one this version refuses ([`keep_bodies`]). Returns what to say, the
+/// rebuilt bodies from before the edit, by the base feature each kept body got, and the edited
+/// design before any body is kept ([`KeptDesign::before`]).
+fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, ModelBody>, Arc<Document>) {
+    let Ok(original) = early.saved.final_state() else { return (Vec::new(), BTreeMap::new(), s.doc.clone()) };
     let doubled = super::kept_body::settle_built_again(s, &early.saved, &early.opened);
     // With a body there twice, what later features make had other names than in the saved model: one
     // that made as many bodies there made none that is new.
@@ -1554,13 +1556,13 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
         let shown = as_edited(&early.bodies.iter().collect::<Vec<_>>());
         let new = shown_new(&new, &early.rebuilt, s, now_called);
         let said = doubled.into_iter().chain(refused.iter().map(no_longer_builds)).chain(shown).chain(new).collect();
-        return (said, BTreeMap::new());
+        return (said, BTreeMap::new(), edited);
     }
     said.extend(as_edited(&changed));
     said.extend(doubled);
     said.extend(shown_new(&new, &early.rebuilt, s, now_called));
     let first = bodies.iter().filter_map(|(name, _)| Some((*bases.get(name)?, early_body(early, &renames, name)?.clone()))).collect();
-    (said, first)
+    (said, first, edited)
 }
 
 /// The body called `name` now, as rebuilt before the edit.
@@ -1851,8 +1853,10 @@ fn keep_bodies(
     let bases = kept.iter().map(|k| (k.body.clone(), k.base_id)).collect();
     for k in kept {
         warnings.push(format!(
-            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Undo shows the rebuilt one instead",
-            k.body, k.why, k.base
+            "{} came out differently when this version of SolidCraft rebuilt the design ({}). The body as it was saved is kept, as the base feature {}, so edits of earlier features will not change it; Undo shows the rebuilt one instead, and so does Use Rebuilt Body",
+            said_of(opened, saved_state, &k.body),
+            k.why,
+            k.base
         ));
     }
     // A step whose work a kept body still has says that instead, unless what it used up says more.
@@ -2050,6 +2054,9 @@ fn taken_ahead(doc: Arc<Document>, model: &solidcraft_doc::Model) -> Option<soli
 #[derive(Clone)]
 struct KeptDesign {
     doc: Document,
+    /// The design without the bodies that were only there twice
+    /// ([`super::kept_body::settle_built_again`]) and before any is kept as saved: what Undo gives.
+    before: Arc<Document>,
     model: solidcraft_doc::Model,
     /// What to say.
     said: Vec<String>,
@@ -2150,12 +2157,16 @@ impl Recheck {
                 let keep = edited.is_some() || (against.is_some() && !(differs.is_empty() && refused.is_empty() && new.is_empty())) || doubled();
                 let kept = keep.then(|| {
                     let mut on = Session::with_model(design.clone(), solidcraft_doc::Visibility::default(), model.clone());
-                    let (said, first) = solidcraft_doc::progress::watch(watched.clone(), || match (&edited, &against) {
+                    let (said, first, before) = solidcraft_doc::progress::watch(watched.clone(), || match (&edited, &against) {
                         (Some(early), _) => keep_edited(&mut on, early),
-                        (None, Some(saved)) => (keep_saved_model(&mut on, saved), BTreeMap::new()),
-                        (None, None) => Default::default(),
+                        (None, Some(saved)) => {
+                            let said = keep_saved_model(&mut on, saved);
+                            let before = on.undo.first().map_or_else(|| on.doc.clone(), |step| step.doc.clone());
+                            (said, BTreeMap::new(), before)
+                        }
+                        (None, None) => (Vec::new(), BTreeMap::new(), on.doc.clone()),
                     });
-                    KeptDesign { doc: (*on.doc).clone(), model: on.model, said, first }
+                    KeptDesign { doc: (*on.doc).clone(), before, model: on.model, said, first }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
                 let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
@@ -2391,6 +2402,12 @@ impl Session {
             if let Some(realigned) = &realigned {
                 self.take_piece_names(realigned);
             }
+            // Undoing the edit gives the design as it opened, each body there once.
+            if let Some(kept) = &kept
+                && kept.before != recheck.doc
+            {
+                self.settle_steps(&recheck.doc, &kept.before);
+            }
             // The next rebuild settles the names of the pieces the edit made, of a join it switched
             // on; those stored now are not looked at again.
             // Edited meanwhile: what was worked out is of the design before the edit, and is not
@@ -2432,7 +2449,8 @@ impl Session {
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
         let clean = !self.document_differs();
-        if let Some(KeptDesign { mut doc, model, said, first }) = kept {
+        if let Some(KeptDesign { mut doc, before, model, said, first }) = kept {
+            self.take_settled(before);
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
             // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
@@ -2479,6 +2497,31 @@ impl Session {
             .chain(hardware)
             .chain(to_check)
             .collect()
+    }
+
+    /// Make `settled`, the design as it opened without the bodies that were only there twice, the
+    /// design, in the undo and redo steps too that hold it as it opened (a Hide): it is part of
+    /// opening the design, so no step brings them back. The model is the caller's to take.
+    fn take_settled(&mut self, settled: Arc<Document>) {
+        let mut settled = Arc::unwrap_or_clone(settled);
+        // Named after the file a save gave it meanwhile, as the design is now.
+        settled.name.clone_from(&self.doc.name);
+        if settled == *self.doc {
+            return;
+        }
+        let opened = self.doc.clone();
+        self.set_doc(settled);
+        self.commit_design_token();
+        self.settle_steps(&opened, &self.doc.clone());
+    }
+
+    /// Have the undo and redo steps that hold the design `opened` hold `settled`, the same without
+    /// the bodies that were only there twice ([`Session::take_settled`]).
+    fn settle_steps(&mut self, opened: &Document, settled: &Arc<Document>) {
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| !edited(opened, &step.doc)) {
+            step.doc = settled.clone();
+            step.evaluated = None;
+        }
     }
 
     /// Make `model`, a rebuild's, the design's model, evaluated for the design as it is now by
@@ -2907,19 +2950,17 @@ mod tests {
 
     /// The patch's edges picked from another one on: the same corners, edges, area and volume, with the
     /// crown turned by a third of a turn. That is another shape, alone and stitched to its prism, and
-    /// where the crown is steep only the centre of mass tells: from a crown of 0.25 between straight
-    /// sides, and of 0.3 between these bowed ones. Below that a point looked at on the face does.
+    /// where the crown is steep only the centre of mass tells.
     #[test]
     fn a_crowned_patch_turned_by_a_third_of_a_turn_is_another_shape() {
-        for (bow, crown, steep) in [(0.0, 0.25, true), (1.0, 0.2, false), (1.0, 0.4, true)] {
+        for (bow, crown) in [(0.0, 0.25), (1.0, 0.2)] {
             for (stitch, name) in [(false, "P"), (true, "J")] {
                 let [as_picked, again, second, third] = [0, 0, 1, 2].map(|first| capped(first, bow, crown, stitch));
                 let differs = |to: &Session| difference(as_picked.model.state().body(name).unwrap(), to.model.state().body(name));
-                assert_eq!(differs(&again), None, "sides bowed by {bow}, crown {crown}, {name}");
+                assert_eq!(differs(&again), None, "sides bowed by {bow}, {name}");
                 for turned in [&second, &third] {
                     let said = differs(turned).unwrap_or_default();
-                    let told = said.starts_with(super::CHANGED_CENTRE) || !steep && said.starts_with("its face through ");
-                    assert!(told, "sides bowed by {bow}, crown {crown}, {name}: {said}");
+                    assert!(said.starts_with(super::CHANGED_CENTRE), "sides bowed by {bow}, {name}: {said}");
                 }
             }
         }
