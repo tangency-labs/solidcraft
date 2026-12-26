@@ -435,3 +435,78 @@ fn a_loop_round_a_ring_is_cut_along_its_top_only() {
         assert!(rel(areas(s).iter().sum(), 4.0 * PI * PI * 300.0) < 1e-6, "{:?}", areas(s));
     }
 }
+
+/// A sheet of radius 10 and height 40 about the z axis, from 0 to `turn` degrees.
+fn wall(turn: f64) -> Body {
+    let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: turn.to_radians() };
+    extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 40.0).unwrap()
+}
+
+/// The point of that sheet `degrees` round, at height `z`.
+fn on_wall(degrees: f64, z: f64) -> Vec3 {
+    let t = degrees.to_radians();
+    Vec3::new(10.0 * t.det_cos(), 10.0 * t.det_sin(), z)
+}
+
+/// A line 60 degrees round a wall, from z = 10 to 30, cuts the wall along itself and on to both rims,
+/// not on the far side at 240 degrees (#40052): 10 · π/3 · 40 = 418.879 mm² and the rest. The
+/// smaller piece is on the line's left whatever the wall's turn, also where the other one comes
+/// round behind the line. The tool left as it was made cuts the far side of a 270 degree wall too.
+#[test]
+fn a_line_along_a_wall_leaves_the_far_side_whole() {
+    let line = vec![PathSeg::Line { a: on_wall(60.0, 10.0), b: on_wall(60.0, 30.0) }];
+    let near = 10.0 * PI / 3.0 * 40.0;
+    for turn in [200.0, 270.0, 330.0] {
+        let b = wall(turn);
+        assert_eq!(b.face_count(), 1);
+        let through = curves3d_tool(&b, &[0], vec![line.clone()], None).unwrap();
+        assert!(curves3d_on_faces(&b, &[0], &through).unwrap().is_none(), "an open line is no loop");
+        let held = open_curves3d_on_faces(&b, &[0], &through);
+        // Up to 240 degrees round, there is no far side for the sweep to meet.
+        if turn < 240.0 {
+            assert!(held.unwrap().is_none());
+            continue;
+        }
+        let held = held.unwrap().unwrap();
+        assert_eq!(split_faces(&b, &[0], &through).unwrap().face_count(), 3);
+        let split = split_faces(&b, &[0], &held).unwrap();
+        let a = areas(&split);
+        assert_eq!(a.len(), 2, "{turn}: {a:?}");
+        assert!(rel(a[0], near) < 1e-6 && rel(a[1], 400.0 * f64::to_radians(turn) - near) < 1e-6, "{turn}: {a:?}");
+        let at = |degrees: f64| split.face_within(on_wall(degrees, 20.0), 1e-6).unwrap().unwrap();
+        let sides = split_piece_sides(&split, &[at(30.0), at(250.0)], &held).unwrap().sides;
+        // Swept outwards and drawn upwards, the line has the smaller angles on its left.
+        assert_eq!(sides, vec![vec![Some(true)], vec![Some(false)]], "{turn}");
+    }
+}
+
+/// On a whole cylinder the line cuts where it lies and nowhere else: no edge at 240 degrees.
+#[test]
+fn a_line_along_a_whole_cylinder_leaves_the_back_whole() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+    let side = b.face_within(on_wall(180.0, 20.0), 1e-6).unwrap().unwrap();
+    let line = vec![PathSeg::Line { a: on_wall(60.0, 10.0), b: on_wall(60.0, 30.0) }];
+    let through = curves3d_tool(&b, &[side], vec![line], None).unwrap();
+    let held = open_curves3d_on_faces(&b, &[side], &through).unwrap().unwrap();
+    let face = |s: &Body, degrees: f64| s.face_within(on_wall(degrees, 20.0), 1e-6).unwrap().unwrap();
+    let all = split_faces(&b, &[side], &through).unwrap();
+    assert_ne!(face(&all, 235.0), face(&all, 245.0), "swept through, the back is cut");
+    let one = split_faces(&b, &[side], &held).unwrap();
+    assert_eq!(face(&one, 235.0), face(&one, 245.0));
+    assert_ne!(face(&one, 59.0), face(&one, 61.0));
+    assert!(rel(areas(&one).iter().sum(), 2.0 * PI * 10.0 * 40.0 + 2.0 * PI * 100.0) < 1e-9);
+}
+
+/// A curve keeps its whole sweep where the wall has no far side, and where its continuation leaves
+/// the wall before the edge: an arc round it that ends inside it.
+#[test]
+fn an_open_curve_with_no_far_side_or_leaving_the_wall_keeps_its_whole_sweep() {
+    let held = |b: &Body, w: Vec<PathSeg>| {
+        let tool = curves3d_tool(b, &[0], vec![w], None).unwrap();
+        open_curves3d_on_faces(b, &[0], &tool).unwrap().is_some()
+    };
+    let line = vec![PathSeg::Line { a: on_wall(60.0, 10.0), b: on_wall(60.0, 30.0) }];
+    assert!(!held(&wall(120.0), line));
+    let arc = vec![PathSeg::Arc { a: on_wall(40.0, 20.0), center: Vec3::new(0.0, 0.0, 20.0), axis: Vec3::Z, angle: FRAC_PI_2 / 2.0 }];
+    assert!(!held(&wall(270.0), arc));
+}

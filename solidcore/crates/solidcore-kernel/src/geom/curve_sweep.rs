@@ -170,6 +170,15 @@ pub fn past_span(points: &[Vec3], dir: Vec3, span: [f64; 2], p: Vec3) -> bool {
         .is_some_and(|(_, h)| h < low || h > high)
 }
 
+/// The points `step` to the left and to the right of `at` on a curve that runs along `travel`
+/// there, as the sweep along `dir` sees it: the left is `dir × travel`, as a strip's normal is
+/// ([`Strip`]). `None` for a curve that runs along the sweep.
+#[must_use]
+pub fn beside(at: Point3, travel: Vec3, dir: Vec3, step: f64) -> Option<[Point3; 2]> {
+    let left = dir.cross(travel).unitize().ok()?;
+    Some([at + left * step, at - left * step])
+}
+
 /// A line swept along a direction: the plane through `origin` (the line's start) spanned by `u`,
 /// the unit sweep direction, and `v`, square to it, the line's direction with its part along `u`
 /// taken out: the line runs `length` along `v` (and on along `u`, which the strip, unbounded
@@ -1037,5 +1046,18 @@ mod tests {
         ];
         assert_eq!(loop_turn(&doubled, Vec3::Z), Some(true));
         assert_eq!(loop_turn(&square, Vec3::ZERO), None);
+    }
+
+    /// Seen along +Z, a curve running along +X has +Y on its left; one along the sweep has no left.
+    #[test]
+    fn a_step_beside_a_curve_goes_left_then_right() {
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let sides = beside(at, Vec3::new(4.0, 0.0, 0.0), z, 0.5);
+        assert_eq!(
+            sides,
+            Some([Vec3::new(1.0, 2.5, 3.0), Vec3::new(1.0, 1.5, 3.0)])
+        );
+        assert_eq!(beside(at, z * 2.0, z, 0.5), None);
     }
 }
