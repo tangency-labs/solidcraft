@@ -784,7 +784,7 @@ fn hole_way(
             return Ok(Some((d, None)));
         };
         let span = edge::interval(b, e)?;
-        let mut points = Vec::with_capacity(FOOT_SAMPLES + 1);
+        let mut points = Vec::new();
         for i in 0..=FOOT_SAMPLES {
             #[allow(clippy::cast_precision_loss)]
             let t = i as f64 / FOOT_SAMPLES as f64;
