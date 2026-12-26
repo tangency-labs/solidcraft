@@ -1,1 +1,0 @@
-blend: a fillet or chamfer of 1001 to 4096 edges in one step builds, where the kernel refused more than 1000 edges, and a pattern copies such a blend onto up to 4096 edges in one kernel call (#35335)

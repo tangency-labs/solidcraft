@@ -1,1 +1,0 @@
-offset: a Surface Extend edge picked by a point near the end of its edge takes the edge the point lies on, not the one that shares the corner (#37541)

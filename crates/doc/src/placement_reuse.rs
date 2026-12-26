@@ -788,7 +788,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
-        FeatureKind::PartingDraft { plane, angle: _, method: _, split: _, normal: _, body, exclude: _ } => {
+        FeatureKind::PartingDraft { plane, angle: _, angle2: _, method: _, split: _, normal: _, body, exclude: _ } => {
             no_edge_attachments(f)
                 && local_plane(plane, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
@@ -1082,7 +1082,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 }
         }
         FeatureKind::SheetPath { edge: _, sketch, curves: _, radius: _, body } | FeatureKind::SheetTab { sketch, profiles: _, body } => {
-            no_attachments(f)
+            no_face_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1156,7 +1156,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && profile_ok
                 && fit_ok
         }
-        FeatureKind::FrameMemberTurn { member, angle: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
+        FeatureKind::FrameMemberTurn { member, angle: _, move_across: _, move_up: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
         FeatureKind::FrameTrim { members, to, end: _, gap: _ } => {
             no_attachments(f)
                 && !members.is_empty()
@@ -1324,6 +1324,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        rounds_named_before: _,
+        renamed_faces: _,
         pieces_never_asked: _,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
@@ -1383,6 +1385,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         massless_bodies: _,
         user_materials,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -1456,6 +1459,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups
