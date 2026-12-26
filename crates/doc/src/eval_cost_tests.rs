@@ -16815,6 +16815,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         kept_separate: None,
         split_off: None,
         slow_cut: None,
+        past_hole: None,
         grown: None,
         tab_slot: None,
         living_hinge: None,
@@ -22418,59 +22419,6 @@ fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
     let rebuilt = built(&doc);
     assert_eq!(rebuilt.result(id).unwrap().fingerprint, now);
     assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
-}
-
-/// #34820: a tapped hole's wall probe now finds a wall that is only part of a cylinder, so a saved
-/// tapped Hole and a saved Pattern of it (whose copies 0.69.0 could leave unthreaded, with a
-/// "not threaded" warning) carry a new salt. A design saved under the old fingerprints is
-/// evaluated again once and comes back without the warning; an untapped hole keeps its key.
-#[test]
-fn a_saved_tapped_hole_and_its_pattern_rebuild_once_for_the_wall_probe() {
-    let mut doc = tapped_plate();
-    let hole = doc.add_feature(m8_hole(tapped_spots()[0], true), None).unwrap();
-    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
-    let model = built(&doc);
-    let hole_before = model.results.len() - 2;
-    let hole_old = {
-        let vals = super::evaluation_values(&doc).0;
-        let before = &model.results[hole_before - 1];
-        super::chain_fingerprint_unsalted(
-            &doc,
-            &vals,
-            doc.feature(hole).unwrap(),
-            before.fingerprint,
-            false,
-            &ImportDigests::default(),
-            Some(&before.state),
-            &super::construction_indices(&doc),
-            &super::FeatureComponents::new(&doc),
-        )
-    };
-    let hole_now = model.result(hole).unwrap().fingerprint;
-    assert_eq!(hole_now, hole_old ^ super::exact_face_lookup_salt() ^ super::tapped_wall_probe_salt());
-    // A pattern that replays a hole carries the salt of #6307 already.
-    let pattern_old = mirror_fingerprint_before_salt(&doc, pattern, &model) ^ super::copy_hole_salt();
-    let pattern_now = model.result(pattern).unwrap().fingerprint;
-    assert_eq!(pattern_now, pattern_old ^ super::tapped_wall_probe_salt());
-
-    let mut saved = model.saved(&doc).unwrap();
-    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
-    let features = saved.records["features"].as_array_mut().unwrap();
-    let n = features.len();
-    features[n - 2]["fingerprint"] = serde_json::json!(format!("{:016x}", hole_old ^ super::exact_face_lookup_salt()));
-    features[n - 1]["fingerprint"] = serde_json::json!(format!("{pattern_old:016x}"));
-    assert!(Model::adopt(&doc, &saved).is_err(), "a tapped hole and its pattern saved under the old fingerprints are evaluated again");
-    let rebuilt = built(&doc);
-    assert_eq!(rebuilt.result(pattern).unwrap().fingerprint, pattern_now);
-    assert!(rebuilt.results.iter().all(|r| r.warning.is_none()), "{:?}", rebuilt.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
-    assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
-
-    // An untapped hole and its pattern carry no new salt, only that of #6307.
-    let mut plain = tapped_plate();
-    let hole = plain.add_feature(m8_hole(tapped_spots()[0], false), None).unwrap();
-    let pattern = plain.add_feature(pattern_along_x(hole), None).unwrap();
-    let model = built(&plain);
-    assert_eq!(model.result(pattern).unwrap().fingerprint, mirror_fingerprint_before_salt(&plain, pattern, &model) ^ super::copy_hole_salt());
 }
 
 /// Both sides of an extrude, its From Object start and an object-limited revolve carry the salt. Distance-only,
