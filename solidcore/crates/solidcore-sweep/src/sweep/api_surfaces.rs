@@ -272,12 +272,16 @@ pub fn create_loft_primitive(
     }
     crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut skin.brep, &skin.side_faces)?;
     let near = skin.brep.tolerance();
+    // Between sections whose planes turn, only the walls themselves tell: a station's points lie in
+    // no plane there, so an outline that crosses itself at one says nothing of how far the walls
+    // pass each other.
+    if loft_bend_walls::sections_turn(k, curves_in_each_profile, curves_3d)? {
+        refuse_crossing_round_a_bend(k, &nets, near)?;
+        return Ok(skin);
+    }
     // Flat walls too: a wall lying in one plane still reverses where its ends pass each other.
     for net in &nets {
         refuse_crossing_walls(k, net, &nets, near)?;
-    }
-    if loft_bend_walls::sections_turn(k, curves_in_each_profile, curves_3d)? {
-        refuse_crossing_round_a_bend(k, &nets, near)?;
     }
     Ok(skin)
 }
