@@ -258,6 +258,34 @@ pub fn refine_for_rails(
     solidcore::sweep::loft_rails::refine_for_rails(columns, rails).map_err(refused)
 }
 
+/// The plain loft an application's rails move, across sections some of whose neighbours are equal
+/// and only shifted: it keeps their shape between them
+/// ([`solidcore::sweep::loft_rails::HeldSections`]). `sections[s][k]` holds the control points
+/// of curve `k` of section `s`, each its place and its weight.
+#[derive(Clone, Debug)]
+pub struct HeldSections(solidcore::sweep::loft_rails::HeldSections);
+
+impl HeldSections {
+    /// The loft through `sections` at the increasing parameters `along`; `None` where there is
+    /// nothing to hold, so the application's one curve through them all stays.
+    ///
+    /// # Errors
+    /// [`Error::Refused`] in the kernel's words for sections that do not pair.
+    pub fn of(sections: &[Vec<Vec<[f64; 4]>>], along: &[f64]) -> Result<Option<Self>> {
+        solidcore::sweep::loft_rails::HeldSections::of(sections, along)
+            .map(|held| held.map(Self))
+            .map_err(refused)
+    }
+
+    /// The control points at the loft parameter `v`.
+    ///
+    /// # Errors
+    /// [`Error::Refused`] in the kernel's words.
+    pub fn at(&self, v: f64) -> Result<Vec<Vec<[f64; 4]>>> {
+        self.0.at(v).map_err(refused)
+    }
+}
+
 /// A loft station's curves moved so that the points three or more guide rails guide land on
 /// them, as the kernel's railed loft warps its own stations
 /// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at

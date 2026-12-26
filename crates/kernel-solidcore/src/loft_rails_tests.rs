@@ -1704,3 +1704,27 @@ fn flat_space_region_refuses_what_closing_its_joints_would_hide() {
     let [circle] = &region.holes[..] else { panic!("one hole, not {}", region.holes.len()) };
     assert!(close(circle.signed_area(), -25.0 * PI, 1e-9), "{}", circle.signed_area());
 }
+
+/// A half body's inner side is x+y+z=0: both in-plane basis vectors have
+/// component sum zero, so every point on the side has zero signed distance.
+#[test]
+fn a_rail_loft_keeps_a_tilted_half_body_symmetry_plane() {
+    let x = Vec3::new(1.0, 1.0, 1.0) / cad_geom::det::sqrt(3.0);
+    let y = Vec3::new(1.0, -1.0, 0.0) / cad_geom::det::sqrt(2.0);
+    let z = Vec3::new(1.0, 1.0, -2.0) / cad_geom::det::sqrt(6.0);
+    let data = [(0.0, 10.0, 8.0), (20.0, 14.0, 12.0), (50.0, 6.0, 5.0)];
+    let sections: Vec<_> = data
+        .iter()
+        .map(|&(h, w, top)| {
+            (Plane { origin: z * h, x, y }, Loop2::polygon(&[Vec2::new(0.0, -4.0), Vec2::new(w, -4.0), Vec2::new(w, top), Vec2::new(0.0, top)]))
+        })
+        .collect();
+    let guide: Vec<_> = data.iter().map(|&(h, _, top)| z * h + y * top).collect();
+    let b = loft_with_rails(&sections, &[guide], RailFit::Scale).unwrap();
+    // Points strictly inside the inner side, away from the rail and all caps.
+    // Their hand-derived distance to x+y+z=0 is identically zero.
+    for h in 1..50 {
+        let p = z * f64::from(h) + y * 2.0;
+        assert!(off(&b, p) < 1e-6, "side left the symmetry plane at {p:?}");
+    }
+}

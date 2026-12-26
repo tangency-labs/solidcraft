@@ -803,6 +803,135 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
     }
 }
 
+/// Our own airfoil, two cubic Bezier sides with the front edge at x = 0 and 40 long, at each height
+/// of `equal`, and 0.8 as large, 20 aside, at z 120, lofted along one rail: straight up the front
+/// edges to z 100, then the cubic Bezier `turn` to the tip's.
+fn wing(equal: &[f64], turn: [[f64; 2]; 4]) -> f64 {
+    let mut s = crate::session();
+    let upper = [[0.0, 0.0], [0.0, 6.0], [15.0, 6.0], [40.0, 0.0]];
+    let lower = [[40.0, 0.0], [15.0, -2.0], [0.0, -2.0], [0.0, 0.0]];
+    let sections = equal.iter().map(|&z| (z, 1.0, 0.0)).chain([(120.0, 0.8, 20.0)]);
+    let mut names = Vec::new();
+    for (z, scale, shift) in sections {
+        let name = format!("Z{z}");
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        for side in [upper, lower] {
+            let points: Vec<_> = side.iter().map(|[x, y]| [shift + scale * x, scale * y]).collect();
+            run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        names.push(json!({"sketch": name}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "Guide", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 100]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": turn}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        json!({
+            "sections": names,
+            "rails": [{"sketch": "Guide", "curves": ["l1", "s1"]}],
+            "exact_regions": true, "operation": "new", "body_name": "Wing"
+        }),
+    );
+    measure(&s, "Wing").volume
+}
+
+/// A distant taper must not pinch the straight span between equal airfoils: with a rail that turns
+/// a corner at the last of them, with one that leaves it smoothly, and with three equal airfoils
+/// before the taper.
+///
+/// Green's theorem on the two cubic Beziers gives area 162 mm²: `|1/2 integral(x y' - y x') dt|`.
+/// The tip's area is 0.8² times this. The rail's length lies between its endpoint chords and its
+/// control polygon, so a volume inside the *inner* interval below is also between the least area
+/// and the largest, each times the rail's own length.
+#[test]
+fn a_single_rail_airfoil_loft_keeps_the_equal_sections_span() {
+    let corner: [[f64; 2]; 4] = [[0.0, 100.0], [12.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
+    let smooth: [[f64; 2]; 4] = [[0.0, 100.0], [0.0, 100.0 + 20.0 / 3.0], [20.0, 100.0 + 40.0 / 3.0], [20.0, 120.0]];
+    let maximum = 162.0 * (100.0 + 800.0_f64.sqrt());
+    for (equal, turn) in [(&[0.0, 100.0][..], corner), (&[0.0, 100.0], smooth), (&[0.0, 50.0, 100.0], corner)] {
+        let polygon: f64 = turn.windows(2).map(|w| ((w[1][0] - w[0][0]).det_powi(2) + (w[1][1] - w[0][1]).det_powi(2)).sqrt()).sum();
+        let minimum = 0.8 * 0.8 * 162.0 * (100.0 + polygon);
+        let volume = wing(equal, turn);
+        assert!(volume >= minimum && volume <= maximum, "{equal:?} {turn:?}: volume {volume} outside [{minimum}, {maximum}]");
+        // The unchanged straight span alone contributes 100 * 162 mm³.
+        assert!(volume >= 100.0 * 162.0, "{equal:?} {turn:?}: the equal sections' span pinched: {volume}");
+    }
+}
+
+/// A pipe of radius 5 round a quarter bend of radius 30: four circles, each square to the bend,
+/// lofted along the arc on its outside, of radius 35. Pappus: the volume is the circle's area
+/// times the way of its centre, `25 pi * 15 pi`. No section is another one shifted, so the
+/// stations are on the curve through all four, which strays little from the bend.
+#[test]
+fn a_pipe_lofted_round_a_bend_along_one_rail_keeps_its_size() {
+    let mut s = crate::session();
+    let half = 3.0_f64.sqrt() / 2.0;
+    for (name, x, y) in [("A", 1.0, 0.0), ("B", half, 0.5), ("C", 0.5, half), ("D", 0.0, 1.0)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [30.0 * x, 30.0 * y, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "Outside", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [35, 0], "end": [0, 35], "id": "bend"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        json!({
+            "sections": [{"sketch": "A"}, {"sketch": "B"}, {"sketch": "C"}, {"sketch": "D"}],
+            "rails": [{"sketch": "Outside", "curves": ["bend"]}],
+            "operation": "new", "body_name": "Pipe"
+        }),
+    );
+    let true_volume = 25.0 * PI * 15.0 * PI;
+    let pipe = measure(&s, "Pipe").volume;
+    assert!((pipe - true_volume).abs() < 0.02 * true_volume, "{pipe} against {true_volume}");
+}
+
+/// #26060: a pipe of radius 5.229148 that runs 11.146052 straight on and then round a quarter bend
+/// of radius 22.092426 up to its end, lofted along one rail on the outside: a circle at each end of
+/// the run, half way round the bend, and at its end. Pappus: the volume is the circle's area times
+/// the way of its centre, 11.146052 + 22.092426 pi / 2, 3938.6 mm3. The two circles of the run are
+/// one shape shifted, and the last one has a neighbour on one side only: where the loft arrived
+/// there along the straight line from the circle before, the pipe bulged to 4342.
+#[test]
+fn a_pipe_that_ends_in_its_bend_keeps_its_size() {
+    let mut s = crate::session();
+    let (r, run_on, bend) = (5.229148, 11.146052, 22.092426);
+    let half = 0.5_f64.sqrt();
+    // the bend's centre is at (-bend, run_on), and the pipe turns from +y to -x
+    let round = |radius: f64, x: f64, y: f64| [radius * x - bend, run_on + radius * y];
+    for (name, x, y, start) in [("S0", 1.0, 0.0, true), ("S1", 1.0, 0.0, false), ("S2", half, half, false), ("S3", 0.0, 1.0, false)] {
+        let at = if start { [0.0, 0.0] } else { round(bend, x, y) };
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [at[0], at[1], 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "Outside", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[r, 0], [r, run_on]]}));
+    // each half of the bend by three points: its angles are 0, 22.5, 45, 67.5 and 90 degrees
+    let (long, short) = ((0.5 + half / 2.0).sqrt(), (0.5 - half / 2.0).sqrt());
+    let on = |x: f64, y: f64| round(bend + r, x, y);
+    run(&mut s, "sketch.arc.three_point", json!({"start": [r, run_on], "through": on(long, short), "end": on(half, half), "id": "first"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": on(half, half), "through": on(short, long), "end": on(0.0, 1.0), "id": "second"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        json!({
+            "sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}],
+            "rails": [{"sketch": "Outside", "curves": ["l1", "first", "second"]}],
+            "operation": "new", "body_name": "Pipe"
+        }),
+    );
+    let true_volume = PI * r * r * (run_on + bend * PI / 2.0);
+    let pipe = measure(&s, "Pipe").volume;
+    assert!((pipe - true_volume).abs() < 0.07 * true_volume, "{pipe} against {true_volume}");
+}
+
 /// `loft-rails-taper-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a surface loft
 /// ("Loft", body "Skin") through three sections drawn in a 3D sketch, each two lines through three
 /// points, and along three straight rails through those points. The sections are the first one,

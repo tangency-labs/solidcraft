@@ -1,0 +1,1 @@
+make: a loft along guide rails keeps the shape of neighbouring sections that are equal and only shifted, where a section further on used to narrow or widen it between them; every other railed loft keeps its curve, and so does one that keeps the spacing of before 0.70.0 (#26060)

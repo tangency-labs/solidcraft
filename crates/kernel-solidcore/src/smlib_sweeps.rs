@@ -3228,21 +3228,21 @@ mod imp {
     /// law [`crate::loft_rails::railed`] gives a loft's rails: between each two sections they are
     /// the plain loft there moved so that the points the rails guide land on the rails. The
     /// sections' curves are brought to one form there, so a line pairs with an arc (#12512).
-    /// `reversed` as [`crate::loft_rails::railed`] takes it.
+    /// `reversed` as [`crate::loft_rails::railed`] takes it, and `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
     pub(crate) fn rail_curves(
         sections: &[(Plane, Vec<Piece>)],
         reversed: bool,
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
         runs: bool,
+        homogeneous_spacing: bool,
     ) -> Result<Vec<Vec<Curve>>> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
         let secs = rail_sections(sections, runs)?;
-        let all: Vec<Vec<Curve>> =
-            crate::loft_rails::railed(&secs, true, reversed, rails, fit)?.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
-        Ok(all)
+        let all = crate::loft_rails::railed(&secs, true, reversed, rails, fit, homogeneous_spacing)?;
+        Ok(all.iter().map(|section| section.iter().map(rows_curve).collect()).collect())
     }
 
     /// A railed loft's row curve (homogeneous control points `[x w, y w, z w, w]`) as SMLib takes

@@ -24,7 +24,10 @@
 //! parameters in proportion to the mean distance between their curves' starts. The plain loft
 //! at a parameter `v` moves each control point of each section curve along the curve through
 //! its counterparts in every section (a line between two sections; the kernel's interpolation
-//! of degree `min(3, sections - 1)` at the sections' parameters across more). A rail meets each
+//! of degree `min(3, sections - 1)` at the sections' parameters across more). Where
+//! some neighbouring sections are equal and only shifted, each control point goes from section to
+//! section on its own cubic instead, so the loft keeps their shape between them
+//! ([`HeldSections`]). A rail meets each
 //! section where it crosses the section's plane, at a point of the section's curves within the
 //! loft's tolerance ([`RailLoftOptions::tolerance`]); that point, as a wire parameter
 //! (the curve's index plus the fraction of its parameter range), is the point the rail guides.
@@ -108,10 +111,12 @@
 
 pub mod centerline;
 mod fold;
+mod held;
 pub mod side_planes;
 mod warp;
 
 pub use fold::{folds_back, span_normal, Fold};
+pub use held::{HeldSections, SectionPoints};
 use side_planes::{directions, kept_map, side_planes, SidePlane};
 use warp::{refine_column, warp_station, WARP_SPANS};
 
@@ -237,7 +242,9 @@ pub struct RailLoftOptions {
     /// then. Off, every station's guided points land on the rails.
     pub leaning_warp: bool,
     /// Whether the wires are spaced as before #33625 ([`SkinStarts::homogeneous_spacing`]): for
-    /// a caller that keeps the shape of a loft it made then.
+    /// a caller that keeps the shape of a loft it made then. The plain loft is then also the one
+    /// curve through all the sections it was made with, equal neighbours or not
+    /// ([`HeldSections`]).
     pub homogeneous_spacing: bool,
 }
 
@@ -324,6 +331,16 @@ impl Plain {
             points,
             ..self.clone()
         }
+    }
+
+    /// Its control points, each with its weight.
+    fn weighted_points(&self) -> Vec<[f64; 4]> {
+        let weight = |i: usize| self.weights.as_ref().and_then(|w| w.get(i)).copied();
+        self.points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| [p.x, p.y, p.z, weight(i).unwrap_or(1.0)])
+            .collect()
     }
 
     /// Whether its weights are not all one.
@@ -1312,6 +1329,8 @@ struct Loft<'a> {
     along: Vec<f64>,
     /// Per (curve, control point), its curve across the sections (none for two sections).
     across: Vec<Vec<NurbCurve>>,
+    /// The plain loft where some neighbouring sections are equal, instead of `across`.
+    held: Option<HeldSections>,
     normals: Vec<Vec3>,
     anchors: Vec<Vec<Anchor>>,
     /// The planes its stations keep ([`side_planes()`]).
@@ -1472,6 +1491,15 @@ impl<'a> Loft<'a> {
             *u /= total;
         }
         let across = across_curves(&sections, &along)?;
+        let held = if opts.homogeneous_spacing {
+            None
+        } else {
+            let points: Vec<SectionPoints> = sections
+                .iter()
+                .map(|s| s.iter().map(|(c, _)| c.weighted_points()).collect())
+                .collect();
+            HeldSections::of(&points, &along)?
+        };
         let planes = if rails.len() <= 2 {
             let columns: Vec<Vec<Vec<Point3>>> = (0..n)
                 .map(|k| {
@@ -1500,6 +1528,7 @@ impl<'a> Loft<'a> {
             opts,
             along,
             across,
+            held,
             normals: Vec::new(),
             anchors: Vec::new(),
             planes,
@@ -1610,9 +1639,21 @@ impl<'a> Loft<'a> {
         Ok(out)
     }
 
-    /// The plain loft's control points at `v`.
+    /// The plain loft's control points at `v`, with the first section's weights.
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
-        blend(&self.sections, &self.across, v)
+        let Some(held) = &self.held else {
+            return blend(&self.sections, &self.across, v);
+        };
+        let lead = self.sections.first().ok_or_else(|| invalid("sections"))?;
+        lead.iter()
+            .zip(held.at(v)?)
+            .map(|((c, _), points)| {
+                let points = points.iter().map(|p| Point3::new(p[0], p[1], p[2]));
+                let plain = c.with(points.collect());
+                let nurb = plain.nurb()?;
+                Ok((plain, nurb))
+            })
+            .collect()
     }
 
     /// The plain loft's middle at `v` and its unit direction there (SolidCraft's central
@@ -2527,6 +2568,32 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Refinement must not insert a second interior knot into a degree-one follower
+    /// whose existing knot differs from the leader's within the pairing tolerance.
+    #[test]
+    fn refined_near_knots_stay_valid_in_every_curve() {
+        let section = |knot, z| SectionCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, knot, 1.0, 1.0],
+            points: vec![
+                [10.0, 0.0, z, 1.0],
+                [0.0, 10.0, z, 1.0],
+                [-10.0, 0.0, z, 1.0],
+            ],
+        };
+        // Exercise both column orders: the decision must consider the follower too.
+        for knots in [[0.5 + 1e-10, 0.5], [0.5, 0.5 + 1e-10]] {
+            let columns = vec![vec![section(knots[0], 0.0), section(knots[1], 20.0)]];
+            let refined = refine_for_rails(&columns, 3).unwrap();
+            let column = &refined[0];
+            for c in column {
+                // Three original points plus six new knots; 0.5 is skipped together.
+                assert_eq!(c.points.len(), 9);
+                crate::sweep::loft_sections::runs::check(c).unwrap();
+            }
+        }
     }
 
     fn wire_at(curves: &[SectionCurve], g: f64) -> Point3 {
