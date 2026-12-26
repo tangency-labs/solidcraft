@@ -8941,6 +8941,14 @@ fn a_repeated_parts_holes_are_at_each_of_its_places() {
     let whole = imp.report.holes.bodies[1].holes.clone();
     assert_eq!(second.report.holes.bodies.iter().map(|b| (b.index, b.holes.clone())).collect::<Vec<_>>(), vec![(0, whole)]);
     assert_eq!(second.report.holes.not_read, Vec::<String>::new());
+    // Two occurrences of one name at one place are two places too, each with both holes.
+    let same = text
+        .replace("'Block:1'", "'Block:0'")
+        .replace("#612=ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", "#612=ITEM_DEFINED_TRANSFORMATION('','',#65,#81)");
+    assert_ne!(same, text);
+    let imp = step_import(&same).unwrap();
+    let ids: Vec<(usize, Vec<u64>)> = placed_holes(&imp).into_iter().map(|(b, holes)| (b, holes.into_iter().map(|h| h.0).collect())).collect();
+    assert_eq!(ids, vec![(0, vec![901, 921]), (1, vec![901, 921])]);
 }
 
 /// Each hole of a part with several bodies is the body's that has its face; one without a face is
@@ -8975,6 +8983,12 @@ fn a_hole_belongs_to_the_body_that_has_its_face() {
     let imp = step_import(&stating(&text, &records)).unwrap();
     let ids: Vec<(usize, Vec<u64>)> = placed_holes(&imp).into_iter().map(|(b, holes)| (b, holes.into_iter().map(|h| h.0).collect())).collect();
     assert_eq!(ids, vec![(0, vec![last + 31]), (1, vec![last + 11])]);
+    // Each body imported alone has the same holes, and names the other's.
+    for (body, hole) in [(0, last + 31), (1, last + 11)] {
+        let one = step_import_selection_shared(&stating(&text, &records), Some(body)).unwrap();
+        assert_eq!(placed_holes(&one)[0].1.iter().map(|h| h.0).collect::<Vec<_>>(), vec![hole], "body {body}");
+        assert_eq!(one.report.holes.not_read, vec!["1 hole of part \"Part\" not on the one body imported".to_string()], "body {body}");
+    }
 
     let empty = product(700, "Empty") + &round_hole(720, 704, (unit, context), (4.0, None), "0.,0.,0.", "0.,0.,1.", None);
     let imp = step_import(&stating(&text, &(records + &empty.replace("#9,'mechanical'", "$,'mechanical'").replace(",#8);", ",$);")))).unwrap();

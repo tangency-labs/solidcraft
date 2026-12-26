@@ -146,6 +146,8 @@ struct Batch {
     /// The product definition whose shape the walk was reading ([`Reader::walk_owner`]): the
     /// part whose material its bodies get.
     owner: Option<u64>,
+    /// Which of the places the file puts its parts at ([`Reader::walk_place`]).
+    place: usize,
 }
 
 /// The units of a representation context (GLOBAL_UNIT_ASSIGNED_CONTEXT) and its distance
@@ -393,12 +395,21 @@ struct Reader {
     rep_owner: HashMap<u64, Vec<u64>>,
     /// The holes the file describes, by part ([`Reader::read_holes`]).
     stated_holes: solidcore_step::holes::FileHoles,
-    /// The part each of `bodies` is of ([`Batch::owner`]).
-    owners: Vec<Option<u64>>,
+    /// The part each of `bodies` is of, and which place of it ([`Batch::owner`],
+    /// [`Batch::place`]).
+    owners: Vec<(Option<u64>, usize)>,
     /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
     /// mapped item whose representation is another part's own shape (a mapped-item assembly)
     /// while that is read; `None` outside every product.
     walk_owner: Option<u64>,
+    /// The place the walk is at, of all the places the file puts its parts: two occurrences of a
+    /// part are two, even with one name at one place in space.
+    walk_place: usize,
+    /// How many places the walk has come to.
+    places: usize,
+    /// In an import of one body: how many of its part's bodies the file has before it and after
+    /// it at that place.
+    beside_selected: [usize; 2],
     /// Items that gave no part: reported once when the file could not be read, else (the
     /// body could not be made) at every instance, as the message says.
     unreadable: HashMap<u64, Option<String>>,
@@ -505,6 +516,9 @@ impl Reader {
             stated_holes: solidcore_step::holes::FileHoles::default(),
             owners: Vec::new(),
             walk_owner: None,
+            walk_place: 0,
+            places: 0,
+            beside_selected: [0; 2],
             unreadable: HashMap::new(),
             shown_exactly: HashMap::new(),
             again: HashMap::new(),
@@ -1234,6 +1248,7 @@ impl Reader {
                         product: product.to_string(),
                         instance: instance.map(str::to_string),
                         owner: self.walk_owner,
+                        place: self.walk_place,
                     });
                     for item in batch {
                         self.used_items.insert(item);
@@ -1288,16 +1303,18 @@ impl Reader {
                             // Another part's own shape, mapped here, is read as that part's (the
                             // first by id, of several); one this part owns too stays this part's,
                             // whichever has the lower id (#25169 review, raised by CodeRabbit).
-                            let outer = self.walk_owner;
+                            let (outer, outer_place) = (self.walk_owner, self.walk_place);
                             if let Some(owners) = self.rep_owner.get(&map.rep)
                                 && !outer.is_some_and(|pd| owners.contains(&pd))
                             {
                                 self.walk_owner = owners.first().copied();
+                                self.places += 1;
+                                self.walk_place = self.places;
                             }
                             for r in self.rep_closure(&[map.rep]) {
                                 self.rep_bodies(r, &mm, path, product, instance, out, depth + 1);
                             }
-                            self.walk_owner = outer;
+                            (self.walk_owner, self.walk_place) = (outer, outer_place);
                         }
                         Err(e) => self.warn(format!("mapped item #{item}: {e}")),
                     }
@@ -1425,7 +1442,8 @@ impl Reader {
             let Some(e) = ex.get(item) else { continue };
             let Some(at) = self.plan.get(i).map(|p| p.batch) else { continue };
             let Some(batch) = self.batches.get(at) else { continue };
-            let (m, path, product, instance, owner) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone(), batch.owner);
+            let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
+            let owner = (batch.owner, batch.place);
             let material = self.material_of(item, batch);
             match made {
                 Ok(parallel::Made { body, missing, part, read }) => {
@@ -2006,6 +2024,8 @@ impl Reader {
         self.node_items.clear();
         self.node_placed.clear();
         self.walk_owner = Some(pd);
+        self.places += 1;
+        self.walk_place = self.places;
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
@@ -2757,6 +2777,11 @@ impl LiveReading {
                 return Err(crate::watch::cancelled_error("STEP import"));
             }
             let count = rd.plan.len();
+            let place = |p: &Planned| rd.batches.get(p.batch).map(|b| (b.owner, b.place));
+            if let Some((before, [selected, after @ ..])) = rd.plan.split_at_checked(index) {
+                let beside = |bodies: &[Planned]| bodies.iter().filter(|p| place(p) == place(selected)).count();
+                rd.beside_selected = [beside(before), beside(after)];
+            }
             let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
                 return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
             };

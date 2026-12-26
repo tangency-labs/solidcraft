@@ -30,6 +30,8 @@ struct Part<'a> {
 struct Found {
     index: usize,
     part: u64,
+    /// Which place of the part it is of.
+    place: usize,
     /// The holes it has a face of.
     holes: Vec<usize>,
 }
@@ -53,7 +55,8 @@ impl Reader {
     /// Each body's holes, once the bodies are made. A part's hole is the body's that has its
     /// faces (of each, where several have some), at every place the file puts the part; one
     /// without a face there is the part's first body's. `selected`: the import is one body of the
-    /// file, and the other parts' holes are none of its business.
+    /// file: the other parts' holes are none of its business, and its part's holes that are not
+    /// its own are named.
     pub(super) fn body_holes(&mut self, selected: bool) -> ImportHoles {
         let stated = std::mem::take(&mut self.stated_holes);
         let mut out = ImportHoles { bodies: Vec::new(), not_read: stated.not_read };
@@ -67,7 +70,7 @@ impl Reader {
         }
         let mut faces_left = MAX_FACES_FOUND;
         let mut found: Vec<Found> = Vec::new();
-        for (index, (body, owner)) in self.bodies.iter().zip(&self.owners).enumerate() {
+        for (index, (body, (owner, place))) in self.bodies.iter().zip(&self.owners).enumerate() {
             let Some((id, part)) = owner.and_then(|id| Some((id, parts.get_mut(&id)?))) else { continue };
             let faces = body.face_origin.iter().filter_map(|face| part.by_face.get(face)).flatten();
             let mut holes: Vec<usize> = faces.copied().take(faces_left).collect();
@@ -76,20 +79,34 @@ impl Reader {
             holes.dedup();
             part.made = true;
             part.on_a_body.extend(&holes);
-            found.push(Found { index, part: id, holes });
+            found.push(Found { index, part: id, place: *place, holes });
         }
         // The holes no body has a face of.
-        let faceless: HashMap<u64, Vec<usize>> =
+        let mut faceless: HashMap<u64, Vec<usize>> =
             parts.iter().map(|(id, part)| (*id, (0..part.holes.len()).filter(|i| !part.on_a_body.contains(i)).collect())).collect();
+        // Of a part with other bodies than the selected one, those with a face are the others',
+        // and those without one the first's.
+        if let (true, [before, after], [body]) = (selected, self.beside_selected, found.as_slice())
+            && before + after > 0
+            && let (Some(part), Some(holes)) = (parts.get(&body.part), faceless.get_mut(&body.part))
+        {
+            let of_the_part = holes.len();
+            holes.retain(|i| before == 0 && part.holes.get(*i).is_some_and(|hole| hole.faces.is_empty()));
+            let left_out = of_the_part - holes.len();
+            if left_out > 0 {
+                let holes = if left_out == 1 { "1 hole".to_string() } else { format!("{left_out} holes") };
+                out.not_read.push(format!("{holes} of part \"{}\" not on the one body imported", self.product_name(body.part)));
+            }
+        }
         let mut placed = 0;
-        let mut places: HashSet<(u64, &[String], [u64; 16])> = HashSet::new();
-        for Found { index, part: id, mut holes } in found {
+        let mut places: HashSet<(u64, usize, [u64; 16])> = HashSet::new();
+        for Found { index, part: id, place, mut holes } in found {
             let (Some(body), Some((_, m)), Some(part)) = (self.bodies.get(index), self.instances.get(index), parts.get(&id)) else { continue };
             let mut key = [0u64; 16];
             for (k, x) in key.iter_mut().zip(m.iter().flatten()) {
                 *k = x.to_bits();
             }
-            if places.insert((id, body.path.as_slice(), key)) {
+            if places.insert((id, place, key)) {
                 holes.extend(faceless.get(&id).into_iter().flatten().take(MAX_PLACED_HOLES));
                 holes.sort_unstable();
             }
@@ -119,12 +136,8 @@ impl Reader {
 /// `hole` where the file puts its part.
 fn hole_at(hole: &StatedHole, m: &M4) -> StatedHole {
     let mut hole = hole.clone();
-    let turn = [m[0], m[1], m[2], [0.0, 0.0, 0.0, 1.0]];
-    hole.placement = hole.placement.and_then(|p| {
-        let point = cad_geom::affine::apply_point(m, p.point);
-        let axis = cad_geom::affine::directed_unit(cad_geom::affine::apply_point(&turn, p.axis))?;
-        point.iter().all(|x| x.is_finite()).then_some(HolePlacement { point, axis })
-    });
+    let carried = |p: HolePlacement| cad_geom::affine::carried_axis(m, p.point, p.axis);
+    hole.placement = hole.placement.and_then(carried).map(|(point, axis)| HolePlacement { point, axis });
     if check_class(m).is_some() {
         let detail = "the file places the part scaled, mirrored or sheared, and the stated sizes are the part's before that";
         hole.findings.push(HoleFinding { kind: HoleFindingKind::ScaledPart, detail: detail.into() });
