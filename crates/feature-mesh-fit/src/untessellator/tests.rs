@@ -364,3 +364,154 @@ fn a_box_with_a_needle_step_converts() {
     let volume = closed_volume(&made.brep);
     assert!((volume - 1000.0).abs() < 200.0 * h, "volume {volume}");
 }
+
+/// Closed shaft mesh of `(z, r)` rings, `n` points per ring, capped at both ends.
+fn turned_mesh(rings: &[(f64, f64)], n: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let mut positions = Vec::new();
+    for &(z, r) in rings {
+        for i in 0..n {
+            let (s, c) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.push([r * c, r * s, z]);
+        }
+    }
+    let m = rings.len() as u32;
+    let (bottom, top) = (m * n, m * n + 1);
+    positions.push([0.0, 0.0, rings[0].0]);
+    positions.push([0.0, 0.0, rings[rings.len() - 1].0]);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        for row in 0..m - 1 {
+            let (a, b) = (row * n, (row + 1) * n);
+            triangles.push([a + i, a + j, b + j]);
+            triangles.push([a + i, b + j, b + i]);
+        }
+        triangles.push([bottom, j, i]);
+        triangles.push([top, (m - 1) * n + i, (m - 1) * n + j]);
+    }
+    (positions, triangles)
+}
+
+/// #41169: a straight foot in one row of facets below a ball whose middle sits about half-way up
+/// the foot has both end circles on the ball within tolerance, while the middles of the foot's
+/// sides lie well inside the ball. It must be reconstructed as a cylinder, a sphere, and two
+/// planes, never one sphere swallowing the foot.
+#[test]
+fn a_shafts_straight_foot_under_a_ball_stays_a_cylinder() {
+    let build = |r_foot: f64, h_foot: f64, r_ball: f64, z_center: f64, top_deg: f64, rows: u32| -> Vec<(f64, f64)> {
+        let low_rad = ((h_foot - z_center) / r_ball).det_asin();
+        let high_rad = top_deg.to_radians();
+        let mut rings = vec![(0.0, r_foot)];
+        for k in 0..=rows {
+            let a = low_rad + (high_rad - low_rad) * f64::from(k) / f64::from(rows);
+            let (s, c) = a.det_sin_cos();
+            rings.push((z_center + r_ball * s, r_ball * c));
+        }
+        rings
+    };
+    let cases = [
+        // #41169 main repro
+        ("issue_41169", 23.299, 7.364, 23.595, 3.638_329, 43.0, 9, 96u32),
+        // #41169 comment 1 (ball center exactly half-way up foot)
+        ("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 9, 96u32),
+        // #41169 comment 2 (ball center exactly half-way up foot)
+        ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 9, 96u32),
+        // Coarser ring count where circumferential crease (15 deg) exceeds foot/ball seam (11 deg)
+        ("coarse_24", 23.299, 7.364, 23.595, 3.638_329, 43.0, 9, 24u32),
+    ];
+    for (name, r_foot, h_foot, r_ball, z_c, top_deg, rows, n) in cases {
+        let rings = build(r_foot, h_foot, r_ball, z_c, top_deg, rows);
+        for upside_down in [false, true] {
+            let (bottom, top) = (rings[0].0, rings[rings.len() - 1].0);
+            let used: Vec<(f64, f64)> = if upside_down { rings.iter().map(|&(z, r)| (bottom + top - z, r)).collect() } else { rings.clone() };
+            let (positions, mut triangles) = turned_mesh(&used, n);
+            if upside_down {
+                for t in &mut triangles {
+                    t.swap(1, 2);
+                }
+            }
+            let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+            let faces = &made.brep.faces;
+            let cyls: Vec<f64> = faces
+                .iter()
+                .filter_map(|f| match f.surface {
+                    FaceSurface::Cylinder { radius, .. } => Some(radius),
+                    _ => None,
+                })
+                .collect();
+            let spheres: Vec<f64> = faces
+                .iter()
+                .filter_map(|f| match f.surface {
+                    FaceSurface::Sphere { radius, .. } => Some(radius),
+                    _ => None,
+                })
+                .collect();
+            let planes = faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+            assert_eq!(
+                (cyls.len(), spheres.len(), planes, faces.len()),
+                (1, 1, 2, 4),
+                "{name} (upside_down={upside_down}): got cyls={cyls:?}, spheres={spheres:?}, planes={planes}, total={}",
+                faces.len()
+            );
+            assert!((cyls[0] - r_foot).abs() < 1e-3, "{name} (upside_down={upside_down}): cyl radius {} vs {r_foot}", cyls[0]);
+            assert!((spheres[0] - r_ball).abs() < 1e-3, "{name} (upside_down={upside_down}): sphere radius {} vs {r_ball}", spheres[0]);
+            assert_eq!(made.also_round, 0, "{name} (upside_down={upside_down}): unexpected also_round");
+        }
+    }
+
+    // Upside down and rigidly rotated + translated: same cylinder, sphere, and two planes.
+    let rings = build(23.299, 7.364, 23.595, 3.638_329, 43.0, 9);
+    let flipped: Vec<(f64, f64)> = rings.iter().rev().map(|&(z, r)| (rings[rings.len() - 1].0 - z, r)).collect();
+    let (positions, triangles) = turned_mesh(&flipped, 96);
+    // Rotate by 90 deg about X then translate by (10, -5, 3).
+    let tilted: Vec<[f64; 3]> = positions.iter().map(|&[x, y, z]| [x + 10.0, -z - 5.0, y + 3.0]).collect();
+    let made = reconstruct(&tilted, &triangles, 0.05).unwrap();
+    let cyls = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Cylinder { .. })).count();
+    let spheres = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Sphere { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((cyls, spheres, planes, made.brep.faces.len()), (1, 1, 2, 4), "tilted flipped");
+
+    // Tapered cone foot under a ball whose both end circles lie on the ball: cone + sphere + 2 planes.
+    let cone_low = (-12.0_f64).to_radians().det_sin_cos();
+    let mut cone_rings = vec![(3.638_329 + 23.595 * cone_low.0, 23.595 * cone_low.1)];
+    cone_rings.extend_from_slice(&rings[1..]);
+    let (positions, triangles) = turned_mesh(&cone_rings, 96);
+    let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+    let cones = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Cone { .. })).count();
+    let spheres = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Sphere { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((cones, spheres, planes, made.brep.faces.len()), (1, 1, 2, 4), "cone foot under ball");
+
+    // Straight foot under a torus whose tube centre sits half-way up the foot: cylinder + torus + 2 planes.
+    let (major, minor) = (5.0, 20.0);
+    let low_rad = 10.0_f64.to_radians();
+    let high_rad = 45.0_f64.to_radians();
+    let r_foot = major + minor * low_rad.det_cos();
+    let z_c = minor * low_rad.det_sin();
+    let mut torus_rings = vec![(0.0, r_foot)];
+    for k in 0..=9u32 {
+        let a = low_rad + (high_rad - low_rad) * f64::from(k) / 9.0;
+        let (s, c) = a.det_sin_cos();
+        torus_rings.push((z_c + minor * s, major + minor * c));
+    }
+    let (positions, triangles) = turned_mesh(&torus_rings, 96);
+    let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+    let cyls = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Cylinder { .. })).count();
+    let tori = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Torus { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((cyls, tori, planes, made.brep.faces.len()), (1, 1, 2, 4), "straight foot under torus");
+
+    // Negative check: a multi-row ball with a cut-short last row stays one sphere + two planes.
+    let short_ball: Vec<(f64, f64)> = [15.0_f64, 30.0, 45.0, 60.0, 65.4]
+        .into_iter()
+        .map(|deg| {
+            let (s, c) = deg.to_radians().det_sin_cos();
+            (14.71 * s, 14.71 * c)
+        })
+        .collect();
+    let (positions, triangles) = turned_mesh(&short_ball, 24);
+    let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+    let spheres = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Sphere { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((spheres, planes, made.brep.faces.len()), (1, 2, 3), "ball with cut-short last row");
+}

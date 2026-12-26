@@ -3431,3 +3431,62 @@ fn reconstruct_keeps_a_plate_under_a_shaft_with_its_end_cut_from_one_corner() {
     let (least, most) = (136_890.0 + frusta(&outline), 136_890.0 + PI * 45.0 * 45.0 * 55.0 + quarter_round(37.0, 8.0));
     assert!(got > least - 0.5 && got < most + 0.5, "shaft on a plate: {got}, not from {least} to {most}");
 }
+
+/// #41169: a shaft's straight foot in one row of facets below a ball whose centre sits about half-way
+/// up the foot has both end circles on the ball within 0.05 mm, while the middles of the foot's sides
+/// lie 0.15–0.38 mm inside it. Reconstruct keeps the foot as a cylinder and the ball as a sphere,
+/// matching the closed-form volume `π r² h + π (R² (z₂ - z₁) - (z₂³ - z₁³) / 3)`.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
+    let foot_rings = |r_foot: f64, h_foot: f64, r_ball: f64, z_c: f64, top_deg: f64, rows: u32| -> (Vec<(f64, f64)>, f64) {
+        let low_rad = ((h_foot - z_c) / r_ball).det_asin();
+        let high_rad = top_deg.to_radians();
+        let mut rings = vec![(0.0, r_foot)];
+        for k in 0..=rows {
+            let a = low_rad + (high_rad - low_rad) * f64::from(k) / f64::from(rows);
+            let (s, c) = a.det_sin_cos();
+            rings.push((z_c + r_ball * s, r_ball * c));
+        }
+        let z1 = h_foot - z_c;
+        let z2 = r_ball * high_rad.det_sin();
+        let exact = PI * r_foot * r_foot * h_foot + PI * (r_ball * r_ball * (z2 - z1) - (z2 * z2 * z2 - z1 * z1 * z1) / 3.0);
+        (rings, exact)
+    };
+
+    // #41169 main repro: cyl 12558.51 + zone 17318.90 = 29877.41 mm³ (was 30093.94), both ways up
+    // and with either flat-end triangulation.
+    let (rings, exact) = foot_rings(23.299, 7.364, 23.595, 3.638_329, 43.0, 9);
+    assert!((exact - 29_877.41).abs() < 0.02, "issue_41169 closed-form {exact}");
+    for from_a_corner in [false, true] {
+        for (got, faces, also_round) in converted_part(&rings, 96, Some("0.05 mm"), from_a_corner) {
+            assert!(!also_round, "issue_41169 (corner={from_a_corner}): unexpected also_round");
+            assert_eq!(
+                (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+                (Some(&1), Some(&1), Some(&2), 4),
+                "issue_41169 (corner={from_a_corner}): {faces:?}"
+            );
+            assert!((got - exact).abs() < 0.1, "issue_41169 (corner={from_a_corner}): got {got} vs exact {exact}");
+        }
+    }
+
+    // #41169 comment cases (ball centre exactly half-way up the foot): exact 65219.15 mm³ (was
+    // 65679.51) and 3970.50 mm³ (was 3999.38). Checked here in the orientation that passes the
+    // kernel's seam check on `main` (the upright triangulation currently trips SMLib's pre-existing
+    // Test #36 missing-seam check tracked in #40638; `solidcraft-feature-mesh-fit` tests both
+    // orientations directly).
+    for (name, r_foot, h_foot, r_ball, z_c, top_deg, want) in
+        [("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 65_219.15), ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 3_970.50)]
+    {
+        let (rings, exact) = foot_rings(r_foot, h_foot, r_ball, z_c, top_deg, 9);
+        assert!((exact - want).abs() < 0.02, "{name} closed-form {exact} vs {want}");
+        let [_, (got, faces, also_round)] = converted_part(&rings, 96, Some("0.05 mm"), false);
+        assert!(!also_round, "{name}: unexpected also_round");
+        assert_eq!(
+            (faces.get("cylinder"), faces.get("sphere"), faces.get("plane"), faces.values().sum::<usize>()),
+            (Some(&1), Some(&1), Some(&2), 4),
+            "{name}: {faces:?}"
+        );
+        assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
+    }
+}

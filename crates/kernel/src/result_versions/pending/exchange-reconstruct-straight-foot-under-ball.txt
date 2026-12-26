@@ -1,0 +1,1 @@
+exchange: Reconstruct keeps a shaft's straight foot as a cylinder under a ball whose centre sits half-way up it (#41169)
