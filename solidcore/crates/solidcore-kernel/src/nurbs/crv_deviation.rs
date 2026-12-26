@@ -248,10 +248,17 @@ pub fn certified_distance_floor(a: &Curve) -> Result<f64> {
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a rational or 2D curve, a number not finite, or knots not clamped;
+/// `InvalidInput` for a rational or 2D curve, a number not finite, knots not clamped, or a
+/// `within` that is no bound (not finite, or negative);
 /// [`QueryFailure::BoundOverflows`] when the bound overflows the floating range.
 pub fn onto_unit_interval(c: &Curve, within: f64) -> Result<Option<(Curve, f64)>> {
     check(c, OP_UNIT)?;
+    if !(within.is_finite() && within >= 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_UNIT,
+            "a bound not finite or negative",
+        ));
+    }
     let mut unit = c.clone();
     let (Some(&lo), Some(&hi)) = (c.knots().first(), c.knots().last()) else {
         return Ok(None);
@@ -2014,5 +2021,15 @@ mod tests {
         assert_eq!(onto_unit_interval(&endless, within).unwrap(), None);
         let unclamped = Curve::new(pw(3), 1, vec![0.0, 1.0, 2.0, 3.0, 4.0]).unwrap();
         assert!(onto_unit_interval(&unclamped, within).is_err());
+        // What is no bound is refused, also where nothing would have been added to it.
+        for no_bound in [f64::NAN, f64::INFINITY, -1e-9] {
+            for c in [&on_unit, &one_span, &lost] {
+                let refused = onto_unit_interval(c, no_bound);
+                assert!(
+                    matches!(refused, Err(SolidError::InvalidInput { .. })),
+                    "{no_bound}: {refused:?}"
+                );
+            }
+        }
     }
 }

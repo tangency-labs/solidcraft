@@ -8,6 +8,7 @@
 //! |---------------------------------|----------|
 //! | [`WithinFit`]                   | none     |
 //! | [`refit_within`]                | none     |
+//! | [`refit_within_on_unit`]        | none     |
 //! | [`refit_to_count`]              | none     |
 //! | [`closed_curvature_continuous`] | none     |
 //! | [`own_end_directions`]          | none     |
@@ -26,9 +27,10 @@
 //! its knots are among the tighter one's. The search stops when every span is within the
 //! tolerance and every reach is positive, or when the next knots would need more control
 //! points than allowed, or a middle has no floating-point room inside its span. It makes one
-//! fit and one certificate for every span it adds. [`refit_to_count`] runs the same search with
-//! no tolerance, until the fit has the control points asked. A tolerance below what the certificate's
-//! rounding terms come to for the source ([`certified_distance_floor`]) is one no span's
+//! fit and one certificate for every span it adds. [`refit_within_on_unit`] runs the same search
+//! with the tolerance held by the fit as it is mapped onto `[0, 1]`. [`refit_to_count`] runs the
+//! same search with no tolerance, until the fit has the control points asked. A tolerance below
+//! what the certificate's rounding terms come to for the source ([`certified_distance_floor`]) is one no span's
 //! bound can come within: the search then stops after its first fit.
 //!
 //! A held end's leg is formed along its direction, `P_0 + s T_0`, and stored in floating
@@ -62,7 +64,7 @@ use crate::limits;
 use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_RAD};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_deviation::{
-    certified_distance_by_span, certified_distance_floor, SpanDistance,
+    certified_distance_by_span, certified_distance_floor, onto_unit_interval, SpanDistance,
 };
 use crate::nurbs::crv_fit::end_directions::approx_end_directions;
 use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
@@ -150,7 +152,34 @@ pub fn refit_within(
             "a tolerance not finite and positive",
         ));
     }
-    search(source, p, Some(tolerance), start, end, most)
+    search(source, p, Some(tolerance), false, start, end, most)
+}
+
+/// [`refit_within`] for a caller that maps the fit onto `[0, 1]` ([`onto_unit_interval`]): the
+/// rounding of the mapped knots counts, so a fit within `tolerance` only before the mapping does
+/// not end the search, and the next one is tried. The result is the fit on `source`'s own domain
+/// with its bound there. The search also stops where that rounding alone is past `tolerance`,
+/// which a smaller distance on the source's own domain does not make up for, and, as
+/// [`refit_within`], on a fit within it whose knots `[0, 1]` cannot keep apart.
+///
+/// # Errors
+///
+/// Those of [`refit_within`] and of [`onto_unit_interval`].
+pub fn refit_within_on_unit(
+    source: &Curve,
+    p: usize,
+    tolerance: f64,
+    start: Option<Vec3>,
+    end: Option<Vec3>,
+    most: usize,
+) -> Result<WithinFit> {
+    if !positive(tolerance) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tolerance not finite and positive",
+        ));
+    }
+    search(source, p, Some(tolerance), true, start, end, most)
 }
 
 /// Whether a curve whose two ends have the derivatives `lo` (at its start) and `hi` (at its
@@ -233,15 +262,17 @@ pub fn refit_to_count(
     start: Option<Vec3>,
     end: Option<Vec3>,
 ) -> Result<WithinFit> {
-    search(source, p, None, start, end, count)
+    search(source, p, None, false, start, end, count)
 }
 
 /// The search of the module docs, to `tolerance` where it is given (else until `most` control
-/// points), for [`refit_within`] and [`refit_to_count`].
+/// points), for [`refit_within`], [`refit_within_on_unit`] (`on_unit`: the fit mapped onto `[0, 1]`
+/// is held to the tolerance) and [`refit_to_count`].
 fn search(
     source: &Curve,
     p: usize,
     tolerance: Option<f64>,
+    on_unit: bool,
     start: Option<Vec3>,
     end: Option<Vec3>,
     most: usize,
@@ -384,7 +415,14 @@ fn search(
         // (`ends_held` tells): more knots would only shorten it.
         if let Some(tolerance) = tolerance {
             if !start_short && !end_short && worst.iter().all(|&w| w <= tolerance) {
-                return Ok(done);
+                let mapped = if on_unit {
+                    onto_unit_interval(&done.curve, bound)?.map_or(bound, |(_, b)| b)
+                } else {
+                    bound
+                };
+                if mapped <= tolerance || mapped - bound > tolerance {
+                    return Ok(done);
+                }
             }
             // Under the floor of the source's own rounding no span's bound comes within the
             // tolerance, whatever is halved.
