@@ -2778,6 +2778,53 @@ impl FilletBrep {
             marks,
             kept,
             deleted,
+            None,
+            None,
+            mark_locks,
+            env,
+            |id| {
+                if id == solver_id {
+                    Ok(solver)
+                } else {
+                    Err(invalid(
+                        OP_TRIM,
+                        "fillet geometry solver does not match retained solver",
+                    ))
+                }
+            },
+        )
+    }
+
+    /// [`Self::trim_original_surfaces_with_solver`], also recording each rail's inside
+    /// (`matched_faces`) and outside (`kept_side`) original faces so a multi-geometry session can
+    /// catch a flood that leaked across another geometry's rail into a kept face.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trim_original_surfaces_tracking(
+        &self,
+        k: &Kernel,
+        g: FilletGeomId,
+        fillet_brep: &mut Brep,
+        target: &mut Brep,
+        marks: &mut impl TrimOriginalSurfacesMarks,
+        kept: &mut Vec<FaceId>,
+        deleted: &mut Vec<FaceId>,
+        matched_faces: &mut Vec<FaceId>,
+        kept_side: &mut Vec<FaceId>,
+        mark_locks: &[MarkLock],
+        env: &TrimOriginalSurfacesEnv<'_>,
+        solver_id: FilletSolverId,
+        solver: &FilletSolver,
+    ) -> Result<bool> {
+        self.trim_original_surfaces_resolved(
+            k,
+            g,
+            fillet_brep,
+            target,
+            marks,
+            kept,
+            deleted,
+            Some(matched_faces),
+            Some(kept_side),
             mark_locks,
             env,
             |id| {
@@ -3003,6 +3050,8 @@ impl FilletBrep {
         marks: &mut impl TrimOriginalSurfacesMarks,
         kept: &mut Vec<FaceId>,
         deleted: &mut Vec<FaceId>,
+        mut session_matched: Option<&mut Vec<FaceId>>,
+        mut session_kept_side: Option<&mut Vec<FaceId>>,
         mark_locks: &[MarkLock],
         env: &TrimOriginalSurfacesEnv<'_>,
         solver: impl FnOnce(FilletSolverId) -> Result<&'s FilletSolver>,
@@ -3265,6 +3314,20 @@ impl FilletBrep {
                         let faces2 = edge::faces(target, brep_edge, None)?;
                         if faces2.len() == 1 {
                             continue;
+                        }
+                        if let Some(m) = matched_orig_face {
+                            if let Some(out) = session_matched.as_deref_mut() {
+                                if !out.contains(&m) {
+                                    out.push(m);
+                                }
+                            }
+                        }
+                        if let Some(adj) = adj_orig_face {
+                            if let Some(out) = session_kept_side.as_deref_mut() {
+                                if !out.contains(&adj) {
+                                    out.push(adj);
+                                }
+                            }
                         }
 
                         // get MarkType for MatchedOrigFace->Context
