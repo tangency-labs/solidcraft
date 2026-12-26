@@ -1928,6 +1928,9 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 pub(crate) enum Absorbed {
     Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
+    /// The change stays on the body, which is kept as it was saved (see
+    /// [`SurfaceSheet::kept_as_saved`]).
+    OnSavedBody,
 }
 
 pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh: bool, drawn: Option<&Drawn>) -> Result<Vec<(usize, Absorbed)>> {
@@ -1962,6 +1965,9 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         // A sheet's body that keeps a change the sheet can't hold has drifted from the sheet:
         // what later features change of it stays on it.
         if sk.altered_by.is_some() {
+            if sk.kept_as_saved.is_some() {
+                out.push((i, Absorbed::OnSavedBody));
+            }
             continue;
         }
         // An end face moved across a bend stays on the body, one face as it was picked: built again

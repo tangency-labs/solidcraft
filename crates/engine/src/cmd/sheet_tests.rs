@@ -16088,6 +16088,180 @@ fn a_sheet_kept_as_an_earlier_release_saved_it_is_still_sheet_metal() {
     }
 }
 
+/// Steps after a sheet metal body that is kept as an earlier release saved it (#41034). What takes
+/// or adds material works on the body shown, so its volume changes by what the step itself takes,
+/// worked out by hand; it used to put this version's body in its place without a word. A sheet
+/// metal feature and the flat pattern can't work on that body: they say so, and it stays. After
+/// Use Rebuilt Body both work, and a cut made before it stays.
+#[test]
+fn a_step_after_a_sheet_kept_as_saved_works_on_the_body_shown() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let volume_of = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+    // The design, the sheet's thickness, a free corner's y, the middle of its left edge.
+    for (file, t, corner, edge) in [
+        ("sheet-cut-on-face-0.69.0.sc", 2.0, 0.0, 15.0),
+        ("sheet-cut-loses-a-bend-0.70.0.sc", 1.0, 60.0, 40.0),
+        ("sheet-flange-cut-across-bend-near-end-0.67.1.sc", 2.0, 0.0, 40.0),
+    ] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": fixtures.join(file).to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said:?}");
+        let kept = volume_of(&s);
+        let y = edge - 5.0;
+        let hole =
+            |x: i32| ("solid.cylinder", json!({"radius": 1, "height": 20, "base": [x, y, -10], "axis": "Z", "operation": "cut", "name": "Later"}));
+        let block =
+            |z: f64, h: f64| ("solid.box", json!({"corner": [4, y, z], "length": 3, "width": 3, "height": h, "operation": "new", "body_name": "T"}));
+        let combine = |how: &str| ("solid.combine", json!({"target": "Plate", "tools": ["T"], "operation": how}));
+        let bore = PI * t;
+        let steps: Vec<(&str, Vec<(&str, Value)>, f64)> = vec![
+            ("cylinder", vec![hole(6)], -bore),
+            ("box", vec![("solid.box", json!({"corner": [4, y, -10], "length": 3, "width": 3, "height": 20, "operation": "cut"}))], -9.0 * t),
+            ("hole", vec![("solid.hole", json!({"position": [6, y, t], "diameter": 2}))], -bore),
+            (
+                "extrude",
+                vec![
+                    ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+                    ("sketch.circle.center", json!({"center": [6, y], "radius": 1})),
+                    ("sketch.finish", json!({})),
+                    ("solid.extrude", json!({"sketch": "Round", "through_all": true, "direction": "symmetric", "operation": "cut"})),
+                ],
+                -bore,
+            ),
+            ("combine cut", vec![block(-10.0, 20.0), combine("cut")], -9.0 * t),
+            ("combine join", vec![block(t, 5.0), combine("join")], 45.0),
+            ("fillet", vec![("solid.fillet", json!({"edges": [[0, corner, t / 2.0]], "radius": 2}))], -(4.0 - PI) * t),
+            ("chamfer", vec![("solid.chamfer", json!({"edges": [[0, corner, t / 2.0]], "distance": 2}))], -2.0 * t),
+            (
+                "pattern",
+                vec![hole(6), ("solid.pattern.rectangular", json!({"features": ["Later"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 5}))],
+                -2.0 * bore,
+            ),
+            (
+                "mirror",
+                vec![hole(6), ("solid.mirror", json!({"features": ["Later"], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}))],
+                -2.0 * bore,
+            ),
+            ("moved", vec![("solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0]})), hole(6)], -bore),
+        ];
+        for (what, calls, change) in steps {
+            let n = s.doc.features.len();
+            for (id, p) in calls {
+                run(&mut s, id, p);
+            }
+            let got = volume_of(&s) - kept;
+            assert!((got - change).abs() < 1e-3, "{file} {what}: {got} against {change}");
+            while s.doc.features.len() > n {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert!((volume_of(&s) - kept).abs() < 1e-6, "{file} {what}: undone");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (id, p) in [
+            ("sheet.flange", json!({"edges": [[0, edge, t]], "height": 15})),
+            ("sheet.hem", json!({"edges": [[0, edge, t]], "length": 5})),
+            ("sheet.fold", json!({"points": [[-200, (corner - 10.0_f64).abs(), t], [300, (corner - 10.0_f64).abs(), t]], "angle": "30 deg"})),
+            ("sheet.unfold", json!({})),
+            ("sheet.flat_pattern", json!({"body": "Plate"})),
+            ("sheet.export_dxf", json!({"body": "Plate", "path": dir.path().join("flat.dxf")})),
+            ("sheet.export_bend_table", json!({"body": "Plate"})),
+        ] {
+            let n = s.doc.features.len();
+            let said = s.execute(id, &p).unwrap_err().to_string();
+            assert!(said.contains("`Plate` is kept as it was saved") && said.contains("Use Rebuilt Body"), "{file} {id}: {said}");
+            assert_eq!(s.doc.features.len(), n, "{file} {id}");
+            assert!((volume_of(&s) - kept).abs() < 1e-6, "{file} {id}: the body stays");
+        }
+
+        // Saved and opened again, the cut is still in the body as it was saved.
+        let (id, p) = hole(6);
+        run(&mut s, id, p);
+        let again = dir.path().join("again.sc");
+        run(&mut s, "file.save", json!({"path": again}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": again}));
+        assert!((volume_of(&s) - kept + bore).abs() < 1e-3, "{file}: opened again");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert!((volume_of(&s) - kept + bore).abs() < 1e-3, "{file}: computed again");
+
+        run(&mut s, "timeline.use_rebuilt", json!({}));
+        let rebuilt = volume_of(&s);
+        assert!((rebuilt - kept + bore).abs() > 1.0, "{file}: this version's body, {rebuilt}");
+        run(&mut s, "timeline.suppress", json!({"feature": "Later", "suppressed": true}));
+        assert!((volume_of(&s) - rebuilt - bore).abs() < 1e-3, "{file}: the cut is in this version's body too");
+        run(&mut s, "sheet.flat_pattern", json!({"body": "Plate"}));
+        run(&mut s, "sheet.unfold", json!({}));
+    }
+}
+
+/// Two flanges of a body kept as an earlier release saved it: a Corner Join of theirs says that it
+/// can't work on that body, and the body stays (#41034).
+#[test]
+fn a_corner_join_on_a_sheet_kept_as_saved_says_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-inside-corner-gap-0.69.1.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(s.settle_recheck(true).join(" ").contains("came out differently"));
+    let (kept, n) = (volume(&mut s), s.doc.features.len());
+    for body in [json!(null), json!("Tray")] {
+        let p = json!({"covering": "F2:side:l4|F2:top", "covered": "F2:side:l3|F2:top", "kind": "full_overlap", "body": body});
+        let said = s.execute("sheet.corner_join", &p).unwrap_err().to_string();
+        assert!(said.contains("`Tray` is kept as it was saved") && said.contains("Use Rebuilt Body"), "{said}");
+        assert_eq!((volume(&mut s), s.doc.features.len()), (kept, n));
+    }
+}
+
+/// Designs 0.72.0 and 0.73.0 saved with a sheet metal body kept as saved, its cut 20 long, while the
+/// timeline makes that cut 30 long (`sheet-kept-*.sc`).
+/// - `cut`: a hole after it, which put the rebuilt body in its place. The design opens with the body
+///   it was saved with and says that this version makes another; Undo shows the hole in the body
+///   that was kept, a bore of radius 1 through 2.5 less than the 20541.206 it had.
+/// - `lip`: a flange after that hole. It opens as saved too, and the flange says what it drops.
+/// - `drawn`: a drawing with a flat pattern view of it. The view says why it can't be drawn, and an
+///   export is refused with that instead of writing the flat of another body.
+/// - `same`: the kept body is what the timeline makes. Its flat, its drawing and their export work.
+#[test]
+fn designs_saved_after_a_step_on_a_sheet_kept_as_saved_open_as_saved() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let plate = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    let open = |file: &str| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": fixtures.join(file).to_string_lossy()}));
+        let first = plate(&s);
+        let said = s.settle_recheck(true).join(" ");
+        assert!((plate(&s) - first).abs() < 1e-6, "{file}: shown as saved once the rebuild ends, {said}");
+        (s, said)
+    };
+    let kept = 20541.206;
+    for (file, saved) in [("sheet-kept-cut-0.72.0.sc", 20114.768), ("sheet-kept-cut-0.73.0.sc", 20114.768), ("sheet-kept-lip-0.73.0.sc", 20339.54)] {
+        let (mut s, said) = open(file);
+        assert!((plate(&s) - saved).abs() < 1e-3, "{file}: {}", plate(&s));
+        assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{file}: {said:?}");
+        run(&mut s, "edit.undo", json!({}));
+        if file.contains("cut") {
+            assert!((plate(&s) - (kept - 2.5 * PI)).abs() < 1e-3, "{file}: {}", plate(&s));
+        } else {
+            let warned = s.model.results.iter().find(|r| r.name == "Lip").and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert!(warned.contains("`Plate` was kept as it was saved") && warned.contains("Later last, is not kept"), "{warned:?}");
+        }
+    }
+    for (file, drawn) in [("sheet-kept-drawn-0.72.0.sc", false), ("sheet-kept-drawn-0.73.0.sc", false), ("sheet-kept-same-0.73.0.sc", true)] {
+        let (mut s, said) = open(file);
+        assert!((plate(&s) - kept).abs() < 1e-3 && !said.contains("came out differently"), "{file}: {} {said:?}", plate(&s));
+        let mut replies = vec![s.execute("sheet.flat_pattern", &json!({"body": "Plate"}))];
+        run(&mut s, "drawing.open", json!({"drawing": "Untitled"}));
+        replies.push(s.execute("drawing.export", &json!({"sheet": "Sheet 1", "format": "svg"})));
+        for reply in replies {
+            match reply {
+                Ok(_) => assert!(drawn, "{file}: a flat of another body"),
+                Err(e) => assert!(!drawn && e.to_string().contains("`Plate` is kept as it was saved"), "{file}: {e}"),
+            }
+        }
+    }
+}
+
 /// `sheet-converted-keys-0.66.0.sc`, saved by 0.66.0, rebuilds to the same body, so nothing is
 /// kept as saved: its flat pattern, DXF and bend table work as it opens, once the rebuild ends,
 /// and after a save and an open, without Use Rebuilt Body.
