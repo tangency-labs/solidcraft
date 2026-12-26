@@ -545,7 +545,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   another is cut there is no offset of the edge (a piece of the intersection that a periodic
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
-  by that curve.
+  by that curve. The exact arcs of one conic that end where the two surfaces are tangent (two
+  equal cylinders cross in two ellipses, which cross there) are then one arc
+  (`offset_geometry_creation/whole_conics.rs`), its UV curves dropped anew and their lifts proved
+  within the edge's tolerance; an edge that runs past the tangent point lies on it whole.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent

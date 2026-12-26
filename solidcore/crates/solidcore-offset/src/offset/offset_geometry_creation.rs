@@ -263,6 +263,7 @@ mod thread_cap_rail;
 mod thread_corner;
 use thread_corner::ThreadCornerEnd;
 mod thread_separator;
+mod whole_conics;
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_standard_solver::p1::CircularCrossSectionFsg;
@@ -2492,8 +2493,10 @@ fn mate_intersection<O: SolutionObject + Copy + PartialEq>(
 /// rounding (3.4e-11 in `a_tilted_box_top_meets_its_sides_at_the_exact_plane_meets`)
 /// where the marched piece is on both to 1e-15.
 ///
-/// (not upstream, #17210) Then one curve through a tangent point of the surfaces
-/// ([`join_through_tangent_points`], at the edge's B-rep tolerance `tol`).
+/// (not upstream, #40910 and #17210) Then one curve through a tangent point of the
+/// surfaces, at the edge's B-rep tolerance `tol`: the exact arcs of one conic
+/// ([`whole_conics::join_conic_arcs`]) and the marched pieces
+/// ([`join_through_tangent_points`]).
 ///
 /// # Errors
 ///
@@ -2590,6 +2593,14 @@ fn mate_exact_pieces(
             }
         }
     }
+    let mate = whole_conics::Mate {
+        surfaces,
+        domains,
+        drop_tol: ssi_tol,
+        tol,
+        sine: det::sin(tangency_tol_radians.abs().min(PI / 2.0)),
+    };
+    whole_conics::join_conic_arcs(k, ssi, &mate)?;
     join_through_tangent_points(k, ssi, surfaces, tol, tangency_tol_radians)
 }
 
@@ -3003,6 +3014,23 @@ fn piece_ends(
             _ => return Ok(None),
         }
     }
+    ends_of_piece(k, ssi, piece)
+}
+
+/// The ends of piece `piece` of `ssi`; `None` for a piece without its UV curves, one that is a
+/// point, or one with no tangent at an end.
+fn ends_of_piece(
+    k: &Kernel,
+    ssi: &SurfaceIntersection,
+    piece: usize,
+) -> Result<Option<[PieceEnd; 2]>> {
+    let (Some(c3), Some(Some(uv1)), Some(Some(uv2))) = (
+        ssi.curves_3d.get(piece),
+        ssi.surface1_uv_curves.get(piece),
+        ssi.surface2_uv_curves.get(piece),
+    ) else {
+        return Ok(None);
+    };
     if c3.is_degenerate(k, EFF_ZERO, None)? {
         return Ok(None);
     }
@@ -13994,6 +14022,121 @@ mod tests {
         let mut rational = BSplineCurve::from_data(3, 4, 8, 3, &rpw, &u).unwrap();
         assert_eq!(rational.remove_knot_certified(1.0, 1, 1e9).unwrap(), 0);
         assert_eq!(rational.knots(None).unwrap().0, vec![0.0, 1.0, 2.5]);
+    }
+
+    /// solidcraft#40910: two cylinders of radius 5 about x and about z cross in the ellipses
+    /// `(±5 sin a, 5 cos a, 5 sin a)`, which cross at (0, 5, 0) and (0, -5, 0), where the
+    /// cylinders are tangent. Cut there and at both cylinders' seams, the arcs are joined through
+    /// the tangent points and end at seams only: each ellipse whole where both seams run through
+    /// (0, 5, 0), else in two arcs. They still go round each ellipse once, and are on both
+    /// cylinders within the deviation given.
+    #[test]
+    fn exact_arcs_through_a_tangent_point_are_one_arc() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        for ([turn1, turn2], cut, joined) in [
+            ([0.0, 0.0], 4, 2),
+            ([0.7, 2.0], 8, 4),
+            ([0.0, 2.0], 6, 4),
+            ([PI, PI], 4, 2),
+        ] {
+            // the seam of each: its frame's x axis, turned from y about its axis; each as its
+            // B-spline net, which is what a mate's extended walls are
+            let cylinder = |y: Vec3, turn: f64| {
+                let (s, c) = (det::sin(turn), det::cos(turn));
+                let (x, y) = (c * Vec3::Y + s * y, c * y - s * Vec3::Y);
+                let mut cone = crate::surface::cone::Cone::new_cylinder_bounded(
+                    -20.0 * x.cross(y),
+                    x,
+                    y,
+                    5.0,
+                    0.0,
+                    360.0,
+                    40.0,
+                    false,
+                    false,
+                    true,
+                );
+                cone.make_nurb(&k).unwrap();
+                Surface::from(cone.rev().base().clone())
+            };
+            let (s1, s2) = (cylinder(Vec3::Z, turn1), cylinder(-Vec3::X, turn2));
+            let [d1, d2] = [&s1, &s2].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+            let mut ssi = SurfaceIntersection::default();
+            for side in [1.0, -1.0] {
+                let mut cuts = [0.0, 180.0, turn1.to_degrees(), -side * turn2.to_degrees()]
+                    .map(|a: f64| a.rem_euclid(360.0))
+                    .to_vec();
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup();
+                cuts.push(cuts[0] + 360.0);
+                for span in cuts.windows(2) {
+                    let arc = Curve::from(
+                        Ellipse::new(
+                            &k,
+                            Point3::ZERO,
+                            Vec3::Y,
+                            Vec3::new(side, 0.0, 1.0) / 2.0_f64.sqrt(),
+                            Extent1d::from_min_max(span[0], span[1]),
+                            5.0,
+                            5.0 * 2.0_f64.sqrt(),
+                            &crate::curve::ellipse::EllipseOptions::default(),
+                        )
+                        .unwrap(),
+                    );
+                    let uvs = [(&s1, &d1), (&s2, &d2)].map(|(s, d)| {
+                        let ivl = arc.natural_interval();
+                        s.drop_curve::<NoObject>(&k, d, &arc, &ivl, 0.25 * tol, true, None, true)
+                            .unwrap()
+                            .uv_curves
+                    });
+                    let [uv1, uv2] = uvs.map(|uv| <[Curve; 1]>::try_from(uv).unwrap());
+                    ssi.curves_3d.push(arc);
+                    ssi.surface1_uv_curves.extend(uv1.map(Some));
+                    ssi.surface2_uv_curves.extend(uv2.map(Some));
+                    ssi.curve_types.push(TsectCurveType::default());
+                    ssi.deviations.push(tol);
+                }
+            }
+            assert_eq!(ssi.curves_3d.len(), cut);
+            let mate = whole_conics::Mate {
+                surfaces: [&s1, &s2],
+                domains: [&d1, &d2],
+                drop_tol: 0.25 * tol,
+                tol,
+                sine: det::sin(0.5_f64.to_radians()),
+            };
+            whole_conics::join_conic_arcs(&k, &mut ssi, &mate).unwrap();
+            assert_eq!(ssi.curves_3d.len(), joined, "{turn1} {turn2}");
+            assert_eq!(ssi.surface1_uv_curves.len(), joined);
+            assert_eq!(ssi.surface2_uv_curves.len(), joined);
+            assert_eq!(ssi.curve_types.len(), joined);
+            assert_eq!(ssi.deviations.len(), joined);
+            let mut round = 0.0;
+            for (i, c) in ssi.curves_3d.iter().enumerate() {
+                let CurveKind::Ellipse(e) = c.kind() else {
+                    panic!("not an ellipse");
+                };
+                round += e.step_interval().length();
+                let side = e.position().y_axis().x.signum();
+                let ivl = c.natural_interval();
+                for j in 0..=16 {
+                    let t = ivl.evaluate(f64::from(j) / 16.0);
+                    let at = c.evaluate_point(&k, t).unwrap();
+                    assert!((at.x - side * at.z).abs() < 1e-12, "{at:?}");
+                    assert!((det::hypot(at.y, at.z) - 5.0).abs() < 1e-12, "{at:?}");
+                    for (surface, uvs) in [
+                        (&s1, &ssi.surface1_uv_curves),
+                        (&s2, &ssi.surface2_uv_curves),
+                    ] {
+                        let w = uvs[i].as_ref().unwrap().evaluate_point(&k, t).unwrap();
+                        let lifted = surface.evaluate_point(&k, Point2::new(w.x, w.y)).unwrap();
+                        assert!(lifted.distance(at) <= ssi.deviations[i] + 1e-12, "{at:?}");
+                    }
+                }
+            }
+            assert!((round - 720.0).abs() < 1e-9, "{turn1} {turn2}: {round}");
+        }
     }
 
     /// #17210: a saddle `z = x y` and the plane `z = 0` are tangent at the origin, where the

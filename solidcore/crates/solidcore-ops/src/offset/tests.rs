@@ -25642,3 +25642,104 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// A round pipe of diameter `d` with one sharp corner, as a circle swept along two straight legs
+/// makes it: 40 from `at` along x, then 60 at `angle` degrees to it in the xz plane, each leg cut
+/// at the plane that halves the corner and the two joined. The pipe's seam stands `seam` radians
+/// round from y; every length is times `size`. With the pipe, the centres of its two ends.
+#[allow(clippy::disallowed_methods)] // closed-form placement of the test body, not ops geometry
+fn cornered_pipe(at: [f64; 3], d: f64, angle: f64, seam: f64, size: f64) -> (Body, [[f64; 3]; 2]) {
+    use crate::boolean::boolean;
+    use crate::sweep::{sweep_placed, Curve, SweepFrame};
+    let turn = angle.to_radians();
+    let (s, c) = det::sin_cos(turn);
+    let (sin, cos) = det::sin_cos(seam);
+    let along = |x: f64| [at[0] + x * size, at[1], at[2]];
+    let corner = along(40.0);
+    let about = |b: &Body, by: f64| {
+        let turned = crate::affine::rotation(corner, [0.0, -1.0, 0.0], by).unwrap();
+        b.transform(&turned).unwrap();
+    };
+    // the leg along x from `from` to `to`, less what is past the plane through the corner whose
+    // normal leans `lean` from x: before the plane for the first leg, after it for the second
+    let leg = |from: f64, to: f64, cutter: f64, lean: f64| {
+        let circle = Curve::Arc {
+            center: along(from),
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, cos, sin],
+            radius: 0.5 * d * size,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let path = Curve::Line {
+            start: along(from),
+            end: along(to),
+        };
+        let bar = sweep_placed(&[circle], &[path], SweepFrame::Follow, true)
+            .unwrap()
+            .0;
+        let low = [
+            corner[0] + cutter * size,
+            at[1] - 50.0 * size,
+            at[2] - 50.0 * size,
+        ];
+        let cut = make_box(low, [100.0 * size; 3]).unwrap();
+        about(&cut, lean);
+        boolean(bar, cut, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let first = leg(0.0, 65.0, 0.0, 0.5 * turn);
+    let second = leg(15.0, 100.0, -100.0, -0.5 * turn);
+    about(&second, turn);
+    let pipe = boolean(first, second, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let end = [corner[0] + 60.0 * size * c, at[1], at[2] + 60.0 * size * s];
+    (pipe, [at, end])
+}
+
+/// solidcraft#40910: a round pipe with one sharp corner, hollowed. At the corner the wall's inner
+/// edge is one ellipse, where two equal cylinders cross; a second one crosses it at the two
+/// points where the cylinders touch, and the ellipse came in halves cut there. An edge that ran
+/// past such a point was cut short, or put on a half of the other ellipse, and the shell was
+/// refused at 6, 10, 14, 16 and 20 mm while others built.
+///
+/// The mitre plane halves the turn, so a disc of radius r centred on the path loses on one leg what
+/// it gains on the other: a swept disc's volume is pi r^2 times the path's length, 100. The wall
+/// t leaves pi (r^2 - (r - t)^2) 100 with both ends open, and pi (r - t)^2 t more for the end
+/// left closed.
+#[test]
+fn a_round_pipe_with_a_sharp_corner_is_hollowed_at_every_diameter() {
+    crate::test_corpus::rig_fixes();
+    let hollow = |at, d: f64, angle, seam, size: f64, t: f64, both: bool| {
+        let what = format!("{d} mm, {angle} degrees, seam {seam}, size {size}, both ends {both}");
+        let (pipe, [start, end]) = cornered_pipe(at, d, angle, seam, size);
+        let o = order(&pipe);
+        let mut open = vec![through(&pipe, &o, end)];
+        if both {
+            open.push(through(&pipe, &o, start));
+        }
+        let (r, inner) = (0.5 * d, 0.5 * d - t);
+        let floor = if both { 0.0 } else { t };
+        let wall = PI * (r * r * 100.0 - inner * inner * (100.0 - floor)).abs();
+        let want = wall * size * size * size;
+        shells_to(&pipe, &open, t * size, want, &what);
+    };
+    let o = [0.0; 3];
+    for d in [6.0, 10.0, 14.0, 16.0, 20.0] {
+        hollow(o, d, 90.0, 0.0, 1.0, 2.0, true);
+    }
+    hollow(o, 10.0, 90.0, 0.0, 1.0, 2.0, false);
+    hollow(o, 14.0, 90.0, 0.0, 1.0, 0.5, true);
+    for angle in [20.0, 120.0] {
+        hollow(o, 14.0, angle, 0.0, 1.0, 2.0, true);
+    }
+    // the seam elsewhere than where the cylinders touch, far from the origin, large and small
+    hollow(o, 14.0, 90.0, 0.4, 1.0, 2.0, true);
+    hollow([5000.0, -700.0, 300.0], 14.0, 90.0, 0.0, 1.0, 2.0, true);
+    hollow(o, 14.0, 90.0, 0.0, 100.0, 2.0, true);
+    hollow(o, 14.0, 90.0, 0.0, 0.01, 2.0, true);
+    // outward: the wall lies round the pipe
+    hollow(o, 10.0, 90.0, 0.0, 1.0, -2.0, true);
+}
