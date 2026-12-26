@@ -1965,6 +1965,55 @@ fn a_projection_saved_past_an_old_sweep_s_coplanar_strip_is_found_again() {
 }
 
 #[test]
+fn drawing_on_another_sketch_endpoint_or_midpoint_projects_and_stays_linked() {
+    let mut s = Session::default();
+    let ref_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Reference"}))["sketch"].as_u64().unwrap();
+    let ref_line = ids(&run(&mut s, "sketch.line", json!({"points": [[5, 0], [45, 0]], "infer": false}))["curves"])[0].clone();
+    let ref_info = inspect(&mut s);
+    let ref_start = ref_info["curves"].as_array().unwrap().iter().find(|c| c["id"] == ref_line).unwrap()["start"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let working_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Working"}))["sketch"].as_u64().unwrap();
+    let start_snap = format!("sketch:{ref_sketch}:p:{ref_start}");
+    let mid_snap = format!("sketch:{ref_sketch}:mid:{ref_line}");
+    let drawn = run(&mut s, "sketch.line", json!({"points": [start_snap, [5, 20]], "infer": false}));
+    let drawn_id = ids(&drawn["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let drawn_start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == drawn_id).unwrap()["start"].clone();
+    let p_start = si["points"].as_array().unwrap().iter().find(|p| p["id"] == drawn_start).unwrap();
+    assert!(p_start["link"].is_string(), "endpoint snap creates a linked projected point: {p_start}");
+    assert_eq!(p_start["fixed"], true);
+
+    let mid_line = run(&mut s, "sketch.line", json!({"points": [mid_snap, [25, 20]], "infer": false}));
+    let mid_line_id = ids(&mid_line["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let mid_start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == mid_line_id).unwrap()["start"].clone();
+    let mid_idx = si["points"].as_array().unwrap().iter().position(|p| p["id"] == mid_start).unwrap();
+    assert!(
+        si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "midpoint" && c["p"] == mid_idx),
+        "midpoint snap constrains the new line start to the projected line's midpoint: {si}"
+    );
+    let links_before = si["links"].as_array().unwrap().len();
+    // Reusing the same snaps reuses the existing projection links instead of failing or duplicating.
+    run(&mut s, "sketch.line", json!({"points": [start_snap, mid_snap], "infer": false}));
+    let si_after = inspect(&mut s);
+    assert_eq!(si_after["links"].as_array().unwrap().len(), links_before);
+    // Moving the source line updates both the snapped endpoint and midpoint in Working.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": ref_sketch}));
+    let ref_end = inspect(&mut s)["curves"].as_array().unwrap().iter().find(|c| c["id"] == ref_line).unwrap()["end"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.move_point", json!({"point": ref_start, "to": [15, 0]}));
+    run(&mut s, "sketch.move_point", json!({"point": ref_end, "to": [55, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sk = &st.sketch(working_sketch).unwrap().sketch;
+    let p_start = sk.points.iter().find(|p| Some(p.id.as_str()) == drawn_start.as_str()).unwrap();
+    let p_mid = sk.points.iter().find(|p| Some(p.id.as_str()) == mid_start.as_str()).unwrap();
+    assert!((p_start.pos.x - 15.0).abs() < 1e-6, "endpoint follows source: {p_start:?}");
+    assert!((p_mid.pos.x - 35.0).abs() < 1e-6, "midpoint follows source: {p_mid:?}");
+}
+
+#[test]
 fn drawing_on_a_model_vertex_projects_it() {
     let mut s = Session::default();
     box_part(&mut s);

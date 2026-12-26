@@ -1962,6 +1962,32 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
         h.frames(2);
         assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
     }
+    // Snapping to the reference line's midpoint or endpoint produces a linked snap argument (#41651),
+    // and clicking creates linked geometry in the active sketch.
+    h.app.start("sketch.line");
+    h.frames(3);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    let proj = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let mid_snap = super::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert_eq!(mid_snap.1.as_deref(), Some(format!("sketch:{reference}:mid:edge").as_str()));
+    let [ex, ey] = h.at(&json!({"world":[-20,-10,0]})).unwrap();
+    let end_snap = super::sketch_point_at(&h.app, &proj, egui::pos2(ex as f32, ey as f32)).unwrap();
+    assert!(
+        end_snap.1.as_deref().is_some_and(|arg| arg.starts_with(&format!("sketch:{reference}:p:"))),
+        "endpoint snap returns a linked sketch point ref: {end_snap:?}"
+    );
+    // Once the reference line is already projected into the active sketch, snapping to its
+    // midpoint reuses that projected line instead of dropping an unlinked midpoint.
+    h.app.run("sketch.project", json!({"refs":[{"sketch":reference,"curve":"edge"}]})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move":[x,y]})).unwrap();
+    h.frames(2);
+    let proj = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let mid_projected = super::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert!(mid_projected.1.as_deref().is_some_and(|arg| arg.starts_with("mid:")), "midpoint snap reuses the projected curve: {mid_projected:?}");
 }
 
 /// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
