@@ -19,14 +19,14 @@ What is written:
 |---|---|
 | Datum on a face | `DATUM_FEATURE` with a `GEOMETRIC_ITEM_SPECIFIC_USAGE` per face, its `DATUM`, and the `SHAPE_ASPECT_RELATIONSHIP` between them |
 | Datum on a model edge | the same, with one `GEOMETRIC_ITEM_SPECIFIC_USAGE` of the edge's `EDGE_CURVE` |
-| Datum on a Ø or R dimension | one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` named by the datum's letters, its `applies_to` derived (itself), with a `GEOMETRIC_ITEM_SPECIFIC_USAGE` per cylinder, cone or sphere face the dimension's circle lies on, its `DATUM`, and the `SHAPE_ASPECT_RELATIONSHIP` between them; the dimension's value and tolerance hang on it as on a `DIMENSIONAL_SIZE` |
+| Datum on a ⌀ or R dimension | one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` named by the datum's letters, its `applies_to` the record itself, with a `GEOMETRIC_ITEM_SPECIFIC_USAGE` per cylinder, cone or sphere face the dimension's circle lies on, its `DATUM`, and the `SHAPE_ASPECT_RELATIONSHIP` between them; the dimension's value and tolerance hang on it as on a `DIMENSIONAL_SIZE` |
 | Frame | the characteristic's tolerance entity (`FLATNESS_TOLERANCE`, `POSITION_TOLERANCE` and so on) with its zone value as a `LENGTH_MEASURE_WITH_UNIT`, on a `SHAPE_ASPECT` of the controlled faces |
 | Frame on a model edge | the same tolerance entity, on a `SHAPE_ASPECT` of the edge's `EDGE_CURVE` |
 | Frame's datums | `DATUM_SYSTEM` of `DATUM_REFERENCE_COMPARTMENT`s, primary first, Ⓜ or Ⓛ as a simple datum reference modifier |
 | Ⓜ or Ⓛ on the zone | `GEOMETRIC_TOLERANCE_WITH_MODIFIERS` |
-| Ø or SØ zone | `TOLERANCE_ZONE` with `TOLERANCE_ZONE_FORM` `cylindrical or circular` or `spherical` |
-| Ø or R dimension on a plane | `DIMENSIONAL_SIZE` named `diameter` or `radius` on a `SHAPE_ASPECT` of the cylinder, cone or sphere faces its circle lies on |
-| Ø or R with a count (`4×`) | `DIMENSIONAL_SIZE` on a `COMPOSITE_GROUP_SHAPE_ASPECT` described as `pattern of features`, related by a `SHAPE_ASPECT_RELATIONSHIP` to one `SHAPE_ASPECT` per like feature with its faces. The kernel finds the like features: the whole round holes (or bosses) of the body with the measured one's radius and length, within the body's tolerance. A count that does not match how many there are is not written |
+| ⌀ or S⌀ zone | `TOLERANCE_ZONE` with `TOLERANCE_ZONE_FORM` `cylindrical or circular` or `spherical` |
+| ⌀ or R dimension on a plane | `DIMENSIONAL_SIZE` named `diameter` or `radius` on a `SHAPE_ASPECT` of the cylinder, cone or sphere faces its circle lies on |
+| ⌀ or R with a count (`4×`) | `DIMENSIONAL_SIZE` on a `COMPOSITE_GROUP_SHAPE_ASPECT` described as `pattern of features`, related by a `SHAPE_ASPECT_RELATIONSHIP` to one `SHAPE_ASPECT` per like feature with its faces. The kernel finds the like features: the whole round holes (or bosses) of the body with the measured one's radius and length, within the body's tolerance. A count that does not match how many there are is not written |
 | Distance between two projected model edges, or faces seen edge-on | `DIMENSIONAL_LOCATION` named `linear distance` between two `SHAPE_ASPECT`s, each with a `GEOMETRIC_ITEM_SPECIFIC_USAGE` of the `EDGE_CURVE` the end was projected from |
 | Angle between two projected model edges, or faces seen edge-on | `ANGULAR_LOCATION` named `angular location` between two `SHAPE_ASPECT`s of the edges' `EDGE_CURVE`s, angle selection `.SMALL.` under 180°, `.EQUAL.` at 180° and `.LARGE.` above; its value and limits are `PLANE_ANGLE_MEASURE_WITH_UNIT`s in the file's radian unit |
 | Distance from a projected circle's centre | the same, with a `CENTRE_OF_SYMMETRY` at that end, derived by a `SHAPE_ASPECT_DERIVING_RELATIONSHIP` from a `SHAPE_ASPECT` of the hole's or boss's cylinder face and identified with its axis, an `AXIS1_PLACEMENT` in a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` named `supplemental geometry` |
@@ -36,11 +36,13 @@ What is written:
 | ISO 286 class (`H7`, `g6`) | `PLUS_MINUS_TOLERANCE` of a `LIMITS_AND_FITS` with the deviation letters, `hole` or `shaft` by their case, and the grade |
 | Exact (basic) or auxiliary dimension | a `DESCRIPTIVE_REPRESENTATION_ITEM` named `dimensional note`, `theoretical` or `auxiliary`, among the items of its `SHAPE_DIMENSION_REPRESENTATION`; a basic dimension has no tolerance |
 
-Not written yet, each listed in `not_written`: frames on a dimension other than Ø or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than Ø or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
+Not written yet, each listed in `not_written`: frames on a dimension other than ⌀ or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than ⌀ or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
+
+Datum letters belong to a component, so two components can each have a datum A. The file holds each letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
 
 The export is flat: for a design with components, list the bodies in `bodies`, or give `visible_only: true` (the app lists every placed body). `face_names` and `stamp` work with `pmi`.
 
-[samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a Ø position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
+[samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a ⌀ position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
 
 ## Reading it back
 
@@ -54,6 +56,6 @@ What comes in:
 |---|---|
 | `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`) |
 | `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's first face |
-| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a Ø zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
+| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
 
-Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane), spherical zones (SØ), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies.
+Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane), spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies.
