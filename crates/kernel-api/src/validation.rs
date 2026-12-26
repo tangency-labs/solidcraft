@@ -99,6 +99,63 @@ pub trait BodyChecks: crate::Backend {
         let _ = body;
         Ok(None)
     }
+    /// The faces of `body` narrower than `limit` mm: where the largest circle found that fits on
+    /// the face, measured straight through space, is smaller than that ([`NarrowFace::width`]). A
+    /// face the kernel cannot measure is in [`Measured::failed`], never taken for a wide one.
+    ///
+    /// # Errors
+    /// The record cannot be made, or the work was cancelled.
+    fn narrow_faces(&self, body: &Self::Form, limit: f64) -> Result<Measured<NarrowFace>, String>;
+    /// The edges of `body` that lie further than `limit` mm from a face they bound, each with the
+    /// largest distance found: sampled along the edge, each sample to the face's exact surface. An
+    /// edge the kernel cannot measure is in [`Measured::failed`], never taken for a close one.
+    ///
+    /// # Errors
+    /// The record cannot be made, or the work was cancelled.
+    fn loose_edges(&self, body: &Self::Form, limit: f64) -> Result<Measured<LooseEdge>, String>;
+}
+
+/// What measuring every face or every edge of a body gave.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Measured<T> {
+    /// Those past the limit, in the record's order.
+    pub found: Vec<T>,
+    /// Those that could not be measured: the index in the body's record, and why.
+    pub failed: Vec<(usize, String)>,
+}
+
+impl<T> Default for Measured<T> {
+    fn default() -> Self {
+        Measured { found: Vec::new(), failed: Vec::new() }
+    }
+}
+
+/// A narrow face of a body ([`BodyChecks::narrow_faces`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NarrowFace {
+    /// The face's index in the body's record.
+    pub face: usize,
+    /// The diameter of the largest circle found that fits on it, in mm. The search may miss a place
+    /// up to 5 % wider.
+    pub width: f64,
+    /// Its exact area over its width, in mm: how long a strip of that width it is. `None` where
+    /// its area could not be measured.
+    pub length: Option<f64>,
+    /// The circle's centre, on the face, in mm.
+    pub at: [f64; 3],
+}
+
+/// An edge of a body that lies off a face it bounds ([`BodyChecks::loose_edges`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LooseEdge {
+    /// The edge's index in the body's record.
+    pub edge: usize,
+    /// The index of the face it lies furthest from.
+    pub face: usize,
+    /// How far, in mm: the largest of the samples.
+    pub gap: f64,
+    /// The point of the edge that lies so far, in mm.
+    pub at: [f64; 3],
 }
 
 /// An edge of a body that runs through the inside of one of its faces ([`BodyChecks::crossing`]).

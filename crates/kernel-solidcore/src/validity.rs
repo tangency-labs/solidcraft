@@ -7,6 +7,7 @@ use cad_geom::plane_geom::PlaneGeom as _;
 use crate::native::refuse_mesh;
 use crate::{Body, brep_record};
 
+use solidcraft_kernel_api::validation::{LooseEdge, Measured, NarrowFace};
 pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
 
 /// Runs every validity check this build has on `body`.
@@ -50,6 +51,84 @@ pub fn crossing(body: &Body) -> Result<Option<solidcraft_kernel_api::validation:
     let (decoded, order) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
     let found = decoded.first_crossing(&order).map_err(|e| e.to_string())?;
     Ok(found.map(|c| solidcraft_kernel_api::validation::Crossing { edge: c.edge, face: c.face, at: c.at }))
+}
+
+/// The faces of `body` narrower than `limit` mm ([`solidcore_ops::query::Query::face_narrower_than`]
+/// on each face of the body's record), each with its exact area over that width.
+///
+/// # Errors
+/// The record cannot be made; the work was cancelled.
+pub(crate) fn narrow_faces(body: &Body, limit: f64) -> Result<Measured<NarrowFace>, String> {
+    let mut out = Measured::default();
+    // a mesh body has no B-rep faces to measure
+    if body.is_mesh() {
+        return Ok(out);
+    }
+    let record = brep_record(body).map_err(|e| e.to_string())?;
+    let query = solidcore_ops::query::Query::new(&record);
+    for face in 0..record.faces.len() {
+        if crate::watch::stopped() {
+            return Err(crate::watch::cancelled_error("measuring the faces").to_string());
+        }
+        match crate::watch::under_stop(|| query.face_narrower_than(face, limit)) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                let area = body.face_area(face).ok().flatten();
+                out.found.push(NarrowFace { face, width: found.width, length: area.and_then(|a| found.length(a)), at: found.at });
+            }
+            // Stopped part way is no answer about this face.
+            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("measuring the faces").to_string()),
+            Err(e) => out.failed.push((face, e.to_string())),
+        }
+    }
+    // The last face's area may have been stopped.
+    if crate::watch::stopped() {
+        return Err(crate::watch::cancelled_error("measuring the faces").to_string());
+    }
+    Ok(out)
+}
+
+/// The edges of `body` with a point further than `limit` mm from a face they bound
+/// ([`solidcore_ops::Body::edge_face_gap_samples`], on the kernel's own form of the body), each
+/// with the face it lies furthest from.
+///
+/// # Errors
+/// The record cannot be made or imported; the work was cancelled.
+pub(crate) fn loose_edges(body: &Body, limit: f64) -> Result<Measured<LooseEdge>, String> {
+    let mut out = Measured::default();
+    // a mesh body has no B-rep edges to measure
+    if body.is_mesh() {
+        return Ok(out);
+    }
+    let record = brep_record(body).map_err(|e| e.to_string())?;
+    let form = body.ops_body_result("measuring the edges", || crate::KernelError::Invalid(String::new())).map_err(|e| e.to_string())?;
+    let (held, order) = &*form;
+    for (edge, uses) in record.edges.iter().map(|e| &e.uses).enumerate() {
+        let mut faces: Vec<usize> = uses.iter().map(|u| u.face as usize).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        let mut loose: Option<LooseEdge> = None;
+        for face in faces {
+            if crate::watch::stopped() {
+                return Err(crate::watch::cancelled_error("measuring the edges").to_string());
+            }
+            match crate::watch::under_stop(|| held.edge_face_farthest_sample(order, edge, face, limit)) {
+                Ok(None) => {}
+                Ok(Some(far)) => {
+                    if loose.is_none_or(|l| far.distance.value > l.gap) {
+                        loose = Some(LooseEdge { edge, face, gap: far.distance.value, at: far.edge_point });
+                    }
+                }
+                Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("measuring the edges").to_string()),
+                Err(e) => {
+                    out.failed.push((edge, e.to_string()));
+                    break;
+                }
+            }
+        }
+        out.found.extend(loose);
+    }
+    Ok(out)
 }
 
 /// Whether `body` passes through itself at one of `count` planes between each two neighbours of

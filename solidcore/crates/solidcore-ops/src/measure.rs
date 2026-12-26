@@ -1402,6 +1402,35 @@ impl Body {
         }
     }
 
+    /// Of the kernel's gap samples between record edge `edge` and record face `face` (`order`,
+    /// [`Body::edge_face_gap_samples`]) the one furthest from the face, where it is further than
+    /// `limit` mm; `None` where every sample is within it. The largest sample, not a bound: the
+    /// edge is not looked at between samples.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a `limit` that is not a number and those of
+    /// [`Body::edge_face_largest_gap`] and [`Body::edge_face_gap_samples`].
+    pub fn edge_face_farthest_sample(
+        &self,
+        order: &Order,
+        edge: usize,
+        face: usize,
+        limit: f64,
+    ) -> Result<Option<GapSample>> {
+        if limit.is_nan() {
+            return Err(Error::Argument);
+        }
+        // The distances alone first: an edge on its face needs no sample's proved bounds.
+        if self.edge_face_largest_gap(order, edge, face)? <= limit {
+            return Ok(None);
+        }
+        let samples = self.edge_face_gap_samples(order, edge, face)?;
+        Ok(samples
+            .into_iter()
+            .max_by(|a, b| a.distance.value.total_cmp(&b.distance.value))
+            .filter(|s| s.distance.value > limit))
+    }
+
     /// A proved bound on how far the trims of record edge `edge` (`order`) stand from it: for
     /// every use of the edge that stores a trim, the use's face at the trim is within the
     /// returned distance of the edge's curve at the same parameter, over the edge's whole

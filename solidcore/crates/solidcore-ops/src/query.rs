@@ -23,6 +23,24 @@ pub struct OutlineStretch {
     pub whole: bool,
 }
 
+/// The largest circle that fits on a face ([`Query::face_narrower_than`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceWidth {
+    /// Its diameter (mm).
+    pub width: f64,
+    /// Its centre, on the face.
+    pub at: [f64; 3],
+}
+
+impl FaceWidth {
+    /// How long a strip as wide as this circle is with `area` mm² (mm): exact for a rectangle and
+    /// for a band round a cylinder. `None` where that is no length.
+    #[must_use]
+    pub fn length(&self, area: f64) -> Option<f64> {
+        solidcore::eval::query::strip_length(area, self.width)
+    }
+}
+
 /// A record ready for exact queries (see the module docs).
 #[derive(Debug)]
 pub struct Query<'a> {
@@ -144,6 +162,28 @@ impl<'a> Query<'a> {
         self.inner
             .edge_points(e, sag)
             .map(|v| v.into_iter().map(|(t, p)| (t, record_vec3(p))).collect())
+    }
+
+    /// How wide face `f` is where it is narrower than `limit` mm: the largest circle that fits on
+    /// it, measured straight through space ([`solidcore::eval::query::Query::face_narrower_than`],
+    /// where what is proved and what is searched is set out). `None` where a circle `limit` wide
+    /// fits.
+    ///
+    /// # Errors
+    /// [`crate::Error::Refused`] for a `limit` that is not finite and above 0, a face the record
+    /// does not have, one whose surface or trims cannot be read, or one not known to lie closely
+    /// enough to the surface it is measured on; [`crate::Error::Cancelled`] when the token over
+    /// this thread's calls fires ([`crate::cancel`]).
+    pub fn face_narrower_than(&self, f: usize, limit: f64) -> crate::Result<Option<FaceWidth>> {
+        self.inner
+            .face_narrower_than(f, limit, crate::cancel::current().as_ref())
+            .map_err(crate::error::status)
+            .map(|w| {
+                w.map(|w| FaceWidth {
+                    width: w.width,
+                    at: [w.at.x, w.at.y, w.at.z],
+                })
+            })
     }
 
     /// The stretches of the body's edges on its outline seen along `view` (a unit vector toward
