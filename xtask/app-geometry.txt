@@ -44,7 +44,7 @@ crates/doc/src/construct.rs:edge_point_at_pick dot=1,normalized=1
 crates/doc/src/construct.rs:face_axis_ends cross=1,dot=1
 crates/doc/src/construct.rs:lies_on_mesh closest_on_triangle=1
 crates/doc/src/construct.rs:plane dot=1
-crates/doc/src/construct.rs:straight_direction normalized=1
+crates/doc/src/construct.rs:straight_line normalized=1
 crates/doc/src/document.rs:AlignFrame::resolve normalized=1
 crates/doc/src/document.rs:Document::resolve_plane_in dot=2,normalized=2
 crates/doc/src/document.rs:MeshData::eq triangles=2
@@ -161,7 +161,7 @@ crates/doc/src/eval_frame.rs:along dot=1
 crates/doc/src/eval_frame.rs:built components=2,dot=2
 crates/doc/src/eval_frame.rs:cut_members dot=1
 crates/doc/src/eval_frame.rs:laid_sections components=1,dot=2,normalized=1
-crates/doc/src/eval_frame.rs:member_pivot components=3
+crates/doc/src/eval_frame.rs:member_stand components=3
 crates/doc/src/eval_frame.rs:ordered dot=1
 crates/doc/src/eval_frame.rs:plane_up cross=1,dot=1,normalized=1
 crates/doc/src/eval_frame.rs:section_plane components=1
@@ -222,8 +222,8 @@ crates/doc/src/frame_multi_trim.rs:fitted normalized=1
 crates/doc/src/frame_multi_trim.rs:meet cross=2
 crates/doc/src/frame_multi_trim.rs:tool dot=1
 crates/doc/src/frame_multi_trim.rs:zone cross=1
-crates/doc/src/frame_paths.rs:member_pivot components=3
 crates/doc/src/frame_paths.rs:member_plane components=3
+crates/doc/src/frame_paths.rs:member_stand components=3
 crates/doc/src/frame_plate.rs:evaluate components=3
 crates/doc/src/frame_plate.rs:support_plane dot=1
 crates/doc/src/hole_reference.rs:ReferenceFrame::distances distance=1
@@ -262,7 +262,7 @@ crates/doc/src/naming.rs:Curves::nearest components=4
 crates/doc/src/naming.rs:FaceIndex::new triangles=1
 crates/doc/src/naming.rs:carried_face_names triangles=1
 crates/doc/src/naming.rs:closest dot=6
-crates/doc/src/naming.rs:geometric_names cross=1
+crates/doc/src/naming.rs:geometric_names_from cross=1
 crates/doc/src/naming.rs:normals cross=1,normalized=1,triangles=1
 crates/doc/src/naming.rs:polyline_dist dot=1
 crates/doc/src/naming.rs:ray_hit cross=2,dot=4

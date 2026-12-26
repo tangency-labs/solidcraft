@@ -2757,6 +2757,56 @@ fn a_pdf_of_a_sheet_drawn_to_the_record_limit_is_written_unstamped_not_refused()
     assert!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}))["svg"].is_string());
 }
 
+/// The provenance line keeps clear of a sheet's tables as it does of its title block (#40404): a
+/// revision table in its default place, the drawing border's bottom left corner, is where the line
+/// starts, so the line moves above the table instead of printing through its last row.
+#[test]
+fn the_provenance_line_stands_above_a_revision_table_in_its_corner() {
+    use solidcraft_geom::Aabb2;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_kernel::api::Vec2;
+    let (mut s, sheet, _) = front_and_top();
+    run(&mut s, "drawing.revision.add", json!({"set": {"description": "First issue"}}));
+    run(&mut s, "drawing.revision_table", json!({"sheet": ids::encode(sheet)}));
+    let d = s.drawing("test").unwrap().clone();
+    let mut drawn = vec![drawn_sheet(&mut s, &d, sheet).unwrap()];
+    let table = drawn[0].objects.iter().find(|o| o.kind == ObjectKind::RevisionTable).map(|o| o.bounds_mm).expect("the revision table is drawn");
+    let space = d.resolved_sheet(d.sheets.iter().find(|one| one.id == sheet).unwrap()).unwrap().drawing_space().unwrap();
+    // The table stands in the corner the line starts from: without a check the two meet.
+    assert!(table.min.x - space.min.x < 1e-6 && table.min.y - space.min.y < 1e-6, "{table:?} in {space:?}");
+
+    let (_, line) = stamp_sheets(&s, &d, &[sheet], &mut drawn).unwrap();
+    assert!(line.contains("Rev 1"), "{line}");
+    let group = drawn[0].scene.groups.iter().find(|g| g.kind == ObjectKind::Provenance).expect("the line is drawn");
+    let runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
+    assert!(!runs.is_empty(), "{group:?}");
+    // The line's box: along each run's baseline, from a descender's depth to above its capitals.
+    let along = runs
+        .iter()
+        .fold(Aabb2::EMPTY, |b, run| b.union(&Aabb2 { min: run.origin - Vec2::new(0.0, 0.6), max: run.origin + Vec2::new(run.reach(), 2.4) }));
+    assert!(!along.overlaps(&table), "the line {along:?} runs into the revision table {table:?}");
+    if let Some(block) = d.resolved_sheet(d.sheets.iter().find(|one| one.id == sheet).unwrap()).unwrap().title_block_outline().unwrap() {
+        assert!(!along.overlaps(&block), "the line {along:?} runs into the title block {block:?}");
+    }
+    assert!(along.max.y <= space.max.y, "the line {along:?} stays inside the drawing space {space:?}");
+
+    // A table as tall as the sheet leaves no room above it: the line stays in its corner, on the
+    // paper, and the export says it is stamped (the review on #40461).
+    let table_id = s.drawing("test").unwrap().tables[0].id;
+    run(&mut s, "drawing.table.edit", json!({"table": ids::encode(table_id), "set": {"row_height_mm": 1000.0}}));
+    let d = s.drawing("test").unwrap().clone();
+    let mut drawn = vec![drawn_sheet(&mut s, &d, sheet).unwrap()];
+    let table = drawn[0].objects.iter().find(|o| o.kind == ObjectKind::RevisionTable).map(|o| o.bounds_mm).expect("the revision table is drawn");
+    assert!(table.max.y > space.max.y, "the table {table:?} runs past the drawing space {space:?}");
+    stamp_sheets(&s, &d, &[sheet], &mut drawn).unwrap();
+    let group = drawn[0].scene.groups.iter().find(|g| g.kind == ObjectKind::Provenance).expect("the line is drawn");
+    let origins: Vec<Vec2> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.origin) } else { None }).collect();
+    assert!(!origins.is_empty(), "{group:?}");
+    for origin in origins {
+        assert!(space.contains(origin) && origin.y < space.min.y + 3.0, "the line at {origin:?} stays in the corner of {space:?}");
+    }
+}
+
 /// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,
 /// an SVG or PNG when asked, never a DXF. The stamp names the saved design's content, the drawing's
 /// revision and no signer (the design is unsigned); the PDF carries it as XMP and Info entries on a

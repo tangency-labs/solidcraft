@@ -530,6 +530,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             tolerance: 0.01,
             variable_unit: Default::default(),
             radians_trig: false,
+            units: None,
         })
     });
     for bad in cases {
@@ -5521,6 +5522,96 @@ fn a_job_is_dropped_after_an_edit_an_undo_a_reopen_or_a_cancel() {
     }
 }
 
+/// A shaded block and a second body beside it, the front view at 1:1 centred at (200, 150) drawing
+/// them both: the session, the sheet and the view.
+fn shaded_front_of_two() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [200, 0, 0], "body_name": "Spare", "operation": "new"}));
+    run(&mut s, "drawing.create", json!({}));
+    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200.0, 150.0], "visual_style": "shaded"});
+    let id = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    (s, sheet, id)
+}
+
+/// A change to what is shown alone, as a click on the sheet or the browser's eye makes it: it moves
+/// the session's revision, not the design or the model (#36127).
+fn only_what_is_shown_changes() -> [(&'static str, Box<dyn Fn(&mut Session, u64)>); 2] {
+    [
+        (
+            "a selection",
+            Box::new(|s, view| {
+                let item = json!({"type": "drawing", "drawing": ids::encode(s.open_drawing.unwrap()), "object": ids::encode(view)});
+                assert_eq!(run(s, "select.set", json!({"items": [item]}))["selected"], 1);
+            }),
+        ),
+        ("hiding a body", Box::new(|s, _| drop(run(s, "browser.visibility", json!({"items": ["Spare"], "visible": false}))))),
+    ]
+}
+
+/// A selection or a hidden body while a view's lines are worked out doesn't throw them away (#36127):
+/// the model they were drawn from is the model now. They are taken, the view is up to date and drawn
+/// once, and the sheet is the built one.
+#[test]
+fn a_job_is_kept_after_a_selection_or_a_hide() {
+    for (order, after) in only_what_is_shown_changes() {
+        let (mut s, sheet, view) = shaded_front_of_two();
+        extract(&mut s, sheet).unwrap();
+        let done = begin(&mut s).unwrap().run();
+        let revision = s.revision;
+        after(&mut s, view);
+        assert_ne!(s.revision, revision, "{order} moves the revision");
+        assert!(finish(&mut s, done), "{order}");
+        assert!(!extract(&mut s, sheet).unwrap().stale.contains(&view), "{order}");
+        assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene), "{order}");
+        assert_eq!(s.drawing_scenes.projections, 1, "{order}: drawn once");
+    }
+}
+
+/// The same for a picture's setup (#36127): a selection or a hidden body leaves it taken.
+#[test]
+fn a_pictures_setup_is_kept_after_a_selection_or_a_hide() {
+    for (order, after) in only_what_is_shown_changes() {
+        let (mut s, sheet, view) = shaded_front_of_two();
+        let mut answer = extract(&mut s, sheet).unwrap();
+        while !answer.stale.is_empty() {
+            let done = begin(&mut s).unwrap().run();
+            assert!(finish(&mut s, done));
+            answer = extract(&mut s, sheet).unwrap();
+        }
+        let job = begin(&mut s).expect("its picture's setup");
+        assert!(matches!(job.0, Work::Picture(_)), "{order}");
+        let done = job.run();
+        let revision = s.revision;
+        after(&mut s, view);
+        assert_ne!(s.revision, revision, "{order} moves the revision");
+        assert!(finish(&mut s, done), "{order}");
+        assert!(s.drawing_scenes.picturing.as_ref().is_some_and(|p| !p.rows.preparing()), "{order}: its triangles placed");
+        assert!(begin(&mut s).is_none(), "{order}: set up, its bands are step's");
+        assert_eq!(s.drawing_scenes.projections, 1, "{order}: the lines are not drawn again");
+    }
+}
+
+/// A view that shows only what the design shows still drops its job when a body it draws is hidden
+/// meanwhile: it resolves differently (#22107, #36127), unlike a selection.
+#[test]
+fn a_job_of_a_view_that_follows_the_design_is_dropped_after_a_hide() {
+    let mut s = carcass_and_door();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let made =
+        run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "scale": "1:2", "position_mm": [100.0, 200.0], "shows": "design"}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    extract(&mut s, sheet).unwrap();
+    let done = begin(&mut s).unwrap().run();
+    run(&mut s, "browser.visibility", json!({"items": ["Door"], "visible": false}));
+    assert!(!finish(&mut s, done));
+    assert_eq!(s.drawing_scenes.projections, 0);
+    assert_eq!(extract(&mut s, sheet).unwrap().stale, vec![view]);
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+}
+
 /// A result is dropped too when what it was asked from changes without the session's revision
 /// moving: the view as it resolves now (a drawing put in place whole), or the model's world state
 /// (a move not captured yet, cleared directly).
@@ -6544,7 +6635,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(job_for(s, &d, front, view, state, Vec::new()))).run()
+            Job(Work::View(Box::new(job_for(s, &d, front, view, state, Vec::new())))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
