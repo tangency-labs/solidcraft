@@ -18989,7 +18989,7 @@ fn vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &
 }
 
 /// How far `p` is from body `b`'s exact box (0 inside it).
-fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
+pub(crate) fn box_dist(b: &ModelBody, p: Vec3) -> f64 {
     #[cfg(test)]
     cost_tests::count(|c| c.tight_boxes += 1);
     match b.body.exact_bounds() {

@@ -685,6 +685,71 @@ fn hole_reference_frame_d_plate_stored_pick() {
     assert!(placed.dist(Vec3::new(0.0, 3.0, 1.0)) < 1e-12, "{placed:?}");
 }
 
+/// A design of `n` plates 10 × 10 × 4, one every 30 mm along x from the origin, inside the box of
+/// one large block that is first in the model.
+fn plates_in_a_block(n: u32) -> ModelState {
+    let mut state = ModelState::default();
+    let block = kernel::box_solid(Vec3::new(-2000.0, -2000.0, -2000.0), Vec3::new(2000.0, 2000.0, 2000.0)).unwrap();
+    state.bodies.push(ModelBody::new("Block".into(), block, 0));
+    for k in 0..n {
+        let x = 30.0 * f64::from(k);
+        let plate = kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 4.0)).unwrap();
+        state.bodies.push(ModelBody::new(format!("Plate {k}"), plate, 0));
+    }
+    state
+}
+
+#[test]
+fn hole_reference_frame_measures_only_the_faces_at_the_hole() {
+    // The hole is 3 from the edge x = 90 and 6 from the edge y = 0, on the top of the fourth
+    // plate. Three questions ask for the nearest face there (which body is it, does another
+    // tie with it, which of its faces), and the top alone answers each, whatever else the
+    // design holds. Every face of every body was measured before (#39304): 6 × 21 + 6 and
+    // 6 × 41 + 6 here.
+    let at = Vec3::new(93.0, 6.0, 4.0);
+    let edges = [(Vec3::new(90.0, 5.0, 4.0), None), (Vec3::new(95.0, 0.0, 4.0), None)];
+    for n in [20, 40] {
+        let state = plates_in_a_block(n);
+        let mut frame = None;
+        let work = cost_tests::counted(|| frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &edges, true).ok());
+        let frame = frame.unwrap();
+        assert_eq!(frame.body, "Plate 3");
+        assert_eq!(frame.normal, Vec3::Z);
+        let d = frame.distances(at);
+        assert!(d.len() == 2 && (d[0] - 3.0).abs() < 1e-9 && (d[1] - 6.0).abs() < 1e-9, "{d:?}");
+        assert_eq!(work.faces_alone, 3, "{n} plates");
+    }
+}
+
+#[test]
+fn hole_reference_frame_off_every_surface_takes_the_nearest_body() {
+    // 1 above the top of the fourth plate, and more than 1900 inside every face of the block.
+    let state = plates_in_a_block(6);
+    let at = Vec3::new(93.0, 6.0, 5.0);
+    let frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &[(Vec3::new(90.0, 5.0, 4.0), None)], true).unwrap();
+    assert_eq!(frame.body, "Plate 3");
+    let d = frame.distances(at);
+    assert!(d.len() == 1 && (d[0] - 3.0).abs() < 1e-9, "{d:?}");
+}
+
+#[test]
+fn hole_reference_frame_on_touching_parts_takes_the_one_with_the_edge() {
+    // Two plates with flush tops touch at x = 10, and the hole is on that line: both are 0 away.
+    // The edge x = 20 is the second one's alone, the edge x = 0 the first one's.
+    let mut state = ModelState::default();
+    for (name, x) in [("Left", 0.0), ("Right", 10.0)] {
+        let plate = kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 4.0)).unwrap();
+        state.bodies.push(ModelBody::new(name.into(), plate, 0));
+    }
+    let at = Vec3::new(10.0, 6.0, 4.0);
+    for (x, body) in [(20.0, "Right"), (0.0, "Left")] {
+        let frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &[(Vec3::new(x, 5.0, 4.0), None)], true).unwrap();
+        assert_eq!(frame.body, body);
+        let d = frame.distances(at);
+        assert!(d.len() == 1 && (d[0] - 10.0).abs() < 1e-9, "{d:?}");
+    }
+}
+
 #[test]
 fn hole_reference_frame_preserves_stop() {
     let mut doc = Document::new("stopped reference frame");
