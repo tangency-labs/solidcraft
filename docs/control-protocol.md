@@ -1258,6 +1258,14 @@ circle (`inspect.measure`'s `spacing`). The view draws each gap between neighbou
 its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row (dragged as
 `measure:label` is), and numbers each centre as the panel lists the items (`measure:item:N`).
 
+A result the design can keep has a **Keep** button (#39287), handle `measure:keep:ROW`, with the
+row's key: `distance`, or `center_distance`, `distance_mm` and `max` of a round pair, `angle`, and
+`measure_item_I_K` for line K of picked item I (both from 0). The list of kept measurements below
+has `dialog:list:kept_ID` to pick one and `measure:delete:kept_ID` to delete it; for the one picked
+`measure:kept_name`, `measure:kept_rename` and `measure:kept_pick_again`, then `measure:kept_use`
+and `measure:kept_cancel`. The buttons run the `measurement.*` commands
+([kept-measurements.md](kept-measurements.md)).
+
 ## UI
 
 | Method | Params | Notes |

@@ -2,6 +2,22 @@
 
 A distance, a diameter or another figure that the design remembers and measures again after every change: "is the gap between pin and plate still 0.1 mm?". The design keeps what is measured, never the number, so a saved number can't be out of date.
 
+## In the Measure window
+
+Every result in **Measure** that a design can keep has a **Keep** button: a pair's distance, centre distance, closest and farthest distance and angle, and each picked item's own diameter, radius, length, area or arc angle. A click keeps that value under a default name, such as `Distance 1`.
+
+The button is off where the design has no lasting way back to what was picked, and says why: a point, sketch geometry, a plane, an axis, a construction point, or a face or edge of a mesh body. Offsets in X, Y and Z, perimeters, slot sizes and positions are no kept values and have no button.
+
+Under the results, **Kept** lists every kept measurement of the design with its value in the design's units:
+
+- **Updating** while it is measured. The list measures after the rebuild, beside the window's thread, and only while it is open. An old number never shows in the meantime.
+- **About** before a number that was read off the display mesh (`exact` is `false`).
+- **Not now**, **Lost** or **Not measured** in place of a number, with the reason under the row.
+
+A click on a row lights the faces, edges and bodies it measures and offers its name to change and **Pick again**. That clears the window's picks, except for what is left of a measurement that misses something. Pick what it is to measure, then press **Use these picks**. The cross at the end of a row deletes the measurement. Each of these runs the command below, so it is one undo step.
+
+A measurement of a whole body comes from the command: Measure picks no bodies, so it can't be picked again there.
+
 ## Commands
 
 | Command | Does |
@@ -44,7 +60,7 @@ The numbers are those of `inspect.measure`.
 
 ## Where it stands now
 
-Each measurement has a `state`, and each of its items too. Only an `ok` one has a number. Any other says `why`, and never the number it had before.
+Each measurement has a `state`, and each of its items too. A face or an edge that is there also says which one it is now (`index`) and where it was picked (`at`), in the words `measurement.add` takes. Only an `ok` one has a number. Any other says `why`, and never the number it had before.
 
 - `ok`: everything was found and measured.
 - `not_now`: something it measures is not in the model now but still in the design: a feature that makes it is suppressed or behind the history marker, or another configuration is active. It comes back by itself.
@@ -59,8 +75,8 @@ They are looked up in the body's own component, then measured in the placement t
 
 `measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
 
-Nothing is measured while the design is edited, only when `measurement.list` is called, and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
+Nothing is measured while the design is edited, only when `measurement.list` is called (the open list in Measure calls it), and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
 
 ## Tests
 
-`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup. Links are tested in `crates/engine/src/cmd/component_extract.rs`.
+`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window. Links are tested in `crates/engine/src/cmd/component_extract.rs`.

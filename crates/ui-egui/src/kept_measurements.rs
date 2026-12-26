@@ -195,14 +195,14 @@ fn measure(app: &mut SolveApp) -> bool {
                 }
                 return true;
             }
-            Ok(reply) => {
-                if job.design == now {
-                    kept.measured = Some(Measured { design: now.clone(), rows: reply.map(by_id) });
-                }
-            }
-            Err(TryRecvError::Disconnected) => {
-                if job.design == now {
-                    kept.measured = Some(Measured { design: now.clone(), rows: Err(tr!("measure.kept_failed").to_owned()) });
+            reply => {
+                // One that was stopped says nothing, even where an undo brought its design back.
+                if job.design == now && !job.progress.is_cancelled() {
+                    let rows = match reply {
+                        Ok(reply) => reply.map(by_id),
+                        Err(_) => Err(tr!("measure.kept_failed").to_owned()),
+                    };
+                    kept.measured = Some(Measured { design: now.clone(), rows });
                 }
             }
         }

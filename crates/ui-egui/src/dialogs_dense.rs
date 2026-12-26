@@ -3249,7 +3249,9 @@ mod tests {
                             time: Some(frame as f64 / 60.0),
                             ..Default::default()
                         },
-                        |ui| crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(&r), &[], &mut None, &mut true, &mut false, &mut None)),
+                        |ui| {
+                            crate::ui_kit::scope(ui, |ui| measure_rows(&h.app, ui, Some(&r), &[], &mut None, &mut true, &mut false, &mut None));
+                        },
                     );
                     // Nothing is painted: drop the frame's texture changes.
                     output.textures_delta.clear();
