@@ -5976,14 +5976,157 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
-/// The curves a chain from `first` may walk: every eligible curve of its kind (drawn or
-/// construction) when the chain follows, else only the picks.
-fn offset_pool(sk: &Sketch, first: usize, sel: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Vec<usize> {
+/// The curves Offset was given, in pick order, and the curves the groups so far have offset, picked
+/// or not. A stray pick a closed chain left alone (see [`chain`]) has no offset and is not among
+/// them, so a later chain may still go on along it.
+struct Picks {
+    all: Vec<usize>,
+    taken: std::collections::HashSet<usize>,
+}
+
+impl Picks {
+    /// The picks before anything is offset.
+    fn new(all: &[usize]) -> Self {
+        Self { all: all.to_vec(), taken: std::collections::HashSet::new() }
+    }
+}
+
+/// The curves a chain from `first` may walk: only `sel`, the picks still to offset, without Chain.
+/// With it, every eligible curve of the first one's kind (drawn or construction), or where picks of
+/// both kinds meet, the chains [`mixed_chain`] joins, and no curve an earlier group took.
+fn offset_pool(
+    sk: &Sketch,
+    first: usize,
+    sel: &[usize],
+    selection: &Picks,
+    eligible: &std::collections::HashSet<String>,
+    use_chain: bool,
+) -> Vec<usize> {
     if !use_chain {
         return sel.to_vec();
     }
     let construction = sk.curves.get(first).is_some_and(|f| f.construction);
-    (0..sk.curves.len()).filter(|i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == construction)).collect()
+    let of_kind =
+        |kind: bool| (0..sk.curves.len()).filter(move |i| sk.curves.get(*i).is_some_and(|c| eligible.contains(&c.id) && c.construction == kind));
+    let own = || of_kind(construction).collect();
+    let finite = |c: &usize| sk.curves.get(*c).is_some_and(|c| !c.infinite);
+    let other_picked = selection.all.iter().any(|c| finite(c) && sk.curves.get(*c).is_some_and(|c| c.construction != construction));
+    if !other_picked || !finite(&first) {
+        return own();
+    }
+    let pools = [false, true].map(|kind| of_kind(kind).filter(|c| finite(c)).collect::<Vec<_>>());
+    // A curve is offset once: chains that would join along one an earlier group took stay apart,
+    // and a chain of one kind ends before it.
+    let is_taken = |c: &usize| selection.taken.contains(c);
+    if let Some(joined) = mixed_chain(sk, first, &selection.all, &pools).filter(|joined| !joined.iter().any(is_taken)) {
+        return joined;
+    }
+    let pool: Vec<usize> = own();
+    if selection.taken.is_empty() {
+        return pool;
+    }
+    let (order, _, _) = chain_with(sk, first, &pool, sel, true);
+    if !order.iter().any(|(c, _)| is_taken(c)) {
+        return pool;
+    }
+    let mut parts = order.split(|(c, _)| is_taken(c));
+    parts.find(|part| part.iter().any(|(c, _)| *c == first)).map_or_else(|| vec![first], |part| part.iter().map(|(c, _)| *c).collect())
+}
+
+/// The curves of the chain through `first` where picked drawn and construction curves meet (#5569),
+/// from the finite drawn curves and the finite construction curves in `pools`; `None` where the
+/// chain has curves of one kind only, and is walked as without the other kind.
+///
+/// Each kind is chained by itself first, as [`chain`] does. Two open chains, each with a pick in it,
+/// join where one drawn curve and one construction curve end at a corner. Of several construction
+/// curves there, the one that is picked counts, so the radius drawn to an arc's end does not keep a
+/// picked line off it. Where two drawn curves meet, as at a corner of a rectangle its diagonal ends
+/// on, a construction curve would be a second way on and does not join. `selection` is every pick,
+/// those offset already too.
+///
+/// Where three or more curves of one kind meet, the pick the chain starts from can still decide
+/// which of them it goes on through, as it does without a construction curve ([`chain`]).
+fn mixed_chain(sk: &Sketch, first: usize, selection: &[usize], pools: &[Vec<usize>; 2]) -> Option<Vec<usize>> {
+    let groups = coincident_points(sk);
+    let joint = |p: usize| groups.get(p).copied().unwrap_or(p);
+    let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
+    let same = |a: usize, b: usize| joint(a) == joint(b) || sk.point(a).zip(sk.point(b)).is_some_and(|(p, q)| p.dist(q) <= ENDPOINT_JOIN);
+    let meets = |c: usize, at: usize| ends(c).is_some_and(|(a, b)| same(a, at) || same(b, at));
+    let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+    let [drawn, construction] = pools;
+    let indices = [EndIndex::new(sk, drawn, ends, joint), EndIndex::new(sk, construction, ends, joint)];
+    let at_corner = |pool: &[usize], index: &EndIndex, at: usize| -> Vec<usize> {
+        index.candidates(joint(at), sk.point(at)).into_iter().filter_map(|i| pool.get(i).copied()).filter(|c| meets(*c, at)).collect()
+    };
+    // The one drawn curve and the one construction curve that may join at a corner.
+    let pair = |at: usize| -> Option<[usize; 2]> {
+        let [on_drawn, on_construction] = &indices;
+        let [line] = at_corner(drawn, on_drawn, at)[..] else { return None };
+        let mut helpers = at_corner(construction, on_construction, at);
+        if helpers.len() > 1 {
+            helpers.retain(|c| picked.contains(c));
+        }
+        let [helper] = helpers[..] else { return None };
+        Some([line, helper])
+    };
+    let is_construction = |c: usize| sk.curves.get(c).is_some_and(|c| c.construction);
+    // The open chain of one kind through a curve, when a pick is in it, with its two ends.
+    let whole = |c: usize| -> Option<(Vec<(usize, bool)>, [usize; 2])> {
+        let pool = if is_construction(c) { construction } else { drawn };
+        let (order, closed, _) = chain(sk, c, pool, selection);
+        let ((head, head_on), (tail, tail_on)) = (order.first().copied()?, order.last().copied()?);
+        let (start, end) = (ends(head)?, ends(tail)?);
+        let open = [if head_on { start.0 } else { start.1 }, if tail_on { end.1 } else { end.0 }];
+        (!closed && order.iter().any(|(c, _)| picked.contains(c))).then_some((order, open))
+    };
+    // A construction chain that goes on along an unpicked curve, past a corner where its picked
+    // curve joins a drawn chain, ends at that corner.
+    let run = |c: usize| -> Option<(Vec<(usize, bool)>, [usize; 2])> {
+        let (mut order, mut open) = whole(c)?;
+        if !is_construction(c) {
+            return Some((order, open));
+        }
+        let after = |(c, on): (usize, bool)| ends(c).map(|(a, b)| if on { b } else { a });
+        let joins = |at: usize| pair(at).is_some_and(|[line, _]| whole(line).is_some());
+        let cuts: Vec<(usize, usize)> = (0..order.len().saturating_sub(1))
+            .filter_map(|k| Some((k + 1, order.get(k).copied().and_then(after)?)))
+            .filter(|(_, at)| joins(*at))
+            .collect();
+        let here = order.iter().position(|(o, _)| *o == c)?;
+        if let Some((k, at)) = cuts.iter().find(|(k, _)| *k > here) {
+            order.truncate(*k);
+            open[1] = *at;
+        }
+        if let Some((k, at)) = cuts.iter().rev().find(|(k, _)| *k <= here) {
+            order.drain(..*k);
+            open[0] = *at;
+        }
+        order.iter().any(|(c, _)| picked.contains(c)).then_some((order, open))
+    };
+    let (order, open) = run(first)?;
+    let mut both = false;
+    let mut joined: std::collections::BTreeSet<usize> = order.iter().map(|(c, _)| *c).collect();
+    let cut = is_construction(first) && whole(first).is_some_and(|(all, _)| all.len() > joined.len());
+    let mut corners = Vec::from(open);
+    while let Some(at) = corners.pop() {
+        let Some([line, helper]) = pair(at) else { continue };
+        // The chain has to come to the corner by one of the two; the other is what it meets.
+        let next = match (joined.contains(&line), joined.contains(&helper)) {
+            (true, false) => helper,
+            (false, true) => line,
+            _ => continue,
+        };
+        if let Some((order, open)) = run(next) {
+            both = true;
+            joined.extend(order.iter().map(|(c, _)| *c));
+            corners.extend(open);
+        }
+    }
+    // Nowhere may a third curve of the chain meet a corner: it would be a second way on.
+    let pool: Vec<usize> = joined.into_iter().collect();
+    let index = EndIndex::new(sk, &pool, ends, joint);
+    let clear = |c: &usize| ends(*c).is_some_and(|(a, b)| [a, b].into_iter().all(|at| at_corner(&pool, &index, at).len() <= 2));
+    ((both || cut) && pool.iter().all(clear)).then_some(pool)
 }
 
 /// Whether Offset would leave the curve `id` out if it were picked next, after `picks` (curve
@@ -5998,16 +6141,18 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
         return false;
     }
     pending.push(next);
+    let mut selection = Picks::new(&pending);
     let eligible: std::collections::HashSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
     // The groups the command offsets one after another; each takes at least its first pick. Once
     // a group takes `next`, or only `next` is left, no group leaves it out.
     while let Some(&first) = pending.first().filter(|c| **c != next && pending.contains(&next)) {
-        let pool = offset_pool(sk, first, &pending, &eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, &selection, &eligible, use_chain);
         let (order, _, strays) = chain(sk, first, &pool, &pending);
         if strays.contains(&next) {
             return true;
         }
-        pending.retain(|c| *c != first && !strays.contains(c) && !order.iter().any(|(o, _)| o == c));
+        selection.taken.extend(order.iter().map(|(c, _)| *c));
+        pending.retain(|c| *c != first && !strays.contains(c) && !selection.taken.contains(c));
     }
     false
 }
@@ -6048,21 +6193,23 @@ fn walk_dir_near(sk: &Sketch, curve: usize, forward: bool, at: Vec2) -> Option<(
 /// Whether `host` is walked forward in the chain Offset builds for it from `selection`.
 /// The walk is the one [`offset`] uses: groups in pick order, each dropped once it is taken,
 /// so a curve met in the middle does not change which way the chain runs.
-fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Option<bool> {
-    let mut pending = selection.to_vec();
+fn host_chain_forward(sk: &Sketch, host: usize, selection: &Picks, eligible: &std::collections::HashSet<String>, use_chain: bool) -> Option<bool> {
+    let mut pending = selection.all.clone();
+    let mut selection = Picks::new(&pending);
     let mut guard = 0usize;
     while let Some(&first) = pending.first() {
         guard += 1;
         if guard > 10_000 {
             return None;
         }
-        let pool = offset_pool(sk, first, &pending, eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, &selection, eligible, use_chain);
         let (order, _, strays) = chain(sk, first, &pool, &pending);
         if let Some((_, forward)) = order.iter().find(|(curve, _)| *curve == host) {
             return Some(*forward);
         }
         let before = pending.len();
-        pending.retain(|curve| *curve != first && !strays.contains(curve) && !order.iter().any(|(index, _)| index == curve));
+        selection.taken.extend(order.iter().map(|(c, _)| *c));
+        pending.retain(|curve| *curve != first && !strays.contains(curve) && !selection.taken.contains(curve));
         if pending.len() == before {
             return None;
         }
@@ -6078,7 +6225,7 @@ fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &
 fn tangent_matched_distance(
     sk: &Sketch,
     order: &[(usize, bool)],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     use_chain: bool,
     d0: f64,
@@ -6109,7 +6256,7 @@ fn tangent_matched_distance(
         let Some((start, end)) = sk.curves.get(spur).and_then(|curve| curve.kind.ends()) else { continue };
         for contact in [start, end] {
             for &(p, host) in &held {
-                if p != contact || host == spur || in_order(host) || !selection.contains(&host) {
+                if p != contact || host == spur || in_order(host) || !selection.all.contains(&host) {
                     continue;
                 }
                 if tangents.iter().any(|&(a, b)| (a == spur && b == host) || (a == host && b == spur)) {
@@ -6142,14 +6289,14 @@ fn tangent_matched_distance(
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
-/// `selection` is every curve the command was given, in pick order. It stays put while groups
-/// are consumed, so a line offset after the curve it ends on still sees that curve.
+/// `selection` keeps every curve the command was given while groups are consumed, so a line offset
+/// after the curve it ends on still sees that curve.
 /// Where the chain that ends before a helper line (see [`chain`]) can't be offset, the one that goes
 /// on along it is tried.
 fn offset_group_or_along(
     sk: &mut Sketch,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
 ) -> Result<(Vec<Side>, Vec<String>)> {
@@ -6172,7 +6319,7 @@ fn offset_group_or_along(
 fn offset_group(
     sk: &mut Sketch,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     helpers: bool,
@@ -6227,7 +6374,7 @@ fn offset_group(
     }
     // The chain is walked once, before anything is created: a second side has to follow the
     // same source curves, not a pool the first side has already added its output to.
-    let pool = offset_pool(sk, first, &sel, eligible, use_chain);
+    let pool = offset_pool(sk, first, &sel, selection, eligible, use_chain);
     // Side: toward `side`, else the sign. A positive distance offsets to the left of the walk.
     // A line or an arc says directly which side `side` is on (the half-plane; inside or outside
     // the circle, as for a circle above), so neither rounding of a tiny step nor an arc too small
@@ -6319,17 +6466,17 @@ fn offset_group(
 /// One rung of an offset ladder: the offsets of `ids`, with the infinite flag carried over from
 /// infinite sources (#1359) and a driving dimension on each side that is linked to its source.
 /// `names` is the parameter each side is driven by, in side order, falling back to the first for
-/// a side the rung before it had none for. The sources the rung consumed come back with it, and with them the stray
-/// picks a closed chain left alone.
+/// a side the rung before it had none for. The sources the rung consumed come back with it, and after
+/// them the stray picks a closed chain left alone.
 fn offset_rung(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     names: &[String],
-) -> Result<(Vec<Side>, Vec<String>)> {
+) -> Result<(Vec<Side>, Vec<String>, Vec<String>)> {
     let (mut group, strays) = offset_group_or_along(sk, ids, selection, eligible, options)?;
     let output = group.first().and_then(|side| side.curves.first()).ok_or_else(|| bad(cmd, "offset produced no curves"))?;
     let sources = sk
@@ -6366,8 +6513,7 @@ fn offset_rung(
         )?);
         side.param = Some(name.clone());
     }
-    // Strays are used up with the sources, so the caller does not offset them on their own.
-    Ok((group, sources.into_iter().chain(strays).collect()))
+    Ok((group, sources, strays))
 }
 
 /// Where the next instance of an offset belongs: one more step the way the rung already went.
@@ -6417,20 +6563,20 @@ fn offset_leaves(side: &Side, fallback: &str) -> (Vec<String>, f64, String) {
 /// Every offset of one connected source group: the first rung at the distances asked for, then
 /// one more rung per extra instance, each offsetting the rung before it the same way and the
 /// same distance again, so instance n stands n distances from the curves picked. Each side comes
-/// back paired with the instance it belongs to, and the first rung's sources come with them, so
-/// the caller can take those out of the selection it is still working through.
+/// back paired with the instance it belongs to, and the first rung's sources and strays come with
+/// them, so the caller can take those out of the selection it is still working through.
 fn offset_ladder(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     instances: usize,
     names: &[String],
-) -> Result<(Vec<(usize, Side)>, Vec<String>)> {
+) -> Result<(Vec<(usize, Side)>, Vec<String>, Vec<String>)> {
     let primary = names.first().cloned().ok_or_else(|| bad(cmd, "offset has no driving dimension"))?;
-    let (first, sources) = offset_rung(sk, cmd, ids, selection, eligible, options, names)?;
+    let (first, sources, strays) = offset_rung(sk, cmd, ids, selection, eligible, options, names)?;
     let mut rung: Vec<(Vec<String>, f64, String)> = first.iter().map(|side| offset_leaves(side, &primary)).collect();
     let mut sides: Vec<(usize, Side)> = first.into_iter().map(|side| (1, side)).collect();
     for instance in 2..=instances {
@@ -6442,7 +6588,7 @@ fn offset_ladder(
             let step = OffsetOptions { side: beyond, side_of_chain: false, chain: false, distance: *distance, symmetric: false, distance2: None };
             // Which instance ran out of room is the whole of the answer, so the refusal names it
             // in front of the reason, rather than wrapping one "invalid parameters" in another.
-            let (made, _) = offset_rung(sk, cmd, curves, selection, eligible, step, std::slice::from_ref(name)).map_err(|error| {
+            let (made, _, _) = offset_rung(sk, cmd, curves, selection, eligible, step, std::slice::from_ref(name)).map_err(|error| {
                 let reason = match &error {
                     crate::EngineError::BadParams { msg, .. } => msg.clone(),
                     other => other.to_string(),
@@ -6454,7 +6600,7 @@ fn offset_ladder(
         }
         rung = next;
     }
-    Ok((sides, sources))
+    Ok((sides, sources, strays))
 }
 
 fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> crate::EngineError {
@@ -6552,15 +6698,18 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let made: Vec<String> = std::iter::once(param.clone()).chain(param2.clone()).collect();
         let first_offset = sk.offsets.len();
-        let selection: Vec<usize> =
+        let picks: Vec<usize> =
             ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
+        let mut selection = Picks::new(&picks);
         let mut pending = ids.clone();
         let mut sides = Vec::new();
         while !pending.is_empty() {
             let options = OffsetOptions { side, side_of_chain: true, chain: use_chain, distance: d0, symmetric, distance2 };
-            let (group, sources) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
+            let (group, sources, strays) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
             let before = pending.len();
-            pending.retain(|id| !sources.contains(id));
+            // Strays are used up with the sources, so they are not offset on their own.
+            pending.retain(|id| !sources.contains(id) && !strays.contains(id));
+            selection.taken.extend(sources.iter().filter_map(|id| sk.curve_index(id)));
             if pending.len() == before {
                 return Err(bad(cmd, "offset did not consume its source selection"));
             }
