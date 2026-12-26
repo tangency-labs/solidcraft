@@ -374,6 +374,7 @@ fn nested_anchor_saved_fixed_conversion_preserves_rotated_second_author_plane() 
         pivot: None,
         through_axis: false,
         auto_base: false,
+        along_line: None,
     };
     h.app.session = solidcraft_engine::Session::new(document);
     let raw = h.app.session.doc.sketch(id).unwrap().clone();
