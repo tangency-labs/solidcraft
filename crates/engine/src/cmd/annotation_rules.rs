@@ -185,11 +185,16 @@ pub(super) fn fix(kind: CheckKind) -> String {
 impl Element {
     const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
 
-    /// The same face, edge or dimension as `other`, or another dimension of the same wall, round edge
-    /// or pair of flat faces, on this plane or another.
+    /// The same face, edge or dimension as `other`, another dimension of the same wall, round edge or
+    /// pair of flat faces, on this plane or another, or the wall or round edge the other one is a
+    /// dimension of. One of the two faces of a width isn't the width.
     fn is(&self, other: &Element) -> bool {
         match (&self.place, &other.place) {
             (Some(Place::Dimension { measured: a, .. }), Some(Place::Dimension { measured: b, .. })) if !a.is_empty() && a == b => true,
+            (Some(Place::Model(part)), Some(Place::Dimension { measured, .. }))
+            | (Some(Place::Dimension { measured, .. }), Some(Place::Model(part))) => {
+                matches!(measured.as_slice(), [one] if one == part)
+            }
             (Some(a), Some(b)) => a == b,
             _ => false,
         }

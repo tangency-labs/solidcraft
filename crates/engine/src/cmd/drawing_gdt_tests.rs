@@ -2796,15 +2796,26 @@ fn a_feature_dimensioned_on_two_planes_is_its_own_datum_and_two_alike_are_not() 
         let (datum, on) = (size(&mut s, "front", rim(0), "diameter"), size(&mut s, view, rim(y), kind));
         assert_eq!(broken(&mut s, datum, on), itself, "one hole, {kind} on the {view}");
     }
-    // Two holes 10 deep from there, with 20 of the box between them.
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
-    for (y, way) in [(-1, 1), (41, -1)] {
-        let bore = json!({"radius": 6, "height": 11, "base": [40, y, 15], "axis": [0, way, 0], "operation": "cut", "targets": ["Box"]});
-        run(&mut s, "solid.cylinder", bore);
+    // The datum right on the hole's wall and the tolerance on its diameter, and the other way round.
+    for wall_is_datum in [true, false] {
+        let mut s = model_fixture();
+        let diameter = size(&mut s, "front", rim(0), "diameter");
+        let wall = (diameter.0, json!({"face": [46, 20, 15]}));
+        let (datum, on) = if wall_is_datum { (wall, diameter) } else { (diameter, wall) };
+        assert_eq!(broken(&mut s, datum, on), itself, "one hole, its wall is the datum: {wall_is_datum}");
     }
-    let (datum, on) = (size(&mut s, "front", rim(0), "diameter"), size(&mut s, "back", rim(40), "diameter"));
-    assert_eq!(broken(&mut s, datum, on), None, "two holes on one axis");
+    // Two holes 10 deep from there, with 20 of the box between them: the second by its diameter and by its wall.
+    for by_its_wall in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+        for (y, way) in [(-1, 1), (41, -1)] {
+            let bore = json!({"radius": 6, "height": 11, "base": [40, y, 15], "axis": [0, way, 0], "operation": "cut", "targets": ["Box"]});
+            run(&mut s, "solid.cylinder", bore);
+        }
+        let (datum, (plane, diameter)) = (size(&mut s, "front", rim(0), "diameter"), size(&mut s, "back", rim(40), "diameter"));
+        let on = if by_its_wall { json!({"face": [46, 35, 15]}) } else { diameter };
+        assert_eq!(broken(&mut s, datum, (plane, on)), None, "two holes on one axis, by its wall: {by_its_wall}");
+    }
 
     // A pin along Z, its axis at x 120: across its wall about that line on the front, and its rim on top.
     let mut s = model_fixture();
