@@ -256,7 +256,7 @@ pub fn offset_tool(b: &Body, faces: Option<&[Vec3]>, distance: f64, round: Optio
         }
         Some(at) => {
             let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-            let (step, chosen) = crate::offset_backend::offset_faces(&healed, at, &[], distance)?;
+            let (step, chosen) = crate::offset_backend::offset_faces(&healed, at, distance)?;
             if round.is_none() {
                 return Ok(crate::record::after(step, &healed, &crate::record::counts(&[b])));
             }
@@ -310,17 +310,6 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
 /// the body), SMLib's offset of faces: the faces around them are extended or trimmed to meet them.
 /// The lines `b`'s faces were split along on purpose stay on the result, as a shell's do.
 pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
-    offset_faces_beside(b, at, &[], distance)
-}
-
-/// [`offset_faces`] of a body whose faces `fillets` (their numbers in `b`'s face order) a Fillet
-/// made, which the shape does not say: where the moved face's edge passes the round at a square
-/// boss's foot the move is refused, while a rib drawn with the same arc stays whole
-/// (solidcraft#39445). A number past the faces is passed over.
-///
-/// # Errors
-/// Those of [`offset_faces`].
-pub fn offset_faces_beside(b: &Body, at: &[Vec3], fillets: &[usize], distance: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "offset_faces");
     b.require_brep("offset faces")?;
     if !distance.is_finite() {
@@ -330,16 +319,8 @@ pub fn offset_faces_beside(b: &Body, at: &[Vec3], fillets: &[usize], distance: f
         return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-    // the healed body's faces that were fillets alone (one joined with a drawn face is not told)
-    let filleted: Vec<usize> = match healed.history().filter(|_| !fillets.is_empty()) {
-        Some(h) => {
-            let fillet =
-                |o: &crate::history::FaceOrigin| matches!(o, crate::history::FaceOrigin::Face { operand: 0, face } if fillets.contains(face));
-            h.faces.iter().enumerate().filter(|(_, f)| !f.origins.is_empty() && f.origins.iter().all(fillet)).map(|(i, _)| i).collect()
-        }
-        None => Vec::new(),
-    };
-    let (moved, _) = crate::offset_backend::offset_faces(&healed, at, &filleted, distance)?;
+    let _kept = crate::offset_backend::kept_rounds_on(&healed);
+    let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
     // (an Offset Face of several faces can come here more than once: the rounds of each move)
     let extended = match (&b.rounds_extended, &moved.rounds_extended) {
         (Some(before), Some(now)) => Some(std::sync::Arc::new([before.as_slice(), now].concat())),

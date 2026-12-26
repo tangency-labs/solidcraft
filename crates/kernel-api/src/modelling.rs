@@ -81,7 +81,7 @@ pub enum ChamferSide {
 }
 
 /// Which of an edge's two faces an unequal chamfer's first size is along: the one whose outward
-/// normal, at the middle of the edge, leans most along a direction.
+/// normal, at the middle of the edge, leans most along a direction, or the one sewn from a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FirstFace {
     /// The direction, in the body's coordinates. `None`: their +Z, and where the two faces lean
@@ -92,12 +92,15 @@ pub struct FirstFace {
     pub along: Option<Vec3>,
     /// The other face instead, also where the two lean alike.
     pub flip: bool,
+    /// On a body sewn from two surfaces, the one (the stitch's operand) whose face takes the size
+    /// at every edge between them, whichever way the faces lean: `along` is not read.
+    pub sewn_from: Option<usize>,
 }
 
 impl From<bool> for FirstFace {
     /// The face that looks most along the body's +Z, the other with `flip`.
     fn from(flip: bool) -> Self {
-        FirstFace { along: None, flip }
+        FirstFace { flip, ..Self::default() }
     }
 }
 
@@ -671,13 +674,6 @@ pub trait Modelling: Backend {
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `at` moved `distance` along their normals.
     fn offset_faces(&self, body: &Self::Form, at: &[Vec3], distance: f64) -> Result<Self::Form, Self::Error>;
-    /// [`Modelling::offset_faces`] of a body whose faces `fillets` (in the body's face order) a
-    /// Fillet made. A kernel that makes no difference between those and drawn faces moves them all
-    /// alike.
-    fn offset_faces_beside(&self, body: &Self::Form, at: &[Vec3], fillets: &[usize], distance: f64) -> Result<Self::Form, Self::Error> {
-        let _ = fillets;
-        self.offset_faces(body, at, distance)
-    }
     /// Rotate one face's support by `angle` radians about the axis through `origin`, then
     /// translate it (mm). Adjacent faces stay on their own supports.
     fn transform_face(&self, body: &Self::Form, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Self::Form, Self::Error>;

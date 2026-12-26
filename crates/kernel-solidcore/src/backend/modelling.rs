@@ -112,10 +112,6 @@ impl Modelling for Solidcore {
         crate::polyhedron::offset_faces(body, at, distance)
     }
 
-    fn offset_faces_beside(&self, body: &Body, at: &[Vec3], fillets: &[usize], distance: f64) -> Result<Body> {
-        crate::polyhedron::offset_faces_beside(body, at, fillets, distance)
-    }
-
     fn transform_face(&self, body: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
         crate::offset_backend::transform_face(body, at, translate, origin, axis, angle)
     }

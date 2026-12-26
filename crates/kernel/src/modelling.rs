@@ -491,7 +491,14 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// As [`chamfer`].
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides_carrying_face(h, edges, d1, side, first)) {
+    // Which surface a face was sewn from is in `body`'s history, which a held body need not have.
+    if let Some(made) =
+        held_body(
+            body,
+            OpKind::Chamfer,
+            |k, h| if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first) },
+        )
+    {
         return made;
     }
     match which(OpKind::Chamfer) {
@@ -647,17 +654,6 @@ pub fn face_set_tool(body: &Body, faces: &[usize]) -> std::result::Result<FaceSe
 /// # Errors
 /// The kernel's refusal (neighbours that cannot follow).
 pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
-    offset_faces_beside(b, at, &[], distance)
-}
-
-/// [`offset_faces`] of a body whose faces `fillets` (in its face order) a Fillet made, as the
-/// design's history says. Solidcore refuses a move whose edge passes such a round at a square
-/// boss's foot, and leaves a rib drawn with the same arc whole (#39445). A kernel that holds the
-/// body itself is not told.
-///
-/// # Errors
-/// Those of [`offset_faces`].
-pub fn offset_faces_beside(b: &Body, at: &[Vec3], fillets: &[usize], distance: f64) -> Result<Body> {
     if let Some(made) = held_body(b, OpKind::OffsetFaces, |k, h| k.offset_faces(h, at, distance)) {
         return made;
     }
@@ -666,7 +662,7 @@ pub fn offset_faces_beside(b: &Body, at: &[Vec3], fillets: &[usize], distance: f
         return made;
     }
     match which(OpKind::OffsetFaces) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::OffsetFaces.name(), || Solidcore.offset_faces_beside(b, at, fillets, distance)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::OffsetFaces.name(), || Solidcore.offset_faces(b, at, distance)),
     }
 }
 

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
 use solidcraft_smlib::history::Order;
-use solidcraft_smlib::{Brep, CheckLevel, Error as SmError, ShellRules};
+use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
@@ -268,8 +268,8 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
     let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())? else {
         return Ok(());
     };
-    // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
-    let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
+    // as the boolean checks its operands: `sb` is the body's kept form, which later operations share
+    let input = crate::validation::operand_check(crate::validation::Judged::Open(sb), &detail);
     // With its history, so what the step carried over untouched may keep the warnings its
     // input came with (solidcore#3653).
     let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
@@ -707,24 +707,70 @@ fn shell_refusal_cause(failure: &SmError) -> String {
     }
 }
 
+thread_local! {
+    /// The rounds that keep edges, and the faces a Fillet made.
+    static KEPT_ROUNDS: std::cell::RefCell<[Vec<usize>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// The rounds [`kept_rounds_scope`] named, until it is dropped, when those before it are back.
+#[must_use = "the rounds are named only while the scope is kept"]
+#[derive(Debug)]
+pub struct KeptRounds {
+    before: [Vec<usize>; 2],
+}
+
+impl Drop for KeptRounds {
+    fn drop(&mut self) {
+        KEPT_ROUNDS.with(|r| r.replace(std::mem::take(&mut self.before)));
+    }
+}
+
+/// Every Offset Face this thread makes until the returned scope is dropped is told that the
+/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
+/// faces they are bigger than: one the move rolls again keeps them where it can (#30685). The
+/// caller knows how each round was made; the face does not say. With none held, rounds roll past.
+/// `fillets` are the faces a Fillet made: past the edge of a moved face such a round at a square
+/// boss's foot is refused, where the same arc drawn in a rib's profile stays whole (#39445). A
+/// number past the faces is passed over.
+pub fn kept_rounds_scope(faces: Vec<usize>, fillets: Vec<usize>) -> KeptRounds {
+    KeptRounds { before: KEPT_ROUNDS.with(|r| r.replace([faces, fillets])) }
+}
+
+/// The faces [`kept_rounds_scope`] names on a body, named on `healed`, that body healed
+/// ([`crate::boolean_record::healed`]), until the returned scope is dropped: healing joins faces
+/// and numbers them again. A face joined from one that is named and one that is not is not named,
+/// nor is any where the healing has no history.
+pub(crate) fn kept_rounds_on(healed: &Body) -> KeptRounds {
+    let on = |faces: &Vec<usize>| -> Vec<usize> {
+        let Some(h) = healed.history().filter(|_| !faces.is_empty()) else { return Vec::new() };
+        let named = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face } if faces.contains(face));
+        h.faces.iter().enumerate().filter(|(_, f)| !f.origins.is_empty() && f.origins.iter().all(named)).map(|(i, _)| i).collect()
+    };
+    let [kept, fillets] = KEPT_ROUNDS.with(|r| r.borrow().each_ref().map(on));
+    kept_rounds_scope(kept, fillets)
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
 /// beside them ([`Body::rounds_extended`]).
-/// `fillets`: the faces of `b` a Fillet made ([`crate::offset_faces_beside`]).
-pub(crate) fn offset_faces(b: &Body, at: &[Vec3], fillets: &[usize], distance: f64) -> Result<(Body, Vec<usize>)> {
+pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
-    // (an import numbered another way, or a face it has no number for: not told, as a drawn one)
-    let fillets: Vec<usize> = match order.as_ref() {
-        Some(order) if order.faces.is_empty() => fillets.to_vec(),
-        Some(order) => fillets.iter().filter_map(|face| order.faces.iter().position(|f| f == face)).collect(),
-        None => Vec::new(),
-    };
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let (r, extended) = match tagged.offset_faces_beside(&picked.smlib, &fillets, distance).map_err(|e| refused(NAME, None, e)) {
+    let named = |faces: &Vec<usize>| -> Vec<usize> {
+        match order.as_ref() {
+            Some(order) if order.faces.is_empty() => faces.iter().copied().filter(|&f| f < b.face_count()).collect(),
+            Some(order) => faces.iter().filter_map(|face| order.faces.iter().position(|f| f == face)).collect(),
+            // An import whose topology was shared again has no numbering to name them by: the rounds
+            // roll past, and count as drawn. So does a face without a number.
+            None => Vec::new(),
+        }
+    };
+    let [kept, fillets] = KEPT_ROUNDS.with(|r| r.borrow().each_ref().map(named));
+    let (r, extended) = match tagged.offset_faces_keeping_rounds(&picked.smlib, &kept, &fillets, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)

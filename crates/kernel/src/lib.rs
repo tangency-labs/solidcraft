@@ -134,12 +134,12 @@ pub use stub::validation::{
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
     face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, half_space_part, inset_face,
-    intersect_prism, loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_shaped,
-    loft_sheet_space_connected, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends,
-    loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
-    split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, touch_on_plane, trim_sheet_keep,
-    untrim,
+    intersect_prism, loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited,
+    loft_sheet_shaped, loft_sheet_space_connected, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
+    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with,
+    offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
+    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, touch_on_plane,
+    trim_sheet_keep, untrim,
 };
 
 pub mod affine;
@@ -191,11 +191,11 @@ pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cut_in_turn, cylinder, delete_faces,
     delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
     face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
-    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, offset_faces_beside, revolve,
-    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body,
-    split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix,
-    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct,
-    thicken, torus, transform_face, trim_keep, union_all, wedge,
+    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus,
+    transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -408,6 +408,12 @@ impl FilletOverflowScope {
     pub fn left_a_ride(&self) -> bool {
         false
     }
+
+    /// Whether a chamfer made meanwhile cut past an edge it was to keep: none is made.
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
+        false
+    }
 }
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
@@ -423,6 +429,32 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
     {
         let _ = overflow;
         FilletOverflowScope
+    }
+}
+/// What [`kept_rounds_scope`] holds: the rounds it named, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type KeptRoundsScope = solidcraft_kernel_solidcore::KeptRounds;
+/// What [`kept_rounds_scope`] holds (the stub build rolls no round again).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct KeptRoundsScope;
+
+/// Every Offset Face this thread makes until the returned scope is dropped is told that the
+/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
+/// faces they are bigger than ([`FilletOverflow::KeepEdges`]): one the move rolls again keeps
+/// them where it can (#30685). With none held, the rounds it rolls again roll past. `fillets` are
+/// the faces of the body a Fillet made, as the design's history says: a move whose edge passes such a
+/// round at a square boss's foot is refused, where a rib drawn with the same arc stays whole (#39445).
+#[must_use = "the rounds are named only while the scope is kept"]
+pub fn kept_rounds_scope(faces: Vec<usize>, fillets: Vec<usize>) -> KeptRoundsScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::kept_rounds_scope(faces, fillets)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = (faces, fillets);
+        KeptRoundsScope
     }
 }
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
@@ -504,9 +536,9 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, normals_past, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, CylinderStart, EdgeCircle, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at,
-    cylinder_face, cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, end_opening,
-    exact_cylinder_face, face_edge_indices, material_in_ring, split_piece_sides,
+    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face,
+    cylinder_between_rims, cylinder_end_at, cylinder_face, cylinder_face_at, edge_beside, edge_circle, edge_closest_point, edge_distance,
+    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, material_in_ring, split_piece_sides,
 };
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
