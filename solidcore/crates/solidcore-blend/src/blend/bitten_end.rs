@@ -14,7 +14,8 @@
 //!
 //! A face may also run on smoothly into a round of its end (solidcraft#39988). A hole over the line
 //! between the two has its mouth on both, and its plug follows both: a strip under the face that
-//! turns down with the round, past the hole's far rim there.
+//! turns down with the round, past the hole's far rim there. A hole in that round alone is
+//! closed by a strip under the round only.
 
 use crate::blend::carried_face::{plane_normal, CarriedFace};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -124,7 +125,7 @@ enum Past {
     /// A plane, by its direction out of the solid.
     Plane(Vec3),
     /// A round of this radius that the face runs into smoothly and that turns down from it.
-    Round(f64),
+    Round(Point3, f64),
 }
 
 /// The face beyond one piece of a face's end.
@@ -355,8 +356,8 @@ impl Reading<'_> {
         };
         let past = match (one, other) {
             (Beyond::Plane(n), Beyond::Plane(m)) if (n - m).length() <= 1e-9 => Past::Plane(n),
-            (Beyond::Round(_, _, r), Beyond::Round(_, _, q)) if (r - q).abs() <= self.tol => {
-                Past::Round(r)
+            (Beyond::Round(axis, _, r), Beyond::Round(_, _, q)) if (r - q).abs() <= self.tol => {
+                Past::Round(axis, r)
             }
             _ => return Ok(None),
         };
@@ -378,13 +379,13 @@ impl Reading<'_> {
         if dir.x.abs() < FACING {
             return Ok(None);
         }
-        let Some(Beyond::Round(_, _, radius)) = self.beyond(k, b, side, dir)? else {
+        let Some(Beyond::Round(axis, _, radius)) = self.beyond(k, b, side, dir)? else {
             return Ok(None);
         };
         let end = End {
             at: side.end(),
             dir,
-            past: Past::Round(radius),
+            past: Past::Round(axis, radius),
         };
         Ok(self.wall(b, side)?.map(|round| (end, round)))
     }
@@ -435,7 +436,7 @@ impl Reading<'_> {
         b: &mut Brep,
         mouth: &Mouth,
         end: &End,
-        radius: f64,
+        (axis, radius): (Point3, f64),
         outline: &Loop2,
     ) -> Result<Option<Vec<Prism>>> {
         let dir = self.vector(end.dir);
@@ -488,32 +489,8 @@ impl Reading<'_> {
                 }
             }
         }
-        let center = Point2::new(0.0, -radius);
-        let arc = |radius: f64, start: f64, sweep: f64| Seg2::Arc {
-            center,
-            radius,
-            start,
-            sweep,
-        };
-        let quarter = TAU / 4.0;
-        let inner = radius - thick;
-        let spoke = |r: f64, turn: f64| {
-            let (sin, cos) = (crate::math::det::sin(turn), crate::math::det::cos(turn));
-            Point2::new(r * sin, r * cos - radius)
-        };
-        let line = |a: Point2, b: Point2| Seg2::Line { a, b };
-        let mut segs = vec![
-            arc(radius, quarter - from, from - turn),
-            line(spoke(radius, turn), spoke(inner, turn)),
-            arc(inner, quarter - turn, turn - from),
-        ];
-        let (rim, under) = (spoke(radius, from), spoke(inner, from));
-        if across {
-            let (top, foot) = (Point2::new(low, 0.0), Point2::new(low, -thick));
-            segs.extend([line(under, foot), line(foot, top), line(top, rim)]);
-        } else {
-            segs.push(line(under, rim));
-        }
+        // the round's own axis, so that the strip lies in its very surface
+        let center = Point2::new((axis - at).dot(out), (axis - at).dot(self.up));
         // `out` × `up` is `dir` or against it
         let ahead = out.cross(self.up).dot(dir) > 0.0;
         Ok(Some(vec![Prism {
@@ -548,7 +525,7 @@ impl Reading<'_> {
             Some(End {
                 at,
                 dir,
-                past: Past::Round(_),
+                past: Past::Round(..),
             }) => {
                 let line = |x: f64| self.off_edge(*at + *dir * ((x - at.x) / dir.x));
                 (None, 0.5 * (line(x[0]).min(line(x[1])) - off[1]))
@@ -806,10 +783,12 @@ fn closed_and_open(
         let plug = match end {
             Some(
                 end @ End {
-                    past: Past::Round(radius),
+                    past: Past::Round(axis, radius),
                     ..
                 },
-            ) if mouth.on_round => reading.plug_round(k, b, mouth, end, *radius, outline)?,
+            ) if mouth.on_round => {
+                reading.plug_round(k, b, mouth, end, (*axis, *radius), outline)?
+            }
             _ => reading.plug(mouth, end, outline)?,
         };
         let Some(plug) = plug else {
@@ -882,8 +861,8 @@ pub fn covered_holes(
 /// The holes of the flat face `c` beside the straight concave edge `picked` where a hole cuts the
 /// straight end of that face, and the face ends there before a round of `radius` touches it
 /// ([module documentation](self)). `None` where that is not so: a face that holds the round, one
-/// whose end no hole cuts, one with something standing on it, one whose end is not one plane, or an
-/// edge whose other face is not flat.
+/// whose end no hole cuts (nor the round it runs into there), one with something standing on it, one whose end is neither one plane nor
+/// one such round, or an edge whose other face is not flat.
 ///
 /// # Errors
 /// Those of the topology queries and the evaluators.
@@ -954,7 +933,7 @@ pub fn bitten_end(
             let inside = reading.point((side.end() + next.start()) * 0.5);
             let on_round = match line.past {
                 Past::Plane(_) => Vec::new(),
-                Past::Round(_) => match reading.rim_on_round(k, b, side, next)? {
+                Past::Round(..) => match reading.rim_on_round(k, b, side, next)? {
                     Some(rim) => rim,
                     None => return Ok(None),
                 },

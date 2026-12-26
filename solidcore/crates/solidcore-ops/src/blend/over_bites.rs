@@ -1,5 +1,6 @@
 //! A round at the foot of a wall lower than itself whose top edge a hole cuts, made as it is
-//! without the hole and then opened over it (solidcraft#41110).
+//! without the hole and then opened over it (solidcraft#41110). The same for a short floor that runs
+//! on into a rounded front edge, with a hole across the two or in the rounded edge (solidcraft#39988).
 //!
 //! The application supplies the operations on its own bodies ([`CarryOnOps`]) and the blend; the
 //! kernel says what closes the holes and what opens them ([`solidcore::blend::bitten_end`]).

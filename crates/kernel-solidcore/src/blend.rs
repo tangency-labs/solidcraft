@@ -526,9 +526,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, radius, Beside::Read, |carried| {
-                            crate::blend_smlib::fillet(carried, &[*pick], radius, turn)
-                        })
+                        concave_rolling_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
                     })
                 })
                 .map(|b| (b, Vec::new()))
@@ -736,7 +734,13 @@ enum Beside {
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, beside, blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, beside), blend)).0
+}
+
+/// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
+/// it ([`solidcore_ops::blend_over_holes`]).
+fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (true, Beside::Read), blend)).0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -756,10 +760,10 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
     }
 }
 
-/// The failure of a round over a hole that cuts a low wall's top edge, at the step `what`, for `why`.
+/// The failure of a round over a hole that cuts the end of a low wall or a short floor, at the step `what`, for `why`.
 fn over_bites_failure((what, why, _): FailedStep) -> KernelError {
     KernelError::Failed(format!(
-        "the round rolls over the wall's top edge, which a hole cuts, and building it open over that hole failed {what}: {why}"
+        "the round rolls over the end of a face too short for it, where a hole is in the way, and building it open over that hole failed {what}: {why}"
     ))
 }
 
@@ -823,8 +827,8 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// kept in it. The kernel rolls a round on past the end of a short flat face by itself, over its far
 /// edge or onto the rounded one there, and refuses it only for a hole or a boss standing on that face.
 /// Carrying the face on instead ends the round where the face's outline does, which leaves a ledge
-/// along that edge (solidcraft#40807), so this comes first. `Ok(None)` where neither face of the edge
-/// has a hole or a boss on it, and where the round is refused this way too or loses one.
+/// along that edge (solidcraft#40807), so this is tried before that. `Ok(None)` where neither face of
+/// the edge has a hole or a boss on it, and where the round is refused this way too or loses one.
 fn round_with_features_kept(steps: &CarryOn<'_>, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     let Some((rec, e)) = steps.faces else { return Ok(None) };
     let holed = |f: u32| rec.rec.faces.get(f as usize).is_some_and(|f| f.loops.len() > 1);
@@ -847,13 +851,15 @@ fn round_with_features_kept(steps: &CarryOn<'_>, blend: impl Fn(&Body) -> Result
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
 /// ([`solidcore_ops::carry_on`]) on this body's operations. Where no face builds and the blend with
 /// one carried on was refused for a pin or hole it would remove, that refusal: it names what is in
-/// the way, which the blend's own first failure may not.
-///
-/// The slab closes the bores through a tube, open again in the finished body, so a round there may
-/// fill a hole in a boss: with [`Beside::Read`] the finished body is read for those, and where it lost
-/// one the round is refused (solidcraft#38840). A round over a hole or a boss is first tried on the
-/// body as it is ([`round_with_features_kept`]).
-fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+/// the way, which the blend's own first failure may not. `rolls`: whether the blend is a round of
+/// radius `reach` ([`concave_rolling_round`]).
+fn carried_on_round(
+    body: &Body,
+    pick: Vec3,
+    reach: f64,
+    (rolls, beside): (bool, Beside),
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
@@ -865,21 +871,16 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    let lost = std::cell::Cell::new(None);
-    let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
-    if beside == Beside::Read
-        && let Some(kept) = attempts::run_opt("app.carried_on.features_kept", || round_with_features_kept(&steps, &blend))?
-    {
-        return Ok(Some(kept));
-    }
-    // A wall lower than its round whose top edge a hole cuts: the round as it is without the hole,
-    // open over it (solidcraft#41110). Where that round builds but can't be opened over the hole,
+    // A wall lower than its round whose top edge a hole cuts, or a floor as short with a hole where it
+    // runs into a rounded front edge: the round as it is without the hole, open over it
+    // (solidcraft#41110, solidcraft#39988). Where that round builds but can't be opened over the hole,
     // none is made with the wall carried on instead: it would end in a ledge along the wall's top.
     if beside == Beside::Read
         && let Ok(bites) = solidcore_ops::bites_ordered(ops, order, e, reach)
         && !bites.is_empty()
     {
+        let lost = std::cell::Cell::new(None);
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some(BossesBeside { edge: e, reach, lost: &lost }) };
         match solidcore_ops::blend_over_bites(&steps, body, &bites, &blend) {
             Ok(solidcore_ops::OverBites::Built(joined)) => return Ok(Some(over_body_alone(joined, body, e))),
             Ok(solidcore_ops::OverBites::No) => {}
@@ -889,6 +890,47 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
             Err(f) => return Err(over_bites_failure(failed_step(f))),
         }
     }
+    // A face that ends before the round does, with a hole in it or beside it: the round as it is
+    // without the hole, less the hole (solidcraft#39498).
+    if rolls {
+        let lost = std::cell::Cell::new(None);
+        let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
+        match solidcore_ops::blend_over_holes(&steps, body, &found, body.size(), &blend) {
+            Ok(solidcore_ops::OverHoles::Built(c)) => {
+                return Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() }));
+            }
+            Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
+            Ok(solidcore_ops::OverHoles::No) => {}
+            Err(f) => return Err(carried_on_failure(failed_step(f))),
+        }
+    }
+    // A pin or a boss standing in the way: the round on the body as it is, over what it covers.
+    if beside == Beside::Read {
+        let lost = std::cell::Cell::new(None);
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some(BossesBeside { edge: e, reach, lost: &lost }) };
+        if let Some(kept) = attempts::run_opt("app.carried_on.features_kept", || round_with_features_kept(&steps, &blend))? {
+            return Ok(Some(kept));
+        }
+    }
+    carried_on_found(body, (&found, &rec, e), (reach, beside), blend)
+}
+
+/// The recipe [`solidcore_ops::carry_on`] on `body`'s edge `e` with its carried faces `found`, for a
+/// blend of `reach`.
+///
+/// The slab closes the bores through a tube, open again in the finished body, so a round there may
+/// fill a hole in a boss: with [`Beside::Read`] the finished body is read for those, and where it lost
+/// one the round is refused (solidcraft#38840).
+fn carried_on_found(
+    body: &Body,
+    (found, rec, e): (&[solidcore_ops::CarriedFace], &Faces, usize),
+    (reach, beside): (f64, Beside),
+    blend: impl Fn(&Body) -> Result<Body>,
+) -> Result<Option<Body>> {
+    let lost = std::cell::Cell::new(None);
+    let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
+    let steps = CarryOn { body, faces: Some((rec, e)), beside: bosses };
     let refused = std::cell::RefCell::new(None);
     let keeping = std::cell::Cell::new(beside == Beside::Unread);
     // whether a face was passed over because the round on it would remove a boss or a hole
@@ -905,7 +947,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
     };
     // A face passed over for a boss or a hole would have carried the round without it: the next
     // face's round ends elsewhere, so it is no answer.
-    let mut carried = solidcore_ops::carry_on(&steps, body, &found, body.size(), made);
+    let mut carried = solidcore_ops::carry_on(&steps, body, found, body.size(), made);
     // With the holes left unread the round is made on the face as it is, so it has room there and
     // ends there without the boss: on the face carried on it would end elsewhere. Only one that
     // has no room there either is made once more on the faces carried on, keeping the holes.
@@ -914,7 +956,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
         let first = lost.take();
         keeping.set(true);
         passed_over.set(false);
-        carried = solidcore_ops::carry_on(&steps, body, &found, body.size(), made);
+        carried = solidcore_ops::carry_on(&steps, body, found, body.size(), made);
         // the same holds for a face the round is refused on for what it would remove
         if passed_over.get() || !matches!(carried, Ok(Some(_))) {
             lost.set(lost.get().or(first));
@@ -1031,22 +1073,42 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::boolean(a, b, op)
     }
 
-    fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
-        let (rec, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+    fn closing(&self, lids: &[solidcore_ops::Lids], close: impl FnOnce() -> Result<Option<Body>>) -> Result<Option<Body>> {
+        let known = self.body.known.lock().ok();
+        let before = known.and_then(|k| k.unclosed.iter().find(|(tried, _)| tried == lids).map(|(_, e)| e.clone()));
+        if let Some(e) = before {
+            return Err(e);
+        }
+        close().inspect_err(|e| {
+            if !crate::smlib_boolean::stopped(e)
+                && let Ok(mut known) = self.body.known.lock()
+            {
+                known.unclosed.push((lids.to_vec(), e.clone()));
+            }
+        })
+    }
+
+    fn raised(&self, c: &solidcore_ops::CarriedFace) -> Result<solidcore_ops::Raised> {
+        let (_, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
         let raised = match self.body.ops_body() {
             Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked),
             None => Ok(solidcore_ops::Raised::default()),
         };
-        let raised = match raised {
-            Ok(raised) => raised,
-            Err(solidcore_ops::Error::Cancelled) => return Err(crate::watch::cancelled_error("blend")),
+        match raised {
+            Ok(raised) => Ok(raised),
+            Err(solidcore_ops::Error::Cancelled) => Err(crate::watch::cancelled_error("blend")),
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::OutOfFuel { .. })) => {
-                return Err(crate::body::ops_failure("taking the flat face's sheet", e));
+                Err(crate::body::ops_failure("taking the flat face's sheet", e))
             }
             // Deliberate: where what stands on the face cannot be read, the face's own outline, as
             // it is.
-            Err(_) => solidcore_ops::Raised::default(),
-        };
+            Err(_) => Ok(solidcore_ops::Raised::default()),
+        }
+    }
+
+    fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
+        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        let raised = self.raised(c)?;
         // the face itself and the pieces of it a split left, by their indices, for one sheet
         let picked: Vec<(usize, bool)> =
             if raised.faces.is_empty() { vec![(c.face, false)] } else { raised.faces.iter().map(|&f| (f, false)).collect() };
@@ -3614,6 +3676,87 @@ mod tests {
                 let added = m.volume - before;
                 assert!((added - want).abs() < 1e-5 * want, "{what}: added {added} for {want}");
                 assert_eq!((m.shells, made.face_count()), (1, faces), "{what}");
+                assert!(crate::validity(&made).ok(), "{what}");
+            }
+        }
+    }
+
+    /// The foot of an upright wall over a floor that runs on into a rounded front edge, too short for
+    /// the round, with a hole where the round comes down on that edge (#39988: a floor of 5.91 with a
+    /// front edge rounded 3.02, 27.3 long, rounded 4.14, and a hole of 0.54 at 3.31 from the wall, over
+    /// the line between the flat floor and its rounded edge). The round's circle touches the wall and,
+    /// from outside, the edge's circle, whose centre is `g = f - e` out of the wall and `e` down: its
+    /// centre is `r` out and `sqrt((r + e)^2 - (r - g)^2) - e` up, and they touch `g + e (r - g) / (r + e)`
+    /// out. It adds what lies between the two up to there, less that over the holes. Each hole adds
+    /// its wall to the 9 faces of the part without one. It was built with a ledge, #39988's part 8.28
+    /// too large.
+    #[test]
+    fn a_round_over_a_short_floor_with_a_rounded_end_keeps_the_holes_across_that_end() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let (r, h, f, e, len) = (4.14_f64, 22.0_f64, 5.91_f64, 3.02_f64, 27.3_f64);
+        let across = |a: Vec3, b: Vec3| Vec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+        let turned = (Vec3::new(130.0, -70.0, 40.0), Vec3::new(0.6, 0.8, 0.0), Vec3::new(-0.8 * 0.8, 0.6 * 0.8, 0.6));
+        let g = f - e;
+        let up = ((r + e) * (r + e) - (r - g) * (r - g)).sqrt() - e;
+        let touch = g + e * (r - g) / (r + e);
+        // the area under a circle of `radius` from its middle to `u` beside it
+        let under = |u: f64, radius: f64| 0.5 * (u * (radius * radius - u * u).sqrt() + radius * radius * (u / radius).det_asin());
+        let area = up * touch - (under(r, r) - under(r - touch, r)) + e * (touch - g) - under(touch - g, e);
+        let high = |u: f64| {
+            let floor = if u > g { (e * e - (u - g) * (u - g)).sqrt() - e } else { 0.0 };
+            if u < touch { up - (r * r - (r - u) * (r - u)).sqrt() - floor } else { 0.0 }
+        };
+        // what stands on a hole of radius `q`, `mid` out of the wall
+        let column = |mid: f64, q: f64| -> f64 {
+            let steps = 20_000_u32;
+            (0..steps)
+                .map(|i| {
+                    let a = std::f64::consts::PI * (f64::from(i) + 0.5) / f64::from(steps);
+                    let half = q * a.det_sin();
+                    high(mid + q * a.det_cos()) * 2.0 * half * half * std::f64::consts::PI / f64::from(steps)
+                })
+                .sum()
+        };
+        for (o, x, y) in [(Vec3::ZERO, Vec3::X, Vec3::Z), turned] {
+            let n = across(x, y);
+            let at = |u: f64, up: f64, along: f64| o + x * u + y * up + n * along;
+            // the holes: how far out of the wall, how far along it, and the radius
+            for holes in [
+                // over the line, as in the issue
+                &[(3.31, 13.65, 0.54)][..],
+                // in the rounded edge alone
+                &[(3.15, 13.65, 0.15)],
+                // over the line, and in the flat floor
+                &[(3.31, 18.0, 0.54), (1.4, 6.0, 0.4)],
+            ] {
+                let what = format!("turned {}, holes {holes:?}", o != Vec3::ZERO);
+                let solid =
+                    |plane: Plane, outer: Loop2, to: f64| crate::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, to).unwrap().remove(0);
+                let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+                let quarter = std::f64::consts::FRAC_PI_2;
+                let section = Loop2 {
+                    segs: vec![
+                        line([-20.0, -20.0], [f, -20.0]),
+                        line([f, -20.0], [f, -e]),
+                        Seg2::Arc { center: Vec2::new(g, -e), radius: e, start: 0.0, sweep: quarter },
+                        line([g, 0.0], [0.0, 0.0]),
+                        line([0.0, 0.0], [0.0, h]),
+                        line([0.0, h], [-20.0, h]),
+                        line([-20.0, h], [-20.0, -20.0]),
+                    ],
+                };
+                let mut body = solid(Plane { origin: o, x, y }, section, len);
+                for &(mid, along, q) in holes {
+                    let tool = solid(Plane { origin: at(mid, -40.0, along), x: n, y: x }, Loop2::circle(Vec2::new(0.0, 0.0), q), 45.0);
+                    body = crate::boolean(&body, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+                }
+                let want = len * area - holes.iter().map(|&(mid, _, q)| column(mid, q)).sum::<f64>();
+                let before = crate::measure(&body).unwrap().volume;
+                let (made, _) = fillet_removing(&body, &[at(0.0, 0.0, 1.0)], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let m = crate::measure(&made).unwrap();
+                let added = m.volume - before;
+                assert!((added - want).abs() < 1e-6 * want, "{what}: added {added} for {want}");
+                assert_eq!((m.shells, made.face_count()), (1, 9 + holes.len()), "{what}");
                 assert!(crate::validity(&made).ok(), "{what}");
             }
         }
@@ -7550,6 +7693,39 @@ mod tests {
             let expected = expected_added_volume(9.0, 4.5, 13.0, r);
             assert!((added - expected).abs() < 1e-3, "r={r}: added {added:.6} != expected {expected:.6}");
         }
+    }
+
+    /// solidcraft#39498: a wall lower than the round at its foot, with a countersunk hole in it that
+    /// leans half a degree, so that part of its rim is the hole's and part the countersink's: no lid
+    /// closes it, and the round is refused. A fillet that is refused is run more than once, and the
+    /// lid's boolean takes seconds to give up, so the next run takes the failure from the first. Not
+    /// a round of another radius, whose lids are as thick as it makes them.
+    #[test]
+    fn a_hole_no_lid_closes_is_tried_once_for_a_round() {
+        let plate = crate::box_solid(Vec3::new(0.0, -13.476, -10.0), Vec3::new(105.447, 3.64, 0.0)).unwrap();
+        let wall = crate::box_solid(Vec3::ZERO, Vec3::new(105.447, 3.64, 3.399)).unwrap();
+        let axis = Vec3::new(0.0, -0.99995396, -0.009595673);
+        let hole = crate::cylinder(Vec3::new(73.165, 58.771294073, 2.146776083), axis, 0.5786, 117.548).unwrap();
+        let sunk = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(0.5786, 0.0), Vec2::new(0.7369, 0.1583), Vec2::new(0.0, 0.1583)]),
+            holes: vec![],
+        };
+        let half = Plane { origin: Vec3::new(73.165, 0.158292712, 1.584318995), x: Vec3::X, y: axis };
+        let sunk = crate::revolve(&half, &[sunk], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let part = crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap();
+        let part = crate::boolean(&part, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        let part = crate::boolean(&part, &sunk, crate::BoolOp::Cut).unwrap().unwrap();
+        let run = |r: f64| {
+            let before = crate::smlib_boolean::tries();
+            let refused = fillet_removing(&part, &[Vec3::new(8.43576, 0.0, 0.0)], r, FilletTurn::Mitre).unwrap_err().to_string();
+            (refused, crate::smlib_boolean::tries() - before, part.known.lock().unwrap().unclosed.len())
+        };
+        let (first, again) = (run(4.492), run(4.492));
+        assert!(first.0.contains("closing the holes in the flat faces"), "{}", first.0);
+        assert_eq!((first.2, again.2), (1, 1), "the lid's failure is kept once");
+        assert_eq!(again.0, first.0);
+        assert!(again.1 < first.1, "{} booleans, then {}", first.1, again.1);
+        assert_eq!(run(4.6).2, 2, "another radius tries its own lids");
     }
 }
 

@@ -50,6 +50,22 @@ fn extrude_on_other_planes_and_offsets() {
     assert!((m.bbox.min.y + 2.0).abs() < 1e-6 && (m.bbox.max.y - 3.0).abs() < 1e-6, "{:?}", m.bbox);
 }
 
+/// A profile is refused as having no area only when it is no wider than the kernel's zone
+/// tolerance: a square twice the tolerance across (a loft's small top, #32258) is a profile, one
+/// the tolerance across is not.
+#[test]
+fn a_profile_twice_the_tolerance_across_has_area() {
+    let tol = solidcore_ops::sweep::zone_tolerance().unwrap();
+    assert!(crate::build::region_ok(&rect(2.0 * tol, 2.0 * tol)).is_ok());
+    // Half the tolerance across, clear of the bound: no area.
+    let half = crate::build::region_ok(&rect(0.5 * tol, 0.5 * tol));
+    assert!(matches!(&half, Err(KernelError::Invalid(m)) if m == "profile has no area"), "{half:?}");
+    // Exactly the tolerance across, with a corner at the origin: its area rounds to the
+    // tolerance's square, which is refused (`<=`).
+    let at = crate::build::region_ok(&rect(tol, tol));
+    assert!(matches!(&at, Err(KernelError::Invalid(m)) if m == "profile has no area"), "{at:?}");
+}
+
 #[test]
 fn region_with_hole() {
     let r = Region2 { outer: rect(40.0, 30.0).outer, holes: vec![Loop2::circle(Vec2::new(20.0, 15.0), 5.0).reversed()] };
