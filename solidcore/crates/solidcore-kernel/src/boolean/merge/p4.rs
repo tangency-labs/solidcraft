@@ -4554,6 +4554,11 @@ fn joined_without_data(
 /// walks the nesting from the infinite region and makes each nested region's outer
 /// shell its list head. It also sets every region's void flag from that nesting, which
 /// differs from step 7's flags where those disagree with the nesting.
+///
+/// A result that touches itself along an edge has its shells put in order too (#38620: a union
+/// that sealed a cavity in a notched block listed the cavity's shell first, and the record
+/// refused the body), but keeps step 7's flags; where its shells cannot be walked it stays as
+/// step 6 left it.
 fn put_outer_shells_first(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
@@ -4566,11 +4571,31 @@ fn put_outer_shells_first(
         return Ok(());
     }
     let regions = bp::regions(primary, None)?;
-    if regions.len() > 2
-        && regions.first() == primary.infinite_region().as_ref()
-        && crate::topology::brep::p2::is_manifold_solid(primary)?
-    {
+    if regions.len() <= 2 || regions.first() != primary.infinite_region().as_ref() {
+        return Ok(());
+    }
+    if crate::topology::brep::p2::is_manifold_solid(primary)? {
         bp::set_region_is_void_flags_for_nested_solids(kernels.primary, primary)?;
+    } else if crate::query::api_queries::brep_is_closed_touching_solids(primary)? {
+        let before: Vec<_> = regions
+            .iter()
+            .map(|&r| {
+                let region = primary.region(r)?;
+                Ok((r, region.is_void(), region.shells.clone()))
+            })
+            .collect::<Result<_>>()?;
+        let ordered = ignored(bp::set_region_is_void_flags_for_nested_solids(
+            kernels.primary,
+            primary,
+        ))?
+        .is_some();
+        for (r, flag, shells) in before {
+            let region = primary.region_mut(r)?;
+            region.set_is_void(flag);
+            if !ordered {
+                region.shells = shells;
+            }
+        }
     }
     Ok(())
 }
@@ -4732,6 +4757,11 @@ fn editing_stages(
     // Record the operand contract before selection and deletion change topology.
     let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
         && crate::topology::brep::p2::is_manifold_solid(other)?;
+    // Not upstream (#38620): a solid that touches itself along an edge is no sheet either, every
+    // face of it bounds material, though its merge never runs as a manifold one.
+    let touching_operands = !solid_operands
+        && crate::query::api_queries::brep_is_closed_touching_solids(primary)?
+        && crate::query::api_queries::brep_is_closed_touching_solids(other)?;
     let primary_adjacent_solids = adjacent_solid_regions(primary, false, intersector)?;
     let other_adjacent_solids = adjacent_solid_regions(other, true, intersector)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
@@ -4847,18 +4877,12 @@ fn editing_stages(
     } else {
         proofs.first().map(|p| p.conflict)
     };
-    // Not upstream (#37598): a loop also counts as open where the operands touch along a line
-    // that ends inside a face (a box side a hair inside a bore's wall, below the bore's rim),
-    // and such a line parts nothing. Where no common edge that reads clearly speaks against the
-    // faces' classes, a copied face found on the wrong side is checked as with a closed loop.
-    // A sector that the clear edges overruled (`overruled`) is such an edge: the loop stays open
-    // and a failure keeps its name (`open_loop_failure`).
-    if settled && open_loop.is_none() && state.overruled.is_none() {
-        intersector.set_intersection_loop_closed(true);
-    }
     resolve_tangent_patches(kernels, state, faces, marks);
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
-    if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
+    if ((solid_operands && manifold) || touching_operands)
+        && !options.cookie_cutter
+        && !options.imprint_and_classify_faces
+    {
         decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
     }
     if operation != BooleanOperation::ExtractSeparate {
