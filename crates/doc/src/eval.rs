@@ -15754,37 +15754,106 @@ fn drafted_tool(
 /// the kernel takes as the same point.
 const TAPER_SHORT_TOL: f64 = 1e-4;
 
-/// What a tapered side has to reach (mm from its start) ([`taper_short_note`]).
+/// What a tapered side has to reach ([`DraftedProfiles::short_notes`]).
 #[derive(Clone, Copy)]
-enum TaperReach {
-    /// The distance asked for, or measured to an object.
+enum TaperReach<'a> {
+    /// The distance (mm from its start) asked for, or measured to an object.
     Distance(f64),
-    /// The far side of the bodies, which Through All's tool runs past.
+    /// The far side of the bodies (mm from its start), which Through All's tool runs past.
     ThroughAll(f64),
+    /// A curved or slanted To face, moved by the To `offset` (mm): the tool is built `len` long, past
+    /// that face, and `trim` cuts it back to it.
+    Face { len: f64, offset: f64, trim: &'a dyn Fn(Vec<Traced>) -> Result<Vec<Traced>> },
 }
 
-/// What an extrude says when its `taper` closes a profile before what it was to `reach` (#36572):
-/// `tools` are its profiles' tools, drafted from `start` along `travel`. None when all run that
-/// far, as they do with a taper that grows them, and when the kernel can't measure one.
-fn taper_short_note<'a>(tools: impl IntoIterator<Item = &'a Body>, start: Vec3, travel: Vec3, taper: f64, reach: TaperReach) -> Option<String> {
-    let (TaperReach::Distance(asked) | TaperReach::ThroughAll(asked)) = reach;
-    if !(taper < 0.0) || !(asked > 0.0) {
-        return None;
+/// The profiles of a tapered extrude: `regions` of `ss`, their corners closed by `corner`. Those
+/// marked in `closed` are a closed curve's thin wall ([`drafted_closed_wall`]).
+struct DraftedProfiles<'a> {
+    ss: &'a SolvedSketch,
+    regions: &'a [Region2],
+    closed: &'a [bool],
+    corner: Option<kernel::DraftCorner>,
+}
+
+impl DraftedProfiles<'_> {
+    /// What an extrude says when its `taper` closes a profile (#36572), or a hole in one (#38870),
+    /// before what it was to `reach`: `tools` are the profiles' tools, drafted from `start` along
+    /// `sign` times its normal. Nothing for what runs that far, and nothing when the kernel can't
+    /// measure it.
+    fn short_notes<'t>(&self, tools: impl IntoIterator<Item = &'t Body>, start: &Plane, sign: f64, taper: f64, reach: TaperReach<'_>) -> Vec<String> {
+        let (TaperReach::Distance(asked) | TaperReach::ThroughAll(asked) | TaperReach::Face { len: asked, .. }) = reach;
+        if !(asked > 0.0) {
+            return Vec::new();
+        }
+        let travel = start.normal() * sign;
+        let profiles = (taper < 0.0).then(|| closed_short(("the profile", "profiles"), tools, start.origin, travel, asked, reach)).flatten();
+        let holes =
+            self.closing_holes(start, asked, sign, taper).and_then(|h| closed_short(("a hole", "holes"), &h, start.origin, travel, asked, reach));
+        profiles.into_iter().chain(holes).collect()
     }
-    let reached = tools.into_iter().map(|b| kernel::reach_past(b, start, travel)).collect::<std::result::Result<Vec<f64>, _>>().ok()?;
-    let short: Vec<f64> = reached.iter().copied().filter(|r| *r < asked - TAPER_SHORT_TOL).collect();
+
+    /// The holes a `taper` narrows, each drafted `len` long as the outline of a tool of its own,
+    /// which ends where the hole does. A hole leans the other way than its profile's outline, but a
+    /// closed curve's thin wall leans both its sides one way. None when the kernel refuses one.
+    fn closing_holes(&self, start: &Plane, len: f64, sign: f64, taper: f64) -> Option<Vec<Body>> {
+        let mut out = Vec::new();
+        for (k, r) in self.regions.iter().enumerate() {
+            let lean = if self.closed.get(k) == Some(&true) { taper } else { -taper };
+            if !(lean < 0.0) || r.holes.is_empty() {
+                continue;
+            }
+            let corner = match self.corner {
+                Some(c) => c,
+                None => draft_corner_for(self.ss, r, len, taper, &mut Vec::new()).ok()?,
+            };
+            for hole in &r.holes {
+                let hole = Region2 { outer: hole.clone(), holes: Vec::new() };
+                out.push(kernel::extrude_tapered_between(start, &hole, 0.0, len, 0.0, sign, lean, corner).ok()?);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// The note that a taper closes some of `tools`, drafted from `start` along `travel` and built at
+/// least `asked` long, before what they were to `reach`; `one` and `many` are what a tool stands
+/// for. None when none is short, and when the kernel can't measure one.
+fn closed_short<'t>(
+    (one, many): (&str, &str),
+    tools: impl IntoIterator<Item = &'t Body>,
+    start: Vec3,
+    travel: Vec3,
+    asked: f64,
+    reach: TaperReach<'_>,
+) -> Option<String> {
+    let reached = tools.into_iter().map(|b| kernel::reach_past(b, start, travel).map(|r| (b, r))).collect::<kernel::Result<Vec<_>>>().ok()?;
+    // A tool that closes before its far end can still have met the To face, which then cut its tip
+    // off or left a face on it. One that comes back with the same faces and the same tip has not.
+    let misses = |b: &Body, r: f64| match reach {
+        TaperReach::Distance(_) | TaperReach::ThroughAll(_) => true,
+        TaperReach::Face { trim, .. } => trim(vec![Traced::unnamed(b.clone())]).is_ok_and(|parts| match parts.as_slice() {
+            [part] => {
+                part.body.face_count() == b.face_count()
+                    && kernel::reach_past(&part.body, start, travel).is_ok_and(|kept| kept >= r - TAPER_SHORT_TOL)
+            }
+            _ => false,
+        }),
+    };
+    let short: Vec<f64> = reached.iter().filter(|(b, r)| *r < asked - TAPER_SHORT_TOL && misses(b, *r)).map(|(_, r)| *r).collect();
     let (lo, hi) = short.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
     let mm = |v: f64| show_mm((v * 1e3).round() / 1e3);
     let (lo, hi, asked) = (mm(lo), mm(hi), mm(asked));
     let span = if lo == hi { format!("{lo} mm") } else { format!("{lo} to {hi} mm") };
     let which = match (short.len(), reached.len()) {
         (0, _) => return None,
-        (1, 1) => "the profile".to_string(),
-        (n, all) => format!("{n} of {all} profiles"),
+        (1, 1) => one.to_string(),
+        (n, all) => format!("{n} of {all} {many}"),
     };
     let wanted = match reach {
         TaperReach::Distance(_) => format!("the {asked} mm asked for"),
         TaperReach::ThroughAll(_) => format!("the {asked} mm to the far side of the bodies"),
+        TaperReach::Face { offset, .. } if offset.abs() > 1e-9 => format!("the To face with its offset of {} mm", mm(offset)),
+        TaperReach::Face { .. } => "the To face".to_string(),
     };
     Some(format!("the taper closes {which} {span} from the start, short of {wanted}"))
 }
@@ -25079,7 +25148,7 @@ fn feature_tools_with_constructor(
                     (names.get(k).cloned().flatten(), synonyms.get(k).cloned().unwrap_or_default())
                 };
                 // What each side has to reach, by where its end lies along the normal.
-                let side_reach = |end: f64, through_all: bool| -> Result<TaperReach> {
+                let side_reach = |end: f64, through_all: bool| -> Result<TaperReach<'static>> {
                     if !through_all {
                         return Ok(TaperReach::Distance(end.abs()));
                     }
@@ -25091,6 +25160,7 @@ fn feature_tools_with_constructor(
                 let (first_reach, second_reach) = (side_reach(b, first_through)?, side_reach(a, second_through)?);
                 let mut notes = Vec::new();
                 let start_plane = ss.plane.offset(base);
+                let drafted = DraftedProfiles { ss: &ss, regions: &regions, closed: &closed_walls, corner: extent.corner };
                 let growth = (b.abs() * taper.det_tan().abs()).max(a.abs() * taper2.det_tan().abs());
                 let mut tools = Vec::new();
                 // `taper2 == -taper` (to 1e-12 rad, so an expression that rounds differently still counts) drafts one plane through
@@ -25110,8 +25180,8 @@ fn feature_tools_with_constructor(
                         let tool = drafted_tool(&ss, r, &start_plane, (-a.abs(), b.abs()), b.signum(), taper, extent.corner, roles, &mut notes);
                         tools.push(tool.map_err(|e| refused_draft(e, None, k, &regions))?);
                     }
-                    notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, n * b.signum(), taper, first_reach));
-                    notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, n * a.signum(), taper2, second_reach));
+                    notes.extend(drafted.short_notes(tools.iter().map(|t| &t.body), &start_plane, b.signum(), taper, first_reach));
+                    notes.extend(drafted.short_notes(tools.iter().map(|t| &t.body), &start_plane, a.signum(), taper2, second_reach));
                 } else {
                     // Each side drafted on its own from the start plane, and the two joined per
                     // profile: one tool per profile, as on one side.
@@ -25155,28 +25225,33 @@ fn feature_tools_with_constructor(
                     if let Some(((tb, (_, fi)), p)) = target
                         && !first.is_empty()
                     {
-                        first = trim_to_curved_face(
-                            first,
-                            tb,
-                            fi,
-                            p.0,
-                            to_offset,
-                            &ss.plane,
-                            base,
-                            base + b,
-                            extent.extend_to_face,
-                            edge_end,
-                            trim_operand,
-                            &mut at_body,
-                        )?;
+                        let trim = |tools: Vec<Traced>, at_body: &mut bool| {
+                            trim_to_curved_face(
+                                tools,
+                                tb,
+                                fi,
+                                p.0,
+                                to_offset,
+                                &ss.plane,
+                                base,
+                                base + b,
+                                extent.extend_to_face,
+                                edge_end,
+                                trim_operand,
+                                at_body,
+                            )
+                        };
+                        let to_face = TaperReach::Face { len: b.abs(), offset: to_offset, trim: &|tools| trim(tools, &mut false) };
+                        notes.extend(drafted.short_notes(first.iter().map(|t| &t.body), &start_plane, b.signum(), taper, to_face));
+                        first = trim(first, &mut at_body)?;
                         cut_stops_short(*operation, at_body, &tb.name, warning);
                     }
                     let second = side(a, b, taper2, "the second side", &mut notes)?;
-                    // (To a curved face the first side was cut back to it: the face ends it.)
+                    // (To a curved face the first side was measured above, before it was cut back to it.)
                     if target.is_none() {
-                        notes.extend(taper_short_note(first.iter().map(|t| &t.body), start_plane.origin, n * b.signum(), taper, first_reach));
+                        notes.extend(drafted.short_notes(first.iter().map(|t| &t.body), &start_plane, b.signum(), taper, first_reach));
                     }
-                    notes.extend(taper_short_note(second.iter().map(|t| &t.body), start_plane.origin, n * a.signum(), taper2, second_reach));
+                    notes.extend(drafted.short_notes(second.iter().map(|t| &t.body), &start_plane, a.signum(), taper2, second_reach));
                     // Two caps named alike (both ends on one side of the sketch plane) are pieces
                     // of one face, numbered by where they lie as the straight extrude's are; the
                     // union numbers pieces from different operands in operand order, so the
@@ -25280,15 +25355,38 @@ fn feature_tools_with_constructor(
                             .map_err(|e| refused_draft(e, None, k, &regions))
                     })
                     .collect::<Result<_>>()?;
-                // (To a curved face the tools run past it and are cut back to it.)
-                if target.is_none() {
+                let drafted = DraftedProfiles { ss: &ss, regions: &regions, closed: &closed_walls, corner: extent.corner };
+                // To a curved face the tools run past it and are cut back to it.
+                let trim = target.map(|((tb, (_, fi)), p)| {
+                    let (ss, far) = (&ss, base + sign * len);
+                    move |tools: Vec<Traced>, at_body: &mut bool| {
+                        trim_to_curved_face(
+                            tools,
+                            tb,
+                            fi,
+                            p.0,
+                            to_offset,
+                            &ss.plane,
+                            base,
+                            far,
+                            extent.extend_to_face,
+                            edge_end,
+                            trim_operand,
+                            at_body,
+                        )
+                    }
+                });
+                if let Some(trim) = &trim {
+                    let to_face = TaperReach::Face { len, offset: to_offset, trim: &|tools| trim(tools, &mut false) };
+                    notes.extend(drafted.short_notes(tools.iter().map(|t| &t.body), &start_plane, sign, taper, to_face));
+                } else {
                     let reach = if extent.through_all && extent.to.is_none() {
                         let (neg, pos) = through_all_side_reaches(st, &ss.plane, base, &crate::plain(targets))?;
                         TaperReach::ThroughAll(if sign < 0.0 { neg } else { pos })
                     } else {
                         TaperReach::Distance(len)
                     };
-                    notes.extend(taper_short_note(tools.iter().map(|t| &t.body), start_plane.origin, start_plane.normal() * sign, taper, reach));
+                    notes.extend(drafted.short_notes(tools.iter().map(|t| &t.body), &start_plane, sign, taper, reach));
                 }
                 for note in notes {
                     append_warning(warning, note);
@@ -25306,21 +25404,8 @@ fn feature_tools_with_constructor(
                 if pack_disjoint && at_once && tools.len() > 1 && regions_apart(&regions, APART_GAP + 2.0 * growth) {
                     tools = join_apart_tools(tools)?;
                 }
-                if let Some(((tb, (_, fi)), p)) = target {
-                    tools = trim_to_curved_face(
-                        tools,
-                        tb,
-                        fi,
-                        p.0,
-                        to_offset,
-                        &ss.plane,
-                        base,
-                        base + sign * len,
-                        extent.extend_to_face,
-                        edge_end,
-                        trim_operand,
-                        &mut at_body,
-                    )?;
+                if let (Some(trim), Some(((tb, _), _))) = (&trim, target) {
+                    tools = trim(tools, &mut at_body)?;
                     cut_stops_short(*operation, at_body, &tb.name, warning);
                 }
                 return Ok(tools);

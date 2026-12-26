@@ -1101,10 +1101,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 for (k, (region, corner)) in regions.chunks(1).zip(corners.chunks(1)).enumerate() {
                     each.push(walls(region, corner).map_err(|e| super::refused_draft(e, None, k, &regions))?);
                 }
-                let travel = ss.plane.normal() * reach.signum();
-                if let Some(note) =
-                    super::taper_short_note(&each, ss.plane.offset(off).origin, travel, taper, super::TaperReach::Distance(reach.abs()))
-                {
+                let drafted = super::DraftedProfiles { ss: &ss, regions: &regions, closed: &[], corner: extent.corner };
+                let distance = super::TaperReach::Distance(reach.abs());
+                for note in drafted.short_notes(&each, &ss.plane.offset(off), reach.signum(), taper, distance) {
                     append_warning(warning, note);
                 }
                 let body = match <[Body; 1]>::try_from(each) {

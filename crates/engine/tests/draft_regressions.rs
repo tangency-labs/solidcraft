@@ -219,6 +219,108 @@ fn a_refused_taper_of_a_profile_with_a_hole_names_the_outline() {
     assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for one outline of the profile only)"), "{e}");
 }
 
+/// Draws sketch `name` of the closed polygon `pts` (none when empty) and a circle of `radius` about
+/// the origin.
+fn draw_round(s: &mut Session, name: &str, pts: serde_json::Value, radius: f64) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    if pts.as_array().is_some_and(|p| !p.is_empty()) {
+        run(s, "sketch.line", json!({"points": pts, "closed": true}));
+    }
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #38870: an outward taper narrows a hole. One of radius 0.5 in a plate closes at
+/// 0.5 / tan 3 deg = 9.5406 mm, so a 20 mm plate has a blind hole and says so. At 1 deg it would
+/// close at 28.6 mm, past the far side, and nothing is said.
+#[test]
+fn a_taper_that_closes_a_hole_says_how_far_it_reached() {
+    let plate = json!([[-20, -20], [20, -20], [20, 20], [-20, 20]]);
+    let note = "the taper closes a hole 9.541 mm from the start, short of the 20 mm asked for";
+    for (command, extent, want) in [
+        ("solid.extrude", json!({"distance": 20, "taper": "3 deg"}), Some(note)),
+        ("solid.extrude", json!({"distance": 40, "direction": "symmetric", "taper": "3 deg"}), Some(note)),
+        ("solid.extrude", json!({"distance": 20, "distance2": 5, "taper": "3 deg", "taper2": "-3 deg"}), Some(note)),
+        ("surface.extrude", json!({"distance": 20, "taper": "3 deg"}), Some(note)),
+        ("solid.extrude", json!({"distance": 20, "taper": "1 deg"}), None),
+        ("solid.extrude", json!({"distance": 9.5, "taper": "3 deg"}), None),
+        ("solid.extrude", json!({"distance": 20, "taper": "-3 deg"}), None),
+        ("surface.extrude", json!({"distance": 20, "taper": "1 deg"}), None),
+    ] {
+        let mut s = Session::default();
+        draw_round(&mut s, "S", plate.clone(), 0.5);
+        let mut p = json!({"sketch": "S", "profiles": [0]});
+        if let (Some(p), Some(extent)) = (p.as_object_mut(), extent.as_object()) {
+            p.extend(extent.clone());
+        }
+        run(&mut s, command, p);
+        assert_eq!(warning(&s).as_deref(), want, "{command} {extent}");
+    }
+}
+
+/// #38870: both sides of a closed curve's thin wall lean one way, so an inward taper closes its
+/// inside. A wall 2 mm thick inside a circle of radius 5 has an inside of radius 3, which closes at
+/// 3 mm at 45 deg, before the outside does at 5 mm.
+#[test]
+fn a_taper_that_closes_the_inside_of_a_thin_wall_says_so() {
+    for (distance, want) in [(4.0, Some("the taper closes a hole 3 mm from the start, short of the 4 mm asked for")), (2.5, None)] {
+        let mut s = Session::default();
+        draw_round(&mut s, "S", json!([]), 5.0);
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S", "thin": true, "thickness": 2, "side": "inside", "distance": distance, "taper": "-45 deg"}),
+        );
+        assert_eq!(warning(&s).as_deref(), want, "{distance} mm");
+    }
+}
+
+/// #38870: a disc of radius 10 under a face at z = 30 on the axis, slanted or a cylinder's side,
+/// closes at 10 mm at 45 deg and never meets it. At 18.2 deg it closes at 10 / tan 18.2 deg =
+/// 30.4 mm, just past the face, which cuts its tip off: it reaches the face, and nothing is said.
+/// A plate's hole of radius 0.5 closes at 9.5406 mm at 3 deg, at 57.3 mm at 0.5 deg.
+#[test]
+fn a_taper_that_closes_before_a_slanted_or_curved_to_face_says_so() {
+    let to_face = |round: bool, plate: bool, extent: serde_json::Value| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "W"}));
+        if round {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, -60], "radius": 30}));
+        } else {
+            run(&mut s, "sketch.line", json!({"points": [[-40, -26], [40, -34], [40, -50], [-40, -50]], "closed": true}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "W", "profiles": [0], "distance": 60, "direction": "symmetric"}));
+        if plate {
+            draw_round(&mut s, "S", json!([[-20, -20], [20, -20], [20, 20], [-20, 20]]), 0.5);
+        } else {
+            draw_round(&mut s, "S", json!([]), 10.0);
+        }
+        let mut p = json!({"sketch": "S", "profiles": [0], "to": [0, 0, 30], "operation": "new_body"});
+        if let (Some(p), Some(extent)) = (p.as_object_mut(), extent.as_object()) {
+            p.extend(extent.clone());
+        }
+        run(&mut s, "solid.extrude", p);
+        warning(&s)
+    };
+    let disc = "the taper closes the profile 10 mm from the start, short of the To face";
+    let offset = "the taper closes the profile 10 mm from the start, short of the To face with its offset of -5 mm";
+    let hole = "the taper closes a hole 9.541 mm from the start, short of the To face";
+    for (round, plate, extent, want) in [
+        (false, false, json!({"taper": "-45 deg"}), Some(disc)),
+        (false, false, json!({"taper": "-45 deg", "distance2": 3}), Some(disc)),
+        (false, false, json!({"taper": "-45 deg", "to_offset": -5}), Some(offset)),
+        (false, false, json!({"taper": "-18.2 deg"}), None),
+        (false, false, json!({"taper": "-10 deg"}), None),
+        (true, false, json!({"taper": "-45 deg"}), Some(disc)),
+        (true, false, json!({"taper": "-10 deg"}), None),
+        (false, true, json!({"taper": "3 deg"}), Some(hole)),
+        (false, true, json!({"taper": "0.5 deg"}), None),
+    ] {
+        assert_eq!(to_face(round, plate, extent.clone()).as_deref(), want, "round {round}, plate {plate}, {extent}");
+    }
+}
+
 /// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave
 /// without a message (#38852):
 ///

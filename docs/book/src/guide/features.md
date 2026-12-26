@@ -265,7 +265,8 @@ narrower than it) is refused. The refusal says as much as is known of how wide t
 far from the start it closes, a distance that builds and a taper that builds; with two sides,
 several profiles or a profile with holes it also says which part those are for. When an inward
 taper closes the whole profile before the far end, the body ends there and the feature's warning
-says how far it reached. A taper
+says how far it reached. It says the same of a hole that an outward taper closes part way, and
+of a body or a hole that closes before it reaches a slanted or curved To face. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
