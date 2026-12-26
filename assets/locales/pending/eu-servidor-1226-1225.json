@@ -6,7 +6,7 @@
     "measure.enclosed_area": "Inguratutako azalera",
     "measure.enclosed_hint": "aukeratu begizta itxi baten ertz guztiak",
     "measure.enclosed_option": "Hainbat ertzen barruko azalera",
-    "prefs.browser_scroll_wheel.help_desktop": "Automatikoak bi hatzeko korritzearekin lerratzen du, ukipen-paneletan espero den bezala, eta arratoi-gurpil koskaduekin zoom egiten du. Beti zoom aukerak korritze bertikalarekin zoom egiten du, korritze leuneko arratoi-gurpilekin ere; sakatu Maius edo nabigazio-aldatzaileak lerratzeko.",
+    "prefs.browser_scroll_wheel.help_desktop": "Automatikoak bi hatzeko korritzearekin lerratzen du, ukipen-paneletan espero den bezala, eta sagu-gurpil koskaduekin zoom egiten du. Beti zoom aukerak korritze bertikalarekin zoom egiten du, korritze leuneko sagu-gurpilekin ere; eutsi Maius edo nabigazio-aldatzaileei lerratzeko.",
     "section.binding": "Posizioa",
     "section.detach": "Askatu",
     "section.fixed": "Finkoa",
