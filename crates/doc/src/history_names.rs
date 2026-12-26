@@ -15,7 +15,8 @@
 //! the order of what they came from when that differs (exact), else by place (unverified). A face
 //! made of several (a
 //! coplanar join) takes one name and keeps the others as aliases: a reference to one of them is
-//! to a face that is no longer as it was picked, and finds nothing. A face a feature built from
+//! to a face that is no longer as it was picked, and finds nothing, but for a face a Combine left
+//! under the saved point (`name_lookup`, #40981). A face a feature built from
 //! several of its own roles (a side drawn in collinear pieces) has each of them as a name
 //! (synonyms): each names that very face. So does the name of a face that was pushed (Press Pull,
 //! an Extrude from a face into or out of its own body) name the face the push left, the extrude's
@@ -49,7 +50,8 @@ pub struct Names {
 pub(crate) struct FaceInfo {
     /// Names of the other faces merged into it. A reference to one of them is to a face that is
     /// not this one as it was picked: a feature's reference by one finds nothing, but for a
-    /// fillet's or chamfer's edge that can only be one edge of this face (`name_lookup`, #37119).
+    /// fillet's or chamfer's edge that can only be one edge of this face (`name_lookup`, #37119),
+    /// and a face of a body a Combine joined that the saved point lies on (#40981).
     pub aliases: Vec<String>,
     /// Other names of this very face: the roles besides its first of a face the feature that
     /// built it made from several (a side drawn in collinear pieces is one face, made by each).
@@ -125,6 +127,9 @@ struct Named {
     ordinal: Option<usize>,
     /// See [`FaceInfo::former`].
     former: Option<String>,
+    /// The name of the rim the panel it is on was bent up from, and whether that is exact, where its
+    /// name does not hold it (see `lineage::GrownFace::edge`).
+    edge: Option<(String, bool)>,
 }
 
 /// Names of a body (`b`, made by `o`'s feature) from its lineage; `None` when the lineage does
@@ -159,10 +164,12 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let named = pushed_faces(named, o, h, &operands);
     let centres = || crate::naming::face_centres(b).unwrap_or_default();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
+    let edges = edge_roles(&named);
     let adjacent = adjacency(h);
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
     let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
+    let names = bent_from_edges(names, &parents, &edges);
     Some(match lineage.pieces.as_deref() {
         Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
         None => names,
@@ -190,6 +197,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         Vec::new()
     };
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
+    let edges = edge_roles(&named);
     let adjacent = adjacency(h);
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
     let names = qualify_at(named, &adjacent, by_place(&o.feature, &centres));
@@ -197,6 +205,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         return None;
     }
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
+    let names = bent_from_edges(names, &parents, &edges);
     let names = match lineage.pieces.as_deref() {
         Some(pieces) => split_pieces(names, &parents, legacy.as_deref(), pieces, fid, &centres),
         None => names,
@@ -257,7 +266,7 @@ fn symmetric_thicken_former_names(
 const SPLIT_ROLE: &str = "split:";
 
 /// If `q` is a feature's piece role (`F7:split:in`, `F30:fold:1`), returns its prefix
-/// (`"split:"` or `"fold:"`); otherwise `None`.
+/// (`"split:"`, `"fold:"` or `"edge:"`); otherwise `None`.
 pub(crate) fn piece_role_prefix(q: &str) -> Option<&'static str> {
     let (id, role) = q.strip_prefix('F')?.split_once(':')?;
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -267,13 +276,16 @@ pub(crate) fn piece_role_prefix(q: &str) -> Option<&'static str> {
         Some(SPLIT_ROLE)
     } else if role.starts_with(crate::sheet::FOLD_ROLE) {
         Some(crate::sheet::FOLD_ROLE)
+    } else if role.starts_with(EDGE_ROLE) {
+        Some(EDGE_ROLE)
     } else {
         None
     }
 }
 
 /// Whether a piece qualifier is a feature's role of the piece, not a face around it: a Split
-/// Face's (`F7:split:in`) or a Fold's of a piece of a panel's cap (`F30:fold:1`).
+/// Face's (`F7:split:in`), a Fold's of a piece of a panel's cap (`F30:fold:1`), or the rim a
+/// flange's panel was bent up from (`F4:edge:<rim>`).
 pub(crate) fn is_piece_role(q: &str) -> bool {
     piece_role_prefix(q).is_some()
 }
@@ -325,6 +337,47 @@ fn fold_cap_pieces(mut names: Names, parents: &[(String, bool)], roles: &[Option
         info.former = Some(std::mem::replace(slot, name));
     }
     names.faces = Arc::new(faces);
+    names
+}
+
+/// What starts the role of a face on a panel a feature bent up from a rim of a converted sheet
+/// (`F4:edge:F3:side(F2:side:l2|F2:start)`, that rim's name after it): no face has it.
+const EDGE_ROLE: &str = "edge:";
+
+/// The [`EDGE_ROLE`] of each face that has one, and whether the rim it names is exact.
+fn edge_roles(named: &[Named]) -> Vec<Option<(String, bool)>> {
+    named
+        .iter()
+        .map(|n| {
+            let (rim, exact) = n.edge.as_ref()?;
+            Some((format!("F{}:{EDGE_ROLE}{rim}", crate::persistent_name::made_by(&n.name)?), *exact))
+        })
+        .collect()
+}
+
+/// The faces of the panels one flange bends up from several rims of a converted sheet share their
+/// names (`F4:top`). Those nothing around them tells apart (numbered by place, `F4:top#2`) are named
+/// by the rim each panel was bent up from (`edges`): `F4:top#[F4:edge:<rim>]`, exact as the rim's
+/// name is, and the number stays each one's [`FaceInfo::former`] name (#38345), as for the pieces a
+/// fold parts (see [`fold_cap_pieces`]). Panels from two pieces of one rim keep their numbers. A
+/// face that has its name alone keeps it and answers to that name too, so a reference saved while
+/// the flange had a second panel finds it once that panel is gone.
+fn bent_from_edges(names: Names, parents: &[(String, bool)], edges: &[Option<(String, bool)>]) -> Names {
+    if edges.iter().all(Option::is_none) || edges.len() != parents.len() {
+        return names;
+    }
+    let exact: Vec<(String, bool)> =
+        parents.iter().zip(edges).map(|((name, exact), edge)| (name.clone(), *exact && edge.as_ref().is_none_or(|(_, e)| *e))).collect();
+    let roles: Vec<Option<Vec<String>>> = edges.iter().map(|e| e.as_ref().map(|(role, _)| vec![role.clone()])).collect();
+    let mut names = fold_cap_pieces(names, &exact, &roles);
+    let faces = names.faces.clone();
+    for ((face, info), edge) in faces.iter().zip(&mut names.info).zip(edges) {
+        let Some((role, true)) = edge else { continue };
+        let qualified = piece_name(face, &[role.as_str()], None);
+        if crate::naming::strip_piece(face) == face && qualified != *face {
+            info.synonyms.push(qualified);
+        }
+    }
     names
 }
 
@@ -530,6 +583,7 @@ impl<'a> OperandNames<'a> {
                 verified: info.verified,
                 origins: None,
                 ordinal: None,
+                edge: None,
                 former: info.former.clone(),
             })
         };
@@ -544,6 +598,7 @@ impl<'a> OperandNames<'a> {
                     verified: n.verified,
                     origins: None,
                     ordinal: None,
+                    edge: None,
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
                 }
             }),
@@ -582,7 +637,8 @@ impl<'a> OperandNames<'a> {
                     (Some(on), None) | (None, Some(on)) => (format!("F{feature}:{}:{}", grown.role, on.name), on.verified),
                     (None, None) => (format!("F{feature}:{}", grown.role), true),
                 };
-                Some(Named { name, verified, ordinal: grown.ordinal, ..Named::default() })
+                let edge = after(grown.edge.as_slice()).flatten().map(|rim| (rim.name, rim.verified));
+                Some(Named { name, verified, ordinal: grown.ordinal, edge, ..Named::default() })
             }
         }
     }
@@ -846,6 +902,10 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
         [one] => one.former.clone(),
         _ => None,
     };
+    let edge = match names.as_slice() {
+        [one] => one.edge.clone(),
+        _ => None,
+    };
     for n in names {
         let (kept, merged) = if n.name == name {
             (n.synonyms, n.aliases)
@@ -868,7 +928,7 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former })
+    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, edge })
 }
 
 /// Whether `a` and `b` name rounds (or chamfers) one feature made.
@@ -1309,6 +1369,27 @@ pub(crate) fn matches(names: &Names, index: usize, name: &str) -> Option<Match> 
 /// [`matches`], with the wanted name already read: a name of many faces is compared with each of
 /// them, and reading it once keeps that cheap.
 pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
+    matches_as(names, index, name, wanted, false)
+}
+
+/// [`matches_read`] for a colour: a numbered piece (`#2`) is that piece alone, and never one of its
+/// siblings (#34786). A feature's pick has its saved point to choose among the pieces its name can
+/// mean; a colour is drawn on every one of them.
+pub(crate) fn matches_look(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
+    matches_as(names, index, name, wanted, true)
+}
+
+/// Whether the numbered piece `name` (`stem`, told apart by `around`) says nothing of the piece
+/// `current`: it has only a number, or `current` is told apart alike and has another number.
+/// `stands_for`: whether a face's stem is the one the stored name has, or another name of it.
+fn another_number(name: &str, stem: &str, around: &[&str], current: &str, stands_for: impl Fn(&str, &str) -> bool) -> bool {
+    use crate::piece_names::{piece_parts, tie_number_str};
+    around.is_empty()
+        || tie_number_str(name).zip(tie_number_str(current)).is_some_and(|(want, has)| want != has)
+            && piece_parts(current).is_some_and(|(s, a)| stands_for(s, stem) && a == around)
+}
+
+fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>, own_number: bool) -> Option<Match> {
     #[cfg(test)]
     COMPARED.with(|n| n.set(n.get() + 1));
     let face = names.faces.get(index)?;
@@ -1356,6 +1437,13 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     {
         return Some(Match::Piece);
     }
+    // A shell's inner wall over a piece of a face an earlier feature split (`F4:inner(X#[…])`), or a
+    // piece of that wall: the older form wrote the piece's qualifier at the end of the name
+    // (`F4:inner:X#[…]`), where it made the wall a piece of the wall over the whole face, so a name
+    // saved as that wall, before the face was split, still finds it (#38864).
+    if crate::naming::inner_stem(crate::naming::strip_piece(current)).as_deref() == Some(name) {
+        return Some(Match::Piece);
+    }
     // The named piece, told apart by the faces around it: they still bound this piece, directly or
     // through a blend that replaced the edge it shared with them (`F4:blend:A|B` rounds the edge
     // between A and B, and is named after it, so it still tells them apart). Or the face it was a
@@ -1372,6 +1460,22 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     if let Some((stem, around)) = crate::piece_names::piece_parts(name)
         && (crate::naming::parent_piece(current).is_some_and(|parent| stands_for(parent, stem))
             || (stands_for(current, stem) && !around.is_empty() && name.ends_with(']')))
+        && !(own_number && another_number(name, stem, &around, current, stands_for))
+        && info.is_some_and(|i| {
+            around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
+        })
+    {
+        return Some(Match::Piece);
+    }
+    // A name saved as a shell's inner wall over a piece (`F4:inner(X#[…])`) finds the wall over the
+    // face whole again since, or a piece of it, when the faces that told the piece apart still bound
+    // it: the older form wrote the qualifier at the end of the name (`F4:inner:X#[…]`), where the
+    // check above read it as a piece's (#38864). Only a piece told apart by faces: a numbered one
+    // (`F4:inner(X#1)`) says nothing about which part of the face it was, whatever its number.
+    if let Some(stem) = crate::naming::inner_stem(name)
+        && let Some((_, around)) = crate::naming::inner_offset(name).and_then(|(_, x)| crate::piece_names::piece_parts(x))
+        && !around.is_empty()
+        && (crate::naming::parent_piece(current) == Some(stem.as_str()) || (current == stem && name.ends_with("])")))
         && info.is_some_and(|i| {
             around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
         })

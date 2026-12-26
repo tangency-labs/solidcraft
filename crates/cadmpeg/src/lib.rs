@@ -81,6 +81,42 @@ pub struct DesignHistory {
     /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
     /// import, only sketches or other edges.
     pub faces: usize,
+    /// The note that the file's drawings do not come in, when it holds any.
+    pub drawings_note: Option<String>,
+    /// The shapes the file stores for the states of its design, read when asked for.
+    pub stored: StoredShapes,
+}
+
+/// The shapes a FreeCAD file stores for the states of its design (FreeCAD keeps the shape after
+/// each feature of a PartDesign body), read into B-rep records when asked for: a caller that asks
+/// for none reads none. It holds the decoded file.
+#[derive(Clone, Default)]
+pub struct StoredShapes(pub(crate) Option<std::sync::Arc<freecad_history::Decoded>>);
+
+impl std::fmt::Debug for StoredShapes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoredShapes")
+    }
+}
+
+impl StoredShapes {
+    /// The shape the file stores for the state after feature `id`, as B-rep records in the
+    /// feature's own coordinates, to be placed as [`DesignHistory::placements`] places the
+    /// feature. `None` when the file stores no state there. A panic inside cadmpeg or the kernel
+    /// is `None` too. An error, the reason, when a body of the state was not read: the bodies
+    /// that were read are not the shape.
+    pub fn after(&self, id: &str) -> Option<Result<solidcraft_kernel::ImportRecords, String>> {
+        let file = self.0.as_deref()?;
+        solidcraft_kernel::guard("cadmpeg stored shape", || Ok(file.state_after(id))).ok().flatten()
+    }
+
+    /// Whether the file hides the shape of the object that feature `id` is: an object the user
+    /// hid in FreeCAD, which the file's solids come in without. `false` for a feature inside a
+    /// PartDesign body, which FreeCAD shows only through its body, and for one with no shape.
+    pub fn hidden(&self, id: &str) -> bool {
+        let Some(file) = self.0.as_deref() else { return false };
+        solidcraft_kernel::guard("cadmpeg stored shape", || Ok(file.hidden_after(id))).unwrap_or(false)
+    }
 }
 
 /// A component placement of a [`MeshScene`].
@@ -284,6 +320,10 @@ pub enum ExchangeError {
     /// The file is larger than [`ImportOptions::max_bytes`].
     #[error("{0}")]
     TooLarge(String),
+    /// The decoder exceeded its retained-byte budget. The import size setting scales this
+    /// budget, but cannot help with an allocation failure or a fixed structural limit.
+    #[error("{detail}")]
+    ImportMemory { detail: String, required: u64 },
     /// The contents are not the format asked for, or no format cadmpeg reads.
     #[error("{0}")]
     WrongFormat(String),

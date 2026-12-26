@@ -269,6 +269,184 @@ pub fn first_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<BoxSide>
     side_of_use(k, b, f, eu)
 }
 
+/// Splits edges of the newly built single-face sheet `r` (face `nf`) at every interior split
+/// vertex of the original face `f` of `b` that lay on an ungrown box side (any vertex of `f`
+/// other than the endpoints of `picked` where two distinct non-`picked` edges of `f` met along
+/// the same ungrown edge of `r`).
+///
+/// Rebuilding an extended face with [`sheet_on`] produces one unsplit edge per uncollapsed box
+/// side, which would otherwise drop vertices that split an opposite rim or seam (for example, an
+/// imported STEP full-turn cylinder whose seam split the opposite rim, or a face meeting multiple
+/// neighbours along an ungrown edge). Splitting the matching ungrown edge of `r` at each such
+/// vertex preserves the boundary topology needed to sew `r` back into a multi-face surface body.
+///
+/// Returns `(new_edge, original_edge)` pairs for the split pieces so callers can carry edge
+/// attributes from each original edge onto its matching piece.
+///
+/// # Errors
+///
+/// Those of the topology/geometry queries and [`crate::topology::brep::p9::make_vertex_split_edge`].
+pub fn preserve_side_splits(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: crate::topology::EdgeId,
+    r: &mut Brep,
+    nf: FaceId,
+    grown_side: BoxSide,
+) -> Result<Vec<(crate::topology::EdgeId, crate::topology::EdgeId)>> {
+    use crate::query::edge::closest_point;
+    use crate::topology::brep::p3::with_kernel_callbacks;
+    use crate::topology::brep::p9::make_vertex_split_edge;
+    use crate::topology::face::p4 as fp4;
+    use crate::topology::{edge, vertex, EdgeId, VertexId};
+    use std::collections::BTreeMap;
+
+    let (ps, pe) = edge::start_end_vertices(b, picked)?;
+    let mut old_edges: Vec<(EdgeId, Point3)> = Vec::new();
+    let mut vertex_edges: BTreeMap<VertexId, Vec<(EdgeId, Point3)>> = BTreeMap::new();
+    for e in fp4::edges(b, f, None, false, None)? {
+        if e == picked {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let ivl = edge::interval(b, e)?;
+        let mid = curve.evaluate_point(k, ivl.mid())?;
+        old_edges.push((e, mid));
+        let (sv, ev) = edge::start_end_vertices(b, e)?;
+        for v in [sv, ev].into_iter().flatten() {
+            if Some(v) == ps || Some(v) == pe {
+                continue;
+            }
+            let list = vertex_edges.entry(v).or_default();
+            if !list.iter().any(|&(existing, _)| existing == e) {
+                list.push((e, mid));
+            }
+        }
+    }
+    if !vertex_edges.values().any(|list| list.len() >= 2) {
+        return Ok(Vec::new());
+    }
+
+    let (_, uses) = outer_loop_uses(r, nf)?;
+    let mut ungrown: Vec<EdgeId> = Vec::new();
+    for eu in uses {
+        if side_of_use(k, r, nf, eu)? == Some(grown_side) {
+            continue;
+        }
+        if let Some(ne) = eu1::edge(r, eu)? {
+            if !ungrown.contains(&ne) {
+                ungrown.push(ne);
+            }
+        }
+    }
+    if ungrown.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let on = 10.0 * b.tolerance().max(r.tolerance()).max(1e-9);
+    let mut cuts: Vec<(EdgeId, Point3)> = Vec::new();
+    for (v, incident) in &vertex_edges {
+        if incident.len() < 2 {
+            continue;
+        }
+        let p = vertex::point(b, *v)?;
+        for &ne in &ungrown {
+            let mut on_ne = 0usize;
+            for &(_, mid) in incident {
+                if closest_point(k, r, ne, mid)?.is_some_and(|c| c.distance <= on) {
+                    on_ne += 1;
+                }
+            }
+            if on_ne >= 2 && closest_point(k, r, ne, p)?.is_some_and(|c| c.distance <= on) {
+                cuts.push((ne, p));
+                break;
+            }
+        }
+    }
+    if cuts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut pieces: BTreeMap<EdgeId, Vec<EdgeId>> = BTreeMap::new();
+    let mut split_origins: BTreeSet<EdgeId> = BTreeSet::new();
+    let editing = r.editing_enabled();
+    r.set_editing_enabled(true);
+    let split_res = (|| -> Result<()> {
+        for &(ne, p) in &cuts {
+            let candidates = pieces.entry(ne).or_insert_with(|| vec![ne]).clone();
+            let mut best: Option<(EdgeId, f64, f64)> = None;
+            for x in candidates {
+                let Some(c) = closest_point(k, r, x, p)? else {
+                    continue;
+                };
+                let tol = r.edge(x)?.tolerance.max(r.tolerance()).max(on);
+                if c.distance <= tol && best.is_none_or(|(_, _, d)| c.distance < d) {
+                    best = Some((x, c.parameter, c.distance));
+                }
+            }
+            let Some((x, t, _)) = best else {
+                continue;
+            };
+            let out = with_kernel_callbacks(k, r, |k, b, env| {
+                make_vertex_split_edge(k, b, x, t, env, &|e, _| {
+                    loopuse::notify_ref(EntityRef::Edge(e))
+                })
+            })?;
+            r.refresh_cached_topology();
+            if let (true, Some(two)) = (out.split, out.edges) {
+                if let Some(list) = pieces.get_mut(&ne) {
+                    for n in two {
+                        if !list.contains(&n) {
+                            list.push(n);
+                        }
+                    }
+                }
+                split_origins.insert(ne);
+            }
+        }
+        Ok(())
+    })();
+    r.set_editing_enabled(editing);
+    split_res?;
+
+    if split_origins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let current_edges: BTreeSet<EdgeId> =
+        fp4::edges(r, nf, None, false, None)?.into_iter().collect();
+    let mut mapped = Vec::new();
+    for ne in split_origins {
+        let Some(list) = pieces.get(&ne) else {
+            continue;
+        };
+        for &pe in list {
+            if !current_edges.contains(&pe) {
+                continue;
+            }
+            let Some(curve) = edge::curve(r, pe)? else {
+                continue;
+            };
+            let ivl = edge::interval(r, pe)?;
+            let mid = curve.evaluate_point(k, ivl.mid())?;
+            let mut best_old: Option<(f64, EdgeId)> = None;
+            for &(oe, _) in &old_edges {
+                if let Some(c) = closest_point(k, b, oe, mid)? {
+                    if c.distance <= on && best_old.is_none_or(|(d, _)| c.distance < d) {
+                        best_old = Some((c.distance, oe));
+                    }
+                }
+            }
+            if let Some((_, oe)) = best_old {
+                mapped.push((pe, oe));
+            }
+        }
+    }
+    Ok(mapped)
+}
+
 /// The face's upward use's first loop use and its edge uses, as it lists them.
 fn outer_loop_uses(
     b: &Brep,
@@ -1349,6 +1527,79 @@ mod tests {
         assert_eq!(mapped(&m, tiny_bottom), Some(bottom));
         assert_eq!(mapped(&m, tiny_top), Some(top));
         assert_eq!(mapped(&m, seam), None);
+    }
+
+    #[test]
+    fn preserve_side_splits_keeps_split_opposite_rim_on_full_turn_cylinder() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::surface::cone::Cone;
+        use crate::topology::brep::p3::with_kernel_callbacks;
+        use crate::topology::brep::p9::make_vertex_split_edge;
+
+        let mut k = Kernel::default();
+        let pl = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let cyl = Cone::create_canonical(&k, &pl, 5.0, 5.0, 10.0, false, false).unwrap();
+        let (mut orig, orig_f) = sheet_on(&mut k, Surface::from(cyl), 1e-6).unwrap();
+        assert_eq!(orig.edge_list().len(), 3);
+
+        // Split the top rim at (-5, 0, 10) (halfway round the closed circle) so orig has 4 edges.
+        let top_edge = edge_through(&k, &orig, [0.0, 5.0, 10.0]);
+        let hit =
+            crate::query::edge::closest_point(&k, &orig, top_edge, Point3::new(-5.0, 0.0, 10.0))
+                .unwrap()
+                .unwrap();
+        orig.set_editing_enabled(true);
+        let split = with_kernel_callbacks(&mut k, &mut orig, |k, b, env| {
+            make_vertex_split_edge(k, b, top_edge, hit.parameter, env, &|e, _| {
+                loopuse::notify_ref(EntityRef::Edge(e))
+            })
+        })
+        .unwrap();
+        assert!(split.split);
+        orig.refresh_cached_topology();
+        assert_eq!(orig.edge_list().len(), 4);
+
+        // Rebuild on an extended cylinder (z in [-1, 10]) via sheet_on (3 edges), then preserve splits.
+        let pl_ext = Axis2Placement::new(Point3::new(0.0, 0.0, -1.0), Vec3::X, Vec3::Y);
+        let cyl_ext = Cone::create_canonical(&k, &pl_ext, 5.0, 5.0, 11.0, false, false).unwrap();
+        let (mut grown, grown_f) = sheet_on(&mut k, Surface::from(cyl_ext), 1e-6).unwrap();
+        assert_eq!(grown.edge_list().len(), 3);
+
+        let bot_picked = edge_through(&k, &orig, [0.0, 5.0, 0.0]);
+        let mapped_splits = preserve_side_splits(
+            &mut k,
+            &orig,
+            orig_f,
+            bot_picked,
+            &mut grown,
+            grown_f,
+            BoxSide::VMin,
+        )
+        .unwrap();
+        assert_eq!(grown.edge_list().len(), 4);
+        assert_eq!(mapped_splits.len(), 2);
+
+        // Plain unsplit cylinder stays at 3 edges (no spurious split).
+        let cyl_plain = Cone::create_canonical(&k, &pl, 5.0, 5.0, 10.0, false, false).unwrap();
+        let (plain, plain_f) = sheet_on(&mut k, Surface::from(cyl_plain), 1e-6).unwrap();
+        let cyl_plain_ext =
+            Cone::create_canonical(&k, &pl_ext, 5.0, 5.0, 11.0, false, false).unwrap();
+        let (mut grown_plain, grown_plain_f) =
+            sheet_on(&mut k, Surface::from(cyl_plain_ext), 1e-6).unwrap();
+        let plain_bot = edge_through(&k, &plain, [0.0, 5.0, 0.0]);
+        let none = preserve_side_splits(
+            &mut k,
+            &plain,
+            plain_f,
+            plain_bot,
+            &mut grown_plain,
+            grown_plain_f,
+            BoxSide::VMin,
+        )
+        .unwrap();
+        assert!(none.is_empty());
+        assert_eq!(grown_plain.edge_list().len(), 3);
     }
 
     /// solidcraft#13619: a least-squares fit of a smooth grid (`lst_sq_approx` of

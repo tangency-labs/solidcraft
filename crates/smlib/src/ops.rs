@@ -90,6 +90,8 @@ pub struct OverflowScope {
     kept_at: u64,
     /// [`solidcore_ops::edge_rides_left`] when the scope was made.
     rides_at: u64,
+    /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
+    cut_at: u64,
 }
 
 impl OverflowScope {
@@ -108,6 +110,14 @@ impl OverflowScope {
     pub fn left_a_ride(&self) -> bool {
         solidcore_ops::edge_rides_left() != self.rides_at
     }
+
+    /// Whether a chamfer made on this thread since the scope was made was to keep edges, was
+    /// wider than a face beside its edge and cut past that face's far edge all the same
+    /// ([`solidcore_ops::chamfers_cut_past`]).
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
+        solidcore_ops::chamfers_cut_past() != self.cut_at
+    }
 }
 
 impl Drop for OverflowScope {
@@ -118,7 +128,12 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept(), rides_at: solidcore_ops::edge_rides_left() }
+    OverflowScope {
+        before: OVERFLOW.with(|o| o.replace(overflow)),
+        kept_at: solidcore_ops::edges_kept(),
+        rides_at: solidcore_ops::edge_rides_left(),
+        cut_at: solidcore_ops::chamfers_cut_past(),
+    }
 }
 
 /// The [`Overflow`] this thread's blends take now.
@@ -891,19 +906,27 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        self.shell_faces_with_walls(open, thickness).map(|(made, _)| made)
+        self.shell_faces_with_walls(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
     }
 
     /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
-    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells.
-    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<crate::ThickWall>)> {
+    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells. The
+    /// offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
+    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
+    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, Vec<crate::ThickWall>)> {
         let mut walls = Vec::new();
-        let r = core::offset::shell_faces(self.core(), open, thickness).map(|(made, thick)| {
+        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, thick)| {
             walls = thick;
             Brep::made_core(made)
         });
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
         r.map(|made| (made, walls))
+    }
+
+    /// Whether four faces or more meet at a corner of this body, one of them curved: only then can
+    /// [`crate::ShellRules::TouchingWalls`] shell it otherwise than the usual rules.
+    pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
+        core::offset::curved_wall_at_four_face_corner(self.core())
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
@@ -922,7 +945,18 @@ impl Brep {
     /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
     /// tori beside them that were extended and are on their own surface again.
     pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        self.offset_faces_keeping_rounds(faces, &[], distance)
+    }
+
+    /// [`Brep::offset_faces_by_index`], the faces at `rounds` being rounds made keeping the far
+    /// edges of the faces they are bigger than: one the move rolls again keeps them where it can.
+    pub fn offset_faces_keeping_rounds(
+        &self,
+        faces: &[usize],
+        rounds: &[usize],
+        distance: f64,
+    ) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, rounds, distance).map(|(b, kept)| (Brep::made_core(b), kept));
         trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
     }
