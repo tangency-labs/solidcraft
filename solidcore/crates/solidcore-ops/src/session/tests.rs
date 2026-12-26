@@ -1425,3 +1425,28 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
 }
+
+/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
+/// taken as on it there from the start, and is not first tried as off it again.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let refused = settling_latitudes(
+        || {
+            settling_poles(
+                || {
+                    let poles = CONTACTS.with(|c| c.borrow().poles().reading());
+                    tried.borrow_mut().push((ball_reading(), poles));
+                    false
+                },
+                |&built| built,
+            )
+        },
+        |&built| built,
+    );
+    assert!(!refused);
+    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let first = (BallReading::USUAL, PoleReading::ByDistance);
+    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    assert!(!TRYING_AGAIN.with(Cell::get));
+}
