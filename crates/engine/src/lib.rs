@@ -2357,8 +2357,14 @@ pub enum ThicknessMethod {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SurfaceAnalysis {
-    /// Reflected stripes: `stripes` across the view.
-    Zebra { stripes: f64 },
+    /// Stripes that show how smoothly faces join: `stripes` across the view, reflected. With a
+    /// `light` (unit length) they are isophotes instead, bands of equal angle to it, which stay
+    /// where they are on the model as the view turns.
+    Zebra {
+        stripes: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light: Option<Vec3>,
+    },
     /// Faces by draft angle to `pull`: past +`angle` green, past −`angle` red, between yellow.
     Draft { pull: Vec3, angle: f64 },
     /// Downward-facing regions past `angle` degrees from vertical in the build `direction`.
@@ -2797,7 +2803,8 @@ impl SurfaceAnalysis {
         use solidcraft_viewport::AnalysisMode as M;
         match self {
             // Bars standing upright around the viewer, half white: the picture as it always was.
-            SurfaceAnalysis::Zebra { stripes } => M::Zebra { stripes, direction: Vec3::new(0.0, 0.0, 1.0), width: 0.5 },
+            SurfaceAnalysis::Zebra { stripes, light: None } => M::Zebra { stripes, direction: Vec3::new(0.0, 0.0, 1.0), width: 0.5 },
+            SurfaceAnalysis::Zebra { stripes, light: Some(light) } => M::Isophotes { stripes, light },
             SurfaceAnalysis::Draft { pull, angle } => M::Draft { pull, angle },
             SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
                 let settings = solidcraft_feature_fabrication::overhang::Settings { direction, angle_deg: angle, angle_tolerance_deg };

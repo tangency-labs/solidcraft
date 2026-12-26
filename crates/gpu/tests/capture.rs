@@ -843,6 +843,64 @@ fn zebra_on_flat_faces_holds_still_while_the_view_turns() {
     assert!((most - least) * 10 < most, "white pixels jump while the view turns by 0.11 degree steps: {whites:?}");
 }
 
+/// Zebra's isophotes on a real part: each flat face has one colour, a ⌀20 round takes over the
+/// colour of the face it leaves tangentially, and a chamfer in its place shows a break. Asking for
+/// the reflection by name gives the picture Zebra always gave.
+#[test]
+fn isophotes_run_from_a_flat_face_into_a_round_and_break_at_a_chamfer() {
+    let Some(c) = capturer() else { return };
+    const SIZE: (u32, u32) = (640, 400);
+    let picture = |s: &Session, cam: &Camera| {
+        let guides = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+        let scene = view::scene_with_guides(s, cam, &[], guides).unwrap();
+        (c.rgba(&scene, cam, SIZE.0, SIZE.1).unwrap(), scene.radius)
+    };
+    let box_with =
+        |command: &str, params: serde_json::Value| session(&[("solid.box", json!({"length": 60, "width": 40, "height": 20})), (command, params)]);
+    // Value at a normal n: 2 (n . light), so 1.5 on top (black), 0.6 at the right (black), 1.18 at
+    // the front (white) and 1.89 on a 45 degree chamfer between top and front (white).
+    let light = json!({"direction": [0.3, -0.589_406, 0.75]});
+    let isophotes = json!({"pattern": "isophote", "light": light, "stripes": 4});
+    // The colour at a point: black or white, else the pixel itself fails the test.
+    let shown = |s: &mut Session, points: &[Vec3]| -> Vec<bool> {
+        s.execute("inspect.zebra", &isophotes).unwrap();
+        let cam = view::home_camera(s).unwrap();
+        let (img, radius) = picture(s, &cam);
+        let at = |p: Vec3| {
+            let (x, y, _) = cam.to_screen(p, f64::from(SIZE.0), f64::from(SIZE.1), radius).unwrap();
+            let p = pixels(&img).nth((y as u32 * SIZE.0 + x as u32) as usize).unwrap();
+            assert!(p[..3].iter().all(|&v| v > 225) || p[..3].iter().all(|&v| v < 40), "neither black nor white: {p:?}");
+            p[0] > 225
+        };
+        points.iter().map(|&p| at(p)).collect()
+    };
+    let along = |y: f64, z: f64| (0..9).map(move |k| Vec3::new(10.0 + 5.0 * f64::from(k), y, z));
+
+    let mut round = box_with("solid.fillet", json!({"edges": [[30, 0, 20]], "radius": 10}));
+    let top: Vec<Vec3> = [12.0, 20.0, 28.0, 36.0].into_iter().flat_map(|y| along(y, 20.0)).collect();
+    assert!(shown(&mut round, &top).iter().all(|white| !white), "the top is one black");
+    let front: Vec<Vec3> = [2.0, 5.0, 8.0].into_iter().flat_map(|z| along(0.0, z)).collect();
+    assert!(shown(&mut round, &front).iter().all(|white| *white), "the front is one white");
+    let right: Vec<Vec3> = [15.0, 25.0, 35.0].into_iter().flat_map(|y| [3.0, 8.0].map(|z| Vec3::new(60.0, y, z))).collect();
+    assert!(shown(&mut round, &right).iter().all(|white| !white), "the right side is one black");
+    // 5 degrees into the round, 0.87 mm from where it leaves the top.
+    let (sin, cos) = 5.0_f64.to_radians().sin_cos();
+    let into_round: Vec<Vec3> = along(10.0 - 10.0 * sin, 10.0 + 10.0 * cos).collect();
+    assert!(shown(&mut round, &into_round).iter().all(|white| !white), "the round goes on in the top's black");
+
+    let mut chamfered = box_with("solid.chamfer", json!({"edges": [[30, 0, 20]], "distance": 10}));
+    let beside: Vec<Vec3> = along(10.8, 20.0).collect();
+    assert!(shown(&mut chamfered, &beside).iter().all(|white| !white), "the top is black up to the chamfer");
+    let on_chamfer: Vec<Vec3> = along(9.2, 19.2).collect();
+    assert!(shown(&mut chamfered, &on_chamfer).iter().all(|white| *white), "the chamfer starts white");
+
+    round.execute("inspect.zebra", &json!({})).unwrap();
+    let cam = view::home_camera(&round).unwrap();
+    let default = picture(&round, &cam).0;
+    round.execute("inspect.zebra", &json!({"pattern": "reflection"})).unwrap();
+    assert!(picture(&round, &cam).0 == default, "the reflection by name is the default picture");
+}
+
 fn colors_of(c: [[f32; 3]; 2]) -> [[u8; 3]; 2] {
     c.map(|rgb| rgb.map(|x| (x * 255.0).round() as u8))
 }
