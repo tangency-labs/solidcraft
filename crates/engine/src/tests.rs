@@ -16668,6 +16668,27 @@ fn spline_fillet_follows_a_rounded_corner_chain() {
 }
 
 #[test]
+fn a_fillet_radius_that_cannot_be_read_is_refused_and_not_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30}));
+    let whole = volume(&mut s);
+    let fillet = |s: &mut Session, extra: Value| {
+        let mut p = json!({"edges": [[50, 0, 30]], "radius": 2, "start": [0, 0, 30]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k.as_str()] = v.clone();
+        }
+        s.execute("solid.fillet", &p).map_err(|e| e.to_string())
+    };
+    // A `mid` that is not a list was ignored: a plain R2 round was built without the R6.
+    let e = fillet(&mut s, json!({"type": "variable", "radius2": 2, "mid": {"0.5": 6}})).unwrap_err();
+    assert!(e.contains("`mid` is a list"), "{e}");
+    // A knot given as text was skipped, so this cubic was built as a quadratic.
+    let e = fillet(&mut s, json!({"type": "spline", "radii": [8, 1, 6], "knots": ["0", 0, 0, 0, 1, 1, 1, 1]})).unwrap_err();
+    assert!(e.contains("`knots` are numbers"), "{e}");
+    assert_eq!(volume(&mut s), whole);
+}
+
+#[test]
 fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
     // #6473: the same line, R10 quarter arc and line, rounded from R2 at the far end of the first
     // line to R1 at the far end of the second. With tangent_chain the law runs along the whole

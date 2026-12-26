@@ -4654,7 +4654,13 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             let start =
                 p.get("start").and_then(vec3).ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
             let mut mid = Vec::new();
-            for m in p.get("mid").and_then(Value::as_array).into_iter().flatten().take(100) {
+            // A `mid` or a knot that cannot be read would build another shape if skipped.
+            let entries = match p.get("mid") {
+                None | Some(Value::Null) => &[][..],
+                Some(Value::Array(a)) => a,
+                Some(_) => return Err(bad(cmd, "`mid` is a list of [position, radius] entries")),
+            };
+            for m in entries.iter().take(100) {
                 let (Some(t), Some(r)) = (m.get(0).and_then(Value::as_f64), m.get(1)) else {
                     return Err(bad(cmd, "`mid` entries are [position, radius]"));
                 };
@@ -4677,7 +4683,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 .get("start")
                 .and_then(vec3)
                 .ok_or_else(|| bad(cmd, "a spline fillet needs `start`: [x,y,z] near the end its positions start from"))?;
-            let knots: Vec<f64> = p.get("knots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect();
+            let knots: Vec<f64> = p
+                .get("knots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(Value::as_f64)
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad(cmd, "a spline fillet's `knots` are numbers"))?;
             let mut radii = Vec::new();
             for r in p.get("radii").and_then(Value::as_array).into_iter().flatten().take(100) {
                 let r = match r {
