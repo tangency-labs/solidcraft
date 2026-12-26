@@ -620,14 +620,17 @@ crate::dialog_descriptor::dialog_descriptors! {
                 slice: bool,
                 thickness: String,
             },
-            /// Measure one or two picked items (vertices, edges, faces), or the spacing of several
-            /// round ones: the result of the last measurement and the items it was for.
+            /// Measure one or two picked items (vertices, edges, faces), the spacing of several round
+            /// ones or the area inside several edges: the result of the last measurement and the items it was for.
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
                 /// a row or round a bolt circle (#10170). Off, a third pick starts over.
                 spacing: bool,
+                /// Picks add up past two, to measure the area inside the edges of a closed loop
+                /// (#37717). One of this and `spacing` is on at a time.
+                enclosed: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
                 /// The design `result` measured ([`measured_design`]).
@@ -1949,7 +1952,16 @@ impl Dialog {
                 vec![section::input()],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: false,
+                    spacing: false,
+                    enclosed: false,
+                    result: None,
+                    of: Vec::new(),
+                    at: None,
+                    show: None,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES
@@ -3894,8 +3906,10 @@ impl Dialog {
         }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
-        // the panel's spacing option on, picks add up instead, as far as one measurement takes.
-        let most = if matches!(self.kind, Kind::Measure { spacing: true, .. }) { MEASURE_SPACING_ITEMS } else { 2 };
+        // the panel's spacing or area option on, picks add up instead, as far as one measurement
+        // takes.
+        let most =
+            if matches!(self.kind, Kind::Measure { spacing: true, .. } | Kind::Measure { enclosed: true, .. }) { MEASURE_SEVERAL_ITEMS } else { 2 };
         if matches!(self.kind, Kind::Measure { .. }) && inp.items.len() > most {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
@@ -8230,8 +8244,8 @@ fn fill_cells_between(
     out
 }
 
-/// The most picks Measure keeps with its spacing option on: what `inspect.measure` takes.
-const MEASURE_SPACING_ITEMS: usize = 64;
+/// The most picks Measure keeps with its spacing or area option on: what `inspect.measure` takes.
+const MEASURE_SEVERAL_ITEMS: usize = 64;
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
 /// or an agent), as the quick readout does: the panel never shows the design as it was.

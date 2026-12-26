@@ -5665,7 +5665,7 @@ fn measure_items_reports_row_spacing_of_holes() {
     // Three items that are not all round are still refused, and so are holes across each other.
     let flat = json!({"type": "face", "body": "Panel", "point": [300.0, 20.0, 5.0]});
     let e = s.execute("inspect.measure", &json!({"items": [hole(22.5), flat, hole(111.25)]})).unwrap_err().to_string();
-    assert!(e.contains("measure one or two items, or three or more round edges or holes"), "{e}");
+    assert!(e.contains("measure one or two items, three or more round edges or holes"), "{e}");
     let too_many: Vec<Value> = (0..65).map(|_| hole(22.5)).collect();
     let e = s.execute("inspect.measure", &json!({"items": too_many})).unwrap_err().to_string();
     assert!(e.contains("measure at most 64 items"), "{e}");
@@ -5715,7 +5715,69 @@ fn measure_items_reports_a_bolt_circle() {
     // Bodies and vertices are never round: three of them are refused as a third item always was.
     let corner = json!({"type": "vertex", "body": "Flange", "point": [40, 0, 0]});
     let e = s.execute("inspect.measure", &json!({"items": [hole(0), hole(1), corner]})).unwrap_err().to_string();
-    assert!(e.contains("measure one or two items, or three or more round edges or holes"), "{e}");
+    assert!(e.contains("measure one or two items, three or more round edges or holes"), "{e}");
+}
+
+/// Edges that make one closed flat loop give the area inside it and its perimeter in any pick
+/// order (#37717), with or without a face across it, straight, round and free-form. Edges that
+/// don't close or aren't flat are refused with the reason.
+#[test]
+fn measure_items_gives_the_area_inside_a_loop_of_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 5, "corner": [-20, -12, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 5, "corner": [-5, -3, 0], "operation": "cut"}));
+    let edge = |p: [f64; 3]| json!({"type": "edge", "body": "Plate", "point": p});
+    let enclosed = |s: &mut Session, items: Vec<Value>| {
+        let r = run(s, "inspect.measure", json!({ "items": items }));
+        assert!(r.get("spacing").is_none(), "{r}");
+        (r["enclosed"]["area_mm2"].as_f64().unwrap(), r["enclosed"]["perimeter_mm"].as_f64().unwrap())
+    };
+    let near = |got: (f64, f64), want: (f64, f64)| {
+        assert!((got.0 - want.0).abs() < 1e-6 * want.0 && (got.1 - want.1).abs() < 1e-6 * want.1, "{got:?} vs {want:?}");
+    };
+    let [a, b, c, d] = [[-5.0, 0.0, 5.0], [0.0, 3.0, 5.0], [5.0, 0.0, 5.0], [0.0, -3.0, 5.0]].map(edge);
+    near(enclosed(&mut s, vec![a.clone(), b.clone(), c.clone(), d.clone()]), (60.0, 32.0));
+    near(enclosed(&mut s, vec![c.clone(), a.clone(), d.clone(), b.clone(), a.clone()]), (60.0, 32.0));
+    let refused = |s: &mut Session, items: Vec<Value>| s.execute("inspect.measure", &json!({ "items": items })).unwrap_err().to_string();
+    // Not closed, one edge too many, and closed but round two sides of the plate.
+    let up = edge([-5.0, -3.0, 2.5]);
+    for items in [vec![a.clone(), b.clone(), c.clone()], vec![a, b.clone(), c.clone(), d.clone(), up.clone()]] {
+        assert!(refused(&mut s, items).contains("one closed loop"));
+    }
+    let bent = [[0.0, 3.0, 5.0], [5.0, 0.0, 5.0], [5.0, -3.0, 2.5], [0.0, -3.0, 0.0], [-5.0, 0.0, 0.0], [-5.0, 3.0, 2.5]].map(edge);
+    let error = refused(&mut s, bent.to_vec());
+    assert!(error.contains("isn't flat"), "{error}");
+    // Two edges that don't close measure as they always did.
+    let r = run(&mut s, "inspect.measure", json!({"items": [b, d]}));
+    assert!((r["distance_mm"].as_f64().unwrap() - 6.0).abs() < 1e-9 && r.get("enclosed").is_none(), "{r}");
+
+    // Lines and arcs, and a half circle closed by one line.
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 5, "corner": [-20, -12, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-15, 0], [-5, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-10, 0], "start": [-5, 0], "end": [-15, 0]}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [5, 0], "p1": [11, 0], "width": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    let pi = std::f64::consts::PI;
+    near(enclosed(&mut s, vec![edge([-10.0, 0.0, 5.0]), edge([-10.0, 5.0, 5.0])]), (12.5 * pi, 10.0 + 5.0 * pi));
+    let slot = [[3.0, 0.0, 5.0], [8.0, 2.0, 5.0], [13.0, 0.0, 5.0], [8.0, -2.0, 5.0]].map(edge);
+    near(enclosed(&mut s, slot.to_vec()), (24.0 + 4.0 * pi, 12.0 + 4.0 * pi));
+
+    // Three arcs that close a loop are round items beside one another too: the area comes with their spacing.
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let on = |degrees: f64, r: f64| [r * degrees.to_radians().det_cos(), r * degrees.to_radians().det_sin()];
+    for start in [0.0, 120.0, 240.0] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": on(start, 10.0), "through": on(start + 60.0, 14.0), "end": on(start + 120.0, 10.0)}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    let arcs = [60.0, 180.0, 300.0].map(|a| on(a, 14.0)).map(|[x, y]| edge([x, y, 5.0]));
+    let r = run(&mut s, "inspect.measure", json!({"items": arcs}));
+    assert!(r["enclosed"]["area_mm2"].as_f64().unwrap() > 100.0 * pi && r["spacing"].is_object(), "{r}");
 }
 
 /// The closest distance between a face and an edge, line or face that ends (#16270, #16271): a
