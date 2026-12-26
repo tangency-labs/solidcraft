@@ -6005,6 +6005,72 @@ fn a_spline_end_a_hair_past_the_axis_revolves_as_one_named_face() {
     }
 }
 
+/// The torus faces of two parts a STEP file holds as rational splines whose numbers it wrote with
+/// 10 and 8 significant digits (#40515): a ring arc of radius 30.9 centred 36.1 from its axis,
+/// turned 90 degrees and then placed askew, and a cylinder of radius 25.31 and height 28.04 with
+/// its top rim rounded 10.54, turned about its axis and moved. The axis the kernel reads off each
+/// face leans out of the plane through the true axis by 1.8e-9 and 7.2e-9, and the cylinder's
+/// stands 1.1e-6 off it: inside what any revolve axis may (1e-5, #37140), so it lies in the plane
+/// once the face is read as its torus. A circle of radius 5 on that plane, `far` from the axis,
+/// revolved about the face is the ring of Pappus's volume, 2 pi far times pi 5^2.
+#[test]
+fn a_revolve_about_a_round_face_a_step_file_wrote_with_few_digits_builds() {
+    use solidcraft_geom::prelude::*;
+
+    let parts = [
+        (
+            include_str!("../../../tests/step-regressions/ring_arc_spline_10_digits.step"),
+            Vec3::new(-140.0288646313985, 260.1164984169569, -56.732287552626474),
+            Vec3::new(0.6021884391118506, -0.3153400319666816, -0.7334369421015587),
+            Vec3::new(0.0, -0.9186863932321968, 0.3949877351134051),
+            126.99718100626065,
+            Vec3::new(-141.02304628226125, 300.64819158274366, -119.13153810633497),
+        ),
+        (
+            include_str!("../../../tests/step-regressions/rounded_cylinder_spline_8_digits.step"),
+            Vec3::new(-131.9335202897511, -128.64467867035495, -31.039466664086092),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            85.30920835809185,
+            Vec3::new(-119.30490680277245, -110.36059866819829, -6.083741840452834),
+        ),
+    ];
+    for (step, origin, along, across, far, at) in parts {
+        let revolved = |axis: serde_json::Value| {
+            let mut doc = Document::new("about a round face");
+            let kind = FeatureKind::Import {
+                file: "part.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            };
+            let part = doc.add_feature(kind, Some("Part")).unwrap();
+            doc.feature_mut(part).unwrap().body_names = vec!["Part".into()];
+            let mut sk = Sketch::new();
+            sk.add_circle(Vec2::new(10.0, far), 5.0, None, None).unwrap();
+            let plane = PlaneRef::Custom { plane: Plane::new(origin, along, across).unwrap() };
+            let s = doc.add_feature(FeatureKind::Sketch { plane, sketch: sk }, Some("Circle")).unwrap();
+            add_in(
+                &mut doc,
+                0,
+                "Turned",
+                serde_json::json!({"type": "revolve", "sketch": s, "profiles": {"type": "all"}, "axis": axis, "angle": "360 deg", "operation": "new_body", "convention": "sketch_normal"}),
+            );
+            doc.features.last_mut().unwrap().body_names = vec!["Turned".into()];
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            let error = m.results.last().and_then(|r| r.error.clone());
+            let volume = m.state().bodies.iter().find(|b| b.name == "Turned").map(|b| measure(&b.body).unwrap().volume);
+            (error, volume)
+        };
+        let (error, volume) = revolved(serde_json::json!({"type": "model", "geo": {"type": "face", "at": [at.x, at.y, at.z]}}));
+        let expect = 2.0 * std::f64::consts::PI * far * std::f64::consts::PI * 25.0;
+        assert!(error.is_none() && volume.is_some_and(|v| rel(v, expect) < 1e-6), "{error:?} {volume:?} vs {expect}");
+    }
+}
+
 /// A construction plane of one component carries its place into the sketch of another (#11734):
 /// the sketch lies where the plane is, not where the plane's numbers fall in the sketch's own,
 /// placed component.

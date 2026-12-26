@@ -1657,7 +1657,6 @@ crates/kernel-solidcore/src/splitface.rs:extruded components=1,dot=2,normalized=
 crates/kernel-solidcore/src/splitface.rs:sweep_of dot=2,normalized=2
 crates/kernel-solidcore/src/step_in/records.rs:mesh_part triangles=3
 crates/kernel-solidcore/src/surface_kind.rs:circle_through cross=3,dot=3,normalized=1
-crates/kernel-solidcore/src/surface_kind.rs:find_torus dot=1
 crates/kernel-solidcore/src/surface_ruled.rs:Affine::apply dot=1
 crates/kernel-solidcore/src/surface_ruled.rs:Field::ruling cross=2,dot=2,normalized=1
 crates/kernel-solidcore/src/surface_ruled.rs:Joint::corner_faces dot=1,normalized=2
