@@ -184,9 +184,48 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
     Some((volume, centroid))
 }
 
+/// The moment of inertia about the line through `origin` along `direction` (any length, either
+/// way) of a body of `mass` whose inertia about its centre of mass `centre` is `inertia`: uᵀ·I·u
+/// for the unit direction u, and the mass at its distance from the line (parallel axes). The
+/// distance is taken from the centre of mass, so a body far from the coordinate origin keeps its
+/// digits. `None` for a direction of no length or a non-finite result.
+pub fn moment_about_line(
+    inertia: &[[f64; 3]; 3],
+    mass: f64,
+    centre: Vec3,
+    origin: Vec3,
+    direction: Vec3,
+) -> Option<f64> {
+    // By its largest component first: `normalized` alone refuses a direction shorter than 1e-9.
+    let largest = direction
+        .x
+        .abs()
+        .max(direction.y.abs())
+        .max(direction.z.abs());
+    let along = (direction / largest).normalized()?;
+    let u = [along.x, along.y, along.z];
+    let own: f64 = inertia
+        .iter()
+        .zip(u)
+        .map(|(row, ui)| ui * row.iter().zip(u).map(|(x, uj)| x * uj).sum::<f64>())
+        .sum();
+    let moment = own + mass * (centre - origin).cross(along).len2();
+    moment.is_finite().then_some(moment)
+}
+
+/// How far from an axis the whole of `mass` would lie to have `moment` about it: √(I / m).
+/// `None` without a mass, or for a moment no mass has.
+pub fn radius_of_gyration(moment: f64, mass: f64) -> Option<f64> {
+    let square = moment / mass;
+    (mass > 0.0 && square >= 0.0 && square.is_finite()).then(|| crate::det::sqrt(square))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{closed_mesh_mass_properties, closed_surface_volume};
+    use super::{
+        closed_mesh_mass_properties, closed_surface_volume, moment_about_line, radius_of_gyration,
+    };
+    use cad_values::Vec3;
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.
     fn cube() -> ([[f64; 3]; 8], [[u32; 3]; 12]) {
@@ -309,5 +348,71 @@ mod tests {
         let mut nan_points = base_points;
         nan_points[0][0] = f64::NAN;
         assert_eq!(closed_surface_volume(&nan_points, &triangles), None);
+    }
+
+    /// A block a × b × c of mass m with a corner at the coordinate origin: its inertia about its
+    /// centre has m (b² + c²) / 12 … on the diagonal.
+    fn block(size: [f64; 3], mass: f64) -> ([[f64; 3]; 3], Vec3) {
+        let [a, b, c] = size;
+        let k = mass / 12.0;
+        let inertia = [
+            [k * (b * b + c * c), 0.0, 0.0],
+            [0.0, k * (a * a + c * c), 0.0],
+            [0.0, 0.0, k * (a * a + b * b)],
+        ];
+        (inertia, Vec3::new(a / 2.0, b / 2.0, c / 2.0))
+    }
+
+    /// A 40 × 20 × 10 mm block of 10.32 g. About its bottom edge along X the moment is
+    /// m (20² + 10²) / 3 = 1720, its radius of gyration √(500 / 3). About the diagonal of its
+    /// bottom face, u = (2, 1, 0) / √5: 4/5 · 430 + 1/5 · 1462 through the centre, and the mass
+    /// at 5 mm from the line, 894.4. Either way along the line, whatever the direction's length.
+    #[test]
+    fn a_blocks_moments_about_its_edge_and_its_faces_diagonal() {
+        let m = 10.32;
+        let (inertia, centre) = block([40.0, 20.0, 10.0], m);
+        let about = |origin, direction| moment_about_line(&inertia, m, centre, origin, direction);
+        let edge = about(Vec3::ZERO, Vec3::X).unwrap();
+        assert!((edge - 1720.0).abs() < 1e-9, "{edge}");
+        let radius = radius_of_gyration(edge, m).unwrap();
+        assert!((radius * radius - 500.0 / 3.0).abs() < 1e-9, "{radius}");
+        for direction in [
+            Vec3::new(40.0, 20.0, 0.0),
+            Vec3::new(-2.0, -1.0, 0.0),
+            Vec3::new(4e-10, 2e-10, 0.0),
+            Vec3::new(4e200, 2e200, 0.0),
+        ] {
+            let diagonal = about(Vec3::ZERO, direction).unwrap();
+            assert!((diagonal - 894.4).abs() < 1e-9, "{diagonal}");
+        }
+        // Any point of the line gives the line's moment.
+        let along = about(Vec3::new(20.0, 10.0, 0.0), Vec3::new(2.0, 1.0, 0.0)).unwrap();
+        assert!((along - 894.4).abs() < 1e-9, "{along}");
+    }
+
+    /// A million millimetres out, the block's moment about its own edge keeps its digits.
+    #[test]
+    fn a_far_blocks_moment_about_its_own_edge_keeps_its_digits() {
+        let m = 10.32;
+        let (inertia, centre) = block([40.0, 20.0, 10.0], m);
+        let out = Vec3::new(1e6, -2e6, 3e6);
+        let edge = moment_about_line(&inertia, m, centre + out, out, Vec3::X).unwrap();
+        assert!((edge - 1720.0).abs() < 1e-6, "{edge}");
+    }
+
+    #[test]
+    fn a_line_of_no_direction_or_a_body_of_no_mass_has_no_moment_or_radius() {
+        let (inertia, centre) = block([1.0, 1.0, 1.0], 1.0);
+        let about = |direction| moment_about_line(&inertia, 1.0, centre, Vec3::ZERO, direction);
+        assert_eq!(about(Vec3::ZERO), None);
+        assert_eq!(about(Vec3::new(f64::NAN, 0.0, 1.0)), None);
+        assert_eq!(about(Vec3::new(f64::INFINITY, 0.0, 1.0)), None);
+        assert_eq!(
+            moment_about_line(&inertia, f64::INFINITY, centre, Vec3::ZERO, Vec3::X),
+            None
+        );
+        assert_eq!(radius_of_gyration(1.0, 0.0), None);
+        assert_eq!(radius_of_gyration(-1.0, 1.0), None);
+        assert_eq!(radius_of_gyration(f64::NAN, 1.0), None);
     }
 }

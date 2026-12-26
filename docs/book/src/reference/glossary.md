@@ -917,7 +917,8 @@ that axis, summed over the body.
 
 SolidCraft reports the whole inertia tensor about the centre of mass in world axes, with its
 *principal moments* and *principal axes*: the three axes with no products of inertia between
-them. The *first moments* are the mass times the centre of mass.
+them. The *first moments* are the mass times the centre of mass. About one axis it is a single
+number, and the *radius of gyration* is how far from that axis the whole mass would sit for it.
 
 - **In SolidCraft:** `inertia_g_mm2`, `principal_moments_g_mm2`, `principal_axes`,
   `first_moment_g_mm` and `about` in `component.properties` and `occurrence.properties`; the

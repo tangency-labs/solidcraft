@@ -734,6 +734,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             PluginPick {
                 dialog: u64,
             },
+            /// The pick the Properties window's moment of inertia is about (`inertia_about_row`),
+            /// whose row draws the field: no panel is drawn for it and nothing runs from it.
+            InertiaAbout,
             /// Joints and components (`dialogs_assembly`).
             Assembly(crate::dialogs_assembly::Asm),
             /// Sheet metal (`dialogs_sheet`).
@@ -3423,6 +3426,7 @@ impl Dialog {
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
         (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
             .then_some(sel)
+            .filter(|sel| !matches!(self.kind, Kind::InertiaAbout) || crate::inertia_about_row::takes(s, sel))
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
 
@@ -5464,6 +5468,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
         Kind::PluginPick { .. } => "PLUGIN",
+        Kind::InertiaAbout => "ui.properties.inertia",
         Kind::PathPattern { .. } => "PATTERN ON PATH",
         Kind::Split { .. } => "SPLIT BODY",
         Kind::Thread { .. } => "THREAD",
@@ -8698,8 +8703,9 @@ pub(crate) fn bar_drop(
 /// Whether OK and Cancel in the view's corner act on the dialog (#6709): every docked dialog;
 /// a deletion asks in a modal card of its own, which the corner must not answer.
 pub(crate) fn corner_confirms(d: &Dialog) -> bool {
-    // A plugin's picks are confirmed by Run in its own window.
-    !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
+    // A plugin's picks are confirmed by Run in its own window; the Properties window takes its
+    // pick at once.
+    !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. } | Kind::InertiaAbout)
 }
 
 /// Endplate Connector and Frame Member start at the top of the view and take its full height:
@@ -8745,6 +8751,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             app.dialog = Some(d);
         }
+        return;
+    }
+    // The Properties window draws the field of this pick.
+    if matches!(d.kind, Kind::InertiaAbout) {
+        crate::inertia_about_row::picking_frame(app, ctx, d, escape_pressed && !app.esc_handled && escape_routed_here);
         return;
     }
     // The T-spline cage editor shows no card: it works on the canvas and its menu, and closes
@@ -12124,6 +12135,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
     let (cmd, params): (&str, Value) = match &d.kind {
         Kind::ChatContext => return Err("the chat takes these picks; nothing runs".into()),
         Kind::PluginPick { .. } => return Err("the plugin's dialog takes these picks; nothing runs here".into()),
+        Kind::InertiaAbout => return Err("the Properties window takes this pick; nothing runs here".into()),
         Kind::Extrude {
             distance,
             direction,

@@ -4224,30 +4224,54 @@ impl Session {
     }
 
     /// `w` with the active component's sketches shown at the placement being authored.
-    fn authored_sketches(&self, mut w: solidcraft_doc::ModelState) -> Result<solidcraft_doc::ModelState> {
+    fn authored_sketches(&self, w: solidcraft_doc::ModelState) -> Result<solidcraft_doc::ModelState> {
         // Sketch definitions are displayed once, at the placement currently being authored.
-        if self.active_occurrence_path.is_some() && self.active_component != 0 {
-            // Where the world state drew them: the component's first placement placed now.
-            let drawn = self.doc.first_placed_path(self.active_component);
-            let first = self.occurrence_placement(&drawn).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
-            let inverse = solidcraft_doc::mat_inverse(&first)
-                .ok_or_else(|| EngineError::Other(format!("the placement of component {} cannot be inverted", self.active_component)))?;
-            {
-                let delta = solidcraft_doc::mat_mul(&self.active_component_frame(), &inverse);
-                for sketch in w.sketches.iter_mut().filter(|sk| self.doc.feature(sk.feature).is_some_and(|f| f.component == self.active_component)) {
-                    let sketch = Arc::make_mut(sketch);
-                    let plane = sketch.plane;
-                    sketch.plane = cad_values::Plane::new(
-                        solidcraft_doc::apply_point(&delta, plane.origin),
-                        solidcraft_doc::apply_vector(&delta, plane.x),
-                        solidcraft_doc::apply_vector(&delta, plane.y),
-                    )
-                    .ok_or_else(|| EngineError::Other("a sketch plane cannot be placed at the authored placement".into()))?;
-                    for wire in &mut sketch.sketch.wires {
-                        if wire.space == solidcraft_doc::sketch::WireSpace::Component {
-                            solidcraft_doc::map_wire(wire, &delta);
-                        }
-                    }
+        if self.active_occurrence_path.is_none() || self.active_component == 0 {
+            return Ok(w);
+        }
+        // Where the world state drew them: the component's first placement placed now.
+        let drawn = self.doc.first_placed_path(self.active_component);
+        let first = self.occurrence_placement(&drawn).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
+        self.sketches_moved(w, &first, &self.active_component_frame())
+    }
+
+    /// [`Session::authored_sketches`] for a `w` placed with `moves` alone, such as
+    /// [`Session::uncaptured_moves`], which leaves out what only the view shows.
+    pub(crate) fn authored_sketches_with(
+        &self,
+        w: solidcraft_doc::ModelState,
+        moves: &std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    ) -> Result<solidcraft_doc::ModelState> {
+        let Some(path) = self.active_occurrence_path.as_ref().filter(|_| self.active_component != 0) else { return Ok(w) };
+        let placed = |path: &[u64]| self.occurrence_placement_with(path, moves).ok().filter(|p| p.component == self.active_component);
+        match (placed(&self.doc.first_placed_path(self.active_component)), placed(path)) {
+            (Some(first), Some(active)) => self.sketches_moved(w, &first.world, &active.world),
+            _ => Ok(w),
+        }
+    }
+
+    /// `w` with the active component's sketches, placed by `first`, placed by `active` instead.
+    fn sketches_moved(
+        &self,
+        mut w: solidcraft_doc::ModelState,
+        first: &solidcraft_doc::Mat,
+        active: &solidcraft_doc::Mat,
+    ) -> Result<solidcraft_doc::ModelState> {
+        let inverse = solidcraft_doc::mat_inverse(first)
+            .ok_or_else(|| EngineError::Other(format!("the placement of component {} cannot be inverted", self.active_component)))?;
+        let delta = solidcraft_doc::mat_mul(active, &inverse);
+        for sketch in w.sketches.iter_mut().filter(|sk| self.doc.feature(sk.feature).is_some_and(|f| f.component == self.active_component)) {
+            let sketch = Arc::make_mut(sketch);
+            let plane = sketch.plane;
+            sketch.plane = cad_values::Plane::new(
+                solidcraft_doc::apply_point(&delta, plane.origin),
+                solidcraft_doc::apply_vector(&delta, plane.x),
+                solidcraft_doc::apply_vector(&delta, plane.y),
+            )
+            .ok_or_else(|| EngineError::Other("a sketch plane cannot be placed at the authored placement".into()))?;
+            for wire in &mut sketch.sketch.wires {
+                if wire.space == solidcraft_doc::sketch::WireSpace::Component {
+                    solidcraft_doc::map_wire(wire, &delta);
                 }
             }
         }

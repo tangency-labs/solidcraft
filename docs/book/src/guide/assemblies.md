@@ -970,7 +970,21 @@ Right-click a component in the Browser and choose **Component → Properties**, 
 Properties** for the selected placement or the active component, to inspect material-aware
 mass, volume, surface area, centre of mass, first moments, moment of inertia and world bounds.
 While the window is open, the view marks the centre of mass with the three principal axes
-standing out of it. Descendants and
+standing out of it.
+
+Under **Moment of inertia**, **About** starts at **Center of mass**. Choose **Edge, axis or point** and
+click in the view to take the moment about something else, such as the shaft a part turns on:
+
+- a straight or circular edge, a round face, a construction or origin axis or a sketch line gives
+  the moment about that line and the **radius of gyration**;
+- a vertex, a construction point or an origin gives the whole tensor about that point, in world axes.
+
+The view marks the line or point. The part does not move and nothing goes on the Timeline. The
+pick follows the placement it was made on; when an edit takes the picked geometry away, the row
+says so and shows no value until you pick again. The ✕ goes back to the centre of mass, and so
+does opening the window again.
+
+Descendants and
 repeated instances contribute to assembly totals; pending moves are included. A component
 uses its first placement; `occurrence.properties` selects a specific instance. Root Properties
 measures the complete assembly. A placement that counts as a reference (a bill of materials

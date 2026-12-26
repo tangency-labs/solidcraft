@@ -1601,10 +1601,718 @@ fn a_body_of_unknown_inertia_keeps_the_total_null_and_reports_the_partial_tensor
         assert_eq!(r["total"][key], Value::Null, "{key}");
     }
     assert_eq!(r["total"]["inertia_about"]["inertia_g_mm2"], Value::Null);
+    // Nor is there a moment about an axis: the known bodies' alone would read as the whole's (#10998).
+    let axis = run(&mut s, "component.properties", json!({"component": component, "about": {"axis": "X"}}));
+    assert_eq!(axis["total"]["inertia_omitted_bodies"], json!(["TinyShell"]), "{axis}");
+    for key in ["moment_g_mm2", "radius_of_gyration_mm"] {
+        assert_eq!(axis["total"]["inertia_about"][key], Value::Null, "{key}");
+    }
     // The cube's own tensor, about the centre of mass of all the closed bodies (the tiny one weighs nothing).
     assert_eq!(r["total"]["inertia_omitted_bodies"], json!(["TinyShell"]), "{r}");
     let each = m * 200.0 / 12.0;
     tensor_close(&r["total"]["partial_inertia_g_mm2"], [[each, 0.0, 0.0], [0.0, each, 0.0], [0.0, 0.0, each]], 1e-9);
     let schema = output_schema_for::<PropertiesResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r} doesn't match {}", schema.as_value());
+}
+
+/// A part of its own holding a 40 × 20 × 10 mm block, one corner at the origin: 10.32 g of the
+/// default material. Its occurrence.
+fn inertia_block(s: &mut Session) -> u64 {
+    let c = run(s, "component.create", json!({"name": "Block", "grounded": false}));
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+    run(s, "component.activate", json!({"component": "root"}));
+    c["occurrence"].as_u64().unwrap()
+}
+
+/// The design's moment about `axis` and its radius of gyration.
+fn about_axis(s: &mut Session, axis: Value) -> (f64, f64) {
+    let r = run(s, "component.properties", json!({"component": "root", "about": {"axis": axis}}));
+    let about = &r["total"]["inertia_about"];
+    (about["moment_g_mm2"].as_f64().unwrap(), about["radius_of_gyration_mm"].as_f64().unwrap())
+}
+
+fn near(got: f64, want: f64) {
+    assert!((got - want).abs() <= 1e-9 * want.abs().max(1.0), "{got} != {want}");
+}
+
+/// #10998: a 40 × 20 × 10 mm block of 10.32 g about its bottom edge along X (m (20² + 10²) / 3 =
+/// 1720 g·mm²), about the diagonal of its bottom face (894.4) and about a corner. The values about
+/// the centre of mass stay what they were.
+#[test]
+fn a_blocks_moments_about_its_edge_its_diagonal_and_its_corner_match_the_closed_forms() {
+    let mut s = Session::default();
+    inertia_block(&mut s);
+    let r = run(&mut s, "component.properties", json!({"component": "root", "about": {"axis": {"edge": [20, 0, 0]}}}));
+    let total = &r["total"];
+    close(&total["mass_g"], 10.32);
+    tensor_close(&total["inertia_g_mm2"], [[430.0, 0.0, 0.0], [0.0, 1462.0, 0.0], [0.0, 0.0, 1720.0]], 1e-9);
+    let about = &total["inertia_about"];
+    near(about["moment_g_mm2"].as_f64().unwrap(), 1720.0);
+    near(about["radius_of_gyration_mm"].as_f64().unwrap(), (500.0f64 / 3.0).sqrt());
+    assert_eq!(about["axis"]["direction"], json!([1.0, 0.0, 0.0]), "{about}");
+    assert_eq!((&about["axis"]["origin"][1], &about["axis"]["origin"][2]), (&json!(0.0), &json!(0.0)), "{about}");
+    assert!(about.get("point").is_none() && about.get("inertia_g_mm2").is_none(), "{about}");
+
+    // The same line by other names, and the line through the centre of mass along Z.
+    for axis in [json!("X"), json!({"dir": [3, 0, 0]}), json!({"origin": ["2 cm", 0, 0], "dir": [-1, 0, 0]})] {
+        near(about_axis(&mut s, axis).0, 1720.0);
+    }
+    near(about_axis(&mut s, json!({"origin": [20, 10, -7], "dir": [0, 0, 1]})).0, 1720.0);
+    near(about_axis(&mut s, json!({"origin": [20, 10, -7], "dir": [1, 0, 0]})).0, 430.0 + 10.32 * 144.0);
+
+    // The diagonal, either way along it.
+    let (moment, radius) = about_axis(&mut s, json!({"dir": [40, 20, 0]}));
+    near(moment, 894.4);
+    near(radius, (894.4f64 / 10.32).sqrt());
+    assert_eq!(about_axis(&mut s, json!({"dir": [-40, -20, 0]})), (moment, radius));
+
+    // A corner gives the whole tensor, as the same point given in mm does.
+    let point = run(&mut s, "component.properties", json!({"component": "root", "about": [40, 20, 10]}));
+    let diagonal = |a: f64, b: f64| 10.32 * (a * a + b * b) / 3.0;
+    let product = |a: f64, b: f64| -10.32 * a * b / 4.0;
+    let want = [
+        [diagonal(20.0, 10.0), product(40.0, 20.0), product(40.0, 10.0)],
+        [product(40.0, 20.0), diagonal(40.0, 10.0), product(20.0, 10.0)],
+        [product(40.0, 10.0), product(20.0, 10.0), diagonal(40.0, 20.0)],
+    ];
+    tensor_close(&point["total"]["inertia_about"]["inertia_g_mm2"], want, 1e-9);
+    for about in [json!({"point": {"vertex": [40, 20, 10]}}), json!({"point": [40, 20, 10]}), json!({"point": {"point": [40, 20, 10]}})] {
+        let picked = run(&mut s, "component.properties", json!({"component": "root", "about": about}));
+        assert_eq!(picked["total"]["inertia_about"], point["total"]["inertia_about"], "{about}");
+    }
+}
+
+/// #10998: a round face or a circular edge gives its axis; a construction axis or point and a
+/// component's origin give theirs, by name or as a design saves them, and none when suppressed.
+#[test]
+fn inertia_about_a_round_face_and_construction_geometry() {
+    let mut s = Session::default();
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": pin["occurrence"], "translate": [30, 0, 0]}));
+    let r = run(&mut s, "component.properties", json!({"component": "root"}));
+    let m = r["total"]["mass_g"].as_f64().unwrap();
+    let origin = format!("o:{}/origin/Z", pin["occurrence"]);
+    for axis in [json!({"face": [38, 0, 5]}), json!({"edge": [30, 8, 10]}), json!(origin), json!({"type": "datum", "datum": origin})] {
+        let (moment, radius) = about_axis(&mut s, axis);
+        near(moment, m * 32.0);
+        near(radius, 32.0f64.sqrt());
+    }
+
+    let axis = run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 5]}, "name": "Hinge"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [30, 0, 5]}, "name": "Middle"}));
+    near(about_axis(&mut s, json!("Hinge")).0, m * (32.0 + 900.0));
+    near(about_axis(&mut s, json!({"type": "axis", "feature": axis["feature"]})).0, m * (32.0 + 900.0));
+    for about in [json!({"point": "Middle"}), json!({"point": {"construct_point": "Middle"}}), json!({"point": {"type": "point", "p": [30, 0, 5]}})] {
+        let r = run(&mut s, "component.properties", json!({"component": "root", "about": about}));
+        assert_eq!(r["total"]["inertia_about"]["point"], json!([30.0, 0.0, 5.0]), "{about}");
+        let (got, own) = (tensor(&r["total"]["inertia_about"]["inertia_g_mm2"]), tensor(&r["total"]["inertia_g_mm2"]));
+        near(got[2][2], own[2][2]);
+    }
+    // A line drawn in a sketch, along Y through X = 30.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -20], [30, 20]], "ids": ["shaft"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    near(about_axis(&mut s, json!({"sketch": "Layout", "curve": "shaft"})).0, m * ((3.0 * 64.0 + 100.0) / 12.0 + 25.0));
+    run(&mut s, "timeline.suppress", json!({"features": ["Hinge"], "suppressed": true}));
+    let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": "Hinge"}})).unwrap_err().to_string();
+    assert!(error.contains("`Hinge` is not in the model now"), "{error}");
+}
+
+/// #10998: the moment about a part's own edge stays when the part is moved or turned, captured or
+/// not. An exploded view moves nothing: picks and values stay where the design has the part.
+#[test]
+fn a_moved_and_turned_part_keeps_its_moment_about_its_own_edge() {
+    let mut s = Session::default();
+    let block = inertia_block(&mut s);
+    // A second part for the exploded view, which needs two placements.
+    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let edge = |s: &mut Session, at: [f64; 3]| {
+        let r = run(s, "occurrence.properties", json!({"occurrence": block, "about": {"axis": {"edge": at}}}));
+        near(r["total"]["inertia_about"]["moment_g_mm2"].as_f64().unwrap(), 1720.0);
+        near(r["total"]["inertia_about"]["radius_of_gyration_mm"].as_f64().unwrap(), (500.0f64 / 3.0).sqrt());
+        r["total"]["inertia_about"]["axis"]["direction"].clone()
+    };
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [300, -70, 25], "capture": false}));
+    assert_eq!(edge(&mut s, [320.0, -70.0, 25.0]), json!([1.0, 0.0, 0.0]));
+    // A view is shown once the moves are captured.
+    run(&mut s, "component.capture_position", json!({}));
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": block, "translate": [0, 0, 60]}]}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": view}));
+    assert_eq!(edge(&mut s, [320.0, -70.0, 25.0]), json!([1.0, 0.0, 0.0]));
+    run(&mut s, "explode.show", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [-300, 70, -25]}));
+    // A quarter turn about Z puts the edge along Y.
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let along = edge(&mut s, [0.0, 20.0, 0.0]);
+    assert!((along[1].as_f64().unwrap() - 1.0).abs() < 1e-12, "{along}");
+}
+
+/// #10998: two pins half a millimetre apart. A point on one's round face gives that one's axis,
+/// whichever comes first in the design, and a point in the gap gives none.
+#[test]
+fn a_round_face_beside_another_gives_its_own_axis() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0.0), ("Right", 10.5)] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "radius": 5, "height": 20, "operation": "new", "body_name": name}));
+    }
+    for (at, x) in [(5.0, 0.0), (5.5, 10.5)] {
+        let r = run(&mut s, "component.properties", json!({"component": "root", "about": {"axis": {"face": [at, 0, 10]}}}));
+        let origin = &r["total"]["inertia_about"]["axis"]["origin"];
+        assert!((origin[0].as_f64().unwrap() - x).abs() < 1e-9, "face at x = {at}: {origin}");
+    }
+    let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": {"face": [5.25, 0, 10]}}})).unwrap_err().to_string();
+    assert!(error.contains("`about`: no face at [5.25, 0, 10]"), "{error}");
+}
+
+/// #10998: a part placed twice has every edge and vertex twice. A pick is the one of the placement
+/// it lies on, for a vertex saved by its edges' names too. Where an edge of each passes through the
+/// point, `body` says which one was picked.
+#[test]
+fn an_edge_picked_on_the_second_placement_is_that_placements() {
+    let mut s = Session::default();
+    let first = inertia_block(&mut s);
+    let component = s.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let copy = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}));
+    let second = copy["occurrence"].clone();
+    let about = |s: &mut Session, occurrence: Value, axis: Value| {
+        run(s, "occurrence.properties", json!({"occurrence": occurrence, "about": {"axis": axis}}))["total"]["inertia_about"].clone()
+    };
+    // The second one's edge along Y at x = 100: its own part about it, and the first part, whose
+    // centre is 80 mm from it along X.
+    let edge = json!({"edge": [100, 10, 0]});
+    let own = 10.32 * (40.0 * 40.0 + 10.0 * 10.0) / 3.0;
+    let got = about(&mut s, second.clone(), edge.clone());
+    near(got["moment_g_mm2"].as_f64().unwrap(), own);
+    assert!((got["axis"]["origin"][0].as_f64().unwrap() - 100.0).abs() < 1e-9, "{got}");
+    near(about(&mut s, json!(first), edge)["moment_g_mm2"].as_f64().unwrap(), 1462.0 + 10.32 * (80.0 * 80.0 + 25.0));
+    // The corner at the origin and the same one of the second, saved by the same edge names.
+    let mut corner = solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None };
+    corner.name_picks(&s.world_state().unwrap());
+    for x in [0.0, 100.0] {
+        if let solidcraft_doc::construct::GeoRef::Vertex { at, edges } = &mut corner {
+            assert!(edges.is_some());
+            *at = Vec3::new(x, 0.0, 0.0);
+        }
+        let point = serde_json::to_value(&corner).unwrap();
+        let r = run(&mut s, "occurrence.properties", json!({"occurrence": first, "about": {"point": point}}));
+        assert_eq!(r["total"]["inertia_about"]["point"], json!([x, 0.0, 0.0]), "{corner:?}");
+    }
+
+    // Turned and put under the first, so its edge along Y crosses the first one's edge along X.
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [-100, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [20, -10, -10]}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    for (body, along) in bodies.iter().zip([0, 1]) {
+        let got = about(&mut s, json!(first), json!({"edge": [20, 0, 0], "body": body}));
+        assert!((got["axis"]["direction"][along].as_f64().unwrap() - 1.0).abs() < 1e-12, "{body}: {got}");
+    }
+    // The same corner of each part, on the part named.
+    for (body, vertex, found) in [(&bodies[0], [0, 0, 0], true), (&bodies[1], [0, 0, 0], false), (&bodies[1], [20, -10, 0], true)] {
+        let params = json!({"occurrence": first, "about": {"point": {"vertex": vertex, "body": body}}});
+        assert_eq!(s.execute("occurrence.properties", &params).is_ok(), found, "{body} {vertex:?}");
+    }
+}
+
+/// #10998: a line of a part's sketch is taken at the placement that is active, where the sketch is
+/// drawn: 100 mm along X for the second one. An exploded view that lifts it doesn't change that.
+#[test]
+fn a_sketch_line_of_the_active_placement_stays_there_in_an_exploded_view() {
+    let mut s = Session::default();
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 20]], "ids": ["hinge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": arm["component"], "translate": [100, 0, 0]}))["occurrence"].clone();
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": copy, "translate": [0, 0, 60]}]}))["view"].clone();
+    run(&mut s, "component.activate", json!({"component": arm["component"], "occurrence": copy, "path": [copy]}));
+    for shown in [json!({}), json!({"view": view})] {
+        run(&mut s, "explode.show", shown.clone());
+        let about = json!({"axis": {"sketch": "Layout", "curve": "hinge"}});
+        let r = run(&mut s, "occurrence.properties", json!({"occurrence": copy, "about": about}))["total"]["inertia_about"].clone();
+        let at = |k: usize| r["axis"]["origin"][k].as_f64().unwrap();
+        assert!((at(0) - 100.0).abs() < 1e-9 && at(2).abs() < 1e-9, "{shown}: {r}");
+        near(r["moment_g_mm2"].as_f64().unwrap(), 10.32 * (40.0 * 40.0 + 10.0 * 10.0) / 3.0);
+    }
+}
+
+/// #10998: a saved edge, face or vertex of a part placed twice is that of the placement its point
+/// lies on, however near the other one is and however far from the origin they are.
+#[test]
+fn a_saved_pick_is_the_exact_one_of_two_placements_that_nearly_touch() {
+    let mut s = Session::default();
+    let saved = |s: &Session, mut pick: solidcraft_doc::construct::GeoRef| {
+        pick.name_picks(&s.world_state().unwrap());
+        serde_json::to_value(&pick).unwrap()
+    };
+    let at = |pick: &Value, p: [f64; 3]| {
+        let mut pick = pick.clone();
+        pick["at"] = serde_json::to_value(Vec3::from(p)).unwrap();
+        pick.as_object_mut().unwrap().remove("body");
+        pick
+    };
+    // The second block turned a quarter and 0.02 mm higher: its edge that ran along X runs along Y.
+    let block = inertia_block(&mut s);
+    let component = s.doc.occurrences.iter().find(|o| o.id == block).unwrap().component;
+    let edge = saved(&s, solidcraft_doc::construct::GeoRef::Edge { at: Vec3::new(20.0, 0.0, 0.0), name: None });
+    assert!(edge["name"].is_string(), "{edge}");
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 0, 0.02]}))["occurrence"].clone();
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "axis": [0, 0, 1], "angle": "90 deg"}));
+    for (occurrence, p, along) in [(json!(block), [0.01, 0.0, 0.0], 0), (second, [0.0, 0.01, 0.02], 1)] {
+        let params = json!({"occurrence": occurrence, "about": {"axis": at(&edge, p)}});
+        let about = run(&mut s, "occurrence.properties", params)["total"]["inertia_about"].clone();
+        assert!((about["axis"]["direction"][along].as_f64().unwrap() - 1.0).abs() < 1e-12, "{p:?}: {about}");
+        near(about["moment_g_mm2"].as_f64().unwrap(), 1720.0);
+    }
+
+    // Two pins 0.005 mm apart.
+    let mut s = Session::default();
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let wall = saved(&s, solidcraft_doc::construct::GeoRef::Face { at: Vec3::new(5.0, 0.0, 10.0), name: None, body: None });
+    assert!(wall["name"].is_string(), "{wall}");
+    run(&mut s, "occurrence.copy", json!({"component": pin["component"], "translate": [10.005, 0, 0]}));
+    for (p, x) in [(5.0, 0.0), (5.005, 10.005)] {
+        let params = json!({"component": "root", "about": {"axis": at(&wall, [p, 0.0, 10.0])}});
+        let about = run(&mut s, "component.properties", params)["total"]["inertia_about"].clone();
+        assert!((about["axis"]["origin"][0].as_f64().unwrap() - x).abs() < 1e-9, "{p}: {about}");
+    }
+
+    // A corner of a 1 mm cube, here and a kilometre out.
+    let mut s = Session::default();
+    let cube = run(&mut s, "component.create", json!({"name": "Cube", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let corner = saved(&s, solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::new(1.0, 0.0, 0.0), edges: None });
+    assert!(corner["edges"].is_array(), "{corner}");
+    for out in [0.0, 1e6] {
+        if out > 0.0 {
+            run(&mut s, "occurrence.move", json!({"occurrence": cube["occurrence"], "translate": [out, 0, 0]}));
+        }
+        let params = json!({"occurrence": cube["occurrence"], "about": {"point": at(&corner, [out + 1.0, 0.0, 0.0])}});
+        let point = run(&mut s, "occurrence.properties", params)["total"]["inertia_about"]["point"].clone();
+        for (k, want) in [out + 1.0, 0.0, 0.0].into_iter().enumerate() {
+            assert!((point[k].as_f64().unwrap() - want).abs() < 1e-6, "{out}: {point}");
+        }
+    }
+}
+
+/// #10998: a saved round face is still found where the body it was saved on has another name now, or
+/// was joined to another body.
+#[test]
+fn a_saved_face_is_found_on_the_body_that_has_it_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
+    let mut wall = solidcraft_doc::construct::GeoRef::Face { at: Vec3::new(5.0, 0.0, 10.0), name: None, body: None };
+    wall.name_picks(&s.world_state().unwrap());
+    let mut wall = serde_json::to_value(&wall).unwrap();
+    assert!(wall["name"].is_string(), "{wall}");
+    wall["body"] = json!("Pin");
+    let found = |s: &mut Session, when: &str| {
+        let about = run(s, "component.properties", json!({"component": "root", "about": {"axis": wall}}))["total"]["inertia_about"].clone();
+        let axis = &about["axis"];
+        assert!(axis["origin"][0].as_f64().unwrap().abs() < 1e-9 && axis["origin"][1].as_f64().unwrap().abs() < 1e-9, "{when}: {about}");
+        assert!((axis["direction"][2].as_f64().unwrap() - 1.0).abs() < 1e-12, "{when}: {about}");
+    };
+    found(&mut s, "as it was saved");
+    run(&mut s, "body.rename", json!({"body": "Pin", "name": "Dowel"}));
+    found(&mut s, "renamed");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, -10], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Dowel"], "operation": "join"}));
+    assert!(s.world_state().unwrap().body("Dowel").is_none());
+    found(&mut s, "joined to the plate");
+}
+
+/// #10998: a saved edge, vertex or round face of a placement that was deleted is not read as that of
+/// another placement of the part.
+#[test]
+fn a_saved_pick_of_a_deleted_placement_is_refused() {
+    use solidcraft_doc::construct::GeoRef;
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 50, 0], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let saved = |mut pick: GeoRef, at: [f64; 3], body: Option<&str>| {
+        pick.name_picks(&world);
+        let mut pick = serde_json::to_value(&pick).unwrap();
+        assert!(pick["name"].is_string() || pick["edges"].is_array(), "{pick}");
+        pick["at"] = serde_json::to_value(Vec3::from(at)).unwrap();
+        if let Some(body) = body {
+            pick["body"] = json!(body);
+        }
+        pick
+    };
+    // Each on the placement 100 mm along X, the one that is deleted.
+    let edge = saved(GeoRef::Edge { at: Vec3::new(0.0, 10.0, 0.0), name: None }, [100.0, 10.0, 0.0], None);
+    let corner = saved(GeoRef::Vertex { at: Vec3::ZERO, edges: None }, [100.0, 0.0, 0.0], None);
+    let wall = |body| saved(GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None }, [125.0, 50.0, 10.0], body);
+    let copy =
+        |s: &mut Session, x: f64| run(s, "occurrence.copy", json!({"component": part["component"], "translate": [x, 0, 0]}))["occurrence"].clone();
+    let second = copy(&mut s, 100.0);
+    let third = copy(&mut s, 300.0);
+    let about = |pick: &Value| json!({"component": "root", "about": pick});
+    let picks = [
+        (json!({"axis": edge}), "edge", 100.0),
+        (json!({"point": corner}), "vertex", 100.0),
+        (json!({"axis": wall(None)}), "face", 120.0),
+        (json!({"axis": wall(Some("Pin (Part:2)"))}), "face", 120.0),
+    ];
+    for (pick, what, x) in &picks {
+        let found = run(&mut s, "component.properties", about(pick))["total"]["inertia_about"].clone();
+        close(if *what == "vertex" { &found["point"][0] } else { &found["axis"]["origin"][0] }, *x);
+    }
+    run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    for (pick, what, _) in &picks {
+        let error = s.execute("component.properties", &about(pick)).unwrap_err().to_string();
+        assert!(error.contains(&format!("the {what} picked is no longer there")), "{pick}: {error}");
+    }
+    // With one placement left the body it was saved on still tells that the face is another one.
+    run(&mut s, "selection.delete", json!({"occurrences": [third]}));
+    let error = s.execute("component.properties", &about(&picks[3].0)).unwrap_err().to_string();
+    assert!(error.contains("the face picked is no longer there"), "{error}");
+}
+
+/// #10998: a body of a part's first placement has the part's own name for it (`Pin`), which the next
+/// placement gets when the first one, or the assembly holding it, is deleted. A pick saved on the first
+/// is refused then, not read as the next one's. A placement that was only moved keeps its picks.
+#[test]
+fn a_saved_pick_is_not_the_next_placements_that_got_its_bodys_name() {
+    use solidcraft_doc::construct::GeoRef;
+    // Where along X what the pick names is: the edge runs along Y, the pin along Z.
+    let found = |s: &mut Session, pick: &Value| -> Result<f64, String> {
+        let r = s.execute("component.properties", &json!({"component": "root", "about": pick})).map_err(|e| e.to_string())?;
+        let about = &r["total"]["inertia_about"];
+        Ok(if pick["point"].is_null() { &about["axis"]["origin"][0] } else { &about["point"][0] }.as_f64().unwrap())
+    };
+    let gone = |s: &mut Session, picks: &[(Value, &str, f64)], when: &str| {
+        for (pick, what, _) in picks {
+            let got = found(s, pick);
+            assert!(got.as_ref().is_err_and(|e| e.contains(&format!("the {what} picked is no longer there"))), "{when}, {pick}: {got:?}");
+        }
+    };
+    let shift = |s: &mut Session, occurrence: &Value, x: f64, capture: bool| {
+        run(s, "occurrence.move", json!({"occurrence": occurrence, "translate": [x, 0, 0], "capture": capture}));
+    };
+    let saved = |s: &Session, mut pick: GeoRef| {
+        pick.name_picks(&s.world_state().unwrap());
+        serde_json::to_value(&pick).unwrap()
+    };
+    for assembly in [false, true] {
+        let mut s = Session::default();
+        // The assembly, or the part itself, is what is placed three times.
+        let mut placed = json!(null);
+        for name in ["Assembly", "Part"].into_iter().skip(usize::from(!assembly)) {
+            let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+            placed = if placed.is_null() { made } else { placed };
+        }
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [20, 50, 0], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let first = placed["occurrence"].clone();
+        let wall = GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None };
+        let mut picks = vec![
+            (json!({"axis": saved(&s, GeoRef::Edge { at: Vec3::new(0.0, 10.0, 0.0), name: None })}), "edge", 0.0),
+            (json!({"point": saved(&s, GeoRef::Vertex { at: Vec3::ZERO, edges: None })}), "vertex", 0.0),
+            (json!({"axis": saved(&s, wall.clone())}), "face", 20.0),
+        ];
+        for capture in [false, true] {
+            shift(&mut s, &first, 70.0, capture);
+            for (pick, _, x) in &picks {
+                let got = found(&mut s, pick);
+                assert!(got.as_ref().is_ok_and(|got| (got - x - 70.0).abs() < 1e-9), "the only one moved, {pick}: {got:?}");
+            }
+            shift(&mut s, &first, -70.0, capture);
+        }
+
+        let copy = |s: &mut Session, x: f64| {
+            run(s, "occurrence.copy", json!({"component": placed["component"], "translate": [x, 0, 0]}))["occurrence"].clone()
+        };
+        let (second, third) = (copy(&mut s, 100.0), copy(&mut s, 300.0));
+        // Several bodies have the wall now, so the pick keeps the one it was made on.
+        let on_pin = json!({"axis": saved(&s, wall)});
+        assert_eq!(on_pin["axis"]["body"], "Pin", "{on_pin}");
+        for capture in [false, true] {
+            shift(&mut s, &first, 70.0, capture);
+            let got = found(&mut s, &on_pin);
+            assert!(got.as_ref().is_ok_and(|got| (got - 90.0).abs() < 1e-9), "the first of three moved: {got:?}");
+            shift(&mut s, &first, -70.0, capture);
+        }
+        picks.push((on_pin.clone(), "face", 20.0));
+
+        run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+        assert!(s.world_state().unwrap().body("Pin").is_some(), "the next placement has the name");
+        gone(&mut s, &picks, "the first of three deleted");
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        gone(&mut s, &picks, "one left");
+
+        // On the one left, which has the name now, a pick is found where its point is. Once that one is
+        // moved, nothing saved tells which placement had the name when the pick was made.
+        let mut on_third = on_pin;
+        on_third["axis"]["at"] = serde_json::to_value(Vec3::new(325.0, 50.0, 10.0)).unwrap();
+        close(&json!(found(&mut s, &on_third).unwrap()), 320.0);
+        shift(&mut s, &third, 70.0, true);
+        gone(&mut s, &[(on_third, "face", 320.0)], "the one left moved");
+    }
+}
+
+/// A block `Block` 40 mm long (`long`) with a corner at the origin and beside it a pin `Pin` of 5 mm radius
+/// (`wall`) about the vertical line at x = 20, in the last of `components`, each made in the one before.
+/// The reply for the first of them.
+fn block_and_pin(s: &mut Session, components: &[&str]) -> Value {
+    for (name, size) in [("long", "40 mm"), ("wall", "5 mm")] {
+        run(s, "parameters.add", json!({"name": name, "expression": size}));
+    }
+    let made: Vec<Value> = components.iter().map(|name| run(s, "component.create", json!({"name": name, "grounded": false}))).collect();
+    run(s, "solid.box", json!({"length": "long", "width": 20, "height": 10, "body_name": "Block"}));
+    run(s, "solid.cylinder", json!({"base": [20, 50, 0], "radius": "wall", "height": 20, "operation": "new", "body_name": "Pin"}));
+    run(s, "component.activate", json!({"component": "root"}));
+    made[0].clone()
+}
+
+/// An edge and a vertex of [`block_and_pin`]'s right end and the pin's wall, as saved on the placement
+/// `x` mm along X, whose bodies' names have `label` after the part's own.
+fn saved_on_placement(s: &Session, x: f64, label: &str) -> [(&'static str, Value); 3] {
+    use solidcraft_doc::construct::GeoRef;
+    let world = s.world_state().unwrap();
+    let saved = |mut pick: GeoRef, at: [f64; 3], body: &str| {
+        pick.name_picks(&world);
+        let mut pick = serde_json::to_value(&pick).unwrap();
+        assert!(pick["name"].is_string() || pick["edges"].is_array(), "{pick}");
+        pick["at"] = json!([x + at[0], at[1], at[2]]);
+        pick["body"] = json!(format!("{body}{label}"));
+        pick
+    };
+    let edge = saved(GeoRef::Edge { at: Vec3::new(40.0, 10.0, 0.0), name: None }, [40.0, 10.0, 0.0], "Block");
+    let corner = saved(GeoRef::Vertex { at: Vec3::new(40.0, 0.0, 0.0), edges: None }, [40.0, 0.0, 0.0], "Block");
+    let wall = saved(GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None }, [25.0, 50.0, 10.0], "Pin");
+    [("edge", json!({"axis": edge})), ("vertex", json!({"point": corner})), ("face", json!({"axis": wall}))]
+}
+
+/// Where along X what `pick` names is: an edge along Y, a vertex or a pin's axis.
+fn picked_x(s: &mut Session, pick: &Value) -> Result<f64, String> {
+    let r = s.execute("component.properties", &json!({"component": "root", "about": pick})).map_err(|e| e.to_string())?;
+    let about = &r["total"]["inertia_about"];
+    Ok(if pick["point"].is_null() { &about["axis"]["origin"][0] } else { &about["point"][0] }.as_f64().unwrap())
+}
+
+/// [`saved_on_placement`]'s picks are found: the block's right end at x = `end`, the pin's axis at `axis`.
+fn found_at(s: &mut Session, picks: &[(&str, Value)], end: f64, axis: f64, when: &str) {
+    for (what, pick) in picks {
+        let got = picked_x(s, pick);
+        let want = if *what == "face" { axis } else { end };
+        assert!(got.as_ref().is_ok_and(|got| (got - want).abs() < 1e-9), "{when}, {what}: {got:?}, not {want}");
+    }
+}
+
+fn refused_as_gone(s: &mut Session, picks: &[(&str, Value)], when: &str) {
+    for (what, pick) in picks {
+        let got = picked_x(s, pick);
+        assert!(got.as_ref().is_err_and(|e| e.contains("picked is no longer there")), "{when}, {what}: {got:?}");
+    }
+}
+
+fn resize_block_and_pin(s: &mut Session, long: &str, wall: &str) {
+    run(s, "parameters.change", json!({"name": "long", "expression": long}));
+    run(s, "parameters.change", json!({"name": "wall", "expression": wall}));
+}
+
+/// #10998: the number in `Pin (Part:2)` is free again once that placement is deleted, and the next copy of
+/// the part, or of the assembly holding it, gets it. A pick saved on the deleted one is refused then, not
+/// read on the copy. A pick on a placement that is still there follows a change of the part's size, also
+/// after a later placement was deleted.
+#[test]
+fn a_saved_pick_is_not_the_copys_that_got_its_placements_number() {
+    for (components, label) in [(&["Part"][..], " (Part:2)"), (&["Assembly", "Part"][..], " (Assembly:2/Part:1)")] {
+        let mut s = Session::default();
+        let placed = block_and_pin(&mut s, components)["component"].clone();
+        let copy = |s: &mut Session, x: f64| run(s, "occurrence.copy", json!({"component": placed, "translate": [x, 0, 0]}))["occurrence"].clone();
+        let picks = saved_on_placement(&s, 100.0, label);
+        let second = copy(&mut s, 100.0);
+        found_at(&mut s, &picks, 140.0, 120.0, "as they were saved");
+        let third = copy(&mut s, 200.0);
+        run(&mut s, "selection.delete", json!({"occurrences": [third]}));
+        resize_block_and_pin(&mut s, "60 mm", "8 mm");
+        found_at(&mut s, &picks, 160.0, 120.0, "20 mm longer");
+        resize_block_and_pin(&mut s, "40 mm", "5 mm");
+
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        copy(&mut s, 300.0);
+        let world = s.world_state().unwrap();
+        assert!(["Block", "Pin"].iter().all(|body| world.body(&format!("{body}{label}")).is_some()), "the copy has the number");
+        refused_as_gone(&mut s, &picks, "its placement deleted and the part copied again");
+    }
+}
+
+/// #10998: a pick with its placement's `path` is that placement's whatever its bodies are called: it follows
+/// a change of the part's size also once the first placement is deleted, which passes the part's own names
+/// on, and is not found on a copy made after its own placement was deleted.
+#[test]
+fn a_saved_pick_with_its_placements_path_stays_on_that_placement() {
+    for (components, inner, label) in [(&["Part"][..], None, " (Part:2)"), (&["Assembly", "Part"][..], Some("Part:1"), " (Assembly:2/Part:1)")] {
+        let mut s = Session::default();
+        let placed = block_and_pin(&mut s, components);
+        let copy = |s: &mut Session, x: f64| {
+            let params = json!({"component": placed["component"], "translate": [x, 0, 0]});
+            run(s, "occurrence.copy", params)["occurrence"].as_u64().unwrap()
+        };
+        let second = copy(&mut s, 100.0);
+        let path: Vec<u64> =
+            std::iter::once(second).chain(s.doc.occurrences.iter().filter(|o| Some(o.name.as_str()) == inner).map(|o| o.id)).collect();
+        let named = saved_on_placement(&s, 100.0, label);
+        let with_path = |picks: &[(&'static str, Value)]| -> Vec<(&'static str, Value)> {
+            let mut picks = picks.to_vec();
+            for (what, pick) in &mut picks {
+                pick[if *what == "vertex" { "point" } else { "axis" }]["path"] = json!(path);
+            }
+            picks
+        };
+        let known = with_path(&named);
+        found_at(&mut s, &known, 140.0, 120.0, "as they were saved");
+        run(&mut s, "selection.delete", json!({"occurrences": [placed["occurrence"]]}));
+        assert!(s.world_state().unwrap().body("Pin").is_some(), "the second placement has the part's own names");
+        resize_block_and_pin(&mut s, "60 mm", "8 mm");
+        found_at(&mut s, &known, 160.0, 120.0, "20 mm longer, with the names it was saved with");
+        // As the Properties window asks, with the names the bodies have now. Without the path nothing tells
+        // that they weren't the first placement's when the pick was made.
+        let mut now = named.clone();
+        for (what, pick) in &mut now {
+            pick[if *what == "vertex" { "point" } else { "axis" }]["body"] = json!(if *what == "face" { "Pin" } else { "Block" });
+        }
+        found_at(&mut s, &with_path(&now), 160.0, 120.0, "20 mm longer, with the names it has now");
+        refused_as_gone(&mut s, &now, "20 mm longer, without the path");
+
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [50, 0, 0], "capture": false}));
+        found_at(&mut s, &known, 210.0, 170.0, "moved");
+        copy(&mut s, 300.0);
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        refused_as_gone(&mut s, &known, "its placement deleted");
+    }
+    let mut s = Session::default();
+    inertia_block(&mut s);
+    let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": {"edge": [20, 0, 0], "path": "1"}}}));
+    assert!(error.unwrap_err().to_string().contains("`path` must list"));
+}
+
+/// #10998: a sketch line and a construction axis of a part placed twice are those of the placement
+/// measured, whichever one is active. For the whole design they are where the view draws them.
+#[test]
+fn a_parts_own_sketch_line_and_axis_are_those_of_the_placement_measured() {
+    let mut s = Session::default();
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 20]], "ids": ["hinge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 5, 0]}, "name": "Pivot"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (component, first) = (arm["component"].clone(), arm["occurrence"].clone());
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}))["occurrence"].clone();
+    let axes = [json!({"sketch": "Layout", "curve": "hinge"}), json!("Pivot")];
+    for active in [None, Some(&first), Some(&second)] {
+        let activate = match active {
+            Some(o) => json!({"component": component, "occurrence": o, "path": [o]}),
+            None => json!({"component": "root"}),
+        };
+        run(&mut s, "component.activate", activate);
+        for ((occurrence, x), axis) in [(&first, 0.0), (&second, 100.0)].into_iter().flat_map(|m| axes.iter().map(move |a| (m, a))) {
+            let r = run(&mut s, "occurrence.properties", json!({"occurrence": occurrence, "about": {"axis": axis}}));
+            let about = &r["total"]["inertia_about"];
+            assert!((about["axis"]["origin"][0].as_f64().unwrap() - x).abs() < 1e-9, "{active:?} {axis}: {about}");
+            near(about["moment_g_mm2"].as_f64().unwrap(), 10.32 * (40.0 * 40.0 + 10.0 * 10.0) / 3.0);
+        }
+        let whole = run(&mut s, "component.properties", json!({"component": "root", "about": {"axis": axes[0]}}));
+        let drawn = if active == Some(&second) { 100.0 } else { 0.0 };
+        close(&whole["total"]["inertia_about"]["axis"]["origin"][0], drawn);
+    }
+}
+
+/// #10998: a 3D sketch line kept in the design's coordinates, as older designs have them, stays there
+/// whichever placement of its part is measured or active: 20 mm from the middle of the first block,
+/// 120 mm from the second's.
+#[test]
+fn a_sketch_line_kept_in_the_designs_coordinates_belongs_to_no_placement() {
+    let mut s = Session::default();
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sketch = s.active_sketch.unwrap();
+    let line = s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0)]).unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (component, first) = (arm["component"].clone(), arm["occurrence"].clone());
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}))["occurrence"].clone();
+    for active in [None, Some(&first), Some(&second)] {
+        let activate = match active {
+            Some(o) => json!({"component": component, "occurrence": o, "path": [o]}),
+            None => json!({"component": "root"}),
+        };
+        run(&mut s, "component.activate", activate);
+        for (occurrence, middle) in [(&first, 20.0), (&second, 120.0)] {
+            let axis = json!({"sketch": "Layout", "curve": line});
+            let r = run(&mut s, "occurrence.properties", json!({"occurrence": occurrence, "about": {"axis": axis}}));
+            let about = &r["total"]["inertia_about"];
+            assert!(about["axis"]["origin"][0].as_f64().unwrap().abs() < 1e-9, "{active:?} {occurrence}: {about}");
+            near(about["moment_g_mm2"].as_f64().unwrap(), 10.32 * ((40.0 * 40.0 + 10.0 * 10.0) / 12.0 + middle * middle + 25.0));
+        }
+    }
+}
+
+/// #10998: `about` that finds nothing, or something with no axis, is refused with the reason and
+/// gives no value: never the one about a neighbour.
+#[test]
+fn inertia_about_something_gone_or_without_an_axis_gives_the_reason() {
+    let mut s = Session::default();
+    let block = inertia_block(&mut s);
+    let world = s.world_state().unwrap();
+    let named = |mut pick: solidcraft_doc::construct::GeoRef| {
+        pick.name_picks(&world);
+        serde_json::to_value(&pick).unwrap()
+    };
+    let edge = named(solidcraft_doc::construct::GeoRef::Edge { at: Vec3::new(20.0, 0.0, 0.0), name: None });
+    let vertex = named(solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None });
+    assert!(edge["name"].is_string() && vertex["edges"].is_array(), "{edge} {vertex}");
+    near(about_axis(&mut s, edge.clone()).0, 1720.0);
+    run(&mut s, "component.properties", json!({"component": "root", "about": {"point": vertex}}));
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [100, 0], "major": [110, 0], "minor_radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "body_name": "Oval"}));
+    // A small round takes the edge and its corners away: its own edges are 0.3 mm from there.
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 0.3}));
+    let refused = |s: &mut Session, about: Value, reason: &str| {
+        for (command, params) in [
+            ("component.properties", json!({"component": "root", "about": about})),
+            ("occurrence.properties", json!({"occurrence": block, "about": about})),
+        ] {
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains(reason), "{about}: {error}");
+        }
+    };
+    refused(&mut s, json!({"axis": {"edge": [20, 0, 0]}}), "`about`: no edge at [20, 0, 0]");
+    refused(&mut s, json!({"axis": edge}), "`about`: the edge picked is no longer there: pick it again");
+    refused(&mut s, json!({"point": {"vertex": [0, 0, 0]}}), "`about`: no vertex at [0, 0, 0]");
+    refused(&mut s, json!({"point": vertex}), "`about`: the vertex picked is no longer there: pick it again");
+    refused(&mut s, json!({"axis": {"edge": [100, 5, 10]}}), "`about`: the edge is neither straight nor circular");
+    refused(&mut s, json!({"axis": {"face": [20, 10, 10]}}), "`about`: the face is not a cylinder, cone or torus");
+    refused(&mut s, json!({"axis": {"face": [20, 10, 50]}}), "`about`: no face at [20, 10, 50]");
+    refused(&mut s, json!({"axis": {"edge": [20, 20, 0], "body": "Lid"}}), "`about`: no body `Lid`");
+    refused(&mut s, json!({"axis": "Hinge"}), "`about`: no axis `Hinge`");
+    refused(&mut s, json!({"point": "Middle"}), "`about`: no construction point `Middle`");
+    refused(&mut s, json!({"axis": {"dir": [0, 0, 0]}}), "axis needs a non-zero `dir`");
+    refused(&mut s, json!({"axis": 7}), "`about.axis` must be X, Y, Z, a construction axis");
+    refused(&mut s, json!({"point": {"edge": [20, 20, 0]}}), "`about.point` must be a vertex");
+    refused(&mut s, json!({"axis": "X", "point": [0, 0, 0]}), "`about` takes `axis` or `point`, not both");
+    refused(&mut s, json!({"frame": "CS1"}), "`about` must be a point [x, y, z] in mm, {\"axis\": …} or {\"point\": …}");
+    refused(&mut s, json!([0, 0]), "`about` must be a point [x, y, z] in mm");
 }

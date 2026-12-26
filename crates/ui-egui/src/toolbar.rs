@@ -4155,6 +4155,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 if cancel_unfinished(app) {
                     continue;
                 }
+                // Only the pick ends: the Properties window that asked for it is drawn later in
+                // the frame and closes on Escape too.
+                if crate::inertia_about_row::escape(app) {
+                    ran.push(index);
+                    consumed.push(index);
+                    continue;
+                }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::cancel(app);
                 } else if crate::thickness_job::cancel(app) {

@@ -139,6 +139,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Remove
         | Kind::ChatContext
         | Kind::PluginPick { .. }
+        | Kind::InertiaAbout
         | Kind::Construct { t: None, .. } => Vec::new(),
         // Each controller listed here supplies its fields through its family module.
         // Classify new dialog kinds explicitly so they cannot inherit an empty form.

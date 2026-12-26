@@ -13,8 +13,10 @@ use solidcraft_doc::Occurrence;
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
 use super::edit::FailingFeature;
-use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
-use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
+use super::types::{
+    AngleExpr, Direction3, IdOrName, LengthExpr, Move3, PatternAxis, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present,
+};
+use crate::cmd::{AboutForm, MirrorAs, about_form, mirror_as_form, mirror_symmetry_form};
 use crate::params;
 
 /// Edit a linked component's design in place. In the app window: open the design it links in a
@@ -963,11 +965,63 @@ pub struct ListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// `about`, a point in mm or `null`, with the handler's message for anything else.
-fn about<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Point3>, D::Error> {
-    match Value::deserialize(d)? {
-        Value::Null => Ok(None),
-        v => params::vec3(&v).map(|p| Some(Point3(p))).ok_or_else(|| D::Error::custom(whole("`about` must be a point [x, y, z] in mm"))),
+/// `about` as `cmd::component::inertia_about` reads it, with its message for anything else.
+fn about<'de, D: Deserializer<'de>>(d: D) -> Result<Option<About>, D::Error> {
+    About::deserialize(d).map(|about| Some(about).filter(|about| !about.0.is_null()))
+}
+
+/// What the properties commands take the moment of inertia about: a point, `{point: …}` or
+/// `{axis: …}`. Kept as given, for the handler: whether a pick finds an edge, face or vertex, or
+/// a name a construction axis or point, needs the design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct About(pub Value);
+
+impl<'de> Deserialize<'de> for About {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if let Some(AboutForm::Axis(axis)) = about_form(&v).map_err(|why| D::Error::custom(whole(why)))? {
+            PatternAxis::deserialize(axis).map_err(D::Error::custom)?;
+        }
+        Ok(About(v))
+    }
+}
+
+impl JsonSchema for About {
+    fn schema_name() -> Cow<'static, str> {
+        "InertiaAboutParam".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        let axis = generator.subschema_for::<PatternAxis>();
+        json_schema!({
+            "description": "A point in mm, {\"point\": …} or {\"axis\": …}. A picked vertex, edge or face is a point on it in world mm; `body` beside it, the body's name as the view shows it (\"Block (Block:2)\"), says which placement of a part is meant. `path`, the placement's occurrence ids from the top of the design, says it also after a placement was deleted, which can pass its bodies' names on to another.",
+            "anyOf": [
+                point,
+                {"type": "object", "properties": {"axis": axis}, "required": ["axis"], "additionalProperties": false},
+                {
+                    "type": "object",
+                    "properties": {
+                        "point": {
+                            "description": "A vertex ({\"vertex\": [x, y, z]}, or as saved), a construction point ({\"construct_point\": name}, its name, or as saved), a component origin's point, or a point in mm.",
+                            "anyOf": [
+                                point,
+                                {"type": "string"},
+                                picked_at("vertex", &point),
+                                picked_at("point", &point),
+                                {"type": "object", "properties": {"construct_point": {"type": "string"}}, "required": ["construct_point"], "not": {"required": ["type"]}},
+                                {
+                                    "type": "object",
+                                    "properties": {"type": {"enum": ["point", "origin", "vertex", "construct_point", "datum"]}},
+                                    "required": ["type"]
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["point"],
+                    "additionalProperties": false
+                }
+            ]
+        })
     }
 }
 
@@ -986,10 +1040,10 @@ pub struct PropertiesParams {
     #[serde(default, deserialize_with = "descendants_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub descendants: Option<bool>,
-    /// A point in mm, also given the total inertia about it (`total.inertia_about`).
+    /// A point or an axis to give the total moment of inertia about too (`total.inertia_about`).
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<Point3>")]
-    pub about: Option<Point3>,
+    #[schemars(with = "Option<About>")]
+    pub about: Option<About>,
 }
 
 /// A body's box, in world coordinates (mm).
@@ -1026,14 +1080,36 @@ pub struct BodyProperties {
     pub bbox: BoundingBox,
 }
 
-/// The inertia about the point `about` asked for.
+/// The line `about` named, in world coordinates.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct InertiaAbout {
-    /// The point, in mm.
+pub struct AboutAxis {
+    /// A point on it, in mm.
     #[schemars(with = "[f64; 3]")]
-    pub point: Vec3,
-    /// The total inertia tensor about it (g·mm²); null when it is not known.
-    pub inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    pub origin: Vec3,
+    /// A unit vector along it.
+    #[schemars(with = "[f64; 3]")]
+    pub direction: Vec3,
+}
+
+/// The inertia about the point or the axis `about` asked for.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum InertiaAbout {
+    Point {
+        /// The point, in mm.
+        #[schemars(with = "[f64; 3]")]
+        point: Vec3,
+        /// The total inertia tensor about it, in world axes (g·mm²); null when it is not known.
+        inertia_g_mm2: Option<[[f64; 3]; 3]>,
+    },
+    Axis {
+        axis: AboutAxis,
+        /// The total moment of inertia about it (g·mm²), the same whichever way it points; null
+        /// when it is not known.
+        moment_g_mm2: Option<f64>,
+        /// How far from it the whole mass would sit for the same moment: √(moment / mass), in mm.
+        radius_of_gyration_mm: Option<f64>,
+    },
 }
 
 /// The totals of a physical-properties measurement, over the closed bodies unless said.
@@ -1073,7 +1149,7 @@ pub struct TotalProperties {
     pub faces: usize,
     pub edges: usize,
     pub vertices: usize,
-    /// With `about`: the inertia about that point.
+    /// With `about`: the inertia about that point or axis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inertia_about: Option<InertiaAbout>,
 }
@@ -2406,10 +2482,10 @@ pub struct OccurrencePropertiesParams {
     #[serde(default, deserialize_with = "descendants_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub descendants: Option<bool>,
-    /// A point in mm, also given the total inertia about it (`total.inertia_about`).
+    /// A point or an axis to give the total moment of inertia about too (`total.inertia_about`).
     #[serde(default, deserialize_with = "about", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<Point3>")]
-    pub about: Option<Point3>,
+    #[schemars(with = "Option<About>")]
+    pub about: Option<About>,
     /// Other placements measured together with this one (at most 256), each as occurrence ids
     /// from the top of the design: `bodies` and `total` then cover them all, and `placements`
     /// has a row for each. A placement inside another of them is refused.

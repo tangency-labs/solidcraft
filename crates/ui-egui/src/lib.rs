@@ -184,6 +184,7 @@ mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
+mod inertia_about_row;
 pub mod inference;
 pub mod input_sources;
 mod insert_design_options;
