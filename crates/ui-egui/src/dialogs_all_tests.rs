@@ -6233,11 +6233,13 @@ fn every_selection_field_label_is_translated() {
 fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
-    /// with its purpose's constructor (`SelInput::axis`) instead of adding it here.
-    const EXCEPTIONS: [&str; 1] = ["construct.plane.axis_point: Axis"];
+    /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`) instead of adding it
+    /// here. Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
+    const EXCEPTIONS: [&str; 2] = ["construct.plane.axis_point: Axis", "solid.living_hinge: Anchor"];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
         Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Point => Some(selection::POINT_PICKS),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -6259,10 +6261,25 @@ fn fields_of_one_purpose_take_the_same_picks() {
     let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
     fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+    let mut angle = Dialog::for_command(&h.app, "construct.plane.at_angle").unwrap();
+    show_angle_pivot(&mut angle, true);
+    fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
+    let mut points: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == Purpose::Point).map(|(field, _)| field.as_str()).collect();
+    points.sort_unstable();
+    assert_eq!(
+        points,
+        [
+            "construct.plane.at_angle, axis direction only: Pivot",
+            "construct.plane.offset: Through point",
+            "solid.cell_grid: Anchor",
+            "solid.living_hinge: Anchor"
+        ],
+        "the fields for one point of the model"
+    );
 
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
-        None => input.label == "Axis" || kinds(Purpose::Axis) == Some(input.accept),
+        None => input.label == "Axis" || [Purpose::Axis, Purpose::Point].into_iter().any(|p| kinds(p) == Some(input.accept)),
     };
     let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
     assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");

@@ -1450,6 +1450,150 @@ fn a_point_picked_in_the_sphere_or_torus_dialog_becomes_its_centre() {
 }
 
 #[test]
+fn a_round_edge_clicked_in_the_box_sphere_torus_or_wedge_dialog_is_its_centre() {
+    // #39319: wherever a rim is clicked, the primitive goes to the centre of its circle, as in the
+    // other tools that take a point. Before, it went to one fixed point of the rim.
+    use cad_values::Vec3;
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = design("mm");
+    h.app.preferences.auto_operation = false;
+    // The top rim: 12 mm above the base, on the axis.
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 0], "radius": 8, "height": 12, "body_name": "Shaft"})).unwrap();
+    // A ball of radius 13 cut flat 5 mm above its centre: the rim there has a radius of 12
+    // (5² + 12² = 13²) and its centre straight above the ball's.
+    h.app.run("solid.sphere", json!({"center": [-30, 0, 13], "radius": 13, "body_name": "Ball", "operation": "new"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [-50, -20, 18], "length": 40, "width": 40, "height": 20, "operation": "cut"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.frames(40);
+    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+        for (centre, radius) in [(Vec3::new(40.0, 0.0, 12.0), 8.0), (Vec3::new(-30.0, 0.0, 18.0), 12.0)] {
+            // Two places on the side of the rim that faces the view.
+            for degrees in [-20.0_f64, -65.0] {
+                h.app.start(cmd);
+                h.frames(3);
+                let (sin, cos) = degrees.to_radians().det_sin_cos();
+                let on_rim = [centre.x + radius * cos, centre.y + radius * sin, centre.z];
+                h.step(&json!({"move": {"world": on_rim}})).unwrap();
+                let shown = crate::viewport::round_pick_feedback(&h.app).1;
+                assert!(shown.len() == 1 && shown[0].dist(centre) < 1e-6, "{cmd}: hovering the rim marks its centre: {shown:?}");
+                h.step(&json!({"click": {"world": on_rim}})).unwrap();
+                h.frames(2);
+                let want = [centre.x, centre.y, centre.z].map(|v| format!("{v} mm"));
+                assert_eq!(sent(&h)[key], json!(want), "{cmd}, clicked at {on_rim:?}");
+                h.app.dialog = None;
+                h.frames(1);
+            }
+        }
+    }
+    // Made there: a ball of 20 mm about the rim's centre.
+    h.app.start("solid.sphere");
+    h.frames(3);
+    h.step(&json!({"click": {"world": [40.0, -8.0, 12.0]}})).unwrap();
+    h.frames(2);
+    ok(&mut h);
+    let made = bounds(&mut h.app.session);
+    let (low, high) = made.last().unwrap();
+    // Round faces are measured on their facets: within a hundredth of a millimetre.
+    assert_within(*low, [30.0, -10.0, 2.0], 1e-2);
+    assert_within(*high, [50.0, 10.0, 22.0], 1e-2);
+}
+
+#[test]
+fn an_edge_selected_first_places_the_box_sphere_torus_and_wedge_as_a_click_on_it_does() {
+    // #40243: the edge filled the Point field, and the primitive stayed at the origin. The end of a
+    // rod along X has its centre at (40, 0, 20). A straight edge places it at its middle, as a click
+    // on the edge does: (70, 0, 6) on the block. The first pick is the one the field shows, also
+    // with a face picked after it.
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = design("mm");
+    h.app.preferences.auto_operation = false;
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 20], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Rod"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [60, 0, 0], "body_name": "Block", "operation": "new"})).unwrap();
+    h.frames(2);
+    let edge = |h: &Harness, on: [f64; 3]| crate::dialogs::edge_sel(&h.app.session, Vec3::from(on)).unwrap();
+    let (rim, straight) = (edge(&h, [40.0, 0.0, 30.0]), edge(&h, [70.0, 0.0, 6.0]));
+    let face = Sel::Face { body: "Block".into(), index: 0, point: Vec3::new(70.0, 5.0, 6.0) };
+    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+        for (picked, place) in [
+            (vec![rim.clone()], ["40 mm", "0 mm", "20 mm"]),
+            (vec![rim.clone(), face.clone()], ["40 mm", "0 mm", "20 mm"]),
+            (vec![straight.clone()], ["70 mm", "0 mm", "6 mm"]),
+        ] {
+            h.app.session.selection = picked;
+            h.app.start(cmd);
+            h.frames(3);
+            assert_shown(&h, &[("X", place[0].into()), ("Y", place[1].into()), ("Z", place[2].into())]);
+            assert_eq!(sent(&h)[key], json!(place), "{cmd}");
+            h.app.dialog = None;
+            h.frames(1);
+        }
+    }
+    // Made there: a ball of 20 mm about the end's centre.
+    h.app.session.selection = vec![rim];
+    h.app.start("solid.sphere");
+    h.frames(3);
+    ok(&mut h);
+    let made = bounds(&mut h.app.session);
+    let (low, high) = made.last().unwrap();
+    assert_within(*low, [30.0, -10.0, 10.0], 1e-2);
+    assert_within(*high, [50.0, 10.0, 30.0], 1e-2);
+}
+
+#[test]
+fn an_edited_box_sphere_torus_or_wedge_keeps_its_place_whatever_is_selected() {
+    // #40243: Edit Feature opened with an edge selected took the edge's place for the new body. A box
+    // saved by its centre then had both a corner and a centre, and an unchanged OK was refused. The
+    // saved place is the one shown, sent and kept, with nothing in the Point field, whichever of the
+    // rod's rim (its centre at (40, 0, 20)), end face, wall and the block's straight edge is selected.
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = design("mm");
+    h.app.preferences.auto_operation = false;
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 20], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Rod"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [60, 0, 0], "body_name": "Block", "operation": "new"})).unwrap();
+    h.frames(2);
+    let s = &h.app.session;
+    let edge = |on: [f64; 3]| crate::dialogs::edge_sel(s, Vec3::from(on)).unwrap();
+    let face = |on: [f64; 3]| crate::dialogs::face_sel(s, Vec3::from(on)).unwrap();
+    let corner = Sel::Vertex { body: "Block".into(), point: Vec3::new(60.0, 0.0, 6.0) };
+    let selections = [edge([40.0, 0.0, 30.0]), edge([70.0, 0.0, 6.0]), face([40.0, 2.0, 21.0]), face([20.0, 0.0, 30.0]), corner];
+    for (cmd, key, size) in [
+        ("solid.box", "center", json!({"length": 4, "width": 6, "height": 8})),
+        ("solid.box", "corner", json!({"length": 4, "width": 6, "height": 8})),
+        ("solid.sphere", "center", json!({"radius": 5})),
+        ("solid.torus", "center", json!({"major": 9, "minor": 2})),
+        ("solid.wedge", "corner", json!({"length": 4, "width": 6, "height": 8, "top_x_min": 0, "top_x_max": 4, "top_z_min": 0, "top_z_max": 0})),
+    ] {
+        let mut params = size;
+        params[key] = json!([5, 60, 7]);
+        params["operation"] = json!("new");
+        let id = h.app.run(cmd, params).unwrap()["feature"].as_u64().unwrap();
+        h.frames(2);
+        let placed = bounds(&mut h.app.session);
+        h.app.session.selection.clear();
+        h.app.edit_feature(id);
+        h.frames(3);
+        let unselected = sent(&h);
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
+        for selected in &selections {
+            let what = format!("{cmd} by its {key}, {selected:?} selected");
+            h.app.session.selection = vec![selected.clone()];
+            h.app.edit_feature(id);
+            h.frames(3);
+            assert_shown(&h, &[("X", "5".into()), ("Y", "60".into()), ("Z", "7".into())]);
+            assert_eq!(sent(&h), unselected, "{what}");
+            assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "{what}: the Point field shows a point the body is not at");
+            ok(&mut h);
+            assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+            assert_eq!(bounds(&mut h.app.session), placed, "{what}");
+        }
+        h.app.run("timeline.delete", json!({"feature": id})).unwrap();
+    }
+}
+
+#[test]
 fn a_sketch_point_places_the_box_sphere_and_torus() {
     // #9403: a point of a sketch, clicked in the window or selected before it opens, is where the
     // primitive goes, where the sketch puts it in the world (here 20 mm up, on an offset plane).

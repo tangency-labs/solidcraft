@@ -299,7 +299,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             tangent: bool = false => *tangent,
         } => if *tangent { json!({"angle": angle, "tangent": true}) } else { json!({"angle": angle}) };
         // A point picked as well puts the plane through it instead of at the distance.
-        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), ("Through point", selection::VERTICES | selection::POINTS | selection::SNAP_POINTS, false)],
+        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), (SelInput::point("Through point"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
             offset: String = "0 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"offset": offset});
@@ -1154,6 +1154,9 @@ pub struct Dialog {
     pub(crate) legacy_closed_sheet: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// The snap points picked for a field for one point, each with its reference as it was picked
+    /// ([`Dialog::keep_snap_ref`]).
+    snap_refs: Vec<(Sel, Value)>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1640,6 +1643,7 @@ impl Dialog {
             new_sketch: false,
             legacy_closed_sheet: false,
             drag_undo: Default::default(),
+            snap_refs: Vec::new(),
             loft_shape: Default::default(),
             path_plane_grip: None,
             path_plane_box: None,
@@ -2442,17 +2446,28 @@ impl Dialog {
         Self::take_component_bodies(app, &mut d);
         crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
-        // Sphere and Torus also go to a sketch point (#9403).
+        // Sphere and Torus also go to a sketch point (#9403). An edge places them as a click on it
+        // in the window does, a round one at its centre (#40243).
         if let Kind::Primitive { cmd, at, .. } = &mut d.kind {
-            let sketch_points = !crate::primitive_placement::inputs(cmd).is_empty();
-            *at = s.selection.iter().find_map(|sel| match sel {
-                Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
-                Sel::Vertex { point, .. } => Some((*point, None)),
-                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
-                    crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
+            let sketch_points = crate::primitive_placement::takes_point(cmd);
+            let point = d.inputs.first_mut().filter(|_| sketch_points).and_then(|input| input.items.first_mut());
+            if let Some(point @ Sel::Edge { .. }) = point {
+                if let Sel::Edge { body, index, .. } = &*point
+                    && let Some((centre, ..)) = edge_circle(s, body, *index)
+                {
+                    *point = Sel::Vertex { body: body.clone(), point: centre };
                 }
-                _ => None,
-            });
+                crate::primitive_placement::picked(s, cmd, at, &mut d.extra, Some(point));
+            } else {
+                *at = s.selection.iter().find_map(|sel| match sel {
+                    Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
+                    Sel::Vertex { point, .. } => Some((*point, None)),
+                    Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
+                        crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
+                    }
+                    _ => None,
+                });
+            }
             if *cmd == "solid.coil" && d.inputs.first().and_then(|input| input.items.first()).is_some_and(|sel| matches!(sel, Sel::Plane { .. })) {
                 *at = None;
             }
@@ -2921,6 +2936,29 @@ impl Dialog {
 
     pub fn active_input(&self) -> Option<&SelInput> {
         self.inputs.get(self.active)
+    }
+
+    /// Fix the reference of a snap point as a field for one point takes it: the point is known only
+    /// while it stays among the woken ones (`snap_wake::snapped`), and many more may wake before OK.
+    /// A point picked again has the reference of its last pick.
+    pub(crate) fn keep_snap_ref(&mut self, app: &SolveApp, sel: &Sel) {
+        self.snap_refs.retain(|(picked, _)| picked != sel);
+        if self.active_input().is_some_and(|i| i.purpose == selection::Purpose::Point)
+            && let Sel::Vertex { point, .. } = sel
+            && crate::snap_wake::snapped(app, *point).is_some()
+            && let Ok(reference) = construct_ref(app, sel)
+        {
+            self.snap_refs.push((sel.clone(), reference));
+        }
+    }
+
+    /// The reference of `sel`, picked in a field for one point: as it was picked
+    /// ([`Self::keep_snap_ref`]), else [`construct_ref`].
+    fn picked_ref(&self, app: &SolveApp, sel: &Sel) -> Result<Value, String> {
+        match self.snap_refs.iter().find(|(picked, _)| picked == sel) {
+            Some((_, reference)) => Ok(reference.clone()),
+            None => construct_ref(app, sel),
+        }
     }
 
     /// A pick in the active input takes the whole of what it stands for (a text's letters, a
@@ -3413,12 +3451,15 @@ impl Dialog {
     /// input keeps the edge (its centre is found again as the model changes), a face place
     /// (a hole's) is taken at the centre when it lies on the face under the cursor, and any other
     /// point input takes the centre as a point. Inputs that take edges themselves keep the edge
-    /// (Move's points find its centre, `dialogs_move::sel_point`).
+    /// (Move's points find its centre, `dialogs_move::sel_point`), but the Box's, Sphere's, Torus's
+    /// and Wedge's Point takes an edge only for a place on it, so a round one is its centre there
+    /// too (#39319).
     fn circle_centre_pick(&self, s: &Session, inp: &SelInput, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
         let Hit::Edge { body, index, mid, .. } = h else { return None };
         let a = inp.accept;
         let places = snaps_to_points(a);
-        if a & EDGES != 0 || (a & selection::VERTICES == 0 && !places) {
+        let keeps_edges = a & EDGES != 0 && !matches!(self.kind, Kind::Primitive { cmd, .. } if crate::primitive_placement::takes_point(cmd));
+        if keeps_edges || (a & selection::VERTICES == 0 && !places) {
             return None;
         }
         let (centre, ..) = edge_circle(s, body, *index)?;
@@ -6293,6 +6334,10 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
         return Some("base");
+    }
+    // So does its saved pivot, once another point is picked.
+    if matches!(d.kind, Kind::AnglePlane { .. }) && d.inputs.get(index).is_some_and(|i| i.label == "Pivot") {
+        return Some("pivot");
     }
     if let Kind::Construct {
         command:
@@ -12742,7 +12787,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     // Keep the saved reference until the point is cleared or replaced.
                     let through = match d.extra.get("through") {
                         Some(saved) => saved.clone(),
-                        None => construct_ref(app, point)?,
+                        None => d.picked_ref(app, point)?,
                     };
                     json!({"base": base, "through": through, "offset": null})
                 }
@@ -12959,7 +13004,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             if *direction_only && let Some(pivot) = angle_pivot(d) {
-                p["pivot"] = construct_ref(app, pivot)?;
+                // An edited plane's saved pivot, until another is picked.
+                p["pivot"] = match d.extra.get("pivot") {
+                    Some(saved) => saved.clone(),
+                    None => d.picked_ref(app, pivot)?,
+                };
             }
             ("construct.plane.at_angle", p)
         }
@@ -13823,6 +13872,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
             if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+                continue;
+            }
+            // An edited Plane at Angle's saved pivot goes with its pick (above), or not at all.
+            if matches!(d.kind, Kind::AnglePlane { .. }) && k == "pivot" {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -15182,6 +15235,11 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
 }
 
+/// Show Plane at Angle's Pivot row, or put it away with its pick.
+pub(crate) fn show_angle_pivot(d: &mut Dialog, on: bool) {
+    d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, "Pivot", || SelInput::point("Pivot").follows_control(), on);
+}
+
 /// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
 /// `drawn`: the way the edited plane keeps while it has that line (#38476), else the one the
 /// active component gives a followed axis, as the command reads it.
@@ -15684,6 +15742,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     }
     let st = crate::open_meshing::session_world(s);
     let start = |cmd: &str| Dialog::for_command(app, cmd);
+    // A primitive's saved place is the one edited: a selection placed the new body the form was
+    // made for (#40243), and has no say in where this one is.
+    let start_placed = |cmd: &str| {
+        start(cmd).map(|mut d| {
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
+            d.extra.clear();
+            d
+        })
+    };
     let mut d = match &f.kind {
         FeatureKind::Extrude { sketch, profiles, extent, operation, thin, .. } => {
             let mut d = start("solid.extrude")?;
@@ -16437,7 +16506,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Box { corner, length, width, height, operation, centred, .. } => {
-            let mut d = start("solid.box")?;
+            let mut d = start_placed("solid.box")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.box",
                 fields: vec![("length", stored_length(s, length)), ("width", stored_length(s, width)), ("height", stored_length(s, height))],
@@ -16450,7 +16519,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, .. } => {
-            let mut d = start("solid.wedge")?;
+            let mut d = start_placed("solid.wedge")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.wedge",
                 fields: vec![
@@ -16485,7 +16554,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Sphere { center, radius, operation } => {
-            let mut d = start("solid.sphere")?;
+            let mut d = start_placed("solid.sphere")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.sphere",
                 fields: vec![round_size(s, radius)],
@@ -16497,7 +16566,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Torus { center, major, minor, operation } => {
-            let mut d = start("solid.torus")?;
+            let mut d = start_placed("solid.torus")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.torus",
                 fields: vec![("major", stored_length(s, major)), ("minor", stored_length(s, minor))],
@@ -16531,12 +16600,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         } => {
             use solidcraft_engine::doc::construct::GeoRef;
 
-            let mut d = start("solid.coil")?;
             // An edit starts from the saved Coil, including when the new dialog uses preselection.
-            for input in &mut d.inputs {
-                input.items.clear();
-            }
-            d.extra.clear();
+            let mut d = start_placed("solid.coil")?;
             d.profile_selection_changed = false;
             d.kind = Kind::Primitive {
                 cmd: "solid.coil",
@@ -17369,10 +17434,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             if *direction_only {
-                const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-                set_object_accepting(&mut d.inputs, &mut d.active, "Pivot", PIVOT, true);
+                show_angle_pivot(&mut d, true);
                 if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == "Pivot") {
                     inp.items = pivot.as_deref().and_then(|g| point_sel(s, g)).into_iter().collect();
+                    // The pick only shows where the pivot was: a middle or a centre sent as that
+                    // place would become the nearest vertex. The saved reference is sent until
+                    // another point is picked, in the component's own frame, as the base is.
+                    if !inp.items.is_empty() {
+                        d.extra.insert("pivot".into(), serde_json::to_value(pivot).ok()?);
+                    }
                 }
             }
             d

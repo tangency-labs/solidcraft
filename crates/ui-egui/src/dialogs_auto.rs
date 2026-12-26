@@ -299,7 +299,7 @@ fn takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
         Sel::Face { body, index, .. } => inp.accept & FACES != 0 || planar_face(s, body, *index).is_some(),
         _ => true,
     };
-    (inp.multi || inp.items.is_empty()) && fits(inp.accept, sel) && planar_ok && (!inp.is_axis() || takes_as_axis(s, sel))
+    (inp.multi || inp.items.is_empty()) && fits(inp.accept, sel) && !inp.rejects(sel) && planar_ok && (!inp.is_axis() || takes_as_axis(s, sel))
 }
 
 /// Put every one of `picks` in an input of `d` that takes it, the first way `good` accepts.
@@ -326,6 +326,9 @@ fn place(s: &Session, d: &mut Dialog, picks: &[Sel], good: &dyn Fn(&Dialog) -> b
 /// picks its inputs take; `None` where they cannot take them the way `good` accepts.
 fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Dialog>, good: &dyn Fn(&Dialog) -> bool) -> Option<Dialog> {
     let mut d = Dialog::for_command(app, spec.id)?;
+    if let Some(w) = was {
+        d.snap_refs = w.snap_refs.clone();
+    }
     if let Some(w) = was
         && let Some(a) = &w.auto
     {
@@ -391,6 +394,7 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
         Dialog::new(Kind::ConstructAuto { command: tool }, vec![refs])
     });
     if let Some(w) = was {
+        d.snap_refs = w.snap_refs.clone();
         d.collapsed = w.collapsed;
         d.preselection = w.preselection.clone();
         d.preview_enabled = w.preview_enabled;
