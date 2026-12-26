@@ -1542,6 +1542,10 @@ pub struct SectionBlendRecord {
     pub crown: [f64; 2],
     /// The motions, in order.
     pub motions: Vec<MotionRecord>,
+    /// Whether the cross-sections close smoothly on themselves, the net running over that seam
+    /// (`closed_section_blend`). Left out when they do not, as records made before it read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     /// The net.
     pub net: NurbsSurfaceRecord,
 }

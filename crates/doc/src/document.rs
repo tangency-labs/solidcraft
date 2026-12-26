@@ -4445,7 +4445,7 @@ pub enum FeatureKind {
         /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
         /// after any redefine: the loft then runs through the sections' own curves, exactly, as
         /// one with guide rails always did. Closed sections, which the blend never built, are
-        /// lofted exactly whatever it says (#32025).
+        /// lofted exactly whatever it says (#32025). A loft with a body's edges is always sampled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
         /// The loft runs through every section but keeps only its part between these two

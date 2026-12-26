@@ -731,6 +731,18 @@ pub enum SpaceLoftSection {
     Space(crate::PointPath),
 }
 
+/// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
+/// kernel's body.
+#[derive(Debug)]
+pub enum ClosedLoftSection<'a, B> {
+    /// A closed chain of `body`'s edges, each picked by a point on it.
+    Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
+    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
+    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
+    /// path in space says so itself: a polyline is one drawn curve.
+    Curves { section: &'a SpaceLoftSection, chords: &'a [bool] },
+}
+
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
 /// the piece of its path (one drawn curve) and the fraction (0 to 1) of that piece in the path's
 /// direction, each span of the piece an equal share.

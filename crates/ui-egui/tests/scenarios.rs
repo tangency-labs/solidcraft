@@ -407,6 +407,30 @@ fn approved_plugin_sketch_finish_restores_saved_camera_only_after_success() {
     }
 }
 
+/// A loft that builds but has no canvas handles says so in its dialog, and why. The reason is the
+/// engine's own, asked for here, so its wording may change. Here one section is a body's edge.
+#[test]
+fn a_surface_loft_without_handles_shows_the_engine_s_reason() {
+    use serde_json::json;
+
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 40, "height": 10, "body_name": "Can"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Wide"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 60})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"start": "surface.loft"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [60, 0, 30]}})).unwrap();
+    h.step(&json!({"click": {"world": [0, -40, 10]}})).unwrap();
+    h.frames(10);
+    h.step(&json!({"expect": {"dialog": "Edge {"}})).unwrap();
+    let sections = json!([{"sketch": "Wide", "profiles": [0]}, {"body": "Can", "edges": [[0, -40, 10]]}]);
+    let why = h.app.session.loft_handles("surface.loft", &json!({"sections": sections})).expect_err("no handles on a body's edge");
+    h.step(&json!({"expect": {"shown": format!("No connector dots or end arrows: {why}")}})).unwrap();
+}
+
 /// Every way to pick and move the T-spline Surface editor's cage, checked on the points of the
 /// design: click, Shift, Ctrl, a line, a square, a box, an empty click, and one undo step a drag.
 #[test]

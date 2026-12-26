@@ -1141,9 +1141,10 @@ pub struct SurfaceLoftParams {
     /// through points sampled along each section, which rounds their corners, as surface lofts
     /// saved before #32055 build them. Default: false, the loft runs through the sections' own
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
-    /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
-    /// are always lofted exactly, whatever this says (the blend never built them), and so is a loft
-    /// with `connectors`.
+    /// pieces, or a strip with no area) it is blended, with a warning saying why. Where every
+    /// section is a sketch's, closed ones are always lofted exactly, whatever this says, and so is
+    /// a loft with `connectors`. A loft with a body's edges is always blended through sampled
+    /// points, open or closed, and may round its sections' corners.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:

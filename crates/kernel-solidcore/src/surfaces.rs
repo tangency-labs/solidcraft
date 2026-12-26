@@ -2009,6 +2009,12 @@ fn kept_a_surface(body: Body) -> Result<Body> {
     Ok(out)
 }
 
+/// How far apart two edges may lie for a stitch asked for no tolerance to sew them, of bodies the
+/// largest of which is `size` across.
+pub(crate) fn stitch_reach(size: f64) -> f64 {
+    size * 1e-6 + 1e-6
+}
+
 /// The faces of `bodies` as one record to sew, and the tolerance to sew it at (`tol`, or the
 /// bodies' working tolerance when not positive).
 fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, f64)> {
@@ -2017,7 +2023,7 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
         b.require_brep("stitch")?;
     }
     let size = bodies.iter().map(|b| b.size()).fold(0.0, f64::max);
-    let tol = if tol.is_finite() && tol > 0.0 { tol } else { size * 1e-6 + 1e-6 };
+    let tol = if tol.is_finite() && tol > 0.0 { tol } else { stitch_reach(size) };
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
@@ -4008,6 +4014,24 @@ pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
     }
 }
 
+/// Whether a section's ends meet as its curves meet each other: a 3D path's within
+/// [`solidcraft_kernel_api::PATH_JOIN`], where the path goes further from its start than that; a
+/// planar one's as [`space_loft_section_closed`] says. Wider than that for a path: for a loft
+/// whose other sections say it is one of closed sections, so that a loft of open sections stays
+/// one.
+#[must_use]
+pub fn space_loft_section_meets(sec: &SpaceLoftSection) -> bool {
+    let SpaceLoftSection::Space(path) = sec else { return space_loft_section_closed(sec) };
+    if space_loft_section_closed(sec) {
+        return true;
+    }
+    let Ok(segs) = crate::point_path::path_segs_by_piece(path) else { return false };
+    let (Some((first, _)), Some((last, _))) = (segs.first(), segs.last()) else { return false };
+    let start = first.start();
+    let near = |p: Vec3| p.dist(start) <= solidcraft_kernel_api::PATH_JOIN;
+    near(last.end()) && segs.iter().any(|(s, _)| s.along(0.5).is_some_and(|(p, _)| !near(p)))
+}
+
 /// How far (mm) a control point of a 3D sketch loop may lie off its plane for the loop to be
 /// flat: the tolerance a sketch's planar 3D loops are found to (`profiles_3d`).
 const FLAT_LOOP: f64 = 1e-5;
@@ -4661,11 +4685,11 @@ fn loft_runs(
 }
 
 /// The most pieces one section of [`lofted_sheet_space`] takes.
-const MAX_SPACE_SECTION_PIECES: usize = 4096;
+pub(crate) const MAX_SPACE_SECTION_PIECES: usize = 4096;
 
 /// The size refusal of a section of `n` pieces, past [`MAX_SPACE_SECTION_PIECES`]: a size the
 /// exact loft does not take, which a caller may build another way.
-fn too_many_pieces(n: usize) -> KernelError {
+pub(crate) fn too_many_pieces(n: usize) -> KernelError {
     KernelError::TooLarge(format!("a loft section takes at most {MAX_SPACE_SECTION_PIECES} pieces, this one has {n}"))
 }
 
@@ -4794,7 +4818,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 /// whether it goes on the drawn curve of the span before it: a planar section's segments carried
 /// onto its plane (joined where `joins` says), a 3D section's spans joined within each drawn 3D
 /// sketch curve of its path.
-fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
+pub(crate) fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
     match sec {
         SpaceLoftSection::Planar { plane, segs } => {
             checked_planar_space_section(plane, segs)?;
@@ -4834,6 +4858,24 @@ fn close_gaps(spans: &mut [crate::PathSeg]) {
         } else if let Some(moved) = before.reversed().starting_at(start, most) {
             *before = moved.reversed();
         }
+    }
+}
+
+/// [`close_gaps`] of a run that closes: its last span and its first meet as any two do.
+pub(crate) fn close_round(spans: &mut [crate::PathSeg]) {
+    let most = solidcraft_kernel_api::PATH_JOIN;
+    let (Some(first), Some(last)) = (spans.first().copied(), spans.last().copied()) else { return };
+    if last.end().dist(first.start()) <= SPAN_GAP {
+        return;
+    }
+    if let Some(moved) = first.starting_at(last.end(), most) {
+        if let Some(first) = spans.first_mut() {
+            *first = moved;
+        }
+    } else if let Some(moved) = last.reversed().starting_at(first.start(), most)
+        && let Some(last) = spans.last_mut()
+    {
+        *last = moved.reversed();
     }
 }
 

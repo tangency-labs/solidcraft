@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; a planar sketch's open curves are taken only where `curves` lists them, its closed profile by default; all open or all closed (closed ones with a 3D sketch curve: both ends g0, no rails); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); omit_construction?: bool (default true: a construction curve is not part of a section, alone or with other curves, and a section of only those says why nothing was built; false: construction curves are lofted, as surface lofts saved before this keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; closed sections are always exact, and so is a loft with connectors, which is never blended); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points or follow a centerline). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
+        .params(concat!("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; a planar sketch's open curves are taken only where `curves` lists them, its closed profile by default; all open or all closed (closed ones with a 3D sketch curve: no rails, and both ends g0 unless a section is a body's edges); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); centerline?: {sketch, curves: [ids in order]} (as solid.loft; closed sections of planar sketches, both ends g0, not with rails, connectors or leave); connectors? (as solid.loft; sketch sections, both ends g0: planar ones, and open ones drawn in 3D sketches, those without rails; closed sections with a 3D sketch curve take none yet; on open sections each connector also splits the sections into strips that pair), leave? (as solid.loft; planar sketch sections only, both ends g0); faced?: bool (default true: through sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); omit_construction?: bool (default true: a construction curve is not part of a section, alone or with other curves, and a section of only those says why nothing was built; false: construction curves are lofted, as surface lofts saved before this keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); sampled_sections?: bool (default false: sections drawn in a 3D sketch, both ends g0, are lofted through their own curves exactly, with or without rails, an open loft without rails that the exact loft cannot build (past its size limits, a strip of no area, any other refusal) blended with a warning saying why; true, open sections without rails: blended through points sampled along each section, which rounds their corners, as surface lofts saved before it keep; where every section is a sketch's, closed sections are always exact, and so is a loft with connectors, which is never blended; a loft with a body's edges, open or closed, is always blended through points sampled along each section, whatever this says, and may round their corners); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep); keep_between?: [first, last] (two section indices counted from 0 in `sections` order, first before last: the loft still runs through every section, shaped by all of them, but keeps only its part between those two, each wall cut back exactly to where they lie on it; not where the sections are blended through sampled points or follow a centerline). A surface body: ruled between two sections, smooth through three or more; no caps", feature_common_doc!())),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -15546,6 +15546,740 @@ mod tests {
         let bb = bbox(&s, "Through");
         assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "{bb:?}");
         assert!(bb.min.z <= 1e-6 && bb.max.z >= 20.0 - 1e-6 && bb.min.y <= 1e-6 && bb.max.y >= 1.0 - 1e-6, "{bb:?}");
+    }
+
+    /// Surface Loft between a closed section and a round body edge. Most cases are a flat ring of
+    /// outer radius 40 and a section wide enough to stay outside that radius.
+    #[cfg(feature = "solidcore")]
+    mod closed_edge_lofts {
+        use super::*;
+        use cad_values::Vec3;
+
+        /// The ring's outer radius.
+        const RIM: f64 = 40.0;
+
+        /// Where a case stands. Its numbers are drawn on the plane of `x` and `y` through `o`,
+        /// `k` times as large.
+        #[derive(Clone, Copy)]
+        struct Place {
+            o: Vec3,
+            x: Vec3,
+            y: Vec3,
+            k: f64,
+        }
+
+        const HOME: Place = Place { o: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0), k: 1.0 };
+
+        impl Place {
+            fn world(&self, p: [f64; 3]) -> Vec3 {
+                self.o + (self.x * p[0] + self.y * p[1] + self.x.cross(self.y) * p[2]) * self.k
+            }
+            fn local(&self, p: Vec3) -> [f64; 3] {
+                let d = (p - self.o) * (1.0 / self.k);
+                [d.dot(self.x), d.dot(self.y), d.dot(self.x.cross(self.y))]
+            }
+            fn json(&self, p: [f64; 3]) -> Value {
+                let p = self.world(p);
+                json!([p.x, p.y, p.z])
+            }
+            /// The sketch plane `up` above the ring.
+            fn plane(&self, up: f64) -> Value {
+                json!({"origin": self.json([0.0, 0.0, up]), "x_dir": [self.x.x, self.x.y, self.x.z], "y_dir": [self.y.x, self.y.y, self.y.z]})
+            }
+        }
+
+        /// How far a sheet may lie from its exact sections, in the case's own numbers, so the same
+        /// at every size. The sections are read exactly. Sampled at 41 stations, 10 apart on these
+        /// curves, a cubic through them strays 0.006 at most. That comes from a separate model of
+        /// these splines, not a build.
+        const SAMPLING: f64 = 0.015;
+
+        /// A design with the flat ring `Ring`, and its outer edge as a loft section.
+        fn ring(at: Place) -> (Session, Value) {
+            let mut s = Session::default();
+            let edge = add_ring(&mut s, at, "Ring");
+            (s, edge)
+        }
+
+        fn add_ring(s: &mut Session, at: Place, name: &str) -> Value {
+            let sketch = format!("{name} sketch");
+            run(s, "sketch.create", json!({"plane": at.plane(0.0), "name": sketch}));
+            for r in [25.0, RIM] {
+                run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r * at.k}));
+            }
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": sketch, "profiles": [{"point": [32.0 * at.k, 0]}], "body_name": name}));
+            json!({"body": name, "edges": [at.json([0.0, -RIM, 0.0])]})
+        }
+
+        /// A circle on the plane of `at`, as a loft section, and points on it.
+        fn circle(s: &mut Session, at: Place, radius: f64) -> (Value, Vec<[f64; 3]>) {
+            run(s, "sketch.create", json!({"plane": at.plane(0.0), "name": "Drawn"}));
+            let made = run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+            run(s, "sketch.finish", json!({}));
+            (json!({"sketch": "Drawn", "curves": made["created"]["curves"]}), round(at, radius))
+        }
+
+        /// Points every 30 degrees of the circle of `radius` about the middle of `at`.
+        fn round(at: Place, radius: f64) -> Vec<[f64; 3]> {
+            let on = |i: i32| {
+                let a = f64::from(i * 30).to_radians();
+                HOME.local(at.world([radius * a.det_cos(), radius * a.det_sin(), 0.0]))
+            };
+            (0..12).map(on).collect()
+        }
+
+        /// Four 3D control-point splines end to end, as a loft section, and points on it. They run
+        /// clockwise from +y, against the ring's edge, near a circle of 60 about (`aside`, 0).
+        /// `heights` are at +x, +y, -x and -y, and the chain is level there. The last spline ends
+        /// `gap` above where the first starts.
+        fn chain(s: &mut Session, aside: f64, heights: [f64; 4], gap: f64) -> (Value, Vec<[f64; 3]>) {
+            let radial = [[60.0, 0.0], [0.0, 60.0], [-60.0, 0.0], [0.0, -60.0]];
+            let mut quarters = [(1, 0), (0, 3), (3, 2), (2, 1)].map(|(a, b)| {
+                // A quarter leaves its corner square to the radius by 0.55 of it.
+                let at = |i: usize, j: usize, out: f64| [aside + radial[i][0] + out * radial[j][0], radial[i][1] + out * radial[j][1], heights[i]];
+                [at(a, b, 0.0), at(a, b, 0.55), at(b, a, 0.55), at(b, a, 0.0)]
+            });
+            quarters[3][3][2] += gap;
+            // A cubic's middle is (a + 3b + 3c + d) / 8. A quarter's lies 59.9 from its own middle.
+            let middles = quarters.map(|[a, b, c, d]| [0, 1, 2].map(|i| (a[i] + 3.0 * b[i] + 3.0 * c[i] + d[i]) / 8.0));
+            run(s, "sketch.create3d", json!({"name": "Bent"}));
+            let curves: Vec<Value> =
+                quarters.iter().map(|q| run(s, "sketch.spline3d.control_point", json!({"points": q}))["curves"][0].clone()).collect();
+            run(s, "sketch.finish", json!({}));
+            (json!({"sketch": "Bent", "curves": curves}), [quarters.map(|q| q[0]), middles].concat())
+        }
+
+        /// A fit-point spline drawn 20 above the ring, as a loft section.
+        fn spline(s: &mut Session, at: Place, points: &[[f64; 2]], closed: bool) -> Value {
+            let points: Vec<[f64; 2]> = points.iter().map(|p| p.map(|c| c * at.k)).collect();
+            run(s, "sketch.create", json!({"plane": at.plane(20.0), "name": "Drawn"}));
+            let made = run(s, "sketch.spline.fit_point", json!({"points": points, "periodic": closed}));
+            run(s, "sketch.finish", json!({}));
+            json!({"sketch": "Drawn", "curves": made["created"]["curves"]})
+        }
+
+        /// Points of the loft `L` over each face's whole parameter box, in the case's numbers.
+        fn points(s: &Session, at: Place, each_way: usize) -> Vec<[f64; 3]> {
+            let st = s.world_state().unwrap();
+            let body = &st.body("L").unwrap().body;
+            let q = solidcraft_kernel::query::Query::of(body);
+            let step = |[a, b]: [f64; 2], i: usize| a + (b - a) * i as f64 / each_way as f64;
+            let mut out = Vec::new();
+            for (f, face) in body.record().faces.iter().enumerate() {
+                let [u, v] = face.domain;
+                for i in 0..=each_way {
+                    out.extend((0..=each_way).map(|j| at.local(q.face_point(f, [step(u, i), step(v, j)]).unwrap())));
+                }
+            }
+            out
+        }
+
+        /// The furthest any of `points` lies from the loft `L`, in the case's numbers.
+        fn furthest(s: &Session, at: Place, points: &[[f64; 3]]) -> f64 {
+            let st = s.world_state().unwrap();
+            let body = &st.body("L").unwrap().body;
+            let faces: Vec<usize> = (0..body.face_count()).collect();
+            let off = |p: &[f64; 3]| {
+                let hit = solidcraft_kernel::point_closest(at.world(*p), body, solidcraft_kernel::Members::Faces(&faces)).unwrap().unwrap();
+                assert!(hit.exact, "{p:?} is measured on the exact faces");
+                hit.distance / at.k
+            };
+            points.iter().map(off).fold(0.0, f64::max)
+        }
+
+        /// What any right loft `L` does here. It holds the ring's edge and the points `drawn` of
+        /// its other section. It never comes inside the ring's edge. With `tangent` it lies in the
+        /// ring's plane all round that edge.
+        fn check(s: &Session, at: Place, drawn: &[[f64; 3]], tangent: bool, what: &str) {
+            let off = furthest(s, at, drawn);
+            assert!(off < SAMPLING, "{what}: the drawn section is {off} off the sheet");
+            // Both sections stay outside radius 40, and an end above g0 starts out of the ring, so
+            // every run from one to the other moves outward. A cubic through 41 stations of a
+            // circle of radius 40 strays 0.0007 from it, so 0.01 leaves room for that only.
+            let least = points(s, at, 96).iter().map(|p| p[0].det_hypot(p[1])).fold(f64::INFINITY, f64::min);
+            assert!(least > RIM - 0.01, "{what}: the sheet comes in to radius {least}");
+            let st = s.world_state().unwrap();
+            let q = solidcraft_kernel::query::Query::of(&st.body("L").unwrap().body);
+            let up = at.x.cross(at.y);
+            let mut sides = [0, 0];
+            // Every 5 degrees, the edge's own seam at 0 included.
+            for i in 0..72 {
+                let a = f64::from(i * 5).to_radians();
+                let p = at.world([RIM * a.det_cos(), RIM * a.det_sin(), 0.0]);
+                let (_, f) = *q.faces_at(p, 0.01 * at.k).first().unwrap_or_else(|| panic!("{what}: the edge is off the sheet at {} deg", i * 5));
+                if tangent {
+                    let n = q.face_uv(f, p, 0.01 * at.k).and_then(|uv| q.face_normal(f, uv)).unwrap().dot(up);
+                    // Tangent to the plane is a normal square to it. The 0.0007 above moves the
+                    // point read on the sheet, whose bend by the edge is under 1 per unit of
+                    // length: 0.04 degrees. The bound is 0.1 degrees.
+                    assert!(n.abs() > 0.1f64.to_radians().det_cos(), "{what}: at {} deg the normal leans, {n}", i * 5);
+                    sides[usize::from(n > 0.0)] += 1;
+                }
+            }
+            // A sheet that left inward on part of the edge would fold there and turn its normal.
+            assert!(sides.contains(&0), "{what}: the sheet leaves on both sides of the edge, {sides:?}");
+            smooth_seam(s, at, what);
+        }
+
+        /// Where the loft `L` closes on itself, from one section to the other, its normals on the
+        /// two sides agree. The sections are smooth there, so a crease would be the loft's own.
+        fn smooth_seam(s: &Session, at: Place, what: &str) {
+            let st = s.world_state().unwrap();
+            let body = &st.body("L").unwrap().body;
+            let q = solidcraft_kernel::query::Query::of(body);
+            // The four sides of every face's parameter box, as points and normals.
+            let mut sides: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
+            for (f, face) in body.record().faces.iter().enumerate() {
+                let [[u0, u1], [v0, v1]] = face.domain;
+                for [a, b] in [[[u0, v0], [u0, v1]], [[u1, v0], [u1, v1]], [[u0, v0], [u1, v0]], [[u0, v1], [u1, v1]]] {
+                    let on = |i: i32| [0, 1].map(|k: usize| a[k] + (b[k] - a[k]) * f64::from(i) / 32.0);
+                    sides.push((0..=32).map(|i| (q.face_point(f, on(i)).unwrap(), q.face_normal(f, on(i)).unwrap())).collect());
+                }
+            }
+            let mut seams = 0;
+            for (i, one) in sides.iter().enumerate() {
+                for other in &sides[i + 1..] {
+                    let back: Vec<_> = other.iter().rev().copied().collect();
+                    for other in [other, &back] {
+                        if one.iter().zip(other).any(|(a, b)| (a.0 - b.0).len() > 1e-6 * at.k) {
+                            continue;
+                        }
+                        seams += 1;
+                        // Unit normals differ by the angle between them. A separate model of these
+                        // sections gives a closed cubic no crease, and an open one through the
+                        // same stations 0.02 to 0.4 degrees. The bound is 0.01.
+                        let turn = one.iter().zip(other).map(|(a, b)| (a.1 - b.1).len()).fold(0.0, f64::max).to_degrees();
+                        assert!(turn < 0.01, "{what}: the normal turns {turn} deg across the seam");
+                    }
+                }
+            }
+            assert!(seams > 0, "{what}: the sheet does not close on itself");
+        }
+
+        /// Stitch joins the ring and the loft `L` along the whole round edge, and they meet there
+        /// with at least the continuity `g`.
+        fn sews(mut s: Session, g: &str) {
+            run(&mut s, "surface.stitch", json!({"bodies": ["Ring", "L"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            let body = &st.body("Ring").unwrap().body;
+            assert_eq!(body.shell_count(), 1, "{g}: one sheet");
+            let q = solidcraft_kernel::query::Query::of(body);
+            for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                let [t0, t1] = q.edge_interval(e).unwrap();
+                let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                // The ring's hole is 15 inside its edge, and the other section 20 above it.
+                assert!((p.x.det_hypot(p.y) - RIM).abs() > 1.0 || p.z.abs() > 1.0, "{g}: the round edge is open at {p:?}");
+            }
+            let v = run(&mut s, "inspect.continuity", json!({"body": "Ring", "edges": [[0, -RIM, 0]], "samples": 65}));
+            let e = &v["bodies"][0]["edges"][0];
+            let rank = |g: &str| ["g0", "g1", "g2", "g3", "g4"].iter().position(|x| *x == g);
+            assert!(rank(e["order"].as_str().unwrap_or_default()) >= rank(g), "{g}: {e}");
+        }
+
+        /// Whether the loft `L`, as 1250 flat triangles a face, passes through itself.
+        fn crosses_itself(s: &Session) -> bool {
+            const N: usize = 25;
+            let grid = points(s, HOME, N);
+            let mut flat: Vec<[Vec3; 3]> = Vec::new();
+            for face in grid.chunks((N + 1) * (N + 1)) {
+                let p = |i: usize, j: usize| HOME.world(face[i * (N + 1) + j]);
+                for i in 0..N {
+                    for j in 0..N {
+                        flat.push([p(i, j), p(i + 1, j), p(i, j + 1)]);
+                        flat.push([p(i + 1, j + 1), p(i + 1, j), p(i, j + 1)]);
+                    }
+                }
+            }
+            // Whether the side a to b passes through the triangle t, its border included.
+            let pierces = |a: Vec3, b: Vec3, t: &[Vec3; 3]| {
+                let n = (t[1] - t[0]).cross(t[2] - t[0]);
+                let (da, db) = ((a - t[0]).dot(n), (b - t[0]).dot(n));
+                if da * db > 0.0 || da == db {
+                    return false;
+                }
+                let p = a + (b - a) * (da / (da - db));
+                (0..3).all(|i| (t[(i + 1) % 3] - t[i]).cross(p - t[i]).dot(n) >= -1e-9 * n.dot(n))
+            };
+            let through = |a: &[Vec3; 3], b: &[Vec3; 3]| (0..3).any(|i| pierces(a[i], a[(i + 1) % 3], b));
+            // Triangles with a corner in common touch there, across the seam too.
+            let touch = |a: &[Vec3; 3], b: &[Vec3; 3]| a.iter().any(|p| b.iter().any(|q| (*p - *q).len() < 1e-6));
+            flat.iter().enumerate().any(|(i, a)| flat[i + 1..].iter().any(|b| (through(a, b) || through(b, a)) && !touch(a, b)))
+        }
+
+        fn loft(s: &mut Session, sections: [&Value; 2], ends: [&str; 2]) -> crate::Result<Value> {
+            s.execute("surface.loft", &json!({"sections": sections, "continuity": ends, "body_name": "L"}))
+        }
+
+        /// A closed spline lofted to a round edge gives one surface whichever way round it is
+        /// drawn and wherever it starts. A periodic fit through the same points in the same cyclic
+        /// order, either way round, is the same curve, so the sections are the same each time.
+        #[test]
+        fn a_closed_spline_lofts_to_a_round_edge_the_same_however_it_is_drawn() {
+            let p = [[0.0, 60.0], [65.0, 5.0], [5.0, -70.0], [-60.0, -5.0]];
+            let drawn = p.map(|[x, y]| [x, y, 20.0]);
+            for g in ["g0", "g1"] {
+                let mut first: Option<Session> = None;
+                for (what, order) in [("clockwise", [0, 1, 2, 3]), ("from the far side", [2, 3, 0, 1]), ("anticlockwise", [1, 0, 3, 2])] {
+                    let what = format!("{g}, {what}");
+                    let (mut s, edge) = ring(HOME);
+                    let section = spline(&mut s, HOME, &order.map(|i| p[i]), true);
+                    loft(&mut s, [&section, &edge], ["g0", g]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    check(&s, HOME, &drawn, g == "g1", &what);
+                    let Some(first) = &first else {
+                        first = Some(s);
+                        continue;
+                    };
+                    // Each sheet lies within one sampling of the exact one, so two lie within two.
+                    let apart = furthest(first, HOME, &points(&s, HOME, 24));
+                    assert!(apart < 2.0 * SAMPLING, "{what}: {apart} from the first sheet");
+                }
+            }
+        }
+
+        /// A g1 end on a round edge leaves out of the face at every point of the edge. The spline's
+        /// middle is 10 beside the ring's, where one direction for the whole edge points inward on
+        /// one side. A copy of any size, moved and turned, is the same shape.
+        #[test]
+        fn a_tangent_end_leaves_a_round_edge_outward_all_round_at_any_size_and_place() {
+            let p = [[70.0, 10.0], [20.0, 65.0], [-50.0, 5.0], [10.0, -55.0]];
+            let drawn = p.map(|[x, y]| [x, y, 20.0]);
+            let turned = |k: f64| Place { o: Vec3::new(300.0, -200.0, 50.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0), k };
+            let mut first: Option<Session> = None;
+            for at in [HOME, turned(10.0), turned(0.1)] {
+                let what = format!("size {}", at.k);
+                let (mut s, edge) = ring(at);
+                let section = spline(&mut s, at, &p, true);
+                loft(&mut s, [&edge, &section], ["g1", "g0"]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                check(&s, at, &drawn, true, &what);
+                let Some(first) = &first else {
+                    first = Some(s);
+                    continue;
+                };
+                let apart = furthest(first, HOME, &points(&s, at, 24));
+                assert!(apart < 2.0 * SAMPLING, "{what}: {apart} from the same shape at size 1");
+            }
+        }
+
+        /// Four 3D control-point splines end to end, round the ring and not flat, loft to its outer
+        /// edge. They are 20 above the ring on x and 32 above it on y. The chain neither starts nor
+        /// runs as the edge does. The sheet then sews to the ring with the continuity asked. Curves
+        /// of a 3D sketch meet where they come within 0.001, and the joint that closes the chain is
+        /// such a joint too.
+        #[test]
+        fn a_closed_3d_chain_that_is_not_flat_lofts_to_a_round_edge() {
+            for (g, gap) in [("g0", 0.0), ("g1", 5e-4), ("g2", 0.0)] {
+                let (mut s, edge) = ring(HOME);
+                let (section, drawn) = chain(&mut s, 0.0, [20.0, 32.0, 20.0, 32.0], gap);
+                loft(&mut s, [&section, &edge], ["g0", g]).unwrap_or_else(|e| panic!("{g}: {e}"));
+                check(&s, HOME, &drawn, g != "g0", g);
+                sews(s, g);
+            }
+        }
+
+        /// A circle of 65 about (10, 0, 0.3), tilted 5 degrees, passes through the ring's plane but
+        /// stays round the ring. Seen from above it comes no nearer the middle than 54, so a sheet
+        /// that leaves the edge outward stays outside radius 40. The line between the two middles
+        /// lies almost in the ring's plane, so it says nothing about the way out.
+        #[test]
+        fn a_tilted_circle_round_the_edge_lofts_outside_it() {
+            let tilt = 5f64.to_radians();
+            let at = Place { o: Vec3::new(10.0, 0.0, 0.3), x: Vec3::new(tilt.det_cos(), 0.0, tilt.det_sin()), ..HOME };
+            let (mut s, edge) = ring(HOME);
+            let (section, drawn) = circle(&mut s, at, 65.0);
+            loft(&mut s, [&section, &edge], ["g0", "g1"]).unwrap();
+            check(&s, HOME, &drawn, true, "tilted");
+        }
+
+        /// A saddle round the edge, 6 up on x and 6 down on y, 0.5 aside. One more up at +x and one
+        /// less at -x tilt it by 1 in 60, about 1 degree. Its middle is 0.001 above the ring's
+        /// plane, then 0.001 below. That moves its points by 0.002 and must not change the way
+        /// round or the start. The sheets are then one, but for each one's own sampling.
+        #[test]
+        fn a_saddle_just_above_and_just_below_the_edge_s_plane_lofts_the_same() {
+            let build = |up: f64| {
+                let (mut s, edge) = ring(HOME);
+                let (section, drawn) = chain(&mut s, 0.5, [7.0, -6.0, 5.0, -6.0].map(|z| z + up), 0.0);
+                loft(&mut s, [&section, &edge], ["g0", "g1"]).unwrap_or_else(|e| panic!("{up}: {e}"));
+                check(&s, HOME, &drawn, true, &format!("middle at {up}"));
+                s
+            };
+            let (above, below) = (build(0.001), build(-0.001));
+            let apart = furthest(&above, HOME, &points(&below, HOME, 24));
+            assert!(apart < 0.002 + 2.0 * SAMPLING, "{apart} apart");
+        }
+
+        /// A circle of 60 round the edge, in the edge's own plane, lofts to the flat ring between
+        /// them. Their middles are one point, so there is no direction from one to the other.
+        /// Two sketch sections in one plane are refused by a solid loft, which has no volume there.
+        /// A sheet has an area.
+        #[test]
+        fn a_circle_in_the_edge_s_own_plane_lofts_to_a_flat_ring() {
+            for g in ["g0", "g1"] {
+                let (mut s, edge) = ring(HOME);
+                let (section, drawn) = circle(&mut s, HOME, 60.0);
+                loft(&mut s, [&section, &edge], ["g0", g]).unwrap_or_else(|e| panic!("{g}: {e}"));
+                check(&s, HOME, &drawn, true, g);
+                let lift = points(&s, HOME, 24).iter().map(|p| p[2].abs()).fold(0.0, f64::max);
+                assert!(lift < 1e-6, "{g}: {lift} off the plane");
+                // The ring from 40 to 60, once over. The circles' sampling is worth 12 of its 6283,
+                // so 1 % leaves room for that and for the mesh the area may be read from.
+                let want = std::f64::consts::PI * (60.0 * 60.0 - RIM * RIM);
+                assert!((area(&s, "L") - want).abs() < 0.01 * want, "{g}: {} vs {want}", area(&s, "L"));
+            }
+        }
+
+        /// A square round the edge, its sides along the axes, lofts to the same sheet whichever
+        /// corner it is drawn from and whichever way round. Two of its corners lie as near the
+        /// edge's own seam at +x, one on each side. The command says that it may round corners.
+        #[test]
+        fn a_square_lofts_to_a_round_edge_the_same_however_it_is_drawn() {
+            let p = [[60, 60], [-60, 60], [-60, -60], [60, -60]];
+            let mut first: Option<Session> = None;
+            for from in 0..4 {
+                for step in [1, 3] {
+                    let (mut s, edge) = ring(HOME);
+                    let drawn: Vec<[i32; 2]> = (0..4).map(|i| p[(from + i * step) % 4]).collect();
+                    run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Drawn"}));
+                    let made = run(&mut s, "sketch.line", json!({"points": drawn, "closed": true}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    let section = json!({"sketch": "Drawn", "curves": made["created"]["curves"]});
+                    let reply = loft(&mut s, [&section, &edge], ["g0", "g0"]).unwrap_or_else(|e| panic!("{drawn:?}: {e}"));
+                    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("corners")), "{drawn:?}: {reply}");
+                    let Some(first) = &first else {
+                        first = Some(s);
+                        continue;
+                    };
+                    // The stations are the same points each time.
+                    let apart = furthest(first, HOME, &points(&s, HOME, 24));
+                    assert!(apart < 1e-3, "{drawn:?}: {apart} from the first sheet");
+                }
+            }
+        }
+
+        /// A disc's round edge lofted to a triangle above it, then stitched at the default
+        /// tolerance: the whole edge is sewn, and only the triangle is left open. The triangle's
+        /// corners leave the sheet's curves open at its seam, where 41 stations stray 0.0003 from
+        /// the edge, six times what Stitch bridges on a part this size.
+        #[test]
+        fn a_round_edge_lofted_to_a_triangle_stitches_all_round() {
+            for flip in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(0.0), "name": "Round"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Round", "body_name": "Disc"}));
+                let edge = json!({"body": "Disc", "edges": [[0, -20, 0]]});
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(30.0), "name": "Drawn"}));
+                let corners = [0.0f64, 120.0, 240.0].map(|a| [15.0 * a.to_radians().det_cos(), 15.0 * a.to_radians().det_sin()]);
+                let made = run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                let section = json!({"sketch": "Drawn", "curves": made["created"]["curves"]});
+                let ends = if flip { [&section, &edge] } else { [&edge, &section] };
+                loft(&mut s, ends, ["g0", "g0"]).unwrap_or_else(|e| panic!("{flip}: {e}"));
+                run(&mut s, "surface.stitch", json!({"bodies": ["Disc", "L"], "allow_open": true}));
+                let st = s.world_state().unwrap();
+                let body = &st.body("Disc").unwrap().body;
+                let q = solidcraft_kernel::query::Query::of(body);
+                for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                    let [t0, t1] = q.edge_interval(e).unwrap();
+                    let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                    // The triangle lies 30 above the disc, and the sheet's own seam between them.
+                    assert!(p.z > 1.0, "{flip}: the round edge is open at {p:?}");
+                }
+                assert_eq!(body.shell_count(), 1, "{flip}: one sheet");
+            }
+        }
+
+        /// A disc lofted to a hexagon above it, stitched together with a flat end in the hexagon:
+        /// Stitch takes them, with the round edge sewn. A sheet that only just lies within what
+        /// Stitch bridges leaves a gap as wide as the tolerance, which its check refuses. The loft
+        /// rounds the hexagon's corners, so the flat end may stay open there.
+        #[test]
+        fn a_disc_lofted_to_a_hexagon_stitches_with_a_flat_end_too() {
+            for flip in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(0.0), "name": "Round"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Round", "body_name": "Disc"}));
+                let edge = json!({"body": "Disc", "edges": [[0, -10, 0]]});
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Drawn"}));
+                // Drawn from the middle of a side on.
+                let corner = |a: f64| [10.0 * a.to_radians().det_cos(), 10.0 * a.to_radians().det_sin()];
+                let mut drawn = vec![[7.5, -7.5 / 3.0f64.sqrt()]];
+                drawn.extend([0.0, 60.0, 120.0, 180.0, 240.0, 300.0].map(corner));
+                let made = run(&mut s, "sketch.line", json!({"points": drawn, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Drawn", "body_name": "Top"}));
+                let section = json!({"sketch": "Drawn", "curves": made["created"]["curves"]});
+                let ends = if flip { [&section, &edge] } else { [&edge, &section] };
+                loft(&mut s, ends, ["g0", "g0"]).unwrap_or_else(|e| panic!("{flip}: {e}"));
+                run(&mut s, "surface.stitch", json!({"bodies": ["Disc", "L", "Top"], "allow_open": true}));
+                let st = s.world_state().unwrap();
+                let body = &st.body("Disc").unwrap().body;
+                let q = solidcraft_kernel::query::Query::of(body);
+                for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                    let [t0, t1] = q.edge_interval(e).unwrap();
+                    let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                    assert!(p.z > 20.0 - 1e-3, "{flip}: open at {p:?}");
+                }
+                assert_eq!(body.shell_count(), 1, "{flip}: one sheet");
+            }
+        }
+
+        /// An elliptical sheet lofted by its whole edge to a triangle, then stitched to it: the
+        /// edge is sewn all round. The most stations bring the loft near enough to a long ellipse to
+        /// sew, but not as near as to a circle. A flat end in the triangle is taken too.
+        #[test]
+        fn an_elliptical_edge_lofted_to_a_triangle_stitches_all_round() {
+            let even = [0.0f64, 120.0, 240.0].map(|a| [30.0 * a.to_radians().det_cos(), 30.0 * a.to_radians().det_sin()]);
+            let uneven = [[30.349, 26.057], [-37.740, 13.255], [7.391, -39.311]];
+            for (minor, up, corners, flat_end) in [(20.0, 28.0, even, false), (13.333, 60.0, uneven, true)] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(0.0), "name": "Oval"}));
+                run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [40, 0], "minor_radius": minor}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Oval", "body_name": "Sheet"}));
+                // Each quarter of the ellipse is an edge.
+                let quarters =
+                    [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]].map(|[x, y]| [x * 40.0 * 0.5f64.sqrt(), y * minor * 0.5f64.sqrt(), 0.0]);
+                let edge = json!({"body": "Sheet", "edges": quarters});
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(up), "name": "Drawn"}));
+                let made = run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                let section = json!({"sketch": "Drawn", "curves": made["created"]["curves"]});
+                loft(&mut s, [&edge, &section], ["g0", "g0"]).unwrap_or_else(|e| panic!("{minor}: {e}"));
+                let mut bodies = vec!["Sheet", "L"];
+                if flat_end {
+                    run(&mut s, "surface.patch", json!({"sketch": "Drawn", "body_name": "Top"}));
+                    bodies.push("Top");
+                }
+                run(&mut s, "surface.stitch", json!({"bodies": bodies, "allow_open": true}));
+                let st = s.world_state().unwrap();
+                let body = &st.body("Sheet").unwrap().body;
+                let q = solidcraft_kernel::query::Query::of(body);
+                for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                    let [t0, t1] = q.edge_interval(e).unwrap();
+                    let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                    assert!(p.z > 1.0, "{minor}: the elliptical edge is open at {p:?}");
+                }
+            }
+        }
+
+        /// A disc lofted to a leaning ellipse above it, stitched together with a flat end in the
+        /// ellipse: Stitch takes them, with the whole circle sewn. The loft follows the drawn curve
+        /// as closely as the disc's edge, or its end leaves a gap that Stitch's check refuses.
+        #[test]
+        fn a_disc_lofted_to_a_leaning_ellipse_stitches_with_a_flat_end_too() {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 17.22}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Round", "body_name": "Disc"}));
+            let lean = 12.0f64.to_radians();
+            let plane = json!({"origin": [0, 0, 9.73], "x_dir": [lean.det_cos(), 0, lean.det_sin()], "y_dir": [0, 1, 0]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "Drawn"}));
+            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [24.018, 4.41714], "minor_radius": 17.78745}));
+            run(&mut s, "sketch.finish", json!({}));
+            loft(&mut s, [&json!({"body": "Disc", "edges": [[0, -17.22, 0]]}), &json!({"sketch": "Drawn"})], ["g0", "g0"]).unwrap();
+            run(&mut s, "surface.patch", json!({"sketch": "Drawn", "body_name": "Top"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["Disc", "L", "Top"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            let body = &st.body("Disc").unwrap().body;
+            let q = solidcraft_kernel::query::Query::of(body);
+            for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                let [t0, t1] = q.edge_interval(e).unwrap();
+                let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                assert!(p.z > 1.0, "the circle is open at {p:?}");
+            }
+        }
+
+        /// A construction line picked with a section's curves is not part of the section: the loft to
+        /// the edge is the one without it, where it would otherwise be a second chain and refused.
+        #[test]
+        fn a_construction_line_is_left_out_of_a_section_lofted_to_a_round_edge() {
+            let build = |line: bool| {
+                let (mut s, edge) = ring(HOME);
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Drawn"}));
+                let round = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 60}));
+                let across = run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "construction": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                let mut curves = round["created"]["curves"].as_array().unwrap().clone();
+                if line {
+                    curves.extend(across["created"]["curves"].as_array().unwrap().iter().cloned());
+                }
+                loft(&mut s, [&json!({"sketch": "Drawn", "curves": curves}), &edge], ["g0", "g0"]).unwrap_or_else(|e| panic!("{line}: {e}"));
+                points(&s, HOME, 12)
+            };
+            assert_eq!(build(true), build(false));
+        }
+
+        /// A loft to a body's closed edge runs through sampled points, so it has no line of its walls
+        /// at an inner section to stop at. Keeping a part of it is refused, saying so.
+        #[test]
+        fn a_loft_to_a_round_edge_cannot_keep_a_part_between_sections() {
+            let (mut s, edge) = ring(HOME);
+            run(&mut s, "sketch.create", json!({"plane": HOME.plane(20.0), "name": "Middle"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 50}));
+            run(&mut s, "sketch.finish", json!({}));
+            let middle = json!({"sketch": "Middle"});
+            let (last, _) = circle(&mut s, Place { o: Vec3::new(0.0, 0.0, 40.0), ..HOME }, 60.0);
+            let mut p = json!({"sections": [edge, middle, last], "body_name": "L", "keep_between": [0, 1]});
+            let e = s.execute("surface.loft", &p).expect_err("a part kept").to_string();
+            assert!(e.contains("cannot stop at an inner section"), "{e}");
+            p["keep_between"] = Value::Null;
+            run(&mut s, "surface.loft", p);
+        }
+
+        /// A solid cylinder's rim at g1, to a smaller circle straight above it. The way there is up
+        /// and inward, so the sheet runs on up the wall. It never swells past the wall and never
+        /// comes below the rim, as one that went on out over the top face would.
+        #[test]
+        fn a_solid_s_rim_at_g1_runs_on_up_the_wall_to_a_smaller_circle() {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": RIM, "height": 10, "body_name": "Can"}));
+            let (section, drawn) = circle(&mut s, Place { o: Vec3::new(0.0, 0.0, 40.0), ..HOME }, 25.0);
+            let rim = json!({"body": "Can", "edges": [[0, -RIM, 10]]});
+            loft(&mut s, [&rim, &section], ["g1", "g0"]).unwrap();
+            let off = furthest(&s, HOME, &drawn);
+            assert!(off < 0.01, "the circle is {off} off the sheet");
+            for [x, y, z] in points(&s, HOME, 48) {
+                // (0.0007 is what stations stray from these circles, as in `check`)
+                assert!(x.det_hypot(y) < RIM + 0.01 && z > 10.0 - 1e-6, "{x} {y} {z}");
+            }
+        }
+
+        /// An open tube of `radius`, 10 high, standing at (x, 0), and its upper rim as a section.
+        fn tube(s: &mut Session, name: &str, x: f64, radius: f64) -> Value {
+            let sketch = format!("{name} sketch");
+            run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+            let made = run(s, "sketch.circle.center", json!({"center": [x, 0], "radius": radius}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": sketch, "curves": made["created"]["curves"], "distance": 10, "body_name": name}));
+            json!({"body": name, "edges": [[x, -radius, 10]]})
+        }
+
+        /// Two tubes side by side that open upwards would be joined by a sheet pinched flat on its
+        /// way. That is refused at g1, and what to add is said. With that section it builds. A tube
+        /// round another opens the same way too, and there the sheet between them builds.
+        #[test]
+        fn tubes_side_by_side_need_a_section_across_the_bend() {
+            let mut s = Session::default();
+            let near = tube(&mut s, "Near", 0.0, 20.0);
+            let far = tube(&mut s, "Far", 100.0, 20.0);
+            let e = loft(&mut s, [&near, &far], ["g1", "g1"]).expect_err("a pinched sheet").to_string();
+            assert!(e.contains("side by side") && e.contains("Add a section across the bend"), "{e}");
+            assert!(s.world_state().unwrap().body("L").is_none());
+            let across = Place { o: Vec3::new(50.0, 0.0, 60.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0), k: 1.0 };
+            let (bend, drawn) = circle(&mut s, across, 20.0);
+            let through = json!({"sections": [near, bend, far], "continuity": ["g1", "g1"], "body_name": "L"});
+            run(&mut s, "surface.loft", through);
+            let off = furthest(&s, HOME, &drawn);
+            assert!(off < SAMPLING, "the section across is {off} off the sheet");
+
+            let mut s = Session::default();
+            let (inner, outer) = (tube(&mut s, "Inner", 0.0, 20.0), tube(&mut s, "Outer", 0.0, 40.0));
+            loft(&mut s, [&inner, &outer], ["g1", "g1"]).unwrap();
+        }
+
+        /// The round edges at the two ends of a 120 degree elbow, of bend radius 100, loft at g0 to
+        /// a sheet that does not cross itself. Carried round the bend, one edge lands on the other,
+        /// and the straight lines between its points stay apart, so such a sheet exists. The two
+        /// edges' axes stand 120 degrees apart, so matching the way round by those alone turns one
+        /// edge back and the sheet passes through itself. The far edge is also drawn the other way
+        /// round, from a quarter turn on.
+        #[test]
+        fn the_edges_at_the_ends_of_an_elbow_loft_without_crossing() {
+            // The bend's axis is the line along y through (100, 0, 0). sin 120 is √0.75.
+            let sin = 0.75f64.sqrt();
+            let far = Place { o: Vec3::new(150.0, 0.0, 100.0 * sin), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(-0.5, 0.0, -sin), k: 1.0 };
+            let (mut s, near) = ring(HOME);
+            let end = add_ring(&mut s, far, "Far");
+            loft(&mut s, [&near, &end], ["g0", "g0"]).unwrap();
+            let off = furthest(&s, HOME, &[round(HOME, RIM), round(far, RIM)].concat());
+            // The edges are true circles, which stations stray 0.0007 from, as in `check`.
+            assert!(off < 0.01, "an edge is {off} off the sheet");
+            assert!(!crosses_itself(&s), "the sheet passes through itself");
+            smooth_seam(&s, HOME, "elbow");
+        }
+
+        /// An open edge at g1 keeps leaving towards the next section, not square to the edge. The
+        /// next line is 12 along the edge, 16 out and 15 up, 25 away. In the sheet's plane that is
+        /// the direction (0.6, 0.8). The blend is a parabola from each point of the edge, whose
+        /// middle control point is a sixth of 25 along that direction: (2.5, 10/3, 0).
+        #[test]
+        fn an_open_edge_at_g1_still_leaves_towards_a_line_shifted_sideways() {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, -20], "p1": [20, 0]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Flat", "profiles": [0], "body_name": "Square"}));
+            run(&mut s, "sketch.create", json!({"plane": HOME.plane(15.0), "name": "Up"}));
+            run(&mut s, "sketch.line", json!({"points": [[12, 16], [32, 16]], "ids": ["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let edge = json!({"body": "Square", "edges": [[10, 0, 0]]});
+            loft(&mut s, [&edge, &json!({"sketch": "Up", "curves": ["a"]})], ["g1", "g0"]).unwrap();
+            for u in [0.25, 0.5, 0.75] {
+                let (q, d) = (2.0 * u * (1.0 - u), u * u);
+                let side = |x: f64| [x + 2.5 * q + 12.0 * d, 10.0 / 3.0 * q + 16.0 * d, 15.0 * d];
+                let off = furthest(&s, HOME, &[side(0.0), side(20.0)]);
+                assert!(off < 1e-6, "at {u} the sheet's sides are {off} from where they were");
+                // These are its sides: 0.5 further along the edge is off it, by 0.42 or more, as
+                // the sides run at 58 degrees or more to the edge there.
+                for past in [side(-0.5), side(20.5)] {
+                    let off = furthest(&s, HOME, &[past]);
+                    assert!(off > 0.3, "at {u} the sheet runs on past its side, {off}");
+                }
+            }
+        }
+
+        /// An open curve has no way round to match a closed edge's. A flat one is blended as it is
+        /// drawn, in either order, through both sections. The command says which section is open,
+        /// which is closed and what to do. One of a 3D sketch is refused with the same facts, and
+        /// leaves no body.
+        #[test]
+        fn a_flat_open_curve_and_a_closed_edge_build_with_a_warning_and_a_3d_one_is_refused() {
+            let through = [[0.0, 60.0], [65.0, 5.0], [5.0, -70.0]];
+            let mut held = through.map(|[x, y]| [x, y, 20.0]).to_vec();
+            held.extend(round(HOME, RIM));
+            for g in ["g0", "g1"] {
+                for edge_first in [false, true] {
+                    let (mut s, edge) = ring(HOME);
+                    let flat = spline(&mut s, HOME, &through, false);
+                    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+                    let made =
+                        run(&mut s, "sketch.spline3d.control_point", json!({"points": [[0, 60, 20], [65, 5, 30], [40, -50, 25], [5, -70, 20]]}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    let space = json!({"sketch": "Space", "curves": made["curves"]});
+                    let mut build = |open: &Value| {
+                        if edge_first { loft(&mut s, [&edge, open], [g, "g0"]) } else { loft(&mut s, [open, &edge], ["g0", g]) }
+                    };
+                    let what = format!("{g}, edge first: {edge_first}");
+                    let which = if edge_first { "section 2 is open and section 1 is closed" } else { "section 1 is open and section 2 is closed" };
+
+                    let e = build(&space).expect_err("an open 3D curve and a closed edge").to_string();
+                    for says in ["all open or all closed", which, "Close the open curve"] {
+                        assert!(e.contains(says), "{what}: {e}");
+                    }
+                    let reply = build(&flat).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let warning = reply["warning"].as_str().unwrap_or_default();
+                    for says in [which, "Close the open curve to make it go all the way round"] {
+                        assert!(warning.contains(says), "{what}: {reply}");
+                    }
+                    assert!(!warning.contains("must be"), "{what}: a loft that builds is not refused: {warning}");
+
+                    // One sheet, the only `L`, which does not close: four sides. Both sides that run
+                    // from the open curve's ends reach the edge where it starts, so three corners.
+                    let st = s.world_state().unwrap();
+                    assert_eq!(st.bodies.iter().filter(|b| b.name.starts_with('L')).count(), 1, "{what}");
+                    let sheet = st.body("L").unwrap().body.record();
+                    assert_eq!((sheet.faces.len(), sheet.edges.len(), sheet.vertices.len()), (1, 4, 3), "{what}");
+                    let off = furthest(&s, HOME, &held);
+                    assert!(off < SAMPLING, "{what}: a section is {off} off the sheet");
+                }
+            }
+        }
     }
 
     /// `surface.stitch` honours `body_name` (including after `surface.unstitch`), reports the

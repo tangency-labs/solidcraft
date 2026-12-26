@@ -4,12 +4,16 @@
 
 use solidcore::geom::geom_utility::p2::segment_segment_closest_point;
 use solidcore::geom::tol::USE_DEFAULT;
+use solidcore::surface::surface::Surface;
 use solidcore::sweep::loft_rails::{
     arc_nurbs as kernel_arc_nurbs, loft_rails as kernel_loft_rails,
     loft_rails_space as kernel_loft_rails_space, polyline, RailLoftOptions,
     RailSection as KernelSection, SpaceRailSection as KernelSpaceSection, DEFAULT_MAX_WIRES,
 };
-use solidcore::sweep::section_blend::{section_blend_surface, EndOrder, SectionFrame};
+use solidcore::sweep::section_blend::{
+    section_blend_surface, ClosedSection as KernelLoop, EndOrder, Pairing, SectionFrame,
+    MAX_STATIONS,
+};
 use solidcore::sweep::stations::RailFit as KernelRailFit;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::Vec3;
@@ -530,27 +534,311 @@ pub fn loft_blend(
                 .collect()
         })
         .collect();
-    let order = |c: Continuity| match c {
+    let ends = [end_order(orders[0]), end_order(orders[1])];
+    making("loft_blend", |k| {
+        let surface = match section_blend_surface(frames, ends, crown) {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(status(e))),
+        };
+        sheet_of(k, &surface)
+    })
+}
+
+/// A closed cross-section of [`closed_loft`].
+#[derive(Clone, Debug)]
+pub enum ClosedSection<'a> {
+    /// Curves end to end that close.
+    Curves {
+        /// The curves, in order.
+        curves: Vec<Curve>,
+        /// Whether each curve is the chord after the one before on one curve held by points
+        /// only, so that the joint between them is no corner. Empty for none.
+        chords: Vec<bool>,
+    },
+    /// A chain of a body's edges that closes: indices into the body's record through `order`
+    /// (its record's [`crate::Order`]), or into the body's own edge list without one, each edge
+    /// sharing a vertex with the next.
+    Edges {
+        /// The body.
+        body: &'a Body,
+        /// Its record's order.
+        order: Option<&'a crate::Order>,
+        /// The edges.
+        edges: Vec<usize>,
+    },
+}
+
+/// What [`closed_loft`] made.
+#[derive(Debug)]
+pub struct ClosedLoft {
+    /// The sheet.
+    pub body: Body,
+    /// Whether a section has a corner, which the blend's spline along the sections rounds
+    /// except where the sheet's seam is.
+    pub corners: bool,
+}
+
+/// A sheet of one face through closed `sections`, in order, each at `stations` stations of even
+/// arc length ([`solidcore::sweep::section_blend`]), or more where the sheet needs them to follow
+/// the sections without corners at its two ends, a body's edges before drawn curves. `follow` is
+/// how near it is to come to them, and how near still does where that is not reached
+/// ([`followed`]). The kernel pairs the sections
+/// ([`solidcore::sweep::section_blend::pair_closed_sections`]), so neither the way a section is
+/// drawn round nor its start matters. The sheet's seam runs through the start of the first section
+/// that is a body's edges.
+///
+/// An end above [`Continuity::G0`] continues the face behind a body's edges out over them
+/// ([`solidcore::sweep::section_blend::chain_frames_outward`]). Curves have no face, so they are
+/// left straight towards the middle of the next section. Two such edges side by side that open the
+/// same way are refused, unless a section between them leads the sheet round
+/// ([`solidcore::sweep::section_blend::check_way_through`]).
+///
+/// # Errors
+/// [`Error::Argument`] for a curve list or an edge index that is not valid; the kernel's
+/// refusals ([`Error::Refused`] in its words for input it refuses, else by their status).
+pub fn closed_loft(
+    sections: &[ClosedSection<'_>],
+    orders: [Continuity; 2],
+    crown: [f64; 2],
+    stations: usize,
+    follow: [f64; 2],
+) -> Result<ClosedLoft> {
+    use solidcore::sweep::section_blend::pair_closed_sections;
+    let bodies: Vec<(&'static str, &Body)> = sections
+        .iter()
+        .filter_map(|s| match s {
+            ClosedSection::Curves { .. } => None,
+            ClosedSection::Edges { body, .. } => Some(("section", *body)),
+        })
+        .collect();
+    let hold = sections
+        .iter()
+        .position(|s| matches!(s, ClosedSection::Edges { .. }))
+        .unwrap_or(0);
+    let made = crate::session::run_on("closed_loft", &bodies, |k| {
+        let mut loops = Vec::new();
+        for section in sections {
+            let read = match section {
+                ClosedSection::Curves { curves, chords } => {
+                    let curves = match parse(k, curves) {
+                        Ok(made) => made.curves,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    KernelLoop::of_curves(k, curves, chords)
+                }
+                ClosedSection::Edges { body, order, edges } => {
+                    let read = crate::session::read_locked(body, |b| {
+                        chain_edges(b, *order, edges)
+                            .map(|chain| KernelLoop::of_edges(k, b, &chain))
+                    });
+                    match read {
+                        Ok(read) => read,
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+            };
+            match read {
+                Ok(l) => loops.push(l),
+                Err(e) => return Ok(Err(status(e))),
+            }
+        }
+        let pairing = match pair_closed_sections(&loops, hold) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(status(e))),
+        };
+        let surface = match followed(
+            k,
+            sections,
+            &loops,
+            &pairing,
+            (orders, crown),
+            stations,
+            follow,
+        ) {
+            Ok(s) => s,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(sheet_of(k, &surface)?.map(|b| (b, pairing.corners)))
+    })?;
+    made.map(|(b, corners)| ClosedLoft {
+        body: Body::new(b),
+        corners,
+    })
+}
+
+/// The surface of [`closed_loft`] with the fewest stations, from `stations` on and each time with
+/// one more between every two, at which its ends stay within `wanted` of the sections there that
+/// have no corners: so near, Stitch sews the sheet all round to a body's edges, and to a flat end
+/// in a drawn curve. A curve that has to be left open, as a section with corners needs, strays about
+/// ten times as far beside its two ends as elsewhere. Where the most stations do not reach it, or
+/// more of them make no sheet, the nearest sheet within `enough` of the bodies' edges is taken,
+/// which Stitch still sews to them. Where there is none, `stations` are taken: more would cost
+/// everything built on the sheet and still not sew.
+fn followed(
+    k: &mut solidcore::kernel::Kernel,
+    sections: &[ClosedSection<'_>],
+    loops: &[KernelLoop],
+    pairing: &Pairing,
+    ends: ([Continuity; 2], [f64; 2]),
+    stations: usize,
+    [wanted, enough]: [f64; 2],
+) -> Result<Surface> {
+    let asked = closed_surface(k, sections, loops, pairing, ends, stations)?;
+    let last = sections.len().saturating_sub(1);
+    let mut rims = Vec::new();
+    for (at, u) in [(0, 0.0), (last, 1.0)] {
+        if let (Some(section), Some(own), Some(&place)) =
+            (sections.get(at), loops.get(at), pairing.places.get(at))
+        {
+            if !own.has_corners() {
+                let edges = matches!(section, ClosedSection::Edges { .. });
+                rims.push((own, place, u, edges));
+            }
+        }
+    }
+    let strays =
+        |k: &solidcore::kernel::Kernel, made: &Surface, count: usize| -> Result<[f64; 2]> {
+            // of the bodies' edges, and of the drawn curves
+            let [mut rim, mut drawn] = [0.0_f64; 2];
+            for &(own, place, u, edges) in &rims {
+                let off = own.strays(k, place, count, made, u).map_err(status)?;
+                if edges {
+                    rim = rim.max(off);
+                } else {
+                    drawn = drawn.max(off);
+                }
+            }
+            Ok([rim, drawn])
+        };
+    // A sheet that sews to the bodies' edges comes before one that does not, and of two that sew,
+    // the one nearer to both ends.
+    let rank = |[rim, drawn]: [f64; 2]| (rim > enough, rim.max(drawn));
+    let first = strays(k, &asked, stations)?;
+    if first[0].max(first[1]) <= wanted {
+        return Ok(asked);
+    }
+    let mut nearest = (first, asked);
+    let mut count = stations;
+    while count < MAX_STATIONS {
+        count = (2 * count).saturating_sub(1).clamp(count + 1, MAX_STATIONS);
+        let made = closed_surface(k, sections, loops, pairing, ends, count)
+            .and_then(|made| Ok((strays(k, &made, count)?, made)));
+        match made {
+            Ok((off, made)) if off[0].max(off[1]) <= wanted => return Ok(made),
+            Ok((off, made)) => {
+                if off[0] <= enough && rank(off) < rank(nearest.0) {
+                    nearest = (off, made);
+                }
+            }
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            // the nearest so far stands
+            Err(_) => break,
+        }
+    }
+    Ok(nearest.1)
+}
+
+/// The surface of [`closed_loft`] through `stations` stations of each section.
+fn closed_surface(
+    k: &mut solidcore::kernel::Kernel,
+    sections: &[ClosedSection<'_>],
+    loops: &[KernelLoop],
+    pairing: &Pairing,
+    (orders, crown): ([Continuity; 2], [f64; 2]),
+    stations: usize,
+) -> Result<Surface> {
+    use solidcore::sweep::section_blend::{
+        chain_frames_outward, check_way_through, closed_section_blend_surface, frames_by_position,
+        frames_towards,
+    };
+    let mut stops = Vec::new();
+    for (l, &place) in loops.iter().zip(&pairing.places) {
+        stops.push(l.stops(k, place, stations).map_err(status)?);
+    }
+    let last = sections.len().saturating_sub(1);
+    let mut frames = Vec::new();
+    for (i, section) in sections.iter().enumerate() {
+        let (end, beside) = match i {
+            0 => (orders[0], 1),
+            i if i == last => (orders[1], last.saturating_sub(1)),
+            _ => (Continuity::G0, i),
+        };
+        let (Some(own), Some(next), Some(here), Some(there)) = (
+            loops.get(i),
+            loops.get(beside),
+            stops.get(i),
+            stops.get(beside),
+        ) else {
+            return Err(Error::Argument);
+        };
+        let read = match section {
+            _ if end == Continuity::G0 => Ok(frames_by_position(here)),
+            ClosedSection::Curves { .. } => frames_towards(own, next, here),
+            ClosedSection::Edges { body, order, edges } => {
+                let paired: Vec<Vec3> = there.iter().map(|s| s.p).collect();
+                let mut b = body.lock();
+                let chain = chain_edges(&b, *order, edges)?;
+                chain_frames_outward(k, &mut b, &chain, here, &paired, true)
+            }
+        };
+        frames.push(read.map_err(status)?);
+    }
+    // Only a rim says which way its sheet opens: not a curve, nor an end held by position.
+    let is_rim = |s: Option<&ClosedSection<'_>>| matches!(s, Some(ClosedSection::Edges { .. }));
+    if !orders.contains(&Continuity::G0) && is_rim(sections.first()) && is_rim(sections.last()) {
+        if let (Some(first), Some(last)) = (frames.first(), frames.last()) {
+            check_way_through(first, last).map_err(status)?;
+        }
+    }
+    let ends = [end_order(orders[0]), end_order(orders[1])];
+    // a corner is at the seam, which the open fit keeps
+    let surface = if pairing.corners {
+        section_blend_surface(frames, ends, crown)
+    } else {
+        closed_section_blend_surface(frames, ends, crown)
+    };
+    surface.map_err(status)
+}
+
+/// The edges a chain names, by its body's record order or the body's own list.
+fn chain_edges(
+    b: &solidcore::topology::Brep,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<Vec<solidcore::topology::EdgeId>> {
+    let list = b.edge_list();
+    edges
+        .iter()
+        .map(|&i| match order {
+            Some(order) => crate::order::edge(order, i),
+            None => list.get(i).copied().ok_or(Error::Argument),
+        })
+        .collect()
+}
+
+/// A continuity as the kernel's end order.
+const fn end_order(c: Continuity) -> EndOrder {
+    match c {
         Continuity::G0 => EndOrder::G0,
         Continuity::G1 => EndOrder::G1,
         Continuity::G2 => EndOrder::G2,
         Continuity::G3 => EndOrder::G3,
-    };
-    making("loft_blend", |k| {
-        let surface =
-            match section_blend_surface(frames, [order(orders[0]), order(orders[1])], crown) {
-                Ok(s) => s,
-                Err(e) => return Ok(Err(status(e))),
-            };
-        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-        if let Err(e) =
-            solidcore::blend::fillet_executive::api::create_face_from_surface(k, &mut b, &surface)
-        {
-            return Ok(Err(status(e)));
-        }
-        b.refresh_cached_topology();
-        finish_closed(k, b, Expect::FACES)
-    })
+    }
+}
+
+/// The sheet of one face with the surface `surface`.
+fn sheet_of(
+    k: &mut solidcore::kernel::Kernel,
+    surface: &Surface,
+) -> solidcore::Result<Result<solidcore::topology::Brep>> {
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+    if let Err(e) =
+        solidcore::blend::fillet_executive::api::create_face_from_surface(k, &mut b, surface)
+    {
+        return Ok(Err(status(e)));
+    }
+    b.refresh_cached_topology();
+    finish_closed(k, b, Expect::FACES)
 }
 
 /// The kernel's refusal of a railed loft as ops' error.

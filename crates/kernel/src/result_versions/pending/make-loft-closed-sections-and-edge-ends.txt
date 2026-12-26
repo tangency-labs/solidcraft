@@ -1,0 +1,1 @@
+make: a surface loft from a body's closed edge pairs its closed sections by shape instead of by where each was drawn from, leaves the edge outward at every point instead of in one direction, follows a smooth edge closely enough for Stitch, and closes smoothly over its seam where its sections are smooth there; a section's corner at the seam stays sharp
