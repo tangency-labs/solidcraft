@@ -77,6 +77,7 @@ pub mod mass;
 pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
+pub mod mitre_box;
 pub mod narrow_bump;
 pub mod normal_tail;
 pub mod numbered;
