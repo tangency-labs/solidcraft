@@ -1711,22 +1711,18 @@ mod tests {
     /// on through it, or start apart are not.
     #[test]
     fn a_branch_traced_twice_is_one() {
-        // from the origin 0.1 in the direction `first`, then to 3 `away`
+        // from the origin 0.1 in the direction `first`, then to 3 and on to 6 `away`
         let curve = |first: [f64; 2], away: [f64; 2]| {
-            let turn = Point3::new(0.1 * first[0], 0.1 * first[1], 0.0);
-            let far = Point3::new(3.0 * away[0], 3.0 * away[1], 0.0);
-            let on = |p: Point3, q: Point3, s: f64| p + (q - p) * s;
-            let o = Point3::new(0.0, 0.0, 0.0);
-            let points = [
-                o,
-                on(o, turn, 1.0 / 3.0),
-                on(o, turn, 2.0 / 3.0),
-                turn,
-                on(turn, far, 1.0 / 3.0),
-                on(turn, far, 2.0 / 3.0),
-                far,
-            ];
-            curve_of(3, &[0.0, 1.0, 2.0], &points).unwrap()
+            let at = |[x, y]: [f64; 2], s: f64| Point3::new(s * x, s * y, 0.0);
+            let mut points = vec![at(first, 0.0)];
+            for (from, to) in [
+                (at(first, 0.0), at(first, 0.1)),
+                (at(first, 0.1), at(away, 3.0)),
+                (at(away, 3.0), at(away, 6.0)),
+            ] {
+                points.extend([1.0, 2.0, 3.0].map(|i| from + (to - from) * (i / 3.0)));
+            }
+            curve_of(3, &[0.0, 1.0, 2.0, 3.0], &points).unwrap()
         };
         let curves = [
             curve([1.0, 0.0], [1.0, 0.0]),
@@ -1748,11 +1744,21 @@ mod tests {
         assert!(!one(1, 1e-3), "not from one point");
     }
 
-    /// A cylinder about Z, 5 mm in radius, and the plane that touches it along its seam: at
-    /// `y` beside that line they lie `y^2 / 10` apart. The cylinder's domain is cut at `top`.
+    /// The parameters at `degrees` and height `z` of the cylinder about Z, 5 mm in radius, whose
+    /// seam runs along `y = 0`.
+    fn on_the_round(k: &Kernel, degrees: f64, z: f64) -> Point2 {
+        let round = Cone::create_canonical_cylinder(k, &Axis2Placement::IDENTITY, 5.0).unwrap();
+        round
+            .convert_uv_from_step_to_nurbs(k, Point2::new(degrees, z))
+            .unwrap()
+    }
+
+    /// That cylinder and the plane that touches it along its seam: at `y` beside that line they
+    /// lie `y^2 / 10` apart. The cylinder's domain is cut at `top`.
     fn touching_at_a_seam(k: &Kernel, top: f64) -> ([Surface; 2], [Extent2d; 2]) {
+        let (low, high) = (on_the_round(k, 0.0, 0.0), on_the_round(k, 360.0, top));
         let doms = [
-            Extent2d::from_bounds(0.0, 0.0, 360.0, top),
+            Extent2d::from_bounds(low.x, low.y, high.x, high.y),
             Extent2d::from_bounds(-10.0, 0.0, 10.0, 4.0),
         ];
         let round = Cone::create_canonical_cylinder(k, &Axis2Placement::IDENTITY, 5.0).unwrap();
@@ -1767,8 +1773,8 @@ mod tests {
     }
 
     /// The straight curve beside that seam from `from` to `to`, both `(y, z)`, with its lines on
-    /// the cylinder, `u` counted from `seam` (0 or 360 degrees), and on the plane.
-    fn beside_the_seam(from: [f64; 2], to: [f64; 2], seam: f64) -> [Curve; 3] {
+    /// the cylinder, counted from `seam` (0 or 360 degrees), and on the plane.
+    fn beside_the_seam(k: &Kernel, from: [f64; 2], to: [f64; 2], seam: f64) -> [Curve; 3] {
         let line = |dim: u64, at: &dyn Fn([f64; 2]) -> Point3| {
             let (p, q) = (at(from), at(to));
             let points = [0.0, 1.0, 2.0, 3.0].map(|i| p + (q - p) * (i / 3.0));
@@ -1777,7 +1783,8 @@ mod tests {
         [
             line(3, &|[y, z]| Point3::new(5.0, y, z)),
             line(2, &|[y, z]| {
-                Point3::new(seam + (y / 5.0).to_degrees(), z, 0.0)
+                let uv = on_the_round(k, seam + (y / 5.0).to_degrees(), z);
+                Point3::new(uv.x, uv.y, 0.0)
             }),
             line(2, &|[y, z]| Point3::new(y, z, 0.0)),
         ]
@@ -1796,8 +1803,8 @@ mod tests {
         let k = Kernel::default();
         let ([round, flat], doms) = touching_at_a_seam(&k, 3.0);
         let [c3, u1, u2] = arrays(&[
-            beside_the_seam([-0.005, 1.0], [-0.005, 2.0], 360.0),
-            beside_the_seam([0.005, 1.0], [0.005, 2.0], 0.0),
+            beside_the_seam(&k, [-0.005, 1.0], [-0.005, 2.0], 360.0),
+            beside_the_seam(&k, [0.005, 1.0], [0.005, 2.0], 0.0),
         ]);
         let gap = gap_across(
             &k,
@@ -1812,13 +1819,13 @@ mod tests {
         let gap = gap.unwrap().unwrap();
         assert!((gap - 2.5e-6).abs() < 1e-9, "{gap}");
         let period = periods(&k, &round, &doms[0]).unwrap();
-        assert_eq!((period.x, period.y), (360.0, 0.0));
+        assert_eq!((period.x, period.y), (doms[0].u_interval().length(), 0.0));
         let near = image_near(
-            Point3::new(359.5, 2.9, 0.0),
-            Point3::new(0.5, 0.0, 0.0),
-            period,
+            Point3::new(3.75, 2.9, 0.0),
+            Point3::new(0.25, 0.0, 0.0),
+            Point2::new(4.0, 0.0),
         );
-        assert_eq!((near.x, near.y), (-0.5, 2.9));
+        assert_eq!((near.x, near.y), (-0.25, 2.9));
     }
 
     /// #39948 review: a short trace from a node to a free end, all along which the surfaces lie
@@ -1831,8 +1838,8 @@ mod tests {
         let spur = |branch: [f64; 2], from: [f64; 2], others: &[[Curve; 3]], top: f64| {
             let ([round, flat], doms) = touching_at_a_seam(&k, top);
             let mut curves = vec![
-                beside_the_seam([0.0, 1.0], branch, 0.0),
-                beside_the_seam(from, [0.005, 1.5], 0.0),
+                beside_the_seam(&k, [0.0, 1.0], branch, 0.0),
+                beside_the_seam(&k, from, [0.005, 1.5], 0.0),
             ];
             curves.extend_from_slice(others);
             let [c3, u1, u2] = arrays(&curves);
@@ -1851,7 +1858,7 @@ mod tests {
         };
         let (branch, node) = ([0.002, 3.0], [0.0, 1.0]);
         assert!(spur(branch, node, &[], 3.0));
-        let on = beside_the_seam([0.005, 1.5], [0.005, 2.5], 0.0);
+        let on = beside_the_seam(&k, [0.005, 1.5], [0.005, 2.5], 0.0);
         assert!(!spur(branch, node, &[on], 3.0), "it runs on into another");
         assert!(!spur(branch, node, &[], 1.5), "it ends on a side");
         assert!(!spur([1.0, 3.0], node, &[], 3.0), "the surfaces part");
