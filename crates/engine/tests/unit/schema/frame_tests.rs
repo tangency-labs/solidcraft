@@ -926,7 +926,7 @@ fn continuous_member_matches_the_strict_contract_and_result_schema() {
 
 #[test]
 fn cope_contracts_and_physical_dxf_reply_conform() {
-    assert_keys(input_schema_for::<CopeParams>(), &["body_name", "body_names", "end", "member", "name", "participants", "tools"]);
+    assert_keys(input_schema_for::<CopeParams>(), &["body_name", "body_names", "end", "member", "name", "participants", "tool_features", "tools"]);
     assert_keys(input_schema_for::<CopeDxfParams>(), &["end", "member", "path", "seam", "tolerance"]);
     let p = json!({"member":"Rail", "end":"end", "seam":"45 deg", "tolerance":0.01});
     let schema = input_schema_for::<CopeDxfParams>();
