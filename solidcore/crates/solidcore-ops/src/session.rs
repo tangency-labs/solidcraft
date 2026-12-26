@@ -834,6 +834,10 @@ fn most_idle() -> usize {
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
+/// The stack of a thread [`map_parallel`] starts, as `solidcore_par`'s threads take: the kernel
+/// recurses, past the 2 MiB Rust gives a thread.
+const STACK: usize = 16 << 20;
+
 /// `work` on each of `items` (ops calls of its own, on bodies), the answers in the items' order:
 /// on up to [`most_idle`] threads, each running its calls as this thread's run (its fixes, its
 /// "Certify geometry", its fuel and its stop token). On one item, in the browser build (no
@@ -911,7 +915,9 @@ where
     std::thread::scope(|scope| {
         for _ in 1..workers {
             // a thread the system refuses leaves its share to the others and this one
-            let _ = std::thread::Builder::new().spawn_scoped(scope, as_caller);
+            let _ = std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn_scoped(scope, as_caller);
         }
         // this thread already runs under its own fixes, fuel and stop token: it takes its share
         // as it is (joining its token again would count each poll of a counted token twice)
