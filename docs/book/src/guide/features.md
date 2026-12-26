@@ -779,11 +779,12 @@ delete one. They are saved with the design. Scripts use `inspect.section.save` (
 
 ## Checking a body
 
-**Check Body** (`inspect.check_body`, on **INSPECT › CHECK**) says whether a body is sound, for
-example an imported part or one an operation fails on. Pick bodies and press **Check**, or press it
-with nothing picked to check the whole design, hidden bodies too. A body picked before you open the
-window is checked at once. The check runs on a copy beside the window, and **Cancel** stops it and
-keeps what it found.
+**Check Body** (`inspect.check_body`, in the menu of **INSPECT › CHECK**) says whether a body is
+sound, for example an imported part or one an operation fails on. Pick bodies and press **Check**,
+or press it with nothing picked to check the whole design, hidden bodies too. A body picked before
+you open the window is checked at once. The check runs on a copy beside the window, and **Cancel**
+stops it and keeps what it found. The button goes once everything was checked, and comes back when
+you change the picks, the limit or the design.
 
 The answer is one line:
 
