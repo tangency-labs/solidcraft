@@ -297,7 +297,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; _] = [
+    let operations: &[Preview] = &[
         ("extrude", args.extrude.is_some(), extrude::create),
         ("revolve", args.revolve.is_some(), revolve::create),
         ("loft", args.loft.is_some(), loft::create),
@@ -314,7 +314,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("unweld", args.unweld.is_some(), unweld),
         ("weld", args.weld.is_some(), weld),
     ];
-    let mut chosen = operations.into_iter().filter(|(_, present, _)| *present);
+    let mut chosen = operations.iter().copied().filter(|(_, present, _)| *present);
     let Some((key, _, handler)) = chosen.next() else {
         return Err(EngineError::Other("preview exactly one Form operation".into()));
     };
