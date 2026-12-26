@@ -32,6 +32,8 @@ use crate::{IoError, MeshFeature, Result};
 
 /// Most bytes of external and embedded buffers read for one file.
 const MAX_BUFFER_BYTES: usize = 1 << 30;
+/// Most bytes allocated across zero-initialized sparse accessors (those without a base bufferView).
+const MAX_SPARSE_ZERO_BYTES: usize = 64 << 20;
 /// Most vertices and triangles, over all bodies.
 const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
@@ -171,6 +173,7 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         key_work: 0,
         vertices: 0,
         triangles: 0,
+        sparse_zero_bytes: 0,
         skipped: Vec::new(),
         non_triangles: 0,
         degenerate: 0,
@@ -423,6 +426,25 @@ impl Buffers<'_, '_> {
         }
     }
 
+    fn ensure(&mut self, buffer: &gltf::Buffer<'_>) -> std::result::Result<(), String> {
+        self.get(buffer).map(|_| ())
+    }
+
+    fn get_loaded(&self, buffer: &gltf::Buffer<'_>) -> std::result::Result<&[u8], String> {
+        if let gltf::buffer::Source::Bin = buffer.source() {
+            let blob = self.blob.ok_or("the file has no binary chunk for its buffer")?;
+            if blob.len() < buffer.length() {
+                return Err(format!("the binary chunk is shorter ({} bytes) than its buffer says ({})", blob.len(), buffer.length()));
+            }
+            return Ok(blob);
+        }
+        match self.data.get(&buffer.index()) {
+            Some(Ok(d)) => Ok(d.as_slice()),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("buffer".into()),
+        }
+    }
+
     fn read(&mut self, buffer: &gltf::Buffer<'_>) -> std::result::Result<Vec<u8>, String> {
         let gltf::buffer::Source::Uri(uri) = buffer.source() else { return Err("buffer".into()) };
         if buffer.length() > MAX_BUFFER_BYTES.saturating_sub(self.total) {
@@ -600,6 +622,7 @@ struct Reader<'d, 'a, 'l> {
     key_work: usize,
     vertices: usize,
     triangles: usize,
+    sparse_zero_bytes: usize,
     /// What was left out, and why.
     skipped: Vec<String>,
     /// Primitives that are points or lines, degenerate triangles, and indices after the last
@@ -892,68 +915,177 @@ impl<'d> Reader<'d, '_, '_> {
 
     /// An accessor's values (`dims` per element) as numbers; normalized integers as fractions.
     fn accessor(&mut self, acc: &gltf::Accessor<'_>, dims: Dimensions) -> std::result::Result<Vec<f64>, String> {
-        if acc.sparse().is_some() {
-            return Err("sparse accessors aren't supported".into());
-        }
         if acc.dimensions() != dims {
             return Err(format!("accessor {} has {:?} values, not {dims:?}", acc.index(), acc.dimensions()));
         }
-        let view = acc.view().ok_or("an accessor without data")?;
         let width = dims.multiplicity();
-        let size = acc.data_type().size();
+        let ty = acc.data_type();
+        let size = ty.size();
         let elem = width * size;
-        let stride = view.stride().unwrap_or(elem);
+        let max_count = match dims {
+            Dimensions::Scalar => 3 * MAX_TRIANGLES,
+            _ => MAX_VERTICES,
+        };
         let count = acc.count();
-        if stride < elem || count > MAX_VERTICES.max(3 * MAX_TRIANGLES) {
+        if count > max_count {
             return Err(format!("accessor {} is malformed", acc.index()));
         }
-        // Every element must lie in the view, and the view in its buffer.
-        let span = if count == 0 { 0 } else { (count - 1).checked_mul(stride).and_then(|s| s.checked_add(elem)).ok_or("accessor too large")? };
-        let end = acc.offset().checked_add(span).ok_or("accessor too large")?;
-        if end > view.length() {
-            return Err(format!("accessor {} runs past its buffer view", acc.index()));
-        }
-        let view_end = view.offset().checked_add(view.length()).ok_or("buffer view too large")?;
-        let data = self.buffers.get(&view.buffer())?;
-        if view_end > data.len() || view_end > view.buffer().length() {
-            return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", view.index()));
-        }
-        let base = view.offset() + acc.offset();
+        let total_scalars = count.checked_mul(width).ok_or("accessor too large")?;
         let normalized = acc.normalized();
-        let ty = acc.data_type();
-        let mut out = Vec::with_capacity(count * width);
-        for e in 0..count {
-            for c in 0..width {
-                let at = base + e * stride + c * size;
-                let b = data.get(at..at + size).ok_or("accessor out of range")?;
-                let v = match ty {
-                    DataType::F32 => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                    DataType::U32 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                    DataType::U16 => {
-                        let v = f64::from(u16::from_le_bytes([b[0], b[1]]));
-                        if normalized { v / 65535.0 } else { v }
-                    }
-                    DataType::I16 => {
-                        let v = f64::from(i16::from_le_bytes([b[0], b[1]]));
-                        if normalized { (v / 32767.0).max(-1.0) } else { v }
-                    }
-                    DataType::U8 => {
-                        let v = f64::from(b[0]);
-                        if normalized { v / 255.0 } else { v }
-                    }
-                    DataType::I8 => {
-                        let v = f64::from(b[0] as i8);
-                        if normalized { (v / 127.0).max(-1.0) } else { v }
-                    }
-                };
-                if !v.is_finite() {
-                    return Err(format!("accessor {} holds a number that isn't finite", acc.index()));
-                }
-                out.push(v);
+        let sparse = acc.sparse();
+
+        if let Some(sparse) = &sparse {
+            let scount = sparse.count();
+            if scount == 0 || scount > count {
+                return Err(format!("accessor {} sparse count {scount} is out of range (1..={count})", acc.index()));
+            }
+            if sparse.indices().view().stride().is_some() || sparse.values().view().stride().is_some() {
+                return Err(format!("accessor {} sparse bufferView must not set byteStride", acc.index()));
             }
         }
+
+        let mut out = Vec::new();
+        if let Some(view) = acc.view() {
+            let stride = view.stride().unwrap_or(elem);
+            if stride < elem {
+                return Err(format!("accessor {} is malformed", acc.index()));
+            }
+            // Every element must lie in the view, and the view in its buffer.
+            let span = if count == 0 { 0 } else { (count - 1).checked_mul(stride).and_then(|s| s.checked_add(elem)).ok_or("accessor too large")? };
+            let end = acc.offset().checked_add(span).ok_or("accessor too large")?;
+            if end > view.length() {
+                return Err(format!("accessor {} runs past its buffer view", acc.index()));
+            }
+            let view_end = view.offset().checked_add(view.length()).ok_or("buffer view too large")?;
+            let data = self.buffers.get(&view.buffer())?;
+            if view_end > data.len() || view_end > view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", view.index()));
+            }
+            let base = view.offset().checked_add(acc.offset()).ok_or("accessor too large")?;
+            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
+            for e in 0..count {
+                for c in 0..width {
+                    let at = base + e * stride + c * size;
+                    let b = data.get(at..at + size).ok_or("accessor out of range")?;
+                    out.push(decode_component(ty, normalized, b, acc.index())?);
+                }
+            }
+        } else if sparse.is_some() {
+            if acc.offset() != 0 {
+                return Err(format!("accessor {} sets byteOffset without a bufferView", acc.index()));
+            }
+            let zero_bytes = total_scalars.checked_mul(std::mem::size_of::<f64>()).ok_or("accessor too large")?;
+            if zero_bytes > MAX_SPARSE_ZERO_BYTES.saturating_sub(self.sparse_zero_bytes)
+                || zero_bytes > MAX_BUFFER_BYTES.saturating_sub(self.buffers.total)
+            {
+                return Err("sparse zero-initialized accessors exceed the memory limit".into());
+            }
+            self.sparse_zero_bytes = self.sparse_zero_bytes.saturating_add(zero_bytes);
+            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
+            out.resize(total_scalars, 0.0);
+        } else {
+            return Err("an accessor without data".into());
+        }
+
+        if let Some(sparse) = sparse {
+            let scount = sparse.count();
+            let indices = sparse.indices();
+            let values = sparse.values();
+            let idx_view = indices.view();
+            let val_view = values.view();
+            let idx_ty = indices.index_type();
+            let idx_size = match &idx_ty {
+                gltf::accessor::sparse::IndexType::U8 => 1,
+                gltf::accessor::sparse::IndexType::U16 => 2,
+                gltf::accessor::sparse::IndexType::U32 => 4,
+            };
+            let idx_span = scount.checked_mul(idx_size).ok_or("sparse indices too large")?;
+            let idx_end = indices.offset().checked_add(idx_span).ok_or("sparse indices too large")?;
+            if idx_end > idx_view.length() {
+                return Err(format!("accessor {} sparse indices run past their buffer view", acc.index()));
+            }
+            let idx_view_end = idx_view.offset().checked_add(idx_view.length()).ok_or("buffer view too large")?;
+
+            let val_span = scount.checked_mul(elem).ok_or("sparse values too large")?;
+            let val_end = values.offset().checked_add(val_span).ok_or("sparse values too large")?;
+            if val_end > val_view.length() {
+                return Err(format!("accessor {} sparse values run past their buffer view", acc.index()));
+            }
+            let val_view_end = val_view.offset().checked_add(val_view.length()).ok_or("buffer view too large")?;
+
+            self.buffers.ensure(&idx_view.buffer())?;
+            self.buffers.ensure(&val_view.buffer())?;
+            let idx_buf = self.buffers.get_loaded(&idx_view.buffer())?;
+            let val_buf = self.buffers.get_loaded(&val_view.buffer())?;
+            if idx_view_end > idx_buf.len() || idx_view_end > idx_view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", idx_view.index()));
+            }
+            if val_view_end > val_buf.len() || val_view_end > val_view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", val_view.index()));
+            }
+
+            let idx_base = idx_view.offset().checked_add(indices.offset()).ok_or("sparse indices too large")?;
+            let val_base = val_view.offset().checked_add(values.offset()).ok_or("sparse values too large")?;
+            let mut prev: Option<usize> = None;
+            for s in 0..scount {
+                let iat = idx_base + s * idx_size;
+                let ib = idx_buf.get(iat..iat + idx_size).ok_or("sparse index out of range")?;
+                let idx = match (&idx_ty, ib) {
+                    (gltf::accessor::sparse::IndexType::U8, &[b0]) => usize::from(b0),
+                    (gltf::accessor::sparse::IndexType::U16, &[b0, b1]) => usize::from(u16::from_le_bytes([b0, b1])),
+                    (gltf::accessor::sparse::IndexType::U32, &[b0, b1, b2, b3]) => usize::try_from(u32::from_le_bytes([b0, b1, b2, b3]))
+                        .map_err(|_| format!("accessor {} sparse index out of range", acc.index()))?,
+                    _ => return Err("sparse index out of range".into()),
+                };
+                if idx >= count {
+                    return Err(format!("accessor {} sparse index {idx} is out of range (0..{count})", acc.index()));
+                }
+                if prev.is_some_and(|p| idx <= p) {
+                    return Err(format!("accessor {} sparse indices must be strictly increasing", acc.index()));
+                }
+                prev = Some(idx);
+                for c in 0..width {
+                    let vat = val_base + s * elem + c * size;
+                    let vb = val_buf.get(vat..vat + size).ok_or("sparse value out of range")?;
+                    let v = decode_component(ty, normalized, vb, acc.index())?;
+                    if let Some(cell) = out.get_mut(idx * width + c) {
+                        *cell = v;
+                    }
+                }
+            }
+        }
+
         Ok(out)
     }
+}
+
+/// Decode a single scalar component from its little-endian byte slice.
+fn decode_component(ty: DataType, normalized: bool, b: &[u8], acc_index: usize) -> std::result::Result<f64, String> {
+    let v = match (ty, b) {
+        (DataType::F32, &[b0, b1, b2, b3]) => f64::from(f32::from_le_bytes([b0, b1, b2, b3])),
+        (DataType::U32, &[b0, b1, b2, b3]) => f64::from(u32::from_le_bytes([b0, b1, b2, b3])),
+        (DataType::U16, &[b0, b1]) => {
+            let v = f64::from(u16::from_le_bytes([b0, b1]));
+            if normalized { v / 65535.0 } else { v }
+        }
+        (DataType::I16, &[b0, b1]) => {
+            let v = f64::from(i16::from_le_bytes([b0, b1]));
+            if normalized { (v / 32767.0).max(-1.0) } else { v }
+        }
+        (DataType::U8, &[b0]) => {
+            let v = f64::from(b0);
+            if normalized { v / 255.0 } else { v }
+        }
+        (DataType::I8, &[b0]) => {
+            let v = f64::from(b0 as i8);
+            if normalized { (v / 127.0).max(-1.0) } else { v }
+        }
+        _ => return Err("accessor out of range".into()),
+    };
+    if !v.is_finite() {
+        return Err(format!("accessor {acc_index} holds a number that isn't finite"));
+    }
+    Ok(v)
 }
 
 /// A linear base colour channel as an 8-bit sRGB code; one that isn't a number reads as 0.8.
