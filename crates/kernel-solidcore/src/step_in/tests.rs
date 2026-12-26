@@ -11948,6 +11948,214 @@ fn mapped_template_product_adds_no_standalone_cube() {
     assert_eq!(imp.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["row"]);
 }
 
+/// The ply table of the part `#part` of the formation `#formation`, numbered from `#at`: one layer
+/// with one ply that states nothing else.
+fn one_ply(at: u64, part: u64, formation: u64) -> String {
+    let n = |k: u64| at + k;
+    format!(
+        "#{at}=PLY_LAMINATE_TABLE('plies','',#{formation},$);\n#{}=MAKE_FROM_USAGE_OPTION('','','',#{part},#{at},1,'',$);\n\
+         #{}=PLY_LAMINATE_SEQUENCE_DEFINITION('L1','',#{formation},$);\n#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{at},#{},$);\n\
+         #{}=PRODUCT('P','Ply 1','',());\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{});\n#{}=PRODUCT_DEFINITION('','',#{},$);\n\
+         #{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{},#{},$);\n",
+        n(1),
+        n(2),
+        n(3),
+        n(2),
+        n(4),
+        n(5),
+        n(4),
+        n(6),
+        n(5),
+        n(7),
+        n(2),
+        n(6)
+    )
+}
+
+/// Each layup of `text`, imported whole or as its one body `body_index`: its part, the plies of its
+/// tables, and its bodies as (index, mirrored, scaled).
+fn layups_of(text: &str, body_index: Option<usize>) -> Vec<(Option<u64>, usize, Vec<(usize, bool, bool)>)> {
+    let imp = step_import_selection_shared(text, body_index).unwrap();
+    let read = step_read_layups(text, body_index, true, imp.bodies.len()).unwrap();
+    assert_eq!(read.not_read, Vec::<String>::new());
+    let of = |p: &solidcraft_kernel_api::import::PartLayup| {
+        let plies = p.layup.tables.iter().map(|t| t.plies.len()).sum();
+        (p.layup.part, plies, p.bodies.iter().map(|b| (b.index, b.mirrored, b.scaled)).collect())
+    };
+    read.parts.iter().map(of).collect()
+}
+
+/// A layup comes with the bodies of its part, and says which of them the file places mirrored: the
+/// cube in the row at x = 60 is mirrored in x, where the other two are only moved. The records make
+/// no body and no warning, and a file without them has no layup.
+#[test]
+fn a_layup_comes_with_its_parts_bodies() {
+    assert_eq!(layups_of(WASHER, None), vec![]);
+    let washer = stating(WASHER, &one_ply(500, 12, 11));
+    assert_eq!(layups_of(&washer, None), vec![(Some(12), 1, vec![(0, false, false)])]);
+    let (plain, with) = (step_import(WASHER).unwrap(), step_import(&washer).unwrap());
+    assert_eq!((with.bodies.len(), with.warnings, with.report.issues), (plain.bodies.len(), plain.warnings, plain.report.issues));
+    // Nor is what the layup's list has said to be skipped: a ply's thickness, given for the ply or for its shape, and the
+    // count of plies. What the list does not have is: another length of the ply, a thickness of the part, of the table
+    // or of a ply's piece, and a count of something else.
+    let stated = |name: &str, of: u64, item: &str| {
+        format!(
+            "#530=PROPERTY_DEFINITION('{name}','',#{of});\n#531=PROPERTY_DEFINITION_REPRESENTATION(#530,#532);\n\
+             #532=REPRESENTATION('',(#533),#5);\n#533={item};\n#535=PRODUCT_DEFINITION_SHAPE('','',#506);\n\
+             #540=PROPERTY_DEFINITION('ply thickness','',#506);\n#541=PROPERTY_DEFINITION_REPRESENTATION(#540,#542);\n\
+             #542=REPRESENTATION('',(#543),#5);\n#543=MEASURE_REPRESENTATION_ITEM('',LENGTH_MEASURE(0.125),#1);\n"
+        )
+    };
+    let length = "MEASURE_REPRESENTATION_ITEM('',LENGTH_MEASURE(0.125),#1)";
+    for (name, of, item, skipped) in [
+        ("thickness", 506, length, false),
+        ("thickness", 535, length, false),
+        ("composite validation property", 12, "INTEGER_REPRESENTATION_ITEM('number of plies',1)", false),
+        ("composite validation property", 12, "INTEGER_REPRESENTATION_ITEM('number of holes',1)", true),
+        ("roll width", 506, length, true),
+        ("thickness", 12, length, true),
+        ("thickness", 500, length, true),
+    ] {
+        let with = step_import(&stating(&washer, &stated(name, of, item))).unwrap();
+        let said = with.warnings.contains(&format!("property `{name}` has no text value; skipped"));
+        assert_eq!(said, skipped, "{name} of #{of}, {item}: {:?}", with.warnings);
+        assert!(!with.warnings.iter().any(|w| w.contains("`ply thickness`")), "{:?}", with.warnings);
+    }
+    let axes = "#5092=DIRECTION('',(0.,0.,1.));\n#5093=DIRECTION('',(-1.,0.,0.));\n";
+    let row = mapped_cube_row(&(axes.to_string() + &one_ply(6000, 85, 84)))
+        .replace("#5021=AXIS2_PLACEMENT_3D('',#5020,$,$)", "#5021=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',#5093,$,#5020,1.,#5092)");
+    let imp = step_import(&row).unwrap();
+    let mirrored = imp.bodies.iter().position(|b| (measure(&b.body).unwrap().bbox.max.x - 60.0).abs() < 1e-6).unwrap();
+    let want: Vec<(usize, bool, bool)> = (0..3).map(|i| (i, i == mirrored, false)).collect();
+    assert_eq!(layups_of(&row, None), vec![(Some(85), 1, want)]);
+}
+
+/// A ply is no part of the assembly, and its list is all there is of it. One with a solid of its own has more, whether its
+/// shape lists the solid, or a mapped item of it places one, and so has a part that hangs off a ply: that is still said.
+/// The plies of a zone hang off one another, and are plies all the same.
+#[test]
+fn a_ply_with_a_solid_is_said_to_be_cut_off() {
+    let washer = stating(WASHER, &one_ply(500, 12, 11));
+    let cut_off = |extra: &str| {
+        let warnings = step_import(&stating(&washer, extra)).unwrap().warnings;
+        warnings.into_iter().find(|w| w.contains("not reachable from any top-level product"))
+    };
+    let shape = |of: u64, items: &str| {
+        format!(
+            "#520=PRODUCT_DEFINITION_SHAPE('','',#{of});\n#521=SHAPE_DEFINITION_REPRESENTATION(#520,#522);\n\
+             #522=SHAPE_REPRESENTATION('',({items}),#5);\n"
+        )
+    };
+    let next = |n: u64, under: u64| {
+        format!(
+            "#6{n}4=PRODUCT('P{n}','Ply {n}','',());\n#6{n}5=PRODUCT_DEFINITION_FORMATION('','',#6{n}4);\n\
+             #6{n}6=PRODUCT_DEFINITION('','',#6{n}5,$);\n#6{n}7=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{under},#6{n}6,$);\n"
+        )
+    };
+    let mapped = "#525=MAPPED_ITEM('',#526,#527);\n#526=REPRESENTATION_MAP(#527,#528);\n#527=AXIS2_PLACEMENT_3D('',#529,$,$);\n\
+                  #528=SHAPE_REPRESENTATION('',(#99),#5);\n#529=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    let first = |n: u64, id: u64, name: &str| Some((n, format!("(first #{id}, \"{name}\")")));
+    let chain = next(2, 506) + &next(3, 626);
+    for (extra, want) in [
+        (String::new(), None),
+        (shape(506, "#529") + "#529=CARTESIAN_POINT('',(0.,0.,0.));\n", None),
+        (shape(506, "#99"), first(1, 506, "Ply 1")),
+        (shape(506, "#525") + mapped, first(1, 506, "Ply 1")),
+        (chain.clone(), None),
+        (chain + &shape(636, "#99"), first(1, 636, "Ply 3")),
+    ] {
+        let said = cut_off(&extra);
+        assert_eq!(said.is_some(), want.is_some(), "{extra}: {said:?}");
+        if let (Some(said), Some((n, first))) = (said, want) {
+            assert!(said.starts_with(&format!("{n} product definition(s)")) && said.contains(&first), "{said}");
+        }
+    }
+}
+
+/// Very many plies that share one long shape, each of them many times in the layers, are looked at once.
+#[test]
+fn many_uses_of_plies_that_share_a_shape_cost_one_look() {
+    let mut extra = String::from("#520=SHAPE_REPRESENTATION('',(#529),#5);\n#529=CARTESIAN_POINT('',(0.,0.,0.));\n");
+    for i in 0..200_u64 {
+        let id = 10_000 + 200 * i;
+        extra += &format!("#{id}=PRODUCT_DEFINITION('','',#505,$);\n#{}=PRODUCT_DEFINITION_SHAPE('','',#{id});\n", id + 1);
+        extra += &format!("#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#520);\n", id + 2, id + 1);
+        for use_of in 0..100 {
+            extra += &format!("#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#502,#{id},$);\n", id + 10 + use_of);
+        }
+    }
+    let ex = Arc::new(p21::parse(&stating(&stating(WASHER, &one_ply(500, 12, 11)), &extra)).unwrap());
+    let mut reader = Reader::new(ex, 1);
+    reader.index();
+    assert_eq!(reader.products_no_root_reaches(&[12]), (vec![], false));
+    let mut known = ShapesWithSolids::default();
+    for i in 0..200 {
+        assert!(!reader.has_solid(10_000 + 200 * i, &mut known));
+    }
+    // One shape with one item, whichever ply asks.
+    assert_eq!(known.work, 2);
+}
+
+/// A part the file places twice, once scaled: the second body says so. An import of one body has
+/// that body's layup alone, and none when it is of another part.
+#[test]
+fn a_layup_says_which_body_is_scaled() {
+    let twice = stating(&with_scaled_instance(&lifted_bezier_block(2e-4), (2.0, 2.0, 2.0)), &(one_ply(90_000, 50, 53) + &one_ply(91_000, 70, 73)));
+    assert_eq!(layups_of(&twice, None), vec![(Some(50), 1, vec![(0, false, false), (1, false, true)]), (Some(70), 1, vec![])]);
+    assert_eq!(layups_of(&twice, Some(1)), vec![(Some(50), 1, vec![(0, false, true)])]);
+}
+
+/// The entities of the file `text`, each id raised by `by`.
+fn renumbered(text: &str, by: u64) -> String {
+    let data = text.split("DATA;\n").nth(1).and_then(|t| t.split("ENDSEC;").next()).unwrap();
+    let mut pieces = data.split('#');
+    let mut out = pieces.next().unwrap().to_string();
+    for piece in pieces {
+        let digits = piece.find(|c: char| !c.is_ascii_digit()).unwrap();
+        out += &format!("#{}{}", piece[..digits].parse::<u64>().unwrap() + by, &piece[digits..]);
+    }
+    out
+}
+
+/// Where a solid of the file could not be read the bodies are fewer than its solids, and a layup
+/// still comes with the body of its own part: the first washer's shell is missing, so the second
+/// one's body is the import's first.
+#[test]
+fn a_layup_finds_its_body_past_one_that_failed() {
+    let solid = WASHER.lines().find(|l| l.contains("=MANIFOLD_SOLID_BREP(")).unwrap();
+    let broken = WASHER.replace(solid, "#99=MANIFOLD_SOLID_BREP('',#99999);");
+    assert!(solid.starts_with("#99="), "{solid}");
+    let text = stating(&broken, &(renumbered(WASHER, 1000) + &one_ply(500, 12, 11) + &one_ply(5000, 1012, 1011)));
+    let imp = step_import(&text).unwrap();
+    assert_eq!((imp.bodies.len(), imp.bodies[0].source_item), (1, 1099));
+    assert_eq!(layups_of(&text, None), vec![(Some(12), 1, vec![]), (Some(1012), 1, vec![(0, false, false)])]);
+}
+
+/// Where the triangles of a part stand in for its exact solid that cannot be read, their body comes after all others. The
+/// layup of that part comes with it all the same, and the next part's with its own body: the plate is the file's first
+/// part and the import's second body.
+#[test]
+fn a_layup_finds_the_triangles_that_stand_in_for_its_part() {
+    let exact = "#101=MANIFOLD_SOLID_BREP('',#102);\n#102=CLOSED_SHELL('',());\n\
+        #60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let plate = tessellated_plate(MILLIMETRES, "TESSELLATED_SOLID('',(#781,#782,#783),#101)");
+    let plies = one_ply(5000, 50, 53) + &one_ply(6000, 2012, 2011);
+    let text = plate.replace(TAIL, &format!("{exact}{}{plies}{TAIL}", renumbered(WASHER, 2000)));
+    // The exact solid is the part's, or the file lists it without saying whose it is.
+    let of_no_part = text.replace("#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n", "");
+    assert_ne!(of_no_part, text);
+    for text in [&of_no_part, &text] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [2099, 770]);
+        assert_eq!(layups_of(text, None), vec![(Some(50), 1, vec![(1, false, false)]), (Some(2012), 1, vec![(0, false, false)])]);
+    }
+    // With an exact solid that can be read the triangles are no body, and the parts are in the file's order.
+    let read = text.replace("#102=CLOSED_SHELL('',());\n", "").replace("#101=MANIFOLD_SOLID_BREP('',#102);\n", &cube_entities());
+    let imp = step_import(&read).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [101, 2099]);
+    assert_eq!(layups_of(&read, None), vec![(Some(50), 1, vec![(0, false, false)]), (Some(2012), 1, vec![(1, false, false)])]);
+}
+
 #[test]
 fn repeated_mapped_placements_count_toward_the_discovery_limit() {
     let text = mapped_cube_row(MAPPED_CUBE_PRODUCT);

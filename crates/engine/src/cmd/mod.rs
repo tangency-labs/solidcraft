@@ -338,6 +338,7 @@ mod file;
 pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
+mod file_layups;
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
 mod file_locks;
@@ -1061,6 +1062,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
+    v.extend(file_layups::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());

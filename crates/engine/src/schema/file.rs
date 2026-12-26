@@ -2157,6 +2157,10 @@ pub struct OpenedFile {
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
+    /// The layups a STEP file describes for its composite parts, as `inspect.layups` lists them.
+    /// Absent when it describes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_layups: Option<super::layups::FileLayups>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.

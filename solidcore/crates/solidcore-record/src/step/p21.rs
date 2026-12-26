@@ -895,6 +895,34 @@ fn long_name(name: String) -> String {
     }
 }
 
+/// Whether a file's text has the name of one of the records `names` (long names, in upper case), as
+/// its long or its short name. The text is looked through once and not parsed, so that a reader of
+/// something few files have can leave the others alone. A name in a string or a comment counts
+/// too: where those begin and end is for the parse to say, which has the last word, and a guess at
+/// it here could miss a record.
+pub fn names_any(text: &str, names: &[&str]) -> bool {
+    let short = |long: &str| {
+        SHORT_NAMES
+            .iter()
+            .find(|(_, l)| *l == long)
+            .map(|(short, _)| *short)
+    };
+    let wanted: Vec<&[u8]> = names
+        .iter()
+        .flat_map(|long| [Some(*long), short(long)])
+        .flatten()
+        .map(str::as_bytes)
+        .collect();
+    let lengths = wanted.iter().map(|w| w.len());
+    let (Some(shortest), Some(longest)) = (lengths.clone().min(), lengths.max()) else {
+        return false;
+    };
+    text.as_bytes()
+        .split(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+        .filter(|word| (shortest..=longest).contains(&word.len()))
+        .any(|word| wanted.iter().any(|w| w.eq_ignore_ascii_case(word)))
+}
+
 /// Decode the Part 21 string escapes (`\X\hh`, `\X2\…\X0\`, `\X4\…\X0\`, `\S\c`, `\\`).
 fn decode_string(raw: &[u8]) -> String {
     decode_string_with(raw, |rest| rest.windows(4).position(|w| w == b"\\X0\\"))
@@ -2254,5 +2282,38 @@ ENDSEC;END-ISO-10303-21;",
             parse_with(&text, Some(&watch)).unwrap_err(),
             Error::Cancelled
         );
+    }
+
+    /// A record is found by its long and its short name, alone and inside a complex instance, past
+    /// comments and past strings that hold what looks like the start of a comment or the end of an
+    /// instance. A longer name is another one.
+    #[test]
+    fn a_record_name_is_found_without_parsing() {
+        let names = ["PLY_LAMINATE_TABLE", "NO_SPLICE_AREA"];
+        let found = |entities: &str| names_any(&data(entities), &names);
+        assert!(found("#1=PLY_LAMINATE_TABLE('','',#2,#3);"));
+        assert!(found("#1 =\n /* the table */ PLLMTB('','',#2,#3);"));
+        assert!(found("#1=(A('x; y',#2)NSPAR()B());"));
+        assert!(found("#1=A();#2=(A(1.)\nNO_SPLICE_AREA());"));
+        for text in [
+            "=/* no end",
+            "x; /* no end",
+            "it's =/*",
+            "/*",
+            "*/",
+            ";#2=(",
+        ] {
+            assert!(
+                found(&format!("#1=(A('{text}')B());#2=NO_SPLICE_AREA();")),
+                "{text}"
+            );
+            assert!(
+                found(&format!("#1=A('{text}');#2=(A()NO_SPLICE_AREA());")),
+                "{text}"
+            );
+        }
+        assert!(!found("#1=PLY_LAMINATE_TABLES();#2=(A()B());"));
+        assert!(!found("#1=NO_SPLICE_AREA_LLAI_SPECIFICATION('','',#2,#3);"));
+        assert!(!names_any("", &names) && !names_any("NO_SPLICE_AREA", &[]));
     }
 }

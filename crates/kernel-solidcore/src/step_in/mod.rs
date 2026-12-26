@@ -9,6 +9,7 @@
 
 mod checks;
 mod free_curves;
+mod layups;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -26,6 +27,7 @@ use crate::{KernelError, Result};
 pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
+pub use layups::step_read_layups;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
@@ -71,6 +73,8 @@ const MAX_WINDOW: usize = 64;
 /// Work limit for the extra representation walks used to find template products and
 /// items that are converted exactly once. On reaching it, use the ordinary import walk.
 const MAX_CLOSURE_WORK: usize = 1 << 16;
+/// Work limit for finding out which plies of a file's layups have a solid of their own.
+const MAX_PLY_SHAPE_WORK: usize = 1 << 22;
 
 /// A body read from a STEP file (kernel-api's, over this adapter's body).
 pub type ImportedBody = solidcraft_kernel_api::import::ImportedBody<Body>;
@@ -134,6 +138,15 @@ struct Planned {
     item: u64,
     units: Units,
     batch: usize,
+}
+
+/// The shapes that lead to a solid and those that do not, as far as [`Reader::has_solid`] was asked.
+#[derive(Default)]
+struct ShapesWithSolids {
+    with: HashSet<u64>,
+    without: HashSet<u64>,
+    /// Shapes and items looked at so far.
+    work: usize,
 }
 
 /// Where the solids of a batch go: their placement and names.
@@ -388,7 +401,7 @@ struct Reader {
     aspect_materials: HashMap<(u64, u64), FileMaterial>,
     /// Representation → the product definitions whose own shape it is (one of their shape
     /// representations, or one linked to them), in id order; filled only when the file states a
-    /// material.
+    /// material, or for its layups.
     rep_owner: HashMap<u64, Vec<u64>>,
     /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
     /// mapped item whose representation is another part's own shape (a mapped-item assembly)
@@ -740,6 +753,9 @@ impl Reader {
                 }
             }
         }
+        // What a layup's list has of its plies is not skipped: which properties, once one needs it.
+        let has_layup = nauos.iter().any(|(_, parent, _)| ex.get(*parent).is_some_and(solidcore_step::layups::holds_plies));
+        let mut in_layup: Option<HashSet<u64>> = None;
         // A property's value is the text of its representation's descriptive item; its product
         // is the definition its `PRODUCT_DEFINITION_SHAPE` (or `SHAPE_ASPECT`) names.
         for (property, (name, description, definition)) in property_defs {
@@ -750,7 +766,8 @@ impl Reader {
             }
             let Some(representation) = property_reps.get(&property).copied() else { continue };
             let Some(value) = self.property_value(representation) else {
-                if !name.eq_ignore_ascii_case("geometric validation property") {
+                let listed = has_layup && in_layup.get_or_insert_with(|| solidcore_step::layups::properties_read(ex)).contains(&property);
+                if !listed && !name.eq_ignore_ascii_case("geometric validation property") {
                     let shown = if name.is_empty() { description } else { name };
                     self.warn(format!("property `{shown}` has no text value; skipped"));
                 }
@@ -1015,6 +1032,14 @@ impl Reader {
                 }
                 Target::Items { definition: None, .. } => {}
             }
+        }
+        self.own_representations();
+    }
+
+    /// Fill `rep_owner`, which reading something of the parts' own needs.
+    fn own_representations(&mut self) {
+        if !self.rep_owner.is_empty() {
+            return;
         }
         let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
         owned.sort();
@@ -1918,14 +1943,27 @@ impl Reader {
     /// whether some of them are components of one another in a loop (the rest hang off a missing or looping parent).
     fn products_no_root_reaches(&self, roots: &[u64]) -> (Vec<u64>, bool) {
         let child_of = |nauo: &u64| self.ex.get(*nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id);
-        let mut reached: HashSet<u64> = roots.iter().copied().collect();
         let mut todo: Vec<u64> = roots.to_vec();
+        let mut reached: HashSet<u64> = roots.iter().copied().collect();
         while let Some(pd) = todo.pop() {
             for child in self.children.get(&pd).into_iter().flatten().filter_map(child_of) {
                 if reached.insert(child) {
                     todo.push(child);
                 }
             }
+        }
+        // A layup's plies hang off its layers, which are no products, and a zone's plies off one another. [`layups`]
+        // lists them, so only one with a solid of its own has something left out.
+        let layers = self.children.iter().filter(|(parent, _)| self.ex.get(**parent).is_some_and(solidcore_step::layups::holds_plies));
+        let mut plies: Vec<u64> = layers.flat_map(|(_, used)| used).filter_map(child_of).collect();
+        let mut looked_at = HashSet::new();
+        let mut shapes = ShapesWithSolids::default();
+        while let Some(pd) = plies.pop() {
+            if !looked_at.insert(pd) || self.ex.get(pd).is_none_or(|e| e.name() != "PRODUCT_DEFINITION") || self.has_solid(pd, &mut shapes) {
+                continue;
+            }
+            reached.insert(pd);
+            plies.extend(self.children.get(&pd).into_iter().flatten().filter_map(child_of));
         }
         let mut left: Vec<u64> =
             self.ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !reached.contains(id)).map(|(id, _)| *id).collect();
@@ -1954,6 +1992,32 @@ impl Reader {
             }
         }
         (left, peeled < inside.len())
+    }
+
+    /// Whether product `pd` has a solid of its own: in its shape, in one linked to it, or in one that a mapped item of
+    /// these places. `known` has what was found for the products asked about before.
+    fn has_solid(&self, pd: u64, known: &mut ShapesWithSolids) -> bool {
+        let own: Vec<u64> = self.pd_reps.get(&pd).cloned().unwrap_or_default();
+        let mut queue = own.clone();
+        let mut seen = HashSet::new();
+        while let Some(rep) = queue.pop() {
+            if known.without.contains(&rep) || !seen.insert(rep) {
+                continue;
+            }
+            let items = self.reps.get(&rep).map_or(&[][..], |(items, _)| items);
+            let links = self.rep_links.get(&rep).map_or(&[][..], Vec::as_slice);
+            known.work = known.work.saturating_add(items.len() + links.len() + 1);
+            let is_solid = |i: &u64| self.ex.get(*i).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e));
+            // A file too large to look through is not said to have none.
+            if known.with.contains(&rep) || known.work > MAX_PLY_SHAPE_WORK || items.iter().any(is_solid) {
+                known.with.extend(own);
+                return true;
+            }
+            queue.extend(links);
+            queue.extend(items.iter().filter_map(|i| self.mapped_item(*i)).map(|map| map.rep));
+        }
+        known.without.extend(seen);
+        false
     }
 
     fn node(&mut self, pd: u64, local: M4, world: M4, path: &[String], instance: Option<&str>, depth: usize, stack: &mut Vec<u64>) -> StepNode {
@@ -2658,6 +2722,40 @@ impl LiveReading {
             rd.stated = solidcore_step::validation::read(&ex);
         }
         rd.read_materials();
+        let mut tree = Self::structure(&mut rd);
+        let source_single_root = tree.len() == 1;
+        if let Some(index) = body_index {
+            if rd.cancelled || cancelled() {
+                return Err(crate::watch::cancelled_error("STEP import"));
+            }
+            let count = rd.plan.len();
+            let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
+                return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
+            };
+            rd.uses.clear();
+            rd.uses.insert(selected.item, 1);
+            rd.plan.push(selected);
+            rd.solid_items = 1;
+            tree.retain_mut(|node| retain_step_body(node, index));
+        }
+        Ok(LiveReading {
+            rd,
+            tree,
+            source_single_root,
+            body_index,
+            key,
+            small: text.len() <= KEEP_SMALL_BYTES,
+            single,
+            heal: crate::heals_tolerance_defects(),
+            defer: checks::defers(),
+            stored,
+        })
+    }
+
+    /// Walk the product structure of an indexed file: its roots, and in `rd.plan` the solids to
+    /// convert, none of them converted yet.
+    fn structure(rd: &mut Reader) -> Vec<StepNode> {
+        let ex = rd.ex.clone();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -2739,33 +2837,7 @@ impl LiveReading {
                 });
             }
         }
-        let source_single_root = tree.len() == 1;
-        if let Some(index) = body_index {
-            if rd.cancelled || cancelled() {
-                return Err(crate::watch::cancelled_error("STEP import"));
-            }
-            let count = rd.plan.len();
-            let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
-                return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
-            };
-            rd.uses.clear();
-            rd.uses.insert(selected.item, 1);
-            rd.plan.push(selected);
-            rd.solid_items = 1;
-            tree.retain_mut(|node| retain_step_body(node, index));
-        }
-        Ok(LiveReading {
-            rd,
-            tree,
-            source_single_root,
-            body_index,
-            key,
-            small: text.len() <= KEEP_SMALL_BYTES,
-            single,
-            heal: crate::heals_tolerance_defects(),
-            defer: checks::defers(),
-            stored,
-        })
+        tree
     }
 
     /// Convert the next solid (or batch of solids); false once all are converted (or the

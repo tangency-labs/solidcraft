@@ -692,6 +692,17 @@ The predominant pattern or direction of marks left on a manufactured surface.
 - **In SolidCraft:** `solidcraft_geom::surface_texture::Lay`, used by a surface texture indication.
 - **For translators:** use the manufacturing sense of direction and pattern.
 
+### layup
+
+The plies of a composite part: their order, materials, thicknesses and the angles of their fibres.
+
+- **In SolidCraft:** `inspect.layups` lists what an imported STEP file states; `file_layups` in the
+  replies of `file.insert_step` and `doc.open`.
+- **Don't use:** layer (a file's or a drawing's layers), stack (parts on one another), laminate
+  (the material the plies make together).
+- **Elsewhere:** ply table, stacking sequence, layup sequence.
+- **For translators:** the German is Lagenaufbau. Not a drawing's layers.
+
 ### leader
 
 The line from a note to what it points at on the model. It is worked out from where that thing is

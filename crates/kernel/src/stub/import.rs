@@ -411,6 +411,19 @@ pub fn wait_for_kept_imports() {}
 /// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
 pub fn finish_kept_imports() {}
 
+/// The layups of `text`, a STEP file imported as `bodies` bodies.
+///
+/// # Errors
+/// Always, in the stub build: it reads no STEP.
+pub fn step_read_layups(
+    text: &str,
+    body_index: Option<usize>,
+    closed_surface_models: bool,
+    bodies: usize,
+) -> Result<solidcraft_kernel_api::import::ReadLayups> {
+    Err(KernelError::Failed(format!("STEP layup: {NO_KERNEL}")))
+}
+
 /// The semantic PMI of `text`, the STEP file `bodies` were imported from.
 ///
 /// # Errors

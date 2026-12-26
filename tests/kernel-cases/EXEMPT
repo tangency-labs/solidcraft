@@ -398,6 +398,7 @@ inspect.fastener_rationalize      read-only query: tested in crates/engine/tests
 inspect.free_occurrences          read-only query: tested in crates/engine/tests/unit/cmd/free_occurrences_tests.rs
 inspect.hole_stacks               read-only query: tested in crates/engine/tests/unit/cmd/hole_stacks_tests.rs
 inspect.holes                     read-only query: tested in crates/engine/tests/unit/cmd/holes_tests.rs
+inspect.layups                    read-only query of the file's records: tested in crates/engine/tests/unit/cmd/file_layups_tests.rs
 inspect.machinability             read-only query: tested in crates/engine/tests/unit/cmd/machinability_tests.rs (and solidcore's eval machinability unit tests)
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs

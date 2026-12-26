@@ -139,6 +139,7 @@ pub mod interference;
 pub mod joint_plate;
 pub mod joint_sweep;
 pub mod joints;
+pub mod layups;
 pub mod libraries;
 pub mod living_hinge;
 pub mod loft_handles;

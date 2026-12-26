@@ -120,6 +120,67 @@ opened file's bodies get the material (`file_import.rs`, `file_material`). A STE
 the same form for every body whose material is not the Default one. Not read: the "material as
 product" form (their section 5), and materials through the cadmpeg reader.
 
+## Composite layups
+
+An AP242 file can describe how a composite part is laid up: which ply lies where, of what
+material, how thick, and at what angle to which direction. SolidCraft's reader reads this
+description (`solidcore-step`'s `layups` module) and lists it. The model stays as it is, and the
+design saves nothing for it. The list is made from the STEP text the design holds.
+
+`file.insert_step` and `doc.open` reply with it in `file_layups`, and `inspect.layups` gives it for
+a design at any time. Both have one entry per part, with the bodies the design has of that part and
+`source: "file"`. Lengths are in millimetres and angles in degrees, whatever the file's units.
+Points and directions are in the part's own coordinates in the file, not in the design's.
+
+| Table in the file | `kind` | Read |
+|---|---|---|
+| `PLY_LAMINATE_TABLE`: all plies of the part | `plies` | yes |
+| `THICKNESS_LAMINATE_TABLE`: the plies found in one zone | `zone` | yes |
+| `PERCENTAGE_LAMINATE_TABLE`: the share of each angle | `percentage` | no |
+| `COMPOSITE_ASSEMBLY_TABLE`: plies with cores | `assembly` | no |
+| `SMEARED_MATERIAL_DEFINITION`: one material for all plies | `smeared` | no |
+| `ZONE_STRUCTURAL_MAKEUP`, `PART_LAMINATE_TABLE`, `LAMINATE_TABLE`: a table that does not say which kind it is | `unstated` | no |
+
+A table that is not read is still listed, with the finding `table_not_read`.
+
+- **Order**: the file chains one layer to the next. The list follows that chain, from the layer on
+  the base surface outwards. Plies side by side in one layer share its number.
+- **Thickness of a table**: the sum of its layers. It is left out when a layer states none or when
+  the chain has a break.
+- **Angle**: as the file writes it, with the direction it starts from in `reference`. That is a
+  frame, a curve, a cylinder, a pole, single points, or a rule the file only names. Only a frame
+  has one direction for the whole ply, so only a frame has `direction` and `normal`.
+- **Areas with a rule**: areas, lines and points where something is forbidden, allowed or needed,
+  such as `no_splice_area` or `strategy_point`. Each has the table or ply it belongs to, its place,
+  and the number of the document that specifies it. SolidCraft never opens the document. A record
+  it does not know has the kind `other` and keeps its name in `record`.
+
+`findings` says what is wrong, on the ply, table, area or part it is about:
+
+| `kind` | Meaning |
+|---|---|
+| `broken_chain` | The chain of layers has a gap, a loop or a fork. The list ends there. |
+| `angle_without_reference` | An angle, and no direction it starts from |
+| `ambiguous` | The file says two things that cannot both be right, or does not say which one is meant: two angles from one direction, several lengths of a ply, or an area tied to several plies. No angle or thickness is chosen. An area is given with the first ply, and the others are named. |
+| `material_without_name` | A material without a name |
+| `count_differs` | The file states another count of plies, layers or tables than was read |
+| `no_place` | An area whose place the file does not give |
+| `too_many` | The file has more of something than is read, so the rest is left out |
+| `mirrored_part` | The part is mirrored, in the file or in the design |
+
+A mirrored part gets this message and no table, because its angles turn the other way. If a design
+has a part and its mirror image, the table is given for the part. The reply of `inspect.layups`
+names every kind in its schema.
+
+The import warns about properties it skips and about products that no top-level product reaches. It
+does not warn about a property whose value is in this list, nor about a ply that the list has. A ply
+with a solid of its own is still named, because its solid is left out.
+
+The list says what the file states. SolidCraft does not compare it with the shape, nor with what
+the design changes later. Of a core it reads the name and the material only. Not read: outlines of
+plies, ply pieces, the directions of the standard's first edition (`LAID_DEFINED_TRANSFORMATION`),
+and anything through the cadmpeg reader. A STEP export does not write the layup.
+
 ## Imported appearances
 
 Imported body colours and face colours are retained through later features. Body
