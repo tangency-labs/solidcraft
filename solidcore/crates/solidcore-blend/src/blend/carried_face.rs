@@ -612,6 +612,16 @@ pub struct Raised {
     pub ledge: bool,
 }
 
+/// The mouth of a hole in a carried face ([`raised`]).
+struct Mouth {
+    /// The face with the piece of it the hole is in as its own ([`Raised::faces`]).
+    piece: CarriedFace,
+    /// Its edges, as that piece uses them.
+    rim: Vec<(EdgeId, OrientType)>,
+    /// Its outline in the frame of the face's slab, a polygon ([`foot_outline`]).
+    outline: Loop2,
+}
+
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
 /// part's holes there and not as a pocket in what stands on the face.
 const BORE_BELOW: f64 = 1e-3;
@@ -805,7 +815,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         ..Raised::default()
     };
     let mut feet: Vec<Loop2> = Vec::new();
-    let mut mouths: Vec<(CarriedFace, Vec<(EdgeId, OrientType)>, Loop2)> = Vec::new();
+    let mut mouths: Vec<Mouth> = Vec::new();
     for &face in &faces {
         let loops = face_get_boundary_loops(b, face)?;
         let mut uses = loops.edges.into_iter().zip(loops.orientations);
@@ -843,7 +853,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 out.rims.extend(rim.into_iter().map(|(e, _)| e));
             } else {
                 let outline = foot_outline(k, b, c, &rim)?;
-                mouths.push((CarriedFace { face, ..*c }, rim, outline));
+                let piece = CarriedFace { face, ..*c };
+                mouths.push(Mouth {
+                    piece,
+                    rim,
+                    outline,
+                });
             }
         }
     }
@@ -852,7 +867,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     }
     out.lids = mouths
         .iter()
-        .map(|(_, _, outline)| lid(outline))
+        .map(|m| lid(&m.outline))
         .collect::<Result<_>>()?;
     let [contact, _] = c.contact;
     out.lid_depth = [-LID * contact, 0.0];
@@ -908,7 +923,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     } else {
         (holes_at(shallow)?, holes_at(0.5 * shallow)?)
     };
-    for (piece, rim, mouth) in &mouths {
+    for Mouth {
+        piece,
+        rim,
+        outline: mouth,
+    } in &mouths
+    {
         let mut under = under_mouths.iter().filter(|h| {
             halfway.iter().any(|o| still(h, o, shallow)) && mouth.holds(middle(h)) == Some(true)
         });
@@ -946,7 +966,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             continue;
         }
         let at = middle(&hole);
-        if square(&hole) && mouths.iter().any(|(_, _, m)| m.holds(at) == Some(true)) {
+        if square(&hole) && mouths.iter().any(|m| m.outline.holds(at) == Some(true)) {
             out.open_wider.push(Region2 {
                 outer: widened(&hole.reversed(), FOOT_SAMPLES),
                 holes: Vec::new(),
@@ -979,10 +999,10 @@ fn half_width(outline: &Loop2) -> f64 {
 /// How far below the face the holes under `mouths` are read: [`BORE_BELOW`] of the smallest mouth's
 /// half width or of the blend's `contact` distance, whichever is less, but far enough for a section
 /// exact within `tol` to tell a hole at an angle ([`BORE_ASIDE`]).
-fn mouth_depth<C, R>(mouths: &[(C, R, Loop2)], contact: f64, tol: f64) -> f64 {
+fn mouth_depth(mouths: &[Mouth], contact: f64, tol: f64) -> f64 {
     let least = mouths
         .iter()
-        .fold(contact, |least, (_, _, mouth)| least.min(half_width(mouth)));
+        .fold(contact, |least, m| least.min(half_width(&m.outline)));
     (BORE_BELOW * least).max(10.0 * tol / BORE_ASIDE)
 }
 
