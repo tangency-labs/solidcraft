@@ -47,6 +47,9 @@ pub struct DeleteFaceParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetFaceParams {
+    /// Copy the source appearance onto new faces with an unambiguous history (default true).
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     // Required in the schema (`faces_required`), optional in the type, as Delete Face's.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FaceRefs")]

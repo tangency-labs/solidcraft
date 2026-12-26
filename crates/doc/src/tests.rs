@@ -8911,6 +8911,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
         look: Look::custom([255, 0, 0], 1.0),
         name: Some(f0_names[0].clone()),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     doc.appearances.faces.push(FaceLook {
@@ -8919,6 +8920,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
         look: Look::custom([0, 255, 0], 0.7),
         name: Some(f0_names[1].clone()),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     // Overwrite face 0 on body 0 with a later override to verify last-write-wins ordering.
@@ -8928,6 +8930,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
         look: Look::custom([0, 0, 255], 0.5),
         name: Some(f0_names[0].clone()),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     doc.appearances.faces.push(FaceLook {
@@ -8936,6 +8939,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
         look: Look::custom([200, 100, 50], 1.0),
         name: Some(f1_names[0].clone()),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     doc.appearances.faces.push(FaceLook {
@@ -8944,6 +8948,7 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
         look: Look::custom([250, 240, 10], 0.4),
         name: Some(f3_names[0].clone()),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
 
@@ -10616,6 +10621,7 @@ fn rename_body_keys_batch_swaps_and_rotates_cycles_simultaneously() {
         look: red.clone(),
         name: Some("f0".into()),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     doc.appearances.faces.push(FaceLook {
@@ -10624,6 +10630,7 @@ fn rename_body_keys_batch_swaps_and_rotates_cycles_simultaneously() {
         look: green.clone(),
         name: Some("f1".into()),
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     doc.edgeless_bodies.insert("Motor (2)".into());

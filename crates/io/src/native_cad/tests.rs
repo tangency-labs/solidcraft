@@ -1657,6 +1657,7 @@ fn cadmpeg_step_keeps_a_faces_own_colour() {
         look: solidcraft_doc::appearance::Look::custom([255, 0, 0], 1.0),
         name: None,
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     let (bytes, warnings) = exported(&doc, "x.step", crate::Format::STEP).unwrap();

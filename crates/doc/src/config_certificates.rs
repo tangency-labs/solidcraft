@@ -1306,6 +1306,7 @@ mod tests {
             look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None, origin: None },
             name: Some("F1:+z".into()),
             strict_name: false,
+            name_only: false,
             certificate: Some(FaceCertificate::Box { axis: 2, high: true }),
         });
         let error = crate::format::read(&doc.to_json()).unwrap_err().to_string();

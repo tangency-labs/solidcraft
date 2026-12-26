@@ -104,6 +104,7 @@ fn face(doc: &mut Document, body: &str, look: Look) {
         look,
         name: None,
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
 }
@@ -969,6 +970,7 @@ fn canonical_mesh_keeps_material_variants_separate() {
         look,
         name: None,
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();

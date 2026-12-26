@@ -21,11 +21,15 @@ macro_rules! sketch_target_doc {
 /// when a feature is redefined.
 ///
 /// - `feature_common_doc!()`: `name`, `body_name` and `body_names`.
+/// - `feature_common_doc!(transfer_appearance)`: copy paint from a tool or picked face.
 /// - `feature_common_doc!(all_bodies_touched)`: those, and `all_bodies_touched`, for a command
 ///   whose contract takes it.
 /// - `feature_common_doc!(body_names)`: `body_names` alone, for a note that describes `name` and
 ///   `body_name` in its own words because the command uses them differently.
 macro_rules! feature_common_doc {
+    (transfer_appearance) => {
+        "; transfer_appearance?: bool (default true on creation, copy an unambiguous tool or face appearance to new faces)"
+    };
     () => {
         concat!(
             "; name?: string (the feature's name in the timeline; default: a numbered name such as Fillet1); ",
@@ -208,7 +212,6 @@ pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;
-pub(crate) use features::copy_pairs_for;
 pub(crate) use features::copy_sources_of;
 pub(crate) use features::edge_ref_form;
 pub(crate) use features::explicit_plane;
@@ -240,6 +243,7 @@ pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
+pub(crate) use features::{copy_pairs_for, transfer_appearance};
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
 pub(crate) use features_more::SNAP_KINDS;

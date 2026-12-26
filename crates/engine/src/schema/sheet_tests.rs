@@ -81,6 +81,7 @@ fn schemas_and_the_key_check_agree() {
             "start_setback",
             "symmetric",
             "then",
+            "transfer_appearance",
             "type",
         ]),
     );

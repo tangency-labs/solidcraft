@@ -1633,7 +1633,7 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "too many face appearances"));
             }
             let name = st_names.iter().find(|(b, p, _)| b == body && p.dist(*pt) < 1e-12).and_then(|(_, _, n)| n.clone());
-            a.faces.push(FaceLook { body: body.clone(), point: *pt, look: l.clone(), name, strict_name: false, certificate: None });
+            a.faces.push(FaceLook { body: body.clone(), point: *pt, look: l.clone(), name, strict_name: false, name_only: false, certificate: None });
         }
     }
     for c in &comps {
@@ -1657,7 +1657,11 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         doc.appearances.faces.retain(|f| {
-            let idx = st.body(&f.body).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, f.point));
+            let mb = st.body(&f.body);
+            // A carried look is on a face by its name alone: one that waits for its face stays,
+            // however near its point is.
+            let idx = mb.filter(|_| !f.name_only).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, f.point));
+            let carried = f.name.as_deref().filter(|_| f.name_only).zip(mb);
             !picked.iter().any(|(b, i, name)| {
                 *b == f.body
                     && (f
@@ -1665,7 +1669,8 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
                         .as_ref()
                         .zip(name.as_ref())
                         .is_some_and(|(a, b)| solidcraft_doc::naming::strip_piece(a) == solidcraft_doc::naming::strip_piece(b))
-                        || (!f.strict_name && i.is_some() && *i == idx))
+                        || (!f.strict_name && i.is_some() && *i == idx)
+                        || carried.zip(*i).is_some_and(|((name, mb), i)| solidcraft_doc::naming::face_has_name(mb, i, name)))
             })
         });
     }

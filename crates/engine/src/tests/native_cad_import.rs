@@ -363,6 +363,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         section_face_order: false,
         sheet_walls: Vec::new(),
         plate_face_history: false,
+        transfer_appearance: false,
         closed_surface_models: false,
         pattern_names_in_order: false,
         pattern_names_by_place: false,

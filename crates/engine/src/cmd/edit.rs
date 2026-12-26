@@ -6987,6 +6987,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.participant_features = new.participant_features;
         }
         slot.keep_removed = keep_removed;
+        if params.get("transfer_appearance").is_some_and(Value::is_boolean) {
+            slot.transfer_appearance = new.transfer_appearance;
+        }
         // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;

@@ -619,6 +619,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.participants = participants;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            nf.transfer_appearance = f.transfer_appearance;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // A copied Frame Member names its faces as its original does (by line), so a face
@@ -695,6 +696,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh();
     keep_axes_with_profiles(s, &turned);
+    // A pasted pattern has no pre-edit copy snapshot. Paint its initial outputs
+    // now, while a failed transfer can still roll back the paste.
+    for pasted in &made {
+        let id = pasted.id;
+        if s.doc.feature(id).is_some_and(|f| f.transfer_appearance && !f.suppressed && matches!(f.kind, FeatureKind::Pattern { .. }))
+            && s.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale)
+        {
+            super::transfer_appearance(s, id, None)?;
+        }
+    }
     let errors: Vec<PasteError> = made
         .iter()
         .map(|m| m.id)

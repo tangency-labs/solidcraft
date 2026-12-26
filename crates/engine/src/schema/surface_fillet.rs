@@ -58,6 +58,9 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceFilletParams {
+    /// Copy unambiguous source face appearances to the retained faces and round. Defaults to true on creation.
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// One of the two faces. Its body keeps the result with `trim` both or first (when it is a
     /// surface; with a solid here, the surface `b` keeps it).
     pub a: FilletFace,
@@ -234,6 +237,9 @@ impl<'de> Deserialize<'de> for ChamferReferenceParam {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceChamferParams {
+    /// Copy unambiguous source face appearances to the retained faces and bevel. Defaults to true on creation.
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// One of the two faces (not necessarily the reference surface: see `reference`). Its body keeps
     /// the result with `trim` both or first.
     pub a: FilletFace,

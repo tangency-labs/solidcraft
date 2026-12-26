@@ -4258,6 +4258,7 @@ fn inherit_faces(
             look: look.clone(),
             name: Some(face_name.clone()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         };
         assignments.push(face.clone());

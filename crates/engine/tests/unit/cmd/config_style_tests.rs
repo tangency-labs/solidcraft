@@ -141,6 +141,7 @@ fn strict_face_missing_lineage_never_retargets_and_rolls_back() {
         point: cad_values::Vec3::new(5., 5., 10.),
         name: Some(format!("F{other}:+z")),
         strict_name: true,
+        name_only: false,
         certificate: None,
         look,
     });

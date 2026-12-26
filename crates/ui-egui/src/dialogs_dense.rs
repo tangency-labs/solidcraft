@@ -1682,7 +1682,47 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(operation) = trailing_cut_options(&d.kind) {
         cut_options(host, &mut d.extra, operation);
     }
+    transfer_appearance_row(app, d, host);
     enter
+}
+
+/// Copy once at creation. Editing dimensions must leave subsequent paint edits alone.
+pub(super) fn transfer_appearance_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    use crate::dialogs_surface::Surf;
+    let offers_transfer = match &d.kind {
+        Kind::Move { .. } => {
+            crate::dialogs_move::object(d) == crate::dialogs_move::OBJECT_BODIES
+                && (crate::dialogs_move::copies(d) || crate::dialogs_move::several_destinations(d))
+        }
+        Kind::PatternRect { .. } => {
+            d.extra.get("join").and_then(Value::as_bool) != Some(true)
+                && d.inputs.first().is_some_and(|i| !i.items.is_empty() && i.items.iter().all(|item| matches!(item, Sel::Body { .. })))
+        }
+        Kind::Sheet(crate::dialogs_sheet::Sm::Flange { ty: 1, .. })
+        | Kind::Extrude { .. }
+        | Kind::Revolve { .. }
+        | Kind::Loft { .. }
+        | Kind::Sweep { .. }
+        | Kind::Combine { .. }
+        | Kind::Fillet { .. }
+        | Kind::Shell { .. }
+        | Kind::OffsetFaces { .. }
+        | Kind::Surface(
+            Surf::Thicken { .. } | Surf::Offset { .. } | Surf::Stitch { .. } | Surf::Unstitch | Surf::Fillet { .. } | Surf::Chamfer { .. },
+        ) => true,
+        _ => false,
+    };
+    if d.editing.is_none() && offers_transfer && app.session.doc.has_transferable_appearance(&app.session.model.state()) {
+        let mut transfer = d.extra.get("transfer_appearance").and_then(Value::as_bool).unwrap_or(true);
+        render(host, [Field::toggle("transfer_appearance", "ui.transfer_appearance", &mut transfer).with_help(tr!("ui.transfer_appearance_tip"))]);
+        if transfer {
+            d.extra.remove("transfer_appearance");
+        } else {
+            d.extra.insert("transfer_appearance".into(), json!(false));
+        }
+    } else {
+        d.extra.remove("transfer_appearance");
+    }
 }
 
 /// The operation of a window whose only option is Keep Removed Material (#29393), whose Options

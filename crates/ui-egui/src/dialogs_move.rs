@@ -466,7 +466,7 @@ fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
 }
 
 /// Whether Create Copy is ticked. A move opened on a pasted component never copies it.
-fn copies(d: &Dialog) -> bool {
+pub(crate) fn copies(d: &Dialog) -> bool {
     !pasted(d) && d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false)
 }
 
@@ -1752,6 +1752,9 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
     };
     if d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false) {
         p["copy"] = json!(true);
+        if d.extra.get("transfer_appearance").and_then(Value::as_bool) == Some(false) && p.get("occurrences").is_none() {
+            p["transfer_appearance"] = json!(false);
+        }
     } else {
         let keep = keeps_axes(app, d);
         let bodies = names(&p);

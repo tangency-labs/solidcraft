@@ -1728,6 +1728,8 @@ fn build_to(
                 if let Some(name) = &face.name {
                     let Some(hit) = solidcraft_doc::naming::locate_face_on_body(&state, Some(&face.body), name, face.point)
                         .filter(|hit| state.bodies.get(hit.body).is_some_and(|body| body.name == face.body))
+                        // A carried look that waits for its face is on no face to copy it from.
+                        .filter(|hit| !face.name_only || solidcraft_doc::naming::face_has_name(source_body, hit.face, name))
                     else {
                         left_out_face_appearances.insert(face.body.clone());
                         continue;
@@ -1739,6 +1741,7 @@ fn build_to(
                 }
                 face.point = solidcraft_doc::apply_point(source.model_body_offset(source_body).unwrap_or(&solidcraft_doc::IDENTITY), face.point);
                 face.name = None;
+                face.name_only = false;
             } else if let Some(name) = &mut face.name {
                 *name = solidcraft_doc::remap_topology(name, &features, &bodies);
             }
