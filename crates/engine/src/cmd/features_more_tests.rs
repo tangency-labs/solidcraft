@@ -11154,6 +11154,43 @@ fn a_loft_meets_the_extrusion_below_its_face_with_the_continuity_asked() {
     }
 }
 
+/// A loft end above g0 follows the walls beside the face its sketch is on (#20545), also when an
+/// edit leans those walls after the sketch, which stays as it was.
+#[test]
+fn a_loft_end_follows_the_walls_beside_its_face_after_an_edit() {
+    let built = |lean: &str| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "lean", "expression": lean}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "operation": "new", "body_name": "Stock"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}, "project_edges": false, "name": "Mouth"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Small"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 9}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "taper": "lean", "operation": "intersect", "targets": ["Stock"]}));
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "Mouth"}, {"sketch": "Small"}], "continuity": ["g1", "g0"], "operation": "new", "body_name": "Neck"}),
+        );
+        s
+    };
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Neck").unwrap().body).unwrap().volume;
+    let mut s = built("5 deg");
+    let before = volume(&s);
+    run(&mut s, "parameters.change", json!({"name": "lean", "expression": "15 deg"}));
+    let fresh = volume(&built("15 deg"));
+    assert!((before - fresh).abs() > 1.0, "the walls' lean changes the loft: {before} and {fresh}");
+    assert!((volume(&s) - fresh).abs() < 1e-9 * fresh, "{} after the edit, {fresh} built so", volume(&s));
+}
+
 /// Without `continuity`, or with both ends g0, the loft is the one it always was, bit for bit; the
 /// field is saved only above g0, and a design keeps it through saving and reopening and through a
 /// redefine that names none (#20545).

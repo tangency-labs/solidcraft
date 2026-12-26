@@ -2145,6 +2145,52 @@ fn a_combine_cut_that_takes_the_whole_target_says_so() {
     assert!(small && !half.contains("removes all of"), "{half:?}");
 }
 
+/// Features that work on named bodies or sketches alone are restored after a change to a body
+/// they do not name: a loft, a tapered extrude, a split by a plane, a vertex chamfer, a face
+/// moved by numbers and a bounding solid.
+#[test]
+fn a_change_to_another_body_restores_features_that_do_not_read_it() {
+    use serde_json::json;
+    let at = |z: f64| json!({"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": z.to_string()});
+    let plate = |x: &str, length: &str| json!({"type": "box", "corner": [x, "0", "0"], "length": length, "width": "10", "height": "10", "operation": "new_body"});
+    let mut doc = Document::new("reads");
+    doc.set_param("w", "10 mm", None, None).unwrap();
+    add_in(&mut doc, 0, "Edited", plate("-300", "w"));
+    for (name, x) in [("P", "0"), ("Q", "20"), ("R", "40"), ("S", "60")] {
+        add_in(&mut doc, 0, name, plate(x, "10"));
+    }
+    for f in &mut doc.features {
+        f.body_names = vec![f.name.clone()];
+    }
+    add_in(&mut doc, 0, "Split", json!({"type": "split", "body": "P", "plane": at(5.0)}));
+    add_in(&mut doc, 0, "Corner", json!({"type": "vertex_chamfer", "vertices": [[30, 10, 10]], "distance": "1", "body": "Q"}));
+    add_in(
+        &mut doc,
+        0,
+        "Lifted",
+        json!({"type": "transform_face", "face": [45, 5, 10], "body": "R", "translate": ["0", "0", "1"], "rotate_axis": [0, 0, 1], "angle": "0"}),
+    );
+    add_in(&mut doc, 0, "Bounds", json!({"type": "bounding_solid", "bodies": ["S"], "margin": "1"}));
+    let plane = |v: serde_json::Value| serde_json::from_value::<PlaneRef>(v).unwrap();
+    circle_extrude(&mut doc, 0, "Low", plane(at(0.0)), Vec2::new(100.0, 0.0), 5.0, "3", "new_body");
+    circle_extrude(&mut doc, 0, "High", plane(at(20.0)), Vec2::new(100.0, 0.0), 3.0, "3", "new_body");
+    let sketches: Vec<u64> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
+    if let Some(FeatureKind::Extrude { extent, .. }) = doc.features.iter_mut().find(|f| f.name == "Low").map(|f| &mut f.kind) {
+        extent.taper = Some("5".into());
+    }
+    let sections: Vec<_> = sketches.iter().map(|s| json!({"sketch": s, "profiles": {"type": "all"}})).collect();
+    add_in(&mut doc, 0, "Loft", json!({"type": "loft", "sections": sections, "operation": "new_body"}));
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| (&r.name, &r.error)).collect::<Vec<_>>());
+    let all = m.last_recomputed;
+    assert_eq!(all, doc.features.len());
+    doc.set_param("w", "12 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (1, all - 1), "only the edited box");
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+}
+
 /// A parameter that drives the first feature of the timeline, with the bodies after it each cut
 /// by a combine: only the first body and its cut are recomputed, every other cut is restored.
 #[test]

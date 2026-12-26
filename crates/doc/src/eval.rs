@@ -8730,11 +8730,12 @@ impl Feature {
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by
     /// numbers or a construction plane (its projections reading the bodies and sketches they
     /// name), an extrude or revolve from a sketch of its component on the bodies it names or its
-    /// component's bodies (no To / From Object, To Next or taper; Through All with no target bodies
-    /// reads every body), a pipe along curves of a sketch of its component on the same bodies, a
-    /// fillet or chamfer of
-    /// the body its edges lie on (#6183), an import (the file it names, and nothing of the
-    /// model), a boundary surface through curves of a sketch of its component, a hole at points of
+    /// component's bodies (no To / From Object or To Next; Through All with no target bodies
+    /// reads every body), a loft through sketches of its component on the same bodies (both ends
+    /// g0), a pipe along curves of a sketch of its component on the same bodies, a split by a plane
+    /// given by numbers or a construction plane, a vertex chamfer or moved face of the body it
+    /// names, a bounding solid about the bodies it names, a fillet or chamfer of the body its edges
+    /// lie on (#6183), an import (the file it names, and nothing of the model), a boundary surface through curves of a sketch of its component, a hole at points of
     /// a sketch of its component on the bodies it names and those about its axes
     /// ([`hole_axis_reads`]), or on every body when it is tapped or names none. Construction
     /// geometry it names is in its key already ([`construct_digest`]). Never with a face picked by
@@ -8754,6 +8755,7 @@ impl Feature {
                 | FeatureKind::OffsetFace { body: Some(_), .. }
                 | FeatureKind::DeleteFace { body: Some(_), .. }
                 | FeatureKind::Dome { body: Some(_), .. }
+                | FeatureKind::TransformFace { .. }
         );
         // A fillet or chamfer finds its edges by name on its own body alone; a thread or a
         // body-scoped face feature may name faces on its target bodies alone.
@@ -9050,12 +9052,11 @@ impl Feature {
                 Some(read)
             }
             FeatureKind::Extrude { sketch: s, extent, targets, .. }
-                // To Next reads every body in its way, which the bodies it operates on don't say.
+                // To Next reads every body in its way, which the bodies it operates on don't say. A
+                // taper reads the profiles alone, as a straight extrude does.
                 if extent.to.is_none()
                     && extent.from.is_none()
                     && extent.to2.is_none()
-                    && extent.taper.is_none()
-                    && extent.taper2.is_none()
                     && !extent.to_next =>
             {
                 let mut read_bodies = operated(self, feature_op(self))?;
@@ -9070,6 +9071,38 @@ impl Feature {
                     }
                 }
                 Some(Reads { bodies: read_bodies, ..sketch(s)? })
+            }
+            // A loft reads the sketches of its sections, guide rails and centerline, and the bodies
+            // it cuts or joins (a new body: none), as an extrude of such sketches does. With an end
+            // above g0 it also reads the walls beside the face that end's sketch is on
+            // ([`loft_end_draft`]).
+            FeatureKind::Loft { sections, rails, centerline, continuity, .. } if *continuity == [kernel::Continuity::G0; 2] => {
+                let mut read = Reads { bodies: operated(self, feature_op(self))?, ..Reads::default() };
+                let guides = rails.iter().chain(centerline).flat_map(crate::SweepRail::sketches);
+                for s in sections.iter().map(|section| section.sketch).chain(guides) {
+                    read.sketches.extend(sketch(&s)?.sketches);
+                }
+                read.sketches.sort_unstable();
+                read.sketches.dedup();
+                Some(read)
+            }
+            // A split by a plane given by numbers or a construction plane reads the body it splits.
+            // By a face, a sheet or sketch curves it reads those too.
+            FeatureKind::Split { body, plane, plane_trim: None, tool: None, tool_bodies, sketch: None, line: None, curves, .. }
+                if tool_bodies.is_empty() && curves.is_empty() && fixed_plane(plane) =>
+            {
+                bodies(named(std::slice::from_ref(&body.0))?)
+            }
+            FeatureKind::VertexChamfer { body: Some(n), .. } => bodies(named(std::slice::from_ref(&n.0))?),
+            FeatureKind::TransformFace { body: n, .. } => bodies(body_with_scoped_faces(n)?),
+            // The box about the bodies it names, each body of such a name: about its component's
+            // contents, or about every body when it names none, it reads more.
+            FeatureKind::BoundingSolid { bodies: bounded, contents: false, .. } if !bounded.is_empty() => {
+                let mut read = named(&crate::plain::<String, _>(bounded))?;
+                read.extend(st.bodies.iter().enumerate().filter(|(_, b)| bounded.iter().any(|n| *n == b.name)).map(|(i, _)| i));
+                read.sort_unstable();
+                read.dedup();
+                bodies(read)
             }
             // A pipe along curves of a sketch of its component reads that sketch and the bodies it
             // cuts or joins (a new body: none), as an extrude of such a sketch does: its path is
