@@ -994,17 +994,16 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     let design = !crate::documents::active_is_blank(app);
     let primary = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
     let shift = if cfg!(target_os = "macos") { "⇧" } else { "Shift+" };
-    let recover: start_page::Label<'_> = if app.recoverable.is_empty() {
-        app.tr_label("Recover").into()
-    } else {
-        format!("{} ({})", app.tr_label("Recover"), app.recoverable.len()).into()
-    };
+    let recovery_ready = crate::recovery_ui::offer_ready(app);
+    let entries = crate::recovery_ui::offered(app);
+    let recover: start_page::Label<'_> =
+        if entries.is_empty() { app.tr_label("Recover").into() } else { format!("{} ({})", app.tr_label("Recover"), entries.len()).into() };
     let export = design || (crate::drawing_workspace::active(app) && app.session.open_drawing.is_some());
     let nav: [(&str, start_page::Label<'_>, String, Option<Section>, bool, FileAction); 12] = [
         ("home:start", app.tr_label("Start").into(), String::new(), Some(Section::Start), true, FileAction::Section(Section::Start)),
         ("home:new", app.tr_label("New").into(), format!("{primary}N"), None, true, FileAction::New("preferred")),
         ("home:open", tr!(app, "ui.open").into(), format!("{primary}O"), None, true, FileAction::Open),
-        ("home:recover", recover, String::new(), Some(Section::Recovery), true, FileAction::Section(Section::Recovery)),
+        ("home:recover", recover, String::new(), Some(Section::Recovery), recovery_ready, FileAction::Section(Section::Recovery)),
         ("home:save", tr!(app, "ui.save").into(), format!("{primary}S"), None, design, FileAction::Save),
         ("home:save_as", tr!(app, "ui.save_as").into(), format!("{primary}{shift}S"), None, design, FileAction::SaveAs),
         ("home:export", tr!(app, "home.export").into(), String::new(), Some(Section::Export), export, FileAction::Section(Section::Export)),
@@ -1044,16 +1043,17 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
 }
 
 fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
-    let banner = app.recoverable.first().filter(|_| !app.home.recovery_banner_hidden).map(|entry| {
+    let entries = crate::recovery_ui::offered(app);
+    let banner = entries.first().filter(|_| !app.home.recovery_banner_hidden).map(|entry| {
         let filename = entry
             .path
             .as_deref()
             .and_then(|path| std::path::Path::new(path).file_name())
             .map(|name| name.to_string_lossy())
             .unwrap_or_else(|| entry.name.as_str().into());
-        let single = app.recoverable.len() == 1;
+        let single = entries.len() == 1;
         start_page::Banner {
-            title: tr!("home.recovery_count", count = &app.recoverable.len().to_string()).into(),
+            title: tr!("home.recovery_count", count = &entries.len().to_string()).into(),
             before_filename: " · ".into(),
             filename,
             after_filename: format!(" · {}", crate::recovery_ui::ago(entry.saved_at)).into(),
@@ -1246,8 +1246,7 @@ pub(crate) fn recent_time_at(app: &SolveApp, time: u64, now: u64) -> String {
 }
 
 fn recovery_body(app: &SolveApp) -> start_page::Reviews<'_, FileAction> {
-    let items = app
-        .recoverable
+    let items = crate::recovery_ui::offered(app)
         .iter()
         .take(20)
         .enumerate()
@@ -1384,7 +1383,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         FileAction::About => crate::help::run(app, ctx, "about"),
         FileAction::Link(id) => crate::help::run(app, ctx, id),
         FileAction::Recovery(index, recover) => {
-            if let Some(entry) = app.recoverable.get(index).cloned() {
+            if let Some(entry) = crate::recovery_ui::offered(app).get(index).cloned() {
                 crate::recovery_ui::apply(app, entry, recover);
             }
         }

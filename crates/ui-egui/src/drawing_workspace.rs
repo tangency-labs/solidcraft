@@ -393,6 +393,11 @@ pub fn reset_document(app: &mut SolveApp) {
     app.drawing_workspace = State::default();
 }
 
+/// A command in hand, excluding the inspector that simply follows selection.
+pub(crate) fn tool_active(app: &SolveApp) -> bool {
+    app.drawing_workspace.options.is_some() && app.drawing_workspace.shown_for.is_none()
+}
+
 pub(crate) fn placing_view(app: &SolveApp) -> bool {
     app.drawing_workspace.placement.is_some()
 }

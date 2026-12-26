@@ -554,6 +554,7 @@ impl eframe::App for App {
         // backend retry), and a new graphics API is confirmed only once it drew the view.
         if !self.up && self.frames >= 2 && self.setup.settled() {
             self.up = true;
+            solidcraft_ui_egui::recovery_ui::app_up(&mut self.solve);
             mark("app up (3D view ready)");
             solidcraft_engine::crash::phase(solidcraft_engine::crash::RUNNING);
             if let Some((path, attempt)) = self.backend_attempt.take()
@@ -2728,6 +2729,7 @@ pub fn run() -> eframe::Result {
                 setup = setup.beside(move |a: &mut App, ctx| view_step(a, ctx, &gpu_setup));
             }
         }
+        let mut scan = None;
         let setup = setup
             .then(if opening { "starting.design" } else { "" }, move |a: &mut App, _ctx| {
                 solidcraft_engine::crash::phase("design");
@@ -2761,18 +2763,34 @@ pub fn run() -> eframe::Result {
                     app.home.show(rev);
                 }
             })
-            .then("starting.recovery", move |a: &mut App, _ctx| {
+            .until("starting.recovery", move |a: &mut App, _ctx| {
+                use solidcraft_ui_egui::recovery_ui::Startup;
+                use solidcraft_ui_egui::starting::{Poll, Worker};
+
                 solidcraft_engine::crash::phase("recovery");
                 let app = &mut a.solve;
                 // Autosave, and offer what crashed sessions left behind.
                 if let Some(dir) = recovery_dir.as_ref() {
-                    solidcraft_ui_egui::recovery_ui::start(app, dir, std::time::Duration::MAX);
+                    // Keep drawing the starting page during folder I/O. No autosave or
+                    // restore runs against a partial scan, even on a slow drive.
+                    if scan.is_none() {
+                        let folder = dir.clone();
+                        match Worker::spawn("recovery scan", _ctx.clone(), move || Startup::scan(&folder)) {
+                            Ok(worker) => scan = Some(worker),
+                            Err(error) => log::warn!("recovery: scanning on the window thread: {error}"),
+                        }
+                    }
+                    let startup = match scan.as_ref().map(Worker::poll) {
+                        Some(Poll::Running) => return false,
+                        Some(Poll::Done(result)) => result,
+                        Some(Poll::Failed) | None => Startup::scan(dir),
+                    };
+                    startup.install(app, std::time::Duration::MAX);
                     solidcraft_ui_egui::prefs::set_autosave(app);
                     // The copies follow every change, so a start after a crash loses nothing.
                     if let Some(autosave) = app.autosave.as_mut() {
                         autosave.keep_current = true;
                     }
-                    solidcraft_engine::recovery::prune_open_designs(dir);
                     // After a crash: its unsaved designs come back without asking.
                     if let Some(runs) = &restore {
                         solidcraft_ui_egui::recovery_ui::restore_after_crash(app, runs);
@@ -2810,6 +2828,7 @@ pub fn run() -> eframe::Result {
                 }
                 mark("app created");
                 solidcraft_engine::crash::phase("first frame");
+                true
             });
         Ok(App {
             // Before `app` moves: the settings as read, already on disk.
