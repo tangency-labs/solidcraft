@@ -515,6 +515,48 @@ fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
     crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()
 }
 
+/// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
+/// size) and that edge's persistent name. Checks both exact curve picking (`kernel::comb_edge_near`,
+/// which skips periodic seams) and the cached polyline's nearest edge on its exact curve
+/// (`kernel::edge_closest_point`), so curved edges are not beat by chord sag and direct picks on a
+/// periodic seam still find the seam. Falls back to `nearest_edge` when exact curve queries are
+/// unavailable (for example on a non-solidcore body). `None` when `at` is not finite, lies out of
+/// reach, or the edge has no persistent name.
+fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
+    if !at.is_finite() {
+        return None;
+    }
+    let tol = (b.body.size() * 1e-3).max(1e-3);
+    let reach = tol * 10.0;
+    if !b.body.edges_may_reach(at, reach) {
+        return None;
+    }
+    let comb = kernel::comb_edge_near(&b.body, at);
+    let mut best = comb.as_ref().ok().and_then(|&hit| hit).filter(|(d, _)| d.is_finite());
+    // `comb_edge_near` skips periodic seams; refine the cached polyline's nearest edge onto its
+    // exact curve too so a pick directly on a seam still finds it.
+    let polyline_hit = b
+        .edge_lines()
+        .nearest(at)
+        .filter(|&edge| best.is_none_or(|(_, be)| be != edge))
+        .and_then(|edge| kernel::edge_closest_point(&b.body, edge, at).ok().flatten().map(|q| (q.dist(at), edge)))
+        .filter(|(d, _)| d.is_finite() && best.is_none_or(|(bd, _)| *d < bd));
+    if let Some(hit) = polyline_hit {
+        best = Some(hit);
+    }
+    if best.is_none() && comb.is_err() {
+        let (edge, poly_d) = b.body.nearest_edge(at, tol).ok().flatten()?;
+        let dist = kernel::edge_closest_point(&b.body, edge, at).ok().flatten().map(|q| q.dist(at)).filter(|d| d.is_finite()).unwrap_or(poly_d);
+        best = Some((dist, edge));
+    }
+    let (dist, edge) = best?;
+    if !(dist.is_finite() && dist <= reach) {
+        return None;
+    }
+    let name = crate::naming::edge_name_index(b).names.get(edge).filter(|n| !n.is_empty()).cloned()?;
+    Some((dist, name))
+}
+
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
 /// their triangles are the body itself.
 pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
@@ -773,7 +815,10 @@ pub(crate) fn exact_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Resul
 /// The record curves of curve `curve` of `ss`, each with its interval, in drawing order, and why
 /// they are not its exact form when they are not ([`NotExact`]): one reading of a sketch curve,
 /// which [`sketch_curves`] takes as it is and [`exact_sketch_curve`] only where it is exact.
-fn read_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<(Vec<(Curve, [f64; 2])>, Option<NotExact>)> {
+///
+/// # Errors
+/// No curve of that id, one with no length, or one with numbers that are not finite.
+pub fn read_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<(Vec<(Curve, [f64; 2])>, Option<NotExact>)> {
     if let Some(wire) = ss.sketch.wires.iter().find(|wire| wire.id == curve) {
         // A brush stroke is ink, never a curve to follow exactly, whatever it is drawn through.
         let brush = wire.ink_diameter.is_some().then_some(NotExact::Brush);
@@ -1080,7 +1125,15 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name, body } => {
-            let (b, fi) = axis_face(st, *at, name, body)?;
+            let (b, fi) = if let Some(name) = name {
+                let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, *at)
+                    .ok_or_else(|| DocError::reselect(name))?;
+                let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
+                (body, hit.face)
+            } else {
+                let (body, face, _) = face_of(st, *at, name, body)?;
+                (body, face)
+            };
             // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
             match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
                 Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),
@@ -1089,29 +1142,6 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
         }
         _ => Err(bad(MODEL_AXIS_REFS)),
     }
-}
-
-/// The body and the face index of the face an axis is taken from ([`model_line`]): the named
-/// face, else the face at `at`.
-fn axis_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Option<crate::BodyName>) -> Result<(&'a ModelBody, usize)> {
-    if let Some(name) = name {
-        let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, at).ok_or_else(|| DocError::reselect(name))?;
-        let body = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
-        return Ok((body, hit.face));
-    }
-    let (body, face, _) = face_of(st, at, name, body)?;
-    Ok((body, face))
-}
-
-/// The size of the body whose round face `g` names, when `g` is a face an axis is read off
-/// ([`model_axis`]): the length over which that axis is known to the kernel's zone tolerance
-/// (a face held as a spline is the surface the kernel finds within that tolerance of it).
-/// `None` for any other reference, and for a body of no finite size above 0.
-pub fn axis_face_body_size(st: &ModelState, g: &GeoRef) -> Result<Option<f64>> {
-    let GeoRef::Face { at, name, body } = g else { return Ok(None) };
-    let (b, _) = axis_face(st, *at, name, body)?;
-    let size = b.body.size();
-    Ok((size.is_finite() && size > 0.0).then_some(size))
 }
 
 /// A flat face that meets the straight body edge `g` picks, as its body's name, its index and a
@@ -1477,6 +1507,39 @@ pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSt
     object_at(&Ctx { doc, vals, st, depth: 0, component }, r)
 }
 
+/// The centre of the circle that is the whole outer edge of flat face `face`, whatever holes the
+/// face has: one round edge, or its pieces where the circle is split. `None` for a face that is not
+/// flat and for another outline, one only near a circle included.
+fn round_outline_centre(body: &kernel::Body, face: usize) -> Option<Vec3> {
+    let plane = body.planar_face(face)?;
+    let tol = 1e-6 * (1.0 + body.size());
+    body.face_pcurves(face).ok()?.iter().find_map(|edges| {
+        let mut circles = edges.iter().map(|used| {
+            let (centre, _, radius) = kernel::datum::edge_circle(body, usize::try_from(used.edge).ok()?).ok()?;
+            Some((centre, (plane.to_local(centre), radius)))
+        });
+        let (centre, first) = circles.next()??;
+        // A closed loop that stays on one circle goes all the way round it. Holes run the other way
+        // round the face than its outer edge does.
+        let round = circles.all(|c| c.is_some_and(|(_, circle)| kernel::affine::same_circle(first, circle, tol)));
+        (round && crate::project::loop_area(edges).is_some_and(|area| area > 0.0)).then_some(centre)
+    })
+}
+
+/// Where a construction point made from the one pick `g` stands: the centre of a flat round face,
+/// such as the end of a cylinder (#36683), else what [`point`] reads. Only the point commands take
+/// such a face: a plane or axis built from a flat face reads the face as a plane, and must not
+/// find a point in it instead.
+fn picked_centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
+    if let GeoRef::Face { at, name, body } = g {
+        let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
+        if let Some(c) = round_outline_centre(&b.body, fi) {
+            return Ok(c);
+        }
+    }
+    point(ctx, g)
+}
+
 /// The centre of a round edge, sketch circle, sphere or torus.
 fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
@@ -1500,6 +1563,10 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
         }
         GeoRef::Face { at, name, body } => {
             let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
+            // Flat on a plane, or on a spline surface that is flat (as an imported face can be).
+            if b.body.planar_face(fi).is_some() {
+                return Err(bad("a flat face gives no centre here: pick the round edge instead"));
+            }
             // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
             match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
                 Some(s) => kernel::datum::surface_centre(s).map_err(|e| worded(Asked::CentreFace, e)),
@@ -2122,8 +2189,11 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
 
 pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
     match d {
-        PointDef::At { point: p } => point(ctx, p),
-        PointDef::Center { of } => centre(ctx, of),
+        PointDef::At { point: p } => picked_centre(ctx, p),
+        PointDef::Center { of } => match of {
+            GeoRef::Face { .. } => picked_centre(ctx, of),
+            _ => centre(ctx, of),
+        },
         PointDef::TwoEdges { a, b } => kernel::datum::lines_closest(line(ctx, a)?, line(ctx, b)?).map_err(|e| worded(Asked::TwoEdges, e)),
         PointDef::ThreePlanes { a, b, c } => {
             let (pa, pb, pc) = (plane(ctx, a)?, plane(ctx, b)?, plane(ctx, c)?);
@@ -2440,9 +2510,11 @@ impl GeoRef {
         }
     }
 
-    /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
-    /// body, and keeps the body where several bodies have a face of the name (#31340, #33219). A
-    /// body with no face at the point names none, so the face there is named as with no body given.
+    /// [`Self::name_picks`] of a pick made on the body called `picked`: a face or edge is named on
+    /// that body when it has one within the pick reach, and a face keeps the body where several
+    /// bodies have a face of the name (#31340, #33219; an edge stores only its persistent name). A
+    /// body with no face or edge at the point names none, so the pick is named as with no body
+    /// given (for edges, on the body with the nearest edge).
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
         match self {
             GeoRef::Face { at, name: name @ None, body } => {
@@ -2473,13 +2545,13 @@ impl GeoRef {
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
-                for b in bodies(st) {
-                    let tol = (b.body.size() * 1e-3).max(1e-3);
-                    if b.body.nearest_edge(*at, tol).ok().flatten().is_some_and(|(_, d)| d <= tol * 10.0) {
-                        *name = crate::naming::edge_names_at(b, &[*at]).into_iter().next().filter(|n| !n.is_empty());
-                        break;
-                    }
-                }
+                let on_picked = picked.and_then(|p| bodies(st).find(|b| b.name == p)).and_then(|b| edge_name_on(b, *at)).map(|(_, n)| n);
+                *name = on_picked.or_else(|| {
+                    let found: Vec<(f64, f64, String)> =
+                        bodies(st).filter_map(|b| edge_name_on(b, *at).map(|(d, n)| (d, crate::name_lookup::on_tolerance(b), n))).collect();
+                    let (nearest, nearest_tie) = found.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(d, tie, _)| (*d, *tie))?;
+                    found.into_iter().find(|(d, tie, _)| d - nearest <= nearest_tie.max(*tie)).map(|(_, _, n)| n)
+                });
             }
             GeoRef::Vertex { at, edges: edges @ None } => {
                 for b in bodies(st) {

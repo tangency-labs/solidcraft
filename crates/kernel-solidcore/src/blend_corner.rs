@@ -775,14 +775,24 @@ mod tests {
         // Not a size: errors, no panic. Large but fitting is fine.
         assert!(fillet_radii(&bx, &[(a, 15.0), (b, 2.0)]).is_ok_and(|r| r.unmeshed_faces() == 0));
         // R25 on a overflows both its faces and goes first: its circle about (x, z) = (-5, -5)
-        // takes all of the top, and with it b, which is gone. What is left is R25's alone: the
-        // square [0, 20]² inside that circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5),
-        // along 20.
+        // takes all of the top, and with it b. R25's alone leaves the square [0, 20]² inside that
+        // circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5), along 20. b's own R2 takes
+        // off more, and is built too (#33887): at a height z = 18 + 2 sin s it goes 2 (1 − cos s)
+        // deep from b's side, over the √(625 − (z + 5)²) − 5 the circle leaves there, up to the
+        // circle's top z = √600 − 5.
         let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).det_asin());
         let w = 600f64.sqrt();
-        let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0));
+        let last = ((w - 23.0) / 2.0).det_asin();
+        let strip = |s: f64| {
+            let z = 23.0 + 2.0 * s.det_sin();
+            2.0 * (1.0 - s.det_cos()) * ((625.0 - z * z).max(0.0).sqrt() - 5.0) * 2.0 * s.det_cos()
+        };
+        let h = last / 4000.0;
+        let inner: f64 = (1..4000).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * strip(f64::from(i) * h)).sum();
+        let own = (strip(0.0) + inner + strip(last)) * h / 3.0;
+        let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0)) - own;
         let r = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap();
-        assert!((vol(&r) - want).abs() < 1e-9 * want, "{} vs {want}", vol(&r));
+        assert!((vol(&r) - want).abs() < 1e-7 * want, "{} vs {want}", vol(&r));
         assert!(fillet_radii(&bx, &[(a, f64::NAN)]).is_err());
         assert!(fillet_radii(&bx, &[(a, 0.0)]).is_err());
         assert!(fillet_radii(&bx, &[]).is_err());
