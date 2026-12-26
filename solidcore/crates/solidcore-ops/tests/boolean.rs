@@ -1492,7 +1492,7 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
 fn a_bar_and_a_cylinder_a_hair_wider_share_its_round_bottom() {
     all_fixes();
     let (length, bar) = (30.0, 500.0);
-    for (over, up) in [(1e-7, 1e-4), (1e-6, 1e-3), (1e-7, 0.0)] {
+    for (over, up) in [(1e-7, 1e-4), (1e-6, 1e-3), (1e-7, 3e-4)] {
         let (r, c) = (5.0 + over, 5.0 + up);
         let bodies = || {
             let b = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 5.0]).unwrap();

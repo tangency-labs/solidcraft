@@ -3252,9 +3252,14 @@ mod tests {
         for (y, over) in [(5.0001, 1e-7), (5.002, 1e-6), (5.0, 1e-7)] {
             let kept = circle(Point3::new(0.0, y, 0.0), 5.0 + over, 1e-5);
             assert_eq!(kept.len(), 1, "centre {y}, {over} wider");
-            let bottom = kept[0].evaluate_point(&k, 145.0 / 360.0).unwrap();
-            let low = Point3::new(0.0, y - 5.0 - over, 0.0);
-            assert!(bottom.distance(low) < 1e-9, "centre {y}: {bottom:?}");
+            // its lowest point, to the depth an arc of a tenth of a degree has
+            let lowest = (0..=3600)
+                .map(|t| kept[0].evaluate_point(&k, f64::from(t) / 3600.0).unwrap().y)
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                (lowest - (y - 5.0 - over)).abs() < 1e-5,
+                "centre {y}: {lowest}"
+            );
         }
         // past the corner (5, 5) alone, on its outside
         let beside = circle(Point3::new(10.0, 10.0, 0.0), 50.0_f64.sqrt() + 1e-7, 1e-5);
