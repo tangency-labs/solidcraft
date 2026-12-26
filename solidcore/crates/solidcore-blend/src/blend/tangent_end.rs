@@ -496,7 +496,7 @@ pub fn plan(
     // neighbour's place on the faces
     let feet = |n: usize| -> Result<Option<Vec<Station>>> {
         let half = n / 2;
-        let mut out = Vec::with_capacity(n + 1);
+        let mut out = Vec::new();
         let at = |i: usize, near: [Point2; 2]| -> Result<Option<Station>> {
             k.check_cancelled(OP)?;
             let t = from + (to - from) * (i as f64 / n as f64);
@@ -568,8 +568,9 @@ pub fn plan(
         hi - inside_hi / after.length(),
     ];
     let tolerance = b.tolerance();
-    for (t, _, feet) in stations.iter().step_by((spans / 16).max(1)) {
-        if *t < inner[0] || *t > inner[1] {
+    for (i, (t, _, feet)) in stations.iter().enumerate() {
+        // a sixteenth of the edge apart
+        if i.checked_rem(spans / 16) != Some(0) || *t < inner[0] || *t > inner[1] {
             continue;
         }
         for (foot, support) in feet.iter().zip([s0, s1]) {
@@ -579,7 +580,7 @@ pub fn plan(
         }
     }
 
-    let mut sections = Vec::with_capacity(stations.len());
+    let mut sections = Vec::new();
     let mut on_chamfer = None;
     for (i, (_, e, [a, c])) in stations.iter().enumerate() {
         let (Some(line), Some(above)) = (unit(c.at - a.at), unit(a.out + c.out)) else {
