@@ -11,6 +11,7 @@ use crate::topology::brep::side_extend::on_edge;
 use crate::topology::brep::trim_extend::curved::extend_trim_on_surface;
 use crate::topology::brep::trim_extend::extend_trim;
 
+mod narrow;
 mod seam;
 
 const TOL: f64 = 1e-6;
@@ -22,8 +23,8 @@ const PI: f64 = std::f64::consts::PI;
 const SLIVER: f64 = 10.0;
 
 /// How far short of the true limit the longest pull-back named for a request of `d` may be, on a
-/// body of tolerance `tol`: [`SLIVER`] tolerances, plus the search's own step where that is
-/// coarser than the tolerance ([`SEARCH_STEP`] of the distance asked).
+/// body of tolerance `tol`: [`SLIVER`] tolerances, plus [`SEARCH_STEP`] of the distance asked (the
+/// search stops nearer: at that fraction of the limit itself).
 fn short_of(tol: f64, d: f64) -> f64 {
     SLIVER * tol + SEARCH_STEP * d
 }

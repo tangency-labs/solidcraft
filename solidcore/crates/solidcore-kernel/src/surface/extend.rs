@@ -220,6 +220,11 @@ pub enum ExtendRefusal {
     /// ([`crate::topology::brep::trim_extend::shrink`]). Names the longest distance that builds,
     /// where one does.
     PastFarSide,
+    /// A trimmed edge moved across its surface crosses itself, though nowhere past its radius of
+    /// curvature: it runs along both sides of a narrow place no wider than twice the distance
+    /// ([`crate::topology::brep::trim_extend::shrink`]). Names the longest distance that builds,
+    /// where one does.
+    CrossesItself,
 }
 
 /// An extended surface and its certified bounds.

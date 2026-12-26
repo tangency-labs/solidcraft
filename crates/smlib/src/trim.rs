@@ -196,8 +196,8 @@ impl Brep {
     /// the face across its surface by `distance` (the measure [`Brep::extend_sheet`] grows by,
     /// turned inward), the face trimmed along it, its neighbouring edges cut where they meet it,
     /// the face and its edges carrying the tags of those they are. A point near no edge is
-    /// [`crate::Error::NoMatch`]; a distance that reaches the face's far side, or a curved edge
-    /// whose offset folds, is [`crate::Error::ExtendTooFar`] with the longest that builds; a sheet
+    /// [`crate::Error::NoMatch`]; a distance that reaches the face's far side, or at which the
+    /// moved edge folds or crosses itself, is [`crate::Error::ExtendTooFar`] with the longest that builds; a sheet
     /// of several faces, and an edge that ends at an inner corner of the face, are
     /// [`crate::Error::Unported`].
     pub fn shrink_sheet(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Brep> {

@@ -1808,6 +1808,9 @@ fn pull_back_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64) 
             let because = match why {
                 ExtendRefusal::Folds => "its offset into the face folds over itself: the distance is past its radius of curvature on the surface",
                 ExtendRefusal::LeavesSurface => "its offset into the face leaves the surface",
+                ExtendRefusal::CrossesItself => {
+                    "the moved edge would cross itself: a part of the face it runs along both sides of is no wider than twice the distance"
+                }
                 _ => "it would reach the far side of the face (or cross its other edges)",
             };
             let note = largest
@@ -1973,6 +1976,7 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
         ExtendRefusal::PastFarSide => "it would reach the far side of the face",
+        ExtendRefusal::CrossesItself => "the moved edge would cross itself",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -3601,6 +3605,29 @@ mod tests {
         assert!(corner.contains("cannot be extended 25 mm past the edges: it would run past a pole"), "{corner}");
     }
 
+    /// A pull-back too far says which way it is, each kind its own, with the longest that builds
+    /// where one does, as the negative distance typed for it. One not supported says the kernel's reason (a corner), not
+    /// that the edge is none of the face's.
+    #[test]
+    fn a_pull_back_too_far_says_why() {
+        let at = Some(Vec3::new(17.0, 23.0, 5.0));
+        for (why, says) in [
+            (ExtendRefusal::Folds, "folds over itself"),
+            (ExtendRefusal::LeavesSurface, "leaves the surface"),
+            (ExtendRefusal::CrossesItself, "the moved edge would cross itself"),
+            (ExtendRefusal::PastFarSide, "it would reach the far side of the face"),
+        ] {
+            let named = pull_back_error(solidcraft_smlib::Error::ExtendTooFar { largest: Some(7.25), why }, at, 25.0).to_string();
+            assert!(named.contains("cannot be pulled back 25 mm") && named.contains(says), "{why:?}: {named}");
+            assert!(named.ends_with("; it builds at a distance of -7.25 mm"), "{named}");
+            let unnamed = pull_back_error(solidcraft_smlib::Error::ExtendTooFar { largest: None, why }, at, 25.0).to_string();
+            assert!(unnamed.contains(says) && !unnamed.contains("it builds at"), "{unnamed}");
+        }
+        let corner = "it is one closed edge with a corner where it closes";
+        let e = pull_back_error(solidcraft_smlib::Error::Unported(corner), at, 25.0).to_string();
+        assert!(e.contains("not supported yet") && e.contains(corner), "{e}");
+    }
+
     /// An edge extended at its middle only, its offset across the surface too far for it, says
     /// the offset's own reason (fold, leaves the surface, past the continuation, across the
     /// outline, …), typed since #32982, in the words its refusal uses ([`reason`]), not one
@@ -3615,6 +3642,7 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "the moved edge's offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::CrossesItself, "the moved edge would cross itself"),
             (ExtendRefusal::PastPole, "it would run past a pole of its surface"),
             (ExtendRefusal::PastApex, "it would run past the apex of its cone"),
             (ExtendRefusal::OverATurn, "it would wrap round its surface past a full turn"),

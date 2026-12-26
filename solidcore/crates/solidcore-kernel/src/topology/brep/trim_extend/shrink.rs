@@ -38,11 +38,12 @@
 //! moved edge crosses the face's other edges or a hole, or passes a hole whole (the hole left
 //! outside the face) are [`ExtendRefusal::PastFarSide`]; a plane edge's offset that turns over
 //! or closes to nothing (an arc pulled back to or past its radius) is [`ExtendRefusal::Folds`];
-//! a curved edge's geodesic offset that folds over itself or leaves the surface keeps its own
-//! kind. A face rebuilt that is still not valid is not a distance too far: it is passed on. The
+//! one that crosses itself across a narrow part of the face (a neck no wider than twice the
+//! distance, both its sides one edge) is [`ExtendRefusal::CrossesItself`]; a curved edge's
+//! geodesic offset that folds over itself or leaves the surface keeps its own kind. A face rebuilt that is still not valid is not a distance too far: it is passed on. The
 //! longest is the distance found by bisection on the same construction that builds, to the
-//! body's tolerance or to a millionth of the distance asked where that is coarser (the
-//! application names it to the micrometre).
+//! body's tolerance or to a millionth of itself where that is coarser (the application names it to
+//! the micrometre).
 //!
 //! Several edges of the face are pulled back one after another, in the order given, each
 //! tracked through the previous step's edge map: a later edge's neighbour may be an earlier one's
@@ -83,16 +84,20 @@ use super::{
 use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
 
+mod crossings;
+
+use crossings::{bends_within, crosses_nothing, no_corner, pieces_of, MovedLoop};
+
 const OP: &str = "topology::brep::trim_extend::shrink_trim";
 
 /// The most bisection steps [`shrink_trim`] takes to find the longest distance that builds: the
 /// bracket halves each step, and 2^64 is past any ratio of finite lengths a tolerance resolves.
 const MAX_HALVINGS: usize = 64;
 
-/// The fraction of the distance asked to which [`shrink_trim`]'s search for the longest
-/// pull-back that builds closes, where that is coarser than the body's tolerance: a millionth
-/// (the application names it to the micrometre), so a refusal costs about 20 constructions, not
-/// one per halving down to the tolerance.
+/// The fraction of the least distance known not to build to which [`shrink_trim`]'s search for the
+/// longest pull-back that builds closes, where that is coarser than the body's tolerance: a
+/// millionth (the application names it to the micrometre), so a refusal costs about 20
+/// constructions, not one per halving down to the tolerance.
 const SEARCH_STEP: f64 = 1.0e-6;
 
 fn unsupported(reason: &'static str) -> SolidError {
@@ -126,15 +131,17 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 ///   where one does (past the body's tolerance): [`ExtendRefusal::PastFarSide`] where a moved
 ///   edge passes a neighbour's far end, the neighbours meet it the wrong way round, or it
 ///   crosses the face's other edges or a hole or passes a hole whole; [`ExtendRefusal::Folds`]
-///   where a plane edge's offset turns over or closes to nothing; [`ExtendRefusal::Folds`] or
-///   [`ExtendRefusal::LeavesSurface`] where a curved edge's geodesic offset folds over itself or
-///   leaves the surface;
+///   where a plane edge's offset turns over or closes to nothing;
+///   [`ExtendRefusal::CrossesItself`] where the moved edge does, across a narrow part of the
+///   face; [`ExtendRefusal::Folds`] or [`ExtendRefusal::LeavesSurface`] where a curved edge's
+///   geodesic offset folds over itself or leaves the surface;
 /// - `Unsupported`: a vertex loop, an outer loop of two edges, an edge the outer loop runs along
 ///   twice (a seam), a face whose outer loop does not run round it counter-clockwise about its
-///   normal, an edge curve that cannot be offset, a picked edge with a corner within it, an inner
-///   corner at the moved edge's end or a smooth one whose next edge never meets it ([`side_met`]),
-///   a closed edge that turns at the seam of its surface, an edge that ends on the seam with the
-///   face going on beside it, a face rebuilt that is not valid for any other reason;
+///   normal, an edge curve that cannot be offset, a picked edge with a corner within it (or where
+///   it closes, the loop's only edge), an inner corner at the moved edge's end or a smooth one
+///   whose next edge never meets it ([`side_met`]), a closed edge that turns at the seam of its
+///   surface, an edge that ends on the seam with the face going on beside it, a face rebuilt that
+///   is not valid for any other reason;
 /// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the curve, intersection and face constructors.
 pub fn shrink_trim(
@@ -166,11 +173,11 @@ pub fn shrink_trim(
     // bracket's low end always one that built (none past the tolerance names none)
     let tol = b.tolerance();
     // to the body's tolerance, or a millionth of the distance where that is coarser (the note
-    // names the distance to the micrometre): about 20 constructions at most
-    let stop = tol.max(SEARCH_STEP * distance);
+    // names the distance to the micrometre): about 20 constructions, and one more for each time
+    // the distance asked is twice too long
     let (mut lo, mut hi) = (0.0_f64, distance);
     let mut steps = 0;
-    while hi - lo > stop && steps < MAX_HALVINGS {
+    while hi - lo > tol.max(SEARCH_STEP * hi) && steps < MAX_HALVINGS {
         steps += 1;
         let mid = 0.5 * (lo + hi);
         // the longest that builds: a distance whose construction fails does not (a face left
@@ -409,6 +416,15 @@ fn kept(k: &Kernel, nb: &Use, before: bool, at: Point3, t: f64, tol: f64) -> Res
     })
 }
 
+/// The edge `u` kept as it is.
+fn whole(k: &Kernel, u: &Use) -> Result<NewCurve> {
+    Ok(NewCurve {
+        from: Some(u.edge),
+        curve: u.curve.copy(k)?,
+        orientation: u.orientation(),
+    })
+}
+
 /// The cosine of the angle between an edge and the way its corner moves within which the picked
 /// edge runs on smoothly into it: carried on at a shallower angle it would run [`super::REACH`]
 /// times the distance or more before it met the moved edge.
@@ -417,9 +433,6 @@ const SMOOTH: f64 = 1.0 / super::REACH;
 /// The cosine of that angle within which an edge that leaves the line of the picked one by no
 /// more than the tolerance runs straight on along it ([`bends_along`]).
 const STRAIGHT_ON: f64 = 1e-6;
-
-/// How many pieces each span of a curve is looked at in ([`turns_back`]).
-const PIECES_PER_SPAN: usize = 4;
 
 /// What one side of the moved edge meets, walking round the loop away from the picked edge
 /// ([`side_met`]).
@@ -502,29 +515,14 @@ fn way_to(
 
 /// Whether the edge `u`, passed by the moved edge without meeting it, turns back on its way to its
 /// far end `w`, where the edge moves along `step`: part of it lies farther that way than `w` (a
-/// round groove). Read at its ends and knots and [`PIECES_PER_SPAN`] pieces between them.
+/// round groove). Read at its ends and knots and between them ([`pieces_of`]).
 fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bool> {
     if is_straight(&u.curve, tol)? {
         return Ok(false);
     }
-    let ivl = &u.interval;
-    let (knots, _) = u.curve.knots(k, Some(ivl))?;
-    let mut ends = vec![ivl.min()];
-    ends.extend(
-        knots
-            .into_iter()
-            .filter(|t| *t > ivl.min() && *t < ivl.max()),
-    );
-    ends.push(ivl.max());
-    for w2 in ends.windows(2) {
-        let [a, z] = w2 else { continue };
-        for i in 0..=PIECES_PER_SPAN {
-            #[allow(clippy::cast_precision_loss)] // a handful
-            let s = i as f64 / PIECES_PER_SPAN as f64;
-            let p = u.curve.evaluate_point(k, a + (z - a) * s)?;
-            if (p - w).dot(step) > tol {
-                return Ok(true);
-            }
+    for t in pieces_of(k, &u.curve, &u.interval)? {
+        if (u.curve.evaluate_point(k, t)? - w).dot(step) > tol {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -682,7 +680,8 @@ fn seam_met(
 /// The outer loop of the face whose closed edge `picked` moved to `moved` on a face with a seam
 /// (module docs): `round` the loop from the edge after it round to the one before it, `seam` the
 /// uses of the seam in it ([`seam_uses`]). The seam is cut at both its uses where the moved edge
-/// crosses it, and the edges between them are kept whole.
+/// crosses it, and the edges between them are kept whole: that the moved edge crosses none of them
+/// is left to [`crosses_nothing`].
 fn moved_round_a_seam(
     k: &Kernel,
     picked: &Use,
@@ -691,7 +690,7 @@ fn moved_round_a_seam(
     moved: Curve,
     [start, end]: [Point3; 2],
     tol: f64,
-) -> Result<Vec<NewCurve>> {
+) -> Result<MovedLoop> {
     // each end is its own geodesic's: where the edge turns at the seam they part
     if (end - start).length() > tol {
         return Err(unsupported(
@@ -709,26 +708,24 @@ fn moved_round_a_seam(
         Some(t) => started_at(k, &moved, t)?,
         None => moved,
     };
-    let mut curves: Vec<NewCurve> = Vec::new();
+    let mut curves: Vec<(NewCurve, bool)> = Vec::new();
     for u in round.iter().take(before).skip(after + 1) {
-        // reached or crossed, it is the face's far side
-        if !meetings(k, &curve, &u.curve, tol)?.is_empty() {
-            return Err(too_far(ExtendRefusal::PastFarSide));
-        }
-        curves.push(NewCurve {
-            from: Some(u.edge),
-            curve: u.curve.copy(k)?,
-            orientation: u.orientation(),
-        });
+        curves.push((whole(k, u)?, false));
     }
-    curves.push(kept(k, last, true, cut.point, cut.on_seam, tol)?);
-    curves.push(NewCurve {
+    let left = kept(k, last, true, cut.point, cut.on_seam, tol)?;
+    curves.push((left, false));
+    let moved = NewCurve {
         from: Some(picked.edge),
         curve,
         orientation: picked.orientation(),
-    });
-    curves.push(kept(k, first, false, cut.point, cut.on_seam, tol)?);
-    Ok(curves)
+    };
+    curves.push((moved, true));
+    let left = kept(k, first, false, cut.point, cut.on_seam, tol)?;
+    curves.push((left, false));
+    Ok(MovedLoop {
+        curves,
+        pinch: Some(cut.point),
+    })
 }
 
 /// The closed curve `c` started at its parameter `at` instead: the same points, run from there
@@ -817,6 +814,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         .evaluate_point(k, picked.interval.evaluate(0.5))?;
     let normal = normal_at(k, &surf, &dom, middle)?;
     let straight = plane && is_straight(&picked.curve, tol)?;
+    no_corner(k, &picked.curve, &picked.interval, n == 1, distance, tol)?;
     let (v0, v1) = (picked.start(k)?, picked.end(k)?);
 
     // the face's size: no corner lies farther from the moved edge's end along its continuation
@@ -856,6 +854,20 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         let c = Curve::from(create_line_segment(a, z)?);
         (c, p, q, -run, run)
     } else if plane {
+        // pulled back past its radius of curvature on the face's side the offset turns over without
+        // failing (an arc's is then the arc through its centre on the other side, a full circle's
+        // a smaller circle running the other way; a spline's folds in part, between two cusps):
+        // the fold the geodesic offset tells on a curved face
+        if bends_within(
+            k,
+            &picked.curve,
+            &picked.interval,
+            normal,
+            inward_left,
+            distance,
+        )? {
+            return Err(too_far(ExtendRefusal::Folds));
+        }
         // to its right seen from the side the face is not on
         let toward = if inward_left { -normal } else { normal };
         // an arc or spline pulled back past its radius of curvature folds (its offset turns
@@ -876,22 +888,6 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         // its centre, a point with no tangent: the fold reached, too far as one past it
         if c.is_degenerate(k, tol, None)? {
             return Err(too_far(ExtendRefusal::Folds));
-        }
-        // past its radius of curvature on the face's side the offset turns over without failing
-        // (an arc's offset is then the arc through its centre on the other side, a full circle's
-        // a smaller circle running the other way): it runs against the edge, the fold the
-        // geodesic offset tells on a curved face. Read where the offset keeps the edge's
-        // parameters, at its ends and middle: an arc's offset turns over whole.
-        let ivl = picked.interval;
-        for (s, at_max) in [(0.0, false), (0.5, false), (1.0, true)] {
-            let t = ivl.evaluate(s);
-            let along = picked.curve.evaluate(k, t, 1, at_max, true)?;
-            let moved_along = c.evaluate(k, t, 1, at_max, true)?;
-            if let (Some(a), Some(b)) = (along.get(1), moved_along.get(1)) {
-                if a.dot(*b) < 0.0 {
-                    return Err(too_far(ExtendRefusal::Folds));
-                }
-            }
         }
         let ivl = c.natural_interval();
         let (a, z) = if picked.same {
@@ -960,32 +956,19 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     } else {
         Vec::new()
     };
-    let mut curves: Vec<NewCurve> = Vec::new();
-    if n == 1 {
-        // a closed edge: no neighbours, the moved edge alone; where it meets a hole the pull-back
-        // reaches past the face's far side there, as below
-        for l in loops.iter().skip(1) {
-            for u in l {
-                if !meetings(k, &moved, &u.curve, tol)?.is_empty() {
-                    return Err(too_far(ExtendRefusal::PastFarSide));
-                }
-            }
-        }
-        curves.push(NewCurve {
+    let new_loop = if n == 1 {
+        // a closed edge: no neighbours, the moved edge alone
+        let moved = NewCurve {
             from: Some(e),
             curve: moved,
             orientation: picked.orientation(),
-        });
-    } else if !seam.is_empty() {
-        curves = moved_round_a_seam(k, &picked, &round, &seam, moved, [m0, m1], tol)?;
-        // nor does it meet a hole
-        for u in loops.iter().skip(1).flatten() {
-            for c in curves.iter().filter(|c| c.from == Some(e)) {
-                if !meetings(k, &c.curve, &u.curve, tol)?.is_empty() {
-                    return Err(too_far(ExtendRefusal::PastFarSide));
-                }
-            }
+        };
+        MovedLoop {
+            curves: vec![(moved, true)],
+            pinch: None,
         }
+    } else if !seam.is_empty() {
+        moved_round_a_seam(k, &picked, &round, &seam, moved, [m0, m1], tol)?
     } else {
         // each side cut on the first edge the moved edge meets, walking round the loop away
         // from the picked edge: its neighbour, or past a neighbour shorter than the distance (a
@@ -1051,9 +1034,6 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         if !ordered {
             return Err(too_far(ExtendRefusal::PastFarSide));
         }
-        // the edges kept whole: from the one after the edge cut after the picked one round to
-        // the one before the edge cut before it
-        let kept_whole: Vec<&Use> = round.iter().take(i0).skip(i1 + 1).collect();
         let mut fresh: Vec<NewCurve> = Vec::new();
         if let Some(added) = c0.added.filter(|_| !straight) {
             // carried from the moved edge's start to the cut, run toward the moved edge
@@ -1084,30 +1064,27 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
                 orientation: OrientType::Same,
             });
         }
-        // the new curves cross no edge kept whole and no hole: where they do, the pull-back
-        // reaches past the face's far side there (a notch, a hole), decided from the geometry
-        let mut others: Vec<&Curve> = kept_whole.iter().map(|u| &u.curve).collect();
-        for l in loops.iter().skip(1) {
-            others.extend(l.iter().map(|u| &u.curve));
+        // the edges kept whole: from the one after the edge cut after the picked one round to
+        // the one before the edge cut before it
+        let mut curves: Vec<(NewCurve, bool)> = Vec::new();
+        for u in round.iter().take(i0).skip(i1 + 1) {
+            curves.push((whole(k, u)?, false));
         }
-        for c in &fresh {
-            for o in &others {
-                if !meetings(k, &c.curve, o, tol)?.is_empty() {
-                    return Err(too_far(ExtendRefusal::PastFarSide));
-                }
-            }
+        let left = kept(k, &before, true, c0.point, c0.on_neighbour, tol)?;
+        curves.push((left, false));
+        curves.extend(fresh.into_iter().map(|c| (c, true)));
+        let left = kept(k, &after, false, c1.point, c1.on_neighbour, tol)?;
+        curves.push((left, false));
+        MovedLoop {
+            curves,
+            pinch: one_seam.then_some(c0.point),
         }
-        for u in kept_whole {
-            curves.push(NewCurve {
-                from: Some(u.edge),
-                curve: u.curve.copy(k)?,
-                orientation: u.orientation(),
-            });
-        }
-        curves.push(kept(k, &before, true, c0.point, c0.on_neighbour, tol)?);
-        curves.extend(fresh);
-        curves.push(kept(k, &after, false, c1.point, c1.on_neighbour, tol)?);
-    }
+    };
+    // the moved edge crosses neither itself, nor an edge of the loop, nor a hole: where it does,
+    // the pull-back reaches past the face's far side there (a neck, a notch, a hole)
+    let inner: Vec<&Use> = loops.iter().skip(1).flatten().collect();
+    crosses_nothing(k, &new_loop, &inner, tol)?;
+    let mut curves: Vec<NewCurve> = new_loop.curves.into_iter().map(|(c, _)| c).collect();
     let mut counts = vec![curves.len()];
     // a point of each hole: one the new curves pass whole lies outside the face's new outer loop
     let holes = loops
