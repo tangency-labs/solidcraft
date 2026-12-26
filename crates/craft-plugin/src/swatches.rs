@@ -11,6 +11,8 @@ const MAX_IMAGES: usize = 256;
 
 /// The annotation for a larger picture of an option (a part, say) that the choice list shows as a
 /// thumbnail and bigger for the highlighted option. Same package rules as a swatch, bigger limits.
+/// At the root of an entry's input schema it names the picture beside the entry's dialog that
+/// explains its dimensions.
 pub const IMAGE_KEY: &str = "x-solidcraft-image";
 /// The largest picture file, in bytes.
 pub const IMAGE_MAX_BYTES: usize = 512 * 1024;
@@ -32,6 +34,10 @@ struct Limits {
 const SWATCH_LIMITS: Limits = Limits { bytes: MAX_BYTES, side: 256, kept_side: 256, alloc: 4 * 1024 * 1024 };
 const IMAGE_LIMITS: Limits = Limits { bytes: IMAGE_MAX_BYTES, side: IMAGE_MAX_SIDE, kept_side: IMAGE_KEPT_SIDE, alloc: 32 * 1024 * 1024 };
 
+/// What a `oneOf` option may name, and what the root of an entry's input schema may.
+const OPTION_ARTWORK: &[(&str, &Limits, &str)] = &[(KEY, &SWATCH_LIMITS, "swatch"), (IMAGE_KEY, &IMAGE_LIMITS, "image")];
+const ROOT_ARTWORK: &[(&str, &Limits, &str)] = &[(IMAGE_KEY, &IMAGE_LIMITS, "image")];
+
 /// Decoded once at package load, independent of any UI or theme.
 #[derive(Clone, Debug)]
 pub struct Swatch {
@@ -49,41 +55,48 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
-/// Only `oneOf` options of entry properties carry swatches. The reader receives checked paths;
-/// archive callers look up bytes in their already checked package, folder callers use `read_file`.
+/// Only `oneOf` options of entry properties carry swatches, and they and the root of an entry's
+/// input schema carry pictures. The reader receives checked paths; archive callers look up bytes in
+/// their already checked package, folder callers use `read_file`.
 pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Report {
     let mut report = Report::default();
     let mut seen = BTreeSet::new();
     let mut spent = 0usize;
     for entry in entries {
-        for property in entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()) {
-            for option in property.get("oneOf").and_then(Value::as_array).into_iter().flatten() {
-                for (key, limits, what) in [(KEY, &SWATCH_LIMITS, "swatch"), (IMAGE_KEY, &IMAGE_LIMITS, "image")] {
-                    let Some(annotation) = option.get(key) else { continue };
-                    let Some(path) = annotation.as_str() else {
-                        report.warnings.push(format!("{key}: expected a package PNG or JPEG path; {what} omitted"));
-                        continue;
-                    };
-                    if !seen.insert((key, path)) {
-                        continue;
-                    }
-                    if seen.len() > MAX_IMAGES {
-                        report.warnings.push(format!("{key}: at most {MAX_IMAGES} distinct {what}s; remaining {what}s omitted"));
-                        return report;
-                    }
-                    let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_limited(path, &bytes, limits));
-                    match image {
-                        Ok(image) => {
-                            spent = spent.saturating_add(image.rgba.len());
-                            if spent > IMAGE_TOTAL_BYTES {
-                                report.warnings.push(format!("{key}: the {what}s are too large together; remaining {what}s omitted"));
-                                return report;
-                            }
-                            let accepted = if key == IMAGE_KEY { &mut report.pictures } else { &mut report.images };
-                            accepted.entry(path.to_owned()).or_insert(image);
+        let options = entry
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|p| p.values())
+            .flat_map(|property| property.get("oneOf").and_then(Value::as_array).into_iter().flatten())
+            .map(|option| (option, OPTION_ARTWORK));
+        for (holder, artwork) in std::iter::once((&entry.input_schema, ROOT_ARTWORK)).chain(options) {
+            for &(key, limits, what) in artwork {
+                let Some(annotation) = holder.get(key) else { continue };
+                let Some(path) = annotation.as_str() else {
+                    report.warnings.push(format!("{key}: expected a package PNG or JPEG path; {what} omitted"));
+                    continue;
+                };
+                if !seen.insert((key, path)) {
+                    continue;
+                }
+                if seen.len() > MAX_IMAGES {
+                    report.warnings.push(format!("{key}: at most {MAX_IMAGES} distinct {what}s; remaining {what}s omitted"));
+                    return report;
+                }
+                let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_limited(path, &bytes, limits));
+                match image {
+                    Ok(image) => {
+                        spent = spent.saturating_add(image.rgba.len());
+                        if spent > IMAGE_TOTAL_BYTES {
+                            report.warnings.push(format!("{key}: the {what}s are too large together; remaining {what}s omitted"));
+                            return report;
                         }
-                        Err(why) => report.warnings.push(format!("{key} {path}: {why}; {what} omitted")),
+                        let accepted = if key == IMAGE_KEY { &mut report.pictures } else { &mut report.images };
+                        accepted.entry(path.to_owned()).or_insert(image);
                     }
+                    Err(why) => report.warnings.push(format!("{key} {path}: {why}; {what} omitted")),
                 }
             }
         }
