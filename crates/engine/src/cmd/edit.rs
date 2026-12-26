@@ -5107,8 +5107,24 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
         }
         match style {
             solidcraft_doc::FilletStyle::Variable { mid, .. } => {
-                for ((key, _), (position, _)) in keys.iter_mut().skip(2).zip(mid) {
-                    *key = format!("fillet.mid.{}", position.to_bits());
+                use solidcraft_doc::{FilletMid, FilletPosition};
+                // The walk visits the start and end radii, then each position's distance
+                // (if any) and radius. Inserting a row must keep both names at their position.
+                let mut fields = keys.iter_mut().skip(2);
+                for FilletMid(position, _) in mid {
+                    let at = match position {
+                        FilletPosition::Fraction(t) => t.to_bits().to_string(),
+                        FilletPosition::Distance { distance } => {
+                            if let Some((key, _)) = fields.next() {
+                                *key = format!("fillet.distance.{distance}");
+                            }
+                            format!("distance.{distance}")
+                        }
+                        FilletPosition::Point { construct_point } => format!("point.{}", construct_point.0),
+                    };
+                    if let Some((key, _)) = fields.next() {
+                        *key = format!("fillet.mid.{at}");
+                    }
                 }
             }
             solidcraft_doc::FilletStyle::Spline { .. } => {

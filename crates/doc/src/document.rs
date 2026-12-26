@@ -5502,6 +5502,26 @@ pub enum ExtendTo {
     EachOther,
 }
 
+/// Where a variable fillet passes through a radius. A bare number is the original
+/// fraction from the start end, so older designs need no translation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FilletPosition {
+    Fraction(f64),
+    Distance {
+        #[walk(length = "Distance from start")]
+        distance: Expr,
+    },
+    Point {
+        construct_point: FeatureId,
+    },
+}
+
+/// A position and its radius, saved as a pair. The feature walk visits both the
+/// position's input (a distance or point reference) and the radius.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct FilletMid(pub FilletPosition, #[walk(length = "Mid radius")] pub Expr);
+
 /// How a fillet's size is given.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -5527,7 +5547,7 @@ pub enum FilletStyle {
     /// `radius` sets the equivalent circular setback.
     Curvature,
     /// `radius` at the end of each edge nearest `start`, `radius2` at the other; `mid` radii at
-    /// positions between (0 to 1 from the start end); straight between them, or `smooth`.
+    /// fractions, distances from the start, or projected construction points; straight between them, or `smooth`.
     /// With the fillet's `tangent_chain`, "each edge" is each picked edge's tangent chain when
     /// it has two ends: the radius runs along the whole chain in one round.
     Variable {
@@ -5535,8 +5555,7 @@ pub enum FilletStyle {
         radius2: Expr,
         start: Position,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[walk(length = "Mid radius")]
-        mid: Vec<(f64, Expr)>,
+        mid: Vec<FilletMid>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         smooth: bool,
     },

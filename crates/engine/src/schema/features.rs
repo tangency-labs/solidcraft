@@ -1460,6 +1460,18 @@ fn fillet_selection(schema: &mut Schema) {
     );
 }
 
+/// Where a variable fillet reaches an intermediate radius.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FilletPositionParam {
+    /// Fraction from the start end, strictly between 0 and 1.
+    Fraction(f64),
+    /// Length along the edge from the start end.
+    Distance { distance: LengthExpr },
+    /// A construction point by name or id string.
+    Point { construct_point: String },
+}
+
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
 /// section, two face setbacks or a radius varying along each edge (`type`).
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1514,10 +1526,13 @@ pub struct FilletParams {
     /// `type: variable` or `spline`: a point near the end the radius starts from.
     #[serde(default)]
     pub start: Option<Point3>,
-    /// `type: variable`: radii between the ends, each `[position, radius]`, the position between 0
-    /// and 1 from the start end. At most 100 are read.
+    /// `type: variable` takes up to 98 distinct intermediate `[position, radius]` pairs (32 when smooth).
+    /// Use a fraction from the start, `{distance: length}` or `{construct_point: name}`.
+    /// On an open tangent chain, distances follow the whole chain from the chosen
+    /// start and construction points project to the nearest place on any member.
     #[serde(default)]
-    pub mid: Option<Vec<(f64, LengthExpr)>>,
+    #[schemars(length(max = 98))]
+    pub mid: Option<Vec<(FilletPositionParam, LengthExpr)>>,
     /// `type: variable`: smooth instead of straight between the radii. Default: false.
     #[serde(default)]
     pub smooth: Option<bool>,

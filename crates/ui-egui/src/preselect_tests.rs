@@ -2670,6 +2670,25 @@ fn variable_fillet_round_trip() {
 }
 
 #[test]
+fn variable_fillet_mixed_positions_round_trip_in_design_units() {
+    let mut app = boxed();
+    let point = app.run("construct.point.vertex", json!({"point":{"point":[20,0,20]},"name":"Guide"})).unwrap()["feature"].to_string();
+    let e = edge(&app, Vec3::new(20.0, 0.0, 20.0));
+    let mut d = start(&mut app, vec![e], "solid.fillet");
+    d.inputs[0].items.truncate(1);
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("2 mm"));
+    app.session.doc_mut().units = "in".into();
+    d.extra.insert("mid".into(), json!([[0.35, "2 mm"], [{"distance":"0.25"}, "1.5 mm"], [{"construct_point":point}, "2.5 mm"]]));
+    let expected = json!([[0.35, "2 mm"], [{"distance":"0.25 in"}, "1.5 mm"], [{"construct_point":point}, "2.5 mm"]]);
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["mid"], expected);
+    let id = apply(&mut app, &d);
+    let reopened = crate::dialogs::for_feature(&app, id, None).unwrap();
+    assert_eq!(reopened.extra["mid"], expected);
+    assert_eq!(apply_commands(&app, &reopened).unwrap()[0].1["params"]["mid"], expected);
+}
+
+#[test]
 fn variable_fillet_mid_radii_round_trip() {
     let mut app = boxed();
     let e0 = edge(&app, Vec3::new(40.0, 15.0, 20.0));
@@ -2865,6 +2884,41 @@ fn a_face_only_fillet_in_a_moved_part_keeps_its_swapped_start_when_edited() {
     assert_eq!(again, sent, "OK sends the start the fillet was made with");
     assert!(saved_fillet_start(&h, id).dist(saved) < 1e-9, "the saved start moved: {saved:?}");
     assert!((after - before).abs() < 1e-6 * before, "volume {before} became {after}");
+}
+
+/// A Variable fillet along an open tangent chain starts at one of the chain's outer ends, and Swap
+/// Ends at the other. One saved with its start at a corner inside the chain keeps that start when
+/// it is edited, so its body stays the same; swapped, it goes to the outer end farther from it.
+#[test]
+fn a_tangent_chain_fillet_starts_at_an_outer_end_and_keeps_a_saved_inner_start() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // The top edge runs 35 mm along the front, round a 5 mm corner, then 25 mm along the right side.
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[40, 0, 10]], "radius": "5 mm"})).unwrap();
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(20.0, 0.0, 20.0)).expect("the front top edge");
+    let (left, back, inner) = (json!([0.0, 0.0, 20.0]), json!([40.0, 30.0, 20.0]), json!([35.0, 0.0, 20.0]));
+    let sent = |h: &crate::scenario::Harness, d: &Dialog, swap: bool| {
+        let mut d = d.clone();
+        d.extra.insert("swap_ends".into(), json!(swap));
+        let commands = apply_commands(&h.app, &d).unwrap();
+        commands.iter().find_map(|(_, p)| p.pointer("/params/start").or_else(|| p.get("start")).cloned()).unwrap_or_default()
+    };
+    let near = |a: &serde_json::Value, b: &serde_json::Value| (0..3).all(|i| (a[i].as_f64().unwrap() - b[i].as_f64().unwrap()).abs() < 1e-6);
+    let mut d = start(&mut h.app, vec![edge], "solid.fillet");
+    d.extra.insert("type".into(), json!("variable"));
+    d.extra.insert("radius2".into(), json!("2 mm"));
+    let ends = [sent(&h, &d, false), sent(&h, &d, true)];
+    assert!(ends.iter().any(|e| near(e, &left)) && ends.iter().any(|e| near(e, &back)), "{ends:?}");
+    h.app.dialog = None;
+    let made = h.app.run("solid.fillet", json!({"edges": [[20, 0, 20]], "radius": "1 mm", "radius2": "2 mm", "type": "variable", "start": inner}));
+    let id = made.unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let e = h.app.dialog.clone().expect("the Fillet window opens for editing");
+    assert_eq!(e.extra["swap_ends"], json!(false));
+    assert!(near(&sent(&h, &e, false), &inner), "the saved start is sent back: {}", sent(&h, &e, false));
+    assert!(near(&sent(&h, &e, true), &left), "swapped, the end farther from it: {}", sent(&h, &e, true));
 }
 
 /// #34073 review: an edited variable fillet whose start was the edge's last point, until an

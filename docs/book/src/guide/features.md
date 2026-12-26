@@ -536,6 +536,40 @@ Scripts and MCP use the same command, for example on a 20 mm box:
 ```
 `type: "g2"` is an alias. Existing fillets still default to circular, constant-radius G1 blends.
 
+To vary the radius along an edge, pick the edge and choose **Variable radius** in **Fillet**.
+Set **Radius** at the start and **End Radius** at the other end. Use **Swap Ends** to change
+which end is the start. Click **Add Mid Radius** for each intermediate radius and choose
+**Position by** in its row.
+
+- **Fraction** follows the edge as it changes length. On a 20 mm straight edge, 0.25
+  places the radius 5 mm from the start. On a 40 mm edge it moves to 10 mm.
+- **Distance** measures along the edge from the start. Enter a length such as `5 mm`
+  or a length parameter.
+- **Point** follows an earlier construction point. SolidCraft uses the nearest point
+  on the edge, so the construction point can lie off the edge.
+
+With **Tangent Chain** on, distances follow the entire open chain from one end,
+including the lengths of any arcs. **Point** looks for the nearest place across all
+the edges. **Swap Ends** measures from the other end, even if you selected a middle
+edge. A radius can sit at a join. Each position must be distinct and between the two
+outer ends. On a closed loop the fillet uses just the selected edge.
+
+For example, after a 90 mm straight edge and a quarter circle of radius 10 mm,
+a distance of 120 mm places the radius about 14.29 mm along the next edge.
+Turn off **Tangent Chain** to measure each selected edge separately.
+
+**Smooth radius change** blends the changes in radius smoothly between positions.
+
+For a 10 × 20 × 30 mm box, this command rounds the top edge at x = 10 mm.
+The radius grows from 2 mm to 4 mm at a distance of 10 mm, then returns to 2 mm.
+
+```json
+{"command": "solid.fillet", "params": {"edges": [[10, 10, 30]], "type": "variable", "start": [10, 0, 30], "radius": 2, "radius2": 2, "mid": [[{"distance": "10 mm"}, 4]]}}
+```
+
+You can replace `{"distance": "10 mm"}` with `0.5` for halfway or
+`{"construct_point": "Guide"}` for a construction point named Guide.
+
 **Two distances** gives each adjacent face its own setback on straight edges between
 planes and circular rims between a cylinder and its cap. The conic is tangent to both
 faces and becomes circular when the distances are equal. Distance 1 starts on the

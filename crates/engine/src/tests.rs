@@ -9343,6 +9343,121 @@ fn chord_and_variable_fillets() {
     );
 }
 
+/// The distance stays an expression and the guide stays a feature reference
+/// through editing and reopening. The blend rig checks the resulting cuts.
+#[test]
+fn variable_fillet_follows_a_distance_or_a_construction_point_after_reopening() {
+    use solidcraft_doc::{FeatureKind, FilletMid, FilletPosition, FilletStyle};
+
+    let check = |s: &Session, expected: &FilletPosition| {
+        let f = s.doc.find_feature("Round").unwrap();
+        let FeatureKind::Fillet { style: FilletStyle::Variable { mid, .. }, .. } = &f.kind else { panic!() };
+        let [FilletMid(position, radius)] = mid.as_slice() else { panic!() };
+        assert_eq!(position, expected);
+        assert_eq!(radius.as_str(), "4");
+        assert!(s.model.results.iter().all(|result| result.error.is_none()));
+    };
+    let round = |position: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        run(&mut s, "parameters.add", json!({"name": "station", "expression": "5 mm"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [10, 5, 30]}, "name": "Mark"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": [[position, 4]], "name": "Round"}),
+        );
+        Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    };
+    let mut by_distance = round(json!({"distance": "station"}));
+    let mut by_point = round(json!({"construct_point": "Mark"}));
+    let distance = FilletPosition::Distance { distance: "station".into() };
+    let point = FilletPosition::Point { construct_point: by_point.doc.find_feature("Mark").unwrap().id.into() };
+    check(&by_distance, &distance);
+    check(&by_point, &point);
+    run(&mut by_distance, "parameters.change", json!({"name": "station", "expression": "1 cm"}));
+    run(
+        &mut by_point,
+        "timeline.redefine",
+        json!({"feature": "Mark", "command": "construct.point.vertex", "params": {"point": {"point": [10, 10, 30]}}}),
+    );
+    for (s, position) in [(&by_distance, &distance), (&by_point, &point)] {
+        check(s, position);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened, position);
+    }
+}
+
+#[test]
+fn variable_fillet_rejects_bad_or_coincident_positions_without_changing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "name": "Block"}));
+    let before = s.doc.to_json();
+    for mid in [
+        json!([[0.5, 3], [0.5, 4]]),
+        json!([[0.5, 3], [0.5000000001, 4]]),
+        json!([[0.0000000001, 3]]),
+        json!([[0.9999999999, 3]]),
+        json!([[0.5, 3], [{"distance": "10 mm"}, 4]]),
+        json!([[{"distance": 0}, 3]]),
+        json!([[{"distance": 21}, 3]]),
+        json!([[{"distance": "2 deg"}, 3]]),
+        json!([[{"construct_point": "Missing"}, 3]]),
+        json!([[{"construct_point": "Block"}, 3]]),
+        json!([[{"distance": 10, "construct_point": "Missing"}, 3]]),
+        json!([[0.5, 3, 4]]),
+        json!(vec![[0.5, 3.0]; 101]),
+    ] {
+        let p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": mid});
+        assert!(s.execute("solid.fillet", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+/// A radius entered twice at one fraction is one entry: the fillet 2 → 4 → 2 mm of
+/// `chord_and_variable_fillets`, with the removed volume derived there.
+#[test]
+fn variable_fillet_takes_a_doubled_position_once() {
+    use solidcraft_doc::{FeatureKind, FilletStyle};
+
+    for mid in [json!([[0.5, 4], [0.5, 4]]), json!([[0.5, 4], [0.5000000001, 4]])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        let p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": mid, "name": "Round"});
+        run(&mut s, "solid.fillet", p);
+        let FeatureKind::Fillet { style: FilletStyle::Variable { mid, .. }, .. } = &s.doc.find_feature("Round").unwrap().kind else { panic!() };
+        assert_eq!(mid.len(), 1, "{mid:?}");
+        let removed = 6000.0 - volume(&mut s);
+        assert!(rel(removed, 39.541034) < 1e-4, "{removed}");
+    }
+}
+
+/// #38960: `mid: null` is no radii between the ends, as leaving it out is, also where a fillet that has
+/// one is edited: 2 to 5 mm over 20 mm, with the removed volume of `chord_and_variable_fillets`.
+#[test]
+fn a_variable_fillet_with_mid_null_is_the_one_without() {
+    use crate::schema::ParamCheck;
+
+    let build = |level: ParamCheck, extra: Value| {
+        let mut s = Session { param_check: level, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        let mut p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 5, "start": [10, 0, 30], "name": "Round"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.fillet", p.clone());
+        (s, p)
+    };
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let without = volume(&mut build(level, json!({})).0);
+        assert!(rel(without, 6000.0 - (1.0 - PI / 4.0) * 20.0 * (4.0 + 10.0 + 25.0) / 3.0) < 1e-4, "{without}");
+        assert_eq!(volume(&mut build(level, json!({"mid": null})).0), without);
+        let (mut s, mut p) = build(level, json!({"mid": [[0.5, 5]]}));
+        assert!(volume(&mut s) < without);
+        p["mid"] = Value::Null;
+        run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": p}));
+        assert_eq!(volume(&mut s), without);
+    }
+}
+
 /// Both distance expressions and the side swap survive a design round trip.
 #[test]
 fn two_distance_fillet_reopens_and_rebuilds() {

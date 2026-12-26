@@ -5568,6 +5568,144 @@ fn chamfers_by_sides_and_variable_rounds_build_alike_under_either_contract() {
     }
 }
 
+/// The join after an 8 mm straight is an interior station. From the other
+/// end it follows an 18 mm straight and an R2 quarter circle.
+#[test]
+fn variable_radius_stations_keep_an_internal_join_in_both_directions() {
+    use solidcore_ops::blend::{fillet_stations, FilletStation};
+    all_fixes();
+    let body = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+    let corner = edge_at(&body, [10.0, 0.0, 15.0]);
+    blend(&body, Blend::Round, &[corner], &[2.0], &[], Corners::Filled).unwrap();
+    let (_, order) = body.to_record().unwrap();
+    let edge = (0..order.edges.len())
+        .find(|&e| {
+            body.edge_closest_point(&order, e, [4.0, 0.0, 30.0])
+                .unwrap()
+                .is_some_and(|p| p.distance < 1e-8)
+        })
+        .unwrap();
+    let chain = tangent_chain(&body, Some(&order), &[edge], &[], HALF_DEGREE).unwrap();
+    assert_eq!(chain.members.len(), 3);
+    for (start, d) in [([0.0, 0.0, 30.0], 8.0), ([10.0, 20.0, 30.0], 18.0 + PI)] {
+        let stations = [
+            FilletStation::Distance(d),
+            FilletStation::Point([8.0, 0.0, 30.0]),
+        ];
+        let (length, positions) =
+            fillet_stations(&body, &order, &chain.members, start, &stations, false, 1e-6).unwrap();
+        assert!((length - 26.0 - PI).abs() < 1e-8);
+        assert!(
+            (positions[0].unwrap() - positions[1].unwrap()).abs() < 1e-8,
+            "{positions:?}"
+        );
+    }
+}
+
+/// On a rational circular rim, a tenth of the length is not necessarily a
+/// tenth of the curve parameter. Only the measured row needs conversion.
+#[test]
+fn variable_radius_stations_preserve_fraction_on_a_circular_rim() {
+    use solidcore_ops::blend::{fillet_stations, FilletStation};
+    all_fixes();
+    let body = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let (_, order) = body.to_record().unwrap();
+    let edge = (0..order.edges.len())
+        .find(|&e| {
+            body.edge_closest_point(&order, e, [0.0, 20.0, 60.0])
+                .unwrap()
+                .is_some_and(|p| p.distance < 1e-8)
+        })
+        .unwrap();
+    let stations = [
+        FilletStation::Fraction(0.1),
+        FilletStation::Distance(4.0 * PI),
+    ];
+    for smooth in [false, true] {
+        let (_, fractions) = fillet_stations(
+            &body,
+            &order,
+            &[edge],
+            [20.0, 0.0, 60.0],
+            &stations,
+            smooth,
+            1e-6,
+        )
+        .unwrap();
+        assert_eq!(fractions[0], Some(0.1));
+        let difference = (fractions[1].unwrap() - 0.1).abs();
+        if smooth {
+            assert!(difference < 1e-8, "{fractions:?}");
+        } else {
+            assert!(difference > 1e-6, "{fractions:?}");
+        }
+    }
+}
+
+/// A distance and a guide at the same station give the same cut. Check the
+/// side of the start too: the reflected cut has the same volume.
+#[test]
+fn variable_radius_stations_measure_from_the_chosen_end() {
+    use solidcore_ops::blend::{fillet_stations, FilletStation};
+    use solidcore_ops::PointClass;
+    all_fixes();
+    for y in [5.0, 10.0] {
+        let body = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        let edge = record
+            .edges
+            .iter()
+            .position(|edge| {
+                edge.vertices.iter().all(|&v| {
+                    let [x, _, z] = record.vertices[v as usize].point;
+                    (x - 10.0).abs() < 1e-9 && (z - 30.0).abs() < 1e-9
+                })
+            })
+            .unwrap();
+        let stations = [
+            FilletStation::Fraction(0.25),
+            FilletStation::Distance(y),
+            FilletStation::Point([12.0, y, 30.0]),
+            FilletStation::Point([10.0, 0.0, 30.0]),
+        ];
+        let start = [10.0, 0.0, 30.0];
+        let (length, positions) =
+            fillet_stations(&body, &order, &[edge], start, &stations, false, 1e-6).unwrap();
+        assert!((length - 20.0).abs() < 1e-9);
+        assert_eq!(positions[0], Some(0.25));
+        assert!(positions[3].is_none());
+        for value in &positions[1..3] {
+            assert!((value.unwrap() - y / 20.0).abs() < 1e-9);
+        }
+        let knots = [0.0, 0.0, positions[1].unwrap(), 1.0, 1.0];
+        fillet_variable_from(
+            &body,
+            edge_at(&body, [10.0, 10.0, 30.0]),
+            start,
+            1,
+            &knots,
+            &[2.0, 4.0, 2.0],
+        )
+        .unwrap();
+        if y < 10.0 {
+            // At (9,y,29), the squared distance to the ball centre at u less
+            // its squared radius is (y-u)² + (r(u)-2)² - 2. At y=5 its minimum
+            // is 4/(1+0.4²)-2 > 0. At y=u=15 the radius is 8/3, giving -14/9.
+            assert_eq!(
+                body.classify_point([9.0, 5.0, 29.0]).unwrap(),
+                PointClass::Outside
+            );
+            assert_eq!(
+                body.classify_point([9.0, 15.0, 29.0]).unwrap(),
+                PointClass::Inside
+            );
+        } else {
+            let cut = 6000.0 - body.volume(1e-10).unwrap();
+            assert!((cut - 39.541_034).abs() < 0.004, "{cut}");
+        }
+    }
+}
+
 /// [`fillet_variable_from`] runs the law from the end of the edge nearest a point, as
 /// [`fillet_variable`] does from that end's vertex: r from 1 to 2 along the block's top front
 /// edge from a point near (0, 0, 10) is the body that vertex gives, and from a point nearer

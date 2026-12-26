@@ -13767,6 +13767,104 @@ pub fn fillet_variable_from_section(
     )
 }
 
+/// A station along a variable fillet, before mapping it to the radius spline.
+#[derive(Clone, Copy, Debug)]
+pub enum FilletStation {
+    /// An existing spline coordinate.
+    Fraction(f64),
+    /// Arc length from the chosen start.
+    Distance(f64),
+    /// Project this point to the nearest member of the path.
+    Point([f64; 3]),
+}
+
+/// Resolve the stations on the same path the variable fillet follows. Returns
+/// the path length and one spline coordinate per input. An out-of-range station
+/// gives `None` so a dialog can still show the other occupied positions.
+///
+/// # Errors
+/// Invalid inputs, a path that is not one edge or an open chain, or measurement failure.
+pub fn fillet_stations(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    start: [f64; 3],
+    stations: &[FilletStation],
+    smooth: bool,
+    tolerance: f64,
+) -> Result<(f64, Vec<Option<f64>>)> {
+    use solidcore::blend::fillet_path::RadiusPath;
+    if edges.is_empty()
+        || start.iter().any(|x| !x.is_finite())
+        || !(tolerance.is_finite() && tolerance >= 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let ids = edges
+        .iter()
+        .map(|&i| order.edges.get(i).copied().ok_or(Error::Argument))
+        .collect::<Result<Vec<_>>>()?;
+    read_body("fillet_stations", body, |k, b| {
+        if ids.iter().any(|id| !b.edge_list().contains(id)) {
+            return Ok(Err(Error::Argument));
+        }
+        let [x, y, z] = start;
+        let Some(path) = RadiusPath::measure(k, b, &ids, Vec3::new(x, y, z))? else {
+            return Ok(Err(Error::Unsupported(
+                "cannot measure the fillet path for an intermediate radius",
+            )));
+        };
+        let mut positions = Vec::with_capacity(stations.len());
+        for &station in stations {
+            let at = match station {
+                FilletStation::Fraction(t) => (t > 0.0 && t < 1.0).then_some(t),
+                FilletStation::Distance(d) => path.fraction(k, d, smooth)?,
+                FilletStation::Point([a, b, c]) => {
+                    let p = Vec3::new(a, b, c);
+                    if ![a, b, c].iter().all(|v| v.is_finite()) {
+                        return Ok(Err(Error::Argument));
+                    }
+                    path.fraction(k, path.project(k, p, tolerance)?, smooth)?
+                }
+            };
+            positions.push(at);
+        }
+        Ok(Ok((path.length(), positions)))
+    })?
+}
+
+/// The path and law intervals of an open variable fillet, in order from the end
+/// nearest `start`. The input edges are record indices. Each span indexes `edges`.
+///
+/// # Errors
+/// [`Error::Argument`] for missing edges or a nonfinite start, [`Error::Unsupported`]
+/// for an unsuitable chain, or the kernel's measurement error.
+pub fn fillet_chain_spans(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    start: [f64; 3],
+) -> Result<Vec<solidcore::blend::fillet_law::RadiusSpan>> {
+    if edges.is_empty() || start.iter().any(|x| !x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    read_body("fillet_chain_spans", body, |k, b| {
+        let mut ids = Vec::new();
+        for &i in edges {
+            let Some(&e) = order.edges.get(i).filter(|e| b.edge_list().contains(e)) else {
+                return Ok(Err(Error::Argument));
+            };
+            ids.push(e);
+        }
+        let [x, y, z] = start;
+        Ok(
+            FilletLaw::chain_spans(k, b, &ids, Vec3::new(x, y, z))?.ok_or(Error::Unsupported(
+                "a radius law needs one open tangent chain",
+            )),
+        )
+    })?
+}
+
 /// The edges of `body` at native edge-list indices `edges`, one tangent chain, rounded in one
 /// pass with one radius law along the whole chain: the law of [`fillet_variable`] running from
 /// the chain's end nearest `start` (0) to its other end (1), each edge taking the part of it
@@ -13789,15 +13887,43 @@ pub fn fillet_variable_chain_from(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<()> {
-    fillet_variable_chain_from_section(
-        body,
-        edges,
-        start,
-        degree,
-        knots,
-        radii,
-        RoundSection::RollingBall,
-    )
+    let round = |members: &[usize]| {
+        fillet_variable_chain_from_section(
+            body,
+            members,
+            start,
+            degree,
+            knots,
+            radii,
+            RoundSection::RollingBall,
+        )
+    };
+    if degree != 1 || radii.len() < 3 || edges.len() < 3 {
+        return round(edges);
+    }
+
+    // At a change of slope exactly on a tangent join, tracing the end
+    // member first can leave an invalid seam. After rollback, try once
+    // from the member with neighbours on both sides of the run. Only
+    // the solver order changes. The path, start and law stay the same.
+    let edits = body.edits_now();
+    let refusal = match round(edges) {
+        Err(e) if e.not_solid_test().is_some() || matches!(e, Error::NotSolid) => e,
+        result => return result,
+    };
+    let spans = fillet_chain_spans(body, &body.own_order(), edges, start)?;
+    let Some(lead) = spans.iter().find(|span| {
+        let [a, b] = span.interval;
+        a > 0.0 && b < 1.0 && (knots.contains(&a) || knots.contains(&b))
+    }) else {
+        return Err(refusal);
+    };
+    if lead.index == 0 {
+        return Err(refusal);
+    }
+    let mut members = edges.to_vec();
+    members.rotate_left(lead.index);
+    crate::body::expecting_unchanged(body, edits, || round(&members))
 }
 
 /// [`fillet_variable_chain_from`] building the round `section` ([`RoundSection`]) along the

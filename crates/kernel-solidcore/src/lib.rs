@@ -338,9 +338,11 @@ pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
+pub use blend_variable::fillet_chain_spans;
 pub use blend_variable::fillet_chord;
 pub use blend_variable::fillet_chord_removing;
 pub use blend_variable::fillet_hold_line;
+pub use blend_variable::fillet_stations;
 pub use blend_variable::fillet_tapered;
 pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;
