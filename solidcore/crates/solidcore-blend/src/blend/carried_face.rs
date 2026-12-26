@@ -570,6 +570,8 @@ pub struct Raised {
     /// The bores that open on the face itself, clear of its feet, and run square into it, in that
     /// frame: a blend that covers one is open over its outline.
     pub open: Vec<Region2>,
+    /// The outlines of `open`, each [`OPEN_WIDER`] wider where that holds it whole.
+    pub open_wider: Vec<Region2>,
 }
 
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
@@ -592,6 +594,43 @@ fn middle(outline: &Loop2) -> Point2 {
         }
     }
     Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
+}
+
+/// How much wider than an open bore its outline is taken, as a share of its size: what the blend
+/// lacks over the bore ends on the bore's own wall, and a cut along that very wall can fail or
+/// leave a sliver of it. More than a polygon through [`FOOT_SAMPLES`] points of a half circle lies
+/// inside it (0.12 %).
+const OPEN_WIDER: f64 = 0.02;
+
+/// `outline` as a polygon through [`FOOT_SAMPLES`] points of each piece, [`OPEN_WIDER`] wider about
+/// its middle. An outline that this does not hold whole (an H: its bars' inner sides move into the
+/// opening) stays as it is.
+fn widened(outline: &Loop2) -> Loop2 {
+    let at = middle(outline);
+    let wide = |p: Point2| {
+        let wider = 1.0 + OPEN_WIDER;
+        Point2::new(at.x + (p.x - at.x) * wider, at.y + (p.y - at.y) * wider)
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let share = |i: usize| i as f64 / FOOT_SAMPLES as f64;
+    let mut segs = Vec::new();
+    let mut sides = Vec::new();
+    for seg in &outline.segs {
+        for i in 0..FOOT_SAMPLES {
+            let (from, to) = (seg.point_at(share(i)), seg.point_at(share(i + 1)));
+            let between = seg.point_at(0.5 * (share(i) + share(i + 1)));
+            let (a, b) = (wide(from), wide(to));
+            sides.extend(
+                [from, between].map(|p| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)),
+            );
+            segs.push(Seg2::Line { a, b });
+        }
+    }
+    if sides.iter().all(|&s| s > 0.0) || sides.iter().all(|&s| s < 0.0) {
+        Loop2 { segs }
+    } else {
+        outline.clone()
+    }
 }
 
 /// How many points of an edge the outline of a foot is read at.
@@ -683,8 +722,13 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         }
         let at = middle(&hole);
         if square(&hole) && mouths.iter().any(|m| m.holds(at) == Some(true)) {
+            let outer = hole.reversed();
+            out.open_wider.push(Region2 {
+                outer: widened(&outer),
+                holes: Vec::new(),
+            });
             out.open.push(Region2 {
-                outer: hole.reversed(),
+                outer,
                 holes: Vec::new(),
             });
         }
@@ -1132,6 +1176,53 @@ mod tests {
             .copied()
             .find(|&e| edge_closest_point(k, b, e, p).unwrap().closest.distance < 1e-9)
             .unwrap()
+    }
+
+    fn lines(points: &[(f64, f64)]) -> Loop2 {
+        let at = |i: usize| {
+            let (x, y) = points[i % points.len()];
+            Point2::new(x, y)
+        };
+        Loop2 {
+            segs: (0..points.len())
+                .map(|i| Seg2::Line {
+                    a: at(i),
+                    b: at(i + 1),
+                })
+                .collect(),
+        }
+    }
+
+    /// A 4 × 2 rectangle taken 2 % wider about its middle (5, 3) spans 4.08 × 2.04, whichever way
+    /// it runs. An H does not lie inside itself taken wider: its left bar's inner side at x = -1
+    /// would move to x = -1.02 and leave that strip out. It stays as it is.
+    #[test]
+    fn a_wider_outline_holds_the_whole_of_the_one_it_is_made_of() {
+        let corners = [(3.0, 2.0), (7.0, 2.0), (7.0, 4.0), (3.0, 4.0)];
+        let mut back = corners;
+        back.reverse();
+        for corners in [corners, back] {
+            let wide = widened(&lines(&corners));
+            let at = middle(&wide);
+            assert!((at.x - 5.0).abs() < 1e-12 && (at.y - 3.0).abs() < 1e-12);
+            let area = wide.signed_area().unwrap().value.abs();
+            assert!((area - 4.08 * 2.04).abs() < 1e-12, "{area}");
+        }
+        let h = lines(&[
+            (-3.0, -3.0),
+            (-1.0, -3.0),
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (1.0, -3.0),
+            (3.0, -3.0),
+            (3.0, 3.0),
+            (1.0, 3.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 3.0),
+            (-3.0, 3.0),
+        ]);
+        assert_eq!(widened(&h), h);
     }
 
     /// The space behind the other face of an edge along x with the carried face up (`across` is
