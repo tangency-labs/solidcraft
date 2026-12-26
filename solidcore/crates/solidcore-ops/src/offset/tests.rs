@@ -13158,6 +13158,238 @@ mod drafts {
         assert_eq!(c.to_smb(false).unwrap(), before);
     }
 
+    /// The angle whose tangent is `t`: a test's own draft angle, no geometry of ops.
+    #[allow(clippy::disallowed_methods)]
+    fn atan(t: f64) -> f64 {
+        det::atan(t)
+    }
+
+    /// solidcraft#38627: a cylinder drafted until its top is a point is a cone, whatever the
+    /// typed angle's rounding leaves there: the exact angle, a radius of a rounding, and one up to
+    /// twice the tolerance either side of 0. At the origin and far out (the issue's parts). Its
+    /// volume is pi R^2 H / 3; a top of radius r changes it by the ratio r / R at most.
+    #[test]
+    fn a_cylinder_drafted_to_a_point_is_a_cone() {
+        all_fixes();
+        let far = [-178_575.0, -200_000.0, -8523.0];
+        let mut wrong = Vec::new();
+        for (r, h, at) in [
+            (5.0, 10.0, [0.0; 3]),
+            (1.2372, 0.8818, [0.0; 3]),
+            (1.2372, 0.8818, [44_547.775, 50_000.0, 34_274.0]),
+            (3.1042, 2.9779, far),
+            (0.1977, 0.2118, [197_205.509, -200_000.0, -107_339.0]),
+            (26.2145, 11.6778, [-41_092.0, 200_000.0, 16_956.243]),
+        ] {
+            for top in [
+                0.0, 1e-12, 1e-10, 1e-8, 1e-6, 5e-6, -1e-12, -1e-8, -1e-6, -9e-6,
+            ] {
+                let c = make_cylinder(at, r, h).unwrap();
+                let o = order(&c);
+                let angle = atan((r - top) / h);
+                let made = draft(&c, &o, &[curved(&c, &o)], at, Z, Z, angle);
+                let faces = c.counts().unwrap()[0];
+                let failures = c.check(crate::CheckLevel::All).unwrap().failures;
+                let off = rel(volume(&c), PI * r * r * h / 3.0);
+                if made.is_err() || faces != 2 || failures != 0 || off > 1e-8 + 2.0 * top.abs() / r
+                {
+                    wrong.push(format!(
+                        "R {r} H {h} at {at:?}, top {top}: {made:?}, {faces} faces, {off}"
+                    ));
+                }
+            }
+        }
+        // and a small top that is an edge stays one, far out too
+        for (r, h, at, top) in [
+            (0.3, 0.5, far, 1e-4),
+            (1.2372, 0.8818, [44_547.775, 50_000.0, 34_274.0], 3e-5),
+        ] {
+            let c = make_cylinder(at, r, h).unwrap();
+            let o = order(&c);
+            let made = draft(&c, &o, &[curved(&c, &o)], at, Z, Z, atan((r - top) / h));
+            let faces = c.counts().unwrap()[0];
+            let off = rel(volume(&c), PI * h * (r * r + r * top + top * top) / 3.0);
+            if made.is_err() || faces != 3 || off > 1e-8 {
+                wrong.push(format!(
+                    "R {r} H {h} at {at:?}, top {top}: {made:?}, {faces} faces, {off}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// solidcraft#38627: the draft closes the end it leans in at, wherever that is: the bottom of a
+    /// blind hole, the foot of a boss drafted about its top, and a cone's narrow end.
+    #[test]
+    fn a_draft_to_a_point_closes_a_holes_floor_a_boss_and_a_cone() {
+        all_fixes();
+        let block = make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap();
+        let pin = make_cylinder([20.0, 20.0, 8.0], 3.0, 12.0).unwrap();
+        let block = crate::boolean::boolean(block, pin, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&block);
+        let hole = curved(&block, &o);
+        draft(
+            &block,
+            &o,
+            &[hole],
+            [0.0, 0.0, 20.0],
+            Z,
+            Z,
+            atan(3.0 / 12.0),
+        )
+        .unwrap();
+        assert_eq!(block.counts().unwrap()[0], 7);
+        assert!(rel(volume(&block), 32_000.0 - PI * 9.0 * 12.0 / 3.0) < 1e-9);
+
+        let pin = make_cylinder([0.0; 3], 3.0, 12.0).unwrap();
+        let o = order(&pin);
+        draft(
+            &pin,
+            &o,
+            &[curved(&pin, &o)],
+            [0.0, 0.0, 12.0],
+            Z,
+            Z,
+            -atan(3.0 / 12.0),
+        )
+        .unwrap();
+        assert_eq!(pin.counts().unwrap()[0], 2);
+        assert!(rel(volume(&pin), PI * 9.0 * 12.0 / 3.0) < 1e-9);
+
+        // r 10 at the base, 8 at the top, 20 tall: the generators turn from 1 in 10 to 1 in 2
+        let cone = make_cone([0.0; 3], 10.0, 8.0, 20.0).unwrap();
+        let o = order(&cone);
+        let turn = atan(0.5) - atan(0.1);
+        draft(&cone, &o, &[curved(&cone, &o)], [0.0; 3], Z, Z, turn).unwrap();
+        assert_eq!(cone.counts().unwrap()[0], 2);
+        assert!(rel(volume(&cone), PI * 100.0 * 20.0 / 3.0) < 1e-9);
+    }
+
+    /// What stands on the end a draft would close to a point has nothing left to stand on: a boss on
+    /// a pin's top, and a block round a hole through it. Each is refused as a cone that would
+    /// close within the face, and the body is left as it came in: past the point by 1e-6, at it (on
+    /// numbers that round and ones that do not), and where a radius of 5e-12 is left, which gave the
+    /// bare cone, the boss gone. A radius of 1.5e-5, just more than the body's tolerance, builds,
+    /// and the frustum and the boss are one body.
+    #[test]
+    fn a_draft_to_a_point_under_a_boss_or_round_a_through_hole_is_refused() {
+        all_fixes();
+        for (r, h, at) in [
+            (10.0, 20.0, [0.0; 3]),
+            (14.712, 23.247, [0.0; 3]),
+            (11.377, 22.441, [768.517, 1792.641, -1018.654]),
+        ] {
+            let end = [at[0], at[1], at[2] + h];
+            let pin = || make_cylinder(at, r, h).unwrap();
+            let topped = || {
+                let boss = make_cylinder(end, r / 2.0, h / 2.0).unwrap();
+                crate::boolean::boolean(pin(), boss, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap()
+            };
+            let corner = [at[0] - 2.0 * r, at[1] - 2.0 * r, at[2]];
+            let block = make_box(corner, [4.0 * r, 4.0 * r, h]).unwrap();
+            let holed = crate::boolean::boolean(block, pin(), crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            // the side of radius r, h tall
+            let wide_side = |b: &crate::Body, o: &Order| {
+                face(b, o, |bx| {
+                    let size = bx.max() - bx.min();
+                    (size.x - 2.0 * r).abs() < 0.1 && (size.z - h).abs() < 0.1
+                })
+            };
+            for (body, neutral) in [(topped(), at), (holed, end)] {
+                for past in [1e-6, 0.0, -5e-12] {
+                    let o = order(&body);
+                    let before = body.to_smb(false).unwrap();
+                    let side = wide_side(&body, &o);
+                    let angle = atan((r + past) / h);
+                    let refused = draft(&body, &o, &[side], neutral, Z, Z, angle);
+                    // the block's far too small rim fails the operation's own check instead
+                    let closes = matches!(
+                        refused,
+                        Err(Error::OffsetRefused {
+                            why: crate::OffsetRefusal::DraftConeCloses,
+                            ..
+                        })
+                    );
+                    let boss = neutral == at;
+                    assert!(
+                        closes || (!boss && refused.is_err()),
+                        "{r}, {neutral:?}, {past}: {refused:?}"
+                    );
+                    assert_eq!(body.to_smb(false).unwrap(), before);
+                }
+            }
+            for left in [1.5e-5, 0.6 * r] {
+                let body = topped();
+                let o = order(&body);
+                let side = wide_side(&body, &o);
+                draft(&body, &o, &[side], at, Z, Z, atan((r - left) / h)).unwrap();
+                let frustum = PI * h * (r * r + r * left + left * left) / 3.0;
+                let want = frustum + PI * r * r * h / 8.0;
+                let got = volume(&body);
+                assert!(rel(got, want) < 1e-9, "{r}, {left}: {got} against {want}");
+            }
+        }
+    }
+
+    /// The draft of face `side` of `pin` about its foot, made as SolidCraft makes it: refused, it
+    /// is made once more without the crossings a curve's solve added
+    /// ([`crate::session::settling_crossings`]).
+    fn as_the_app_does(pin: &crate::Body, o: &Order, side: usize, angle: f64) -> crate::Result<()> {
+        crate::session::settling_crossings(|| draft(pin, o, &[side], [0.0; 3], Z, Z, angle))
+    }
+
+    /// A pin of radius 5, 10 high, drafted to its tip, with a pocket from the top down to z = 5 just
+    /// as wide as the cone is there: the cone takes the pocket's wall off, and the floor is what is
+    /// left of its end. Either the frustum down to the floor, of the volume
+    /// `pi 5 (5^2 + 5 2.5 + 2.5^2) / 3`, or a refusal: the merge dropped the floor and gave the whole
+    /// cone.
+    #[test]
+    fn a_pocket_as_wide_as_the_cone_at_its_floor_is_never_filled() {
+        all_fixes();
+        let pin = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let pocket = make_cylinder([0.0, 0.0, 5.0], 2.5, 6.0).unwrap();
+        let pin = crate::boolean::boolean(pin, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (pin, o) = pin.copy_with_order(&pin.own_order()).unwrap();
+        let side = face(&pin, &o, |bx| {
+            let size = bx.max() - bx.min();
+            (size.x - 10.0).abs() < 0.1 && (size.z - 10.0).abs() < 0.1
+        });
+        let angle = atan((5.0 - 1e-11) / 10.0);
+        match as_the_app_does(&pin, &o, side, angle) {
+            Ok(()) => {
+                let want = PI * 5.0 * (25.0 + 12.5 + 6.25) / 3.0;
+                let got = volume(&pin);
+                assert!(rel(got, want) < 1e-9, "{got} against {want}");
+            }
+            Err(e) => assert!(matches!(e, Error::OffsetRefused { .. }), "{e:?}"),
+        }
+    }
+
+    /// An end in two pieces is one end: the top of a pin split along a diameter closes to the tip
+    /// as a whole one does.
+    #[test]
+    fn a_pin_whose_end_is_in_two_pieces_closes_to_a_point() {
+        all_fixes();
+        for past in [0.0, 1e-10, -1e-10] {
+            let pin = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+            let plane = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+            let pin = super::split_by_plane(&pin, [1.0, 1.0, 10.0], plane);
+            assert_eq!(pin.counts().unwrap()[0], 4);
+            let o = order(&pin);
+            let angle = atan((5.0 + past) / 10.0);
+            draft(&pin, &o, &[curved(&pin, &o)], [0.0; 3], Z, Z, angle).unwrap();
+            assert!(rel(volume(&pin), PI * 250.0 / 3.0) < 1e-9, "{past}");
+        }
+    }
+
     /// The L of two legs, each `x`, `y` from 0 to 30 and 12 wide, 24 high, its inside upright
     /// edge rounded by `r`: the body, and the record indices of its two inside walls and the round.
     fn rounded_l(r: f64) -> (crate::Body, Order, [usize; 3]) {

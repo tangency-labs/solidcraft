@@ -984,6 +984,27 @@ changes no faster than the point moves). Beside a drafted surface of another kin
 kind of blend, every such feature comes off. A feature that fails to come off or go back on
 leaves the draft as it was without it (the body rolled back), never a new refusal.
 
+**A cylinder or cone drafted to a point** (`offset/draft/tip.rs`, solidcraft#38627). The angle
+typed for that is a rounded number, so with R0 the radius on the neutral plane and h the end's
+height above it, the end's radius R0 + h tan(atan t − s θ) is not 0 but some rounding of it, either
+side. A rim that small is no edge the body can hold, and below 0 there is no cone. An end within
+twice the body's tolerance of 0 (two points of such a rim are within reach of each other at their
+tolerances) is closed to a point, by the draft whose slope is exactly −R0 / h
+(`Cone::drafted_on_its_net`); between the hinge and the end no point of the face moves by more than
+that end's radius. Only where the draft as typed has no cone, or the operation refuses it
+(`closed_to_tips`); that failing too, the first refusal stands. A cone that closes farther below the
+end than that is refused as before (`DraftRefusal::ConeCloses`).
+
+An end closes only where nothing stands on it or runs through it (`standing_on_end`): the top of a
+pin under a boss, or a block's face round a through hole, keeps other edges, and would be left with
+a rim of no size. Such a draft is built as typed. The merge can take its rim for a point and drop
+the boss, so points of each face that stood there are looked for on the drafted body
+(`still_there`), and where all of one face's are gone the draft is refused as a cone that closes.
+Only points the draft leaves are looked for (`ClosedEnd::leaves`): those past the end, and those
+clear of the cone on the side its material is on. The wall of a pocket in a pin's end lies outside
+the cone where it is wider, and goes rightly; the faces beside it, the pocket's floor, are looked
+for in its place. An end in several coplanar pieces counts as one end.
+
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one
 material region and no cavity), the draft removes the set W = { r_new(z) ≤ ρ ≤ r_old(z) } over

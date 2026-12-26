@@ -350,6 +350,19 @@ fn stepped_points(
     Ok(points)
 }
 
+/// Points of face `f` of `b`: those [`stepped_points`] steps from.
+///
+/// # Errors
+///
+/// Those of [`stepped_points`].
+pub(in crate::offset) fn points_on(
+    kernel: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+) -> Result<Vec<Point3>> {
+    stepped_points(kernel, b, &[f], 0.0)
+}
+
 /// Where along an edge [`concave_pairs`] reads its two walls, as parts of its interval.
 const ALONG: [f64; 5] = [0.05, 0.28, 0.5, 0.72, 0.95];
 
