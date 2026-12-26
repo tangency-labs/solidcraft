@@ -8295,6 +8295,65 @@ fn a_tapped_hole_threads_a_bored_plate_in_line_with_it_but_none_in_the_same_plac
     assert_eq!((thread_spans(&s, "Low").len(), thread_spans(&s, "Top").len()), (0, 1), "a thin plate in the same place");
 }
 
+/// #40892: a block with a slot under one and a half pitches and a plate in the slot, either or both
+/// bored to the thread's size before the tapped hole: both are threaded as when neither was, whether
+/// the plate lies halfway down the hole or not. The slot in the block's bore is no part of its wall,
+/// so it does not stand in the way of the plate's thread, nor the plate's in the way of the block's.
+#[test]
+fn a_bored_block_and_the_bored_plate_in_its_slot_are_both_threaded() {
+    for z in [6.0, 3.0] {
+        for block_first in [true, false] {
+            let make = |bored: [bool; 2], modeled: bool| {
+                let mut s = Session::default();
+                let bore = |top: f64, body: &str| json!({"position": [10, 10, top], "direction": [0, 0, -1], "diameter": 3.242228, "body": body});
+                for block in [block_first, !block_first] {
+                    if block {
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 12, "operation": "new", "body_name": "Block"}),
+                        );
+                        if bored[0] {
+                            run(&mut s, "solid.hole", bore(12.0, "Block"));
+                        }
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"corner": [-1, -1, z], "length": 21, "width": 22, "height": 0.735, "operation": "cut", "targets": ["Block"]}),
+                        );
+                    } else {
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"corner": [-1, 1, z], "length": 20, "width": 14, "height": 0.735, "operation": "new", "body_name": "Plate"}),
+                        );
+                        if bored[1] {
+                            run(&mut s, "solid.hole", bore(z + 0.735, "Plate"));
+                        }
+                    }
+                }
+                run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "direction": [0, 0, -1], "thread": "M4x0.7", "modeled": modeled}));
+                s
+            };
+            let size = |s: &Session, body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+            let plain = make([false, false], true);
+            for bored in [[true, true], [true, false], [false, true]] {
+                let what = format!("slot at {z}, block first {block_first}, bored {bored:?}");
+                let listed = make(bored, false);
+                for (body, lo, hi) in [("Block", 0.0, 12.0), ("Plate", z, z + 0.735)] {
+                    let got = thread_spans(&listed, body);
+                    assert!(got.len() == 1 && (got[0].0 - lo).abs() < 1e-6 && (got[0].1 - hi).abs() < 1e-6, "{what}, {body}: {got:?}");
+                }
+                let modelled = make(bored, true);
+                for body in ["Block", "Plate"] {
+                    let (got, want) = (size(&modelled, body), size(&plain, body));
+                    assert!((got - want).abs() < 2e-3, "{what}, {body}: {got} against {want}");
+                }
+            }
+        }
+    }
+}
+
 /// #40892: a tapped hole that names no body threads the one it is drilled in. Another body that
 /// overlaps it, with a plain bore of the thread's size already where the hole goes, loses nothing to
 /// the hole and stays plain, whichever of the two was made first. The modelled volumes are 0.72.0's.

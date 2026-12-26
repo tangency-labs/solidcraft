@@ -22101,20 +22101,22 @@ fn parallel_tapped_wall(st: &ModelState, among: &TapBodies, entry: Vec3, inward:
                 found.push((lo, hi, face));
             }
         }
-        let faces: Vec<(f64, f64)> = found.iter().map(|w| (w.0, w.1)).collect();
+        let spans: Vec<(f64, f64, usize)> = found.clone();
         let mut pieces = joined_walls(found, tol, across);
+        let faces_of = |piece: &[usize]| spans.iter().filter(|w| piece.contains(&w.2)).map(|w| (w.0, w.1)).collect::<Vec<_>>();
         if place >= among.cut {
-            // a bore that was there already is threaded whole or not at all: one with a thread in it
-            // is many short faces
-            pieces.retain(|(lo, hi, _)| !taken.iter().any(|(l, h)| (*l..=*h).contains(&((lo + hi) * 0.5))));
-            taken.extend(pieces.iter().map(|w| (w.0, w.1)));
-        } else {
-            taken.extend(faces);
+            // a bore that was there already is threaded whole or not at all, by how much of its own
+            // faces is taken: one with a thread in it is many short faces, and a slot across it is none
+            pieces.retain(|(.., piece)| mostly_free(faces_of(piece), &taken));
         }
+        taken.extend(pieces.iter().flat_map(|(.., piece)| faces_of(piece)));
         for (lo, hi, faces) in pieces {
             let mid = (lo + hi) * 0.5;
             let guess = entry + inward * mid + inward.any_perp() * radius;
-            let held = faces.iter().any(|&face| matches!(body.body.point_lies_on_face(face, guess, tol), Ok(Some(_))));
+            // (the middle can be a slot's lip, where a wall that was there before may have no face to find)
+            let held = spans.iter().any(|&(l, h, face)| {
+                faces.contains(&face) && l + tol < mid && mid < h - tol && matches!(body.body.point_lies_on_face(face, guess, tol), Ok(Some(_)))
+            });
             match faces.first() {
                 Some(&face) if !held => walls.push((lo, hi, wall_probe(body, face, guess, radius, tol), index)),
                 _ => walls.push((lo, hi, guess, index)),
@@ -22123,6 +22125,21 @@ fn parallel_tapped_wall(st: &ModelState, among: &TapBodies, entry: Vec3, inward:
     }
     walls.sort_by(|a, b| a.0.total_cmp(&b.0));
     walls
+}
+
+/// Whether at least half the length `faces` cover along a hole lies in none of `taken`.
+fn mostly_free(faces: Vec<(f64, f64)>, taken: &[(f64, f64)]) -> bool {
+    let length = |mut spans: Vec<(f64, f64)>| {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut sum, mut end) = (0.0, f64::NEG_INFINITY);
+        for (lo, hi) in spans {
+            sum += (hi - lo.max(end)).max(0.0);
+            end = end.max(hi);
+        }
+        sum
+    };
+    let within = faces.iter().flat_map(|(lo, hi)| taken.iter().map(move |(l, h)| (lo.max(*l), hi.min(*h)))).filter(|(lo, hi)| hi > lo).collect();
+    length(within) * 2.0 <= length(faces)
 }
 
 /// The bodies a hole's thread may go on, by their numbers, in the order their walls are read
