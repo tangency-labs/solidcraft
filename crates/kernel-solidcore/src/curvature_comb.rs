@@ -220,9 +220,11 @@ fn nearest_on(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
 /// sample `k`, ends included.
 fn nearest_beside(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
     let [t0, t1] = curve.interval();
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
     let step = (t1 - t0) / PICK_SAMPLES as f64;
     let mid = t0 + step * k as f64;
-    let (mut a, mut b) = ((mid - step).max(t0.min(t1)), (mid + step).min(t0.max(t1)));
+    let span = step.abs();
+    let (mut a, mut b) = ((mid - span).max(lo), (mid + span).min(hi));
     let dist = |t: f64| curve.point(t).map(|q| q.dist(at)).filter(|d| d.is_finite());
     let ratio = 0.5 * (5f64.sqrt() - 1.0);
     let mut best = dist(mid)?;
@@ -735,5 +737,44 @@ mod tests {
         }
         assert!(tightest < 2.0, "the grid sees the bend: {tightest}");
         assert!(r <= tightest, "{r} read, {tightest} on the grid");
+    }
+
+    /// A `HeldCurve` with a descending parameter range `[TAU, 0]` that returns `None` outside
+    /// `[0, TAU]` must refine cleanly near both ends without stepping outside its domain.
+    #[test]
+    fn nearest_on_handles_descending_held_curve_intervals() {
+        #[derive(Debug)]
+        struct DescendingCircle(f64);
+        impl solidcraft_kernel_api::HeldCurve for DescendingCircle {
+            fn interval(&self) -> [f64; 2] {
+                [std::f64::consts::TAU, 0.0]
+            }
+            fn point(&self, t: f64) -> Option<[f64; 3]> {
+                if !t.is_finite() || !(0.0..=std::f64::consts::TAU).contains(&t) {
+                    return None;
+                }
+                Some([self.0 * cad_geom::det::cos(t), self.0 * cad_geom::det::sin(t), 0.0])
+            }
+            fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+                if !t.is_finite() || !(0.0..=std::f64::consts::TAU).contains(&t) {
+                    return None;
+                }
+                Some([cad_geom::det::sin(t), -cad_geom::det::cos(t), 0.0])
+            }
+        }
+        let curve = crate::EdgeCurve::from_held(Box::new(DescendingCircle(20.0)));
+        for angle in [0.001_f64, std::f64::consts::TAU - 0.001, 1.234] {
+            let at = Vec3::new(20.0 * cad_geom::det::cos(angle), 20.0 * cad_geom::det::sin(angle), 0.0);
+            let k = (0..=PICK_SAMPLES)
+                .filter_map(|k| {
+                    let t = std::f64::consts::TAU * (1.0 - k as f64 / PICK_SAMPLES as f64);
+                    curve.point(t).map(|q| (q.dist(at), k))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap()
+                .1;
+            let d = nearest_on(&curve, k, at).expect("descending interval refines inside domain");
+            assert!(d < 1e-6, "angle {angle}: expected ~0, got {d}");
+        }
     }
 }

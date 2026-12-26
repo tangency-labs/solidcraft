@@ -6862,6 +6862,12 @@ enum EdgeCurveForm {
 }
 
 impl EdgeCurve {
+    /// Wrap a `HeldCurve` directly for unit tests.
+    #[cfg(test)]
+    pub(crate) fn from_held(curve: Box<dyn solidcraft_kernel_api::HeldCurve>) -> Self {
+        Self(EdgeCurveForm::Held(curve))
+    }
+
     /// The edge's parameter range, from its start vertex to its end vertex.
     pub fn interval(&self) -> [f64; 2] {
         match &self.0 {
