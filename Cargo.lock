@@ -7164,7 +7164,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-tolerance"
-version = "0.72.0"
+version = "0.73.0"
 dependencies = [
  "cad-geom",
  "cad-values",
