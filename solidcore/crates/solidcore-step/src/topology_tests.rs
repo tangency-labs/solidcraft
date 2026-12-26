@@ -12636,9 +12636,14 @@ fn cubic_cornered_block_written(bulge: f64, at: f64, num: &dyn Fn(f64) -> String
     let pt = |e: &mut dyn FnMut(String) -> String, p: [f64; 3]| e(format!("CARTESIAN_POINT('',{})", n3([p[0] + at, p[1] - at, p[2] + at])));
     let ctrl = |i: usize| -> Vec<(f64, f64)> {
         let (a, b, t) = (q[i], q[(i + 1) % 8], tip(i).unwrap_or_default());
-        let mut c: Vec<(f64, f64)> = [1.0, 2.0 / 3.0, 1.0 / 3.0].iter().map(|&k| continued_side(a, t, bulge, k)).collect();
+        let off = |p: (f64, f64), k: f64| {
+            let (x, y) = mv(p, t, -k);
+            let (sx, sy) = (p.0 - t.0, p.1 - t.1);
+            (x - sy * bulge * k * k, y + sx * bulge * k * k)
+        };
+        let mut c: Vec<(f64, f64)> = [1.0, 2.0 / 3.0, 1.0 / 3.0].iter().map(|&k| off(a, k)).collect();
         c.extend([a, mv(a, t, 0.6), mv(b, t, 0.6), b]);
-        c.extend([1.0 / 3.0, 2.0 / 3.0, 1.0].iter().map(|&k| continued_side(b, t, bulge, k)));
+        c.extend([1.0 / 3.0, 2.0 / 3.0, 1.0].iter().map(|&k| off(b, k)));
         c
     };
     let vx = |e: &mut dyn FnMut(String) -> String, z: f64, i: usize| {
@@ -12742,7 +12747,8 @@ fn cubic_cornered_block_written(bulge: f64, at: f64, num: &dyn Fn(f64) -> String
 /// The side of a cubic corner of [`cubic_cornered_block`] continued from the corner's end `p`, away
 /// from its tip `t`, `k` of the corner's length along it, bent off its line by `bulge k^2` of that
 /// length. The control row before the corner's knot (`k = 1/3`) turns the surface there by
-/// `atan(bulge / 3)`.
+/// `atan(bulge / 3)`. The same continuation `cubic_cornered_block_written` writes (its `off`), for the
+/// tests below.
 fn continued_side(p: (f64, f64), t: (f64, f64), bulge: f64, k: f64) -> (f64, f64) {
     let (sx, sy) = (p.0 - t.0, p.1 - t.1);
     (p.0 + (t.0 - p.0) * -k - sy * bulge * k * k, p.1 + (t.1 - p.1) * -k + sx * bulge * k * k)
