@@ -1,1 +1,0 @@
-exchange: a hole that Repair patches is cut at an edge's own knot where that is within rounding of the cut, and keeps every knot of an edge that has two nearly together, so such a patch's edges can end a rounding error from where they did
