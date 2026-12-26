@@ -267,6 +267,16 @@ SolidCraft changes:
   Ctrl/Shift/Alt from another application otherwise saw stale `GetKeyState == 0` until the
   modifier was released and pressed again (#20352). Test:
   `effective_modifiers_tracks_unfocused_and_inherited_keys` (Windows).
+- `src/platform_impl/windows/keyboard.rs` (`WM_KEYDOWN | WM_SYSKEYDOWN`, `WM_CHAR | WM_SYSCHAR`,
+  `KeyEventBuilder::alt_numpad_digits`, `KeyEventBuilder::alt_numpad_char_events`):
+  Alt+Numpad character entry (e.g. Alt+0177 for `±`) posts the composed character when Alt is
+  released, with no preceding keydown to hang the text on, so winit dropped it and no text field
+  in the Windows desktop app ever saw it (#35171). A menu-level (WM_SYSKEYDOWN) numpad digit marks
+  the sequence; the composed character that follows is then synthesised into a balanced
+  pressed/released pair that carries the character as its text. Anything else without an
+  outstanding keydown — IME text — keeps being ignored, as before. Tests:
+  `an_alt_numpad_char_becomes_a_balanced_press_and_release_carrying_its_text` and
+  `control_characters_and_invalid_units_stay_unsynthesised` (`Windows`).
 - `src/window.rs` (`WindowAttributes::with_owned_by`), `src/platform_impl/windows/window.rs`,
   `linux/x11/window.rs`, `linux/wayland/window/mod.rs`, `macos/window_delegate.rs`, `macos/window.rs`:
   a top-level window can name a live owner (#20252). Windows gives it a Win32 owner, X11 a
