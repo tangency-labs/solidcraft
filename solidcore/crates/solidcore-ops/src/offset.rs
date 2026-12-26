@@ -2105,6 +2105,19 @@ fn complete_uv_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
     Ok(())
 }
 
+/// The faces of `b` that carry the draft's mark ([`mark_moved`]), the marks left on.
+fn marked_moved(b: &Brep) -> Vec<FaceId> {
+    b.face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            b.entity_attributes(EntityRef::Face(f))
+                .into_iter()
+                .any(|(_, a)| a.attribute_id() == ids::DRAFT_MOVED)
+        })
+        .collect()
+}
+
 /// Whether any face of `b` carries the draft's mark; every such mark removed, so none
 /// outlives the call.
 fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
@@ -2346,14 +2359,33 @@ pub fn draft_rounds(
     (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
     rounds: bool,
 ) -> Result<()> {
-    draft_with_rounds(
+    draft_rounds_reporting(
         body,
         order,
         faces,
-        neutral_origin,
-        neutral_normal,
-        pull,
-        angle,
+        (neutral_origin, neutral_normal, pull, angle),
+        rounds,
+    )
+    .map(|_| ())
+}
+
+/// [`draft_rounds`], saying which full rounds followed the walls
+/// ([`draft_with_rounds_reporting`]).
+///
+/// # Errors
+/// Those of [`draft_rounds`].
+pub fn draft_rounds_reporting(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+    rounds: bool,
+) -> Result<Vec<usize>> {
+    draft_with_rounds_reporting(
+        body,
+        order,
+        faces,
+        (neutral_origin, neutral_normal, pull, angle),
         Contract::Closed,
         rounds,
     )
@@ -2404,8 +2436,9 @@ pub fn draft_with(
 ///
 /// # Errors
 /// Those of [`draft_with`]. Where the fallback runs and fails too, the first run's error, or
-/// the second's where that is a stop (a cancel, a spent budget) or where the first run lost a
-/// face: the draft is then refused as it was before the rounds followed.
+/// the second's where that is a stop (a cancel, a spent budget) or where the first run built a
+/// body it should not have (a face lost, or a wall past its round's new line): the draft is
+/// then refused as it was before the rounds followed.
 #[allow(
     clippy::too_many_arguments,
     reason = "the draft's own arguments, the contract every operation's _with call takes, and the rounds' switch"
@@ -2421,6 +2454,33 @@ pub fn draft_with_rounds(
     contract: Contract,
     rounds: bool,
 ) -> Result<()> {
+    draft_with_rounds_reporting(
+        body,
+        order,
+        faces,
+        (neutral_origin, neutral_normal, pull, angle),
+        contract,
+        rounds,
+    )
+    .map(|_| ())
+}
+
+/// [`draft_with_rounds`], saying which full rounds followed the walls: the faces of the rounds,
+/// by their record indices through `order` as `faces` gives the walls, where the run with them
+/// following built the body; none where no round followed, the rounds were kept (`rounds`
+/// false), or the second run built it with them kept. A caller that expected a round to follow
+/// reads here whether it did.
+///
+/// # Errors
+/// Those of [`draft_with_rounds`].
+pub fn draft_with_rounds_reporting(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+    contract: Contract,
+    rounds: bool,
+) -> Result<Vec<usize>> {
     let tries = FollowTries::default();
     let once = |rounds: bool| {
         draft_once(
@@ -2434,15 +2494,16 @@ pub fn draft_with_rounds(
     };
     match once(rounds) {
         Err(e) if tries.tried.get() && !stops_the_fallback(&e) => match once(false) {
-            // a face lost with the rounds following: the draft with them kept decides, a
-            // refusal of its own included, as before the rounds followed
-            again if tries.lost.get() => again,
+            // a face lost, or a wall left past its round's new line, with the rounds following:
+            // the draft with them kept decides, a refusal of its own included, as before the
+            // rounds followed
+            again if tries.lost.get() || tries.ran_on.get() => again.map(|()| Vec::new()),
             // a stop in the second run is passed on; any other failure there says less than
             // the first, which is what the draft asked for
             Err(again) if !stops_the_fallback(&again) => Err(e),
-            again => again,
+            again => again.map(|()| Vec::new()),
         },
-        done => done,
+        done => done.map(|()| tries.followed.take()),
     }
 }
 
@@ -2456,11 +2517,16 @@ pub fn stops_the_fallback(e: &Error) -> bool {
 
 /// What one run of [`draft_with_rounds`] with the full rounds following found: `tried`, that
 /// they were looked for and found, or the looking failed; `lost`, that the draft with them lost
-/// a face it doesn't move ([`kept_faces_whole`]).
+/// a face it doesn't move ([`kept_faces_whole`]); `ran_on`, that it left a drafted wall or a
+/// round past the line where they now meet
+/// ([`solidcore::offset::draft::walls_end_on_their_rounds`]); `followed`, the record indices of
+/// the faces of the rounds that followed, where it built the body.
 #[derive(Default)]
 struct FollowTries {
     tried: std::cell::Cell<bool>,
     lost: std::cell::Cell<bool>,
+    ran_on: std::cell::Cell<bool>,
+    followed: std::cell::RefCell<Vec<usize>>,
 }
 
 /// One run of [`draft_with_rounds`]: the full rounds follow where `rounds` is given, which
@@ -2508,18 +2574,21 @@ fn draft_once(
         // the full rounds between drafted walls follow them (tangency-labs/solidcore#3754): each
         // given its new cylinder by the kernel and moved with the walls in the same call; found
         // (or failing to be looked for), the caller drafts again without them if this fails
-        let (picked, surfaces, following) = {
+        let (picked, surfaces, following, lines, rounds_moved) = {
             let (mut picked, mut surfaces, mut following) = (picked, surfaces, false);
+            let (mut lines, mut rounds_moved) = (Vec::new(), Vec::new());
             if let Some(tries) = rounds {
-                match solidcore::offset::draft::full_round_followers(
+                match solidcore::offset::draft::full_round_followers_and_lines(
                     k, b, &picked, &surfaces, &the_draft,
                 ) {
-                    Ok(more) => {
+                    Ok((more, found)) => {
                         if !more.is_empty() {
                             tries.tried.set(true);
                             following = true;
                         }
+                        lines = found;
                         for (f, s) in more {
+                            rounds_moved.push(f);
                             picked.push(f);
                             surfaces.push(s);
                         }
@@ -2530,7 +2599,7 @@ fn draft_once(
                     }
                 }
             }
-            (picked, surfaces, following)
+            (picked, surfaces, following, lines, rounds_moved)
         };
         // with full rounds following, the faces the draft doesn't move are marked, so one the
         // local operation loses (a hole through a wall beside the round, crossing the line where
@@ -2591,6 +2660,12 @@ fn draft_once(
                 (refused, None) => refused,
             }));
         }
+        // with full rounds following, the faces the draft moved end where each round now meets
+        // its walls: a wall left running on to the round's old line beside a pocket whose floor
+        // lay on it (a lug or a dent: bherbruck's ribs, #34515's review of 12-25) fails, and the
+        // draft runs again with the rounds kept
+        let ran_on = following
+            && !solidcore::offset::draft::walls_end_on_their_rounds(b, &marked_moved(b), &lines)?;
         if !moved_faces(b)? {
             return Ok(Err(Error::NoEffect));
         }
@@ -2602,6 +2677,25 @@ fn draft_once(
                 operation: "draft",
                 reason: "the draft with its full rounds following lost a face it does not move",
             }));
+        }
+        if ran_on {
+            if let Some(tries) = rounds {
+                tries.ran_on.set(true);
+            }
+            return Ok(Err(Error::Refused {
+                operation: "draft",
+                reason: "the draft with its full rounds following left a wall past the line where its round now meets it",
+            }));
+        }
+        if let Some(tries) = rounds {
+            let found = in_order(order);
+            *tries.followed.borrow_mut() = rounds_moved
+                .iter()
+                .filter_map(|&f| match found(EntityRef::Face(f)) {
+                    Some(RecordEntity::Face(i)) => Some(i),
+                    _ => None,
+                })
+                .collect();
         }
         let mut drafted = std::mem::take(b);
         if let Some(rest) = rest {

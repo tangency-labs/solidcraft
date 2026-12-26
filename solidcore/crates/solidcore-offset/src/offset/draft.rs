@@ -1085,6 +1085,23 @@ pub fn full_round_followers(
     Ok(full_rounds(k, b, picked, drafted, draft)?.0)
 }
 
+/// [`full_round_followers`], with each follower's new round as the draft is to build it
+/// ([`FollowedRound`]): what [`walls_end_on_their_rounds`] judges the drafted body by.
+///
+/// # Errors
+///
+/// Those of [`full_round_followers`].
+pub fn full_round_followers_and_lines(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    drafted: &[Surface],
+    draft: &Draft,
+) -> Result<(Vec<(FaceId, Surface)>, Vec<FollowedRound>)> {
+    let (followers, _, lines) = full_rounds(k, b, picked, drafted, draft)?;
+    Ok((followers, lines))
+}
+
 /// What a draft does with the full rounds beside its picked faces, read before drafting: the
 /// faces of the rounds that follow the drafted walls ([`full_round_followers`]), and those of
 /// the rounds a hole through their tip keeps as they are ([`holes_fit`]). Any other full round
@@ -1111,7 +1128,7 @@ pub fn full_round_outcomes(
     drafted: &[Surface],
     draft: &Draft,
 ) -> Result<FullRoundOutcomes> {
-    let (following, held) = full_rounds(k, b, picked, drafted, draft)?;
+    let (following, held, _) = full_rounds(k, b, picked, drafted, draft)?;
     Ok(FullRoundOutcomes {
         following: following.into_iter().map(|(f, _)| f).collect(),
         held,
@@ -1121,20 +1138,21 @@ pub fn full_round_outcomes(
 /// Each round face that follows and the surface it takes ([`full_round_followers`]).
 type Followers = Vec<(FaceId, Surface)>;
 
-/// [`full_round_followers`]'s followers, and the faces of the rounds a hole through their tip
-/// holds ([`full_round_outcomes`]).
+/// [`full_round_followers`]'s followers, the faces of the rounds a hole through their tip
+/// holds ([`full_round_outcomes`]), and each follower's new round
+/// ([`full_round_followers_and_lines`]).
 fn full_rounds(
     k: &Kernel,
     b: &Brep,
     picked: &[FaceId],
     drafted: &[Surface],
     draft: &Draft,
-) -> Result<(Followers, Vec<FaceId>)> {
+) -> Result<(Followers, Vec<FaceId>, Vec<FollowedRound>)> {
     use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p2::tolerance as face_tolerance;
     use crate::topology::topology_traverser::face_edges;
     let Some((_, pull)) = draft.pull().length_and_unit() else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     // the face across edge `e` from face `f`, on a manifold edge
     let across = |e, f| -> Result<Option<FaceId>> {
@@ -1168,6 +1186,7 @@ fn full_rounds(
     };
     let mut out = Vec::new();
     let mut held = Vec::new();
+    let mut lines = Vec::new();
     let mut seen: Vec<FaceId> = Vec::new();
     for &p in picked {
         for e in face_edges(b, p)? {
@@ -1201,14 +1220,91 @@ fn full_rounds(
                     }
                 }
             }
-            if let Some(grown) =
+            if let Some((grown, line)) =
                 follow_round(k, b, picked, drafted, pull, &cylinder, &round, &mut held)?
             {
                 out.extend(grown);
+                lines.push(line);
             }
         }
     }
-    Ok((out, held))
+    Ok((out, held, lines))
+}
+
+/// A full round that follows its drafted walls ([`full_round_followers_and_lines`]), as the
+/// draft is to build it: its new cylinder (axis through `origin` along the unit `axis`, of
+/// `radius`), for each of its two walls the unit direction `m` from the axis to the line where
+/// the wall's drafted plane touches the cylinder and the unit direction `w` along that plane
+/// away from the round's tip, square to the axis, and the round's extent along the axis from
+/// `origin` (`along`), with `tol`, its faces' largest tolerance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FollowedRound {
+    pub origin: Point3,
+    pub axis: Vec3,
+    pub radius: f64,
+    pub walls: [(Vec3, Vec3); 2],
+    pub along: (f64, f64),
+    pub tol: f64,
+}
+
+/// Whether the faces `moved` of a drafted body `b` end where each round in `rounds` meets its
+/// walls ([`FollowedRound`]), within the round's length along its axis: no vertex of a plane
+/// among them on a wall's drafted plane lies past the line where the wall touches the new
+/// cylinder, toward the round's tip, and no vertex of any other face among them on the new
+/// cylinder lies past that line of the wall nearer it, down the wall. A vertex counts as on the
+/// plane or the cylinder, and as past a line, by more than ten times the larger of its own
+/// tolerance and the round's: a vertex on the line within its tolerance passes. A face the
+/// draft moved that still stands beside the old line instead (a wall running on, across a
+/// pocket whose floor lay on the line where the round began, to that old line: a flat lug out
+/// of a round whose walls lean out, a flat dent in one whose walls lean in, bherbruck's
+/// review of tangency-labs/solidcraft#34515, 12-25) fails it.
+///
+/// # Errors
+///
+/// Those of the topology reads.
+pub fn walls_end_on_their_rounds(
+    b: &Brep,
+    moved: &[FaceId],
+    rounds: &[FollowedRound],
+) -> Result<bool> {
+    use crate::surface::implicit::AnalyticSupport;
+    use crate::topology::face::p4::vertices;
+    for &f in moved {
+        let on_plane = matches!(
+            b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of),
+            Some(AnalyticSupport::Plane { .. })
+        );
+        for v in vertices(b, f, None, false, None)? {
+            let p = b.vertex(v)?.point;
+            let margin = 10.0 * crate::topology::vertex::tolerance(b, v)?;
+            for round in rounds {
+                let margin = margin.max(10.0 * round.tol);
+                let to = p - round.origin;
+                let t = to.dot(round.axis);
+                if !(t > round.along.0 + margin && t < round.along.1 - margin) {
+                    continue;
+                }
+                // across the axis, from it
+                let q = to - round.axis * t;
+                let past = |(m, w): (Vec3, Vec3)| (q - m * round.radius).dot(w);
+                if on_plane {
+                    for wall in round.walls {
+                        if (q.dot(wall.0) - round.radius).abs() <= margin && past(wall) < -margin {
+                            return Ok(false);
+                        }
+                    }
+                } else if (q.length() - round.radius).abs() <= margin {
+                    let [a, c] = round.walls;
+                    let near = |(m, _): (Vec3, Vec3)| (q - m * round.radius).length();
+                    let wall = if near(a) <= near(c) { a } else { c };
+                    if past(wall) > margin {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The surfaces round `round` on `cylinder` takes when its two walls among `picked` are drafted
@@ -1227,7 +1323,7 @@ fn follow_round(
     cylinder: &Cylinder,
     round: &[Piece<'_>],
     held: &mut Vec<FaceId>,
-) -> Result<Option<Vec<(FaceId, Surface)>>> {
+) -> Result<Option<(Vec<(FaceId, Surface)>, FollowedRound)>> {
     use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p4::vertices;
     use crate::topology::topology_traverser::face_edges;
@@ -1378,7 +1474,24 @@ fn follow_round(
         grown.transform(k, &moved, None)?;
         grown_faces.push((f, grown));
     }
-    Ok(Some(grown_faces))
+    // each wall's line on the new cylinder, and the way down the wall from it
+    let down = |m: Vec3| {
+        let w = axis.cross(m);
+        if w.dot(e1) > 0.0 {
+            w * -1.0
+        } else {
+            w
+        }
+    };
+    let line = FollowedRound {
+        origin: a0 + e1 * x + e2 * y,
+        axis,
+        radius: grown_radius,
+        walls: [(m1, down(m1)), (m2, down(m2))],
+        along: (low, high),
+        tol,
+    };
+    Ok(Some((grown_faces, line)))
 }
 
 /// Whether every hole through the tip of `round` (a face across one of its edges, not one of
