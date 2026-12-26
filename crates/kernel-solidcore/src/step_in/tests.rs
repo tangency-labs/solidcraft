@@ -5589,6 +5589,57 @@ fn pin_with_cylinder(major: f64, minor: f64) -> (f64, f64) {
     (v + 2.0 * PI * outer * outer, a + 4.0 * PI * outer + PI * outer * outer)
 }
 
+/// #40001: a barrel 30 long between two flats of radius 9, its side a torus whose tube (radius
+/// sqrt 241) is wider than its ring (5), the torus's axis leaning by `lean` rad off the circles'. The
+/// circles lie within 5e-7 of it and the file states 1e-5. From a lean of about 5e-8 the trim of the
+/// lower circle ran across the seam's line at both its ends, was cut at neither, and the side was
+/// left out, in the directions here at 5e-8 and 1e-7. The side is read at every lean.
+///
+/// By hand, with w² = 241 − z²: the volume is π ∫ (5 + w)² dz from −15 to 15,
+/// π (750 + 10 (60 + 241 asin(15 / sqrt 241)) + 7230 − 2250).
+#[test]
+fn a_barrel_whose_torus_leans_a_hair_keeps_its_side() {
+    use std::f64::consts::PI;
+    let tube = 241.0_f64.sqrt();
+    let volume = PI * (5730.0 + 10.0 * (60.0 + 241.0 * (15.0 / tube).det_asin()));
+    for lean in [0.0, 1e-8, 5e-8, 1e-7, 2e-7] {
+        for towards in [18.4_f64, 200.0] {
+            let (c, s) = (towards.to_radians().det_cos(), towards.to_radians().det_sin());
+            let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+            let mut w = Entities::default();
+            let rims = [0.0, 30.0].map(|z| {
+                let v = w.vertex([9.0, 0.0, z]);
+                let a = w.axis([0.0, 0.0, z], up, x);
+                let circle = w.add(format!("CIRCLE('',#{a},9.0)"));
+                w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+            });
+            let a = w.axis([0.0, 0.0, 15.0], [lean * c, lean * s, 1.0], x);
+            let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},5.0,{tube:?})"));
+            let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
+                let o = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+                let l = w.add(format!("EDGE_LOOP('',(#{o}))"));
+                w.add(format!("FACE_BOUND('',#{l},.T.)"))
+            });
+            let side = w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]));
+            let mut faces = vec![side];
+            for (z, normal, edge, way) in [(0.0, down, rims[0], false), (30.0, up, rims[1], true)] {
+                let a = w.axis([0.0, 0.0, z], normal, x);
+                let plane = w.add(format!("PLANE('',#{a})"));
+                faces.push(w.face(&[(edge, way)], plane));
+            }
+            let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
+            let case = format!("a lean of {lean:e} towards {towards} degrees");
+            let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+            let body = &imp.bodies[0];
+            assert!(body.closed, "{case}: {:?}", imp.warnings);
+            assert_eq!(body.face_origin.len(), 3, "{case}: {:?}", imp.warnings);
+            let m = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(rel(m.volume, volume) < 1e-9, "{case}: volume {} for {volume}", m.volume);
+        }
+    }
+}
+
 /// A nearly round pin end as SolidWorks writes it: a spindle torus of major radius 0.005 and
 /// minor 0.345 on a cylinder of radius 0.35, its apple's part in two halves (u in [0, π] and
 /// [π, 2π]) between the meridians at u = 0 and π, which meet at an apex vertex written at the
