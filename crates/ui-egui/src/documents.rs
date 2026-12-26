@@ -4576,20 +4576,26 @@ struct TabMenuText {
     save_as_key: String,
 }
 
-/// A tab's menu: rename its design, open a copy of it, save it, save it under another name, close
-/// it, the others, or all of them. Save and Save As show their shortcuts on the shown design's tab,
-/// where they apply.
-fn tab_menu(text: &TabMenuText) -> Vec<crate::ui_kit::Item> {
+/// A tab's menu: rename its design, open a copy of it, save it, save it under another name, show
+/// its file in its folder (`folders`: where the host can, so not on the web), close it, the others,
+/// or all of them. Save and Save As show their shortcuts on the shown design's tab, where they apply.
+fn tab_menu(text: &TabMenuText, folders: bool) -> Vec<crate::ui_kit::Item> {
     use crate::design_view_ui::{tab_menu_item, tab_menu_rules};
-    vec![
+    let mut menu = vec![
         tab_menu_item("ui.renameTab", &text.rename, "", ""),
         tab_menu_item("ui.duplicateTab", &text.duplicate, "", ""),
         tab_menu_item("ui.saveTab", &text.save, "Ctrl+S", ""),
         tab_menu_item("ui.saveTabAs", &text.save_as, &text.save_as_key, ""),
+    ];
+    if folders {
+        menu.push(tab_menu_rules(tab_menu_item("ui.showTabInFolder", "Show in folder", "", ""), &["needs_file"]));
+    }
+    menu.extend([
         tab_menu_item("ui.closeTab", "ui.close", "Ctrl+W", ""),
         tab_menu_rules(tab_menu_item("ui.closeOtherTabs", "Close Other Tabs", "", ""), &["needs_others"]),
         tab_menu_item("ui.closeAllTabs", "Close All Tabs", "", ""),
-    ]
+    ]);
+    menu
 }
 
 pub(crate) fn strip_view_id(app: &SolveApp, index: usize) -> Option<u64> {
@@ -4651,7 +4657,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
         save_as: format!("{}…", tr!(app, "ui.save_as")),
         save_as_key: crate::keymap::effective(app, "file.save_as").unwrap_or_default(),
     };
-    let menu = tab_menu(&menu_text);
+    let menu = tab_menu(&menu_text, app.services.show_in_folder.is_some());
     let views_as_tabs = child || DesignTabPrefs::from(&app.preferences).views_as_tabs || !app.docs.views.windows().is_empty();
     let current_window = app.view_windows.current_window();
     let design_views: Vec<Vec<_>> = (0..n)
@@ -4783,6 +4789,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                     list_name,
                     dirty: *dirty,
                     place,
+                    has_file: false,
                     security: *security,
                     views,
                     collapsed: false,
@@ -4791,6 +4798,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 })
                 .enumerate()
                 .map(|(design, tab)| crate::app_bar::DocTab {
+                    has_file: paths.get(design).is_some_and(Option::is_some),
                     collapsed: views_collapsed(app, design),
                     agent: agents.get(design).copied().flatten().map(tab_agent),
                     agent_tip: agent_tips.get(design).map_or("", String::as_str),
@@ -4946,6 +4954,11 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
                 "ui.duplicateTab" => copied = Some(tab),
                 "ui.saveTab" => saved = Some((tab, false)),
                 "ui.saveTabAs" => saved = Some((tab, true)),
+                "ui.showTabInFolder" => {
+                    if let (Some(show), Some(Some(path))) = (&app.services.show_in_folder, paths.get(tab)) {
+                        show(path);
+                    }
+                }
                 "ui.closeTab" => shut = Some(tab),
                 "ui.closeOtherTabs" => many = Some((0..n).filter(|k| *k != tab).collect::<Vec<_>>()),
                 "ui.closeAllTabs" => many = Some((0..n).collect()),
@@ -7604,6 +7617,46 @@ mod tests {
         menu(&mut h, 1, "ui.saveTab");
         assert!(!h.app.home.open, "the start page gives way to the design");
         assert!(!h.app.session.is_dirty(), "and it is saved");
+    }
+
+    /// Show in folder in a tab's menu shows that design's file, from another tab too, and leaves
+    /// the shown design as it is. A design never saved has no file: its row is greyed out. A host
+    /// that can't open folders (the web) has no such row.
+    #[test]
+    fn show_in_folder_in_a_tabs_menu_shows_that_designs_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.custom_titlebar = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 720}));
+        h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        let file = h.dir.join("bracket.sc");
+        h.app.run("file.save_as", json!({"path": file})).unwrap();
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        h.frames(3);
+        let row = "tab_menu:ui.showTabInFolder";
+        let open_menu = |h: &mut crate::scenario::Harness, tab: usize| {
+            h.step(&json!({"click": {"handle": format!("tab:design:{tab}")}, "button": "right"})).unwrap();
+            h.frames(2);
+        };
+        open_menu(&mut h, 0);
+        assert!(h.step(&json!({"click": {"handle": row}})).is_err(), "no row where the host can't open folders");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+
+        let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = shown.clone();
+        h.app.services.show_in_folder = Some(Box::new(move |path| seen.borrow_mut().push(std::path::PathBuf::from(path))));
+        h.frames(2);
+        open_menu(&mut h, 0);
+        h.step(&json!({"click": {"handle": row}})).unwrap();
+        h.frames(2);
+        assert_eq!(shown.borrow().as_slice(), std::slice::from_ref(&file));
+        assert_eq!(h.app.docs.active, 1, "the other design stays shown");
+
+        open_menu(&mut h, 1);
+        let _ = h.step(&json!({"click": {"handle": row}}));
+        h.frames(2);
+        assert_eq!(*shown.borrow(), [file], "a design never saved has no folder to show");
     }
 
     /// Duplicate in a tab's menu opens a copy of that design right after it: the same features

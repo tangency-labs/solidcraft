@@ -1412,6 +1412,8 @@ pub struct DocTab<'a> {
     pub dirty: bool,
     /// Its hover text (where it is saved); its full name goes above it when the tab cuts it short.
     pub place: &'a str,
+    /// It is saved in a file. Without one, its menu's rows marked `needs_file` are greyed out.
+    pub has_file: bool,
     /// What the file's signing provenance says, as a shield beside the name: persistent, where
     /// the tooltip can only be read by hovering. `None` for an unsigned design (or none checked).
     pub security: Option<TabBadge>,
@@ -3740,7 +3742,13 @@ pub fn tabs_with_view_drop_zones(ui: &mut egui::Ui, strip: &mut TabStrip, r: Rec
     }
     // The tab's menu is the same shared menu as its view and overflow menus.
     if let Some((index, at)) = menu.filter(|(index, _)| *index < n) {
-        let items = tab_menu_items(strip.menu, index == strip.selected, n > 1, "", h.menu_row, true);
+        let mut items = tab_menu_items(strip.menu, index == strip.selected, n > 1, "", h.menu_row, true);
+        if !strip.tabs.get(index).is_some_and(|tab| tab.has_file) {
+            for item in &mut items {
+                let needs_file = item.params.as_ref().and_then(|params| params.pointer("/_tab_menu/needs_file"));
+                item.enabled &= needs_file.and_then(serde_json::Value::as_bool) != Some(true);
+            }
+        }
         let output = crate::Menu::popup(ui.ctx(), menu_id.with("area"), crate::MenuAnchor::Point(at), &items, false);
         if let Some(item) = output.picked {
             actions.push(TabAction::Menu { tab: index, id: item.id });

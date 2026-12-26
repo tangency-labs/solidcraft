@@ -1195,6 +1195,7 @@ static TAB_MENU: std::sync::LazyLock<Vec<crate::Item>> = std::sync::LazyLock::ne
     vec![
         crate::Item::action("close", "Close", ""),
         crate::Item::action("others", "Close Others", "").with(serde_json::json!({"_tab_menu":{"needs_others":true}})),
+        crate::Item::action("folder", "Show in folder", "").with(serde_json::json!({"_tab_menu":{"needs_file":true}})),
     ]
 });
 
@@ -1291,6 +1292,7 @@ impl TabsRig {
             list_name: name,
             dirty: false,
             place: "Not saved yet",
+            has_file: name == "Two",
             security: None,
             views: &[],
             collapsed: false,
@@ -1466,6 +1468,20 @@ fn the_tab_strip_returns_what_was_clicked_and_dragged() {
     actions.extend(rig.frame(vec![egui::Event::PointerMoved(to)]));
     actions.extend(rig.frame(vec![button(to, false)]));
     assert_eq!(actions, vec![TabAction::Reorder { from: 0, to: 2 }]);
+}
+
+/// A row of a tab's menu marked `needs_file` answers on a design saved in a file, and is greyed
+/// out on one that has none.
+#[test]
+fn a_tab_menu_row_that_needs_a_file_is_off_without_one() {
+    let picked = |tab: usize| {
+        let rig = TabsRig::new();
+        rig.press(rig.at(&format!("t:tab:{tab}")), egui::PointerButton::Secondary);
+        rig.frame(Vec::new());
+        rig.press(rig.at("t:menu:folder"), egui::PointerButton::Primary)
+    };
+    assert_eq!(picked(1), vec![TabAction::Menu { tab: 1, id: "folder".into() }]);
+    assert_eq!(picked(2), Vec::new());
 }
 
 fn file_item(id: &str, enabled: bool) -> FileItem {
