@@ -15,7 +15,7 @@ case, replacing the code they supersede. This page is the short version;
   no user reaches, an unrequested improvement or a speed trick: file it as an issue with a real
   reproduction and leave it for triage. A pull request names, in its first lines, the issue it
   fixes. [AGENTS.md §0](AGENTS.md) has the details.
-- **Put the work in its layer.** [docs/layers.md](docs/layers.md) says where each job lives. Geometry is computed only in the kernel (`solidcore`). The modelling API (`solidcore-ops`) only chooses and sequences kernel calls. Only kernel operations go in solidcore: would any CAD app need this operation, or is it one application's feature? A feature's own math (a cam profile, a flat pattern, shaft spline teeth) stays in the application and calls the kernel. If a workflow needs an operation any CAD app would need and the kernel lacks it, add it to the kernel with tests.
+- **Put the work in its layer.** [docs/layers.md](docs/layers.md) says where each job lives. Geometry is computed only in `solidcore` (whose code lives in `solidcore-kernel`, its cut-out layered crates behind the re-export-only `solidcore` facade, and the open maths crates). The modelling API (`solidcore-ops`) only chooses and sequences kernel calls. A feature's choices (parameters, tables, defaults, which faces or edges to act on, and call order) stay in the application; any geometry maths computed from coordinates (including a cam profile, a flat pattern, or shaft spline teeth) goes in `solidcore` or its open maths crates ([docs/layers.md](docs/layers.md), "Kernel operations, not features"). If a workflow needs a kernel operation the kernel lacks, add it to the kernel with tests. When splitting a large module, keep submodules inside its owning crate's layer and preserve public re-exports ([docs/agent-style.md](docs/agent-style.md#splitting-implementation-and-test-modules)).
 - **Read the docs for the area.**
   - For fillets and chamfers, read [docs/generic-blend.md](docs/generic-blend.md): what the blend
     builds, its events, its exact classes, its open work, and how each step is ported (§9).
@@ -42,7 +42,10 @@ case, replacing the code they supersede. This page is the short version;
   failure and try the next.
 - **Leave no code smells.** No dead code, no unused flags, no commented-out code, no magic numbers
   without their reason.
-- **Tests first.** Commit the failing test before the fix, in the area's existing test file. Gate on
+- **Tests first.** Commit the failing test before the fix, in the area's existing test file (or,
+  when a focused suite needs its own source file, as a `#[path]` module inside the existing area
+  binary `tests/<area>/main.rs` or `tests/ops/main.rs`, not a new `[[test]]` Cargo target; see
+  [docs/agent-style.md](docs/agent-style.md#splitting-implementation-and-test-modules)). Gate on
   values a wrong result changes (exact volumes, distances to the exact surface, counts), never on
   time.
 - **Record a defect where you fix it.** The commit message says what was wrong, where, what
