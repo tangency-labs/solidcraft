@@ -1518,7 +1518,7 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
             circle_section(origin, r0),
             circle_section([origin[0], origin[1], origin[2] + h], r1),
         ];
-        let runs = loft_runs(&given, true, true).unwrap();
+        let runs = loft_runs(&given, true, true, true).unwrap();
         let sections: Vec<Vec<Curve>> = runs
             .into_iter()
             .map(|sec| {

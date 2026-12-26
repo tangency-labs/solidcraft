@@ -1252,6 +1252,7 @@ struct ViewMotion {
     nav_toggle: Option<crate::viewport::NavMode>,
     nav_toggle_at: Option<egui::Pos2>,
     button_nav: Option<crate::viewport::ButtonNav>,
+    catia_entered: bool,
     chord_latched: bool,
     chord_press: bool,
     chord_origin: Option<egui::Pos2>,
@@ -1295,6 +1296,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.nav_toggle, &mut app.viewport.nav_toggle);
         std::mem::swap(&mut self.nav_toggle_at, &mut app.viewport.nav_toggle_at);
         std::mem::swap(&mut self.button_nav, &mut app.viewport.button_nav);
+        std::mem::swap(&mut self.catia_entered, &mut app.viewport.catia_entered);
         std::mem::swap(&mut self.chord_latched, &mut app.viewport.chord_latched);
         std::mem::swap(&mut self.chord_press, &mut app.viewport.chord_press);
         std::mem::swap(&mut self.chord_origin, &mut app.viewport.chord_origin);

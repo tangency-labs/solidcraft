@@ -4290,7 +4290,7 @@
   "prefs.browser_hover_shows_origin": "브라우저에서 포인터 아래의 원점 항목 표시",
   "prefs.browser_hover_shows_origin_help": "브라우저에서 원점 평면, 축 또는 점 위에 포인터를 올리면 숨겨져 있어도 뷰에 표시합니다. 끔: 이미 표시된 원점 평면만 강조됩니다.",
   "prefs.browser_reveal_on_hover": "마우스를 올리면 표시",
-  "prefs.browser_scroll_wheel": "브라우저의 스크롤 휠",
+  "prefs.browser_scroll_wheel": "스크롤 휠",
   "prefs.browser_scroll_wheel.always_pan": "항상 이동",
   "prefs.browser_scroll_wheel.always_zoom": "항상 확대/축소",
   "prefs.browser_scroll_wheel.automatic": "자동",
