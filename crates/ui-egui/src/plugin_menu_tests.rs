@@ -1196,6 +1196,8 @@ fn collapsible_section_can_start_folded_keep_values_and_show_errors() {
     let mut h = crate::scenario::Harness::new();
     let mut command = entry("pocket", "edit", json!([]));
     command.input_schema = schema;
+    // The window keeps its id from one opening to the next, but not its sections' state.
+    h.app.preferences.plugin_remember_dialog_position = true;
     h.app.plugin_menu.listed = vec![listed("carvepath", vec![command])];
     h.app.plugin_menu.loaded = true;
     h.app.home.open = false;
@@ -1233,6 +1235,65 @@ fn collapsible_section_can_start_folded_keep_values_and_show_errors() {
     h.frames(3);
     assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_some(), "clicking heading expands folded section");
     assert!(crate::scenario::handle_at("plugin_dialog:field:c_lead").is_some());
+
+    // Each opening starts from the declared state again.
+    h.step(&json!({"click":{"handle":"plugin_dialog:cancel"}})).unwrap();
+    h.frames(2);
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(4);
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_ramp").is_none(), "a reopened dialog's section starts folded again");
+}
+
+#[test]
+fn a_section_checkbox_switches_its_section_on_and_folds_it_while_off() {
+    let schema = json!({"type":"object","x-solidcraft-sections":"collapsible","properties":{
+        "a_lights":{"type":"boolean","title":"Lights","default":false,"x-solidcraft-section":"Lights","x-solidcraft-section-check":true,
+            "x-solidcraft-help":"https://example.com/lights"},
+        "b_count":{"type":"integer","title":"Count","default":3},
+        "c_notes":{"type":"boolean","title":"Keep notes","default":true,"x-solidcraft-section":""},
+        "d_glow":{"type":"boolean","title":"Glow","default":false,"x-solidcraft-section":"Glow","x-solidcraft-section-check":true,
+            "x-solidcraft-visible-when":{"field":"c_notes","eq":false}},
+        "e_size":{"type":"integer","title":"Size","default":2}
+    }});
+    let fields = form(&schema).expect("x-solidcraft-section-check keeps the field drawable");
+    assert!(fields[0].0.layout.section_check);
+    assert!(!fields[2].0.layout.section_check, "a divider has no checkbox");
+
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("lamp", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("lamps", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(4);
+    let sent = |h: &crate::scenario::Harness| params(h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap()).unwrap();
+
+    // The checkbox sits in the heading: the field has no row, and the unticked section is folded.
+    assert!(crate::scenario::rect_of("dialog:section:Lights:check").is_some(), "the heading holds the checkbox");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:a_lights").is_none(), "the field has no row of its own");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_count").is_none(), "an unticked section is folded");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:c_notes").is_some(), "the divider ends the section");
+    assert!(crate::scenario::handle_at("plugin_dialog:help:a_lights").is_some(), "the heading's field keeps its help link");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:e_size").is_none(), "a hidden unticked checkbox heading keeps its section folded");
+
+    // Its heading does not open it while it is unticked.
+    h.step(&json!({"click":{"handle":"dialog:section:Lights"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_count").is_none(), "an unticked section stays folded");
+
+    // Ticking it opens the section and sends the value; unticking folds it again.
+    h.step(&json!({"click":{"handle":"dialog:section:Lights:check"}})).unwrap();
+    h.frames(3);
+    assert_eq!(sent(&h)["a_lights"], true);
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_count").is_some(), "ticking opens the section");
+    h.step(&json!({"click":{"handle":"dialog:section:Lights:check"}})).unwrap();
+    h.frames(3);
+    assert_eq!(sent(&h)["a_lights"], false);
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_count").is_none(), "unticking folds it");
+    assert_eq!(sent(&h)["b_count"], 3, "folded fields are still sent");
 }
 
 #[test]

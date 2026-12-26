@@ -835,7 +835,7 @@ themselves; to show words instead, list the options as `oneOf`, each `{"const": 
 
 ### Headings, folding sections, units and help links
 
-A long dialog can be grouped and explained with five annotations. They change only how the dialog
+A long dialog can be grouped and explained with six annotations. They change only how the dialog
 is drawn: input checks, tool schemas and the values the plugin receives stay the same.
 
 ```json
@@ -845,7 +845,10 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
     "width": {"type": "number", "title": "Width", "default": 600, "x-solidcraft-unit-from": "units",
               "x-solidcraft-help": "https://example.com/woodwork/width"},
     "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers",
-                "x-solidcraft-section-open": false}
+                "x-solidcraft-section-open": false},
+    "plinth": {"type": "boolean", "title": "Plinth", "default": false, "x-solidcraft-section": "Plinth",
+               "x-solidcraft-section-check": true},
+    "plinth_height": {"type": "number", "title": "Height", "default": 80}
   }}
 ```
 
@@ -859,6 +862,13 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 - `x-solidcraft-section-open` on a field with a non-empty `x-solidcraft-section` when
   `"x-solidcraft-sections": "collapsible"` is set controls whether that section starts open (`true`,
   the default) or folded (`false`) each time the dialog opens.
+- `"x-solidcraft-section-check": true` on a boolean field with a non-empty `x-solidcraft-section`
+  when `"x-solidcraft-sections": "collapsible"` is set draws that field as a checkbox in its
+  heading instead of as a row of its own, for a section that switches a part of the command on.
+  While it is unticked the section stays folded and its heading does not open it; ticking it opens
+  the section. Its fields keep their values and are still sent either way. The field's
+  description, help link and hint stay with the heading. When a condition hides the field, its
+  heading goes too, and the section's fields stay hidden while it is unticked.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
 - A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
@@ -871,6 +881,7 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 The manifest is refused when a heading is not text or is longer than 80 characters, when
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
 boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
+`x-solidcraft-section-check` is not a boolean or is not on such a field that is itself a boolean, when
 `x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, or
 when a help link is not an https URL with a domain name.
 

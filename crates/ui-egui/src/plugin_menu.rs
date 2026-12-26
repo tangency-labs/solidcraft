@@ -215,6 +215,8 @@ pub(crate) struct Layout {
     pub(crate) collapsible: bool,
     /// Whether a collapsible section starts folded when the dialog opens.
     pub(crate) section_folded: bool,
+    /// The field, a boolean, is drawn as a checkbox in its collapsible heading.
+    pub(crate) section_check: bool,
     /// The choice field whose current value is this field's unit.
     pub(crate) unit_from: Option<String>,
     /// The field's own unit, drawn while that choice has nothing chosen.
@@ -224,13 +226,14 @@ pub(crate) struct Layout {
 }
 impl Layout {
     fn read(property: &Value, collapsible: bool) -> Self {
-        use craft_plugin::layout::{HELP, SECTION, SECTION_OPEN, UNIT_FROM, help_url};
+        use craft_plugin::layout::{HELP, SECTION, SECTION_CHECK, SECTION_OPEN, UNIT_FROM, help_url};
         let text = |key: &str| property.get(key).and_then(Value::as_str).map(str::trim).map(str::to_owned);
         let section = text(SECTION);
         let collapsible = collapsible && section.as_ref().is_some_and(|s| !s.is_empty());
         Self {
             collapsible,
             section_folded: collapsible && property.get(SECTION_OPEN).and_then(Value::as_bool) == Some(false),
+            section_check: collapsible && property.get(SECTION_CHECK).and_then(Value::as_bool) == Some(true),
             section,
             // A property name, matched exactly as the manifest check matched it.
             unit_from: property.get(UNIT_FROM).and_then(Value::as_str).map(str::to_owned),
@@ -404,6 +407,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "x-solidcraft-grant",
         craft_plugin::layout::SECTION,
         craft_plugin::layout::SECTION_OPEN,
+        craft_plugin::layout::SECTION_CHECK,
         craft_plugin::layout::UNIT_FROM,
         craft_plugin::layout::HELP,
     ];
@@ -3932,6 +3936,27 @@ fn run_field_messages(fields: &[(Field, Input)]) -> std::collections::BTreeMap<S
     messages
 }
 
+/// The lines under a field of an entry's dialog: its hint, its error, the folder note and its help link.
+fn field_notes(app: &SolveApp, ui: &mut egui::Ui, field: &Field, field_errors: &std::collections::BTreeMap<String, (String, bool)>) {
+    if let Some(hint) = &field.hint {
+        render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
+    }
+    if let Some((message, error)) = field_errors.get(&field.key) {
+        let row = format!("error:{}", field.key);
+        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
+    }
+    if field.grant_read {
+        render(ui, [ToolField::content(&format!("folder_read_once:{}", field.key), Content::Note(tr!(app, "ui.plugin_dialog_folder_read_once")))]);
+    }
+    if let Some(url) = field.layout.help.as_deref() {
+        render(
+            ui,
+            [ToolField::content(&format!("help:{}", field.key), Content::Link { label: tr!(app, "ui.plugin_dialog_help"), url })
+                .target(&format!("plugin_dialog:help:{}", field.key))],
+        );
+    }
+}
+
 fn body(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -3984,22 +4009,37 @@ fn body(
                 let mut folded = false;
                 for (field, input) in fields.iter_mut() {
                     let pick_index = picks;
-                    // A heading ends the previous section even while a condition hides it.
+                    // A heading ends the previous section even while a condition hides it. A hidden
+                    // checkbox heading's section stays folded while it is unticked.
                     if let Some(title) = field.layout.section.as_deref() {
-                        folded = false;
+                        folded = field.layout.section_check && matches!(input, Input::Boolean(false));
                         // The heading itself hides with its field.
                         if field.visible && title.is_empty() {
                             render(ui, [ToolField::content(&format!("plugin_dialog:{}", field.key), Content::Divider)]);
                         } else if field.visible && field.layout.collapsible {
                             let default_open = !field.layout.section_folded;
                             let mut open = default_open;
-                            render(
-                                ui,
-                                [ToolField::content(
-                                    &format!("section:{}", field.key),
-                                    Content::Disclosure { label: title, default_open, expanded: &mut open },
-                                )],
-                            );
+                            // Each opening starts from the declared default: a window whose position is
+                            // remembered keeps its id from one opening to the next.
+                            let key = format!("section:{id}:{}", field.key);
+                            if let (true, Input::Boolean(checked)) = (field.layout.section_check, &mut *input) {
+                                let before = *checked;
+                                let enabled = field.enabled;
+                                let tip = field.tip.as_deref();
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    let heading = ToolField::content(
+                                        &key,
+                                        Content::CheckedDisclosure { label: title, default_open, checked, expanded: &mut open },
+                                    );
+                                    render(ui, [if let Some(tip) = tip { heading.with_help(tip) } else { heading }]);
+                                });
+                                field.edited |= *checked != before;
+                                folded = !open;
+                                // The field has no row of its own, but keeps the lines under it.
+                                field_notes(app, ui, field, &field_errors);
+                                continue;
+                            }
+                            render(ui, [ToolField::content(&key, Content::Disclosure { label: title, default_open, expanded: &mut open })]);
                             folded = !open;
                         } else if field.visible {
                             render(ui, [ToolField::content(&format!("section:{}", field.key), Content::Heading(title))]);
@@ -4043,29 +4083,7 @@ fn body(
                     if matches!(input, Input::Selection(_)) {
                         picks += 1;
                     }
-                    if let Some(hint) = &field.hint {
-                        render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
-                    }
-                    if let Some((message, error)) = field_errors.get(&field.key) {
-                        let row = format!("error:{}", field.key);
-                        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
-                    }
-                    if field.grant_read {
-                        render(
-                            ui,
-                            [ToolField::content(
-                                &format!("folder_read_once:{}", field.key),
-                                Content::Note(tr!(app, "ui.plugin_dialog_folder_read_once")),
-                            )],
-                        );
-                    }
-                    if let Some(url) = field.layout.help.as_deref() {
-                        render(
-                            ui,
-                            [ToolField::content(&format!("help:{}", field.key), Content::Link { label: tr!(app, "ui.plugin_dialog_help"), url })
-                                .target(&format!("plugin_dialog:help:{}", field.key))],
-                        );
-                    }
+                    field_notes(app, ui, field, &field_errors);
                 }
             });
             refresh_conditions(fields);

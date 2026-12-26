@@ -649,6 +649,13 @@ pub enum Content<'a> {
         default_open: bool,
         expanded: &'a mut bool,
     },
+    /// A [`Content::Disclosure`] whose heading holds a checkbox: unticked, it stays folded.
+    CheckedDisclosure {
+        label: &'a str,
+        default_open: bool,
+        checked: &'a mut bool,
+        expanded: &'a mut bool,
+    },
     Caption(&'a str),
     Note(&'a str),
     Error(&'a str),
