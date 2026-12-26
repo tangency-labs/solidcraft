@@ -1114,7 +1114,6 @@ fn sphere_placed(k: &Kernel, sphere: &Sphere, x: Vec3, y: Vec3) -> Result<Surfac
 /// # Errors
 ///
 /// Those of the face and of the sphere's construction.
-#[allow(dead_code)]
 pub(super) fn sphere_about(
     k: &Kernel,
     b: &Brep,

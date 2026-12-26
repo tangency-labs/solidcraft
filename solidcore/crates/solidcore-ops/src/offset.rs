@@ -1731,6 +1731,32 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
             (0.0, thickness)
         };
         match thicken_brep_simple(k, b, d1, d2) {
+            Ok(made) => {
+                if replace_closed(k, b, made, expect)?.is_ok() {
+                    return Ok(Ok(()));
+                }
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+        #[allow(
+            clippy::float_arithmetic,
+            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
+        )]
+        let back = -0.5 * thickness;
+        if symmetric {
+            match offset_brep_simple(k, b, offset_options(back)) {
+                Ok(moved) => *b = moved,
+                Err(e) => return Ok(Err(status(e, &in_list(b)))),
+            }
+            // the move can also fold a sheet cut short of a tip onto one
+            for f in b.face_list().to_vec() {
+                if cone_tip_on_rim(k, b, f)?.is_some() {
+                    return Ok(Err(Error::NotSolid));
+                }
+            }
+        }
+        match shell_brep_full(k, b, thickness, &[]) {
             Ok(made) => match replace_closed(k, b, made, expect)? {
                 Err(refused) if !symmetric => {
                     if thicken_back_from_moved(k, b, thickness, expect)? {

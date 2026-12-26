@@ -86,6 +86,9 @@ pub struct ExtractOptions {
     /// Re-intersect adjacent analytic faces so boundary edges keep exact analytic curves
     /// (`make_edges_on_analytics_exact`).
     pub make_analytic_edges_exact: bool,
+    /// Run full level-2 B-rep validation (`check_brep(..., CheckLevel::Level2)`) on caller-named
+    /// extracted solids before accepting the result.
+    pub validate_level2: bool,
 }
 
 impl Default for ExtractOptions {
@@ -95,6 +98,7 @@ impl Default for ExtractOptions {
             merge_redundant_splits: true,
             merge_step_walls_only: false,
             make_analytic_edges_exact: true,
+            validate_level2: false,
         }
     }
 }
@@ -1293,6 +1297,23 @@ fn extract_solid_inner(
             why: "extracted boundary failed manifold solid verification",
         }));
     }
+    if options.validate_level2 && brep.naming() != solidcore_kernel::topology::NamingScheme::Unknown
+    {
+        match crate::topology::brep::validation::check_brep(
+            k,
+            &mut brep,
+            crate::topology::brep::validation::CheckLevel::Level2,
+        ) {
+            Ok(check) if check.is_valid() => {}
+            Ok(_) => {
+                return Err(failed(OffsetFailure::Defect {
+                    why: "extracted boundary failed level-2 B-rep validation",
+                }));
+            }
+            Err(SolidError::Unported { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
 
     Ok(brep)
 }
@@ -1331,19 +1352,7 @@ fn construct_offset_solid_inner(
     options: &ConstructionOptions,
     notifications: Option<&mut OffsetNotifications<'_>>,
 ) -> Result<Brep> {
-    let res = construct_offset_solid_with_optional_notifications(
-        k,
-        source_brep,
-        spec,
-        options,
-        notifications,
-    );
-    if std::env::var_os("DIAG_OPS").is_some() {
-        if let Err(ref e) = res {
-            eprintln!("DIAG_OPS err: {e:?}");
-        }
-    }
-    res
+    construct_offset_solid_with_optional_notifications(k, source_brep, spec, options, notifications)
 }
 
 fn construct_offset_solid_with_optional_notifications(

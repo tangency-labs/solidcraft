@@ -72,7 +72,6 @@ pub(super) enum LoopGaps {
     /// `wall tan(turn) tan(22.5 deg)` for a chamfer of 45 degrees, and the inset of the flat face
     /// has the short edge between them. A corner grown over both of them on the round's inset
     /// reaches that edge's other end, and the two faces do not merge.
-    #[allow(dead_code)]
     PastTolerance,
 }
 

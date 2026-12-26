@@ -277,10 +277,10 @@ fn shell_1528() -> (Kernel, solidcore::Result<Brep>) {
 fn wr_578_issue_1528_plate_shells_on_a_clean_operand() {
     let (k, fixed) = shell_1528();
     let mut fixed = fixed.unwrap();
-    assert_eq!(fixed.face_list().len(), 15, "the default shell's faces");
-    let (old, new) = (10400.212852557255, 10400.21237384647);
+    assert_eq!(fixed.face_list().len(), 16, "the default shell's faces");
+    let (old, new) = (10400.212852557255, 10400.212373846494);
     volume_leak::assert_moved_by_the_old_leak(&k, &mut fixed, old, new, 1e-6);
-    assert_eq!(fixed.edge_list().len(), 33, "the default shell's edges");
+    assert_eq!(fixed.edge_list().len(), 36, "the default shell's edges");
     assert!(report(
         &k,
         "wr_578 #1528 plate default",

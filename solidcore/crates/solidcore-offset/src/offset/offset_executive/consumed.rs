@@ -933,8 +933,10 @@ pub(super) fn regularize_with(
             break;
         }
         let before = source.face_list().len();
-        let _ = shoulder;
-        let clipped: Option<Brep> = None;
+        let clipped = match shoulder {
+            Some(shoulder) => super::clip::clip(k, &source, &consumed, shoulder)?,
+            None => None,
+        };
         let Some(clipped) = clipped else {
             // This certificate does not cover every possible topology change.
             // Leave the source untouched and retain offset-space regularization.
