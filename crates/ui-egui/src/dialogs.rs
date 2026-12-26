@@ -9631,7 +9631,22 @@ pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
     if !app.preferences.remember_dialog_values {
         return;
     }
-    let kind = &dialog.kind;
+    let mut kind = dialog.kind.clone();
+    // A network takes no Fullness: the value typed for a loop before the picks made a network was
+    // not applied, so the last loop's stays.
+    if let Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, join, .. }) = &mut kind
+        && crate::dialogs_surface::boundary_loop(&app.session, *join, &dialog.inputs).is_none()
+    {
+        *crown = app
+            .remembered_commands
+            .iter()
+            .find_map(|last| match &last.kind {
+                Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, .. }) => Some(*crown),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+    }
+    let kind = &kind;
     // Constrain keeps its rule and that rule's value, never its picks (#27345).
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)) = kind {
         crate::dialogs_constrain::remember(app, f, &dialog.inputs);
@@ -10013,6 +10028,8 @@ pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
+    /// Patch and Boundary Surface: what decides Fullness and stands in `extra`.
+    pub(crate) kept_shape: crate::dialogs_surface::KeptShape,
     /// The Start offset while Profile Plane hides it (or Profile Plane's own while it is shown).
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
@@ -14506,16 +14523,17 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
             solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
         }
-        ProfileSel::Curves { loops, sides } => loops
+        ProfileSel::Curves { loops, sides, holes } => loops
             .iter()
             .enumerate()
             .flat_map(|(k, l)| {
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
+                let holes = if holes.len() == loops.len() { holes.get(k).cloned().into_iter().collect() } else { Vec::new() };
                 // A loop no region has exactly any more shows what the feature builds from it (#29098),
                 // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides, holes }) {
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
