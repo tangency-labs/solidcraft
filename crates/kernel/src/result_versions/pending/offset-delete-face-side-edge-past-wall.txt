@@ -1,1 +1,0 @@
-offset: Delete Face closes a corner where a face left must run on past its own extent, or refuses (#37613)

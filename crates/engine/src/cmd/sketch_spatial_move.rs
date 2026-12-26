@@ -326,7 +326,7 @@ impl Picks {
 }
 
 /// The exact pieces, not their preview polylines, define the new 3D geometry.
-fn promote_curve(sk: &Sketch, ci: usize, id: &str, plane: Plane, copy: bool) -> Result<Wire> {
+pub(in crate::cmd) fn promote_curve(sk: &Sketch, ci: usize, id: &str, plane: Plane, copy: bool) -> Result<Wire> {
     let c = sk.curves.get(ci).ok_or_else(|| bad(CMD, "a selected curve is missing"))?;
     let associated = sk.offsets.iter().any(|o| o.sources.iter().any(|(source, _)| source == id) || o.owns_output(id))
         || sk.freeform_offsets.iter().any(|o| o.source == id || o.output == id)

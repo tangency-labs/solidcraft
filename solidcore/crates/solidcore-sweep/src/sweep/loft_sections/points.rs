@@ -284,9 +284,11 @@ pub(super) fn passes(
 /// `None` where the pairing cannot be read: a section index or point not on the sections, the
 /// point farther than the zone tolerance from its section's run curves, the runs refused (open
 /// sections whose runs cannot be brought to one count), or a run curve that is not a curve.
+/// `by_rounding` as [`runs::loft_runs`], for open sections: closed ones are always taken so.
 ///
 /// # Errors
 /// Those of the matching (the connectors' typed refusals among them).
+#[allow(clippy::too_many_arguments)] // one flag more than the match takes
 pub fn paired_points(
     sections: &[LoftSection],
     joins: &[Vec<bool>],
@@ -295,6 +297,7 @@ pub fn paired_points(
     section: usize,
     point: SectionPoint,
     max_segments: usize,
+    by_rounding: bool,
 ) -> Result<Option<Vec<SectionPoint>>> {
     let Some(own) = sections.get(section) else {
         return Ok(None);
@@ -314,7 +317,7 @@ pub fn paired_points(
     let matched = if closed {
         match_loft_section_runs(sections, joins, connectors, guides, max_segments)?
     } else {
-        match_open_loft_sections(sections, joins, connectors, max_segments)?
+        match_open_loft_sections(sections, joins, connectors, max_segments, by_rounding)?
     };
     let run_sections: Option<Vec<runs::RunSection>> = sections
         .iter()
@@ -334,7 +337,7 @@ pub fn paired_points(
     let Some(run_sections) = run_sections else {
         return Ok(None);
     };
-    let Ok(columns) = runs::loft_runs(&run_sections, closed, true) else {
+    let Ok(columns) = runs::loft_runs(&run_sections, closed, true, closed || by_rounding) else {
         return Ok(None);
     };
     // The point in space, and where it lies on its section's runs.
