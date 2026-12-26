@@ -317,3 +317,35 @@ fn an_end_beside_a_spline_wall_moved_in_and_part_way_back_is_one_move() {
     let (two, one) = (made(&[-0.230_427, 0.022_052]), made(&[-0.208_375]));
     assert!((two - one).abs() < 1e-9 * one, "{two} against {one}");
 }
+
+/// A cone cut flat at both ends, with a hole along its axis's direction that breaks through its side over
+/// the cone's seam and is whole at the bottom. Its wall and the cone's are moved in together, so that it
+/// breaks through at the bottom too and the edge between the two walls falls into two. Which half goes with
+/// which piece is told by the way the walls cross (#39008), but where each ends only once the bottom's rims
+/// have moved: a half taken before that made the move be refused, though 0.73.0 built it. The volumes are
+/// the disc less the lens it shares with the hole, integrated over the height.
+#[test]
+fn a_hole_that_breaks_through_a_cones_seam_all_the_way_once_both_walls_move_is_kept() {
+    // the cone's radii at -20 and 20, the flats' heights, the hole's middle and radius, the move and the volume
+    let parts: [([f64; 2], [f64; 2], [f64; 2], f64, f64, f64); 2] = [
+        ([33.18, 6.82], [-7.137, 7.21], [15.169, 0.0], 7.141, -1.596, 12_801.457733),
+        ([27.923, 12.077], [-2.452, 6.984], [15.556, 4.159], 4.505, -1.544, 8_398.743532),
+    ];
+    for ([low, high], [bottom, top], at, radius, by, want) in parts {
+        let mut s = Session::default();
+        run(&mut s, "solid.cone", json!({"base": [0, 0, -20], "axis": [0, 0, 1], "radius": low, "top_radius": high, "height": 40, "body_name": "B"}));
+        for z in [top, bottom - 120.0] {
+            run(&mut s, "solid.box", json!({"corner": [-60, -60, z], "length": 120, "width": 120, "height": 120, "operation": "cut"}));
+        }
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [at[0], at[1], bottom - 20.0], "axis": [0, 0, 1], "radius": radius, "height": 120, "operation": "cut"}),
+        );
+        let (z, far) = (0.5 * (bottom + top), at[0].det_hypot(at[1]));
+        let away = low + (high - low) * (z + 20.0) / 40.0;
+        let on = |r: f64| [at[0] / far * r, at[1] / far * r, z];
+        run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [on(far - radius), on(-away)], "distance": by}));
+        assert!(rel(volume(&mut s), want) < 1e-9, "{}, not {want}", volume(&mut s));
+    }
+}

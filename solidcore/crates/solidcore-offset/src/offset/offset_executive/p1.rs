@@ -405,6 +405,11 @@ pub struct OffsetExecutive {
     /// Not upstream (#22792): the original edge-use pairs left unmated only because a seam
     /// end waited ([`OffsetExecutive::periodic_pending`]), mated again after every other edge.
     pub(super) pending_periodic_mates: Vec<(EdgeuseId, EdgeuseId)>,
+    /// Not upstream (#39008): an edge with one branch left through a seam that disappears waited
+    /// for its far corner ([`OffsetExecutive::mate_pending_periodic_edges`]).
+    pub(super) far_corner_awaited: bool,
+    /// Not upstream (#39008): such an edge takes that branch now, no corner being left to wait for.
+    pub(super) takes_lone_branch: bool,
     /// Source uses whose paired edge curves were successfully installed.
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (#26099): in a local operation, the original edge uses whose offset
@@ -651,6 +656,8 @@ impl OffsetExecutive {
             unmated_edgeuses: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
+            far_corner_awaited: false,
+            takes_lone_branch: false,
             mated_edgeuses: BTreeSet::new(),
             closed_edgeuses: BTreeMap::new(),
             unreached_edgeuses: BTreeSet::new(),

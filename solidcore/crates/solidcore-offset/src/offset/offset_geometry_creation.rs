@@ -653,7 +653,7 @@ fn meets_elsewhere<O: ClassObject>(
 
 /// Whether `e` is the refusal of an edge whose new faces meet nowhere near it
 /// ([`OffsetFailure::FacesApart`]).
-fn is_faces_apart(e: &SolidError) -> bool {
+pub(super) fn is_faces_apart(e: &SolidError) -> bool {
     matches!(
         e.failure().map(|f| &f.reason),
         Some(Reason::Offset(OffsetFailure::FacesApart { .. }))
@@ -1110,6 +1110,13 @@ pub trait OffsetExecutive<O> {
     /// again once every other edge is. The default ignores it.
     fn note_pending_periodic_mate(&mut self, original: O, other: O) {
         let _ = (original, other);
+    }
+    /// Not upstream (#39008): the edge being mated has one branch left through a seam that
+    /// disappears, since its faces cross the other way along the others, but the branch's end at the
+    /// edge's far corner is not established yet. Whether it waits for that, as an edge with several
+    /// such branches does ([`Self::note_pending_periodic_mate`]). The default takes the branch.
+    fn waits_for_far_corner(&mut self) -> bool {
+        false
     }
     /// Not upstream (#26099): in a local operation, the offset of `original`'s edge closes
     /// to the point `point`: both its trim points are there (`trim_extended_edge`), so the
@@ -11477,6 +11484,17 @@ impl OffsetGeometryCreation {
         // that event is ambiguous (#22792).
         let claim = match periodic_claims.len() {
             0 => None,
+            // (#39008) the one branch left by the way the faces cross is the edge's, but where it
+            // ends at a boundary not mated yet, it waits for that as two branches do: mated first,
+            // its end came to lie off the boundary's own offset
+            1 if (other_way || off_curve.as_ref().is_some_and(is_faces_apart))
+                && periodic_claims.iter().all(|c| c.corner.is_none())
+                && executive.waits_for_far_corner() =>
+            {
+                executive.take_periodic_pending();
+                executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
+                return Err(failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed));
+            }
             1 => periodic_claims.pop(),
             _ => {
                 // (#22792) a branch whose corner is not yet established (a far boundary
