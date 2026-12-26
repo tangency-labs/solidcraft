@@ -121,13 +121,14 @@
 //! claims on a point leave it where the plan put it, `start_roles`); `n ≥ 3` keeps them apart.
 //! The spans used are [`FillPlan::spans`].
 //!
-//! **Known limit: small islands cut in the pieces**. A piece of the two-piece layout
+//! **Small islands cut in the pieces**. A piece of the two-piece layout
 //! with more sides than the largest fan is cut, and its cut lands on an island (a piece has one rim
 //! side, so two loop sides about half apart pair it with an island). On a small island its first
 //! cells there are about 1:10 (`λ` about 0.8 along against kites about 10 long), and the start
-//! shears them: four islands of radius 3 in a pocket of radius 25 overlap the sheet by 0.26% of the
-//! opening, though the result passes the solid proof and the B-rep check. More spans do not cure
-//! it (the ratio is the same at every `n`). Two ways out are open: fans up to 10 for the pieces, so
+//! shears them: four islands of radius 3 in a pocket of radius 25 overlapped the sheet by 0.26% of the
+//! opening, though the result passed the solid proof and the B-rep check. More spans do not cure
+//! it (the ratio is the same at every `n`). In a plane the start is opened after (the `unfold`
+//! module); on a curved face the limit stands. Two ways out are open there: fans up to 10 for the pieces, so
 //! none is cut (against the 8 every fan keeps to), or `λ` at a cut's fans' middles from the
 //! column's speed on the plan's cage (one loop's fans are capped by the opening's middle, above,
 //! but not a cut's pieces).
@@ -208,6 +209,18 @@ pub fn fraction_in(u: f64, [a, b]: [f64; 2]) -> f64 {
         1.0
     } else {
         (u - a) / (b - a)
+    }
+}
+
+/// How fast [`interval_at`] of [`fraction_in`] runs: the parameter's change on the interval `[a, b]`
+/// of an edge per unit of `u` on `[u0, u1]`, negative where they run opposite ways.
+#[must_use]
+pub fn interval_speed([a, b]: [f64; 2], [u0, u1]: [f64; 2], same_way: bool) -> f64 {
+    let speed = (b - a) / (u1 - u0);
+    if same_way {
+        speed
+    } else {
+        -speed
     }
 }
 
