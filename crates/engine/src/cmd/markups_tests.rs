@@ -1055,6 +1055,78 @@ fn a_kept_measurement_follows_the_body_its_own_was_joined_into() {
     assert_numbers(&mut s, &[100.0]);
 }
 
+/// Block 200 to 210 and `Ear` beside it, whose edge at x = 220, z = 12 is in two pieces of one name:
+/// 5 mm from y = 0 and 20 mm up to y = 30. The 20 mm one is measured. Whatever moves Block by
+/// 17.5 mm along the edge before Ear is on it moves nothing of Ear: with the point taken along, it
+/// would lie on the 5 mm piece.
+#[test]
+fn a_kept_measurement_goes_with_the_body_it_is_on_at_each_step_and_no_other() {
+    let solid = |name: &str, at: [f64; 2], size: [f64; 2]| {
+        let place = json!({"corner": [at[0], at[1], 0], "length": size[0], "width": 30, "height": size[1]});
+        let (mut p, body) = (place, json!({"operation": "new_body", "body_name": name}));
+        p.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        p
+    };
+    let ear = |s: &mut Session| {
+        run(s, "solid.box", solid("Ear", [210.0, 0.0], [10.0, 12.0]));
+        let notch = json!({"corner": [215, 5, 10], "length": 10, "width": 5, "height": 5, "operation": "cut", "targets": ["Ear"]});
+        run(s, "solid.box", notch);
+        run(s, "measurement.add", json!({"value": "length", "items": [{"type": "edge", "body": "Ear", "at": [220, 20, 12]}]}));
+        assert_numbers(s, &[20.0]);
+    };
+    let block = |s: &mut Session| run(s, "solid.box", solid("Block", [200.0, 17.5], [10.0, 10.0]));
+    let moved = |s: &mut Session, body: &str, by: f64| run(s, "solid.move", json!({"bodies": [body], "translate": [0, by, 0]}));
+    let join = |s: &mut Session, target: &str, tool: &str| {
+        run(s, "solid.combine", json!({"target": target, "tools": [tool], "operation": "join"}));
+    };
+    #[track_caller]
+    fn assert_on_block(s: &mut Session) {
+        assert_numbers(s, &[20.0]);
+        assert_eq!(kept(s)[0]["items"][0]["body"], "Block");
+    }
+
+    // Block moved before Ear was made.
+    let mut s = Session::default();
+    block(&mut s);
+    moved(&mut s, "Block", -17.5);
+    ear(&mut s);
+    join(&mut s, "Block", "Ear");
+    assert_on_block(&mut s);
+    // From then on Ear goes with it.
+    moved(&mut s, "Block", 17.5);
+    assert_on_block(&mut s);
+
+    // Only the upper half of Ear is joined on, after Block moved: the lower one is still there.
+    let mut s = Session::default();
+    block(&mut s);
+    ear(&mut s);
+    moved(&mut s, "Block", -17.5);
+    let plane = json!({"origin": [0, 0, 5], "normal": [0, 0, 1]});
+    run(&mut s, "solid.split_body", json!({"body": "Ear", "plane": plane, "keep_name_at": [215, 20, 2]}));
+    assert_numbers(&mut s, &[20.0]);
+    let upper = kept(&mut s)[0]["items"][0]["body"].as_str().unwrap().to_string();
+    assert_ne!(upper, "Ear");
+    moved(&mut s, &upper, 1.0);
+    assert_numbers(&mut s, &[20.0]);
+    join(&mut s, "Block", &upper);
+    assert!(s.model.state().body("Ear").is_some());
+    assert_on_block(&mut s);
+    moved(&mut s, "Block", 17.5);
+    assert_on_block(&mut s);
+
+    // By way of a third body, which moves while Ear is on it and Block does not.
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "solid.box", solid("Mid", [205.0, 0.0], [5.0, 10.0]));
+    ear(&mut s);
+    join(&mut s, "Mid", "Ear");
+    moved(&mut s, "Block", -17.5);
+    moved(&mut s, "Mid", 2.0);
+    assert_numbers(&mut s, &[20.0]);
+    join(&mut s, "Block", "Mid");
+    assert_on_block(&mut s);
+}
+
 /// With several edges of one name and none where the one measured was picked, the nearest one is
 /// taken only when no other comes near: the 20 mm edge is followed 2 mm, but not 30 mm, where the
 /// three others are nearer. Nor is one of two taken that meet where the point is.
@@ -1302,6 +1374,12 @@ fn fifty_kept_measurements_are_measured_when_asked_and_only_what_changed() {
     run(&mut s, "timeline.edit", json!({"feature": "Stop", "set": {"length": "12"}}));
     let (_, same) = timed(&mut s, "measurement.list", json!({}));
     assert_eq!((measured(), &same), (0, &list), "another body changed");
+    // An agent's is measured on a copy before the window keeps it: that takes the number from there.
+    let add = json!({"value": "diameter", "items": [on("Pin", 4.8, 0)]});
+    s.ahead().evaluate(&[("measurement.add".to_string(), add.clone())]).unwrap();
+    assert_eq!((measured(), s.doc.measurements.len()), (1, 50));
+    let kept = run(&mut s, "measurement.add", add);
+    assert_eq!((measured(), kept["state"].as_str()), (0, Some("ok")), "{kept}");
     println!("edit without {without:?}, with 50 kept {with:?}; list of 50 {all:?}, again {again:?}");
 
     let one = s.doc.measurements[0].clone();

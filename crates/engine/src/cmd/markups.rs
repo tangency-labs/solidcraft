@@ -780,7 +780,7 @@ pub(super) fn stand_on<'a>(
 
 /// Whether the nearest of several faces or edges of one name, `d` from the point marked, is surely
 /// the one marked: the `next` is at least twice as far, and does not meet it at the point.
-fn told_apart(d: f64, next: Option<f64>) -> bool {
+pub(super) fn told_apart(d: f64, next: Option<f64>) -> bool {
     next.is_none_or(|next| next > 1e-6 && 2.0 * d <= next)
 }
 
