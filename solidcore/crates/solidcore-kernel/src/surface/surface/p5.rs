@@ -203,6 +203,30 @@ pub struct Singularity {
 }
 
 impl Surface {
+    /// Not upstream (tangency-labs/solidcraft#41119): whether `uv` lies on a natural boundary
+    /// along `along` that [`Surface::get_singularities`] finds to be one point, by the extent of
+    /// the boundary against the surface's size. The derivative along such a side is rounding, over
+    /// a fixed 1e-12 on a cone a few metres across whose apex was moved onto the origin (elsewhere
+    /// the same rounding is lost in the coordinate). A surface that cannot be asked has none.
+    fn is_on_collapsed_side(&self, k: &Kernel, uv: Point2, along: SurfParamType) -> Result<bool> {
+        let domain = self.natural_uv_domain_with_nurb(k)?;
+        let (across, ends, low, high) = if along == SurfParamType::U {
+            (uv.y, domain.v_interval(), SS_VMIN, SS_VMAX)
+        } else {
+            (uv.x, domain.u_interval(), SS_UMIN, SS_UMAX)
+        };
+        // (to the rounding of the range, not of the end's own value: an apex stands at 0 as often)
+        let rounding = EFF_ZERO * (1.0 + ends.length());
+        let at_low = (across - ends.min()).abs() <= rounding;
+        let at_high = (across - ends.max()).abs() <= rounding;
+        if !(at_low || at_high) {
+            return Ok(false);
+        }
+        let sides = ignored(self.get_singularities(k, false, false))?
+            .map_or(SS_NONE, |found| u64::from(found.singular));
+        Ok((at_low && sides & low != 0) || (at_high && sides & high != 0))
+    }
+
     /// Whether `uv` is a singularity (a zero or near zero first derivative, or a point
     /// within `d3d_tol` of a pole) and in which direction (`IsSingularity`; upstream's
     /// defaults are `d3dTol = SM_EFF_ZERO`, `bPtTestOnly = FALSE`). A plane has none.
@@ -304,6 +328,10 @@ impl Surface {
                     let suv = at(&m3, 1, 1, OP_SING)?;
                     let mag_su_v = su_unit.dot(suv);
 
+                    // Not upstream (tangency-labs/solidcraft#41119): on the pole itself what is
+                    // left of Su is rounding, and its direction, read below, is any direction.
+                    singular_u = self.is_on_collapsed_side(k, uv, SurfParamType::U)?;
+
                     // At the low end of the domain (the v domain), Su would be
                     // increasing, at the top it's decreasing.
                     let mid_param = self.natural_uv_domain_with_nurb(k)?.v_interval().mid();
@@ -340,6 +368,9 @@ impl Surface {
                     let sv_unit = at(&m3, 0, 1, OP_SING)?.unitize_or_z();
                     let suv = at(&m3, 1, 1, OP_SING)?;
                     let mag_sv_u = sv_unit.dot(suv);
+
+                    // (as above, for the other direction)
+                    singular_v = self.is_on_collapsed_side(k, uv, SurfParamType::V)?;
 
                     // At the low end of the domain (the u domain), Sv would be
                     // increasing, at the top it's decreasing.
@@ -3002,6 +3033,60 @@ mod tests {
         assert!(plane
             .create_iso_parametric_curve(&k, SurfParamType::U, beyond_net, 1e-8, None, false)
             .is_ok());
+    }
+
+    /// tangency-labs/solidcraft#41119: a cone's apex is a pole wherever the cone is, however large,
+    /// and at either end of its height. A cone leant and moved so that its apex comes to the origin
+    /// keeps there the rounding of its coordinates, a few 1e-12 on one some metres across; the
+    /// speed round the apex was then taken for one that points somewhere, and the apex for no pole.
+    /// A trim ends on the apex to the rounding of the height, also where the height there is 0.
+    /// Half way up the cone there is no pole.
+    #[test]
+    fn a_cones_apex_is_a_pole_wherever_it_is() {
+        let k = Kernel::default();
+        for i in 1..=80 {
+            let s = 125.0 * f64::from(i);
+            let (radius, height) = (s, 2.4 * s);
+            for apex in [Vec3::ZERO, Vec3::new(0.3 * s, -1.7 * s, 0.9 * s)] {
+                for (bottom, top, end) in [(radius, 0.0, 1.0), (0.0, radius, 0.0)] {
+                    let up = Vec3::new(0.0, -0.6 * height, 0.8 * height);
+                    let mut cone = crate::surface::cone::Cone::create_canonical(
+                        &k,
+                        &crate::geom::axis2_placement::Axis2Placement::IDENTITY,
+                        bottom,
+                        top,
+                        height,
+                        false,
+                        false,
+                    )
+                    .unwrap();
+                    let place = crate::geom::axis2_placement::Axis2Placement::new(
+                        apex - up * end,
+                        Vec3::new(1.0, 0.0, 0.0),
+                        Vec3::new(0.0, 0.8, 0.6),
+                    );
+                    cone.transform(&k, &place, None).unwrap();
+                    let surface = Surface::from(cone);
+                    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                    let inward = (1.0 - 2.0 * end) * f64::EPSILON * domain.y_length();
+                    for u in [0.0, 0.13, 0.25, 0.4, 0.62, 0.75, 0.99, 1.0] {
+                        for off in [0.0, 0.25, 0.5, 1.0, 2.0, 4.0].map(|n| n * inward) {
+                            let mut uv = domain.evaluate(u, end);
+                            uv.y += off;
+                            let at = surface.is_singularity(&k, uv, 1e-5, true).unwrap();
+                            assert_eq!(
+                                (at.singular, at.direction),
+                                (true, SurfParamType::U),
+                                "radius {radius}, apex {apex:?} at {end}, u {u}, {off:e} off"
+                            );
+                        }
+                        let middle = domain.evaluate(u, 0.5);
+                        let at = surface.is_singularity(&k, middle, 1e-5, true).unwrap();
+                        assert!(!at.singular, "radius {radius}, u {u}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
