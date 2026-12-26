@@ -1903,13 +1903,70 @@ fn build_to(
             .into_iter()
             .map(|body| format!("a face appearance on {body} was left out because its face is no longer on the body")),
     );
+    // A pasted joint follows a parameter of another design only when that parameter came along,
+    // under the name it has here; a name alone would read this design's parameter of that name. A
+    // length typed in other units keeps its number too. (Break Link copies into a component.)
+    let foreign = (origin.other_design && into.is_none()).then(|| source.evaluation_values());
+    // What the source shows where an expression stands.
+    let shown = |captured: &solidcraft_doc::CapturedJoint| {
+        foreign.as_ref().and_then(|values| solidcraft_doc::eval_captured_joint(source, values, captured).ok()).map(|c| c.values)
+    };
+    // Whether a copied expression may stay, judged on the source's text (its names): every
+    // parameter it reads came along.
+    let follows = |e: Option<&str>| {
+        other_units.is_none() && e.is_some_and(|e| solidcraft_doc::expr::references(e).iter().all(|name| parameters.contains_key(name)))
+    };
+    // Rename `e`, copied as the source's `from`, or drop it for the number the source shows.
+    let settle = |e: &mut Option<String>, from: Option<&str>, number: Option<&mut f64>, shown: Option<&f64>| {
+        if follows(from) {
+            *e = from.map(|from| solidcraft_doc::clone_expression(from, &parameters));
+        } else if e.take().is_some()
+            && let (Some(number), Some(shown)) = (number, shown)
+        {
+            *number = *shown;
+        }
+    };
+    if foreign.is_some() {
+        for (old, new) in &joint_map {
+            let Some(original) = source.assembly.joints.iter().find(|j| j.id == *old) else { continue };
+            let base = original
+                .base_values
+                .clone()
+                .and_then(|values| shown(&solidcraft_doc::CapturedJoint { joint: *old, values, exprs: original.base_exprs.clone() }));
+            let Some(joint) = scratch.doc_mut().assembly.joints.iter_mut().find(|j| j.id == *new) else { continue };
+            let x = &mut joint.exprs;
+            let own = [&mut x.offset_x, &mut x.offset_y, &mut x.offset, &mut x.angle];
+            for e in own.into_iter().chain(x.values.iter_mut()).chain(x.limits.iter_mut().flatten()) {
+                let from = e.clone();
+                // Their numbers are already the ones the source shows.
+                settle(e, from.as_deref(), None, None);
+            }
+            for (i, e) in joint.base_exprs.iter_mut().enumerate() {
+                let from = e.clone();
+                let number = joint.base_values.as_mut().and_then(|v| v.get_mut(i));
+                settle(e, from.as_deref(), number, base.as_ref().and_then(|v| v.get(i)));
+            }
+        }
+    }
+    let made_from: BTreeMap<u64, u64> = features.iter().map(|(old, new)| (*new, *old)).collect();
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {
         if cloned_feature_ids.contains(&feature.id)
             && let FeatureKind::CapturePosition { joints, .. } = &mut feature.kind
         {
+            let originals = made_from.get(&feature.id).and_then(|old| source.feature(*old)).map(|f| &f.kind);
             joints.retain_mut(|cj| {
                 let Some(&mapped) = joint_map.get(&cj.joint) else { return false };
+                if foreign.is_some()
+                    && let Some(FeatureKind::CapturePosition { joints, .. }) = originals
+                    && let Some(original) = joints.iter().find(|o| o.joint == cj.joint)
+                {
+                    let values = shown(original);
+                    for (i, e) in cj.exprs.iter_mut().enumerate() {
+                        let from = original.exprs.get(i).and_then(Option::as_deref);
+                        settle(e, from, cj.values.get_mut(i), values.as_ref().and_then(|v| v.get(i)));
+                    }
+                }
                 cj.joint = mapped;
                 true
             });
