@@ -1058,8 +1058,14 @@ between a valley and an outside corner (the two sides beside it meet, which the 
 builds). With an event the move is built by Booleans with the layer between the two planes
 (`offset_flat_past_neighbours`): inward the body's own part of it is taken away, outward its cells
 on the whole surfaces beside the face are added, each piece of a part or a cell on its own (a region
-of it: two that touch only along an edge, a hole's top on the new plane, are two). Without one the
-local operation builds it. The local operation is not tried after the Booleans, nor they after it: a
+of it: two that touch only along an edge, a hole's top on the new plane, are two). Before the layer
+is cut into cells, each loop of the face whose walls run along its normal (a drilled hole, a pocket,
+an outline) is swept through it as one prism and cut out of it, or keeps only what is inside it. So
+is a loop that a side hole breaks through, closed along the wall or on to the corner of the two walls
+beside the hole. A surface across the layer for each of those walls would double the cells, and the
+number of holes, pockets and corners a plate may have would be bounded. Outward the move is refused
+where the hole has taken a whole wall at the old plane that would stand again further out. Without an
+event the local operation builds it. The local operation is not tried after the Booleans, nor they after it: a
 move the chosen one cannot build is refused, with the Booleans' own error where they fail, else
 naming the distance at which the surface beside it ends where that is the event
 (`OffsetRefusal::PastSide`). (Inside the Booleans, the body's own part is tried before the cells of

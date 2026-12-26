@@ -13,6 +13,7 @@
 //! the body's own that they are or stand in for, as the general move's do ([`carry_edges`]).
 
 use super::{move_faces, refuse_unsound, InputStanding};
+use crate::blend::fillet_overflow::edge_curve;
 use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result, SolidError};
@@ -22,6 +23,7 @@ use crate::geom::certified;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::primitive::api_primitives::{create_box, create_cylinder_on, create_sphere};
@@ -29,13 +31,15 @@ use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
 use crate::surface::implicit::AnalyticSupport;
+use crate::sweep::api_brep::create_linear_sweep;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2;
 use crate::topology::brep::p5;
 use crate::topology::edge;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
-use crate::topology::{Brep, EdgeId, FaceId, RegionId};
+use crate::topology::vertex;
+use crate::topology::{Brep, EdgeId, FaceId, LoopId, RegionId, VertexId};
 
 mod event;
 pub use event::{flat_event, FlatEvent};
@@ -68,13 +72,13 @@ const SIDE: i64 = 2;
 /// [`Moved::faces`].
 const BODY: i64 = 3;
 /// The most cells of the layer followed at once.
-const MAX_CELLS: usize = 64;
-/// The most different surfaces beside the moved faces whose cells are followed. Each costs
-/// two Booleans with the cell that holds the rest of the layer, which grows with them: on a
-/// plate with 12, 30 and 60 holes through the moved face and its 4 sides the cells took 1.8,
-/// 4.0 and 6.9 s where its general move took 2.9, 5.8 and 9.6 s (about 0.11 s a surface), and
-/// a refusal is asked for at every step of a drag. Past this the move is refused.
-const MAX_SURFACES: usize = 12;
+const MAX_CELLS: usize = 512;
+/// The most different surfaces beside the moved faces whose cells are followed: those of the walls
+/// that [`within_straight_walls`] cuts the layer down to are not among them. Each costs two
+/// Booleans with the cell that holds the rest of the layer, which grows with them: a plate with 1,
+/// 6, 16 and 24 side holes that break through its top took 0.5, 1.7, 5.8 and 11.4 s in all, and a
+/// refusal is asked for at every step of a drag. Past this the move is refused.
+const MAX_SURFACES: usize = 128;
 
 /// The mark of this move on `e`, if it has one.
 fn marked(b: &Brep, e: EntityRef) -> Option<i64> {
@@ -319,6 +323,8 @@ struct Moved<'a> {
     adds: bool,
     /// The body's tolerance.
     tol: f64,
+    /// How far from that point the move is worked out: farther than the body and the move reach.
+    reach: f64,
 }
 
 impl Moved<'_> {
@@ -660,6 +666,396 @@ fn own_part(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: &Brep) -> Result
     Ok(Found::Tools(vec![part]))
 }
 
+/// Whether the surface `s` runs along `n`: a plane that holds it, or a cylinder about it.
+fn runs_along(s: &AnalyticSupport, n: Vec3) -> bool {
+    match s {
+        AnalyticSupport::Plane { placement, .. } => placement.z_axis().dot(n).abs() <= 1e-12,
+        AnalyticSupport::Cylinder { placement, .. } => {
+            placement.z_axis().dot(n).abs() >= 1.0 - 1e-12
+        }
+        _ => false,
+    }
+}
+
+/// An edge of a moved face, and what is beside it.
+struct RimEdge {
+    curve: Curve,
+    ends: [Option<VertexId>; 2],
+    /// The faces beside it.
+    faces: Vec<FaceId>,
+    /// The surface beside it, where it is one face's that is not moved itself.
+    on: Option<AnalyticSupport>,
+    /// Whether that runs along the way of the move.
+    straight: bool,
+}
+
+/// The edges of the loop `l` of the moved face `f`, in their order round it.
+fn sides_of(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId, l: LoopId) -> Result<Vec<RimEdge>> {
+    let mut out = Vec::new();
+    for e in face4::edges(b, f, None, true, Some(&[l]))? {
+        let mut faces = edge::faces(b, e, None)?;
+        faces.retain(|&g| g != f);
+        let on = match faces.as_slice() {
+            [g] if !m.picked.contains(g) => face_ops::surface(b, *g)?.and_then(AnalyticSupport::of),
+            _ => None,
+        };
+        out.push(RimEdge {
+            curve: edge_curve(k, b, e)?,
+            ends: edge::start_end_vertices(b, e)?.into(),
+            faces,
+            straight: on.as_ref().is_some_and(|s| runs_along(s, m.n)),
+            on,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether the faces beside `chain` meet a wall that runs along the way of the move and that a
+/// loop closed over `chain` from the wall `on` one side to the other's would pass by: one that is
+/// of the loop `sides`, or that no moved face has an edge on (a hole that has taken all of a
+/// short side of the outline). The flat end of a side hole is no such wall.
+fn takes_a_wall(
+    b: &Brep,
+    m: &Moved<'_>,
+    on: [&AnalyticSupport; 2],
+    chain: &[&RimEdge],
+    sides: &[&RimEdge],
+) -> Result<bool> {
+    let ours = |h: &FaceId| m.picked.contains(h) || chain.iter().any(|s| s.faces.contains(h));
+    for side in chain {
+        for &g in &side.faces {
+            for e in face4::edges(b, g, None, false, None)? {
+                for h in edge::faces(b, e, None)?.into_iter().filter(|h| !ours(h)) {
+                    let wall = face_ops::surface(b, h)?.and_then(AnalyticSupport::of);
+                    let passed = match &wall {
+                        _ if side.straight => true,
+                        Some(s) if !runs_along(s, m.n) => false,
+                        Some(s) if on.iter().any(|t| same_surface(s, t, m.tol)) => false,
+                        Some(_) => {
+                            !m.beside.contains(&h) || sides.iter().any(|s| s.faces.contains(&h))
+                        }
+                        None => true,
+                    };
+                    if passed {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A straight stretch of a loop, on one wall.
+struct Stretch<'a> {
+    curve: Curve,
+    ends: [Point3; 2],
+    on: &'a AnalyticSupport,
+    /// Whether it is, all or in part, no edge of the loop but closes it ([`closing`]).
+    closes: bool,
+}
+
+impl<'a> Stretch<'a> {
+    fn line(ends: [Point3; 2], on: &'a AnalyticSupport) -> Result<Self> {
+        let [from, to] = ends;
+        Ok(Self {
+            curve: Curve::from(BSplineCurve::create_line_segment(3, from, to)?),
+            ends,
+            on,
+            closes: true,
+        })
+    }
+
+    /// This and the `next` stretch as one, where one of them closes the loop along the wall of
+    /// the other: a wall is one face of the swept layer, as it is one of the body.
+    fn joined(&self, next: &Self, tol: f64) -> Result<Option<Self>> {
+        if !(self.closes || next.closes) || !same_surface(self.on, next.on, tol) {
+            return Ok(None);
+        }
+        let mut longest = self.ends;
+        for from in self.ends {
+            for to in next.ends {
+                if (to - from).length() > (longest[1] - longest[0]).length() {
+                    longest = [from, to];
+                }
+            }
+        }
+        Self::line(longest, self.on).map(Some)
+    }
+}
+
+/// The stretches that close a loop over its edges `chain`, between the straight walls of `p`
+/// before them and `q` after them: along the one plane both lie on (a wall with a side hole that
+/// breaks through the moved face), or on to the corner of their two planes. `None` where those
+/// walls do not go on over the chain, or may not at every height: another leaning surface than
+/// those the walls end at could pass through them.
+fn closing<'a>(
+    b: &Brep,
+    m: &Moved<'_>,
+    p: &'a RimEdge,
+    chain: &[&RimEdge],
+    q: &'a RimEdge,
+    sides: &[&RimEdge],
+) -> Result<Option<Vec<Stretch<'a>>>> {
+    let (Some(head), Some(tail)) = (chain.first(), chain.last()) else {
+        return Ok(None);
+    };
+    let (Some(from), Some(to)) = (&p.on, &q.on) else {
+        return Ok(None);
+    };
+    let planes = [from, to]
+        .iter()
+        .all(|s| matches!(s, AnalyticSupport::Plane { .. }));
+    if !planes || std::ptr::eq(p, q) || takes_a_wall(b, m, [from, to], chain, sides)? {
+        return Ok(None);
+    }
+    // from `p`'s far end to the end it shares with `head`, and from the end `q` shares with
+    // `tail` to its far end
+    let parted = |of: &RimEdge, by: &RimEdge| -> Result<Option<[Point3; 2]>> {
+        let (shared, rest): (Vec<&VertexId>, Vec<&VertexId>) = of
+            .ends
+            .iter()
+            .flatten()
+            .partition(|v| by.ends.contains(&Some(**v)));
+        let ([shared], [rest]) = (shared.as_slice(), rest.as_slice()) else {
+            return Ok(None);
+        };
+        Ok(Some([
+            vertex::point(b, **shared)?,
+            vertex::point(b, **rest)?,
+        ]))
+    };
+    let (Some([a, before]), Some([z, after])) = (parted(p, head)?, parted(q, tail)?) else {
+        return Ok(None);
+    };
+    let (Ok(on), Ok(off)) = ((a - before).unitize(), (after - z).unitize()) else {
+        return Ok(None);
+    };
+    let mut leaning: Vec<&AnalyticSupport> = Vec::new();
+    for side in chain {
+        match &side.on {
+            Some(_) if side.straight => {}
+            Some(s) if leaning.iter().any(|t| same_surface(s, t, m.tol)) => {}
+            Some(s) => leaning.push(s),
+            None => return Ok(None),
+        }
+    }
+    let corners = if same_surface(from, to, m.tol) {
+        let ends_at = |s: &AnalyticSupport| {
+            [head, tail]
+                .iter()
+                .any(|end| end.on.as_ref().is_some_and(|t| same_surface(s, t, m.tol)))
+        };
+        if !leaning.iter().all(|s| ends_at(s)) || (z - a).dot(on) <= m.tol {
+            return Ok(None);
+        }
+        vec![(a, z, from)]
+    } else {
+        let turn = on.cross(off).dot(m.n);
+        if leaning.len() > 1 || turn.abs() <= 1e-9 {
+            return Ok(None);
+        }
+        let ahead = (z - a).cross(off).dot(m.n) / turn;
+        let corner = a + on * ahead;
+        // two sides of a plate that a hole parts from end to end are parallel but for the rounding
+        // of these points, and meet nowhere near it
+        if ahead < -m.tol || ahead > m.reach || (z - corner).dot(off) < -m.tol {
+            return Ok(None);
+        }
+        vec![(a, corner, from), (corner, z, to)]
+    };
+    let mut lines = Vec::new();
+    for (s, t, on) in corners {
+        if (t - s).length() > m.tol {
+            lines.push(Stretch::line([s, t], on)?);
+        }
+    }
+    Ok(Some(lines))
+}
+
+/// A loop of a moved face as its straight walls alone draw it, and the edges it was closed over.
+struct Rim<'a> {
+    curves: Vec<Curve>,
+    over: Vec<&'a RimEdge>,
+}
+
+/// The loop `sides` closed over its edges on walls that lean ([`closing`]), each time with as few
+/// others as will do (the end of a side hole). `None` where it does not close.
+fn straight_rim<'a>(b: &Brep, m: &Moved<'_>, sides: &'a [RimEdge]) -> Result<Option<Rim<'a>>> {
+    if sides.iter().all(|s| s.straight) {
+        let curves = sides.iter().map(|s| s.curve.clone()).collect();
+        let over = Vec::new();
+        return Ok((!sides.is_empty()).then_some(Rim { curves, over }));
+    }
+    let mut before = sides.last();
+    for (start, side) in sides.iter().enumerate() {
+        if side.straight && before.is_some_and(|s| !s.straight) {
+            let round: Vec<&RimEdge> = sides
+                .iter()
+                .skip(start)
+                .chain(sides.iter().take(start))
+                .collect();
+            if let Some(rim) = closed_from(b, m, &round)? {
+                return Ok(Some(rim));
+            }
+        }
+        before = Some(side);
+    }
+    Ok(None)
+}
+
+/// [`straight_rim`] of `sides`, whose first is a straight one that stays.
+fn closed_from<'a>(b: &Brep, m: &Moved<'_>, sides: &[&'a RimEdge]) -> Result<Option<Rim<'a>>> {
+    let mut round: Vec<Stretch<'a>> = Vec::new();
+    let mut over = Vec::new();
+    let mut before: Option<&'a RimEdge> = None;
+    let mut rest = sides;
+    while let Some((side, next)) = rest.split_first() {
+        if let (true, Some(on)) = (side.straight, &side.on) {
+            let mut ends = [m.origin; 2];
+            for (end, v) in ends.iter_mut().zip(side.ends) {
+                let Some(v) = v else {
+                    return Ok(None);
+                };
+                *end = vertex::point(b, v)?;
+            }
+            add(
+                &mut round,
+                Stretch {
+                    curve: side.curve.clone(),
+                    ends,
+                    on,
+                    closes: false,
+                },
+                m.tol,
+            )?;
+            before = Some(*side);
+            rest = next;
+            continue;
+        }
+        let Some(p) = before else {
+            return Ok(None);
+        };
+        let mut closed = None;
+        for len in 1..=rest.len() {
+            let (chain, onward) = rest.split_at(len);
+            let Some(q) = onward.first().or(sides.first()).filter(|q| q.straight) else {
+                continue;
+            };
+            if let Some(lines) = closing(b, m, p, chain, q, sides)? {
+                closed = Some((lines, chain, onward));
+                break;
+            }
+        }
+        let Some((lines, chain, onward)) = closed else {
+            return Ok(None);
+        };
+        for line in lines {
+            add(&mut round, line, m.tol)?;
+        }
+        over.extend(chain);
+        rest = onward;
+    }
+    // the last goes on in the first
+    if let [first, .., last] = round.as_mut_slice() {
+        if let Some(one) = last.joined(first, m.tol)? {
+            *first = one;
+            round.pop();
+        }
+    }
+    let curves = round.into_iter().map(|s| s.curve).collect();
+    Ok(Some(Rim { curves, over }))
+}
+
+/// Adds `next` to the stretches `round` a loop, as one with the last where they are.
+fn add<'a>(round: &mut Vec<Stretch<'a>>, next: Stretch<'a>, tol: f64) -> Result<()> {
+    if let Some(last) = round.last_mut() {
+        if let Some(one) = last.joined(&next, tol)? {
+            *last = one;
+            return Ok(());
+        }
+    }
+    round.push(next);
+    Ok(())
+}
+
+/// Cuts the `layer` down to what the straight walls of the moved faces leave of it, and returns
+/// it with the faces beside the moved ones that say no more of the move.
+///
+/// A wall that runs along the way of the move stays where it is at every height. So where a loop
+/// of a moved face has nothing else beside it (a drilled hole, a pocket, the foot of a boss, a
+/// plate's outline), what is on its other side is no part of the move, whatever the other faces
+/// beside the moved ones do. Nor is it where the loop has, in one of its walls, a side hole that
+/// breaks through the moved face ([`closing`]). The loop is swept through the layer as one solid:
+/// its walls need no whole surfaces across the layer, and a plate may have any number of them.
+fn within_straight_walls(
+    k: &mut Kernel,
+    b: &mut Brep,
+    m: &Moved<'_>,
+    layer: Brep,
+    depth: f64,
+) -> Result<(Brep, Vec<FaceId>)> {
+    let mut layer = layer;
+    let mut told: Vec<FaceId> = Vec::new();
+    let mut untold: Vec<FaceId> = Vec::new();
+    for &f in m.picked {
+        let inner = face_ops::calculate_an_internal_point(k, b, f)?;
+        for l in face_ops::loops(b, f, false, None)? {
+            let sides = sides_of(k, b, m, f, l)?;
+            let beside: Vec<FaceId> = sides.iter().flat_map(|s| s.faces.clone()).collect();
+            let Some(rim) = straight_rim(b, m, &sides)? else {
+                untold.extend(beside);
+                continue;
+            };
+            let curves: Vec<Option<&Curve>> = rim.curves.iter().map(Some).collect();
+            let mut prism = create_linear_sweep(k, &curves, m.way, 3.0 * depth, true)?;
+            // a loop round the face, or a hole in it: the edges it was closed over are on the
+            // face's side of it, and no other moved face is on the other
+            let round = holds(k, &mut prism, inner, m.tol)?;
+            let mut fits = true;
+            for side in &rim.over {
+                let along = side.curve.natural_interval();
+                for s in [0.25, 0.5, 0.75] {
+                    let p = side.curve.evaluate_point(k, along.evaluate(s))?;
+                    fits = fits && holds(k, &mut prism, p, m.tol)? == round;
+                }
+            }
+            for &other in m.picked.iter().filter(|&&other| other != f) {
+                let p = face_ops::calculate_an_internal_point(k, b, other)?;
+                fits = fits && !round && !holds(k, &mut prism, p, m.tol)?;
+            }
+            if !fits {
+                untold.extend(beside);
+                continue;
+            }
+            untold.extend(rim.over.iter().flat_map(|s| s.faces.iter().copied()));
+            told.extend(beside);
+            // from as far before the layer to as far behind it
+            let mut back = Axis2Placement::IDENTITY;
+            back.set_origin(m.way * -depth);
+            transform(k, &mut prism, &back)?;
+            layer = if round {
+                boolean_intersection(k, layer, prism)?
+            } else {
+                boolean_difference(k, layer, prism)?
+            };
+        }
+    }
+    told.retain(|g| !untold.contains(g));
+    Ok((layer, told))
+}
+
+/// Whether the point `p` of the plane a prism, or a cell of the layer, starts from or ends at is
+/// in it.
+fn holds(k: &Kernel, prism: &mut Brep, p: Point3, tol: f64) -> Result<bool> {
+    for g in bp1::faces(prism, None)? {
+        if point_on_face(k, prism, g, p, tol)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// For each of `supports`, the others that the moved faces' edges on it end at.
 fn ends_on(b: &Brep, m: &Moved<'_>, supports: &[AnalyticSupport]) -> Result<Vec<Vec<usize>>> {
     // the edges of the moved faces: the surface beside each, and its ends
@@ -692,15 +1088,84 @@ fn ends_on(b: &Brep, m: &Moved<'_>, supports: &[AnalyticSupport]) -> Result<Vec<
     Ok(ends)
 }
 
+/// Whether, on the way out, a hole beside the moved faces closes over the foot of a wall that
+/// none of them has an edge on: at the old plane the hole has taken all of that wall (the side of
+/// a tooth, drilled into at its corner, or a chamfer narrower than the hole through it). The wall
+/// would go on over the closed hole, and the cells, cut by the surfaces beside the moved faces
+/// alone, do not know it: the one there stands on both its sides, or on neither.
+///
+/// A hole that also opens on another level of the body is left out: what is over its walls there
+/// is outside at any height.
+fn passes_a_wall(
+    k: &Kernel,
+    b: &Brep,
+    m: &Moved<'_>,
+    tools: &[(Brep, Bound)],
+    cells: &mut [(Brep, Vec<bool>)],
+    depth: f64,
+) -> Result<bool> {
+    let support = |f: FaceId| -> Result<Option<AnalyticSupport>> {
+        Ok(face_ops::surface(b, f)?.and_then(AnalyticSupport::of))
+    };
+    let sides = |p: Point3| -> Option<Vec<bool>> {
+        let at = Extent3d::from_points(p, p);
+        tools
+            .iter()
+            .map(|(_, bound)| bound.side_of(&at, m.tol))
+            .collect()
+    };
+    for &g in &m.beside {
+        if support(g)?.is_none_or(|s| runs_along(&s, m.n)) {
+            continue;
+        }
+        let mut feet = Vec::new();
+        let mut open = false;
+        for e in face4::edges(b, g, None, false, None)? {
+            for h in edge::faces(b, e, None)? {
+                open = open || m.level.contains(&h);
+                let known = h == g || m.picked.contains(&h) || m.beside.contains(&h);
+                if !known && support(h)?.is_some_and(|s| runs_along(&s, m.n)) {
+                    feet.push(e);
+                }
+            }
+        }
+        if open {
+            continue;
+        }
+        for e in feet {
+            let curve = edge_curve(k, b, e)?;
+            let along = curve.natural_interval();
+            for s in [0.25, 0.5, 0.75] {
+                let p = curve.evaluate_point(k, along.evaluate(s))?;
+                let foot = p - m.n * (p - m.origin).dot(m.n);
+                let over = foot + m.way * depth;
+                let (Some(old), Some(new)) = (sides(foot), sides(over)) else {
+                    continue;
+                };
+                for (cell, _) in cells
+                    .iter_mut()
+                    .filter(|(_, sides)| old != new && *sides == new)
+                {
+                    if holds(k, cell, over, m.tol)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The cells of `layer`, cut by the whole surfaces of the faces beside the moved ones, that
 /// stand on the moved faces.
 #[allow(
     clippy::too_many_lines,
     reason = "one pass, read top to bottom: the tools, the cells, which of them stand, their caps"
 )]
-fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64) -> Result<Found> {
+fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, depth: f64) -> Result<Found> {
     let mut supports: Vec<AnalyticSupport> = Vec::new();
-    for &g in &m.beside {
+    let (layer, told) = within_straight_walls(k, b, m, layer, depth)?;
+    for &g in m.beside.iter().filter(|g| !told.contains(g)) {
         let Some(s) = face_ops::surface(b, g)?.and_then(AnalyticSupport::of) else {
             return Ok(Found::Answer(None));
         };
@@ -713,7 +1178,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     }
     let mut tools = Vec::new();
     for s in &supports {
-        let Some(tool) = side_solid(k, s, m.origin, m.n, reach, m.tol)? else {
+        let Some(tool) = side_solid(k, s, m.origin, m.n, m.reach, m.tol)? else {
             return Ok(Found::Answer(None));
         };
         tools.push(tool);
@@ -819,10 +1284,11 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     // across it alone and stand differently: an edge of the moved faces lies on it there.
     // Where it is no wall in the section, the body knows nothing of it there (a head's
     // cylinder beside the shaft), and the cells across it stand alike. Where its line passes the
-    // section by, no two cells lie across it at the plane: past it, a cell beside an empty one is
-    // taken as empty (a hole's room past a leaning side), but that a cell stands on one side is no
-    // sign that one stands on the other (a corner's other wall, past the place where two creases
-    // beside it cross); it only speaks against another rule. Where it is a wall and
+    // section by, no two cells lie across it at the plane, or two empty ones do (a hole's wall
+    // inside another hole): past it, a cell beside an empty one is taken as empty (a hole's room
+    // past a leaning side), but that a cell stands on one side is no sign that one stands on the
+    // other (a corner's other wall, past the place where two creases beside it cross; a second
+    // hole's room past the top of the first); it only speaks against another rule. Where it is a wall and
     // nothing stands on one side of it at the plane, nothing stands on that side past the
     // plane either: the wall goes on. A surface with no straight line in the old plane (a
     // ball, a cylinder askew) tells nothing. And two surfaces that cross never leave two
@@ -832,13 +1298,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
     //
     // Where two rules tell differently, or a cell is left untold, this is not a move for
     // this way.
-    let upright = |s: &AnalyticSupport| match s {
-        AnalyticSupport::Plane { placement, .. } => placement.z_axis().dot(m.n).abs() <= 1e-12,
-        AnalyticSupport::Cylinder { placement, .. } => {
-            placement.z_axis().dot(m.n).abs() >= 1.0 - 1e-12
-        }
-        _ => false,
-    };
+    let upright = |s: &AnalyticSupport| runs_along(s, m.n);
     // the way of each surface's line in the old plane, where it has one and is not upright
     let lines: Vec<Option<Vec3>> = supports
         .iter()
@@ -891,6 +1351,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
             };
             let mut met = false;
             let mut wall = false;
+            let mut both = false;
             for (j, other) in signs.iter().enumerate() {
                 if ends.iter().any(|&x| sides.get(x) != other.get(x)) {
                     continue;
@@ -900,12 +1361,13 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
                 };
                 if let (Some(here), Some(there)) = (at_plane(j), at_plane(x)) {
                     met = true;
+                    both = both || (here.is_some() && there.is_some());
                     wall = wall
                         || here.is_some() != there.is_some()
                         || [j, x].iter().any(|&c| split.get(c) == Some(&true));
                 }
             }
-            if met && !wall {
+            if !wall && (both || (met && stand.is_none())) {
                 says.push(stand);
             }
         }
@@ -925,7 +1387,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
             let Some(line) = lines.get(t).copied().flatten() else {
                 continue;
             };
-            let mut met = false;
+            let mut both = false;
             let mut wall = false;
             let mut stands_here = false;
             for (j, other) in signs.iter().enumerate() {
@@ -943,14 +1405,14 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
                 }
                 let beyond = across(other, &[t]).filter(|&x| reaches.get(x) == Some(&true));
                 if let Some(there) = beyond.and_then(known) {
-                    met = true;
+                    both = both || (there.is_some() && stand.is_some());
                     wall = wall || there.is_some() != stand.is_some();
                 }
             }
             if !wall {
                 if let Some(stand) = across(sides, &[t]).and_then(known) {
                     says.push(stand);
-                    told = told || met || stand.is_none();
+                    told = told || both || stand.is_none();
                 }
             } else if !stands_here {
                 says.push(None);
@@ -1016,6 +1478,9 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, reach: f64
         if !says.is_empty() && says.iter().all(Option::is_some) {
             return Ok(Found::Answer(None));
         }
+    }
+    if m.adds && passes_a_wall(k, b, m, &tools, &mut cells, depth)? {
+        return Ok(Found::Answer(None));
     }
     let mut standing: Vec<(Brep, FaceId)> = Vec::new();
     for ((cell, _), from) in cells.into_iter().zip(taken) {
@@ -1394,6 +1859,8 @@ fn moved_faces<'a>(
     }
     let adds = distance > 0.0;
     let way = if adds { n } else { n * -1.0 };
+    let extent = calculate_bounding_box(k, b, BoundingBoxOptions::default())?;
+    let reach = 2.0 * (extent.max() - extent.min()).length() + 2.0 * distance.abs() + 1.0;
     Ok(Some(Moved {
         picked,
         beside,
@@ -1404,6 +1871,7 @@ fn moved_faces<'a>(
         way,
         adds,
         tol,
+        reach,
     }))
 }
 
@@ -1442,11 +1910,13 @@ fn moved_past(
         }
     }
     let Moved {
-        origin, way, adds, ..
+        origin,
+        way,
+        adds,
+        reach,
+        ..
     } = m;
     // the layer: from the old plane the way the faces move
-    let extent = calculate_bounding_box(k, &*b, BoundingBoxOptions::default())?;
-    let reach = 2.0 * (extent.max() - extent.min()).length() + 2.0 * distance.abs() + 1.0;
     let mut layer = create_box(
         k,
         Point3::new(-reach, -reach, 0.0),
@@ -1475,7 +1945,7 @@ fn moved_past(
         own_part(k, b, &m, &layer)?
     };
     if matches!(found, Found::Next) {
-        found = cells_on(k, b, &m, layer, reach)?;
+        found = cells_on(k, b, &m, layer, distance.abs())?;
     }
     let tools = match found {
         Found::Tools(tools) => tools,

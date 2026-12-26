@@ -24548,6 +24548,206 @@ fn a_flat_moved_out_closes_a_side_hole_in_line_with_a_pocket() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// (#33705, review) A top moved out past a side hole that breaks through it closes the hole
+/// however many upright holes and pockets the top has besides: they are cut out of the layer
+/// whole, as their walls stand where they are at every height. A 60 x 30 x 12 plate with a
+/// blind hole (radius 2, 8 deep, its axis 1 below the top) was refused from 7 drilled holes on.
+/// And with two side holes in line, a pocket between them, the room over the holes stands or
+/// not without the pocket's sides. The same goes for a plate whose outline has many corners.
+///
+/// The side holes are then whole cylinders: the plate at its new height less those, the drilled
+/// holes, the pockets and the notches.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_notches() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let mut wrong = Vec::new();
+    for (holes, pockets, notches) in [
+        (7_u8, 0_u8, 0_u8),
+        (20, 0, 0),
+        (0, 2, 0),
+        (3, 6, 0),
+        (0, 0, 10),
+        (0, 6, 5),
+    ] {
+        let mut b = make_box([0.0; 3], [60.0, 30.0, 12.0]).unwrap();
+        for i in 0..holes {
+            let (row, place) = (f64::from(i / 10), f64::from(i % 10));
+            let at = [12.0 + 4.5 * place, 27.0 - 4.5 * row, -1.0];
+            b = cut(b, make_cylinder(at, 1.5, 80.0).unwrap());
+        }
+        for i in 0..pockets {
+            let at = [14.0 + 7.0 * f64::from(i), 13.0, 9.0];
+            b = cut(b, make_box(at, [4.0, 5.0, 80.0]).unwrap());
+        }
+        for i in 0..notches {
+            let at = [5.0 + 5.5 * f64::from(i), 28.0, -1.0];
+            b = cut(b, make_box(at, [2.5, 10.0, 80.0]).unwrap());
+        }
+        let b = cut(b, x_cylinder(-60.0, 7.0, 11.0, 2.0, 68.0));
+        for d in [1.5, 4.0] {
+            let drilled = f64::from(holes) * PI * 2.25 * (12.0 + d);
+            let sunk = f64::from(pockets) * 20.0 * (3.0 + d);
+            let notched = f64::from(notches) * 5.0 * (12.0 + d);
+            let want = 1800.0 * (12.0 + d) - drilled - sunk - notched - PI * 32.0;
+            let got = face_at_z_moved(&b.copy().unwrap(), 12.0, (58.0, 2.0), d);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!(
+                    "{holes} holes, {pockets} pockets, {notches} notches, out {d}: {got:?}, expected {want}"
+                ));
+            }
+        }
+    }
+    let (at, size) = ([8.472, 13.28, 10.49], [3.942, 2.93, 80.0]);
+    let b = make_box([0.0; 3], [33.4, 24.887, 12.36]).unwrap();
+    let b = cut(b, make_box(at, size).unwrap());
+    let b = cut(b, x_cylinder(-60.0, 14.407, 11.431, 2.175, 67.059));
+    let b = cut(b, x_cylinder(28.207, 14.407, 11.629, 1.894, 60.0));
+    let d = 2.544;
+    let bored = PI * (2.175 * 2.175 * 7.059 + 1.894 * 1.894 * 5.193);
+    let want = 33.4 * 24.887 * (12.36 + d) - 3.942 * 2.93 * (1.87 + d) - bored;
+    let got = face_at_z_moved(&b, 12.36, (33.0, 24.5), d);
+    if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+        wrong.push(format!("two side holes: {got:?}, expected {want}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) A plate with a notch in its outline, and a side hole into the corner beside
+/// the notch that is wide enough to take all of the notch's short side at the top. Moved out past
+/// the hole, the top meets that side again: it is moved with it, or refused, and never built
+/// without it (the volume came out 17.7 too small). The same goes for a chamfer narrower than the
+/// hole drilled square into it (the corner was filled over the hole, 0.4 too much).
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that_side() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = |height: f64, turn: f64| {
+        let mut b = make_box([0.0; 3], [60.0, 37.0, height]).unwrap();
+        for x in [15.0, 45.0] {
+            b = cut(b, make_box([x, 35.4, -1.0], [15.0, 9.0, 80.0]).unwrap());
+        }
+        let bore = x_cylinder(-14.0, 0.0, 11.28, 2.016, 19.945);
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+        bore.transform(&swing).unwrap();
+        let place = crate::affine::translation([30.0, 37.0, 0.0]).unwrap();
+        bore.transform(&place).unwrap();
+        cut(b, bore)
+    };
+    // a chamfer 2.5 wide, and a side hole square into it
+    let chamfered = |height: f64, depth: f64| {
+        let turned = |b: Body| {
+            let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], -0.25 * PI).unwrap();
+            b.transform(&swing).unwrap();
+            let place = crate::affine::translation([60.0, 0.0, 0.0]).unwrap();
+            b.transform(&place).unwrap();
+            b
+        };
+        let b = make_box([0.0; 3], [60.0, 37.0, height]).unwrap();
+        let b = cut(
+            b,
+            turned(make_box([-1.768, -10.0, -1.0], [20.0, 20.0, 80.0]).unwrap()),
+        );
+        let start = -1.768 - depth;
+        cut(b, turned(x_cylinder(start, 0.0, 10.2, 2.9, 20.0)))
+    };
+    let mut wrong = Vec::new();
+    for turn in [0.0, -0.222, 0.222] {
+        for d in [0.9, 3.518] {
+            let want = volume(&plate(11.552 + d, turn));
+            match face_at_z_moved(&plate(11.552, turn), 11.552, (30.0, 5.0), d) {
+                Ok(v) if rel(v, want) > 1e-9 => {
+                    wrong.push(format!("turned {turn}, out {d}: {v}, expected {want}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    for depth in [4.0, 9.0] {
+        for d in [0.9, 1.7, 3.5] {
+            let want = volume(&chamfered(11.7 + d, depth));
+            match face_at_z_moved(&chamfered(11.7, depth), 11.7, (30.0, 5.0), d) {
+                Ok(v) if rel(v, want) > 1e-9 => wrong.push(format!(
+                    "chamfered, {depth} deep, out {d}: {v}, expected {want}"
+                )),
+                _ => {}
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// (#33705, review) An L-shaped plate, a side hole through its inner corner and a blind
+/// one that crosses it. At the old plane the first hole has taken all of the second one's
+/// room on one side of the corner, so no cell tells of it there: moved out past the first hole,
+/// the top is refused, or leaves that room empty (a wedge of 0.014 was filled).
+///
+/// The expected volume is that of the same plate drawn at the new height; the wedge is 4e-7 of
+/// it, and the curve the two holes cross in is good to 2e-8.
+#[test]
+fn a_flat_moved_out_past_one_side_hole_leaves_the_room_of_another_it_crosses_empty() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let bore = |z: f64, r: f64, length: f64, turn: f64, at: [f64; 3]| {
+        let b = x_cylinder(-30.0, 0.0, z, r, 30.0 + length);
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+        b.transform(&swing).unwrap();
+        b.transform(&crate::affine::translation(at).unwrap())
+            .unwrap();
+        b
+    };
+    let plate = |height: f64| {
+        let b = make_box([-29.37, -19.552, 0.0], [58.74, 39.104, height]).unwrap();
+        let b = cut(
+            b,
+            make_box([12.6, 5.388, -1.0], [20.0, 20.0, 80.0]).unwrap(),
+        );
+        let b = cut(b, bore(13.959, 1.722, 90.0, 2.926516, [12.6, 5.388, 0.0]));
+        cut(b, bore(13.5, 2.606, 4.443, -2.604782, [12.6, 8.745, 0.0]))
+    };
+    let mut wrong = Vec::new();
+    for d in [2.0, 3.341] {
+        let want = volume(&plate(14.665 + d));
+        let b = plate(14.665);
+        let o = order(&b);
+        // both pieces the first hole leaves of the top
+        let top: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            (0..o.faces.len())
+                .filter(|&i| {
+                    face_bounding_box(&k, &brep, o.faces[i], true)
+                        .unwrap()
+                        .min()
+                        .z
+                        > 14.66
+                })
+                .collect()
+        };
+        if offset_faces_with(&b, &o, &top, d, Contract::Proved).is_ok()
+            && rel(volume(&b), want) > 1e-7
+        {
+            wrong.push(format!("out {d}: {}, expected {want}", volume(&b)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the
 /// ball does not roll round the corner, and the corner is a spline patch with one side
 /// collapsed, at the vertex on the bottom face. In the shell the patch's offset is taken on its
