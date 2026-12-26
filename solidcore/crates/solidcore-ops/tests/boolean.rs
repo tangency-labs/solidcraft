@@ -2120,6 +2120,88 @@ fn drill(x: f64, z: f64, depth: f64) -> Body {
     revolve(&profile, [x, 0.0, z], [0.0, 1.0, 0.0], TAU, true).unwrap()
 }
 
+/// tangency-labs/solidcraft#37598: a tube with a 45° chamfer at both rims of one wall, and a box
+/// with one side a few 1e-6 inside that wall, which cuts the wall's circle in two points 0.015 to
+/// 0.02 mm apart. The box ends inside the tube's length, so along the wall the two touch in one
+/// line that ends inside the box's side.
+///
+/// The bore's wall (radius 5.54): the touching line's end counts as an open intersection loop,
+/// and the box's faces copied into the tube were not checked for the wrong side: they were built
+/// outside it, and the merge refused the result ("keeps faces that bound no material"). The
+/// outer wall (radius 8.95), joined: the line is drawn twice in the box's side, and its
+/// second use went between two faces that leave the line in the same direction, so the box's
+/// inside opened to the outside ("the solid it bounded merged into the outside").
+///
+/// The volumes are of an independent integration of the sections, the tubes' closed forms.
+#[test]
+fn a_box_side_a_hair_inside_a_chamfered_wall_builds() {
+    all_fixes();
+    // a tube from z = -length to 0, both rims of its wall of radius `rim` chamfered
+    let tube = |outer: f64, bore: f64, length: f64, rim: f64, size: f64, seam: f64| -> Body {
+        let tube = boolean(
+            cylinder_with_seam([0.0, 0.0, -length], outer, length, seam),
+            cylinder_with_seam([0.0, 0.0, -length - 5.0], bore, length + 10.0, seam),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let at = |z: f64| common::edge_at(&tube, [-0.6 * rim, 0.8 * rim, z]);
+        let rims = [at(-length), at(0.0)];
+        blend(
+            &tube,
+            Blend::Chamfer,
+            &rims,
+            &[size, size],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        tube
+    };
+    let (outer, bore, length, size) = (13.94_f64, 5.54_f64, 39.2_f64, 0.45_f64);
+    let whole = PI * (outer * outer - bore * bore) * length
+        - 2.0 * PI * (bore * size * size + size * size * size / 3.0);
+    let common = 3_904.602_208_35;
+    let corner = [-16.728, -10.095, -40.5];
+    let sides = [33.456, 4.555_007_995_052_716, 38.8];
+    for (body, corner, sides, op, want) in [
+        (
+            tube(outer, bore, length, bore, size, 35.0),
+            corner,
+            sides,
+            BooleanOp::Intersect,
+            common,
+        ),
+        (
+            tube(outer, bore, length, bore, size, 35.0),
+            corner,
+            sides,
+            BooleanOp::Subtract,
+            whole - common,
+        ),
+        (
+            tube(8.95, 4.42, 39.4, 8.95, 0.7, 90.0),
+            [-10.74, -8.949_996_860_942_552, -39.19],
+            [21.48, 10.981_900_519_503_808, 37.59],
+            BooleanOp::Union,
+            12_059.958_966_01,
+        ),
+    ] {
+        // as the app hands its bodies over, without the primitives' own copies
+        let block = through_record(&make_box(corner, sides).unwrap());
+        let made = boolean(through_record(&body), block, op)
+            .unwrap_or_else(|e| panic!("{op:?} at {corner:?}: {e:?}"))
+            .unwrap();
+        assert!(
+            near(volume(&made), want),
+            "{op:?}: {} {want}",
+            volume(&made)
+        );
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: {}", report.text);
+    }
+}
+
 /// The bore meets the underside of the dome in a full circle. Each hole touches
 /// the circle at one point. Turning the sphere's seam between contacts used to
 /// lose the arc from the preceding contact to the seam (solidcore#3651).
