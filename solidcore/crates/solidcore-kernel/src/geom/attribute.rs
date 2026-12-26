@@ -1259,7 +1259,7 @@ impl AttributeStore {
             .try_reserve(1)
             .map_err(|_| SolidError::InvalidInput {
                 operation: "geom::attribute::AttributeStore::insert",
-                reason: "attribute store cannot grow",
+                reason: crate::error::OUT_OF_MEMORY,
             })?;
         self.slots.push(Some(attribute));
         Ok(AttributeHandle(index))

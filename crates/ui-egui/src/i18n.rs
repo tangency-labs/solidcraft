@@ -683,6 +683,8 @@ impl LocaleNames for Locale {
         for id in [
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
+            "diagnostic.out_of_memory",
+            "diagnostic.mesh_out_of_memory",
             "diagnostic.blend_open_rim",
             "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
@@ -773,6 +775,8 @@ pub fn tr_engine_error(error: &str) -> String {
     if let Some(message) = sheet_recognition_refusal(locale, text)
         .or_else(|| airfoil_binary_hint(locale, text))
         .or_else(|| revolve_axis_hint(locale, text))
+        .or_else(|| translated_detail(locale, text, "diagnostic.out_of_memory"))
+        .or_else(|| translated_detail(locale, text, "diagnostic.mesh_out_of_memory"))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
@@ -1035,6 +1039,25 @@ mod tests {
             let translated = format!("invalid input: {german}{after}");
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
+        }
+    }
+
+    /// The two texts are what the kernel and Convert Mesh say word for word (#39650).
+    #[test]
+    fn running_out_of_memory_is_translated_in_command_and_timeline_errors() {
+        install();
+        let _scope = scope("de");
+        for (id, said) in [
+            ("diagnostic.out_of_memory", "there is not enough memory to finish this: free some memory or simplify the model, then try again"),
+            (
+                "diagnostic.mesh_out_of_memory",
+                "Not enough memory to convert this mesh. Reduce the mesh further, close other designs or, in a browser, use the desktop app.",
+            ),
+        ] {
+            let german = Locale::for_language("de").text(id);
+            assert_ne!(german, said);
+            assert_eq!(super::tr_engine_error(said), german);
+            assert_eq!(Locale::for_language("de").diagnostic(&format!("the operation failed: {said}")), format!("the operation failed: {german}"));
         }
     }
 

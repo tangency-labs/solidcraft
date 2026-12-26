@@ -14,10 +14,12 @@ use super::Solidcore;
 // The construction order kernel-api names is solidcore's.
 const _: () = assert!(solidcraft_kernel_api::mesh_fit::FACE_ORDER_VERSION == mesh_fit::FACE_ORDER_VERSION);
 
-/// solidcore's failure in its own words: a cancellation apart, everything else as it says it.
+/// solidcore's failure in its own words: a cancellation and memory that ran out apart, everything
+/// else as it says it.
 fn failed(error: Error) -> MeshFitError {
     match error {
         Error::Cancelled => MeshFitError::Cancelled(error.to_string().into()),
+        error if error.is_out_of_memory() => MeshFitError::OutOfMemory,
         other => MeshFitError::Failed(other.to_string().into()),
     }
 }
@@ -88,5 +90,24 @@ impl MeshFit for Solidcore {
             first_pinched_edge: r.first_pinched_edge.map(|ends| ends.map(|[x, y, z]| Vec3::new(x, y, z))),
         };
         Ok(MeshRepair { positions, triangles, report })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Convert Mesh that runs out of memory says so and what to do, not the name of the kernel
+    /// routine that asked for it (#39650). Another refusal keeps solidcore's words.
+    #[test]
+    fn a_mesh_that_needs_too_much_memory_says_what_to_do() {
+        let refused = |reason| failed(Error::Refused { operation: "topology::Arena::insert", reason });
+        let error = refused(solidcore_ops::error::OUT_OF_MEMORY);
+        assert_eq!(error, MeshFitError::OutOfMemory);
+        assert_eq!(
+            error.to_string(),
+            "Not enough memory to convert this mesh. Reduce the mesh further, close other designs or, in a browser, use the desktop app."
+        );
+        assert_eq!(refused("arena is full"), MeshFitError::Failed("topology::Arena::insert: arena is full".into()));
     }
 }

@@ -97,7 +97,9 @@ fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BT
     .map_err(|e| match e {
         solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("Delete Face: {message}")),
         other => {
-            let reason = solidcore_ops::session::take_failure_detail().unwrap_or_else(|| other.to_string());
+            // out of memory is said in ops' words: the kernel's name the routine that asked for it
+            let detail = solidcore_ops::session::take_failure_detail().filter(|_| !other.is_out_of_memory());
+            let reason = detail.unwrap_or_else(|| other.to_string());
             KernelError::Failed(format!("Delete Face: {reason}"))
         }
     })?;

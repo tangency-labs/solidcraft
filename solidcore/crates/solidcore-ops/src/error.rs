@@ -7,7 +7,7 @@ use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
 
-pub use solidcore::error::{ErrorClass, FailureCode};
+pub use solidcore::error::{ErrorClass, FailureCode, OUT_OF_MEMORY};
 pub use solidcore::topology::brep::SolidTest;
 pub use solidcore_failure::{Bound, FitMeasure};
 
@@ -982,6 +982,12 @@ impl Error {
             Error::Dome(..) => "Dome",
         }
     }
+    }
+
+    /// Whether the kernel stopped because it could not get memory ([`OUT_OF_MEMORY`]).
+    #[must_use]
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, Error::Refused { reason, .. } if *reason == OUT_OF_MEMORY)
     }
 
     /// What a caller can do about this error: ask another size ([`Remedy::Resize`], with the
@@ -2202,6 +2208,8 @@ impl std::fmt::Display for Error {
             Error::Dome(refusal) => write!(f, "{refusal}"),
             Error::Datum(refusal) => write!(f, "{refusal}"),
             Error::Develop(refusal) => write!(f, "{refusal}"),
+            // no routine's name: the input is not at fault
+            Error::Refused { reason, .. } if self.is_out_of_memory() => f.write_str(reason),
             Error::Refused { operation, reason } => write!(f, "{operation}: {reason}"),
             Error::MeshReductionTriangleUncertain { triangle, vertices } => write!(
                 f,
@@ -2713,6 +2721,13 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::primitive::PrimitiveFailure;
     use solidcore::error::topology::TopologyFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
+    // whichever stage it stopped: memory, not the input
+    if e.is_out_of_memory() {
+        return Error::Refused {
+            operation: e.operation(),
+            reason: OUT_OF_MEMORY,
+        };
+    }
     if let Some(d) = e.datum_failure() {
         use crate::datum::DatumRefusalExt as _;
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
@@ -3289,7 +3304,7 @@ mod datum_tests {
 /// status number, 1025, until the status leaves the error (§7.4).
 #[cfg(test)]
 mod no_answer_tests {
-    use super::{is_no_answer, status, Error};
+    use super::{is_no_answer, status, Error, OUT_OF_MEMORY};
     use solidcore::blend::round_room::RoundRefusal;
     use solidcore::error::blend::{BlendFailure, BlendRefusal, FitKind, FitSize, NoRoomReason};
     use solidcore::error::{
@@ -3490,6 +3505,28 @@ mod no_answer_tests {
         }
         // both sides are reached, so the equality is not a vacuous one
         assert!(answers > 0 && not > 0, "{answers} no-answers, {not} others");
+    }
+
+    /// Memory that ran out reads the same from every stage it can stop, without a routine's
+    /// name or a status number (#39650).
+    #[test]
+    fn out_of_memory_is_said_in_plain_words() {
+        let causes = [
+            SolidError::invalid_input("topology::Arena::insert", OUT_OF_MEMORY),
+            SolidError::topology(OP, TopologyFailure::AllocationFailed),
+            Failure::new(OP, Reason::Nurbs(NurbsFailure::Memory)).into_error(),
+        ];
+        for cause in causes.iter().cloned().chain(chained(&causes)) {
+            let error = status(cause);
+            assert!(error.is_out_of_memory(), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                "there is not enough memory to finish this: free some memory or simplify the model, then try again"
+            );
+        }
+        let full = status(SolidError::invalid_input(OP, "arena is full"));
+        assert!(!full.is_out_of_memory());
+        assert_eq!(full.to_string(), format!("{OP}: arena is full"));
     }
 
     #[test]

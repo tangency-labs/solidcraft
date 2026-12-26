@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.mesh_out_of_memory": "Not enough memory to convert this mesh. Reduce the mesh further, close other designs or, in a browser, use the desktop app.",
+    "diagnostic.out_of_memory": "there is not enough memory to finish this: free some memory or simplify the model, then try again"
+  },
+  "ar": {
+    "diagnostic.mesh_out_of_memory": "لا توجد ذاكرة كافية لتحويل هذه الشبكة. قلّل الشبكة أكثر، أو أغلق التصاميم الأخرى، أو استخدم تطبيق سطح المكتب إذا كنت تعمل في متصفح.",
+    "diagnostic.out_of_memory": "لا توجد ذاكرة كافية لإتمام هذه العملية: حرّر بعض الذاكرة أو بسّط النموذج، ثم حاول مرة أخرى"
+  },
+  "de": {
+    "diagnostic.mesh_out_of_memory": "Der Speicher reicht nicht aus, um dieses Netz umzuwandeln. Reduzieren Sie das Netz weiter, schließen Sie andere Entwürfe oder verwenden Sie statt des Browsers die Desktop-App.",
+    "diagnostic.out_of_memory": "der Speicher reicht dafür nicht aus: Geben Sie Speicher frei oder vereinfachen Sie das Modell und versuchen Sie es erneut"
+  },
+  "he": {
+    "diagnostic.mesh_out_of_memory": "אין מספיק זיכרון להמרת הרשת הזו. צמצמו עוד את הרשת, סגרו עיצובים אחרים, או אם אתם עובדים בדפדפן, השתמשו ביישום שולחן העבודה.",
+    "diagnostic.out_of_memory": "אין מספיק זיכרון להשלמת הפעולה: פנו זיכרון או פשטו את המודל, ונסו שוב"
+  },
+  "ja": {
+    "diagnostic.mesh_out_of_memory": "このメッシュを変換するためのメモリが足りません。メッシュをさらに削減するか、他のデザインを閉じるか、ブラウザーの場合はデスクトップアプリを使用してください。",
+    "diagnostic.out_of_memory": "この処理を完了するためのメモリが足りません。メモリを空けるかモデルを簡単にしてから、もう一度お試しください"
+  },
+  "ko": {
+    "diagnostic.mesh_out_of_memory": "이 메시를 변환하기에 메모리가 부족합니다. 메시를 더 줄이거나 다른 디자인을 닫거나, 브라우저에서는 데스크톱 앱을 사용하세요.",
+    "diagnostic.out_of_memory": "이 작업을 마치기에 메모리가 부족합니다. 메모리를 확보하거나 모델을 단순하게 한 뒤 다시 시도하세요"
+  },
+  "vi": {
+    "diagnostic.mesh_out_of_memory": "Không đủ bộ nhớ để chuyển đổi lưới này. Hãy giảm lưới thêm, đóng các thiết kế khác hoặc, nếu đang dùng trình duyệt, hãy dùng ứng dụng trên máy tính.",
+    "diagnostic.out_of_memory": "không đủ bộ nhớ để hoàn tất thao tác này: hãy giải phóng bộ nhớ hoặc đơn giản hóa mô hình rồi thử lại"
+  },
+  "zh": {
+    "diagnostic.mesh_out_of_memory": "内存不足，无法转换此网格。请进一步减少网格、关闭其他设计；如果在浏览器中使用，请改用桌面应用。",
+    "diagnostic.out_of_memory": "内存不足，无法完成此操作：请释放一些内存或简化模型，然后重试"
+  }
+}

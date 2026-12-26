@@ -77,7 +77,7 @@ use std::sync::Arc;
 use undo::{ArenaLog, OwnerKeys};
 
 use crate::curve::curve::Curve;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError, OUT_OF_MEMORY};
 use crate::geom::attribute::{Attribute, AttributeHandle, AttributeStore, ObjectKey};
 use crate::geom::context::IdentitySlot;
 use crate::geom::extent1d::Extent1d;
@@ -164,6 +164,16 @@ impl<I, T> Default for Arena<I, T> {
     }
 }
 
+/// Room for `more` slots in an arena's `items`: [`OUT_OF_MEMORY`] where it cannot be had.
+fn reserve_slots<T>(items: &mut Vec<Option<T>>, more: usize) -> Result<()> {
+    items
+        .try_reserve(more)
+        .map_err(|_| SolidError::InvalidInput {
+            operation: "topology::Arena::insert",
+            reason: OUT_OF_MEMORY,
+        })
+}
+
 impl<I: ArenaId, T> Arena<I, T> {
     /// Appends an item and returns its id.
     ///
@@ -174,12 +184,7 @@ impl<I: ArenaId, T> Arena<I, T> {
             operation: "topology::Arena::insert",
             reason: "arena is full",
         })?;
-        self.items
-            .try_reserve(1)
-            .map_err(|_| SolidError::InvalidInput {
-                operation: "topology::Arena::insert",
-                reason: "arena cannot grow",
-            })?;
+        reserve_slots(&mut self.items, 1)?;
         self.items.push(Some(item));
         self.live = self.live.saturating_add(1);
         Ok(I::from_index(index))
@@ -2849,6 +2854,17 @@ impl Brep {
 mod tests {
     use super::*;
     use crate::math::Vec3;
+
+    /// An arena that cannot get memory says so, also where the failure is a later stage's cause;
+    /// a refusal of the input is not taken for one (#39650).
+    #[test]
+    fn an_arena_that_cannot_grow_is_out_of_memory() {
+        // more slots than an address space holds: refused without asking the allocator
+        let error = reserve_slots(&mut Vec::<Option<u64>>::new(), usize::MAX).unwrap_err();
+        assert!(error.is_out_of_memory(), "{error}");
+        assert!(SolidError::failed_after("stage", "the stage failed", error).is_out_of_memory());
+        assert!(!SolidError::invalid_input("stage", "arena is full").is_out_of_memory());
+    }
 
     /// The write stamps hold through reads and move on every write: an accessor's
     /// mutable borrow (even one that changes nothing), a setter, a new record, a rollback
