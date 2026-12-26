@@ -3609,10 +3609,30 @@ mod tests {
     /// `on_seam` as `PointClassification::set_src_on_seam`: the new vertex's point and
     /// tolerance.
     fn split_beside(x: f64, gap: f64, on_seam: bool) -> (Point3, f64) {
+        split_beside_at(x, gap, on_seam, None, false).0
+    }
+
+    /// [`split_beside`] of an edge at `edge_tol`, the vertex left on the edge where that covers
+    /// the seam point (`ContactReadings::on_loose_edges`) if `keeps`; and whether one was moved
+    /// off such an edge.
+    fn split_beside_at(
+        x: f64,
+        gap: f64,
+        on_seam: bool,
+        edge_tol: Option<f64>,
+        keeps: bool,
+    ) -> ((Point3, f64), bool) {
         use crate::intersect::point_class::{BrepMerge, PointClassType, PointClassification};
         let mut k = Kernel::default();
         let (mut b, _, e) = chain(true, Vec3::new(2.0 * x, 0.0, 0.0), Vec3::Y);
         b.set_editing_enabled(true); // a closed body's edge is not split
+        if keeps {
+            let readings = k.contact_readings().on_loose_edges();
+            k.set_contact_readings(readings);
+        }
+        if let Some(tol) = edge_tol {
+            b.edge_mut(e[0]).unwrap().tolerance = tol;
+        }
         let mut pc = PointClassification::new(ZONE_TOL_3D);
         pc.set_class_object(PointClassType::Edge, Some(Ent(EntityRef::Edge(e[0]))));
         pc.set_t_param(0.5, false);
@@ -3643,7 +3663,8 @@ mod tests {
         let Some(Ent(EntityRef::Vertex(v))) = pc.object() else {
             panic!("the split made no vertex: {:?}", pc.object());
         };
-        (b.vertex(v).unwrap().point, tolerance(&b, v).unwrap())
+        let made = (b.vertex(v).unwrap().point, tolerance(&b, v).unwrap());
+        (made, k.contact_readings().left_a_loose_edge())
     }
 
     /// solidcraft#38173: a source point on a seam of the other object holds the vertex an edge
@@ -3667,6 +3688,46 @@ mod tests {
         }
         let (beside, _) = split_beside(2000.0, 1.5e-9, false);
         assert_eq!(beside.z.to_bits(), 0.0_f64.to_bits(), "{beside:?}");
+    }
+
+    /// An edge at tolerance 0.04, as one read from a file that lies 0.02 beside its face, split
+    /// 0.0199 beside a seam point of the other object. Its tolerance covers the seam point's
+    /// neighbourhood: the vertex goes to the seam, which is noted, or stays on the edge where that
+    /// is asked for, as it does without the seam.
+    #[test]
+    fn a_split_vertex_beside_a_seam_stays_on_a_loose_edge_where_asked() {
+        let split = |gap, on_seam, keeps| split_beside_at(46.0, gap, on_seam, Some(0.04), keeps);
+        let ((at, _), left) = split(0.0199, true, false);
+        assert_eq!((at, left), (Vec3::new(46.0, 0.0, 0.0199), true));
+        let kept = split(0.0199, true, true);
+        assert_eq!(kept, split(0.0199, false, false));
+        assert_eq!((kept.0 .0, kept.1), (Vec3::new(46.0, 0.0, 0.0), false));
+    }
+
+    /// A split point whose tolerance does not cover the seam point is moved to the seam with
+    /// nothing noted up to a tenth of its tolerance: a spline edge at 1e-5 lies 1e-8 beside its
+    /// sphere. Farther, the move is noted, and where asked the vertex is the one made without the
+    /// seam: between the two points, with a smaller tolerance than on the seam. 1.9e-5 at 1e-5 is a
+    /// screwed groove's wall beside that of a disc a hair narrower; 0.05 at 0.04 a loose edge.
+    #[test]
+    fn a_split_vertex_far_from_a_seam_goes_between_where_asked() {
+        let split =
+            |tol, gap, on_seam, keeps| split_beside_at(46.0, gap, on_seam, Some(tol), keeps);
+        for keeps in [false, true] {
+            let ((at, _), left) = split(1e-5, 1e-8, true, keeps);
+            assert_eq!((at.z, left), (1e-8, false));
+        }
+        for (tol, gap) in [(1e-5, 1.9e-5), (0.04, 0.05)] {
+            let ((at, on_seam), left) = split(tol, gap, true, false);
+            assert_eq!((at.z, left), (gap, true), "{tol}");
+            let between = split(tol, gap, true, true);
+            assert_eq!(between, split(tol, gap, false, false), "{tol}");
+            let ((at, grown), _) = between;
+            assert!(
+                at.z > 0.0 && at.z < gap && grown < on_seam,
+                "{at:?} {grown} {on_seam}"
+            );
+        }
     }
 
     #[test]
