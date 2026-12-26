@@ -119,7 +119,7 @@ pub(crate) fn face_maker(name: &str) -> Option<FeatureId> {
 }
 
 /// The features that made the faces an edge's name says it separates.
-pub(crate) fn edge_makers(name: &str) -> Vec<FeatureId> {
+pub fn edge_makers(name: &str) -> Vec<FeatureId> {
     EdgeName::parse(name).map_or_else(|_| Vec::new(), |edge| edge.faces.iter().filter_map(FaceName::feature).collect())
 }
 

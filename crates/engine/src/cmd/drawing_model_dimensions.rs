@@ -18,12 +18,11 @@ use std::sync::Arc;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::coverage::{is_cap, made_by};
+use solidcraft_doc::drawing::coverage::{edge_makers, is_cap, made_by};
 use solidcraft_doc::drawing::dimension::{
     AngleArm, CornerPick, Dimension, DimensionKind, EdgePick, Extreme, ModelDimension, ModelEdge, ModelFace, Silhouette, Status, along_view,
 };
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
-use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_doc::model_ref::ModelPoint;
 use solidcraft_doc::{Feature, FeatureKind, ModelState, SolvedSketch, ids, naming};
 use solidcraft_geom::prelude::*;
@@ -31,6 +30,7 @@ use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, TwoCircles};
 
 use super::CommandSpec;
 use super::drawing_dimension::{NewDimension, Refused, placed};
+use crate::drawing_view::{DrawnView, drawn_view, left_out};
 use crate::params::bad;
 use crate::schema::drawing_model_dimensions::{Added, FromModelParams, FromModelResult, ModelSource, SkipReason, Skipped, SourceKind};
 use crate::schema::{TypedContract, output_schema_for};
@@ -126,7 +126,7 @@ fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(why) = crate::drawing_view::no_model_edges(on) {
         return Err(bad(FROM_MODEL, why));
     }
-    let resolved = record.resolve_view(view).map_err(|e| bad(FROM_MODEL, e.to_string()))?;
+    let resolved = drawn_view(s, &record, view).map_err(|e| bad(FROM_MODEL, e.to_string()))?;
     let candidates = candidates(s, &request, &resolved)?;
     let mut staged = Drawing::clone(&record);
     let (mut added, mut skipped, mut made) = (Vec::new(), Vec::new(), Vec::new());
@@ -220,7 +220,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
 
 /// The model dimensions `request` asks for, in timeline order, then each sketch's own order, each
 /// with how it becomes a drawing dimension on `view`, or why it doesn't.
-fn candidates(s: &Session, request: &FromModelParams, view: &ResolvedView) -> Result<Vec<Candidate>> {
+fn candidates(s: &Session, request: &FromModelParams, view: &DrawnView) -> Result<Vec<Candidate>> {
     // By the one rule every name lookup follows (#11258, #28953): the design's own feature of the
     // name, since only those come in; a name several features share there is refused with their ids.
     let find = |named: &Option<String>, keep: fn(&Feature) -> bool| -> Result<Option<&Feature>> {
@@ -321,7 +321,7 @@ fn sketch_measure(
     state: &ModelState,
     ss: &SolvedSketch,
     c: &Constraint,
-    view: &ResolvedView,
+    view: &DrawnView,
 ) -> std::result::Result<Measure, (SkipReason, String)> {
     let basis = &view.basis;
     let not_supported = || (SkipReason::NotSupported, "not supported yet: this kind of sketch dimension".to_string());
@@ -480,20 +480,37 @@ fn sketch_measure(
             let axis = solidcraft_kernel::affine::directed_unit(run.into()).ok_or_else(|| lost("the slot's round ends share one centre".into()))?;
             let direction = along(Vec3::from(axis), basis);
             let way = along_view(basis, direction);
+            // Only an edge of the slot itself is one of its ends: another body can have a round end
+            // of the same size in line with it, which a change to this sketch leaves as it is.
+            let of_this_sketch = |end: &ModelPoint| {
+                let ModelPoint::Body(end) = end else { return false };
+                let uses = |id: u64| doc.feature(id).is_some_and(|f| f.kind.input_sketches().contains(&ss.feature));
+                end.edges.iter().any(|name| edge_makers(name).iter().any(|by| uses(by.0)))
+            };
             // A round end's outermost points along the slot, on each of its edges in turn: the one
-            // at the sketch's plane, then those a feature made off it. The reading tells the outer
-            // side from the inner one.
+            // at the sketch's plane, then those a feature made off it, the ones the view draws
+            // first. The reading tells the outer side from the inner one.
             let round_end = |curve: usize| -> std::result::Result<Vec<ModelPoint>, (SkipReason, String)> {
                 let radius = sketch.radius(curve);
                 let at_plane = EdgePick::Point(world(on_round(curve)?));
-                let picks = std::iter::once(at_plane).chain(lifted(centre(curve)?, radius).into_iter().map(|(pick, _)| pick));
+                let mut off_plane = lifted(centre(curve)?, radius);
+                off_plane.sort_by_key(|(_, edge)| left_out(view, &edge.path, &edge.body).is_some());
+                let picks = std::iter::once(at_plane).chain(off_plane.into_iter().map(|(pick, _)| pick));
                 let mut found = Vec::new();
                 let mut first = None;
                 for pick in picks {
                     let mut sides = Vec::new();
                     for side in [Extreme::Low, Extreme::High] {
-                        match doc.corner_reference_along(model, &CornerPick::Extreme { edge: pick.clone(), side }, &[], Some(view), |_| true, way) {
-                            Ok(end) => sides.push(end),
+                        match doc.corner_reference_along(
+                            model,
+                            &CornerPick::Extreme { edge: pick.clone(), side },
+                            &[],
+                            Some(&view.view),
+                            |_| true,
+                            way,
+                        ) {
+                            Ok(end) if of_this_sketch(&end) => sides.push(end),
+                            Ok(_) => {}
                             Err(why) => first = first.or(Some(why.to_string())),
                         }
                     }

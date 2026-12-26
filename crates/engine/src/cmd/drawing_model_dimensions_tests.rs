@@ -740,3 +740,64 @@ fn a_slanted_slot_built_off_its_sketchs_plane_brings_in_its_overall_length() {
     let read = added(&mut s, &reply);
     assert!(read.len() == 1 && read[0].0 == overall && near(read[0].1, 50.0), "{read:?} {reply}");
 }
+
+/// A slot's overall length is read on the slot's own edges only: a body made from another sketch, with
+/// round ends of the same size in line with the slot's, gives none, so the dimension is skipped, and
+/// comes in once the slot itself is built.
+#[test]
+fn a_slot_does_not_take_its_overall_length_from_another_sketchs_body() {
+    let mut s = Session::default();
+    let [overall, across] = dimensioned_slot(&mut s, "Slot", 0.0, 50.0, 10.0);
+    dimensioned_slot(&mut s, "Other", 30.0, 50.0, 10.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Other", "distance": 5, "body_name": "Other"}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    assert_eq!((reply["added"].clone(), skipped_for(&reply, "not_found")), (json!([]), vec![overall.clone(), across.clone()]), "{reply}");
+
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 5, "body_name": "Slot"}));
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    let read = added(&mut s, &reply);
+    assert!(read.len() == 2 && read[0].0 == overall && near(read[0].1, 50.0) && read[1].0 == across && near(read[1].1, 10.0), "{read:?} {reply}");
+    let kind = run(&mut s, "drawing.dimension.inspect", json!({"dimension": reply["added"][0]["dimension"]}))["record"]["kind"].clone();
+    assert_eq!([&kind["linear"]["a"]["body"], &kind["linear"]["b"]["body"]], [&json!("Slot"), &json!("Slot")], "{kind}");
+}
+
+/// The edges of a body the view leaves out don't stand in the way of the slot it draws: a slot built
+/// twice, 5 tall and from 0 to 20 with its foot in a plate 10 thick, so its drawn edges are at 10 and
+/// 20 and the left-out body's, at 0 and 5, are nearer the sketch. With both left out it is not drawn.
+#[test]
+fn a_slots_overall_length_comes_in_beside_a_body_the_view_leaves_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    let [overall, _] = dimensioned_slot(&mut s, "Slot", 0.0, 50.0, 10.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 5, "operation": "new", "body_name": "Low"}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let hide = |s: &mut Session, bodies: &[&str]| {
+        let bodies: Vec<Value> = bodies.iter().map(|body| json!({"path": [], "body": body})).collect();
+        run(s, "drawing.view.edit", json!({"view": top, "set": {"hide_bodies": bodies}}));
+    };
+    hide(&mut s, &["Low", "Plate"]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    assert!(skipped_for(&reply, "not_drawn").contains(&overall), "{reply}");
+    hide(&mut s, &["Low"]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    let read = added(&mut s, &reply);
+    assert!(read.iter().any(|(name, value)| *name == overall && near(*value, 50.0)), "{read:?} {reply}");
+}
+
+/// A section view takes no outermost point of a round end, so a slot's overall length is skipped there
+/// with that reason, though the section sees the sketch face on.
+#[test]
+fn a_section_view_skips_a_slots_overall_length() {
+    let mut s = Session::default();
+    let [overall, _] = dimensioned_slot(&mut s, "Slot", 0.0, 50.0, 10.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "body_name": "Slot"}));
+    let front = view(&mut s, json!("front"), [100.0, 100.0]);
+    let line = json!({"kind": "full", "points": [[-40, 10], [40, 10]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": front, "line": line, "place": {"at": [100, 180]}}))["view"].clone();
+    let reply = brought(&mut s, &section, json!({"sketch": "Slot"}));
+    assert_eq!(skipped_for(&reply, "not_supported"), [overall], "{reply}");
+    let why = reply["skipped"].as_array().unwrap().iter().find(|k| k["reason"] == "not_supported").unwrap()["why"].as_str().unwrap().to_string();
+    assert!(why.contains("section view"), "{why}");
+}
