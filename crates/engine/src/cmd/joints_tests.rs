@@ -9541,3 +9541,110 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
     }
     assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
+
+/// The reaches of a drag lay the joint graph out once: each reach takes up the layout the reach
+/// before it carried on (every solve and reach on it is checked against one laid out afresh, as in
+/// every test). Anything else run in between drops it, as do a command that fails and a change made
+/// to the document directly: the reach after lays the graph out again and carries that on.
+#[test]
+fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
+    let (mut s, p0, _) = four_bar();
+    // Three places of the crank's pin, 20 from its pivot, in turn: each reach moves the linkage, also
+    // the one after an undo.
+    let places = [[-12.0, 16.0], [-16.0, 12.0], [-20.0, 0.0]];
+    let reach = |s: &mut Session, k: usize| {
+        super::solve_counts::take_shared();
+        let [x, y] = places[k % places.len()];
+        run(s, "joint.reach", json!({"occurrence": "Coupler", "at": [p0.x, p0.y, p0.z], "point": [x, y, p0.z]}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, 0).0 >= 1, "the first reach lays the graph out");
+    for k in 1..5 {
+        let (laid, served) = reach(&mut s, k);
+        assert_eq!((laid, served > 0), (0, true), "reach {k}: served the layout carried on");
+    }
+    type Between = fn(&mut Session);
+    let between: [(&str, Between); 9] = [
+        ("a command that reads", |s| {
+            run(s, "joint.list", json!({}));
+        }),
+        ("undo", |s| {
+            run(s, "edit.undo", json!({}));
+        }),
+        ("undo and redo", |s| {
+            run(s, "edit.undo", json!({}));
+            run(s, "edit.redo", json!({}));
+        }),
+        ("a joint suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": true}));
+        }),
+        ("a joint no longer suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": false}));
+        }),
+        ("an occurrence grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": true}));
+        }),
+        ("an occurrence no longer grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": false}));
+        }),
+        ("a command that fails", |s| {
+            assert!(s.execute("joint.reach", &json!({"occurrence": "Coupler", "point": "nowhere"})).is_err());
+        }),
+        ("a change made to the document", |s| {
+            s.doc_mut();
+        }),
+    ];
+    for (k, (what, between)) in between.into_iter().enumerate() {
+        between(&mut s);
+        let k = 5 + 2 * k;
+        assert!(reach(&mut s, k).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, k + 1);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}
+
+/// A layout carried on from a reach is not taken up once the document is written through the
+/// session's own field, which goes through none of its commands: an arm on a hinge at the middle of
+/// a base's top face, whose body is then moved by its offset, in place or in a new document. The
+/// reach after lays the graph out on the document as it is, and the one after that is served.
+#[test]
+fn a_reach_lays_out_again_after_a_write_to_the_document_itself() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    part(&mut s, "Arm", [0.0, 0.0, 2.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let (a, b) = (json!({"occurrence": "Base", "face": [1, 1, 2]}), json!({"occurrence": "Arm", "face": [1, 1, 2]}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": a, "b": b, "flip": true, "name": "Hinge"}));
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("the base's body");
+    let reach = |s: &mut Session, to: [f64; 3]| {
+        super::solve_counts::take_shared();
+        run(s, "joint.reach", json!({"occurrence": "Arm", "at": [2, 1, 3], "point": to}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, [1.0, 2.0, 3.0]).0 >= 1, "the first reach lays the graph out");
+    let (laid, served) = reach(&mut s, [0.0, 1.0, 3.0]);
+    assert_eq!((laid, served > 0), (0, true), "served the layout carried on");
+    type Write = fn(&mut Session, &str, solidcraft_doc::Mat);
+    let writes: [(&str, Write); 2] = [
+        ("in place", |s, body, offset| {
+            std::sync::Arc::make_mut(&mut s.doc).body_offsets.insert(body.into(), offset);
+        }),
+        ("a new document", |s, body, offset| {
+            let mut doc = (*s.doc).clone();
+            doc.body_offsets.insert(body.into(), offset);
+            s.doc = std::sync::Arc::new(doc);
+        }),
+    ];
+    for (k, (what, write)) in writes.into_iter().enumerate() {
+        let x = 4.0 * (k + 1) as f64;
+        let revision = s.doc_revision();
+        write(&mut s, &body, solidcraft_doc::rigid(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert_eq!(s.doc_revision(), revision, "{what}: the session is not told");
+        assert!(reach(&mut s, [x + 1.0, 2.0, 3.0]).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, [x, 1.0, 3.0]);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}

@@ -535,6 +535,48 @@ fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::So
     resolve_with_analysis(s, &BTreeMap::new(), analysis, false)
 }
 
+/// [`resolve_uncaptured`] solved on the joint graph `layout` laid out for this step, where it
+/// serves the design ([`joints::SharedLayout`]).
+fn resolve_uncaptured_on(s: &mut Session, analysis: joints::Analysis, layout: &mut joints::SharedLayout) -> joints::Solution {
+    reexpress(s);
+    recouple(s);
+    let sol = solution_on(&s.doc, &s.model.state(), &BTreeMap::new(), analysis, layout);
+    apply_solution(s, &sol, false);
+    sol
+}
+
+/// The solve of `doc` with the model `st` on the joint graph `layout` laid out for this step
+/// ([`joints::solve_holding_on`]). Every test checks it is the solve of the design laid out
+/// afresh, to the last bit.
+fn solution_on(
+    doc: &Document,
+    st: &ModelState,
+    held: &joints::Held,
+    analysis: joints::Analysis,
+    layout: &mut joints::SharedLayout,
+) -> joints::Solution {
+    #[cfg(test)]
+    solve_counts::record(analysis);
+    let sol = joints::solve_holding_on(doc, st, held, analysis, layout);
+    #[cfg(test)]
+    same_solve(&sol, &joints::solve_holding_with_analysis(doc, st, held, analysis));
+    sol
+}
+
+/// Every field of two solves the same, to the last bit.
+#[cfg(test)]
+fn same_solve(sol: &joints::Solution, own: &joints::Solution) {
+    let bits = |m: &BTreeMap<u64, solidcraft_doc::Mat>| {
+        m.iter().map(|(k, m)| (*k, m.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>())).collect::<Vec<_>>()
+    };
+    let value_bits = |m: &BTreeMap<u64, Vec<f64>>| m.iter().map(|(k, q)| (*k, q.iter().map(|v| v.to_bits()).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(bits(&sol.world), bits(&own.world), "placements");
+    assert_eq!(value_bits(&sol.values), value_bits(&own.values), "values");
+    assert_eq!((&sol.conflicts, &sol.errors, &sol.fixed, &sol.ungrounded), (&own.conflicts, &own.errors, &own.fixed, &own.ungrounded));
+    assert_eq!((&sol.dof, &sol.pair_dof, sol.loop_work_ran_out), (&own.dof, &own.pair_dof, own.loop_work_ran_out));
+    assert_eq!(format!("{:?}", (&sol.placed, &sol.conflict_details)), format!("{:?}", (&own.placed, &own.conflict_details)));
+}
+
 fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
     #[cfg(test)]
     solve_counts::record(analysis);
@@ -3789,9 +3831,15 @@ pub const FRAME_BUDGET: &str = super::motion::FRAME;
 /// contact, if it did, and where a contact check ran out of its budget, if one did (the drive then
 /// stops at the last position checked clear, as `joint.drive` with `stop_at_budget` does). `frame`:
 /// what is left of the reach's `frame_checks`.
-fn drive_rest(s: &mut Session, x: &joints::Reached, cmd: &str, frame: &FrameChecks) -> Result<(Option<ContactStop>, Option<BudgetStop>)> {
+fn drive_rest(
+    s: &mut Session,
+    x: &joints::Reached,
+    cmd: &str,
+    frame: &FrameChecks,
+    layout: &mut joints::SharedLayout,
+) -> Result<(Option<ContactStop>, Option<BudgetStop>)> {
     let want: Vec<(u64, Vec<f64>)> = x.values.iter().map(|(id, q)| (*id, q.clone())).collect();
-    let (out, _) = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), frame)?;
+    let (out, _) = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), frame, layout)?;
     Ok((stop_in(&out, "stopped_by_contact", cmd)?, stop_in(&out, "stopped_by_budget", cmd)?))
 }
 
@@ -3888,8 +3936,15 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let st = s.model.state();
+    // The joint graph laid out once for the whole step: the reach, its contact drive, the step past
+    // a contact and the solve that ends it place one design, whose joint values and placements
+    // alone change in between ([`joints::SharedLayout`] says what a layout reads and checks). The
+    // one the reach before this left is taken up where nothing but that reach ran since and the
+    // document is the very one it left (every use still checks that it serves the design).
+    let carried = s.carried_layout.take().filter(|(doc, _)| std::ptr::eq(doc.as_ptr(), std::sync::Arc::as_ptr(&s.doc))).map(|(_, c)| c);
+    let mut layout = joints::SharedLayout::carried(&st, carried);
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
-    let r = joints::reach(&s.doc, &st, &asked);
+    let r = reach_on(&s.doc, &st, &asked, &mut layout);
     let mut stopped_by_contact = None;
     // Where a contact check ran out of its budget: the step stops at the last position checked clear.
     let mut stopped_by_budget = None;
@@ -3900,7 +3955,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             // them, stopping where two parts of a set would pass into each other (#14682). No
             // value is held on the way: the loops close from each step, so a loop the values
             // close at both ends doesn't stop the drag in between.
-            (stopped_by_contact, stopped_by_budget) = drive_rest(s, x, cmd, &frame)?;
+            (stopped_by_contact, stopped_by_budget) = drive_rest(s, x, cmd, &frame, &mut layout)?;
             x.clone()
         }
         Ok(x) => {
@@ -3919,7 +3974,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
     let mut placed = None;
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
-        let (went, ran, solved) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame);
+        let (went, ran, solved) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame, &mut layout);
         seeded.extend(went);
         stopped_by_budget = ran.or(stopped_by_budget);
         placed = solved;
@@ -3929,8 +3984,12 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     // solve of the same design.
     let sol = match placed.filter(|_| response_analysis(p) == joints::Analysis::Placement) {
         Some(sol) => sol,
-        None => resolve_uncaptured(s, response_analysis(p)),
+        None => resolve_uncaptured_on(s, response_analysis(p), &mut layout),
     };
+    #[cfg(test)]
+    solve_counts::shared_layout(layout.counts());
+    // Carried on to the next reach, which takes it up only if the document is as this one leaves it.
+    s.carried_layout = layout.carry().map(|c| (std::sync::Arc::downgrade(&s.doc), c));
     // That solve placed every occurrence for this model: the refresh after the command keeps it.
     s.joints_placed();
     let mut pending = std::mem::take(&mut s.pending_joint_bases);
@@ -4024,6 +4083,7 @@ fn reach_on_past_a_contact(
     reached: &joints::Reached,
     frame: bool,
     checks: &FrameChecks,
+    layout: &mut joints::SharedLayout,
 ) -> (Vec<u64>, Option<BudgetStop>, Option<joints::Solution>) {
     let miss = |s: &Session| {
         let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
@@ -4035,7 +4095,18 @@ fn reach_on_past_a_contact(
     let stands = |doc: &Document| -> Vec<solidcraft_doc::Mat> {
         doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
     };
-    let reach = |s: &Session, joints: BTreeSet<u64>, frame: bool| {
+    // Every reach below is of the one design: nothing writes it until the joints that go on are
+    // driven. A reach asked again (the joint found free alone, asked at a frame's effort) is the
+    // one found before, and is not worked out again.
+    let mut known: Vec<(BTreeSet<u64>, bool, BTreeMap<u64, Vec<f64>>)> = Vec::new();
+    let mut reach = |s: &Session, joints: BTreeSet<u64>, frame: bool, layout: &mut joints::SharedLayout| {
+        let again = known.iter().find(|(asked, effort, _)| *asked == joints && *effort == frame).map(|(_, _, values)| values.clone());
+        // (Every test works it out again: the same reach, to the last bit.)
+        #[cfg(not(test))]
+        if let Some(values) = again {
+            return values;
+        }
+        let asked_for = (joints.clone(), frame);
         let r = joints::Reach {
             occurrence: asked.occurrence,
             point: asked.point,
@@ -4046,14 +4117,23 @@ fn reach_on_past_a_contact(
             scope: asked.scope,
         };
         let found = if frame {
-            joints::reach_frame(&s.doc, &s.model.state(), &r, &mut joints::FrameCarry::default())
+            reach_frame_on(&s.doc, &s.model.state(), &r, &mut joints::FrameCarry::default(), layout)
         } else {
-            joints::reach(&s.doc, &s.model.state(), &r)
+            reach_on(&s.doc, &s.model.state(), &r, layout)
         };
-        found.map(|found| found.values).unwrap_or_default()
+        let values = found.map(|found| found.values).unwrap_or_default();
+        #[cfg(test)]
+        if let Some(again) = again {
+            let bits =
+                |v: &BTreeMap<u64, Vec<f64>>| v.iter().map(|(j, q)| (*j, q.iter().map(|x| x.to_bits()).collect::<Vec<_>>())).collect::<Vec<_>>();
+            assert_eq!(bits(&again), bits(&values), "a reach asked again past a contact is the one found before");
+            return again;
+        }
+        known.push((asked_for.0, asked_for.1, values.clone()));
+        values
     };
     let (revision, design) = (s.doc_revision(), std::sync::Arc::as_ptr(&s.doc));
-    let placed = resolve_uncaptured(s, joints::Analysis::Placement);
+    let placed = resolve_uncaptured_on(s, joints::Analysis::Placement, layout);
     // Where nothing has written to the design since, neither that solve nor what follows, the
     // design is the one it solved: solved again, it gives that solve and writes nothing.
     let unchanged = move |s: &Session| (s.doc_revision() == revision && std::ptr::eq(std::sync::Arc::as_ptr(&s.doc), design)).then_some(placed);
@@ -4064,9 +4144,14 @@ fn reach_on_past_a_contact(
         if tried.contains(&joint) {
             continue;
         }
-        let alone = reach(s, BTreeSet::from([joint]), true);
+        let alone = reach(s, BTreeSet::from([joint]), true, layout);
         tried.extend(alone.keys().copied());
-        let after = stands(&placed_with_values(s, &alone));
+        // One whose reach alone moves nothing goes on with none of the others, wherever the parts
+        // stand: they are not placed again for it.
+        if alone.is_empty() {
+            continue;
+        }
+        let after = stands(&placed_with_values(s, &alone, layout));
         let still = before.len() == after.len()
             && before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
         if still && !alone.is_empty() {
@@ -4076,13 +4161,13 @@ fn reach_on_past_a_contact(
     if free.is_empty() {
         return (Vec::new(), None, unchanged(s));
     }
-    let want: Vec<(u64, Vec<f64>)> = reach(s, free, frame).into_iter().collect();
+    let want: Vec<(u64, Vec<f64>)> = reach(s, free, frame, layout).into_iter().collect();
     if want.is_empty() {
         return (Vec::new(), None, unchanged(s));
     }
     let (from, was) = (miss(s), s.doc.clone());
-    let driven = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), checks);
-    resolve_uncaptured(s, joints::Analysis::Placement);
+    let driven = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), checks, layout);
+    resolve_uncaptured_on(s, joints::Analysis::Placement, layout);
     let ran = driven.as_ref().ok().and_then(|(out, _)| stop_in::<BudgetStop>(out, "stopped_by_budget", "joint.reach").ok().flatten());
     if driven.is_err() || miss(s) > from + joints::REACH_TOL {
         // Back to the whole design as it was, which the drive before found clear.
@@ -4098,8 +4183,9 @@ fn reach_on_past_a_contact(
 /// session copied its design once to store the values and again to write the solve's placements,
 /// and only its design was read after: the expressions, couplings, solve and writes here are the
 /// same steps on the same design and model, and what the session's own do besides (its revision,
-/// the parts moved, shown views) moves no part.
-fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document {
+/// the parts moved, shown views) moves no part. Solved on the joint graph `layout` laid out for the
+/// step, where it serves the copy: its values are all it changes.
+fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>, layout: &mut joints::SharedLayout) -> Document {
     let st = s.model.state();
     let mut doc = (*s.doc).clone();
     #[cfg(test)]
@@ -4110,14 +4196,54 @@ fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document
         }
     }
     reexpress_and_recouple(&mut doc, &st);
-    #[cfg(test)]
-    solve_counts::record(joints::Analysis::Placement);
-    let sol = joints::solve_holding_with_analysis(&doc, &st, &joints::Held::new(), joints::Analysis::Placement);
+    let sol = solution_on(&doc, &st, &joints::Held::new(), joints::Analysis::Placement, layout);
     // As `apply_solution`, which writes nothing for a solve that places nothing.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
         doc.apply_joint_solution(&sol);
     }
     doc
+}
+
+/// [`joints::reach_on`]: every test checks it is the reach on the design laid out afresh.
+fn reach_on(doc: &Document, st: &ModelState, r: &joints::Reach, layout: &mut joints::SharedLayout) -> std::result::Result<joints::Reached, String> {
+    let found = joints::reach_on(doc, st, r, layout);
+    #[cfg(test)]
+    same_reach(&found, &joints::reach(doc, st, r));
+    found
+}
+
+/// [`joints::reach_frame_on`], checked in every test as [`reach_on`] is.
+fn reach_frame_on(
+    doc: &Document,
+    st: &ModelState,
+    r: &joints::Reach,
+    carry: &mut joints::FrameCarry,
+    layout: &mut joints::SharedLayout,
+) -> std::result::Result<joints::Reached, String> {
+    #[cfg(test)]
+    let (mut own_carry, before) = (*carry, *carry);
+    let found = joints::reach_frame_on(doc, st, r, carry, layout);
+    #[cfg(test)]
+    {
+        let own = joints::reach_frame(doc, st, r, &mut own_carry);
+        same_reach(&found, &own);
+        assert!(*carry == own_carry, "the damping carried on from {before:?}");
+    }
+    found
+}
+
+/// Two reaches' answers the same, to the last bit.
+#[cfg(test)]
+fn same_reach(a: &std::result::Result<joints::Reached, String>, b: &std::result::Result<joints::Reached, String>) {
+    let bits = |r: &std::result::Result<joints::Reached, String>| {
+        r.as_ref()
+            .map(|x| {
+                let values: Vec<(u64, Vec<u64>)> = x.values.iter().map(|(id, q)| (*id, q.iter().map(|v| v.to_bits()).collect())).collect();
+                (values, x.limits.clone(), x.stopped_by_loop, x.work)
+            })
+            .map_err(Clone::clone)
+    };
+    assert_eq!(bits(a), bits(b), "a reach on a shared layout is the reach on its own");
 }
 
 /// One of `joint.reach`'s `from`: a joint and the values it starts from (joint.list's units),
@@ -5907,5 +6033,22 @@ pub(super) mod solve_counts {
     /// The layouts made and the positions solved on them since the last call.
     pub fn take_laid() -> (usize, usize) {
         LAID.with(|c| c.replace((0, 0)))
+    }
+
+    thread_local! {
+        static SHARED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A reach laid its joint graph out `laid` times and served the one kept `served` times
+    /// ([`joints::SharedLayout::counts`]).
+    ///
+    /// [`joints::SharedLayout::counts`]: solidcraft_doc::joints::SharedLayout::counts
+    pub fn shared_layout((laid, served): (usize, usize)) {
+        SHARED.with(|c| c.set((c.get().0 + laid, c.get().1 + served)));
+    }
+
+    /// What the reaches since the last call laid out and served.
+    pub fn take_shared() -> (usize, usize) {
+        SHARED.with(|c| c.replace((0, 0)))
     }
 }

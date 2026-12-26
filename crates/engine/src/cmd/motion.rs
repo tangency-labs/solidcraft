@@ -678,7 +678,7 @@ fn keeps_value(doc: &solidcraft_doc::Document, id: u64) -> bool {
 /// `given` values (joint, index) are driven; in a closed loop the others follow. Returns the
 /// answer and the last solve.
 pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], given: &BTreeSet<(u64, usize)>) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::Sample, &FrameChecks::default())
+    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::Sample, &FrameChecks::default(), None)
 }
 
 enum Drive {
@@ -704,14 +704,17 @@ pub(crate) const FRAME: &str = "frame";
 
 /// [`drive_with_contact`] stopping at the last placement checked clear where a contact check runs out
 /// of samples or work, or `frame` of its checks, as `joint.drive` with `stop_at_budget` does: a
-/// reach's step goes as far as the checks allow, and the next goes on from there.
+/// reach's step goes as far as the checks allow, and the next goes on from there. `layout`: the
+/// joint graph laid out for the reach's step ([`joints::SharedLayout`]), which the drive's positions
+/// are solved on where it serves the design.
 pub(crate) fn drive_with_contact_to_budget(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
     given: &BTreeSet<(u64, usize)>,
     frame: &FrameChecks,
+    layout: &mut joints::SharedLayout,
 ) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::SampleToBudget, frame)
+    drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::SampleToBudget, frame, Some(layout))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -729,7 +732,8 @@ pub fn drives_solved() -> usize {
 /// where a contact check runs out of samples or work, rather than failing (#5963):
 /// `stopped_by_budget` {budget, fraction}. `kept`: the values a closed loop leaves where they are,
 /// though nothing drives them (`joint.drive`'s `keep`). `frame`: the positions it may still check,
-/// as [`drive_with_contact_to_budget`] takes them.
+/// as [`drive_with_contact_to_budget`] takes them; `layout`, the joint graph laid out for the step
+/// it is part of, as that takes it.
 fn drive_with_contact_within(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
@@ -737,6 +741,7 @@ fn drive_with_contact_within(
     kept: &joints::Held,
     drive: Drive,
     frame: &FrameChecks,
+    layout: Option<&mut joints::SharedLayout>,
 ) -> Result<(Value, joints::Solution)> {
     #[cfg(any(test, feature = "test-support"))]
     DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
@@ -787,7 +792,7 @@ fn drive_with_contact_within(
         });
     let (state, held_contents) = (s.model.state(), baseline.rigid_group_joints());
     let prepared = std::cell::RefCell::new(if s.doc.assembly.contact_enabled {
-        joints::Prepared::new(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents)
+        joints::Prepared::new_on(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents, layout)
     } else {
         None
     });
@@ -1231,7 +1236,7 @@ pub fn drive_joint(
     stop_at_budget: bool,
 ) -> Result<(Value, joints::Solution)> {
     let given = (0..given.min(q.len())).map(|i| (id, i)).collect();
-    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default())
+    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default(), None)
 }
 
 /// Drive exactly one coordinate, letting the other values follow loops (all but the `kept` ones)
@@ -1245,7 +1250,7 @@ pub fn drive_joint_index(
     stop_at_budget: bool,
 ) -> Result<(Value, joints::Solution)> {
     let given = [(id, index)].into_iter().collect();
-    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default())
+    drive_with_contact_within(s, &[(id, q)], &given, kept, Drive::Apply { stop_at_budget }, &FrameChecks::default(), None)
 }
 
 /// A command's reply as JSON: the contact and motion study commands build their replies from the
@@ -1903,7 +1908,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         let want = values_at(s, &m, clamped, cmd)?;
         let given = keyed(&m);
         let (out, sol) =
-            drive_with_contact_within(s, &want, &given, &joints::Held::new(), Drive::Apply { stop_at_budget: false }, &FrameChecks::default())?;
+            drive_with_contact_within(s, &want, &given, &joints::Held::new(), Drive::Apply { stop_at_budget: false }, &FrameChecks::default(), None)?;
         Ok((m, out, sol))
     })();
     let (m, out, sol) = match run_play {
@@ -1973,8 +1978,15 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     let m = resolve_study(&sc, raw, cmd)?;
     let want = values_at(&sc, &m, step, cmd)?;
     let given = keyed(&m);
-    let (out, sol) =
-        drive_with_contact_within(&mut sc, &want, &given, &joints::Held::new(), Drive::Apply { stop_at_budget: false }, &FrameChecks::default())?;
+    let (out, sol) = drive_with_contact_within(
+        &mut sc,
+        &want,
+        &given,
+        &joints::Held::new(),
+        Drive::Apply { stop_at_budget: false },
+        &FrameChecks::default(),
+        None,
+    )?;
     // Where each occurrence is shown: its move not captured, else the design's placement. A part an
     // exploded view shows apart keeps the view's shift when the joints move it (the solve carries
     // it in the copy's moves), so the frame shows it where an applied step would.
