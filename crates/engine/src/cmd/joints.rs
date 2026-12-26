@@ -21,18 +21,19 @@ use super::motion::FrameChecks;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
-    CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, ExpressionStop, FloatingChain,
+    CreateJointParams, CreateSymmetricParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, ExpressionStop, FloatingChain,
     FollowedValue, GearParams, HeldValue, InspectJointParams, InspectJointResult, JointAddedResult, JointDeleted, JointFrame, JointLimitsParams,
     JointProblem, LimitSide, LimitStop, LinkInfo, ListJointsParams, ListJointsResult, ListedJoint, ListedOrigin, ListedRigidGroup, LoopStop,
     MakeJointOriginParams, MakeJointOriginResult, MotionLinkParams, MotionLinkResult, NamedValue, OccurrenceDof, Omitted, RackPinionParams,
     ReachLoopStop, ReachParams, ReachResult, ReachedJoint, RigidGroupParams, RigidGroupResult, ScrewParams, SolveJointsParams, SolveReport,
-    SolveResult, ValueUnit,
+    SolveResult, SymmetricJointsResult, ValueUnit,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const EDIT_CONTRACT: TypedContract<crate::schema::joints::EditJointParams> = TypedContract::new();
 const CREATE_CONTRACT: TypedContract<CreateJointParams> = TypedContract::new();
+const SYMMETRIC_CONTRACT: TypedContract<CreateSymmetricParams> = TypedContract::new();
 const AS_BUILT_CONTRACT: TypedContract<AsBuiltJointParams> = TypedContract::new();
 const DRIVE_CONTRACT: TypedContract<DriveJointParams> = TypedContract::new();
 const LIMITS_CONTRACT: TypedContract<JointLimitsParams> = TypedContract::new();
@@ -92,6 +93,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          kept with the joint and worked out again whenever the design changes, so the joint follows the parameters it names; a joint whose \
          expression no longer works out (a parameter deleted) is left out of the solve with the reason in its errors",
     ),
+    CommandSpec::new("joint.symmetric", "Symmetric Joint", crate::checked!("joint.symmetric", symmetric)).begins_edit()
+        .at("SOLID", "ASSEMBLE")
+        .icon("joint")
+        .contract(&SYMMETRIC_CONTRACT)
+        .output(output_schema_for::<SymmetricJointsResult>)
+        .params("a, b: the two faces to hold symmetric, each a joint origin as joint.create takes a side ({occurrence, face|circle|edge|point: [x,y,z] in world, or face: \"<name>\"} on a planar face of its component); plane: the symmetry reference, as joint.create takes a side: a planar face, a construction plane or an origin plane (\"XY\"|\"YZ\"|\"XZ\" or a named plane); name?: the pair's name, the halves named \"<name> (1/2)\" and \"<name> (2/2)\" (default: Symmetric Joint<n>) → a, b: the two half-joints by id, link: the motion link coupling their distances (an Assemble-mode drag along the plane's normal on either part moves the pair symmetrically, to the same distance on either side)"),
     CommandSpec::new("joint.as_built", "As-Built Joint", crate::checked!("joint.as_built", as_built)).begins_edit()
         .at("SOLID", "ASSEMBLE")
         .icon("as_built")
@@ -3370,6 +3377,90 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     let picked = border_picks(s, p, Some(&a), Some(&b));
     let j = new_joint(s, p, kind, a, b, cmd)?;
     add_joint(s, j, p, picked, cmd)
+}
+
+/// The facing a half-joint needs to hold `face` on its side of the symmetry plane: B's z along
+/// the plane's when the face looks the way the plane's z points, against it otherwise (the
+/// mate's default), so the face ends up opposite the plane across it.
+fn symmetric_facing(s: &Session, cmd: &str, plane: &JointOrigin, face: &JointOrigin) -> Result<bool> {
+    let frame = |o: &JointOrigin| -> Result<solidcraft_doc::Mat> {
+        let world = joints::occurrence_world(&s.doc, o.occurrence);
+        let own = joints::resolve_origin(&s.doc, &s.model.state(), o).map_err(|e| bad(cmd, e.to_string()))?;
+        Ok(solidcraft_doc::mat_mul(&world, &own))
+    };
+    let (wa, wb) = (frame(plane)?, frame(face)?);
+    let rel = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&wa).ok_or_else(|| bad(cmd, "the symmetry plane's frame is singular"))?, &wb);
+    let datums = matches!(plane.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(face.snap, Snap::Plane { .. } | Snap::Axis { .. });
+    Ok(if rel[2][2] >= 0.0 { !datums } else { datums })
+}
+
+/// `joint.symmetric`: two faces held symmetric about a reference plane, as one unit. Each face
+/// gets a half-joint to the plane (a `symmetric` relation joint: `distance` off the plane, free
+/// in the plane and to turn), and one motion link couples the halves' distances, the (1/2)
+/// half's driving the (2/2) half's. An Assemble-mode drag on either part re-derives that half's
+/// distance from where the part is dragged to, and the pair settles equally far on either side.
+fn symmetric(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "joint.symmetric";
+    let (fa, fb) = (origin_param(s, p.get("a"), cmd)?, origin_param(s, p.get("b"), cmd)?);
+    let plane = origin_param(s, p.get("plane"), cmd)?;
+    if s.doc.assembly.joints.len() + 2 > 10_000 {
+        return Err(EngineError::Other("too many joints".into()));
+    }
+    let base = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+        .unwrap_or_else(|| automatic_joint_name(&s.doc, JointKind::Symmetric));
+    let warnings = border_picks(s, p, Some(&fa), Some(&fb));
+
+    let mut halves = Vec::new();
+    for (face, half_name) in [(fa, format!("{base} (1/2)")), (fb, format!("{base} (2/2)"))] {
+        let facing = symmetric_facing(s, cmd, &plane, &face)?;
+        let id = s.doc_mut().allocate_id()?;
+        let mut j = Joint {
+            id,
+            name: half_name,
+            kind: JointKind::Symmetric,
+            a: plane.clone(),
+            b: face,
+            values: vec![0.0; JointKind::Symmetric.dofs().len()],
+            limits: Vec::new(),
+            flip: facing,
+            offset: 0.0,
+            angle: 0.0,
+            suppressed: false,
+            exprs: JointExprs::default(),
+            offset_xy: [0.0; 2],
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+            center_faces: false,
+            dynamics: Vec::new(),
+        };
+        j.a = s.doc.through_subassembly(&j.a);
+        j.b = s.doc.through_subassembly(&j.b);
+        check_sides(s, &j.a, &j.b, cmd)?;
+        not_placed_by_mirror(s, &j.a, cmd)?;
+        not_placed_by_mirror(s, &j.b, cmd)?;
+        // A relation starts where its parts are, so each face keeps its place and distance.
+        if let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j) {
+            j.values = q;
+        }
+        let mut q = j.values.clone();
+        q.resize(j.kind.dofs().len(), 0.0);
+        joints::clamp(&j, &mut q);
+        j.values = q;
+        s.doc_mut().assembly.joints.push(j);
+        halves.push(id);
+    }
+    let (ida, idb) = (halves[0], halves[1]);
+    // The `distance` dof (index 3) of half A drives half B's. A drag moves the part it is on:
+    // reaching either part re-derives its half's distance from where the part was dragged to,
+    // the link carries it across, and the pair settles equally far on either side.
+    let ratio = -1.0 * ratio_scale(s, ida, 3, idb, 3);
+    s.doc_mut().assembly.links.push(MotionLink { a: ida, ia: 3, b: idb, ib: 3, ratio, offset: 0.0, offset_expr: None, coupling: None, lift: Vec::new(), carried_cam: false });
+    let link = s.doc.assembly.links.len() - 1;
+    let sol = resolve(s);
+    reply(cmd, SymmetricJointsResult { solved: solve_report(&sol, p), a: ida, b: idb, link, warnings, param_warnings: Vec::new() })
 }
 
 /// A joint of `kind` between origins `a` and `b`, with the values, limits, flip, offset, angle and

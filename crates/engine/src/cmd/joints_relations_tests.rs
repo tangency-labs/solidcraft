@@ -1446,3 +1446,59 @@ fn concentric_accepts_semicircular_slot_arc_and_half_cylinder() {
     let moved = place(&s, "Ring", Vec3::new(100.0, 40.0, 5.0));
     assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "offset torus aligned: {moved:?}");
 }
+
+/// `joint.symmetric` holds each of two faces as far from the picked plane as the other: two
+/// half-joints to the plane and one motion link coupling their distances. Assemble mode's drag
+/// (`joint.reach`) on either part moves the pair symmetrically, each face as far from the plane
+/// as the other on its own side.
+#[test]
+fn symmetric_pair_stays_equidistant_as_either_side_drives() {
+    let mut s = Session::default();
+    for (name, corner) in [("LugA", [50.0, 50.0, 22.0]), ("LugB", [200.0, 100.0, -22.0])] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": corner}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    // The XY origin plane is the reference; each pick is a face interior, LugA's bottom face
+    // 22 above it, LugB's 22 below.
+    let a = json!({"occurrence": "LugA", "face": [60.0, 55.0, 22.0]});
+    let b = json!({"occurrence": "LugB", "face": [210.0, 105.0, -22.0]});
+    let r = run(&mut s, "joint.symmetric", json!({"a": a, "b": b, "plane": {"plane": "XY"}, "name": "Sym"}));
+    assert!(clean(&r), "the pair joins cleanly: {r}");
+    let (ida, idb) = (r["a"].as_u64().unwrap(), r["b"].as_u64().unwrap());
+    let joint = |s: &Session, id: u64| s.doc.assembly.joints.iter().find(|j| j.id == id).unwrap().clone();
+    let (ja, jb) = (joint(&s, ida), joint(&s, idb));
+    assert_eq!(ja.kind, solidcraft_doc::joints::JointKind::Symmetric);
+    assert_eq!(jb.kind, solidcraft_doc::joints::JointKind::Symmetric);
+    assert!((ja.values[3] - 22.0).abs() < 1e-6, "face A starts 22 above the plane: {:?}", ja.values);
+    assert!((jb.values[3] + 22.0).abs() < 1e-6, "face B starts 22 below the plane: {:?}", jb.values);
+    assert!(!ja.flip && !jb.flip, "both faces face away from the plane: {},{:?}", ja.flip, jb.flip);
+    assert_eq!(s.doc.assembly.links.len(), 1, "one link, (1/2)'s distance driving (2/2)'s");
+    assert_eq!(s.doc.assembly.links[0].a, ida);
+    assert_eq!(s.doc.assembly.links[0].b, idb);
+    assert!((s.doc.assembly.links[0].ratio + 1.0).abs() < 1e-12, "the follower's distance is the driver's, negated");
+    // Dragging the (1/2) part along the plane's normal (as Assemble mode does) moves both parts:
+    // B's face centre lands as far below the plane as A's lands above it. (A relation follows its
+    // part's placement; a motion link moves the solved placement without rewriting the follower's
+    // stored value.)
+    let lug_a = occ(&s, "LugA");
+    run(&mut s, "occurrence.ground", json!({"occurrence": lug_a, "grounded": false}));
+    // Assemble mode's drag (`joint.reach`) moves a jointed part through its free values: reaching
+    // A's face along the plane's normal re-derives its half's `distance`, the motion link carries
+    // it to the other half, and both parts land symmetrically.
+    run(&mut s, "joint.reach", json!({"occurrence": lug_a, "at": [60.0, 55.0, 22.0], "point": [60.0, 55.0, 35.0]}));
+    let at = place(&s, "LugA", Vec3::new(60.0, 55.0, 22.0));
+    assert!(near(at, Vec3::new(60.0, 55.0, 35.0), 1e-6), "A's face follows the drag: {at:?}");
+    let there = place(&s, "LugB", Vec3::new(210.0, 105.0, -22.0));
+    assert!(near(there, Vec3::new(210.0, 105.0, -35.0), 1e-6), "B follows A across the plane: {there:?}");
+    // And the other way round: reaching B moves both, mirrored.
+    let lug_b = occ(&s, "LugB");
+    run(&mut s, "joint.reach", json!({"occurrence": lug_b, "at": [210.0, 105.0, -35.0], "point": [210.0, 105.0, -10.0]}));
+    let at = place(&s, "LugB", Vec3::new(210.0, 105.0, -22.0));
+    assert!(near(at, Vec3::new(210.0, 105.0, -10.0), 1e-6), "B follows the drag to -10: {at:?}");
+    let there = place(&s, "LugA", Vec3::new(60.0, 55.0, 22.0));
+    assert!(near(there, Vec3::new(60.0, 55.0, 10.0), 1e-6), "A mirrors B across the plane: {there:?}");
+    // The halves are named as one pair.
+    assert_eq!(ja.name, "Sym (1/2)");
+    assert_eq!(jb.name, "Sym (2/2)");
+}

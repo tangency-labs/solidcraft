@@ -5,7 +5,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::joints::JointKind;
 
 use super::{
-    AsBuiltJointParams, CamParams, CamResult, CouplingResult, CreateConstraintParams, CreateJointParams, DeleteJointParams, DeleteJointResult,
+    AsBuiltJointParams, CamParams, CamResult, CouplingResult, CreateConstraintParams, CreateJointParams, CreateSymmetricParams, DeleteJointParams, DeleteJointResult,
     DriveJointParams, DriveJointResult, EditConstraintParams, EditJointParams, EditJointResult, GearParams, InspectJointParams, InspectJointResult,
     JointAddedResult, JointKindName, JointLimitsParams, ListJointsParams, ListJointsResult, MakeJointOriginParams, MakeJointOriginResult,
     MotionLinkParams, MotionLinkResult, RackPinionParams, ReachParams, ReachResult, RigidGroupParams, RigidGroupResult, ScrewParams,
@@ -64,6 +64,7 @@ fn schemas_and_the_key_check_agree() {
         &["angle", "center_faces", "constraint", "flip", "name", "offset", "quiet", "suppressed", "type"],
     );
     assert_keys(input_schema_for::<CreateConstraintParams>(), &["a", "angle", "b", "center_faces", "flip", "name", "offset", "quiet", "type"]);
+    assert_keys(input_schema_for::<CreateSymmetricParams>(), &["a", "b", "name", "plane"]);
     assert_keys(input_schema_for::<AsBuiltJointParams>(), &["a", "at", "b", "limits", "name", "quiet", "type", "value", "values"]);
     assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "keep", "quiet", "stop_at_budget", "value", "values"]);
     assert_keys(input_schema_for::<JointLimitsParams>(), &["index", "joint", "max", "min", "quiet"]);
