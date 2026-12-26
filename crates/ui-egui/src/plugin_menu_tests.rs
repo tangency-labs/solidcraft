@@ -6028,7 +6028,7 @@ mod native {
     fn the_first_plugin_preview_fits_once_and_reopening_fits_again() {
         let root = view_package("preview-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let fit = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "fit").unwrap();
@@ -6082,7 +6082,7 @@ mod native {
     fn the_first_plugin_preview_applies_home_and_a_preview_without_a_view_command_leaves_the_camera() {
         let root = view_package("preview-home");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let home = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "home").unwrap();
@@ -6108,7 +6108,7 @@ mod native {
     fn a_sketch_only_first_plugin_preview_fits_once_and_a_later_solid_keeps_the_camera() {
         let root = view_package("preview-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let sketch = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "sketch").unwrap();
@@ -6145,7 +6145,7 @@ mod native {
     fn an_unchanged_visible_sketch_is_included_in_the_first_plugin_preview_fit() {
         let root = view_package("preview-unchanged-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[100,20],"p1":[120,30]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -6186,7 +6186,7 @@ mod native {
     fn a_sketch_a_plugin_consumes_does_not_widen_its_first_preview_fit() {
         let root = view_package("preview-consumed-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let entry = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "consumed").unwrap();
@@ -6229,7 +6229,7 @@ mod native {
     fn an_empty_first_plugin_preview_applies_home_once_and_a_later_solid_keeps_the_camera() {
         let root = view_package("preview-empty-home");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let zero = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "zero").unwrap();
@@ -6257,7 +6257,7 @@ mod native {
     fn a_view_command_from_a_plugin_moves_the_camera_and_an_edit_without_one_leaves_it() {
         let root = view_package("camera");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         assert_eq!(h.app.plugin_menu.listed.len(), 1);
         let index = |name: &str| h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == name).expect(name);
