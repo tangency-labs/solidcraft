@@ -1671,6 +1671,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
+            // finished hole.
+            if let Some(note) = app.preview.hole_past_body.as_deref() {
+                render(host, [Field::hint("hole_past_body", note)]);
+            }
         }
         _ => enter |= additional_rows(app, d, host),
     }

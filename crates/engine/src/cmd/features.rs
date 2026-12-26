@@ -1981,8 +1981,9 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // A warning (a reference found again elsewhere, a reduced radius) is part of
     // the reply: a script or an agent sees it without asking the timeline (#616).
     // A large Cell Grid says here, once, that it takes a while to cut: not on its timeline row
-    // (#32143).
-    let warning = [r.as_ref().and_then(|r| r.warning.clone()), r.as_ref().and_then(solidcraft_doc::FeatureResult::slow_cut_note)]
+    // (#32143). A blind hole deeper than its body says here that it goes right through, likewise.
+    let past_body = r.as_ref().and_then(|r| r.hole_past_body_note()).map(str::to_string);
+    let warning = [r.as_ref().and_then(|r| r.warning.clone()), r.as_ref().and_then(solidcraft_doc::FeatureResult::slow_cut_note), past_body]
         .into_iter()
         .flatten()
         .reduce(|a, b| format!("{a}; {b}"));
@@ -3733,6 +3734,21 @@ fn standing_references(
 pub(super) struct EdgePicks {
     pub(super) points: Vec<Vec3>,
     pub(super) body: Option<String>,
+    /// The picks stored on their edge rather than where they were given ([`MovedPick`]).
+    pub(super) moved: Vec<MovedPick>,
+}
+
+/// A pick outside its body's box, which [`edge_points`] stores on the edge it took. The stored
+/// point reads as on the edge, so what the caller gave is kept here for the reply.
+pub(super) struct MovedPick {
+    /// Its place in `points`.
+    at: usize,
+    /// The point given, in the world.
+    pick: Vec3,
+    /// How far it was from the edge it took.
+    distance: f64,
+    /// The body's size, to judge the distance against.
+    size: f64,
 }
 
 /// A body as a pick is looked up on: the model body, the name it is shown by, and the frame it
@@ -3867,6 +3883,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
     };
     let mut out = Vec::new();
+    let mut moved = Vec::new();
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
     let mut seen: Vec<Vec3> = Vec::new();
@@ -4098,10 +4115,14 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             .unwrap_or(hit.q);
         // The ghost window comes from the cursor distance, so test that same cursor.
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
+        if point != hit.q {
+            let size = st.bodies.get(row.body).map_or(0.0, |b| b.body.size());
+            moved.push(MovedPick { at: out.len(), pick: shown, distance: hit.d, size });
+        }
         out.push(point);
     }
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
+        return Ok(EdgePicks { points: out, body: given.map(str::to_string), moved });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -4153,7 +4174,35 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             None
         }
     };
-    Ok(EdgePicks { points: out, body })
+    Ok(EdgePicks { points: out, body, moved })
+}
+
+/// Put back into a new fillet's or chamfer's reply what the stored points no longer say of the
+/// picks [`edge_points`] moved onto their edge: where each was given, how far off it was, and the
+/// warning of one that far from its edge ([`off_edge_warning`]). Without it, a point given well
+/// outside its body takes the nearest edge and the reply reads as if it had been on it.
+fn tell_moved_picks(reply: &mut Value, moved: &[MovedPick], picked: usize) {
+    let mut far = Vec::new();
+    // The reply lists the picks in the order stored; one short of them could not be matched.
+    let Some(list) = reply.get_mut("picks").and_then(Value::as_array_mut).filter(|l| l.len() == picked) else { return };
+    for m in moved {
+        let Some(entry) = list.get_mut(m.at).and_then(Value::as_object_mut) else { continue };
+        entry.insert("pick".into(), serde_json::json!([m.pick.x, m.pick.y, m.pick.z]));
+        entry.insert("distance".into(), serde_json::json!(m.distance));
+        far.push(solidcraft_doc::BlendPick {
+            pick: m.pick,
+            body: entry.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
+            edge: entry.get("edge").and_then(Value::as_str).unwrap_or_default().to_string(),
+            index: entry.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).unwrap_or_default(),
+            distance: Some(m.distance),
+            size: m.size,
+        });
+    }
+    let Some(note) = off_edge_warning(&far) else { return };
+    let warning = reply.get("warning").and_then(Value::as_str).map_or_else(|| note.clone(), |w| format!("{w} {note}"));
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("warning".into(), Value::String(warning));
+    }
 }
 
 /// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
@@ -4446,7 +4495,7 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     if points.is_empty() {
         return Err(bad(cmd, "the two faces must share an edge"));
     }
-    Ok(EdgePicks { points, body: Some(b.name.clone()) })
+    Ok(EdgePicks { points, body: Some(b.name.clone()), moved: Vec::new() })
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4469,7 +4518,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let picks = if between {
         between_face_edges(s, p, cmd)?
     } else if let Some(picked) = &face_picked {
-        EdgePicks { points: Vec::new(), body: picked.body.clone() }
+        EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
     } else {
         edge_points(s, p, cmd)?
     };
@@ -4624,6 +4673,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
+    let picked_edges = picks.points.len();
     let kind = FeatureKind::Fillet {
         faces: faces.into_iter().map(FacePick).collect(),
         edges: picks.points.into_iter().map(Position).collect(),
@@ -4643,6 +4693,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
         None => add_feature(s, p, kind)?,
     };
+    tell_moved_picks(&mut out, &picks.moved, picked_edges);
     // The radii the fillet chose for a full round or a reduced fit.
     if let Some(id) = out.get("feature").and_then(Value::as_u64)
         && let Some(state) = s.model.result(id).map(|res| &res.state)
@@ -4694,7 +4745,8 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
-    add_feature(
+    let picked_edges = picks.points.len();
+    let mut out = add_feature(
         s,
         p,
         FeatureKind::Chamfer {
@@ -4709,7 +4761,9 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             corner,
             overflow,
         },
-    )
+    )?;
+    tell_moved_picks(&mut out, &picks.moved, picked_edges);
+    Ok(out)
 }
 
 /// Parse upstream feature references (`body_features`, `tool_features`, `target_features`) by id
