@@ -330,6 +330,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": string("The TypeScript program"),
                     "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back; no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
+                    "rollback_on_read_error": {"type": "boolean", "description": "Roll back prior edits when a pure read-only step fails (default true; pass false to keep valid edits after a trailing inspect.* error)"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
@@ -2113,6 +2114,21 @@ pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String)
             }
         }
         _ => {}
+    }
+    if error.contains("unknown key ")
+        && !error.contains("valid keys:")
+        && let Some(contract) = solidcraft_engine::find_command(command).and_then(|spec| spec.contract)
+    {
+        let keys = solidcraft_engine::schema::schema_keys(&contract.input_schema().to_value());
+        if !keys.is_empty() {
+            let shown: Vec<&str> = keys.iter().take(20).map(String::as_str).collect();
+            let extra = keys.len().saturating_sub(shown.len());
+            return if extra > 0 {
+                format!("{error}; valid keys: {}, ... (+{extra} more)", shown.join(", "))
+            } else {
+                format!("{error}; valid keys: {}", shown.join(", "))
+            };
+        }
     }
     error
 }

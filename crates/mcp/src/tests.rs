@@ -11598,6 +11598,51 @@ fn run_script_that_fails_keeps_what_it_printed() {
     assert!(r.get("output").is_none(), "{r}");
 }
 
+#[test]
+fn run_script_rollback_on_read_error_and_unknown_key_hints() {
+    // 1. rollback_on_read_error: false keeps prior valid edits when a trailing pure read fails,
+    //    and lists valid schema keys on unknown-key errors.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let bad_read = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        inspect.measure({ bogus: true });";
+    let r = failed_script(&mut s, json!({"source": bad_read, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], false, "{r}");
+    assert_eq!(r["undone"], 0, "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("rollback_on_read_error")), "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("valid keys:") && m.contains("bodies")), "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1, "box stays after read error");
+
+    // 2. Default (rollback_on_read_error omitted) still rolls back the box.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let r = failed_script(&mut s, json!({"source": bad_read}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "default rolls back");
+
+    // 3. A failing mutating command still rolls back even with rollback_on_read_error: false.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let bad_write = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        solid.extrude({ bogus: true });";
+    let r = failed_script(&mut s, json!({"source": bad_write, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "mutating error rolls back");
+
+    // 4. Caught read error followed by JS throw still rolls back (failed_is_pure_read cleared).
+    let mut s = Server::new(Box::new(plain_headless()));
+    let caught_then_throw = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        try { inspect.measure({ bogus: true }); } catch (_) {}\n\
+        throw new Error('boom');";
+    let r = failed_script(&mut s, json!({"source": caught_then_throw, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "JS throw rolls back");
+
+    // 5. 0-key command does not append a dangling "; valid keys: ".
+    let zero_key = crate::tools::enrich_command_error("material.list", &json!({"x": 1}), "unknown key `x`".into());
+    assert!(!zero_key.contains("valid keys:"), "{zero_key}");
+}
+
 /// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
 /// hold names the step, its line and the measured against the expected numbers, and the design goes
 /// back to where it was before the script.
