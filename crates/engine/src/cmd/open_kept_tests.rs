@@ -1427,6 +1427,223 @@ fn an_edit_before_the_rebuild_ended_leaves_one_body_of_the_two() {
     crate::wait_for_kept_designs();
 }
 
+/// #40493: two edits made in the window before the rebuild ends leave one copy of Block at the
+/// step between them too, and saving after Undo writes only that one copy.
+#[test]
+fn undo_between_two_edits_made_before_the_rebuild_ended_leaves_one_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+    let mut s = windowed();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Second", "corner": [200, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new"})).unwrap();
+    let said = s.settle_recheck(true).join("\n");
+    let bodies = |s: &Session| {
+        let mut now = volumes(s);
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        now
+    };
+    let holds = |s: &Session, want: &[(&str, f64)], what: &str| {
+        let now = bodies(s);
+        assert!(
+            now.len() == want.len() && now.iter().zip(want).all(|(n, w)| n.0 == w.0 && (n.1 - w.1).abs() < 1e-6),
+            "{what}: got {now:?}, want {want:?}: {said}"
+        );
+    };
+    holds(&s, &[("Block", 6000.0), ("First", 125.0), ("Second", 216.0)], "after settle");
+    s.execute("edit.undo", &json!({})).unwrap();
+    holds(&s, &[("Block", 6000.0), ("First", 125.0)], "after first undo");
+    let saved = dir.path().join("after-undo.sc");
+    s.execute("file.save", &json!({"path": saved})).unwrap();
+    let mut reopened = Session::default();
+    reopened.execute("doc.open", &json!({"path": saved})).unwrap();
+    holds(&reopened, &[("Block", 6000.0), ("First", 125.0)], "saved after undo and reopened");
+    s.execute("edit.undo", &json!({})).unwrap();
+    holds(&s, &[("Block", 6000.0)], "after second undo");
+    assert!(s.undo.is_empty());
+    s.execute("edit.redo", &json!({})).unwrap();
+    holds(&s, &[("Block", 6000.0), ("First", 125.0)], "after first redo");
+    s.execute("edit.redo", &json!({})).unwrap();
+    holds(&s, &[("Block", 6000.0), ("First", 125.0), ("Second", 216.0)], "after second redo");
+    crate::wait_for_kept_designs();
+}
+
+/// #40493 edge cases: differing rebuilt shape (Remove inserted), a feature on the kept body in an
+/// intermediate undo step, edits undone into the redo stack before the rebuild ends, and an
+/// intentional two-body file whose copies must stay two.
+#[test]
+fn undo_and_redo_steps_during_rebuild_never_bring_a_doubled_body_back() {
+    let holds = |s: &Session, want: &[(&str, f64)], what: &str| {
+        let mut now = volumes(s);
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(
+            now.len() == want.len() && now.iter().zip(want).all(|(n, w)| n.0 == w.0 && (n.1 - w.1).abs() < 1e-4),
+            "{what}: got {now:?}, want {want:?}"
+        );
+    };
+
+    // 1. Rebuilt body differs (height 40 vs saved 30): the saved copy stays and hides the rebuilt
+    //    one at the intermediate undo step too (Remove Block is inserted there as well), and no
+    //    synthetic Remove feature reuses an id already issued to First or Second (#28014).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), 40.0, |_| {});
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let first_id = s
+            .execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let second_id = s
+            .execute("solid.box", &json!({"body_name": "Second", "corner": [200, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        s.settle_recheck(true);
+        let check_remove_ids = |s: &Session, what: &str| {
+            let remove_ids: Vec<u64> =
+                s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. })).map(|f| f.id).collect();
+            assert!(!remove_ids.is_empty(), "{what}: expected Remove feature in {:?}", s.doc.features);
+            for id in remove_ids {
+                assert!(
+                    id != first_id && id != second_id && id < s.issued_ids,
+                    "{what}: synthetic Remove id {id} must not reuse First ({first_id}) or Second ({second_id}) and must stay below issued_ids ({})",
+                    s.issued_ids
+                );
+            }
+        };
+        holds(&s, &[("Block", 6000.0), ("First", 125.0), ("Second", 216.0)], "differing: after settle");
+        check_remove_ids(&s, "differing: after settle");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0), ("First", 125.0)], "differing: after first undo");
+        check_remove_ids(&s, "differing: after first undo");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0)], "differing: after second undo");
+        check_remove_ids(&s, "differing: after second undo");
+        s.execute("edit.redo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0), ("First", 125.0)], "differing: after first redo");
+        s.execute("edit.redo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0), ("First", 125.0), ("Second", 216.0)], "differing: after second redo");
+    }
+
+    // 2. First edit during rebuild is a fillet on Block's face, second is a box: undoing the box
+    //    leaves one rounded Block whose fillet still succeeds on Box1.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+        let rounded = 6000.0 - (4.0 - std::f64::consts::PI) * 20.0;
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Second", "corner": [200, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new"}))
+            .unwrap();
+        s.settle_recheck(true);
+        holds(&s, &[("Block", rounded), ("Second", 216.0)], "fillet: after settle");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", rounded)], "fillet: after first undo");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "fillet rebound cleanly: {:?}", s.model.results);
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0)], "fillet: after second undo");
+    }
+
+    // 3. Edit made and undone before the first rebuild ends (so doc matches opened and redo holds
+    //    the edited design): Redo after settle shows Block once (same height and differing height,
+    //    with no synthetic Remove reusing First's id).
+    for height in [30.0, 40.0] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), height, |_| {});
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let first_id = s
+            .execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.settle_recheck(true);
+        holds(&s, &[("Block", 6000.0)], "redo-only: after settle");
+        for f in &s.doc.features {
+            if matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. }) {
+                assert_ne!(f.id, first_id, "redo-only h={height}: Remove on opened must not reuse First ({first_id})");
+            }
+        }
+        s.execute("edit.redo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0), ("First", 125.0)], "redo-only: after redo");
+        for f in &s.doc.features {
+            if matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. }) {
+                assert_ne!(f.id, first_id, "redo-only h={height}: Remove on redo step must not reuse First ({first_id})");
+            }
+        }
+    }
+
+    // 4. Two edits and one undo before the rebuild ends (both undo and redo hold pre-settle docs),
+    //    plus an unchanged intermediate step where Box1 is suppressed while Block Saved Model stays active.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+            .unwrap();
+        s.execute("solid.box", &json!({"body_name": "Second", "corner": [200, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new"}))
+            .unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.settle_recheck(true);
+        holds(&s, &[("Block", 6000.0), ("First", 125.0)], "mixed: after settle");
+        s.execute("edit.redo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0), ("First", 125.0), ("Second", 216.0)], "mixed: after redo");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0), ("First", 125.0)], "mixed: after undo to First");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0)], "mixed: after undo to opened");
+    }
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let box_id = s.doc.features.iter().find(|f| f.name == "Box1").unwrap().id;
+        s.execute("timeline.suppress", &json!({"feature": box_id, "suppressed": true})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature": box_id, "suppressed": false})).unwrap();
+        s.settle_recheck(true);
+        holds(&s, &[("Block", 6000.0)], "suppressed-step: after settle");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0)], "suppressed-step: after undo to suppressed Box1");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, &[("Block", 6000.0)], "suppressed-step: after undo to opened");
+    }
+
+    // 5. Control: a file intentionally saved with both the kept body and its rebuilt one keeps
+    //    both across two edits during rebuild and Undo.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut orig = Session::default();
+        orig.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+        let remove = orig.kept_as_saved()[0].remove.unwrap();
+        orig.execute("timeline.delete", &json!({"feature": remove})).unwrap();
+        let mut two = volumes(&orig);
+        two.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(two.len(), 3, "the two Blocks and Other: {two:?}");
+        let path = with_stale_model(dir.path(), "two-edits.sc", &orig.doc, &orig.model.saved(&orig.doc).unwrap());
+        let mut s = windowed();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "First", "corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}))
+            .unwrap();
+        s.execute("solid.box", &json!({"body_name": "Second", "corner": [200, 0, 0], "length": 6, "width": 6, "height": 6, "operation": "new"}))
+            .unwrap();
+        s.settle_recheck(true);
+        assert_eq!(volumes(&s).len(), 5, "control: two Blocks, Other, First, Second");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 4, "control: two Blocks, Other, First after undo");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let mut now = volumes(&s);
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(now, two, "control: intentional two bodies stay after second undo");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A hole made in the window before the rebuild ended, in a body then kept as it was saved: Undo shows
 /// the body as rebuilt with the hole still in it, and the timeline is not rolled back to before it.
 /// The hole is 4 mm wide, through 40 mm as saved and 30 mm as rebuilt.
