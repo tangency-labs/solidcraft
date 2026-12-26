@@ -8949,7 +8949,79 @@ fn l_cut_by_a_slope(height: f64, [x0, z0]: [f64; 2], [x1, z1]: [f64; 2]) -> Body
     .unwrap()
 }
 
-/// The L above, 30 high, its top cut off by the plane z = 15 + x / 4: the inner upright edge
+/// An L plate 20 high: 80 by 20 in plan with 40 by 10 more behind its right half, the inside
+/// corner at (40, 20) rounded to 3 about (37, 23). Left of x = 40 its top falls at 30 degrees
+/// from y = 15 back, z = 20 - (y - 15) / sqrt 3. The low edge at the back runs straight to
+/// x = 37 and on along the corner's round, up to the end face x = 40, which it meets tangent.
+///
+/// A round of the two edges ends on x = 40 across the joint of its two surfaces, where its
+/// sections change speed. At many sizes it was refused as not certified, after
+/// 1016 halvings.
+///
+/// The volume it takes. Beside the straight edge, 37 long, the faces turn by 60 degrees:
+/// 37 r^2 (tan 30 - pi / 6). Along the corner a ball of radius r rolls inside both faces: its
+/// centre is on the cylinder of radius 3 + r about (37, 23), r / cos 30 under the slope, and
+/// touches the wall towards the axis and the slope along its normal. The material between the
+/// slope and the arc between those contacts, for x < 40, integrated over the plan with 40
+/// Gauss points each way (24 give the same to 3e-11).
+#[test]
+fn a_round_ends_on_a_tangent_wall_across_the_joint_of_two_edges() {
+    all_fixes();
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let pulled = |profile: &[Curve], along: [f64; 3], length: f64| {
+        extrude(profile, along, length, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let plate = pulled(
+        &[
+            line([0.0, 0.0, 0.0], [80.0, 0.0, 0.0]),
+            line([80.0, 0.0, 0.0], [80.0, 30.0, 0.0]),
+            line([80.0, 30.0, 0.0], [40.0, 30.0, 0.0]),
+            line([40.0, 30.0, 0.0], [40.0, 23.0, 0.0]),
+            Curve::Arc {
+                center: [37.0, 23.0, 0.0],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 3.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            line([37.0, 20.0, 0.0], [0.0, 20.0, 0.0]),
+            line([0.0, 20.0, 0.0], [0.0, 0.0, 0.0]),
+        ],
+        [0.0, 0.0, 1.0],
+        20.0,
+    );
+    let slope = |y: f64| 20.0 - (y - 15.0) / 3.0_f64.sqrt();
+    let above = pulled(
+        &[
+            line([-5.0, 15.0, 20.0], [-5.0, 40.0, slope(40.0)]),
+            line([-5.0, 40.0, slope(40.0)], [-5.0, 40.0, 25.0]),
+            line([-5.0, 40.0, 25.0], [-5.0, 15.0, 25.0]),
+            line([-5.0, 15.0, 25.0], [-5.0, 15.0, 20.0]),
+        ],
+        [1.0, 0.0, 0.0],
+        45.0,
+    );
+    let plate = solidcore_ops::boolean::boolean(plate, above, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let on_corner = 3.0 * 0.5_f64.sqrt();
+    let y = 23.0 - on_corner;
+    let edges = [[15.0, 20.0, slope(20.0)], [37.0 + on_corner, y, slope(y)]];
+    for (r, corner) in [
+        (0.5, 0.097542913),
+        (1.0, 0.351713220),
+        (1.5, 0.737316226),
+        (2.9, 2.426350093),
+    ] {
+        let b = rounded_together(&plate, &[(&edges, r)], &format!("r {r}"));
+        let want = 37.0 * r * r * ((PI / 6.0).tan() - PI / 6.0) + corner;
+        let taken = volume(&plate) - volume(&b);
+        assert!((taken - want).abs() < 2e-6, "r {r}: {taken} for {want}");
+    }
+}
+
+/// The L of [`l_cut_by_a_slope`], 30 high, its top cut off by the plane z = 15 + x / 4: the inner upright edge
 /// at (20, 20) now runs from the flat bottom to that plane, 20 up. The plane holds the normal
 /// of the edge's face y = 20 and not that of its face x = 20, so a round is carried on past
 /// the first only. Its slab's outline lies in y = 20 with two corners on the bottom and two
