@@ -1,1 +1,0 @@
-offset: Offset Face and Transform Face carry a torus that stands past the moved face on round its tube at any angle, and as far on a second move as on the first, so a face moved in keeps the lip round it (#38230)

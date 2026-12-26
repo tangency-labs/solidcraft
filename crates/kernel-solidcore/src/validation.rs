@@ -512,7 +512,7 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
 /// The tests of how a curve is stored, not of what the solid is: a part from another system can carry
 /// them as it is (repeated control points, polar angles that do not run one way) and no step on it makes or fixes them.
 /// Whole test names: other tests of the same classes (a cusp, a kink) say something about the shape.
-const STORAGE_TESTS: &[&str] = &["SmBSplineCurve::Test #15 Bad Repeated CPts", "SmPolarConversion::Test #3 Angles"];
+const STORAGE_TESTS: &[&str] = &[REPEATED_CPTS_TEST, "SmPolarConversion::Test #3 Angles"];
 
 /// Imported STEP/IGES solids frequently carry a tight fillet/trim spline that trips SMLib's
 /// curvature-cusp warning (`Test #13` / `Test #14 Bad CurveCusp`) on untouched faces far from
@@ -536,6 +536,47 @@ fn matches_named_test(name: &str, list: &[&str]) -> bool {
 /// seam) is one a modelling operation on the body is refused for.
 pub(crate) fn fails_beyond_warnings(failure: &CheckFailure) -> bool {
     failure.tests.iter().any(|t| !matches_named_test(&t.name, WARNING_TESTS) && !matches_named_test(&t.name, STORAGE_TESTS))
+}
+
+/// SMLib's test of a curve or trim with a span whose control points coincide.
+const REPEATED_CPTS_TEST: &str = "SmBSplineCurve::Test #15 Bad Repeated CPts";
+
+/// An operand of a step as [`operand_check`] takes it.
+pub(crate) enum Judged<'a> {
+    /// Open in SMLib. A check edits the body it is given, and this one may be shared with later
+    /// operations, so a copy is checked.
+    Open(&'a solidcraft_smlib::Brep),
+    /// Its record, imported for the check.
+    Record(&'a Record),
+}
+
+/// The check of one operand of a step refused with `detail`, as [`inherited`] and the other
+/// waivers read it.
+///
+/// (#37500) The check used to measure a UV trim's span by the surface's derivatives at the
+/// middle of the whole trim, and now also asks that the span is one point on the surface. The
+/// old reading is still counted for an operand: a result can keep a really short piece that only
+/// an operand's trim, failing by that reading, excused (two walls whose breaks cross, cut).
+/// Without it such a step is refused. So the operand is reported as failing the test too, with
+/// the result's own line.
+pub(crate) fn operand_check(operand: Judged<'_>, detail: &str) -> solidcraft_smlib::Result<solidcraft_smlib::CheckReport> {
+    let brep = match operand {
+        Judged::Open(brep) => brep.try_clone()?,
+        Judged::Record(record) => solidcraft_smlib::Brep::from_record(record, true)?,
+    };
+    let line = detail.lines().find(|l| l.contains(REPEATED_CPTS_TEST));
+    // (a reading that cannot be made excuses nothing)
+    let line = line.filter(|_| matches!(brep.has_trim_pole_at_middle(), Ok(true)));
+    let mut report = brep.check_owned(CheckLevel::All)?;
+    if let Some(line) = line.filter(|_| !report.text.contains(REPEATED_CPTS_TEST)) {
+        if !report.text.is_empty() && !report.text.ends_with('\n') {
+            report.text.push('\n');
+        }
+        report.text.push_str(line.trim());
+        report.text.push('\n');
+        report.failures += 1;
+    }
+    Ok(report)
 }
 
 /// Whether `detail`, the check of a step's result, fails only [`STORAGE_TESTS`] an operand's check
@@ -877,7 +918,7 @@ pub(crate) fn carried_curve_faults_of_stitch(
     detail: &str,
 ) -> std::result::Result<bool, solidcraft_smlib::Error> {
     let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
-        operands.iter().map(|r| solidcraft_smlib::Brep::from_record(r, true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+        operands.iter().map(|r| operand_check(Judged::Record(r), detail)).collect();
     if !carried_curve_faults(detail, &checks) {
         return Ok(false);
     }
@@ -974,8 +1015,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
-            let checks: Vec<_> =
-                operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
+            let checks: Vec<_> = operands.iter().map(|o| operand_check(Judged::Record(o.record()), &detail)).collect();
             // The operands as bodies, made only for a result that fails no more than warnings.
             let bodies = || operands.iter().filter_map(|o| Body::from_record((**o.record()).clone()).ok()).collect::<Vec<_>>();
             let accepted = inherited(&detail, &checks)
@@ -2385,6 +2425,69 @@ mod tests {
         assert!(accepts_inherited(Some(&cut), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(Some(&cut.clone().without_history()), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(None, &detail, &checks, &[&part, &tool]));
+    }
+
+    /// #38693: cuts of a ball made in turn leave what they leave one by one, to the bit, and run
+    /// once each. From an answer that is refused on they are made again: with the second of five
+    /// refused, the first stays and four run twice, and an error of a cut made on the refused one
+    /// is not the answer. A cut that leaves nothing is the last.
+    #[test]
+    fn cuts_of_a_ball_in_turn_are_the_cuts_one_by_one() {
+        use solidcore_record::Vec3;
+        let bore = |at: Vec3| crate::cylinder(at * 7.0, at, 1.5, 10.0).unwrap();
+        let ball = crate::sphere(Vec3::ZERO, 10.0).unwrap();
+        let bores = [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y].map(bore);
+        let all = crate::sphere(Vec3::ZERO, 20.0).unwrap();
+        let tools: Vec<&Body> = bores.iter().collect();
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut);
+        let ran = |tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>| {
+            let before = crate::smlib_boolean::tries();
+            let (made, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, tools, cut).unwrap());
+            (made, crate::smlib_boolean::tries() - before)
+        };
+        let (one_by_one, _) = validating(Validation::EachFeature, || {
+            let mut left = vec![ball.clone()];
+            for tool in &tools {
+                let next = cut(left.last().unwrap(), tool).unwrap().unwrap();
+                left.push(next);
+            }
+            left.split_off(1)
+        });
+        let same = |made: &[Option<Body>]| {
+            assert_eq!(made.len(), one_by_one.len());
+            for (i, (made, one)) in made.iter().zip(&one_by_one).enumerate() {
+                let made = made.as_ref().expect("a body");
+                assert_eq!(format!("{:?}", made.record()), format!("{:?}", one.record()), "cut {i}");
+                assert_eq!(made.face_count(), 1 + 2 * (i + 1));
+            }
+        };
+
+        let (made, tries) = ran(&tools, &cut);
+        same(&made);
+        assert_eq!(tries, 5);
+        let last = made.last().unwrap().as_ref().unwrap();
+        assert!(last.known.lock().unwrap().check.is_some(), "judged as it was made");
+        check_kept(last).unwrap();
+
+        crate::smlib_boolean::refuse_ahead(1);
+        let (made, tries) = ran(&tools, &cut);
+        same(&made);
+        assert_eq!(tries, 5 + 4);
+
+        let calls = std::cell::Cell::new(0);
+        let fails_once = |a: &Body, b: &Body| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 { Err(crate::KernelError::Failed("on a refused cut".into())) } else { cut(a, b) }
+        };
+        crate::smlib_boolean::refuse_ahead(1);
+        same(&ran(&tools, &fails_once).0);
+        calls.set(0);
+        let (failed, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, &tools, &fails_once));
+        assert!(failed.is_err_and(|e| e.to_string().contains("on a refused cut")), "no cut before it is refused");
+
+        let [x, y, z, ..] = &bores;
+        let (made, tries) = ran(&[x, y, &all, z], &cut);
+        assert_eq!((made.len(), made.last().unwrap().is_none(), tries), (3, true, 3));
     }
 
     /// #37283: a boolean of a part with a ball face runs a second time only where the feature would
