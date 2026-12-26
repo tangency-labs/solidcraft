@@ -8,10 +8,12 @@
 //! - **The place** is the symbol's elbow (the origin [`Weld::draw`] draws from), in millimetres of
 //!   paper from its view's centre. It moves with the view, not with the model.
 //! - **The convention** comes from the drawing's drafting profile when the sheet is drawn (RFC 0025
-//!   4.6), never from the drawing's GD&T standard or units, and is not saved: `asme_y14_5` draws AWS
-//!   A2.4, the ISO profiles draw ISO 2553 — system B only where [`WeldAnnotation::system_b`] is set,
-//!   otherwise system A with the identification line below. Changing the profile re-draws every
-//!   symbol in the new convention.
+//!   4.6), never from the drawing's GD&T standard or units, and is not saved with the symbol: the
+//!   profile says AWS A2.4 or ISO 2553 ([`DraftingProfile::weld_symbols`]), whatever its id is.
+//!   ISO 2553 draws system B only where [`WeldAnnotation::system_b`] is set, otherwise system A
+//!   with the identification line below. Changing the profile re-draws every symbol in the new
+//!   convention. The design's own weld standard changes nothing here; `drawing.check` lists the
+//!   symbols that differ from it.
 //!
 //! At most [`MAX_WELD_ANNOTATIONS`] annotations, listed by id. The view is one of the drawing's, its
 //! controls keep a dimension's reference rules, its place is on paper and its [`Weld`] validates.
@@ -25,25 +27,20 @@ use super::by_id::Record;
 use super::dimension::Status;
 use super::gdt::{Controls, check_at};
 use super::{Drawing, require};
-use crate::drafting_profile::DraftingProfile;
+use crate::drafting_profile::{DraftingProfile, WeldSymbols};
 use crate::{DocError, Document, Model, Result};
 
 /// The most weld annotations a drawing may have.
 pub const MAX_WELD_ANNOTATIONS: usize = 10_000;
 
-/// The built-in profile whose drawings draw weld symbols to AWS A2.4 (RFC 0025 4.6).
-pub const AWS_PROFILE: &str = "asme_y14_5";
-
-/// The convention a drawing with `profile` draws a manual weld symbol in (RFC 0025 4.6): AWS A2.4 on
-/// the ASME profile whatever the symbol asks for; else ISO 2553 — system B where `system_b` is set,
-/// system A (identification line below, ISO 2553:2019 4.7.1 A) anywhere else.
+/// The convention a drawing with `profile` draws a manual weld symbol in (RFC 0025 4.6): AWS A2.4
+/// where the profile says so, whatever the symbol asks for; else ISO 2553, system B where `system_b`
+/// is set, system A (identification line below, ISO 2553:2019 4.7.1 A) anywhere else.
 pub fn drawn_convention(profile: &DraftingProfile, system_b: bool) -> Convention {
-    if profile.id == AWS_PROFILE {
-        Convention::AwsA2_4_2020
-    } else if system_b {
-        Convention::Iso2553_2019B
-    } else {
-        Convention::Iso2553_2019A { identification: IdentificationLine::Below }
+    match profile.weld_symbols {
+        WeldSymbols::AwsA2_4 => Convention::AwsA2_4_2020,
+        WeldSymbols::Iso2553 if system_b => Convention::Iso2553_2019B,
+        WeldSymbols::Iso2553 => Convention::Iso2553_2019A { identification: IdentificationLine::Below },
     }
 }
 
@@ -62,8 +59,8 @@ pub struct WeldAnnotation {
     /// Its elbow, in millimetres of paper from its view's centre: the origin its symbol is drawn from.
     pub at: [f64; 2],
     pub weld: Weld,
-    /// ISO 2553 system B was asked for: drawn under system B on an ISO-profile drawing, and under
-    /// AWS A2.4 on an `asme_y14_5` one, where the profile decides.
+    /// ISO 2553 system B was asked for: drawn so where the drawing's profile says ISO 2553, and to
+    /// AWS A2.4 where it says that, since the profile decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system_b: bool,
 }

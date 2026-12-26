@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::DocError;
 use crate::display_units::{DecimalMarker, DimensionValue, MAX_DECIMALS, NumberFormat, format_dimension, format_number};
-use crate::drafting_profile::DraftingProfile;
+use crate::drafting_profile::{DraftingProfile, WeldSymbols};
 use crate::expr::Kind;
 use crate::tolerance::{DecimalsRow, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation};
 
@@ -164,8 +164,19 @@ fn hostile_profiles_never_panic() {
         json!({"by_range": {"unit": "mm", "ranges": [{"up_to": null, "deviation": 1}, {"up_to": 5, "deviation": 1}], "angle": 1e300}}),
         json!({"by_range": {"unit": "in", "ranges": [{"up_to": 4, "deviation": 0.1}], "angle": null}}),
     ];
-    let fields =
-        ["id", "version", "name", "edition", "number", "length_decimals", "angle_decimals", "tolerance_decimals", "repeat", "general_tolerance"];
+    let fields = [
+        "id",
+        "version",
+        "name",
+        "edition",
+        "number",
+        "length_decimals",
+        "angle_decimals",
+        "tolerance_decimals",
+        "repeat",
+        "general_tolerance",
+        "weld_symbols",
+    ];
     let base = serde_json::to_value(DraftingProfile::default()).unwrap();
     let (mut read, mut accepted) = (0, 0);
     for _ in 0..20_000 {
@@ -242,5 +253,37 @@ fn a_profile_saved_before_general_tolerances_reads_with_none() {
         let read = serde_json::from_value::<DraftingProfile>(saved).unwrap();
         assert_eq!(read.general_tolerance, GeneralTolerance::None);
         assert_eq!(read, p, "{}", p.id);
+    }
+}
+
+/// A profile names the standard its weld symbols follow, and a copy keeps it under any id (#40775).
+/// One saved without it (0.73.0 saved none) takes what that release drew by the id alone, a copy of
+/// the ASME profile under another id included, and is no change to the built-in it copies.
+#[test]
+fn a_profile_names_its_weld_symbols_and_one_saved_without_them_goes_by_its_id() {
+    let read = |saved: Value| serde_json::from_value::<DraftingProfile>(saved);
+    for p in DraftingProfile::library() {
+        let (own, word) = if p.id == "asme_y14_5" { (WeldSymbols::AwsA2_4, "aws_a2_4") } else { (WeldSymbols::Iso2553, "iso2553") };
+        assert_eq!(p.weld_symbols, own, "{}", p.id);
+        let mut copy = serde_json::to_value(&p).unwrap();
+        assert_eq!(copy["weld_symbols"], word, "{}", p.id);
+        copy["id"] = json!("shop");
+        assert_eq!(read(copy).unwrap(), DraftingProfile { id: "shop".into(), ..p.clone() });
+
+        let mut old = serde_json::to_value(&p).unwrap();
+        old.as_object_mut().unwrap().remove("weld_symbols");
+        let opened = read(old.clone()).unwrap();
+        assert_eq!((opened.differs_from_library(), &opened), (None, &p));
+        old["id"] = json!("shop");
+        assert_eq!(read(old).unwrap().weld_symbols, WeldSymbols::Iso2553, "{} under another id", p.id);
+    }
+    // The field decides, not the id: ISO 2553 under the ASME profile's id is saved and read back.
+    let iso = DraftingProfile { weld_symbols: WeldSymbols::Iso2553, ..profile("asme_y14_5") };
+    assert_eq!(read(serde_json::to_value(&iso).unwrap()).unwrap(), iso);
+    assert_eq!(iso.differs_from_library(), Some((2, 2)));
+    for bad in [json!(null), json!("jis_z_3021"), json!("iso2553_2019_a"), json!(2)] {
+        let mut hostile = serde_json::to_value(&iso).unwrap();
+        hostile["weld_symbols"] = bad.clone();
+        assert!(read(hostile).is_err(), "{bad}");
     }
 }

@@ -56,9 +56,9 @@ pub struct ManualWeldAddParams {
     pub at: [f64; 2],
     #[schemars(with = "SymbolSchema")]
     pub weld: Weld,
-    /// ISO 2553 system B (default false, system A): drawn only on an ISO-profile drawing — the
-    /// drawing's drafting profile otherwise decides the convention (AWS A2.4 on `asme_y14_5`), and
-    /// the choice is kept for when the profile is ISO again.
+    /// ISO 2553 system B (default false, system A): drawn only where the drawing's drafting
+    /// profile says ISO 2553. Where its `weld_symbols` say AWS A2.4, that is drawn, and the choice
+    /// is kept for when the profile says ISO 2553 again.
     #[serde(default)]
     pub system_b: Option<bool>,
     /// Check and answer without adding.
@@ -120,7 +120,7 @@ pub struct ChangeResult {
     /// The weld annotation changed or removed.
     pub id: String,
     pub changed: Vec<String>,
-    /// Why it needs attention (for example `system_b` saved under an `asme_y14_5` profile).
+    /// Why it needs attention (for example `system_b` saved under a profile that draws AWS A2.4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attention: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

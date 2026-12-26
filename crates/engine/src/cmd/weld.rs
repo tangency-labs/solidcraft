@@ -17,7 +17,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
 /// The AWS weld symbol standard, as `symbol_standard` names it: it calls a fillet out by its leg.
-const AWS: &str = "aws_a2_4_2020";
+pub(super) const AWS: &str = "aws_a2_4_2020";
 const COPY: TypedContract<WeldCopyParams> = TypedContract::new();
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();

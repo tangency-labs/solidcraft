@@ -255,15 +255,17 @@ Welds and bends already know everything their callouts say, so their callouts ar
 
 **The symbol standard is chosen through the drafting profile, with no new switch.**
 
-- **On a drawing,** the drafting profile picks the convention. An ISO profile (`iso_129_1`, `iso_decimal_point`)
-  draws ISO 2553, and the `asme_y14_5` profile draws AWS A2.4. `symbol_drawing::Convention` is already a rendering
-  choice that never changes what the weld means.
+- **On a drawing,** the drafting profile picks the convention, in a field of its own (`weld_symbols`, #40775). The
+  built-in ISO profiles (`iso_129_1`, `iso_decimal_point`) say ISO 2553, and `asme_y14_5` says AWS A2.4. A copy keeps
+  the field under any id. `symbol_drawing::Convention` is already a rendering choice that never changes what the weld
+  means.
 - **In 3D,** the component's annotation standard (ISO or ASME, the same choice its GD&T uses, 4.1) picks it the same
   way.
 - **ISO 2553 system A or B:** a weld whose `symbol_standard` is `iso2553_2019_b` draws system B wherever the
   standard is ISO, and any other weld draws system A.
 - **A mismatch** between a weld's family (which also picks its tolerance tables in `weld_tolerance`) and the
-  profile's is a check finding. It is never refused and never changed silently.
+  profile's is a check finding. It is never refused and never changed silently. `drawing.check` lists each weld
+  annotation drawn to another standard than the design's own (`weld.standard`) as `weld_standard_mismatch`.
 
 **Bend notes**
 

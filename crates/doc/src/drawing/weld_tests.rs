@@ -112,6 +112,10 @@ fn the_drafting_profile_picks_the_convention() {
     let asme = profile("asme_y14_5");
     assert_eq!(drawn_convention(asme, false), Convention::AwsA2_4_2020);
     assert_eq!(drawn_convention(asme, true), Convention::AwsA2_4_2020, "the ASME profile draws AWS whatever system_b says");
+    // The id is only a name: a company's copy draws what the profile it was made from does.
+    let shop = |of: &DraftingProfile| DraftingProfile { id: "shop".into(), ..of.clone() };
+    assert_eq!(drawn_convention(&shop(asme), false), Convention::AwsA2_4_2020);
+    assert_eq!(drawn_convention(&shop(profile("iso_129_1")), true), Convention::Iso2553_2019B);
 }
 
 #[test]

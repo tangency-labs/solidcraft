@@ -127,7 +127,8 @@ pub struct DrawingSheetShortReply {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DrawingSetParams {
-    /// A built-in id or complete profile record, copied into this drawing to format its dimensions.
+    /// A built-in id or complete profile record, copied into this drawing to format its dimensions
+    /// and choose the standard of its weld symbols.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfileParam")]
     pub profile: Option<ProfileParam>,
@@ -217,6 +218,8 @@ impl JsonSchema for ProfileParam {
                     "unit":{"type":"string"},"angle":{"type":["number","null"]},"ranges":{"type":"array","items":{
                         "type":"object","required":["deviation"],"additionalProperties":false,
                         "properties":{"up_to":{"type":["number","null"]},"deviation":{"type":"number"}}}}}}}}]});
+        use solidcraft_doc::drafting_profile::WeldSymbols;
+        let weld_symbols = json!({"enum":[WeldSymbols::Iso2553, WeldSymbols::AwsA2_4], "description":"The standard the drawing's weld symbols are drawn to: ISO 2553 (system A or B is each symbol's own) or AWS A2.4. Left out: aws_a2_4 for the id asme_y14_5, iso2553 for any other."});
         let border_zones = json!({"type":["object","null"],"additionalProperties":false,
             "required":["cap_mm","min_cap_mm","strip_mm","tight_strip_mm"],"properties":{
                 "cap_mm":{"type":"number","minimum":2,"maximum":5000},"min_cap_mm":{"type":"number","minimum":2,"maximum":5000},
@@ -232,7 +235,7 @@ impl JsonSchema for ProfileParam {
                 "trailing_zeros":{"type":"boolean"},"ties":{"enum":["half_even","half_away_from_zero"]}}},
             "length_decimals":decimals,"angle_decimals":decimals,"tolerance_decimals":decimals,
             "repeat":{"enum":["times","x"]},"general_tolerance":general,"trailing_zeros_outside_mm":{"type":"boolean"},
-            "border_zones":border_zones
+            "border_zones":border_zones,"weld_symbols":weld_symbols
         }}]})
     }
 }

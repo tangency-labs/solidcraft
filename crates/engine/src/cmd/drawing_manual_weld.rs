@@ -7,7 +7,7 @@
 //! Adding or editing refuses a broken reference (when `controls` is set) or a symbol the
 //! drawing's units, font or drawn convention refuse. The convention follows the drawing's
 //! drafting profile at draw time (RFC 0025 4.6), so it is never saved: the one choice kept per
-//! symbol is ISO 2553 system B, drawn only on ISO-profile drawings. Later model or drawing changes
+//! symbol is ISO 2553 system B, drawn only where the profile says ISO 2553. Later model or drawing changes
 //! never delete or alter the annotation: `drawing.manual_weld.inspect` and `drawing.check` report
 //! what now needs attention.
 
@@ -44,7 +44,7 @@ const MANUAL_WELD_CONTRACT: TypedContract<ManualWeldParams> = TypedContract::new
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(MANUAL_WELD_ADD, "Add Manual Weld Symbol", crate::checked!("drawing.manual_weld.add", weld_add))
         .icon("new").in_drawing().doc_only().contract(&MANUAL_WELD_ADD_CONTRACT).output(output_schema_for::<ManualWeldResult>)
-        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls: {edge: pick} or {face: {face: pick, end: [x, y]}} (no dimension); at: [x, y] the symbol's elbow, paper mm from the view's centre; weld: {arrow_side?, other_side?, all_round, field, tail?}; system_b?: ISO 2553 system B instead of system A (default false; drawn only on an ISO-profile drawing — the drawing's drafting profile otherwise picks the convention: AWS A2.4 on asme_y14_5, ISO 2553-A, identification line below, elsewhere); dry_run? → {weld, view, record, drawn_to, text?, status, attention, dry_run}. One undo step."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); controls: {edge: pick} or {face: {face: pick, end: [x, y]}} (no dimension); at: [x, y] the symbol's elbow, paper mm from the view's centre; weld: {arrow_side?, other_side?, all_round, field, tail?}; system_b?: ISO 2553 system B instead of system A (default false; drawn only where the drawing's drafting profile says ISO 2553; where its weld_symbols say aws_a2_4, AWS A2.4 is drawn whatever system_b says. Without system_b ISO 2553 draws system A, identification line below); dry_run? → {weld, view, record, drawn_to, text?, status, attention, dry_run}. One undo step."),
     CommandSpec::new(MANUAL_WELD_EDIT, "Edit Manual Weld Symbol", crate::checked!("drawing.manual_weld.edit", weld_edit))
         .icon("edit").in_drawing().doc_only().contract(&MANUAL_WELD_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("weld: id; set: {controls?, at?, weld?, system_b?}; dry_run? → what changed. Editing weld, system_b or at succeeds even if the model reference is lost; changing controls requires a live reference. One undo step if changed."),
@@ -61,7 +61,7 @@ fn json(value: impl serde::Serialize) -> Result<Value> {
 }
 
 /// A drawn convention's name, as a weld's `symbol_standard` names it.
-fn standard_word(convention: Convention) -> &'static str {
+pub(super) fn standard_word(convention: Convention) -> &'static str {
     match convention {
         Convention::Iso2553_2019A { .. } => "iso2553_2019_a",
         Convention::Iso2553_2019B => "iso2553_2019_b",
@@ -108,8 +108,8 @@ fn weld_add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.resolve(s, MANUAL_WELD_ADD)?;
     record.view(view).ok_or_else(|| bad(MANUAL_WELD_ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let controls = read_controls(s, &record, view, &request.controls, MANUAL_WELD_ADD)?;
-    // The profile decides the drawn convention; `system_b` is only saved, to be honoured on an
-    // ISO-profile drawing (kept, unrefused, on an ASME one, where AWS A2.4 draws instead).
+    // The profile decides the drawn convention; `system_b` is only saved, to be honoured where the
+    // profile says ISO 2553 (kept, unrefused, where it says AWS A2.4, which draws instead).
     let system_b = request.system_b.unwrap_or(false);
     let convention = drawn_convention(record.drafting_profile(), system_b);
     request.weld.validate().map_err(|e| bad(MANUAL_WELD_ADD, e.0))?;
