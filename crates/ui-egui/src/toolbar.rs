@@ -700,10 +700,10 @@ impl FileAction {
             // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
             Self::Undo => {
                 if !crate::tools::undo_spline_point(app) {
-                    drop(app.run("edit.undo", json!({})));
+                    app.undo_or_redo("edit.undo");
                 }
             }
-            Self::Redo => drop(app.run("edit.redo", json!({}))),
+            Self::Redo => app.undo_or_redo("edit.redo"),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -3756,7 +3756,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             let key = crate::keymap::key_name(press.key, press.raw);
             let commands = crate::keymap::commands_for(app, &key);
             if let Some(id) = ["edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) {
-                drop(app.run(id, json!({})));
+                app.undo_or_redo(id);
                 handled.push((press.key, press.raw));
             }
         }
@@ -3969,7 +3969,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         continue;
                     }
                     match crate::keymap::command_for(app, &key) {
-                        Some(id @ ("edit.undo" | "edit.redo")) => drop(app.run(id, json!({}))),
+                        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
                         _ => crate::keymap::press(app, &key, repeat),
                     }
                 }

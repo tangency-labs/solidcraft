@@ -425,6 +425,12 @@ impl SolveApp {
         pending.or(queued)
     }
 
+    /// Undo or Redo (`id`) from its keys or its button. While a command computes off the window
+    /// thread it waits its turn, so it takes back that command and not the step before it.
+    pub(crate) fn undo_or_redo(&mut self, id: &str) {
+        drop(if self.deferred.is_some() { self.run_heavy(id, serde_json::json!({})) } else { self.run(id, serde_json::json!({})) });
+    }
+
     /// Run a command that may recompute much of the history, off the window thread when it takes
     /// a while (see the module notes). `Ok(Null)` when it is left computing or waiting its turn:
     /// its outcome then shows as any command's does (an error in the status line).

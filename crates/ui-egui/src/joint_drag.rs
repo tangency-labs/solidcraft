@@ -1659,6 +1659,42 @@ mod tests {
         assert!(arm_at(&h, end).dist(end) < 1e-9);
     }
 
+    /// Undo while a release computes, by its keys or its button, waits its turn: it takes back
+    /// that move, not the step before it.
+    #[test]
+    fn undo_during_a_slow_release_takes_that_move_back() {
+        for by_key in [true, false] {
+            let (mut h, end, _, _, gate) = computing_release();
+            let undo = h.app.session.undo.len();
+            assert!(undo > 0, "a step before the drag");
+            if by_key {
+                let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+                let key = |pressed| egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers };
+                h.app.synthetic.extend([egui::Event::ModifiersChanged(modifiers), key(true), key(false)]);
+                h.frame();
+                h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            } else {
+                crate::toolbar::FileAction::Undo.run(&mut h.app);
+            }
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), undo, "by key {by_key}: the step before the drag stays");
+            assert_eq!(h.app.deferred_queue.len(), 1, "by key {by_key}: the undo waits");
+            // The move's evaluation, then the undo's.
+            for _ in 0..2 {
+                gate.send(()).unwrap();
+            }
+            settle(&mut h);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "the undo did not run");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                h.frame();
+            }
+            assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (undo, 1), "by key {by_key}");
+            assert!(arm_at(&h, end).dist(end) < 1e-9, "by key {by_key}: the arm is back where it was");
+        }
+    }
+
     /// Cancel on the Computing toast drops a release computing: the part goes back.
     #[test]
     fn cancelling_a_slow_release_puts_the_part_back() {
