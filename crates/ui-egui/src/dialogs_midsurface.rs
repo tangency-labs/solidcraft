@@ -69,6 +69,11 @@ pub struct MidOpts {
     /// How far the sheets may lie from the true mid-surface, kept from an edited feature (no box);
     /// empty is the engine's default for each wall. Sent with the command so a rebuild keeps it.
     pub tolerance: String,
+    /// What the sheets do where a wall steps in thickness, and the level of a sheet that runs
+    /// through, kept from an edited feature (no box): sent back as they are, so that an edit here
+    /// changes neither.
+    pub steps: solidcraft_engine::doc::MidsurfaceSteps,
+    pub level: String,
     pub carry_holes: bool,
     /// Holes no wider than this are filled; empty keeps all.
     pub suppress_holes_below: String,
@@ -97,6 +102,8 @@ impl Default for MidOpts {
             min_thickness: String::new(),
             min_aspect: None,
             tolerance: String::new(),
+            steps: solidcraft_engine::doc::MidsurfaceSteps::Apart,
+            level: String::new(),
             carry_holes: true,
             suppress_holes_below: String::new(),
             keep_original: true,
@@ -351,6 +358,20 @@ pub fn command(o: &MidOpts, inputs: &[SelInput]) -> Result<(&'static str, Value)
     if !o.tolerance.trim().is_empty() {
         p["tolerance"] = json!(o.tolerance);
     }
+    if !o.steps.is_apart() {
+        p["steps"] = json!(o.steps);
+    }
+    // A sheet on one level runs on through every thickness its wall steps to, ticked or not: one
+    // whose Build is off is left out by name.
+    if o.steps == solidcraft_engine::doc::MidsurfaceSteps::OneLevel {
+        let unticked: Vec<Value> = o.pairs.iter().filter(|x| !x.build).map(|x| x.points.clone()).collect();
+        if !unticked.is_empty() {
+            p["exclude_pairs"] = json!(unticked);
+        }
+    }
+    if !o.level.trim().is_empty() {
+        p["level"] = json!(o.level);
+    }
     Ok(("surface.midsurface", p))
 }
 
@@ -369,6 +390,8 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         stitch,
         remove_original,
         tolerance,
+        steps,
+        level,
     } = kind
     else {
         return None;
@@ -385,6 +408,8 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         min_thickness: min_thickness.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         min_aspect: *min_aspect,
         tolerance: tolerance.as_ref().map(|e| e.to_string()).unwrap_or_default(),
+        steps: *steps,
+        level: level.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         carry_holes: *carry_holes,
         suppress_holes_below: suppress_holes_below.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         keep_original: !*remove_original,
@@ -488,6 +513,22 @@ mod tests {
         // None stored: the key is left out (the engine's default of 0).
         let (_, p) = command(&MidOpts { min_thickness: String::new(), ..o.clone() }, &ins).unwrap();
         assert!(p.get("min_thickness").is_none());
+        // A stored choice at the steps (no box either) goes back the same way, and the default is
+        // left out.
+        assert!(p.get("steps").is_none() && p.get("level").is_none());
+        let kept = MidOpts { steps: solidcraft_engine::doc::MidsurfaceSteps::OneLevel, level: "1 mm".into(), ..o.clone() };
+        let (_, p) = command(&kept, &ins).unwrap();
+        assert_eq!((&p["steps"], &p["level"]), (&json!("one_level"), &json!("1 mm")));
+        assert!(p.get("exclude_pairs").is_none());
+        // On one level the engine adds the thicknesses a ticked wall steps to: a card whose Build
+        // is off is named, so that it stays out. With each thickness on its own nothing is added.
+        let mut two = kept.clone();
+        two.pairs.push(Proposed { points: json!([[9, 1, 4], [9, 1, 0]]), found: None, notes: Vec::new(), build: false });
+        let (_, p) = command(&two, &ins).unwrap();
+        assert_eq!((&p["pairs"], &p["exclude_pairs"]), (&json!([[[1, 1, 2], [1, 1, 0]]]), &json!([[[9, 1, 4], [9, 1, 0]]])));
+        two.steps = solidcraft_engine::doc::MidsurfaceSteps::Connected;
+        assert!(command(&two, &ins).unwrap().1.get("exclude_pairs").is_none());
+        let (_, p) = command(&o, &ins).unwrap();
         // A stored tolerance (no box either) goes back the same way, and none stored is left out.
         assert!(p.get("tolerance").is_none());
         let (_, p) = command(&MidOpts { tolerance: "0.01 mm".into(), ..o.clone() }, &ins).unwrap();
@@ -595,6 +636,8 @@ mod tests {
             min_thickness,
             min_aspect,
             tolerance,
+            steps,
+            level,
             carry_holes,
             suppress_holes_below,
             keep_original,
@@ -611,6 +654,8 @@ mod tests {
             format!("min_thickness {min_thickness:?}"),
             format!("min_aspect {min_aspect:?}"),
             format!("tolerance {tolerance:?}"),
+            format!("steps {steps:?}"),
+            format!("level {level:?}"),
             format!("carry_holes {carry_holes}"),
             format!("suppress_holes_below {suppress_holes_below:?}"),
             format!("keep_original {keep_original}"),

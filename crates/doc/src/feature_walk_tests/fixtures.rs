@@ -413,7 +413,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "surface_midsurface",
             json!({"type": "surface_midsurface", "faces": [o, o], "max_thickness": "smid.max_thickness", "min_thickness": "smid.min_thickness",
-                "suppress_holes_below": "smid.suppress_holes_below"}),
+                "suppress_holes_below": "smid.suppress_holes_below", "steps": "one_level", "level": "smid.level"}),
         ),
         (
             "surface_fillet",

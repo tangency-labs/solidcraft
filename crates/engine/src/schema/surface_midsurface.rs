@@ -68,6 +68,12 @@ pub struct MidsurfaceParams {
     #[serde(default)]
     #[schemars(length(max = 10000))]
     pub exclude: Option<Vec<Point3>>,
+    /// Pairs not to build, given as in `pairs`, 10,000 at most. With `steps: one_level` they also
+    /// stay out of the sheet that runs through their wall: the way to leave one thickness out of it
+    /// that has its flat side in common with the others. Default: none.
+    #[serde(default)]
+    #[schemars(length(max = 10000))]
+    pub exclude_pairs: Option<Vec<[Point3; 2]>>,
     /// Also build the pairs that need a decision (chunky, partial, competing, blocked). A round
     /// wall whose two faces do not cover the same part of the wall (partial, or an opening in one
     /// face only) is not built even then: the reply's `warning` names its faces. Default: false.
@@ -106,8 +112,41 @@ pub struct MidsurfaceParams {
     /// tolerance can tell. Flat, drafted and round walls' sheets are exact and do not read it.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// What the sheets do where a wall steps in thickness: at a pad, a boss, a recess or a change
+    /// of plate, where one flat side runs on under two thicknesses. Default: `apart`. With
+    /// `one_level` or `connected`, a pad or recess no longer leaves its wall needing a decision,
+    /// however much of it it covers.
+    #[serde(default)]
+    pub steps: Option<MidsurfaceSteps>,
+    /// With `steps: one_level`, how far the sheet lies from the wall's flat side (the face both
+    /// thicknesses have in common): 0 on it, at most the wall's thickest. It holds for every wall
+    /// that steps, and no other. Refused for a wall that steps on both sides, which has no flat
+    /// side. Default: halfway through the wall's main thickness, the one whose sheets cover the
+    /// most, what pads stand on counted in; the thinner of two that cover as much.
+    #[serde(default)]
+    pub level: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// What Midsurface's sheets do where a wall steps in thickness.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MidsurfaceSteps {
+    /// Each thickness is a wall of its own, its sheet halfway through it: the sheets either side
+    /// of a step stand apart, and where two cover the same part neither is built without being
+    /// chosen.
+    Apart,
+    /// One sheet runs through the whole wall on one level (`level`) and carries the main wall's
+    /// thickness; the reply's `warning` names each thickness it runs through. The feature stores
+    /// the pairs of all the thicknesses, also those needing a decision, except those `exclude` or
+    /// `exclude_pairs` leaves out.
+    OneLevel,
+    /// Each thickness has its sheet halfway through it, over its own part of the wall, and a face
+    /// joins the two sheets' edges at the step: across a straight step, square or leaning, or
+    /// round a whole pad or recess with square sides. Any other step along a curve is not
+    /// connected, and the reply's `warning` says so. The faces between come after the sheets.
+    Connected,
 }
 
 /// Propose the mid-surface pairs of a thin-walled solid, without changing the design: each pair

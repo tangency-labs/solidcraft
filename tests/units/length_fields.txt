@@ -1704,6 +1704,8 @@ surface.loft .sections[].profiles<Profiles>[].point Point2
 surface.match .edges[] Point3
 surface.match .faces[] Point3
 surface.midsurface .exclude[] Point3
+surface.midsurface .exclude_pairs[][] Point3
+surface.midsurface .level LengthExpr
 surface.midsurface .max_thickness LengthExpr
 surface.midsurface .min_thickness LengthExpr
 surface.midsurface .pairs[][] Point3

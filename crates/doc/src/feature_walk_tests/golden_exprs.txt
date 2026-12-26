@@ -694,7 +694,8 @@ surface_midsurface
     Max thickness = smid.max_thickness (Length)
     Min thickness = smid.min_thickness (Length)
     Fill holes below = smid.suppress_holes_below (Length)
-  expressions: smid.max_thickness, smid.min_thickness, smid.suppress_holes_below
+    Level = smid.level (Length)
+  expressions: smid.max_thickness, smid.min_thickness, smid.suppress_holes_below, smid.level
 surface_fillet
   inputs:
     Radius = sfil.radius (Length)

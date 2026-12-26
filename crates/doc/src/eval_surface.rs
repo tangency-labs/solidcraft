@@ -1682,6 +1682,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stitch,
             remove_original,
             tolerance,
+            steps,
+            level,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1718,19 +1720,46 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 None => 0.0,
             };
+            let level = level.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?;
+            // As the command refuses it: an edit of the feature's fields does not pass there.
+            if level.is_some() && *steps != crate::MidsurfaceSteps::OneLevel {
+                return Err(DocError::Invalid(
+                    "Midsurface: `level` places the sheet of a wall that steps when `steps` is one_level: leave it out, or give that".into(),
+                ));
+            }
+            let steps = match steps {
+                crate::MidsurfaceSteps::Apart => mid::StepMode::Apart,
+                crate::MidsurfaceSteps::OneLevel => mid::StepMode::Level(level),
+                crate::MidsurfaceSteps::Connected => mid::StepMode::Connected,
+            };
             let defaults = mid::Options::default();
             let opts = mid::Options {
                 min_thickness: min,
                 max_thickness: max,
                 min_aspect: min_aspect.unwrap_or(defaults.min_aspect),
                 mid_tolerance,
+                steps,
                 ..defaults
             };
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
-            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
+            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below, steps };
             let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch)?;
-            let notes = mid::report_chosen(&analysis, &chosen, &sheets);
+            let mut notes = mid::report_chosen(&analysis, &chosen, &sheets);
+            // The pairs were stored for the walls as they stepped then, or before the steps were
+            // asked for: a thickness that is not among them is left out, and said.
+            if let mid::StepMode::Level(_) = steps {
+                let missing: Vec<[usize; 2]> = mid::with_their_steps(&mb.body, &analysis, chosen.clone(), &[], &[])
+                    .iter()
+                    .filter(|p| !chosen.iter().any(|c| c.faces == p.faces))
+                    .map(|p| p.faces)
+                    .collect();
+                if !missing.is_empty() {
+                    notes.push(format!(
+                        "the walls built also step to the pairs of faces {missing:?}, which are not among this feature's: the sheet does not run on there; add them to `pairs`"
+                    ));
+                }
+            }
             mid::something_built(&sheets, &notes)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.

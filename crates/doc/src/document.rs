@@ -654,6 +654,26 @@ pub enum Direction {
     Symmetric,
 }
 
+/// What a Midsurface's sheets do where a wall steps in thickness (`surface.midsurface`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidsurfaceSteps {
+    /// Each thickness is a wall of its own: the sheets either side of a step stand apart.
+    #[default]
+    Apart,
+    /// One sheet through the whole wall, on one level.
+    OneLevel,
+    /// Each thickness on its own level, with a face between the two sheets at each step.
+    Connected,
+}
+
+impl MidsurfaceSteps {
+    /// Whether steps are left apart, as every design saved before the choice leaves them.
+    pub fn is_apart(&self) -> bool {
+        *self == MidsurfaceSteps::Apart
+    }
+}
+
 /// The direction a ruled surface leaves its edges (`surface.ruled`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4553,6 +4573,15 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// What the sheets do where a wall steps in thickness (#32886). Missing, a design saved
+        /// before it: each thickness is a wall of its own.
+        #[serde(default, skip_serializing_if = "MidsurfaceSteps::is_apart")]
+        steps: MidsurfaceSteps,
+        /// With `steps: one_level`, how far the sheet lies from its wall's flat side; `None`,
+        /// halfway through its main wall.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Level")]
+        level: Option<Expr>,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the

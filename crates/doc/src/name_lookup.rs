@@ -5026,6 +5026,8 @@ mod tests {
             stitch: true,
             remove_original: false,
             tolerance: None,
+            steps: crate::MidsurfaceSteps::Apart,
+            level: None,
         };
         let id = doc.add_feature(midsurface, None).unwrap();
         model.evaluate(&doc);

@@ -55,6 +55,10 @@ use crate::sheet_surface_convert::{cylinder_chart, cylinder_chart_in, face_regio
 use crate::{DocError, Result};
 use solidcraft_feature_sheet_metal::Query;
 
+mod steps;
+use steps::{NO_STEP, ONE_LEVEL, Settled, Stepped};
+pub use steps::{StepMode, any_step, limit_with_steps, with_their_steps};
+
 /// The most faces a body may have to be analysed.
 pub const MAX_FACES: usize = 20_000;
 
@@ -101,13 +105,16 @@ pub struct Options {
     /// wall's default ([`free_tolerance`]). Flat and round walls' sheets are exact and do not read
     /// it.
     pub mid_tolerance: f64,
+    /// What a build does where a wall steps in thickness. Once that is said, a pad or recess on a
+    /// wall no longer leaves the wall for a decision, however much of it it covers.
+    pub steps: StepMode,
 }
 
 impl Default for Options {
     /// The recommended limits: any thickness up to 10 mm, aspect 5, tolerance from the body, each
     /// freeform wall's own mid-surface tolerance.
     fn default() -> Options {
-        Options { min_thickness: 0.0, max_thickness: 10.0, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }
+        Options { min_thickness: 0.0, max_thickness: 10.0, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0, steps: StepMode::Apart }
     }
 }
 
@@ -232,9 +239,32 @@ pub struct Pair {
     /// its regions are polygons), so a comparison of it is on chords even where `shared` has no
     /// curve of its own.
     chords: bool,
+    /// What the pair takes in of the steps of its wall ([`StepMode`]): nothing until a build settles
+    /// them.
+    stepped: Stepped,
 }
 
 impl Pair {
+    /// Whether face `f` is one of the pair's two, or carries one of them on at a step.
+    fn holds(&self, f: usize) -> bool {
+        self.faces.contains(&f) || self.stepped.also.iter().any(|side| side.contains(&f))
+    }
+
+    /// Whether the pair is of the two faces `two`, whichever comes first.
+    pub fn is_of(&self, [a, b]: [usize; 2]) -> bool {
+        self.faces == [a, b] || self.faces == [b, a]
+    }
+
+    /// Whether a face bordering the faces `beside` closes the wall: it borders one on each side.
+    fn closed_by(&self, beside: &[usize]) -> bool {
+        self.faces.iter().zip(&self.stepped.also).all(|(f, also)| beside.contains(f) || also.iter().any(|g| beside.contains(g)))
+    }
+
+    /// The pair's faces, those that carry them on at a step included.
+    fn all_faces(&self) -> impl Iterator<Item = usize> + '_ {
+        self.faces.iter().chain(self.stepped.also.iter().flatten()).copied()
+    }
+
     /// Whether the wall is round (two coaxial cylinders).
     pub fn is_round(&self) -> bool {
         self.round.is_some() && self.free.is_none()
@@ -474,7 +504,7 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         // already for every edge a joint is read on (`edges_between`), else for this one alone.
         let is_tangent = || middle.is_some_and(|m| smooth.unwrap_or_else(|| smooth_all(body, &[m]).is_some_and(|s| s.first() == Some(&true))));
         for (flat_face, round_face) in [(fa, fb), (fb, fa)] {
-            for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(&flat_face)) {
+            for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.holds(flat_face)) {
                 for (ri, pr) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&round_face)) {
                     let (Some(round), Wall::Round { axis_point, axis, inner, outer }) = (&pr.round, pr.wall) else { continue };
                     let tangent = is_tangent();
@@ -616,16 +646,17 @@ fn edges_between(body: &Body, q: &Query, pairs: &[Pair]) -> Vec<Between> {
 /// flat pair holds one face and a round pair with a round wall the other, or two round pairs
 /// sharing no face hold one each.
 fn asks_tangent(pairs: &[Pair], [fa, fb]: [usize; 2]) -> bool {
-    let flat = |f: usize| pairs.iter().any(|p| p.round.is_none() && p.faces.contains(&f));
+    let flat = |f: usize| pairs.iter().any(|p| p.round.is_none() && p.holds(f));
     let round = |f: usize| pairs.iter().any(|p| p.round.is_some() && matches!(p.wall, Wall::Round { .. }) && p.faces.contains(&f));
     // Two round walls, or a freeform wall and any other, sharing no face.
     let meeting = |first: &dyn Fn(&Pair) -> bool, second: &dyn Fn(&Pair) -> bool| {
         fa != fb
             && pairs.iter().enumerate().any(|(ia, pa)| {
-                pa.faces.contains(&fa)
-                    && pairs.iter().enumerate().any(|(ib, pb)| {
-                        ia != ib && pb.faces.contains(&fb) && first(pa) && second(pb) && !pa.faces.iter().any(|f| pb.faces.contains(f))
-                    })
+                pa.holds(fa)
+                    && pairs
+                        .iter()
+                        .enumerate()
+                        .any(|(ib, pb)| ia != ib && pb.holds(fb) && first(pa) && second(pb) && !pa.faces.iter().any(|f| pb.faces.contains(f)))
             })
     };
     let rounds = || meeting(&|p| p.is_round(), &|p| p.is_round());
@@ -1222,6 +1253,7 @@ fn round_pair(
         round: Some(Round { sheet_face, whole, full, holes }),
         free: None,
         chords: false,
+        stepped: Stepped::default(),
     }))
 }
 
@@ -1407,6 +1439,7 @@ fn free_pair(look: &Look, w: &OffsetWall) -> Result<FreeRead> {
             cut_at: ends.map(|e| e.cut_at).unwrap_or_default(),
         }),
         chords: false,
+        stepped: Stepped::default(),
     })))
 }
 
@@ -1803,7 +1836,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             }
         }
     }
-    for (wall, patches) in rivalries(&mut pairs, tol)? {
+    for (wall, patches) in rivalries(&mut pairs, tol, opts.steps.patch_share())? {
         let a = pairs.get(wall).and_then(|p| p.faces.first()).and_then(|f| flats.get(*f)).and_then(Option::as_ref);
         if let Some(a) = a {
             unblock_from_patches(&q, a, &mut pairs, (wall, &patches), &samples, tol);
@@ -1911,9 +1944,9 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
 /// reinforcement pad around a hole, two halves of a wall).
 const PATCH_SHARE: f64 = 0.05;
 
-/// Whether what `patch` covers is a small part of what `wall` covers, and no other part: of two
-/// competing flat pairs that share `area` mm².
-fn patch_on(patch: &Pair, wall: &Pair, area: f64, sag: f64) -> bool {
+/// Whether what `patch` covers is a small part of what `wall` covers (no more than `share`), and no
+/// other part: of two competing flat pairs that share `area` mm².
+fn patch_on(patch: &Pair, wall: &Pair, area: f64, sag: f64, share: f64) -> bool {
     // `area` is read on chords within `sag`: a round patch is measured the same way, or its exact
     // area would always look larger than what it shares.
     let own = if has_curves(patch) {
@@ -1921,7 +1954,7 @@ fn patch_on(patch: &Pair, wall: &Pair, area: f64, sag: f64) -> bool {
     } else {
         patch.overlap_area
     };
-    patch.draft == 0.0 && wall.draft == 0.0 && area >= own * (1.0 - 1e-6) && patch.overlap_area <= wall.overlap_area * PATCH_SHARE
+    patch.draft == 0.0 && wall.draft == 0.0 && area >= own * (1.0 - 1e-6) && patch.overlap_area <= wall.overlap_area * share
 }
 
 /// A recess that is a patch on flat pair `wall` has its floor and sides between the wall's two
@@ -1990,9 +2023,11 @@ fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<
 /// can stand apart (a drafted pair beside a flat one) is where they meet, not a competition.
 ///
 /// A flat pair whose only competitors are patches on it ([`patch_on`]), together standing on no
-/// more than [`PATCH_SHARE`] of it ([`patched_area`]), is not left for a decision: the patches are.
-/// Returns each such pair with its patches.
-fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
+/// more than `share` of it ([`patched_area`]), is not left for a decision: the patches are, unless
+/// `share` is all of it, when the caller has said what the steps between them do
+/// ([`StepMode::patch_share`]) and no choice is left between them. Returns each such pair with its
+/// patches.
+fn rivalries(pairs: &mut [Pair], tol: f64, share: f64) -> Result<Vec<(usize, Vec<usize>)>> {
     let slack = tol.clamp(1e-9, 1e-4);
     // Curved edges are compared on chords as fine as the outlines are read.
     let sag = tol * 100.0;
@@ -2080,7 +2115,7 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
                     continue;
                 }
                 for (patch, wall, under) in [(i, j, r), (j, i, p)] {
-                    if pairs.get(patch).is_some_and(|x| patch_on(x, under, area, finer))
+                    if pairs.get(patch).is_some_and(|x| patch_on(x, under, area, finer, share))
                         && let Some(slot) = patches.get_mut(wall)
                     {
                         slot.push(patch);
@@ -2105,18 +2140,39 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
             slot.push(back);
         }
     }
-    let mut walls = Vec::new();
-    for (i, (notes, on_it)) in rivalry.iter_mut().zip(patches).enumerate() {
-        if on_it.is_empty() || on_it.len() != notes.len() {
-            continue;
+    let mut walls: Vec<(usize, Vec<usize>)> = Vec::new();
+    // With every share taken, a wall cleared leaves its patches with no rival below them, and one
+    // of those with patches of its own (a pad on a pad) can then be cleared too.
+    loop {
+        let mut cleared: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (i, (notes, on_it)) in rivalry.iter_mut().zip(&mut patches).enumerate() {
+            if on_it.is_empty() || on_it.len() != notes.len() {
+                continue;
+            }
+            let under: Vec<&Pair> = on_it.iter().filter_map(|j| pairs.get(*j)).collect();
+            let wall = pairs.get(i).is_some_and(|p| patched_area(p, &under, sag, slack).is_some_and(|a| a <= p.overlap_area * share));
+            if wall {
+                notes.clear();
+                cleared.push((i, std::mem::take(on_it)));
+            }
         }
-        let under: Vec<&Pair> = on_it.iter().filter_map(|j| pairs.get(*j)).collect();
-        let wall = pairs.get(i).is_some_and(|p| patched_area(p, &under, sag, slack).is_some_and(|a| a <= p.overlap_area * PATCH_SHARE));
-        if wall {
-            notes.clear();
-            walls.push((i, on_it));
+        let more = share >= 1.0 && !cleared.is_empty();
+        if more {
+            for (wall, on_it) in &cleared {
+                let Some(under) = pairs.get(*wall).map(|p| format!("competes with the pair of faces {:?}:", p.faces)) else { continue };
+                for patch in on_it {
+                    if let Some(notes) = rivalry.get_mut(*patch) {
+                        notes.retain(|n| !n.starts_with(&under));
+                    }
+                }
+            }
+        }
+        walls.append(&mut cleared);
+        if !more {
+            break;
         }
     }
+    walls.sort_by_key(|(i, _)| *i);
     for (p, notes) in pairs.iter_mut().zip(rivalry) {
         if !notes.is_empty() {
             p.confidence = Confidence::Review;
@@ -2750,6 +2806,7 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         round: None,
         free: None,
         chords: false,
+        stepped: Stepped::default(),
     }))
 }
 
@@ -3239,6 +3296,7 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
         free: None,
         // Read as polygons through the faces' edge points: curved edges are chords here.
         chords: !(straight_edged(q, faces[0]) && straight_edged(q, faces[1])),
+        stepped: Stepped::default(),
     })))
 }
 
@@ -3271,6 +3329,8 @@ pub struct Sheet {
     /// The holes through the sheet (an opening through both faces of the pair), in `frame`'s
     /// coordinates: round ones stay round.
     pub holes: Vec<Loop2>,
+    /// What it takes in of the steps of its wall ([`StepMode`]).
+    stepped: Stepped,
     /// What the analyst should know: what was left out.
     pub notes: Vec<String>,
 }
@@ -3346,11 +3406,13 @@ pub struct Build {
     pub carry_holes: bool,
     /// Holes no larger across than this (mm) are filled over; 0 keeps all.
     pub suppress_holes_below: f64,
+    /// What a sheet does where its wall steps in thickness.
+    pub steps: StepMode,
 }
 
 impl Default for Build {
     fn default() -> Build {
-        Build { carry_holes: true, suppress_holes_below: 0.0 }
+        Build { carry_holes: true, suppress_holes_below: 0.0, steps: StepMode::Apart }
     }
 }
 
@@ -3633,6 +3695,10 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
     let tol = (body.size() * 1e-6).max(1e-6);
     let matching = tol * 100.0;
     let q = Query::of(body);
+    // The walls that step in thickness, settled first: every joint is then made on what they became.
+    let Settled { pairs, links } = steps::settle(body, pairs, build.steps)?;
+    let pairs = pairs.as_slice();
+    let linked: Vec<[usize; 2]> = links.iter().map(|l| l.pairs).collect();
     // Where flat walls meet round ones: the circles their sheets are joined on, and the round
     // sheets' ends carried there.
     let (joints, ends) = round_joints(body, &q, pairs);
@@ -3764,6 +3830,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     normal: [0.0, 0.0, 0.0],
                     frame: Plane::XY,
                     holes: Vec::new(),
+                    stepped: Stepped::default(),
                     notes,
                 });
             }
@@ -3807,7 +3874,8 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             let mut dropped = 0;
             for h in &region.holes {
                 // A hole round a joined wall is the joint, never filled.
-                if circles.iter().any(|(_, c)| round_about(h, c.centre, c.radius, c.radius, matching)) {
+                // Nor is one where another thickness of the wall has its own sheet.
+                if circles.iter().any(|(_, c)| round_about(h, c.centre, c.radius, c.radius, matching)) || p.stepped.cuts(h, p.faces)? {
                     holes.push(h.clone());
                     continue;
                 }
@@ -3821,6 +3889,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             if dropped > 0 {
                 notes.push(format!("{dropped} holes were filled over, as asked"));
             }
+            notes.extend(p.stepped.note.clone());
             if p.draft > 0.0 {
                 notes.push(format!(
                     "a drafted wall ({:.2} degrees between its faces): {:.3} to {:.3} mm thick across the area its faces share, and the sheet carries its mean there, {:.3} mm",
@@ -3846,6 +3915,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     curved,
                     collapsed: false,
                     holes,
+                    stepped: p.stepped.clone(),
                     notes,
                 },
             ));
@@ -3856,10 +3926,11 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
     // never fails a build that does without it. Each time round at least one more pair is left
     // whole, so this ends.
     let uncut = built;
+    let before = if links.is_empty() { Vec::new() } else { uncut.clone() };
     let mut whole: HashSet<usize> = if cut { HashSet::new() } else { (0..pairs.len()).collect() };
     let (mut built, mut joining) = loop {
         let mut built = uncut.clone();
-        let split = split_at_steps(&q, pairs, &mut built, &whole, matching, body.size())?;
+        let split = split_at_steps(&q, pairs, &mut built, &whole, &linked, [matching, body.size()])?;
         let parted: Vec<usize> = split.groups.iter().filter_map(|g| built.get(g.start).map(|(i, _)| *i)).collect();
         // The joints, and the faces closing the walls ([`join_flat`]).
         let FlatPass { original, mut joining, by_joint } =
@@ -3897,9 +3968,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
         // the other pair's part of the face, not on this one's.
         let elsewhere = || {
             let Some(mine) = pairs.get(flat) else { return false };
-            circled
-                .iter()
-                .any(|(o, r)| *r == round && *o != flat && pairs.get(*o).is_some_and(|other| other.faces.iter().any(|f| mine.faces.contains(f))))
+            circled.iter().any(|(o, r)| *r == round && *o != flat && pairs.get(*o).is_some_and(|other| other.all_faces().any(|f| mine.holds(f))))
         };
         let why = match &j.kind {
             JointKind::Tangent => continue,
@@ -3938,6 +4007,8 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             }
         }
     }
+    // Last, on the sheets as every joint left them: the faces between two levels of one wall.
+    steps::connect(&mut built, &before, links, matching)?;
     Ok((built, joining))
 }
 
@@ -4273,10 +4344,12 @@ struct Steps {
 /// The steps beside flat pair `i`'s sheet ([`Steps`]), one for each face next to it that several
 /// walls share. Only where a second sheet lies in the same plane across those walls (a floor
 /// either side of one): each side is then joined to the walls stretch by stretch, so that the two
-/// cover the floor once. Walls whose stretches overlap on different lines compete: no step.
-fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: usize, matching: f64) -> Result<Vec<Steps>> {
+/// cover the floor once. Or where the walls are the two thicknesses of one whose sheets this build
+/// connects (`linked`, [`StepMode::Connected`]): a rib on its flat side then steps with it. Walls
+/// whose stretches overlap on different lines compete: no step.
+fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: usize, linked: &[[usize; 2]], matching: f64) -> Result<Vec<Steps>> {
     let Some(p) = pairs.get(i).filter(|p| p.round.is_none()) else { return Ok(Vec::new()) };
-    let mut beside: Vec<usize> = p.faces.iter().flat_map(|f| neighbours(q, *f)).filter(|g| !p.faces.contains(g)).collect();
+    let mut beside: Vec<usize> = p.all_faces().flat_map(|f| neighbours(q, f)).filter(|g| !p.holds(*g)).collect();
     beside.sort_unstable();
     beside.dedup();
     // Only a face several walls share has lines that can step: most have one wall, or none.
@@ -4291,23 +4364,25 @@ fn steps_beside(q: &Query, pairs: &[Pair], on: &HashMap<usize, Vec<usize>>, i: u
         .filter(|(j, m)| *j != i && m.round.is_none() && same_direction(m.mid.outward, p.mid.outward) && height(m.mid.point).abs() <= matching)
         .map(|(_, m)| m)
         .collect();
-    if mates.is_empty() {
+    if mates.is_empty() && linked.is_empty() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     'faces: for g in beside {
+        let connected =
+            |w: usize| linked.iter().any(|pair| pair.contains(&w) && pair.iter().all(|x| pairs.get(*x).is_some_and(|wall| wall.holds(g))));
         let mut first: Option<([f64; 3], [f64; 3])> = None;
         // Each stretch a wall runs, on its line, and which wall.
         let mut stretches: Vec<Stretch> = Vec::new();
         let mut walls: Vec<(usize, [f64; 2])> = Vec::new();
         for w in on.get(&g).into_iter().flatten().copied() {
             let Some(wall) = pairs.get(w) else { continue };
-            if wall.faces.iter().any(|f| p.faces.contains(f)) {
+            if wall.all_faces().any(|f| p.holds(f)) {
                 continue;
             }
             // A mate runs along the wall's other face: the sheet across the wall.
-            let across = wall.faces.iter().filter(|h| **h != g).any(|h| neighbours(q, *h).iter().any(|f| mates.iter().any(|m| m.faces.contains(f))));
-            if !across {
+            let across = wall.all_faces().filter(|h| *h != g).any(|h| neighbours(q, h).iter().any(|f| mates.iter().any(|m| m.holds(*f))));
+            if !across && !connected(w) {
                 continue;
             }
             let line = match planes_meeting(&p.mid, &wall.mid) {
@@ -4393,7 +4468,7 @@ fn moved_past_a_cut(
 ) -> Result<bool> {
     let Some(p) = pairs.get(i) else { return Ok(false) };
     let place = |at: [f64; 3]| distance_along(at, step.point, step.along);
-    for f in p.faces {
+    for f in p.all_faces() {
         for e in face_edges(q, f) {
             let Some(walls) = q.edge_faces(e).iter().find(|g| **g != f).and_then(|g| on.get(g)) else { continue };
             let Some((p0, p1)) = q.edge_interval(e).and_then(|[t0, t1]| Some((q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0))) else { continue };
@@ -4429,17 +4504,24 @@ fn moved_past_a_cut(
 
 /// Each straight flat sheet beside a step ([`steps_beside`]) cut across where the walls' lines
 /// change, so that each piece's side is moved onto the line of the wall beside it
-/// ([`join_flat`]); [`merge_pieces`] makes them one sheet again. The first piece holds the
+/// ([`join_flat`]); [`merge_pieces`] makes them one sheet again. `linked`: see [`steps_beside`]. The first piece holds the
 /// sheet's holes and notes. A sheet stays uncut when its pair is one of `whole`, when a cut stands
 /// in the way of another joint ([`moved_past_a_cut`]), or when the kernel refuses to cut it.
-fn split_at_steps(q: &Query, pairs: &[Pair], built: &mut Vec<(usize, Sheet)>, whole: &HashSet<usize>, matching: f64, size: f64) -> Result<Split> {
+fn split_at_steps(
+    q: &Query,
+    pairs: &[Pair],
+    built: &mut Vec<(usize, Sheet)>,
+    whole: &HashSet<usize>,
+    linked: &[[usize; 2]],
+    [matching, size]: [f64; 2],
+) -> Result<Split> {
     let mut split = Split { groups: Vec::new(), apart: HashSet::new(), walls: Vec::new() };
     let mut out: Vec<(usize, Sheet)> = Vec::with_capacity(built.len());
     let mut steps: HashMap<usize, Vec<Steps>> = HashMap::new();
     // The flat pairs each face is in.
     let mut on: HashMap<usize, Vec<usize>> = HashMap::new();
     for (w, wall) in pairs.iter().enumerate().filter(|(_, wall)| wall.round.is_none()) {
-        for f in wall.faces {
+        for f in wall.all_faces() {
             on.entry(f).or_default().push(w);
         }
     }
@@ -4449,7 +4531,7 @@ fn split_at_steps(q: &Query, pairs: &[Pair], built: &mut Vec<(usize, Sheet)>, wh
             continue;
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = steps.entry(i) {
-            slot.insert(steps_beside(q, pairs, &on, i, matching)?);
+            slot.insert(steps_beside(q, pairs, &on, i, linked, matching)?);
         }
         let beside = steps.get(&i).map_or(&[][..], Vec::as_slice);
         if beside.is_empty() {
@@ -4644,7 +4726,7 @@ fn join_flat(
     let faces = body.face_count();
     let mut pairs_of: Vec<Vec<usize>> = vec![Vec::new(); faces];
     for (i, p) in pairs.iter().enumerate() {
-        for f in p.faces {
+        for f in p.all_faces() {
             if let Some(list) = pairs_of.get_mut(f).filter(|l| !l.contains(&i)) {
                 list.push(i);
             }
@@ -4697,7 +4779,9 @@ fn join_flat(
             for n in sheets_of.get(i).map_or(none, Vec::as_slice).iter().copied() {
                 let Some(before) = original.get(n) else { continue };
                 let mut sides = Vec::new();
-                for k in sides_on(before, [s0, s1], matching)? {
+                let mut on = sides_on(before, [s0, s1], matching)?;
+                on.extend(p.stepped.sides_over(before, [s0, s1], matching).into_iter().filter(|k| !on.contains(k)).collect::<Vec<_>>());
+                for k in on {
                     let (Some(a), Some(b)) = (before.get(k), before.get(k + 1).or_else(|| before.first())) else { continue };
                     let whole = (near(*a, s0, matching) && near(*b, s1, matching)) || (near(*a, s1, matching) && near(*b, s0, matching));
                     if whole {
@@ -4843,7 +4927,7 @@ fn join_flat(
             }
             for i in pairs_of.get(f).map_or(none, Vec::as_slice).iter().copied() {
                 let Some(p) = pairs.get(i).filter(|p| p.round.is_none()) else { continue };
-                if !runs_along(i) || !p.faces.iter().all(|x| borders.get(g).is_some_and(|b| b.contains(x))) {
+                if !runs_along(i) || !p.closed_by(borders.get(g).map_or(none, Vec::as_slice)) {
                     continue;
                 }
                 if let (Some(read), Some(slot)) = (rim_read.get_mut(g), rim_planes.get_mut(g))
@@ -5419,7 +5503,9 @@ pub fn report(analysis: &Analysis, sheets: &[Sheet]) -> Vec<String> {
 /// built are counted as needing a decision.
 pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> Vec<String> {
     let mut out = Vec::new();
-    for p in chosen.iter().filter(|p| !sheets.iter().any(|s| s.faces == p.faces)) {
+    // Whether a sheet is pair `p`'s, or runs on through it at its own level.
+    let is_built = |p: &Pair| sheets.iter().any(|s| s.faces == p.faces || s.stepped.through.contains(&p.faces));
+    for p in chosen.iter().filter(|p| !is_built(p)) {
         let why: Vec<&str> = p
             .notes
             .iter()
@@ -5435,12 +5521,12 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         let why = if why.is_empty() { "its faces do not cover the same part of the wall".to_string() } else { why.join("; ") };
         out.push(format!("the pair of faces {:?} was chosen but not built: {why}", p.faces));
     }
-    let built: Vec<Pair> = analysis.pairs.iter().filter(|p| sheets.iter().any(|s| s.faces == p.faces)).cloned().collect();
+    let built: Vec<Pair> = analysis.pairs.iter().filter(|p| is_built(p)).cloned().collect();
     // Building a blocked pair builds it, but its sheet still spans what lies between its faces
     // (air beside a web, another wall): said for each one built, chosen or not (the pairs are
     // found from the sheets, so [`report`] says it too). So is a bore through both faces that
     // narrows between them (counterbores either side): the sheet fills it.
-    let chosen_built = chosen.iter().filter(|p| sheets.iter().any(|s| s.faces == p.faces) && !built.iter().any(|b| b.faces == p.faces));
+    let chosen_built = chosen.iter().filter(|p| is_built(p) && !built.iter().any(|b| b.faces == p.faces));
     for p in built.iter().chain(chosen_built) {
         for note in p.notes.iter().filter(|n| n.starts_with("blocked")) {
             out.push(format!("the sheet of faces {:?} was built though it is {note}", p.faces));
@@ -5477,7 +5563,11 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
             ));
         }
     }
-    let c = completeness(analysis, &built);
+    let mut c = completeness(analysis, &built);
+    // The faces a wall steps over lie between its levels: its sheets, or the faces between them,
+    // stand for them.
+    let stepped_over = |f: &usize| sheets.iter().any(|s| s.stepped.between.contains(f));
+    c.reported.retain(|(f, _)| !stepped_over(f));
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (f, why) in &c.reported {
         // One line per kind of reason: the kind is the text before the face's own details in
@@ -5497,6 +5587,7 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         .pairs
         .iter()
         .filter(|p| p.confidence == Confidence::Review && !chosen.iter().any(|c| c.faces == p.faces) && !built.iter().any(|b| b.faces == p.faces))
+        .filter(|p| !p.faces.iter().all(stepped_over))
         .count();
     if review > 0 {
         out.push(format!("{review} pairs need a decision (see their notes)"));
@@ -5510,6 +5601,9 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         out.push(format!("{loose} sheets have curved outlines: where they meet other sheets they are not extended or trimmed"));
     }
     for s in sheets.iter().filter(|s| !s.collapsed) {
+        for note in s.notes.iter().filter(|n| n.starts_with(ONE_LEVEL) || n.starts_with(NO_STEP)) {
+            out.push(format!("the sheet of faces {:?}: {note}", s.faces));
+        }
         for note in s.notes.iter().filter(|n| n.starts_with("filled over")) {
             out.push(format!("the sheet of faces {:?} {note}", s.faces));
         }
@@ -5682,7 +5776,7 @@ mod tests {
     }
 
     fn opts(max: f64) -> Options {
-        Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }
+        Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() }
     }
 
     fn rims(a: &Analysis) -> usize {
@@ -5890,11 +5984,11 @@ mod tests {
         assert_eq!(open, m.edges);
         assert!(open >= 5, "{open}");
         // Holes up to 10 across filled over on request (the hole is 10 across): the full 1200.
-        let filled = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 10.5 }).unwrap();
+        let filled = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 10.5, ..Build::default() }).unwrap();
         assert!(filled[0].holes.is_empty());
         let m = solidcraft_kernel::measure(&surface_body(&filled).unwrap()).unwrap();
         assert!((m.area - 1200.0).abs() < 1e-6, "{m:?}");
-        let kept = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 9.5 }).unwrap();
+        let kept = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 9.5, ..Build::default() }).unwrap();
         assert_eq!(kept[0].holes.len(), 1);
     }
 
@@ -6373,7 +6467,7 @@ mod tests {
         let first = stand_in(plate.faces, vec![at(0.0, 0.0, 200.0, 10.0)]);
         let other = [plate.faces[0], 99];
         let mut pairs = vec![first.clone(), stand_in(other, vec![at(-1.0, -1.0, 1.0, 1.0), at(50.0, 9.99, 150.0, 15.0)])];
-        rivalries(&mut pairs, 1e-6).unwrap();
+        rivalries(&mut pairs, 1e-6, PATCH_SHARE).unwrap();
         assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
         assert!(pairs[0].notes.iter().any(|n| n.contains("competes") && n.contains("1.0 mm²")), "{:?}", pairs[0].notes);
         // The square joined to the strip (one piece, as wide on average as 2 x 2 / 202 = 0.02):
@@ -6381,12 +6475,12 @@ mod tests {
         let joined = planar_regions_boolean(&[at(-1.0, -1.0, 1.0, 1.0)], &[at(0.5, 0.5, 150.0, 0.51)], BoolOp::Union, 1e-6).unwrap();
         assert_eq!(joined.len(), 1, "{joined:?}");
         let mut pairs = vec![first.clone(), stand_in(other, joined)];
-        rivalries(&mut pairs, 1e-6).unwrap();
+        rivalries(&mut pairs, 1e-6, PATCH_SHARE).unwrap();
         assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
         assert!(pairs[0].notes.iter().any(|n| n.contains("competes")), "{:?}", pairs[0].notes);
         // The strip alone is where they touch: no decision.
         let mut pairs = vec![first.clone(), stand_in(other, vec![at(50.0, 9.99, 150.0, 15.0)])];
-        rivalries(&mut pairs, 1e-6).unwrap();
+        rivalries(&mut pairs, 1e-6, PATCH_SHARE).unwrap();
         assert!(pairs.iter().all(|p| p.confidence == Confidence::High && p.notes.is_empty()), "{pairs:?}");
     }
 
@@ -6414,7 +6508,7 @@ mod tests {
         // Patches of 10 x 10, 9 x 9 and 8 x 8 from one corner: 245 mm2 added up, past a
         // twentieth of the wall's 4000, but they stand on 100.
         let mut pairs = wall_with_patches(Vec::new(), &[rect(10.0, 10.0), rect(9.0, 9.0), rect(8.0, 8.0)]);
-        rivalries(&mut pairs, 1e-6).unwrap();
+        rivalries(&mut pairs, 1e-6, PATCH_SHARE).unwrap();
         assert_eq!(pairs[0].confidence, Confidence::High, "{:?}", pairs[0].notes);
     }
 
@@ -6424,7 +6518,7 @@ mod tests {
         // twentieth (200); in a mouth its own size, on 100.
         for (mouth, confidence) in [(20.0, Confidence::Review), (10.0, Confidence::High)] {
             let mut pairs = wall_with_patches(vec![rect(mouth, mouth)], &[rect(10.0, 10.0)]);
-            rivalries(&mut pairs, 1e-6).unwrap();
+            rivalries(&mut pairs, 1e-6, PATCH_SHARE).unwrap();
             assert_eq!(pairs[0].confidence, confidence, "{mouth}: {:?}", pairs[0].notes);
         }
     }
@@ -6463,7 +6557,7 @@ mod tests {
         let first = Pair { shared: vec![at(0.0, 0.0, 20.0, 10.0), disc], ..plate.clone() };
         let second = Pair { faces: [plate.faces[0], 99], shared: vec![at(5.0, 9.91, 10.0, 20.0)], ..plate.clone() };
         let mut pairs = vec![first, second];
-        rivalries(&mut pairs, 0.0005).unwrap();
+        rivalries(&mut pairs, 0.0005, PATCH_SHARE).unwrap();
         assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
         assert!(pairs[0].notes.iter().any(|n| n.contains("competes")), "{:?}", pairs[0].notes);
     }
@@ -6485,7 +6579,7 @@ mod tests {
         let first = Pair { shared: vec![at(0.0, 0.0, 20.0, 10.0), disc], ..plate.clone() };
         let second = Pair { faces: [plate.faces[0], 99], shared: vec![at(5.0, 9.999, 10.0, 20.0)], ..plate.clone() };
         let mut pairs = vec![first, second];
-        rivalries(&mut pairs, 0.0005).unwrap();
+        rivalries(&mut pairs, 0.0005, PATCH_SHARE).unwrap();
         assert!(pairs.iter().all(|p| p.confidence == Confidence::Review), "{pairs:?}");
     }
 
@@ -6545,7 +6639,7 @@ mod tests {
         };
         for pairs in [vec![drafted.clone(), flat.clone()], vec![flat.clone(), drafted.clone()]] {
             let mut pairs = pairs;
-            rivalries(&mut pairs, 1e-6).unwrap();
+            rivalries(&mut pairs, 1e-6, PATCH_SHARE).unwrap();
             assert!(pairs.iter().all(|p| p.confidence == Confidence::High && p.notes.is_empty()), "{pairs:?}");
         }
     }
@@ -6560,7 +6654,7 @@ mod tests {
         let round: Vec<Vec2> = (0..n).map(|k| Vec2::from_angle(std::f64::consts::TAU * f64::from(k) / f64::from(n)) * 10.0).collect();
         let crowded = Pair { faces: [plate.faces[0], 99], shared: vec![Region2 { outer: Loop2::polygon(&round), holes: vec![] }], ..plate.clone() };
         let mut pairs = vec![plate, crowded];
-        rivalries(&mut pairs, 1e-6).unwrap();
+        rivalries(&mut pairs, 1e-6, PATCH_SHARE).unwrap();
         for p in &pairs {
             assert!(p.confidence == Confidence::Review && p.notes.iter().any(|n| n.starts_with("could not be compared")), "{p:?}");
         }
@@ -6813,14 +6907,14 @@ mod tests {
         let a = analyze(&part, &opts(5.0)).unwrap();
         let round: Vec<Pair> = a.pairs.iter().filter(|p| p.is_round()).cloned().collect();
         assert!(!round.is_empty() && round.iter().all(|p| p.confidence == Confidence::High), "{:?}", a.pairs);
-        assert!(sheets_with(&part, &round, &Build { carry_holes: false, suppress_holes_below: 0.0 }).is_err(), "{round:?}");
-        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 5.0 }).is_err());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: false, suppress_holes_below: 0.0, ..Build::default() }).is_err(), "{round:?}");
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 5.0, ..Build::default() }).is_err());
         assert!(sheets_with(&part, &round, &Build::default()).is_ok());
         // Each hole is about 2 wide on the outer face (the drill's diameter, along the axis and
         // round it): a size to fill below of 0.01 fills none of them, so the wall is built as
         // with none asked for; 2.5 would fill them, and is refused.
-        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 0.01 }).is_ok());
-        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 2.5 }).is_err());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 0.01, ..Build::default() }).is_ok());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 2.5, ..Build::default() }).is_err());
     }
 
     #[test]
@@ -6849,7 +6943,11 @@ mod tests {
         // limit: between them is the web under one strip and air beside it. One ray down the
         // web's middle meets nothing; the inner flange faces' and the web's edges lie between.
         let beam = i_beam();
-        let a = analyze(&beam, &Options { min_thickness: 50.0, max_thickness: 65.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 }).unwrap();
+        let a = analyze(
+            &beam,
+            &Options { min_thickness: 50.0, max_thickness: 65.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() },
+        )
+        .unwrap();
         assert_eq!(a.pairs.len(), 1, "{:?}", a.pairs);
         assert_eq!(a.pairs[0].confidence, Confidence::Review, "{:?}", a.pairs[0]);
         assert!(a.pairs[0].notes.iter().any(|n| n.starts_with("blocked")), "{:?}", a.pairs[0]);
@@ -6874,9 +6972,9 @@ mod tests {
         let slot = Loop2::polygon(&[at(-3.0, -0.5), at(3.0, -0.5), at(3.0, 0.5), at(-3.0, 0.5)]);
         let plate = extrude(&Plane::XY, &[Region2 { outer: rect(40.0, 30.0).outer, holes: vec![slot] }], 0.0, 2.0).unwrap().pop().unwrap();
         let a = analyze(&plate, &opts(5.0)).unwrap();
-        let kept = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 5.5 }).unwrap();
+        let kept = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 5.5, ..Build::default() }).unwrap();
         assert_eq!(kept.iter().map(|s| s.holes.len()).sum::<usize>(), 1, "{kept:?}");
-        let filled = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 6.5 }).unwrap();
+        let filled = sheets_with(&plate, &confident(&a), &Build { carry_holes: true, suppress_holes_below: 6.5, ..Build::default() }).unwrap();
         assert_eq!(filled.iter().map(|s| s.holes.len()).sum::<usize>(), 0, "{filled:?}");
     }
 
@@ -6948,7 +7046,7 @@ mod tests {
         let other = analyze(&beam, &opts(5.0)).unwrap();
         assert!(sheets(&plate, &other.pairs).is_err());
         // A bad hole size.
-        assert!(sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: f64::NAN }).is_err());
+        assert!(sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: f64::NAN, ..Build::default() }).is_err());
         // A sheet with no corners.
         let mut s = sheets(&plate, &a.pairs).unwrap();
         s[0].corners.clear();
@@ -7056,7 +7154,7 @@ mod tests {
         // ring's faces misses a band 2 tall along the axis, and round a radius of 3 or 5 leaves
         // the cylinder by far more than half of it. The ring is still one round wall 2 thick.
         let part = union(&cuboid([-10.0, -10.0, 0.0], [9990.0, 10.0, 2.0]), &tube(3.0, 5.0, 2.0, 4.0));
-        let loose = Options { min_thickness: 0.0, max_thickness: 2.5, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 2.5, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() };
         let a = analyze(&part, &loose).unwrap();
         let round: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round()).collect();
         assert_eq!(round.len(), 1, "{:?}", a.pairs);
@@ -7077,7 +7175,7 @@ mod tests {
         // (14) face each other 6 apart over the same length, but the faces at 10 and 12 lie
         // between them over it: air between two walls, not one wall 6 thick.
         let part = union(&union(&tube(8.0, 10.0, 0.0, 50.0), &tube(12.0, 14.0, 0.0, 50.0)), &tube(8.0, 14.0, 50.0, 52.0));
-        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() };
         let a = analyze(&part, &loose).unwrap();
         let across: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round() && (p.thickness - 6.0).abs() < 1e-9).collect();
         assert!(!across.is_empty(), "{:?}", a.pairs);
@@ -7105,7 +7203,7 @@ mod tests {
         let round =
             extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), 14.0), holes: vec![] }], 10.0, 20.0).unwrap().pop().unwrap();
         let part = union(&tube(8.0, 20.0, 0.0, 10.0), &round);
-        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0 };
+        let loose = Options { min_thickness: 0.0, max_thickness: 7.0, min_aspect: 0.0, tolerance: 0.0, mid_tolerance: 0.0, ..Options::default() };
         let a = analyze(&part, &loose).unwrap();
         assert!(!a.pairs.iter().any(Pair::is_round), "{:?}", a.pairs);
         let apart = a.leftovers.iter().filter(|l| matches!(l.reason, Reason::NoOverlap { gap } if (gap - 6.0).abs() < 1e-9)).count();
@@ -9850,6 +9948,7 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
+            stepped: Stepped::default(),
             notes: vec![],
         };
         let line = Line { point: [0.0, 25.0, 0.0], direction: [1.0, 0.0, 0.0] };
@@ -9890,6 +9989,7 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
+            stepped: Stepped::default(),
             notes: vec![],
         };
         assert!(absorbed(&sheet(sliver.clone()), &before, true, 2.0).unwrap());
@@ -9923,6 +10023,7 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
+            stepped: Stepped::default(),
             notes: vec![],
         };
         let at = |y: f64| Line { point: [0.0, y, 0.0], direction: [1.0, 0.0, 0.0] };
@@ -9953,6 +10054,7 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
+            stepped: Stepped::default(),
             notes: vec![],
         };
         let at = |y: f64| Line { point: [0.0, y, 0.0], direction: [1.0, 0.0, 0.0] };
@@ -10004,6 +10106,7 @@ mod tests {
                 normal: [0.0, 0.0, 1.0],
                 frame: Plane::XY,
                 holes: vec![],
+                stepped: Stepped::default(),
                 notes: vec![],
             };
             let bottom = Line { point: [0.0, 2.0, 0.0], direction: [1.0, 0.0, 0.0] };
@@ -10081,6 +10184,7 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: Vec::new(),
+            stepped: Stepped::default(),
             notes: Vec::new(),
         };
         let left = sheet(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [2.0, 2.0], [0.0, 2.0]]);
