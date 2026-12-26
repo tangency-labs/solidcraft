@@ -399,6 +399,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
     }
+    if s.doc.part_source.is_some() {
+        solidcraft_io::part_source::refresh_parameters(s.doc_mut()).map_err(|e| bad(cmd, e.to_string()))?;
+    }
     let switched = switch_by_rules(s, &before);
     s.doc.check_edit_limits()?;
     if let Some(expr) = e.as_deref()
@@ -648,6 +651,9 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
+    if s.doc.part_source.is_some() {
+        solidcraft_io::part_source::refresh_parameters(s.doc_mut()).map_err(|e| bad(cmd, e.to_string()))?;
+    }
     let switched = switch_by_rules(s, &before);
     s.doc.check_edit_limits()?;
     for (name, expr) in &list {

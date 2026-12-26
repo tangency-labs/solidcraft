@@ -1,0 +1,126 @@
+scope	forms	status	native_options	unverified_options	evidence_or_limit
+statement	part assembly	native-tested	-	-	two_pitch_variants_align_their_named_top_frames
+statement	param let	partial	-	-	Numeric bindings and formulas. Native history can retain a subset of units and expressions
+statement	material	native-tested	density	-	native_quantities_and_reopen_after_edit
+statement	mass	native-tested	-	-	stated_part_mass_wins_over_the_native_material
+statement	color	partial	-	-	Whole body appearance only
+statement	com	partial	-	-	Checks the point shape. No inertia override
+statement	bought made or designation	parsed-only	-	-	Sourcing metadata is preserved as source
+statement	sketch	native-tested	-	-	analytic_profile_areas_survive_native_extrusion
+statement	keep	partial	-	-	Polygon and circle only. See native_keep_solves_guesses_and_retains_dimensions
+statement	use	partial	-	-	Packaged sources and selected asset types
+statement	frame	native-tested	-	-	named_supports_and_multiple_axes
+statement	datum tolerance	parsed-only	-	-	Drawing metadata is preserved as source
+statement	joint	partial	-	-	See joint forms
+statement	pose	native-tested	-	-	a_pose_is_a_named_configuration_not_an_immediate_move
+statement	physics fit close arm	parsed-only	-	-	Simulation and fit declarations
+statement	check	partial	-	-	Supported comparisons and collision predicates
+expression	formula	partial	is	-	Scoped numeric expressions and supported shape commands only
+expression	min max abs sqrt sin cos tan asin acos atan atan2 floor ceil round	partial	-	-	Dimension-checked numeric evaluator. Domain and input-size limits apply
+expression	pi gravity absolute_zero	partial	-	-	Quantity evaluator constants
+points	row	partial	from to count	-	Bounded linear interpolation
+points	grid	native-tested	center count step	-	native_grid_keeps_its_center_when_spacing_changes
+points	ring	partial	center count d start step	-	Bounded planar points
+points	plot	partial	from to count at	-	Numeric expressions and point lists. No arbitrary shape callbacks
+points	spread	partial	center step margin stagger jitter	-	Circle, rounded rectangle or straight polygon. Local deterministic jitter
+points	mirrored	partial	across	-	Planar point lists
+plane	xy xz yz	partial	-	-	Axis-aligned planes with optional offset
+plane	mid	partial	-	-	Compatible planar supports
+shape	rect	partial	center corner turn	-	Uniform corner radius
+shape	circle	native-tested	d r center	-	adjacent_unused_shapes_both_add_material
+shape	ellipse	native-tested	center turn	-	analytic_profile_areas_survive_native_extrusion
+shape	slot	partial	from to width	end_width	Constant width
+shape	polygon	partial	corner	-	Straight segments with uniform corner radius
+shape	ngon	native-tested	across center turn corner	-	analytic_profile_areas_survive_native_extrusion
+shape	path	partial	-	-	Selected curve segments
+shape	line	native-tested	-	-	analytic_profile_areas_survive_native_extrusion
+shape	arc	native-tested	through center radius way	-	analytic_profile_areas_survive_native_extrusion
+shape	spline	partial	-	smooth	Planar point lists
+shape	stroke	partial	width	-	Point polyline only
+shape	text	partial	height font at align italic	stroke	Explicit sans or fallback sans. Glyph and stroke restrictions
+shape	import	partial	width height scale at lines	color layer unit	Selected SVG and DXF contours
+shape	outline	parsed-only	-	-	No confirmed face outline extraction
+shape	gear	parsed-only	-	arcs backlash cone inside module pressure_angle shift turn	No confirmed native profile implementation
+shape	move	partial	by	-	Planar translation
+shape	turn round offset	partial	-	-	Planar transforms and profile offsets
+shape	mirror	partial	across at	-	Planar axes
+shape	repeat	partial	at	-	Point sets
+shape	spin	native-tested	count step	-	formula_and_repeated_cutouts_are_consumed_by_the_final_outline
+solid	extrude	partial	down both from draft to wrap	upright	Linear features on supported planes. Wrap uses Emboss on one cylinder. See wrap_remembers_its_support_when_regenerated
+solid	cut	partial	depth both from outside draft above below axis angle at loft along bend d wall wrap import solid named origin scale gap	detail sew skin surface toward where	Sketch, plane, revolve, loft and path cuts. Cylindrical Emboss. STEP tools with nonnegative gap
+solid	split	partial	by half	-	Planar splitting
+solid	hole	partial	at d depth counterbore_d counterbore_depth countersink_d countersink_angle point thread thread_depth	-	Supported faces, points and taps
+solid	from	partial	-	-	Location measured against compatible face pairs
+solid	revolve	partial	axis angle at	-	Sketch axis only
+solid	loft	partial	guides from to leave arrive	wall	Native sketch rails and section tips. Endpoint continuity supports tangent and curvature, not explicit direction vectors
+solid	tube	partial	along bend d wall	-	Bounded paths
+solid	sweep	partial	along bend	guide	Supported profile and path pairs
+solid	helix	partial	d pitch turns about hand	-	Constant pitch only. See helix_retains_the_axis_and_section_sketch
+solid	rib	partial	on thickness	-	Planar section where supported
+solid	repeat	partial	at count by	-	Supported feature seeds
+solid	spin	partial	count about step	-	Supported feature seeds
+solid	mirror	partial	across	-	Supported seeds and planes
+solid	lip	parsed-only	-	along height width	No confirmed native surface or sheet feature
+solid	fill	parsed-only	-	bulge match	No confirmed native surface or sheet feature
+solid	thicken	partial	side	-	Uses Shell with the complement of the retained faces as openings
+solid	flange	partial	angle corner flat flush inset radius relief wider width	miter	Rectangular sheet stock, limited follow-on bends
+solid	skin	parsed-only	-	back side thick	No confirmed native surface or sheet feature
+solid	sew	parsed-only	-	-	No confirmed native surface or sheet feature
+solid	placed	parsed-only	-	on	No confirmed native surface or sheet feature
+solid	scaled	parsed-only	-	by	No confirmed native surface or sheet feature
+field	gyroid zigzag	parsed-only	-	-	Implicit field cuts
+sculpt	sculpt	parsed-only	-	blend detail	Sculpt expressions
+sculpt	group	parsed-only	-	at blend on_surface pair spin turn	Sculpt expressions
+sculpt	limb	parsed-only	-	blend d pair	Sculpt expressions
+sculpt	ball	parsed-only	-	d toward	Sculpt expressions
+sculpt	slab	parsed-only	-	on round	Sculpt expressions
+sculpt	raise	parsed-only	-	blend by rough	Sculpt expressions
+sculpt	keep	parsed-only	-	-	Sculpt expressions
+sculpt	cut	parsed-only	-	on_surface	Sculpt expressions
+direct	import	partial	solid named origin scale unit	gap side simplify stitch thick	STEP solids and STL mesh stock. STL supports unit, origin and scale only
+direct	near	native-tested	-	-	point_selected_moves_and_holes_use_the_solid
+direct	edges	partial	near	-	Selected faces and edge categories
+direct	offset	partial	by	within	Whole faces
+direct	move	partial	by to	between	Translation or replacement plane
+direct	delete	native-tested	-	-	selected_solid_is_placed_then_scaled_and_later_edits_use_prior_features
+direct	draft	partial	angle from	-	Principal planes and planar faces mapped. Native result unverified
+direct	shell	partial	open wall	except	Constant thickness
+direct	fillet	partial	run_on between full r near	at	Adjacent face fillet tested. Full round mapped but unverified. No variable blends
+direct	chamfer	partial	run_on	along	Selected edge sets
+direct	thread	partial	pitch length from hand	angle depth root	Exact ISO coarse or fine pitch on one cylinder. See threads_are_native_cuts_at_the_requested_pitch
+selector	side wall	partial	-	-	Indexed edges on untapered polygons. See polygon_face_indices_retain_authored_order
+selector	local	parsed-only	-	-	Local selectors on repeated features unverified
+tolerance	face	parsed-only	-	-	Native tolerance semantics unverified
+tolerance	position	parsed-only	-	from within	Native tolerance semantics unverified
+tolerance	size	parsed-only	-	fit minus plus	Native tolerance semantics unverified
+frame	place	partial	origin z x at	-	Absolute or face-based
+frame	axis	partial	at x	-	Named hole and supported axis sets
+frame	spin	partial	about count step	-	Bounded frame sets
+frame	track	parsed-only	-	-	Cam tracks
+assembly	part	partial	copies	mirror	Literal parameter overrides have arbitrary labels
+assembly	assembly	partial	only without replace material	-	Selected STEP products. General nested source assemblies unverified
+joint	fixed	native-tested	same_way offset_a offset_b	-	check_real_material_and_transforms_not_display_meshes
+joint	revolute prismatic	partial	same_way offset_a offset_b at limit follows ratio per_turn	free motor	Supported driven motion. Motor and free-loop dynamics unverified
+joint	cylindrical	partial	same_way offset_a offset_b at limit at_z limit_z pitch	free	Rotation and axial movement
+joint	pin_slot	partial	same_way offset_a offset_b at limit at_x limit_x	free	Rotation and sliding
+joint	planar parallel	partial	same_way offset_a offset_b at limit at_x at_y limit_x limit_y	free	Selected named axes
+joint	ball	partial	same_way offset_a offset_b limit twist	-	Tilt and twist restrictions
+motion	damper	parsed-only	-	damping	No confirmed simulation or fit implementation
+motion	spring	parsed-only	-	free rate	No confirmed simulation or fit implementation
+motion	friction	parsed-only	-	holds	No confirmed simulation or fit implementation
+motion	chain	parsed-only	-	flange from tool	No confirmed simulation or fit implementation
+motion	threaded	parsed-only	-	pitch	No confirmed simulation or fit implementation
+motion	pressed	parsed-only	-	by	No confirmed simulation or fit implementation
+motion	pinched	parsed-only	-	by	No confirmed simulation or fit implementation
+motion	rides	parsed-only	-	radius	No confirmed simulation or fit implementation
+check	size volume area	native-tested	-	-	check_real_material_and_transforms_not_display_meshes
+check	mass	native-tested	-	-	stated_part_mass_wins_over_the_native_material
+check	no_collisions	partial	sweep	until	Bounded sweep support with contact tolerance
+check	clearance	partial	-	-	Supported body pairs and ground
+check	bolts_on	partial	-	-	Supported part pairs
+check	min_wall capacity overhang	parsed-only	-	-	No confirmed measurement implementation
+constraint	length	native-tested	-	-	native_keep_solves_guesses_and_retains_dimensions
+constraint	radius	native-tested	-	-	single_guessed_axis_and_circle_radius_solve
+constraint	distance angle horizontal vertical parallel perpendicular tangent equal on midpoint symmetric	partial	-	-	Mapped for polygon and circle sketches. Native results unverified
+modifier	~	partial	-	-	Initial guesses on constrained circles and polygons
+modifier	//off	partial	-	-	Lossless toggle for one complete statement on one line

@@ -44,7 +44,7 @@ fn precedence(op: &str) -> Option<u8> {
         "&&" => Some(2),
         "==" | "!=" | "<" | "<=" | ">" | ">=" => Some(COMPARISON),
         "+" | "-" => Some(4),
-        "*" | "/" | "%" => Some(5),
+        "*" | "/" | "%" | "&" => Some(5),
         _ => None,
     }
 }
@@ -54,6 +54,18 @@ impl<'a> Parser<'a> {
         let id = self.expressions.len();
         self.expressions.push(Expr { span: start..self.end, kind });
         id
+    }
+
+    pub(super) fn string_value(&mut self) -> ExprId {
+        let start = self.token().start;
+        self.advance();
+        self.node(start, ExprKind::String)
+    }
+
+    pub(super) fn name_value(&mut self) -> ExprId {
+        let start = self.token().start;
+        self.advance();
+        self.node(start, ExprKind::Name)
     }
 
     pub(super) fn expression(&mut self) -> Result<ExprId, Error> {
@@ -95,7 +107,7 @@ impl<'a> Parser<'a> {
         let start = self.token().start;
         let op = self.peek().to_owned();
         self.advance();
-        let operand = self.postfix()?;
+        let operand = if op == "~" && matches!(self.peek(), "+" | "-") { self.prefix()? } else { self.postfix()? };
         Ok(self.node(start, ExprKind::Unary { op, operand }))
     }
 
@@ -106,6 +118,7 @@ impl<'a> Parser<'a> {
         let mut base = self.node(start, kind);
         loop {
             let kind = if self.take(".") {
+                callable |= self.pd;
                 let member = self.context_name()?.to_owned();
                 ExprKind::Member { base, member }
             } else if self.take("[") {

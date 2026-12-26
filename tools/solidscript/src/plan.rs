@@ -80,6 +80,9 @@ impl<'a> Reader<'a> {
             ExprKind::Name if self.params.contains(text) => Some(text.to_owned()),
             ExprKind::Number => {
                 let (n, unit) = split_quantity(text)?;
+                if n.contains('/') {
+                    return None;
+                }
                 Some(if unit.is_empty() { n.to_owned() } else { format!("{n} {unit}") })
             }
             ExprKind::Group(inner) => Some(format!("({})", child(*inner)?)),
@@ -260,7 +263,8 @@ part "Simple" {
         assert!(plan.holes.is_none());
         assert_eq!(plan.size, [25., 10., 25.4]);
         assert_eq!(plan.size_expr, ["(width + 5 mm)", "10 mm", "1 inch"]);
-        for bad in ["0", "7", "-2 mm", "3/4 mm", "1/0", "1 deg", "unknown"] {
+        assert_eq!(plate(&text.replace("1 inch", "3/4 mm")).unwrap().size_expr[2], "0.75 mm");
+        for bad in ["0", "7", "-2 mm", "1/0", "1 deg", "unknown"] {
             assert!(plate(&text.replace("1 inch", bad)).is_err(), "{bad}");
         }
     }

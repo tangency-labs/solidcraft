@@ -1,5 +1,5 @@
 //! Project links in an explicit set of named source snapshots. No filesystem access.
-use crate::{DefinitionKind, ExprKind, Kind, parse_file};
+use crate::{DefinitionKind, Dialect, ExprKind, Kind, parse_file};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -17,10 +17,22 @@ pub struct Link {
     pub definition_span: Option<Range<usize>>,
 }
 
+/// A literal imported by a source file. Its path names a supplied asset, never a host path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetLink {
+    pub file: String,
+    pub target_file: String,
+    /// The local use alias if this is an assembly or part instance.
+    pub alias: Option<String>,
+    pub operation: String,
+    pub span: Range<usize>,
+}
+
 /// Project links in source order. Use `affected` to review incoming links before a rename.
 #[derive(Debug)]
 pub struct Graph {
     pub links: Vec<Link>,
+    pub assets: Vec<AssetLink>,
     definitions: HashMap<String, HashMap<String, usize>>,
     incoming: Vec<Vec<(usize, Option<usize>)>>,
 }
@@ -32,6 +44,28 @@ impl Graph {
     /// operation can instead check the declared change. A name alone cannot detect
     /// a replacement under an identical file, definition, and kind.
     pub fn check_bindings(&self, updated: &Graph) -> Result<(), String> {
+        // Asset aliases can move relative to each other. The remaining import
+        // statements have no alias, so keep their original per-file order.
+        let mut named = HashMap::new();
+        let mut unnamed = HashMap::new();
+        for new in updated.assets.iter().rev() {
+            match &new.alias {
+                Some(alias) => {
+                    named.insert((&new.file, alias), new);
+                }
+                None => unnamed.entry(&new.file).or_insert_with(Vec::new).push(new),
+            }
+        }
+        for old in &self.assets {
+            let new = match &old.alias {
+                Some(alias) => named.remove(&(&old.file, alias)),
+                None => unnamed.get_mut(&old.file).and_then(Vec::pop),
+            }
+            .ok_or_else(|| format!("{}: missing previous asset {}", old.file, old.target_file))?;
+            if old.operation != new.operation || old.target_file != new.target_file {
+                return Err(format!("{}: asset reference changed from {} to {}", old.file, old.target_file, new.target_file));
+            }
+        }
         let mut targets = HashMap::new();
         for link in &updated.links {
             targets.insert((&link.file, &link.owner, &link.alias), link);
@@ -78,13 +112,29 @@ impl Graph {
 /// Analyze a complete project snapshot. Paths are canonical project-relative
 /// names, with forward slashes. Sources are never read from the host.
 pub fn analyze(files: &[(&str, &str)]) -> Result<Graph, String> {
+    analyze_impl(files, None)
+}
+
+/// Resolve a complete in-memory source package. Check every literal import against
+/// its supplied asset or source path without opening anything on the host.
+pub fn analyze_project(files: &[(&str, &str)], assets: &[&str]) -> Result<Graph, String> {
+    analyze_impl(files, Some(assets))
+}
+
+fn analyze_impl(files: &[(&str, &str)], assets: Option<&[&str]>) -> Result<Graph, String> {
     if files.is_empty() || files.len() > 256 {
         return Err("expected 1 to 256 named sources".into());
     }
     let mut remaining = 4 * crate::MAX_BYTES;
     let mut paths = HashMap::new();
     let mut parsed = Vec::with_capacity(files.len());
-    for &(path, source) in files {
+    let listed = assets.unwrap_or_default();
+    if listed.len() > 16384 {
+        return Err("too many project assets".into());
+    }
+    let mut path_budget = 8 * crate::MAX_BYTES;
+    for path in files.iter().map(|&(path, _)| path).chain(listed.iter().copied()) {
+        path_budget = path_budget.checked_sub(path.len()).ok_or("project paths exceed 8 MiB")?;
         if resolve("", path)? != path {
             return Err(format!("expected a canonical project path, found {path}"));
         }
@@ -101,6 +151,19 @@ pub fn analyze(files: &[(&str, &str)]) -> Result<Graph, String> {
         if paths.insert(path.to_lowercase(), None).is_some() {
             return Err(format!("duplicate or case-ambiguous project path {path}"));
         }
+    }
+    let mut unused = HashSet::new();
+    for &name in listed {
+        if !asset(name) {
+            return Err(format!("unsupported asset type {name}"));
+        }
+        unused.insert(name);
+    }
+    let present = unused.clone();
+    for &(path, source) in files {
+        if assets.is_some() && asset(path) {
+            return Err(format!("source has an asset extension: {path}"));
+        }
         remaining = remaining.checked_sub(source.len()).ok_or("project source exceeds 4 MiB")?;
         let file = parse_file(source).map_err(|e| format!("{path}: {e}"))?;
         if file.has_stubs() {
@@ -108,7 +171,7 @@ pub fn analyze(files: &[(&str, &str)]) -> Result<Graph, String> {
         }
         parsed.push((path, source, file));
     }
-    let mut graph = Graph { links: Vec::new(), definitions: HashMap::new(), incoming: Vec::new() };
+    let mut graph = Graph { links: Vec::new(), assets: Vec::new(), definitions: HashMap::new(), incoming: Vec::new() };
     let mut catalog = Catalog::default();
     for (path, _, file) in &parsed {
         let mut names = HashMap::new();
@@ -133,15 +196,90 @@ pub fn analyze(files: &[(&str, &str)]) -> Result<Graph, String> {
     // Bound repeated names as well as source bytes. A single long target name can
     // otherwise be copied thousands of times by short, implicit selectors.
     let mut link_bytes = 8 * crate::MAX_BYTES;
+    let mut mesh_units = HashMap::new();
     for (path, source, file) in &parsed {
         let names = graph.definitions.get(*path).ok_or("missing file")?;
         let mut expressions = file.expressions.iter().peekable();
         for def in &file.definitions {
             let owner = *names.get(&def.name).ok_or("missing definition")?;
+            let mut asset_calls = HashSet::new();
+            if assets.is_some() && file.dialect == Dialect::Partdown3 {
+                let mut aliases = HashMap::new();
+                let mut calls = HashMap::new();
+                for item in def.items.iter().filter(|item| item.kind == Kind::Use) {
+                    if let [id] = item.values.as_slice() {
+                        calls.insert(*id, &item.name);
+                        if let ExprKind::Call { callee, .. } = file.expressions[*id].kind
+                            && crate::syntax::spelling(source, file, callee) == "part"
+                        {
+                            aliases.insert(item.name.as_str(), item.span.end);
+                        }
+                    }
+                }
+                // A Partdown source has exactly one top-level definition. Scan nested calls
+                // too, including replacements inside an imported assembly and sketch artwork.
+                for (id, expr) in file.expressions.iter().enumerate() {
+                    let ExprKind::Call { callee, args } = &expr.kind else { continue };
+                    let text = |i| crate::syntax::spelling(source, file, i);
+                    let op = text(*callee);
+                    let Some(value) = import_target(op, args) else {
+                        if matches!(op, "part" | "assembly" | "import") {
+                            return Err(format!("{path}: expected an import target"));
+                        }
+                        continue;
+                    };
+                    let Some(relative) = text(value).strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                        if !matches!(op, "import" | "cut" | "stock") || !matches!(file.expressions[value].kind, ExprKind::Name) {
+                            return Err(format!("{path}: expected a literal path or import alias"));
+                        }
+                        if !aliases.get(text(value)).is_some_and(|&end| end <= expr.span.start) {
+                            return Err(format!("{path}: expected a previously declared part alias, found {}", text(value)));
+                        }
+                        continue;
+                    };
+                    let resolved = resolve(path, relative)?;
+                    link_bytes = link_bytes.checked_sub(path.len() + resolved.len()).ok_or("project link names exceed 8 MiB")?;
+                    if asset(&resolved) {
+                        if !present.contains(resolved.as_str()) {
+                            return Err(format!("{path}: missing project asset {resolved}"));
+                        }
+                        if op != "import" && matches!(extension(&resolved).as_str(), "svg" | "dxf") {
+                            return Err(format!("{path}: use import() for sketch artwork"));
+                        }
+                        if extension(&resolved) == "stl" {
+                            let unit = crate::syntax::named(args, "unit").map(text);
+                            if let Some(old) = mesh_units.insert(resolved.clone(), unit)
+                                && old != unit
+                            {
+                                return Err(format!("{path}: inconsistent mesh units for {resolved}"));
+                            }
+                        }
+                        unused.remove(resolved.as_str());
+                        asset_calls.insert(id);
+                        graph.assets.push(AssetLink {
+                            file: (*path).to_owned(),
+                            target_file: resolved,
+                            alias: calls.get(&id).copied().cloned(),
+                            operation: op.to_owned(),
+                            span: file.expressions[value].span.clone(),
+                        });
+                    } else {
+                        let expected = if op == "assembly" { "assembly" } else { "part" };
+                        let target = catalog
+                            .by_kind
+                            .get(&(resolved.as_str(), expected))
+                            .and_then(|entry| *entry)
+                            .ok_or_else(|| format!("{path}: missing or ambiguous {expected} source {resolved}"))?;
+                        // The ordinary use loop below also adds its alias for refactors.
+                        graph.incoming.get_mut(target).ok_or("invalid import")?.push((owner, None));
+                    }
+                }
+            }
             // A file can export Assembly() which in turn constructs a local Part()
             // that uses an external sketch. Carry dependencies through these calls.
             while let Some(expr) = expressions.next_if(|expr| expr.span.start < def.span.end) {
-                if let ExprKind::Call { callee, .. } = expr.kind
+                if file.dialect == Dialect::SolidScript1
+                    && let ExprKind::Call { callee, .. } = expr.kind
                     && let Some(name) = file.expressions.get(callee)
                     && name.kind == ExprKind::Name
                     && let Some(target) = source.get(name.span.clone()).and_then(|s| names.get(s))
@@ -151,6 +289,9 @@ pub fn analyze(files: &[(&str, &str)]) -> Result<Graph, String> {
             }
             // Only part and assembly blocks can contain a use statement.
             for item in def.items.iter().filter(|item| item.kind == Kind::Use) {
+                if item.values.first().is_some_and(|id| asset_calls.contains(id)) {
+                    continue;
+                }
                 if graph.links.len() >= 16384 {
                     return Err("too many project links".into());
                 }
@@ -174,8 +315,19 @@ pub fn analyze(files: &[(&str, &str)]) -> Result<Graph, String> {
             }
         }
     }
+    if let Some(name) = unused.iter().min() {
+        return Err(format!("unreferenced project asset {name}"));
+    }
     catalog.check_cycles(&graph)?;
     Ok(graph)
+}
+
+fn extension(path: &str) -> String {
+    path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn asset(path: &str) -> bool {
+    matches!(extension(path).as_str(), "step" | "stp" | "stl" | "svg" | "dxf")
 }
 
 fn constructor(kind: DefinitionKind) -> Option<&'static str> {
@@ -240,6 +392,7 @@ impl Catalog<'_> {
         for arg in overrides {
             match arg.label.as_deref() {
                 Some("definition") => {}
+                Some("copies" | "mirror" | "material") if file.dialect == Dialect::Partdown3 => {}
                 None => {
                     positional += 1;
                     if positional > entry.params.len() {
@@ -300,7 +453,69 @@ impl Catalog<'_> {
     }
 }
 
-fn resolve(importer: &str, path: &str) -> Result<String, String> {
+fn import_target(op: &str, args: &[crate::Argument]) -> Option<crate::ExprId> {
+    match op {
+        "part" | "assembly" | "import" | "stock" => args.first().filter(|a| a.label.is_none()).map(|a| a.value),
+        "cut" => crate::syntax::named(args, "import"),
+        _ => None,
+    }
+}
+
+/// Produce a temporary root-relative view of one module for native replay.
+/// The original bytes, and any spans in them, remain authoritative for edits.
+/// Call analyze_project first to verify existence, type, aliases and cycles.
+pub fn canonicalize_imports(importer: &str, source: &str) -> Result<String, String> {
+    if resolve_from("", importer)? != importer {
+        return Err("expected a canonical module name".into());
+    }
+    let file = parse_file(source).map_err(|e| e.to_string())?;
+    if file.dialect != Dialect::Partdown3 {
+        return Err("expected a Partdown 3 module".into());
+    }
+    let mut patches = Vec::new();
+    let mut total = source.len();
+    for expr in &file.expressions {
+        let ExprKind::Call { callee, args } = &expr.kind else { continue };
+        let op = crate::syntax::spelling(source, &file, *callee);
+        let Some(value) = import_target(op, args) else { continue };
+        let node = file.expressions.get(value).ok_or("invalid import target")?;
+        if node.kind != ExprKind::String {
+            continue;
+        }
+        let span = node.span.start + 1..node.span.end - 1;
+        let original = source.get(span.clone()).ok_or("invalid import path span")?;
+        let canonical = resolve_from(importer, original)?;
+        total = total - span.len() + canonical.len();
+        if total > crate::MAX_BYTES {
+            return Err("resolved source exceeds 1 MiB".into());
+        }
+        if canonical != original {
+            patches.push((span, canonical));
+        }
+    }
+    // Expression order is postorder, so a nested replacement can precede
+    // the enclosing assembly's own path. Apply patches in source order.
+    patches.sort_unstable_by_key(|(span, _)| span.start);
+    let mut output = String::with_capacity(total);
+    let mut previous = 0;
+    for (span, name) in patches {
+        output.push_str(source.get(previous..span.start).ok_or("overlapping import paths")?);
+        output.push_str(&name);
+        previous = span.end;
+    }
+    output.push_str(source.get(previous..).ok_or("invalid import path")?);
+    Ok(output)
+}
+
+/// Resolve a literal relative to a canonical module name, never the host.
+pub fn resolve(importer: &str, path: &str) -> Result<String, String> {
+    if !importer.is_empty() && resolve_from("", importer)? != importer {
+        return Err("expected a canonical importer name".into());
+    }
+    resolve_from(importer, path)
+}
+
+fn resolve_from(importer: &str, path: &str) -> Result<String, String> {
     if path.is_empty() || path.len() > 1024 || path.split('/').count() > 64 || path.chars().any(|c| c.is_control() || "\\:\"<>|*?#".contains(c)) {
         return Err("invalid project path".into());
     }
@@ -319,7 +534,14 @@ fn resolve(importer: &str, path: &str) -> Result<String, String> {
     if matches!(path.rsplit('/').next(), Some("." | "..")) {
         return Err("path must name a source".into());
     }
-    Ok(components.join("/"))
+    if components.len() > 64 {
+        return Err("too many path components".into());
+    }
+    let result = components.join("/");
+    if result.len() > 1024 {
+        return Err("resolved path exceeds 1024 bytes".into());
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -462,5 +684,106 @@ mod tests {
         let root = "solidscript 1\nassembly Root { use end = assembly(\"c.solid\", definition: A2047) }";
         let graph = analyze(&[("c.solid", &chain), ("root.solid", root)]).unwrap();
         assert_eq!(graph.affected("c.solid", "A0").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn project_checks_assets_inside_sketch_replacement_and_cut() {
+        let root = r#"partdown 3
+assembly "Fixture" {
+    use outer = assembly("assets/frame.STEP", replace: [lid: part("box/top.part")], without: [leg[1]])
+    use spare = part("box/top.part", copies: 2, mirror: yz)
+}"#;
+        let top = r#"partdown 3
+part "Lid" {
+    sketch plan on xy {
+        logo = import("../assets/logo.svg", width: 15 mm)
+        trim = import("../assets/edge.dxf")
+    }
+    body = import("../assets/body.stp")
+    tool = cut(import: "../assets/tool.stl")
+}"#;
+        let files = [("document.part", root), ("box/top.part", top)];
+        let assets = ["assets/frame.STEP", "assets/logo.svg", "assets/edge.dxf", "assets/body.stp", "assets/tool.stl"];
+        let graph = analyze_project(&files, &assets).unwrap();
+        assert_eq!(graph.links.len(), 1);
+        assert_eq!(graph.links[0].alias, "spare");
+        assert_eq!(graph.assets.len(), assets.len());
+        assert_eq!(graph.assets[0].alias.as_deref(), Some("outer"));
+        assert_eq!(&root[graph.assets[0].span.clone()], "\"assets/frame.STEP\"");
+        assert_eq!(&top[graph.assets[1].span.clone()], "\"../assets/logo.svg\"");
+        assert!(analyze_project(&files, &assets[..4]).is_err());
+        assert!(analyze_project(&files[..1], &assets[..1]).is_err());
+        for extra in ["assets/unused.step", "assets/FRAME.STEP", "ASSETS/spare.stl", "../outside.step", "box/top.part/part.step"] {
+            let mut names = assets.to_vec();
+            names.push(extra);
+            assert!(analyze_project(&files, &names).is_err(), "{extra}");
+        }
+        let renamed = root.replace("outer", "spare2");
+        let changed = analyze_project(&[("document.part", &renamed), files[1]], &assets).unwrap();
+        assert!(graph.check_bindings(&changed).is_err());
+    }
+
+    #[test]
+    fn project_rejects_invalid_asset_identity_and_import_cycles() {
+        let part = "partdown 3\npart \"Tray\" { x = import(\"module.part\") }";
+        let module = "partdown 3\npart \"Inner\" { y = cut(import:\"document.part\") }";
+        let graph = analyze_project(&[("document.part", part), ("module.part", module)], &[]);
+        assert!(graph.unwrap_err().contains("cycl"));
+        for body in [
+            "x = cut(import: absent)",
+            "x = import(alias)\nuse alias = part(\"a.step\")",
+            "x = import(\"../a.step\")",
+            "use x = part(\"a.svg\")",
+            "x = cut(import: \"a.svg\")",
+            "x = import(\"scan.stl\", unit: \"mm\")\ny = import(\"scan.stl\", unit: \"inch\")",
+            "use x = part(\"A.step\")",
+            "use x = part(\"a.step\")\ny=import(\"data.bin\")",
+        ] {
+            let source = format!("partdown 3\npart \"Asset\" {{\n{body}\n}}");
+            let asset = if body.contains("scan") {
+                "scan.stl"
+            } else if body.contains(".svg") {
+                "a.svg"
+            } else {
+                "a.step"
+            };
+            assert!(analyze_project(&[("document.part", &source)], &[asset]).is_err(), "{body}");
+        }
+        let direct = "partdown 3\npart \"Bracket\" {use alias = part(\"a.step\")\nbody = cut(import: alias)}";
+        analyze_project(&[("document.part", direct)], &["a.step"]).unwrap();
+    }
+
+    #[test]
+    fn replay_view_rewrites_only_import_literals_including_nested_replacements() {
+        let src = r#"partdown 3
+assembly "Rig" {
+    use stage = assembly("./motor.step", replace:[cap:part("../lid.part")])
+    use clutch = part("small/../hub.part") // "./motor.step"
+}"#;
+        let out = canonicalize_imports("parts/rig.asm", src).unwrap();
+        assert_eq!(
+            out,
+            src.replacen("./motor.step", "parts/motor.step", 1).replace("../lid.part", "lid.part").replace("small/../hub.part", "parts/hub.part")
+        );
+        let src = r#"partdown 3
+part "Carrier" {
+    use hub = part("hub.part")
+    designation "hub.part"
+    a = import("../base.step")
+    b = cut(import:hub)
+    c = cut(import:"cut.step")
+    sketch rim on xy { d = import("label.svg") }
+}"#;
+        let out = canonicalize_imports("parts/stock.part", src).unwrap();
+        assert_eq!(
+            out,
+            src.replacen("hub.part", "parts/hub.part", 1)
+                .replace("../base.step", "base.step")
+                .replace("cut.step", "parts/cut.step")
+                .replace("label.svg", "parts/label.svg")
+        );
+        assert!(canonicalize_imports("document.part", src).is_err());
+        assert!(resolve("../untrusted.part", "any.part").is_err());
+        assert_eq!(resolve("parts/frame.asm", "../cover.part").unwrap(), "cover.part");
     }
 }

@@ -26,16 +26,30 @@ diff -u "$work/source" "$work/proposed" || test "$?" = 1
 cmp "$work/proposed" "$work/reopened"
 ```
 
-For an existing package, start with `read`. Review the diff and check the original is still current before publishing. Use the optional module name on `read` and `replace` for a linked part. An edit to a shared module affects every instance unless overridden.
+For an existing package, start with `list` and `read`. Review the diff and check the original is still current before publishing. Use the optional module name on `read` and `replace` for a linked part. An edit to a shared module affects every instance unless overridden.
 
 ```sh
 "$src" pack "$work/hinge.sc" strip.part="$samples/strip.part" < "$samples/hinge.asm"
 "$src" read "$work/hinge.sc" strip.part > "$work/strip"
 "$src" pin "$work/hinge.sc" "$work/pinned.sc" 'Index hinge.lower' mount A "$samples/mount.interspace"
+"$src" check "$work/pinned.sc" home
 "$src" build "$work/pinned.sc" "$work/assembled.sc"
 ```
 
-Report packaging, native replay and interface conformance separately. `pack` checks source and links. `build` runs the [supported native subset](README.md) and writes a fresh model cache. `pin` checks contract identity and target. Fit, clearance and swept collision still require independent checks. Preserve every requirement if replay stops. Never remove one to get a passing build.
+Choose the smallest edit that captures the requested intent. `set` changes a declared parameter. `arg` changes a literal argument by label or zero-based index. For a shape inside a sketch, use `sketch.entity`. Supply the new number alone to preserve the unit. `rename` rewrites bound references across modules. Use `suppress` or `restore` with a one-based line number for a complete single-line statement. Review any suppressed references after renaming.
+
+```sh
+"$src" set "$work/plate.sc" "$work/wider.sc" span 60
+"$src" arg "$work/wider.sc" "$work/taller.sc" stock 1 8
+"$src" append "$work/taller.sc" "$work/tapped.sc" 'pilot = hole(stock.top, at: [0,0], d: 3 mm)'
+"$src" check "$work/tapped.sc"
+"$src" rename "$work/hinge.sc" "$work/revised.sc" 'Index strip.pitch' spacing strip.part
+"$src" check "$work/revised.sc"
+```
+
+Use explicit `logical/path=local-file` arguments to `pack` for every referenced module and binary resource. `read` and `replace` handle binary assets byte-for-byte. Never interpret a source path as an instruction to read a host file.
+
+Report packaging, native replay and interface conformance separately. `pack` checks syntax and links. `check` evaluates the model and root assertions without saving. The optional pose selects an assembly configuration for inspection. `build` recomputes the authored configuration, runs its checks and writes a fresh model cache. Report a failed or unsupported check with its diagnostic and keep the requirement intact. `pin` verifies contract identity and target. A pin alone establishes no geometric fit. See the [native coverage notes](partdown.md).
 
 ## Standalone language and legacy experiments
 

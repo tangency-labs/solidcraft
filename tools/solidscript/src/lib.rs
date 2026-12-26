@@ -13,14 +13,17 @@ mod expr;
 pub mod generator;
 mod lexer;
 pub mod links;
+pub mod measure;
 mod offset;
 pub mod plan;
 pub mod rename;
 mod statements;
 mod syntax;
+mod units;
 
 pub use expr::{Argument, Expr, ExprId, ExprKind};
 use lexer::{Token, lex};
+pub use units::{quantity_value, split_quantity};
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 64;
@@ -141,6 +144,13 @@ pub enum Kind {
     Suppress,
     Output,
     Material,
+    Color,
+    Mass,
+    CenterOfMass,
+    Bought,
+    Fabrication,
+    Alternative,
+    Designation,
     Appearance,
     Use,
     Ground,
@@ -221,38 +231,6 @@ fn sign(c: char) -> bool {
 fn digits(s: &str) -> Option<&str> {
     let tail = s.trim_start_matches(digit);
     (tail.len() < s.len()).then_some(tail)
-}
-
-// Return borrowed slices for the number, optional unit and unused suffix.
-// Only ASCII prefixes are removed, so all split points are UTF-8 boundaries.
-fn quantity_prefix(s: &str) -> Option<(&str, &str, &str)> {
-    let mut tail = digits(s.strip_prefix(sign).unwrap_or(s))?;
-    if !tail.starts_with("..")
-        && let Some(fraction) = tail.strip_prefix('.')
-    {
-        tail = digits(fraction)?;
-    }
-    if let Some(exponent) = tail.strip_prefix(['e', 'E']) {
-        tail = digits(exponent.strip_prefix(sign).unwrap_or(exponent))?;
-    }
-    let number = s.get(..s.len() - tail.len())?;
-    let suffix = tail.trim_start_matches([' ', '\t']);
-    let rest = suffix.trim_start_matches(word_char);
-    let unit = suffix.get(..suffix.len() - rest.len())?;
-    match unit {
-        "" => Some((number, "", tail)),
-        "mm" | "mm2" | "mm3" | "cm" | "m" | "in" | "inch" | "ft" | "deg" | "rad" | "g" | "kg" => Some((number, unit, rest)),
-        // A following keyword (e.g. "at" in a dimension) is a separate token.
-        _ if suffix.len() < tail.len() => Some((number, "", tail)),
-        _ => None,
-    }
-}
-
-/// Recognize one signed literal, returning its exact number and unit spelling.
-/// The unit is empty for a scalar. Whitespace is allowed only before a unit.
-pub fn split_quantity(value: &str) -> Option<(&str, &str)> {
-    let (number, unit, rest) = quantity_prefix(value)?;
-    rest.is_empty().then_some((number, unit))
 }
 
 // Collected only by the explicit upgrader. Old numbers never enter the AST.

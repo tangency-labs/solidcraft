@@ -143,7 +143,7 @@ fn rectangular(seed: u64, grid: plan::Grid) -> FeatureKind {
     }
 }
 
-fn drill(position: Vec3, at: PointExpr, diameter: &str) -> FeatureKind {
+pub(super) fn drill(position: Vec3, at: PointExpr, diameter: &str) -> FeatureKind {
     FeatureKind::Hole {
         position: FacePick(position),
         at: Some(at),

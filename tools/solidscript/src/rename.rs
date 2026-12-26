@@ -3,7 +3,7 @@
 //! Keys only live for the duration of an edit. A reparse in the same file
 //! order assigns the same keys in declaration order. Check *every* binding
 //! before accepting a patch, including formerly unresolved identifiers.
-use crate::{DefinitionKind, ExprId, ExprKind, Item, Kind, SourceFile, links, parse_file};
+use crate::{DefinitionKind, Dialect, ExprId, ExprKind, Item, Kind, SourceFile, links, parse_file};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -23,6 +23,16 @@ pub fn rename(base: &str, current: &str, path: &str, name: &str) -> Result<Strin
 /// and UTF-8 snapshots. Results have the same order. Never read a path from
 /// a model, or partially publish the buffers when a later file fails.
 pub fn project(files: &[(&str, &str)], file: &str, path: &str, name: &str) -> Result<Vec<String>> {
+    project_impl(files, None, file, path, name)
+}
+
+/// The asset-aware counterpart of project. Asset names and STEP member
+/// selectors are external identifiers, and are never changed by a rename.
+pub fn project_with_assets(files: &[(&str, &str)], assets: &[&str], file: &str, path: &str, name: &str) -> Result<Vec<String>> {
+    project_impl(files, Some(assets), file, path, name)
+}
+
+fn project_impl(files: &[(&str, &str)], assets: Option<&[&str]>, file: &str, path: &str, name: &str) -> Result<Vec<String>> {
     if name.is_empty()
         || name.len() > crate::MAX_BYTES
         || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -30,7 +40,7 @@ pub fn project(files: &[(&str, &str)], file: &str, path: &str, name: &str) -> Re
     {
         return Err("expected one identifier".into());
     }
-    let before = Bindings::build(files)?;
+    let before = Bindings::build(files, assets)?;
     let mut key = *before.roots.get(file).ok_or("source is outside the project")?;
     // A Partdown file has a single quoted title, which may itself contain dots.
     let mut suffix = path;
@@ -71,7 +81,7 @@ pub fn project(files: &[(&str, &str)], file: &str, path: &str, name: &str) -> Re
         output.push(buf);
     }
     let updated: Vec<_> = files.iter().zip(&output).map(|((path, _), src)| (*path, src.as_str())).collect();
-    let after = Bindings::build(&updated)?;
+    let after = Bindings::build(&updated, assets)?;
     if before.nodes.len() != after.nodes.len()
         || after.nodes[key].name != name
         || before.nodes.iter().zip(&after.nodes).any(|(a, b)| a.kind != b.kind || a.parent != b.parent || a.target != b.target)
@@ -120,6 +130,7 @@ struct Bindings {
     roots: HashMap<String, Key>,
     nodes: Vec<Node>,
     uses: Vec<Vec<Use>>,
+    assembly_assets: std::collections::HashSet<Key>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -181,6 +192,14 @@ impl Bindings {
             if let Some(k) = node.children.get(name) {
                 return Ok(Some(*k));
             }
+            // Frames on a STEP assembly are declared in the importing file.
+            // An identically named parameter is never an imported STEP field.
+            if self.assembly_assets.contains(&base) {
+                return Ok(node
+                    .parent
+                    .and_then(|parent| self.nodes[parent].children.get(name).copied())
+                    .filter(|&k| self.nodes[k].kind == Owner::Local(Kind::Frame)));
+            }
             let Some(next) = node.target else { return Ok(None) };
             base = next;
         }
@@ -218,8 +237,11 @@ impl Bindings {
         Ok(())
     }
 
-    fn build(files: &[(&str, &str)]) -> Result<Self> {
-        let graph = links::analyze(files)?;
+    fn build(files: &[(&str, &str)], assets: Option<&[&str]>) -> Result<Self> {
+        let graph = match assets {
+            Some(names) => links::analyze_project(files, names)?,
+            None => links::analyze(files)?,
+        };
         let mut this = Self::default();
         let mut docs = Vec::new();
         let mut contexts = Vec::new();
@@ -237,12 +259,58 @@ impl Bindings {
                     ctx.scopes[id] = Some(root);
                 }
                 this.items(key, &def.items, &mut ctx)?;
+                if doc.dialect == Dialect::Partdown3 {
+                    // A quoted document title never introduces a constructor or variable.
+                    this.nodes[key].visible_after = usize::MAX;
+                    for item in &def.items {
+                        match item.kind {
+                            Kind::Designation => {
+                                let mut start = item.rhs.start;
+                                for segment in text[item.rhs.clone()].split_inclusive('}') {
+                                    if let Some((_, placeholder)) = segment.strip_suffix('}').and_then(|s| s.rsplit_once('{'))
+                                        && let Some((field, _)) = placeholder.split_once(':')
+                                        && !field.is_empty()
+                                        && field.chars().all(crate::word_char)
+                                    {
+                                        let pos = start + segment.len() - 1 - placeholder.len();
+                                        let binding = this.local(key, field, pos, Lookup::Value);
+                                        ctx.explicit.push(Use { span: pos..pos + field.len(), key: binding });
+                                    }
+                                    start += segment.len();
+                                }
+                            }
+                            Kind::Fabrication | Kind::Alternative => {
+                                let mut end = item.span.start;
+                                for &id in &item.values {
+                                    let span = &doc.expressions[id].span;
+                                    // Optional density after a material is an ordinary expression.
+                                    if text[end..span.start].contains(':') {
+                                        break;
+                                    }
+                                    ctx.modes[id] = Lookup::Builtin;
+                                    end = span.end;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
             for (slot, scope, name) in &ctx.overrides {
                 ctx.explicit[*slot].key = this.local(*scope, name, ctx.explicit[*slot].span.start, Lookup::Value);
             }
             docs.push(doc);
             contexts.push(ctx);
+        }
+        for asset in graph.assets {
+            if asset.operation == "assembly"
+                && let Some(alias) = asset.alias
+            {
+                let root = this.roots[asset.file.as_str()];
+                let owner = this.nodes[root].children.values().next().ok_or("missing assembly owner")?;
+                let key = this.nodes[*owner].children.get(&alias).ok_or("missing imported assembly")?;
+                this.assembly_assets.insert(*key);
+            }
         }
         for link in graph.links {
             let i = indices[link.file.as_str()];
@@ -312,7 +380,7 @@ impl Bindings {
                         Lookup::Constructor => self
                             .local(scope, text, span.start, mode)
                             .filter(|k| matches!(self.nodes[*k].kind, Owner::Formula | Owner::Local(Kind::Use)))
-                            .or_else(|| self.nodes[ctx.root].children.get(text).copied()),
+                            .or_else(|| self.nodes[ctx.root].children.get(text).copied().filter(|_| doc.dialect != Dialect::Partdown3)),
                         Lookup::Selector(key) => Some(key),
                         Lookup::Builtin => None,
                     };
@@ -334,7 +402,10 @@ impl Bindings {
                     let constructor = linked.or(values[*callee]);
                     for arg in args {
                         if let (Some(label), Some(span)) = (&arg.label, &arg.label_span) {
-                            if linked.is_some() && label == "definition" {
+                            if linked.is_some()
+                                && (label == "definition"
+                                    || doc.dialect == Dialect::Partdown3 && matches!(label.as_str(), "copies" | "mirror" | "material"))
+                            {
                                 continue;
                             }
                             let key = match constructor {
@@ -388,6 +459,9 @@ impl Context {
                 ExprKind::Binary { left, right, .. } | ExprKind::Index { base: left, index: right } => {
                     child(*left);
                     child(*right);
+                    if matches!(self.modes[id], Lookup::Builtin) {
+                        self.modes[*left] = Lookup::Builtin;
+                    }
                 }
                 ExprKind::Call { callee, args } => {
                     child(*callee);
@@ -407,11 +481,45 @@ impl Context {
                         continue;
                     }
                     // Command namespaces such as solid.box and kernel.* are not variable references.
+                    let op = crate::syntax::spelling(src, doc, *callee);
+                    let pd = doc.dialect == Dialect::Partdown3;
+                    let external = pd && matches!(op, "part" | "assembly");
+                    // A nested replacement can also bind named parameter overrides.
+                    if external
+                        && !self.links.contains_key(&id)
+                        && let Some(path) = args
+                            .first()
+                            .map(|a| crate::syntax::spelling(src, doc, a.value))
+                            .and_then(|v| v.strip_prefix('"'))
+                            .and_then(|v| v.strip_suffix('"'))
+                        && let Ok(path) = links::resolve(&table.nodes[self.root].name, path)
+                        && let Some(root) = table.roots.get(&path)
+                        && table.nodes[*root].children.len() == 1
+                        && let Some(&target) = table.nodes[*root].children.values().next()
+                    {
+                        self.links.insert(id, target);
+                    }
                     let link = self.links.get(&id).copied();
-                    self.modes[*callee] =
-                        if link.is_none() && doc.expressions[*callee].kind == ExprKind::Name { Lookup::Constructor } else { Lookup::Builtin };
+                    self.modes[*callee] = if pd && matches!(doc.expressions[*callee].kind, ExprKind::Member { .. }) {
+                        Lookup::Value
+                    } else if !external && link.is_none() && doc.expressions[*callee].kind == ExprKind::Name {
+                        Lookup::Constructor
+                    } else {
+                        Lookup::Builtin
+                    };
                     for arg in args {
                         child(arg.value);
+                        if external && let ExprKind::List(entries) = &doc.expressions[arg.value].kind {
+                            for &entry in entries {
+                                match (arg.label.as_deref(), &doc.expressions[entry].kind) {
+                                    (Some("only" | "without"), _) => self.modes[entry] = Lookup::Builtin,
+                                    (Some("replace" | "material"), ExprKind::Binary { op, left, .. }) if op == ":" => {
+                                        self.modes[*left] = Lookup::Builtin
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         if let Some(key) = link
                             && arg.label.as_deref() == Some("definition")
                         {
@@ -519,5 +627,34 @@ mod tests {
         let src = "solidscript 1\npart Part {param size = 3mm; sketch s on XY {param size = 2mm; check size}; check size; check s.size}";
         let out = rename(src, src, "Part.size", "gauge").unwrap();
         assert_eq!(out, "solidscript 1\npart Part {param gauge = 3mm; sketch s on XY {param size = 2mm; check size}; check gauge; check s.size}");
+    }
+
+    #[test]
+    fn asset_members_and_nested_replacement_keywords_have_distinct_owners() {
+        let source = r#"partdown 3
+assembly "Kit" {
+    param seal = 3 mm
+    use kit = assembly("kit.step", only:[seal], replace:[seal[1]:part("lid.part", rise:seal)], material:[seal:"Rubber"])
+    check clearance(kit.seal, ground) >= seal
+}"#;
+        let lid = "partdown 3\npart \"Top\" {param rise = 2 mm}";
+        let files = [("document.part", source), ("lid.part", lid)];
+        let output = project_with_assets(&files, &["kit.step"], "document.part", "Kit.seal", "offset").unwrap();
+        assert_eq!(output[0], source.replace("param seal", "param offset").replace("rise:seal", "rise:offset").replace(">= seal", ">= offset"));
+        let output = project_with_assets(&files, &["kit.step"], "lid.part", "Top.rise", "height").unwrap();
+        assert_eq!(output[0], source.replace("rise:", "height:"));
+        assert_eq!(output[1], lid.replace("rise", "height"));
+    }
+
+    #[test]
+    fn assembly_asset_uses_frames_in_its_importing_file() {
+        let src = r#"partdown 3
+assembly "Unit" {
+    use motor = assembly("motor.step")
+    frame location = place(origin:[0,0,5 mm])
+    joint mount = fixed(motor.location,motor.world)
+}"#;
+        let out = project_with_assets(&[("document.part", src)], &["motor.step"], "document.part", "Unit.location", "seat").unwrap();
+        assert_eq!(out[0], src.replace("location", "seat"));
     }
 }

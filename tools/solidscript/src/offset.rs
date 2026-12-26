@@ -1,5 +1,5 @@
 //! Edit one generated station without rewriting the generator or its inputs.
-use crate::{Dialect, ExprKind, Kind, generator::find, parse_file, split_quantity, syntax::instance};
+use crate::{Dialect, ExprKind, Kind, generator::find, parse_file, syntax::instance, units::split_literal};
 
 /// The offset replaces any previous delta. None explicitly removes the
 /// override. The caller owns the original snapshot and publication.
@@ -25,7 +25,7 @@ pub fn set_offset(base: &str, current: &str, target: &str, value: Option<&str>) 
         }
         let vector = value.trim().strip_prefix('[').and_then(|v| v.strip_suffix(']')).ok_or("expected [x, y] or [x, y, z]")?;
         let coords = vector.split(',').map(str::trim).collect::<Vec<_>>();
-        if !matches!(coords.len(), 2 | 3) || coords.iter().any(|s| split_quantity(s).is_none()) {
+        if !matches!(coords.len(), 2 | 3) || coords.iter().any(|s| split_literal(s, false).is_none()) {
             return Err("expected two or three literal lengths".into());
         }
         if let Some((_, id)) = existing {
@@ -37,7 +37,7 @@ pub fn set_offset(base: &str, current: &str, target: &str, value: Option<&str>) 
             }
             for (&expr, coord) in nodes.iter().zip(coords).rev() {
                 let span = file.expressions.get(expr).ok_or("invalid coordinate")?.span.clone();
-                if split_quantity(current.get(span.clone()).ok_or("invalid range")?).is_none() {
+                if split_literal(current.get(span.clone()).ok_or("invalid range")?, false).is_none() {
                     return Err("edit the driver of a computed offset".into());
                 }
                 edited.replace_range(span, coord);

@@ -18,12 +18,26 @@ use std::{
 
 const HELP: &str = "\
 sc-source pack OUT.sc [MODULE=FILE ...] < SOURCE
+sc-source list IN.sc
 sc-source read IN.sc [MODULE]
 sc-source replace IN.sc OUT.sc [MODULE] < SOURCE
+sc-source set IN.sc OUT.sc NAME VALUE [MODULE]
+sc-source arg IN.sc OUT.sc FEATURE ARGUMENT VALUE [MODULE]
+sc-source append IN.sc OUT.sc STATEMENT [MODULE]
+sc-source rename IN.sc OUT.sc PATH NEW_NAME [MODULE]
+sc-source suppress IN.sc OUT.sc LINE [MODULE]
+sc-source restore IN.sc OUT.sc LINE [MODULE]
+sc-source check IN.sc [POSE]
 sc-source pin IN.sc OUT.sc TARGET ID REVISION CONTRACT_FILE
 sc-source build IN.sc OUT.sc
 
 Omit MODULE for the root source. MODULE is the logical import path inside the design.
+A STEP, STP, STL, DXF or SVG module is read and replaced as raw bytes.
+List shows the kind, byte length and path of each input, separated by tabs.
+Set replaces only the number in one parameter declaration and keeps its unit.
+Arg edits a numeric argument by zero-based position or label. Use sketch.entity for flat shapes.
+Append adds one named feature. Rename updates linked callers. Suppress and restore take a 1-based line.
+Check evaluates the model and its assertions without modifying the file.
 TARGET identifies a root frame or occurrence, for example 'Base plate.mount'.
 Outputs must be new files. Changes discard derived caches. Use build for native replay.
 ";
@@ -70,10 +84,17 @@ fn assemble(root: impl Read, paths: &[&str]) -> Result<PartSource> {
     }
     let mut source = PartSource { root: text(root, "stdin", MAX_SOURCE)?, ..Default::default() };
     let mut available = MAX_SOURCES - source.root.len();
+    let mut assets = part_source::MAX_ASSETS;
     for mapping in paths {
         let (key, path) = mapping.split_once('=').ok_or("expected MODULE=FILE")?;
-        if key.is_empty() || path.is_empty() || source.modules.contains_key(key) {
+        if key.is_empty() || path.is_empty() || source.modules.contains_key(key) || source.assets.contains_key(key) {
             return Err(format!("invalid or duplicate module mapping {mapping}"));
+        }
+        if part_source::is_asset(key) {
+            let bytes = bounded(open(path)?, path, assets.min(part_source::MAX_ASSET))?;
+            assets -= bytes.len();
+            source.assets.insert(key.into(), bytes);
+            continue;
         }
         let value = text(open(path)?, path, available)?;
         available -= value.len();
@@ -88,6 +109,41 @@ fn entry<'a>(source: &'a mut PartSource, path: &[&str]) -> Result<&'a mut String
         [key] => source.modules.get_mut(*key).ok_or_else(|| format!("no such module {key}")),
         _ => Err(HELP.into()),
     }
+}
+
+fn replace(source: &mut PartSource, path: &[&str], stdin: impl Read) -> Result<()> {
+    if let [key] = path
+        && part_source::is_asset(key)
+    {
+        let mut available = part_source::MAX_ASSETS;
+        for (name, data) in &source.assets {
+            if name != key {
+                available = available.checked_sub(data.len()).ok_or("asset size limit exceeded")?;
+            }
+        }
+        let asset = source.assets.get_mut(*key).ok_or_else(|| format!("no such asset {key}"))?;
+        *asset = bounded(stdin, "stdin", available.min(part_source::MAX_ASSET))?;
+        return Ok(());
+    }
+    let total = source.modules.values().try_fold(source.root.len(), |n, s| n.checked_add(s.len())).ok_or("source size overflow")?;
+    let target = entry(source, path)?;
+    let available = MAX_SOURCES.checked_sub(total - target.len()).ok_or("source size limit exceeded")?;
+    *target = text(stdin, "stdin", available)?;
+    Ok(())
+}
+
+fn list(source: &PartSource, mut out: impl Write) -> io::Result<()> {
+    writeln!(out, "root\t{}\tdocument.part", source.root.len())?;
+    for (name, data) in &source.modules {
+        writeln!(out, "module\t{}\t{name}", data.len())?;
+    }
+    for (name, data) in &source.assets {
+        writeln!(out, "asset\t{}\t{name}", data.len())?;
+    }
+    for pin in &source.contracts {
+        writeln!(out, "contract\t{}\t{}", pin.bytes.len(), pin.target)?;
+    }
+    Ok(())
 }
 
 fn pin(source: &mut PartSource, target: &str, id: &str, revision: &str, path: &str) -> Result<()> {
@@ -110,20 +166,80 @@ fn pin(source: &mut PartSource, target: &str, id: &str, revision: &str, path: &s
     Ok(())
 }
 
+fn rename(source: &mut PartSource, module: &[&str], name: &str, new: &str) -> Result<()> {
+    let file = module.first().copied().unwrap_or("document.part");
+    let mut files = vec![("document.part", source.root.as_str())];
+    files.extend(source.modules.iter().map(|(name, src)| (name.as_str(), src.as_str())));
+    let assets = source.assets.keys().map(String::as_str).collect::<Vec<_>>();
+    let updated = solidscript_lab::rename::project_with_assets(&files, &assets, file, name, new)?;
+    if updated.len() != files.len() {
+        return Err("incomplete project edit".into());
+    }
+    for (input, text) in std::iter::once(&mut source.root).chain(source.modules.values_mut()).zip(updated) {
+        *input = text;
+    }
+    Ok(())
+}
+
+fn owner(source: &str) -> Result<String> {
+    let file = solidscript_lab::parse_file(source).map_err(|e| e.to_string())?;
+    let [part] = file.definitions.as_slice() else { return Err("expected one definition".into()) };
+    Ok(part.name.clone())
+}
+
 fn run(args: &[&str], stdin: impl Read, mut stdout: impl Write) -> Result<()> {
     match args {
         ["--help" | "-h"] => stdout.write_all(HELP.as_bytes()).map_err(|e| e.to_string()),
         ["pack", output, paths @ ..] => save(output, part_source::pack(&assemble(stdin, paths)?)),
+        ["list", input] => list(&load(input)?, stdout).map_err(|e| e.to_string()),
+        ["check", input, pose @ ..] if pose.len() <= 1 => {
+            let reports = part_source::check(&load(input)?, pose.first().copied()).map_err(|e| e.to_string())?;
+            for report in reports {
+                writeln!(stdout, "{report}").map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        ["set", input, output, name, value, path @ ..] if path.len() <= 1 => {
+            let mut source = load(input)?;
+            let target = entry(&mut source, path)?;
+            *target = solidscript_lab::edit::set_literal(target, target, name, value).map_err(|e| e.to_string())?;
+            save(output, part_source::pack(&source))
+        }
+        ["rename", input, output, name, new, path @ ..] if path.len() <= 1 => {
+            let mut source = load(input)?;
+            rename(&mut source, path, name, new)?;
+            save(output, part_source::pack(&source))
+        }
+        ["arg", input, output, feature, argument, value, path @ ..] if path.len() <= 1 => {
+            let mut source = load(input)?;
+            let target = entry(&mut source, path)?;
+            *target = solidscript_lab::edit::set_argument(target, target, &owner(target)?, feature, argument, value).map_err(|e| e.to_string())?;
+            save(output, part_source::pack(&source))
+        }
+        ["append", input, output, statement, path @ ..] if path.len() <= 1 => {
+            let mut source = load(input)?;
+            let target = entry(&mut source, path)?;
+            *target = solidscript_lab::edit::append_feature(target, target, &owner(target)?, statement).map_err(|e| e.to_string())?;
+            save(output, part_source::pack(&source))
+        }
+        [action @ ("suppress" | "restore"), input, output, line, path @ ..] if path.len() <= 1 => {
+            let mut source = load(input)?;
+            let target = entry(&mut source, path)?;
+            let line = line.parse().map_err(|_| "expected a positive line number")?;
+            *target = solidscript_lab::edit::set_suppressed(target, target, line, *action == "suppress").map_err(|e| e.to_string())?;
+            save(output, part_source::pack(&source))
+        }
         ["read", input, path @ ..] if path.len() <= 1 => {
             let mut source = load(input)?;
-            stdout.write_all(entry(&mut source, path)?.as_bytes()).map_err(|e| e.to_string())
+            let bytes = match path {
+                [key] if part_source::is_asset(key) => source.assets.get(*key).ok_or_else(|| format!("no such asset {key}"))?.as_slice(),
+                _ => entry(&mut source, path)?.as_bytes(),
+            };
+            stdout.write_all(bytes).map_err(|e| e.to_string())
         }
         ["replace", input, output, path @ ..] if path.len() <= 1 => {
             let mut source = load(input)?;
-            let total = source.modules.values().try_fold(source.root.len(), |n, s| n.checked_add(s.len())).ok_or("source size overflow")?;
-            let target = entry(&mut source, path)?;
-            let available = MAX_SOURCES.checked_sub(total - target.len()).ok_or("source size limit exceeded")?;
-            *target = text(stdin, "stdin", available)?;
+            replace(&mut source, path, stdin)?;
             save(output, part_source::pack(&source))
         }
         ["pin", input, output, target, id, revision, filename] => {
@@ -167,6 +283,37 @@ mod tests {
     }
 
     #[test]
+    fn edit_feature_and_restore_without_reformatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..6).map(|i| dir.path().join(format!("{i}.sc")).to_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let [a, b, c, d, e, f] = paths.as_slice() else { panic!() };
+        invoke(&["pack", a], BASE).unwrap();
+        invoke(&["arg", a, b, "plan.outline", "0", "92"], "").unwrap();
+        invoke(&["arg", b, c, "stock", "1", "7"], "").unwrap();
+        let expected = BASE.replace("90 mm", "92 mm").replace("6 mm)", "7 mm)");
+        assert_eq!(invoke(&["read", c], "").unwrap(), expected.as_bytes());
+        invoke(&["append", c, d, "tap = hole(stock.top, at: [0,0], d: 2 mm)"], "").unwrap();
+        let edited = invoke(&["read", d], "").unwrap();
+        let line = std::str::from_utf8(&edited).unwrap().lines().position(|s| s.contains("tap =")).unwrap() + 1;
+        invoke(&["suppress", d, e, &line.to_string()], "").unwrap();
+        assert!(String::from_utf8(invoke(&["read", e], "").unwrap()).unwrap().contains("//off tap ="));
+        invoke(&["restore", e, f, &line.to_string()], "").unwrap();
+        assert_eq!(invoke(&["read", f], "").unwrap(), edited);
+    }
+
+    #[test]
+    fn rename_is_project_wide() {
+        let mut project = PartSource {
+            root: FIXTURE.into(),
+            modules: std::collections::BTreeMap::from([("strip.part".into(), STRIP.into())]),
+            ..Default::default()
+        };
+        rename(&mut project, &["strip.part"], "Index strip.pitch", "distance").unwrap();
+        assert_eq!(project.root, FIXTURE.replace("pitch:", "distance:"));
+        assert_eq!(project.modules["strip.part"], STRIP.replace("pitch", "distance"));
+    }
+
+    #[test]
     fn edits_are_exact_and_never_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("initial.sc");
@@ -201,6 +348,55 @@ mod tests {
         assert_eq!(invoke(&["read", a, "strip.part"], "").unwrap(), STRIP.as_bytes());
         assert_eq!(invoke(&["read", b, "strip.part"], "").unwrap(), changed.as_bytes());
         assert_eq!(invoke(&["read", b], "").unwrap(), FIXTURE.as_bytes());
+    }
+
+    #[test]
+    fn binary_inputs_are_listed_read_and_replaced_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("initial.sc");
+        let b = dir.path().join("edited.sc");
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let raw = dir.path().join("blob");
+        let input = "partdown 3\npart \"Import\" {\n  block = import(\"body.step\")\n}\n";
+        let data = [0, 0xff, 0x80, 42];
+        create_atomic(&raw, &data).unwrap();
+        let mapping = format!("body.step={}", raw.display());
+        invoke(&["pack", a, &mapping], input).unwrap();
+        assert!(String::from_utf8(invoke(&["list", a], "").unwrap()).unwrap().contains("asset\t4\tbody.step"));
+        assert_eq!(invoke(&["read", a, "body.step"], "").unwrap(), data);
+        assert!(invoke(&["set", a, b, "span", "50", "body.step"], "").is_err());
+        let changed = [0xf0, 12, 0, 0xee];
+        run(&["replace", a, b, "body.step"], changed.as_slice(), io::sink()).unwrap();
+        assert_eq!(invoke(&["read", b, "body.step"], "").unwrap(), changed);
+        assert_eq!(invoke(&["read", b], "").unwrap(), input.as_bytes());
+    }
+
+    #[test]
+    fn setting_a_number_preserves_surrounding_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("initial.sc");
+        let b = dir.path().join("edited.sc");
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        invoke(&["pack", a], BASE).unwrap();
+        assert!(invoke(&["set", a, b, "span", "8 mm"], "").is_err());
+        invoke(&["set", a, b, "span", "50"], "").unwrap();
+        assert_eq!(invoke(&["read", b], "").unwrap(), BASE.replace("48 mm", "50 mm").as_bytes());
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn checks_report_the_requested_pose_without_rewriting_the_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.sc");
+        let path = path.to_str().unwrap();
+        let part = dir.path().join("strip.part");
+        create_atomic(&part, STRIP.as_bytes()).unwrap();
+        invoke(&["pack", path, &format!("strip.part={}", part.display())], FIXTURE).unwrap();
+        let before = std::fs::read(path).unwrap();
+        let report = String::from_utf8(invoke(&["check", path, "home"], "").unwrap()).unwrap();
+        assert!(report.contains("no_collisions"));
+        assert!(invoke(&["check", path, "missing"], "").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub enum EditError {
     Unsupported,
     Computed,
     InvalidNumber,
+    InvalidSuppression,
 }
 
 impl fmt::Display for EditError {
@@ -28,6 +29,7 @@ impl fmt::Display for EditError {
             Self::Ambiguous => f.write_str("ambiguous parameter, supply the full path"),
             Self::Unsupported => f.write_str("cannot edit a file with unsupported definitions"),
             Self::Computed => f.write_str("value must contain a single numeric literal"),
+            Self::InvalidSuppression => f.write_str("expected a single Partdown statement on the selected line"),
             Self::InvalidNumber => f.write_str("enter a finite number without units"),
         }
     }
@@ -70,7 +72,7 @@ pub fn set_literal(base: &str, current: &str, name: &str, value: &str) -> Result
         }
     }
     let param = found.ok_or(EditError::MissingParam)?;
-    replace_number(current, param.rhs.clone(), value)
+    replace_number(current, param.rhs.clone(), value, doc.dialect)
 }
 
 fn snapshot(base: &str, current: &str) -> Result<SourceFile, EditError> {
@@ -88,14 +90,19 @@ fn target<'a>(doc: &'a SourceFile, owner: &str) -> Result<&'a Definition, EditEr
     doc.definitions.iter().find(|d| d.kind == DefinitionKind::Part && d.name == owner).ok_or(EditError::MissingPart)
 }
 
-fn replace_number(current: &str, span: std::ops::Range<usize>, value: &str) -> Result<String, EditError> {
+fn replace_number(current: &str, span: std::ops::Range<usize>, value: &str, dialect: crate::Dialect) -> Result<String, EditError> {
     let start = span.start;
     let rhs = current.get(span).ok_or(EditError::Computed)?;
     if value.len() > crate::MAX_BYTES {
         return Err(EditError::InvalidNumber);
     }
-    let (number, _) = split_quantity(rhs).ok_or(EditError::Computed)?;
-    if split_quantity(value) != Some((value, "")) || !value.parse::<f64>().is_ok_and(f64::is_finite) {
+    let (number, unit) = crate::units::split_literal(rhs, dialect == crate::Dialect::Partdown3).ok_or(EditError::Computed)?;
+    let valid = if value.contains('/') {
+        dialect == crate::Dialect::Partdown3 && !unit.is_empty() && split_quantity(&format!("{value} {unit}")) == Some((value, unit))
+    } else {
+        split_quantity(value) == Some((value, ""))
+    };
+    if !valid || crate::quantity_value(value).is_none() {
         return Err(EditError::InvalidNumber);
     }
 
@@ -108,7 +115,23 @@ fn replace_number(current: &str, span: std::ops::Range<usize>, value: &str) -> R
 }
 
 fn arguments<'a>(doc: &'a SourceFile, item: &Item) -> Result<&'a [crate::Argument], EditError> {
-    if item.kind == Kind::Feature
+    if (item.kind == Kind::Feature
+        || doc.dialect == crate::Dialect::Partdown3
+            && matches!(
+                item.kind,
+                Kind::Entity
+                    | Kind::Use
+                    | Kind::Occurrence
+                    | Kind::Frame
+                    | Kind::Joint
+                    | Kind::Mate
+                    | Kind::Physics
+                    | Kind::Fit
+                    | Kind::Close
+                    | Kind::Arm
+                    | Kind::Tolerance
+                    | Kind::Datum
+            ))
         && !item.name.is_empty()
         && let [root] = item.values.as_slice()
         && let Some(ExprKind::Call { args, .. }) = doc.expressions.get(*root).map(|expr| &expr.kind)
@@ -121,8 +144,26 @@ fn arguments<'a>(doc: &'a SourceFile, item: &Item) -> Result<&'a [crate::Argumen
 /// Update one direct call argument by label or zero-based source position.
 pub fn set_argument(base: &str, current: &str, owner: &str, feature: &str, argument: &str, value: &str) -> Result<String, EditError> {
     let doc = snapshot(base, current)?;
-    let part = target(&doc, owner)?;
-    let item = part.items.iter().find(|item| item.name == feature).ok_or(EditError::InvalidFeature)?;
+    let part = doc
+        .definitions
+        .iter()
+        .find(|d| {
+            d.name == owner && (d.kind == DefinitionKind::Part || doc.dialect == crate::Dialect::Partdown3 && d.kind == DefinitionKind::Assembly)
+        })
+        .ok_or(EditError::MissingPart)?;
+    let mut path = feature.split('.');
+    let mut items = &part.items;
+    let item = loop {
+        let name = path.next().filter(|s| !s.is_empty()).ok_or(EditError::InvalidFeature)?;
+        let item = items.iter().find(|item| item.name == name).ok_or(EditError::InvalidFeature)?;
+        if item.kind != Kind::Sketch || doc.dialect != crate::Dialect::Partdown3 {
+            if path.next().is_some() {
+                return Err(EditError::InvalidFeature);
+            }
+            break item;
+        }
+        items = &item.children;
+    };
     let args = arguments(&doc, item)?;
     let arg = if argument.bytes().all(|b| b.is_ascii_digit()) {
         argument.parse::<usize>().ok().and_then(|index| args.get(index))
@@ -131,7 +172,46 @@ pub fn set_argument(base: &str, current: &str, owner: &str, feature: &str, argum
     }
     .ok_or(EditError::MissingArgument)?;
     let expr = doc.expressions.get(arg.value).ok_or(EditError::Computed)?;
-    replace_number(current, expr.span.clone(), value)
+    replace_number(current, expr.span.clone(), value, doc.dialect)
+}
+
+/// Enable or suppress exactly one complete statement on a 1-based line.
+/// Preserve whitespace, CRLFs, the original command and any trailing comment.
+/// A continuation or shared line is ambiguous and cannot be toggled this way.
+pub fn set_suppressed(base: &str, current: &str, line: usize, suppressed: bool) -> Result<String, EditError> {
+    let doc = snapshot(base, current)?;
+    if doc.dialect != crate::Dialect::Partdown3 {
+        return Err(EditError::InvalidSuppression);
+    }
+    let mut lines = current.split_inclusive('\n');
+    let start = lines.by_ref().take(line.checked_sub(1).ok_or(EditError::InvalidSuppression)?).map(str::len).sum::<usize>();
+    let raw = lines.next().ok_or(EditError::InvalidSuppression)?;
+    let payload = raw.trim_start_matches([' ', '\t']);
+    let pos = start + raw.len() - payload.len();
+    let marker = "//off ";
+    let marked = payload.starts_with(marker);
+    let mut result = current.to_owned();
+    if marked {
+        result.replace_range(pos..pos + marker.len(), "");
+    }
+    let restored = if marked { parse_file(&result).map_err(EditError::Syntax)? } else { doc };
+    let end = start + raw.len() - if marked { marker.len() } else { 0 };
+    let mut items = restored.definitions.iter().flat_map(|d| d.items.iter()).collect::<Vec<_>>();
+    while let Some(item) = items.pop() {
+        if item.span.start == pos && item.span.end <= end {
+            let tail = result[item.span.end..end].trim_start();
+            if !tail.is_empty() && !tail.starts_with("//") {
+                return Err(EditError::InvalidSuppression);
+            }
+            if suppressed {
+                result.insert_str(pos, marker);
+                parse_file(&result).map_err(EditError::Syntax)?;
+            }
+            return Ok(result);
+        }
+        items.extend(&item.children);
+    }
+    Err(EditError::InvalidSuppression)
 }
 
 fn line_indent(prefix: &str) -> Option<&str> {
@@ -164,7 +244,7 @@ pub fn append_feature(base: &str, current: &str, owner: &str, statement: &str) -
     let updated = target(&reopened, owner)?;
     let added = updated.items.last().ok_or(EditError::InvalidFeature)?;
     let start = at + leading.len() + indent.len();
-    if updated.items.len() != part.items.len() + 1 || added.span != (start..start + statement.len()) {
+    if added.kind != Kind::Feature || updated.items.len() != part.items.len() + 1 || added.span != (start..start + statement.len()) {
         return Err(EditError::InvalidFeature);
     }
     arguments(&reopened, added)?;
@@ -287,5 +367,19 @@ mod tests {
         assert!(set_argument(SRC, SRC, "Plate", "stock", "1", "2,3").is_err());
         assert!(set_argument(SRC, SRC, "Plate", "span", "0", "2").is_err());
         assert!(set_argument(SRC, "", "Plate", "stock", "1", "2").is_err());
+    }
+
+    #[test]
+    fn single_statement_suppression_keeps_trivia_and_refuses_shared_lines() {
+        let src = "partdown 3\r\npart \"Fin\" {\r\n    // why: fit\r\n    sketch front on xy {\r\n        a = circle(d:12 mm) // ø\r\n    }\r\n    b = extrude(\r\n        front, 3 mm)\r\n    let x = 1; let y = 2\r\n}\r\n";
+        let off = set_suppressed(src, src, 5, true).unwrap();
+        assert_eq!(off, src.replace("a = circle", "//off a = circle"));
+        assert_eq!(set_suppressed(&off, &off, 5, false).unwrap(), src);
+        assert!(set_suppressed(src, &off, 5, false).is_err());
+        for line in [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, usize::MAX] {
+            assert!(set_suppressed(src, src, line, true).is_err(), "{line}");
+        }
+        let old = "solidscript 1\npart partdown { param x = 2mm/s }";
+        assert!(matches!(set_literal(old, old, "x", "5"), Err(EditError::Computed)));
     }
 }

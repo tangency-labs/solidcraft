@@ -333,6 +333,48 @@ impl Parser<'_> {
                 item.values.push(self.expression()?);
                 Kind::Output
             }
+            "material" if model && self.pd => {
+                self.material(item)?;
+                Kind::Material
+            }
+            "color" if model && self.pd => {
+                if !self.peek().starts_with('"') {
+                    item.values.push(self.expression()?);
+                }
+                let color = self.peek();
+                if !color
+                    .strip_prefix("\"#")
+                    .and_then(|s| s.strip_suffix('"'))
+                    .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(self.error("expected quoted #RRGGBB color"));
+                }
+                self.quoted_value(item)?;
+                Kind::Color
+            }
+            "mass" | "com" if model && self.pd => {
+                item.values.push(self.expression()?);
+                if word == "mass" { Kind::Mass } else { Kind::CenterOfMass }
+            }
+            "bought" if model && self.pd => {
+                item.rhs.start = self.end;
+                Kind::Bought
+            }
+            "designation" if model && self.pd => {
+                self.quoted_value(item)?;
+                Kind::Designation
+            }
+            "made" | "or" if model && self.pd => {
+                if word == "or" {
+                    self.need("made", "expected 'made' after 'or'")?;
+                }
+                self.fabrication(item)?;
+                if word == "or" && self.take(",") {
+                    self.need("material", "expected material after ','")?;
+                    self.material(item)?;
+                }
+                if word == "made" { Kind::Fabrication } else { Kind::Alternative }
+            }
             "material" | "appearance" if model || scope == Config => {
                 let first = self.expression()?;
                 item.values.push(first);
@@ -345,6 +387,83 @@ impl Parser<'_> {
             _ if drawing => self.drawing_statement(scope, word, item)?,
             _ => return Err(at(self.source, item.span.start, "unexpected statement in this block")),
         };
+        Ok(())
+    }
+
+    fn quoted_value(&mut self, item: &mut Item) -> Result<(), Error> {
+        if !self.peek().starts_with('"') || self.peek().len() <= 2 {
+            return Err(self.error("expected nonempty quoted string"));
+        }
+        item.values.push(self.string_value());
+        Ok(())
+    }
+
+    fn material(&mut self, item: &mut Item) -> Result<(), Error> {
+        self.quoted_value(item)?;
+        if self.take("(") {
+            self.need("density", "expected density")?;
+            self.need(":", "expected ':' after density")?;
+            item.values.push(self.expression()?);
+            self.need(")", "expected ')' after density")?;
+        }
+        Ok(())
+    }
+
+    fn fabrication(&mut self, item: &mut Item) -> Result<(), Error> {
+        self.need("by", "expected 'by' before manufacturing process")?;
+        loop {
+            if self.peek().starts_with('"') {
+                self.quoted_value(item)?;
+            } else if matches!(
+                self.peek(),
+                "print"
+                    | "machine"
+                    | "mill"
+                    | "turn"
+                    | "laser"
+                    | "waterjet"
+                    | "plasma"
+                    | "cnc_router"
+                    | "router"
+                    | "saw"
+                    | "shear"
+                    | "cut"
+                    | "carve"
+                    | "bend"
+                    | "fold"
+                    | "spin"
+                    | "stamp"
+                    | "form"
+                    | "forge"
+                    | "thermoform"
+                    | "mold"
+                    | "injection_mold"
+                    | "cast"
+                    | "layup"
+                    | "weld"
+                    | "braze"
+                    | "solder"
+                    | "glue"
+                    | "sew"
+                    | "papercraft"
+                    | "heat_treat"
+                    | "drill"
+                    | "thread"
+                    | "grind"
+                    | "engrave"
+                    | "coat"
+            ) {
+                item.values.push(self.name_value());
+            } else {
+                return Err(self.error("expected manufacturing step or quoted custom step"));
+            }
+            if !self.take("then") {
+                break;
+            }
+        }
+        if self.take("as") {
+            self.quoted_value(item)?;
+        }
         Ok(())
     }
 

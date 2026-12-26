@@ -35,7 +35,7 @@ pub(crate) fn instance<'a>(src: &'a str, file: &SourceFile, item: &Item) -> Opti
 
 fn literal(text: &str) -> Option<(f64, &str)> {
     let (number, unit) = split_quantity(text)?;
-    let value = number.parse::<f64>().ok()?;
+    let value = crate::quantity_value(number)?;
     value.is_finite().then_some((value, unit))
 }
 
@@ -50,6 +50,8 @@ fn parameter(src: &str, file: &SourceFile, item: &Item) -> Result<(), Error> {
     match spec.kind.as_deref() {
         Some("count") if unit.is_empty() && v.fract() == 0.0 => {}
         Some("ratio") if unit.is_empty() => {}
+        Some("temperature" | "temperatureChange") if matches!(unit, "K" | "degC" | "degF") => {}
+        Some("stress") if unit.ends_with("Pa") || matches!(unit, "psi" | "ksi" | "N/mm2" | "N/m2" | "kgf/cm2") => {}
         None if !unit.is_empty() || file.dialect == Dialect::SolidScript1 => {}
         _ => return Err(bad("expected a dimensioned parameter or a unitless count or ratio")),
     }
@@ -57,7 +59,18 @@ fn parameter(src: &str, file: &SourceFile, item: &Item) -> Result<(), Error> {
         let Some(ExprKind::Binary { left, op, right }) = file.expressions.get(id).map(|v| &v.kind) else {
             return Err(bad("expected a lower..upper range"));
         };
-        let lower = literal(spelling(src, file, *left));
+        let lower_text = spelling(src, file, *left);
+        let lower = literal(lower_text).or_else(|| {
+            if file.dialect == Dialect::Partdown3
+                && !unit.is_empty()
+                && lower_text.contains('/')
+                && split_quantity(&format!("{lower_text} {unit}")) == Some((lower_text, unit))
+            {
+                Some((crate::quantity_value(lower_text)?, ""))
+            } else {
+                None
+            }
+        });
         let upper = literal(spelling(src, file, *right));
         let (Some((lo, "")), Some((hi, suffix))) = (lower, upper) else { return Err(bad("expected finite range with unit at end")) };
         if op != ".." || suffix != unit || lo > hi || (count && (lo.fract() != 0.0 || hi.fract() != 0.0)) {
@@ -65,6 +78,46 @@ fn parameter(src: &str, file: &SourceFile, item: &Item) -> Result<(), Error> {
         }
         if !(lo..=hi).contains(&v) {
             return Err(bad("parameter outside inclusive range"));
+        }
+    }
+    Ok(())
+}
+
+fn valid_name(name: &str) -> bool {
+    !matches!(name, "in" | "on" | "material" | "true" | "false") && !name.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn validate_names(src: &str, file: &SourceFile) -> Result<(), Error> {
+    let mut names = HashSet::new();
+    let mut checks = Vec::new();
+    let mut pending = file.definitions.iter().flat_map(|d| d.items.iter()).collect::<Vec<_>>();
+    while let Some(item) = pending.pop() {
+        if let Some(span) = &item.name_span {
+            let name = item.name.as_str();
+            let datum = item.kind == Kind::Datum && name.bytes().all(|b| b.is_ascii_uppercase());
+            if !datum && !valid_name(name) || matches!(item.kind, Kind::Let | Kind::Param) && matches!(name, "mass" | "area" | "volume") {
+                return Err(at(src, span.start, "invalid or reserved Partdown name"));
+            }
+            names.insert(name);
+        }
+        if item.kind == Kind::Check {
+            checks.push(item.rhs.clone());
+        }
+        pending.extend(&item.children);
+    }
+    // The arena is in postorder, sorted by the end of each expression.
+    for range in checks {
+        let start = file.expressions.partition_point(|e| e.span.end <= range.start);
+        for expr in file.expressions[start..].iter().take_while(|e| e.span.end <= range.end) {
+            if !matches!(expr.kind, ExprKind::Name) {
+                continue;
+            }
+            let name = &src[expr.span.clone()];
+            if matches!(name, "mass" | "volume" | "area" | "min_wall" | "size" | "capacity" | "overhang" | "bolts_on" | "clearance" | "no_collisions")
+                && names.contains(name)
+            {
+                return Err(at(src, expr.span.start, "measurement shadowed by a declaration in this file"));
+            }
         }
     }
     Ok(())
@@ -115,6 +168,9 @@ fn items(src: &str, file: &SourceFile, list: &[Item], formulas: &mut HashSet<Exp
 }
 
 pub(super) fn validate(src: &str, file: &SourceFile) -> Result<(), Error> {
+    if file.dialect == Dialect::Partdown3 {
+        validate_names(src, file)?;
+    }
     let mut formulas = HashSet::new();
     let mut ranges = HashSet::new();
     let mut overrides = false;
@@ -140,7 +196,10 @@ pub(super) fn validate(src: &str, file: &SourceFile) -> Result<(), Error> {
         }
         let mut seen = HashSet::new();
         for arg in locals {
-            if !matches!(file.expressions.get(arg.value).map(|e| &e.kind), Some(ExprKind::Name)) || !seen.insert(spelling(src, file, arg.value)) {
+            if !matches!(file.expressions.get(arg.value).map(|e| &e.kind), Some(ExprKind::Name))
+                || file.dialect == Dialect::Partdown3 && !valid_name(spelling(src, file, arg.value))
+                || !seen.insert(spelling(src, file, arg.value))
+            {
                 return Err(bad("expected distinct local identifiers"));
             }
         }
@@ -239,5 +298,106 @@ mod tests {
         }
         assert!(parse_file("solidscript 1\npart Plate {param inch = 1 in - 2 in}").is_ok());
         assert!(parse_file("solidscript 1\npart Plate {param inch = 1..5}").is_err());
+    }
+}
+
+#[cfg(test)]
+mod partdown_tests {
+    use crate::{Kind, edit, parse_file, rename};
+
+    #[test]
+    fn sourcing_material_and_face_color_have_nonoverlapping_spans() {
+        let src = r##"partdown 3
+part "Clasp" {
+    param saw = 8 mm
+    param heat: temperature = 95 degF
+    param drop: temperatureChange = 55 K
+    param load: stress = 40 MPa
+    material "Ash" (density: 690 kg/m3)
+    mass 230 g
+    com [0,saw,0]
+    made by saw then "Fit pin" then grind as "Fitting"
+    or made by mill then coat, material "Alloy" (density: 2650 kg/m3)
+    designation "C-{saw:mm}-{saw:inch}"
+    color "#CAFefa"
+    //off old = import("unused.step")
+    sketch path on xz {
+        a = rect(16 mm, ~-45 mm)
+        b = circle(3 mm)
+        cap = a & b
+    }
+    blank = extrude(path, saw)
+    color blank[0].side(cap) "#0066d2"
+    check mass < 1 lb
+}"##;
+        let doc = parse_file(src).unwrap();
+        let items = &doc.definitions[0].items;
+        let by_kind = |k| items.iter().find(|i| i.kind == k).unwrap();
+        assert_eq!(by_kind(Kind::Material).values.len(), 2);
+        assert_eq!(by_kind(Kind::Fabrication).values.len(), 4);
+        assert_eq!(by_kind(Kind::Alternative).values.len(), 4);
+        assert_eq!(by_kind(Kind::Color).values.len(), 1);
+        for item in items {
+            assert!(item.span.start <= item.rhs.start && item.rhs.start <= item.rhs.end && item.rhs.end <= item.span.end);
+            for &id in &item.values {
+                let e = &doc.expressions[id];
+                assert!(e.span.start >= item.span.start && e.span.end <= item.span.end);
+            }
+        }
+        let renamed = rename::rename(src, src, "Clasp.saw", "gap").unwrap();
+        assert_eq!(renamed, src.replace("saw", "gap").replace("by gap", "by saw"));
+        let renamed = rename::rename(src, src, "Clasp.blank", "rib").unwrap();
+        assert_eq!(renamed, src.replace("blank", "rib"));
+        let edited = edit::set_argument(src, src, "Clasp", "path.a", "0", "17").unwrap();
+        assert_eq!(edited, src.replace("16 mm", "17 mm"));
+        assert!(edit::set_argument(src, src, "Clasp", "blank", "1", "5").is_err());
+    }
+
+    #[test]
+    fn metadata_must_be_well_formed_and_names_must_be_usable() {
+        let src = |body: &str| format!("partdown 3\npart \"Names\" {{\n{body}\n}}");
+        let bought = src("bought\nbought = import(\"rail.step\")");
+        let doc = parse_file(&bought).unwrap();
+        let first = &doc.definitions[0].items[0];
+        assert_eq!(first.kind, Kind::Bought);
+        assert!(first.rhs.is_empty());
+        for bad in [
+            "made by",
+            "made by saw then",
+            "made by unknown_process",
+            "or print",
+            "designation false",
+            "material \"Wood\" (weight: 21 g)",
+            "color \"#abcd\"",
+            "color plate.top \"#00TT00\"",
+            "param on = 5 mm",
+            "let volume = 9 mm3",
+            "sketch Upper on xy {}",
+            "material = 3",
+            "let z = formula(in, is: in + 1)",
+            "check min_wall > 1 mm\nlet min_wall = 4 mm",
+            "for n in [1,2] { cut(n) }",
+            "let q = callback()(4)",
+            "while active {}",
+        ] {
+            assert!(parse_file(&src(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn assembly_edit_preserves_selectors_limits_and_pose_map_references() {
+        let src = r#"partdown 3
+assembly "Slider" {
+    use bar = part("rod.part", copies: 3, mirror: yz)
+    joint feed = prismatic(bar[0].a, bar[1].b, at: 6 mm, limit: -2..40 mm)
+    physics drag = damper(feed, damping: 2 Ns/mm)
+    pose home = [feed: 0 mm]
+    check no_collisions(sweep: [feed])
+}"#;
+        let edited = edit::set_argument(src, src, "Slider", "feed", "at", "10").unwrap();
+        assert_eq!(edited, src.replace("6 mm", "10 mm"));
+        let rod = "partdown 3\npart \"Bar\" {}";
+        let renamed = rename::project(&[("document.part", src), ("rod.part", rod)], "document.part", "Slider.feed", "slide").unwrap();
+        assert_eq!(renamed[0], src.replace("feed", "slide"));
     }
 }

@@ -1,10 +1,13 @@
 //! Bounded point generation for source previews. Evaluation reads prior
 //! declarations in lexical scope. No code, file or geometry execution.
+use crate::measure::{Measure, arithmetic};
 use crate::{
     Argument, ExprId, ExprKind, Item, Kind, SourceFile, parse_file, split_quantity,
     syntax::{binder, instance, named, spelling},
 };
 use std::{collections::HashMap, rc::Rc};
+
+mod spread;
 
 const MAX_POINTS: usize = 4096;
 const MAX_WORK: usize = 131072;
@@ -20,14 +23,15 @@ pub struct Station {
 }
 
 #[derive(Clone)]
-enum Value {
-    // Preview arithmetic tracks powers of length. Other dimensions fail closed.
+pub(super) enum Value {
+    Dimensional(Measure),
+    // Frequent distance and angle queries have a direct representation.
     Number(f64, i8),
     Angle(f64), // radians
     List(Rc<[Value]>),
 }
 
-fn finite(x: f64) -> Result<f64> {
+pub(super) fn finite(x: f64) -> Result<f64> {
     x.is_finite().then_some(x).ok_or("non-finite result")
 }
 
@@ -70,68 +74,117 @@ impl Value {
 
 type Locals<'a> = [(&'a str, Value)];
 
-pub(super) struct Evaluator<'a> {
+pub struct Evaluator<'a> {
     file: &'a SourceFile,
     source: &'a str,
     // The offset limit keeps a formula bound to its definition site even
     // if the caller has a parameter or plot index with the same spelling.
     bindings: HashMap<&'a str, Vec<(usize, ExprId)>>,
     remaining: usize,
+    imports: HashMap<String, Value>,
+    temperatures: HashMap<ExprId, bool>,
+    substitutions: Vec<Vec<(&'a str, Value)>>,
 }
 
-fn literal(s: &str) -> Result<Value> {
+fn literal(s: &str, sign: f64, difference: Option<bool>) -> Result<Value> {
     let (text, unit) = split_quantity(s).ok_or("expected a numeric literal")?;
-    let n = finite(text.parse().map_err(|_| "invalid number")?)?;
-    let scale = match unit {
-        "" => return Ok(Value::Number(n, 0)),
-        "mm" => 1.0,
-        "cm" => 10.0,
-        "m" => 1000.0,
-        "in" | "inch" => 25.4,
-        "deg" => return Ok(Value::Angle(n.to_radians())),
-        "rad" => return Ok(Value::Angle(n)),
-        "ft" => 304.8,
-        _ => return Err("point preview supports scalars, angles and lengths"),
-    };
-    Ok(Value::Number(finite(n * scale)?, 1))
-}
-
-fn arithmetic(a: &Value, op: &str, b: &Value) -> Result<Value> {
-    let (x, u) = a.number()?;
-    let (y, v) = b.number()?;
-    let (n, d) = match op {
-        "+" if u == v => (x + y, u),
-        "-" if u == v => (x - y, u),
-        "*" => (x * y, u.checked_add(v).ok_or("dimension overflow")?),
-        "/" if y == 0.0 => return Err("division by zero"),
-        "/" => (x / y, u.checked_sub(v).ok_or("dimension overflow")?),
-        _ => return Err("unsupported operator or incompatible units"),
-    };
-    Ok(Value::Number(finite(n)?, d))
+    let value = crate::quantity_value(text).ok_or("invalid number")?;
+    Measure::new(sign * value, unit, difference.unwrap_or(unit == "K"))?.expression()
 }
 
 impl<'a> Evaluator<'a> {
-    pub(super) fn new(source: &'a str, file: &'a SourceFile) -> Self {
-        Self { source, file, bindings: HashMap::new(), remaining: MAX_WORK }
+    pub fn new(source: &'a str, file: &'a SourceFile) -> Self {
+        Self {
+            source,
+            file,
+            bindings: HashMap::new(),
+            remaining: MAX_WORK,
+            imports: HashMap::new(),
+            temperatures: HashMap::new(),
+            substitutions: Vec::new(),
+        }
     }
-    pub(super) fn bind(&mut self, item: &'a Item) {
+    pub fn bind(&mut self, item: &'a Item) {
         if let Some(id) = item.values.first()
             && matches!(item.kind, Kind::Param | Kind::Let)
         {
+            if let Some(kind @ ("temperature" | "temperatureChange")) = item.parameter.as_ref().and_then(|p| p.kind.as_deref()) {
+                self.temperatures.insert(*id, kind == "temperatureChange");
+            }
             self.bindings.entry(&item.name).or_default().push((item.span.end, *id));
         }
     }
     /// Use the very same bounds and units for the native replay plan and point previews.
-    pub(super) fn length(&mut self, id: ExprId) -> Result<f64> {
-        self.eval(id, &[], 0)?.length()
+    pub fn length(&mut self, id: ExprId) -> Result<f64> {
+        self.evaluate(id)?.length()
     }
 
-    pub(super) fn validate_value(&mut self, id: ExprId) -> Result<()> {
-        self.eval(id, &[], 0).map(|_| ())
+    /// Evaluate in the requested unit. Only literal zero can stand for any distance or angle.
+    pub fn in_unit(&mut self, id: ExprId, unit: &str) -> Result<f64> {
+        let v = self.evaluate(id)?;
+        if matches!(v, Value::Number(0., 0)) && matches!(unit, "mm" | "deg" | "rad") {
+            return Ok(0.);
+        }
+        v.measure()?.convert(unit)
+    }
+    pub fn scalar(&mut self, id: ExprId) -> Result<f64> {
+        self.in_unit(id, "")
+    }
+    pub fn angle(&mut self, id: ExprId) -> Result<f64> {
+        self.evaluate(id)?.angle()
+    }
+    pub fn point(&mut self, id: ExprId) -> Result<Vec<f64>> {
+        self.evaluate(id)?.point()
+    }
+    pub fn direction(&mut self, id: ExprId) -> Result<[f64; 3]> {
+        let Value::List(v) = self.evaluate(id)? else { return Err("expected direction") };
+        let [x, y, z] = v.as_ref() else { return Err("expected 3D direction") };
+        Ok([x.measure()?.convert("")?, y.measure()?.convert("")?, z.measure()?.convert("")?])
+    }
+    pub fn points(&mut self, id: ExprId) -> Result<Vec<Vec<f64>>> {
+        let v = self.evaluate(id)?;
+        let Value::List(list) = &v else { return Err("expected points") };
+        match list.first() {
+            Some(Value::List(_)) => {
+                self.spend(list.len())?;
+                list.iter().map(Value::point).collect()
+            }
+            Some(_) => Ok(vec![v.point()?]),
+            None => Err("empty points"),
+        }
+    }
+    pub fn values(&mut self, id: ExprId, unit: &str) -> Result<Vec<f64>> {
+        let Value::List(values) = self.evaluate(id)? else { return Err("expected list") };
+        values.iter().map(|v| v.measure()?.convert(unit)).collect()
+    }
+    /// Capture a scalar or point from a separately resolved and validated module.
+    pub fn import(&mut self, name: &str, other: &mut Evaluator<'_>, id: ExprId) -> Result<()> {
+        self.spend(1)?;
+        self.imports.insert(name.into(), other.evaluate(id)?);
+        Ok(())
+    }
+    /// Temporary argument bindings for shape-valued formulas.
+    pub fn push_args(&mut self, formals: &[Argument], args: &[Argument]) -> Result<usize> {
+        if formals.len() != args.len() || args.iter().any(|a| a.label.is_some()) {
+            return Err("invalid formula arguments");
+        }
+        let start = self.substitutions.len();
+        let mut values = vec![];
+        for (p, a) in formals.iter().zip(args) {
+            values.push((spelling(self.source, self.file, p.value), self.evaluate(a.value)?));
+        }
+        self.substitutions.push(values);
+        Ok(start)
+    }
+    pub fn unbind(&mut self, depth: usize) {
+        self.substitutions.truncate(depth);
+    }
+    pub fn validate_value(&mut self, id: ExprId) -> Result<()> {
+        self.evaluate(id).map(|_| ())
     }
 
-    pub(super) fn xy_points(&mut self, id: ExprId) -> Result<Vec<[f64; 2]>> {
-        let values = self.eval(id, &[], 0)?;
+    pub fn xy_points(&mut self, id: ExprId) -> Result<Vec<[f64; 2]>> {
+        let values = self.evaluate(id)?;
         let Value::List(items) = &values else { return Err("expected a point or list of points") };
         let xy = |p: &Value| p.point()?.try_into().map_err(|_| "expected a two-dimensional point");
         match items.first() {
@@ -142,6 +195,11 @@ impl<'a> Evaluator<'a> {
             Some(_) => Ok(vec![xy(&values)?]),
             None => Err("empty point set"),
         }
+    }
+
+    fn evaluate(&mut self, id: ExprId) -> Result<Value> {
+        let actuals = self.substitutions.last().cloned().unwrap_or_default();
+        self.eval(id, &actuals, 0)
     }
 
     fn bound(&self, name: &str, at: usize) -> Option<ExprId> {
@@ -166,14 +224,28 @@ impl<'a> Evaluator<'a> {
                 if let Some((_, value)) = env.iter().rev().find(|(n, _)| *n == text) {
                     return Ok(value.clone());
                 }
+                if self.bound(text, node.span.start).is_none() {
+                    match text {
+                        "pi" => return Ok(Value::Number(std::f64::consts::PI, 0)),
+                        "gravity" => return Measure::new(9.80665, "m/s2", false)?.expression(),
+                        "absolute_zero" => return Measure::new(-273.15, "degC", false)?.expression(),
+                        _ => {}
+                    }
+                }
                 let value = self.bound(text, node.span.start).ok_or("expected a prior parameter or let")?;
                 self.eval(value, &[], next)
             }
-            ExprKind::Number => literal(text),
+            ExprKind::Member { .. } => self.imports.get(text).cloned().ok_or("unknown linked value"),
+            ExprKind::Number => literal(text, 1., self.temperatures.get(&id).copied()),
             ExprKind::Group(inner) => self.eval(*inner, env, next),
             ExprKind::Unary { op, operand } if matches!(op.as_str(), "+" | "-") => {
                 let sign = if op == "-" { -1. } else { 1. };
+                // Affine units need the sign on the written value before conversion.
+                if file.expressions.get(*operand).is_some_and(|expr| matches!(expr.kind, ExprKind::Number)) {
+                    return literal(spelling(source, file, *operand), sign, self.temperatures.get(&id).copied());
+                }
                 match self.eval(*operand, env, next)? {
+                    Value::Dimensional(m) => m.with(sign * m.n),
                     Value::Number(x, d) => Ok(Value::Number(sign * x, d)),
                     Value::Angle(r) => Ok(Value::Angle(sign * r)),
                     Value::List(_) => Err("a list cannot have a sign"),
@@ -209,6 +281,78 @@ impl<'a> Evaluator<'a> {
                         };
                         Ok(Value::Number(finite(x)?, 0))
                     }
+                    "min" | "max" | "abs" | "sqrt" | "floor" | "ceil" | "round" | "asin" | "acos" | "atan" | "atan2" => {
+                        if args.iter().any(|a| a.label.is_some()) || args.is_empty() || args.len() > 256 {
+                            return Err("invalid math arguments");
+                        }
+                        let first = self.eval(args[0].value, env, next)?.measure()?;
+                        match name {
+                            "min" | "max" if args.len() >= 2 => {
+                                let mut value = first;
+                                for arg in &args[1..] {
+                                    let (a, b) = value.compatible(self.eval(arg.value, env, next)?.measure()?)?;
+                                    value = a;
+                                    value.n = if name == "min" { a.n.min(b.n) } else { a.n.max(b.n) };
+                                }
+                                value.with(value.n)
+                            }
+                            "atan2" if args.len() == 2 => {
+                                let (first, b) = first.compatible(self.eval(args[1].value, env, next)?.measure()?)?;
+                                if first.n == 0. && b.n == 0. {
+                                    return Err("atan2 needs a direction");
+                                }
+                                Ok(Value::Angle(libm::atan2(first.n, b.n)))
+                            }
+                            _ if args.len() != 1 => Err("wrong number of math arguments"),
+                            "abs" => first.with(first.n.abs()),
+                            "sqrt" => first.sqrt(),
+                            "asin" | "acos" | "atan" => {
+                                let v = first.convert("")?;
+                                Ok(Value::Angle(finite(match name {
+                                    "asin" => libm::asin(v),
+                                    "acos" => libm::acos(v),
+                                    _ => libm::atan(v),
+                                })?))
+                            }
+                            "floor" | "ceil" | "round" => {
+                                let v = first.convert("")?;
+                                first.with(match name {
+                                    "floor" => libm::floor(v),
+                                    "ceil" => libm::ceil(v),
+                                    _ => libm::round(v),
+                                })
+                            }
+                            _ => Err("wrong number of math arguments"),
+                        }
+                    }
+                    "mirrored" => {
+                        let [points, axis] = args.as_slice() else { return Err("expected points and mirror axis") };
+                        if axis.label.as_deref() != Some("across") {
+                            return Err("missing mirror axis");
+                        }
+                        let how = spelling(source, file, axis.value);
+                        if !matches!(how, "x" | "y" | "both") {
+                            return Err("invalid mirror axis");
+                        }
+                        let Value::List(items) = self.eval(points.value, env, next)? else { return Err("expected points") };
+                        let mut v = items.to_vec();
+                        for axis in ["x", "y"] {
+                            if how == axis || how == "both" {
+                                let n = v.len();
+                                if n > MAX_POINTS / 2 {
+                                    return Err("too many mirrored points");
+                                }
+                                self.spend(n)?;
+                                for i in 0..n {
+                                    let p = v[i].point()?;
+                                    let [x, y] = p.as_slice() else { return Err("expected 2D point") };
+                                    v.push(if axis == "x" { Value::xy(*x, -y)? } else { Value::xy(-x, *y)? });
+                                }
+                            }
+                        }
+                        Ok(Value::List(v.into()))
+                    }
+                    "spread" => self.spread(args, env, next),
                     "grid" => self.grid(args, env, next),
                     "plot" | "row" | "linear" | "ring" => self.series(name, args, env, next),
                     "formula" => Err("expected a call of a named formula"),
@@ -280,17 +424,15 @@ impl<'a> Evaluator<'a> {
         };
         match name {
             "plot" => {
-                let (lo, u) = self.eval(arg("from")?, env, depth)?.number()?;
-                let (hi, v) = self.eval(arg("to")?, env, depth)?.number()?;
-                if u != v {
-                    return Err("plot endpoints need matching dimensions");
-                }
+                let lo = self.eval(arg("from")?, env, depth)?.measure()?;
+                let hi = self.eval(arg("to")?, env, depth)?.measure()?;
+                let (lo, hi) = lo.compatible(hi)?;
                 let idx = args.first().ok_or("missing index")?.value;
                 let local = spelling(self.source, self.file, idx);
                 let body = arg("at")?;
                 let mut scope = env.to_vec();
                 for i in 0..count {
-                    scope.push((local, Value::Number(lerp(lo, hi, i)?, u)));
+                    scope.push((local, lo.with(lerp(lo.n, hi.n, i)?)?));
                     out.push(self.eval(body, &scope, depth)?);
                     scope.pop();
                 }
@@ -351,7 +493,7 @@ fn generator(source: &str, file: &SourceFile, item: &Item) -> Result<ExprId> {
             let Some(ExprKind::Call { callee, args }) = file.expressions.get(*id).map(|e| &e.kind) else {
                 return Err("expected a pattern or hole call");
             };
-            if !matches!(spelling(source, file, *callee), "hole" | "solid.hole") {
+            if !matches!(spelling(source, file, *callee), "hole" | "solid.hole" | "repeat") {
                 return Err("station edits require a hole or pattern");
             }
             named(args, "at").or_else(|| args.get(1).filter(|a| a.label.is_none()).map(|a| a.value)).ok_or("missing hole locations")
@@ -363,19 +505,12 @@ fn generator(source: &str, file: &SourceFile, item: &Item) -> Result<ExprId> {
 impl<'a> Evaluator<'a> {
     fn resolve(&mut self, item: &Item, overrides: &[(usize, ExprId)]) -> Result<Vec<Station>> {
         let root = generator(self.source, self.file, item)?;
-        let Value::List(list) = self.eval(root, &[], 0)? else { return Err("expected a list of points") };
-        if list.is_empty() {
-            return Err("empty point set");
-        }
-        self.spend(list.len())?;
-        let mut stations = list
-            .iter()
+        let points = self.points(root)?;
+        let mut stations = points
+            .into_iter()
             .enumerate()
-            .map(|(index, value)| {
-                let generated = value.point()?;
-                Ok(Station { index, position: generated.clone(), generated, offset: None })
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|(index, generated)| Station { index, position: generated.clone(), generated, offset: None })
+            .collect::<Vec<_>>();
         if stations.windows(2).any(|s| s[0].generated.len() != s[1].generated.len()) {
             return Err("all points must have the same dimension");
         }
@@ -422,7 +557,7 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-pub(super) fn validate(source: &str, file: &SourceFile) -> std::result::Result<(), crate::Error> {
+pub fn validate(source: &str, file: &SourceFile) -> std::result::Result<(), crate::Error> {
     let mut eval = Evaluator::new(source, file);
     for def in &file.definitions {
         eval.verify_scope(&def.items)?;
@@ -668,5 +803,102 @@ assembly Drive {
         ] {
             assert!(parse_file(&EXAMPLE.replace(from, to)).is_err(), "{to}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dimensional_tests {
+    use super::*;
+
+    fn evaluate(src: &str, unit: &str) -> Result<f64> {
+        let source = format!("partdown 3\npart \"Quantity\" {{\n{src}\n}}");
+        let file = parse_file(&source).unwrap();
+        let items = &file.definitions[0].items;
+        let mut eval = Evaluator::new(&source, &file);
+        for item in items {
+            eval.bind(item);
+        }
+        eval.in_unit(items.last().unwrap().values[0], unit)
+    }
+
+    #[test]
+    fn formulas_preserve_dimensions_including_angular_velocity_and_temperature() {
+        for (expression, unit, want) in [
+            ("5 V * 0.8 A", "W", 4.),
+            ("2 lb * gravity", "lbf", 2.),
+            ("4 kg * 7 m/s2", "N", 28.),
+            ("3 Nm * 2 rad/s / 1 rad", "W", 6.),
+            ("100 mm * 1.4 rad / 1 rad", "cm", 14.),
+            ("pi * 10 mm * 0.5 rev/s / 1 rev", "mm/s", 5. * std::f64::consts::PI),
+            ("2 mm/rev * 120 rpm", "mm/s", 4.),
+            ("250 mAh / 125 mA", "h", 2.),
+            ("3/8 inch", "mm", 9.525),
+            ("1 W/m2/K * 3 m2·K/W", "", 3.),
+            ("250e-6 1/K * 4 K", "", 0.001),
+            ("16 degC - absolute_zero", "K", 289.15),
+            ("-40 degC", "degF", -40.),
+            ("0 degC + 20 K", "degF", 68.),
+            ("50 degF - 32 degF", "K", 10.),
+            ("min(0, -3 mm, 5 mm)", "mm", -3.),
+            ("atan2(12 mm,0)", "deg", 90.),
+            ("sqrt(8 mm * 2 mm)", "mm", 4.),
+            ("floor(10 mm / 3 mm) + ceil(7/3) + round(3.6)", "", 10.),
+        ] {
+            let actual = evaluate(&format!("let v = {expression}"), unit).unwrap_or_else(|why| panic!("{expression}: {why}"));
+            assert!((actual - want).abs() < 1e-8, "{expression}: {actual} vs {want}");
+        }
+        let t = evaluate("param rise: temperatureChange = -18 degF\nparam base: temperature = 300 K\nlet temp = base + rise", "degC").unwrap();
+        assert!((t - 16.85).abs() < 1e-8);
+        for invalid in ["1 mm + 1", "1 K - 2 degC", "10 degC + 4 degC", "atan2(1 mm,1 deg)", "floor(2 mm)", "sqrt(3 mm)", "3 mm / 0"] {
+            assert!(evaluate(&format!("let v = {invalid}"), "mm").is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn formulas_and_imports_use_their_declaration_scope() {
+        let src = "partdown 3\npart \"Scope\" {
+            param w = 6 mm
+            let original = w
+            let build = formula(w,is:rect(w,original))
+            sketch plan on xy { boundary = build(20 mm) }
+        }";
+        let file = parse_file(src).unwrap();
+        let mut eval = Evaluator::new(src, &file);
+        let items = &file.definitions[0].items;
+        for item in items {
+            eval.bind(item);
+        }
+        let call = |id: usize| match &file.expressions[id].kind {
+            ExprKind::Call { args, .. } => args.as_slice(),
+            _ => panic!(),
+        };
+        let definition = call(items[2].values[0]);
+        let shape = call(definition[1].value);
+        let actual = call(items[3].children[0].values[0]);
+        let checkpoint = eval.push_args(&definition[..1], actual).unwrap();
+        assert_eq!(eval.length(shape[0].value).unwrap(), 20.);
+        assert_eq!(eval.length(shape[1].value).unwrap(), 6.);
+        eval.unbind(checkpoint);
+        let importer = "partdown 3\npart \"Remote\" {let r = profile.w / 2}";
+        let target = parse_file(importer).unwrap();
+        let mut linked = Evaluator::new(importer, &target);
+        linked.import("profile.w", &mut eval, items[0].values[0]).unwrap();
+        assert_eq!(linked.length(target.definitions[0].items[0].values[0]).unwrap(), 3.);
+    }
+
+    #[test]
+    fn angular_plots_and_single_holes_are_point_generators() {
+        let src = "partdown 3\npart \"Fan\" {
+            let curve = plot(a,from:0,to:180 deg,count:3,at:[2 mm*cos(a),2 mm*sin(a)])
+            h = hole(block.top,at:curve[1],d:2 mm)
+            let copies = mirrored([[1 mm,2 mm]],across:both)
+        }";
+        let single = points(src, "Fan.h").unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(single[0].position[0].abs() < 1e-8);
+        assert_eq!(single[0].position[1], 2.);
+        let all = points(src, "Fan.copies").unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[3].position, [-1., -2.]);
     }
 }

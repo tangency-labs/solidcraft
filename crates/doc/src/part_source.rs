@@ -19,5 +19,7 @@ pub struct ContractBinding {
 pub struct PartSource {
     pub root: String,
     pub modules: BTreeMap<String, String>,
+    /// Unmodified STEP, STL, SVG and DXF bytes addressed by archive-relative name.
+    pub assets: BTreeMap<String, Vec<u8>>,
     pub contracts: Vec<ContractBinding>,
 }

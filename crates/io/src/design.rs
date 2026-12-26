@@ -13,8 +13,10 @@ mod import_cache;
 mod native_cache;
 mod part_assembly;
 mod part_contract;
+mod part_history;
 mod part_model;
 pub mod part_source;
+mod part_step;
 mod provenance;
 mod text;
 mod thumbnail;
@@ -299,6 +301,8 @@ impl std::ops::DerefMut for PackageWriter {
 fn part_limit(name: &str) -> usize {
     if name == FORM_DRAFT_ENTRY {
         MAX_FORM_DRAFT_BYTES
+    } else if name.starts_with("assets/") {
+        part_source::MAX_ASSET
     } else if name.ends_with(".step") || name.ends_with(".records") {
         max_step_part()
     } else if name.ends_with(".mesh") {
@@ -4052,7 +4056,12 @@ mod tests {
         fn partdown_parser_and_native_lowering_invalidate_saved_models() {
             let root = repo("partdown");
             let mut prior = build_script::evaluation_source(&root).expect("a clean digest");
-            for file in ["tools/solidscript/src/lib.rs", "crates/io/src/design/part_model.rs", "crates/io/src/design/part_assembly.rs"] {
+            for file in [
+                "tools/solidscript/src/lib.rs",
+                "crates/io/src/design/part_model.rs",
+                "crates/io/src/design/part_assembly.rs",
+                "crates/io/src/design/part_history.rs",
+            ] {
                 write(&root, file, "pub fn changed() {}\n");
                 commit(&root, file);
                 let next = build_script::evaluation_source(&root).expect("digest after a source edit");
@@ -6736,7 +6745,10 @@ mod tests {
     fn partdown_hinge_needs_current_modules_and_contract_targets() {
         let mut source = partdown(FIXTURE_ASSEMBLY);
         source.modules.insert("strip.part".into(), INDEX_STRIP.into());
-        assert!(part_source::build(&source).unwrap_err().to_string().contains("checks are unsupported"));
+        assert!(part_source::build(&source).is_ok());
+        let mut failed = source.clone();
+        failed.root = failed.root.replace("no_collisions(sweep: [])", "size.z < 3 mm");
+        assert!(part_source::build(&failed).is_err());
         source.root = FIXTURE_ASSEMBLY.replace("    check no_collisions(sweep: [])\n", "");
         source.contracts.push(part_source::ContractBinding {
             target: "Index fixture.lower".into(),

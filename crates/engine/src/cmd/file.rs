@@ -12503,6 +12503,38 @@ part "Untitled" {
     }
 
     #[test]
+    fn partdown_parameter_commands_keep_the_authored_history() {
+        use solidcraft_io::part_source::{PartSource, pack, read};
+
+        let dir = name_dir("partdown-parameters");
+        let path = dir.join("wheel.sc");
+        let root = r#"partdown 3
+part "Wheel" {
+    param radius = 9 mm in 5..25 mm // outer radius
+    param depth = 3 mm
+    sketch rim on xy { profile = circle(d: 2 * radius) }
+    wheel = extrude(rim, depth)
+}
+"#;
+        let source = PartSource { root: root.into(), ..Default::default() };
+        std::fs::write(&path, pack(&source).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s.execute("parameters.change", &json!({"name":"radius", "expression":"12 mm"})).unwrap();
+        let first = root.replace("9 mm", "12 mm");
+        assert_eq!(s.doc.part_source.as_ref().unwrap().root, first);
+        s.execute("parameters.change", &json!({"changes":{"radius":"15 mm","depth":"4 mm"}})).unwrap();
+        let expected = first.replace("12 mm", "15 mm").replace("3 mm", "4 mm");
+        assert!(s.execute("parameters.change", &json!({"name":"radius", "expression":"35 mm"})).is_err());
+        assert_eq!(s.doc.part_source.as_ref().unwrap().root, expected);
+        s.execute("file.save", &json!({})).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(read(&saved).unwrap().root, expected);
+        assert_eq!(solidcraft_io::read_design(&saved).unwrap().part_source.as_ref().unwrap().root, expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn opening_an_untitled_file_shows_its_file_name() {
         let dir = name_dir("open");
         for (stored, file) in [("Untitled", "hinge.solidcraft"), ("", "spacer.json")] {

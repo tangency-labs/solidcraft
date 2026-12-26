@@ -7,12 +7,13 @@ Use [the local editing guide](SKILL.md#edit-partdown-inside-one-sc-file) for com
 | Operation | Coverage on this branch |
 |---|---|
 | Package and edit | The [Partdown reader](language.md#partdown-3-input) validates the supported syntax and package links independently of geometry. |
-| Rebuild a part | Centered XY rectangle, positive extrusion, optional vertical through holes, grid or plotted centers, optional indexed hole axes. A grid can remain a native pattern. |
-| Rebuild an assembly | Two instances of supported parts, literal overrides, one revolute joint on indexed hole frames and an optional matching pose. |
-| Save from the editor | Supported literal part parameters update their original tokens after the full document round-trips. Edit the source for assembly changes, regenerated stations or unsupported history changes. |
-| Keep an interface | Pin a [contract](examples/mount.interspace) to a named occurrence or frame. A pin authenticates the bytes against the stored digest. A separate evaluator must establish geometric fit. |
+| Rebuild a part | Planes and flat faces, shape arithmetic, generated sketches, extrudes, holes, cuts, patterns, revolves, lofts, pipes, sweeps, trims and direct edits. Limits vary by operation and selection. |
+| Rebuild an assembly | Linked parts and copies, frame sets, joint limits, motion links, named poses, and selected STEP products. |
+| Check a design | Recompute from source, measure and test declared requirements. A missing capability or failed check stops the build. |
+| Save from the editor | Literal part parameters can regenerate computed features. A complete history comparison protects unrelated edits. Use source for assembly and unsupported timeline edits. |
+| Keep an interface | Pin a [contract](examples/mount.interspace) to a named occurrence or frame. The reader verifies the recorded digest. A separate evaluator must establish geometric fit. |
 
-The [fixture with a collision check](examples/fixture.asm) is a deliberate negative test for native replay. Packaging preserves the check. A build refuses to pass it without a checker. Version 1 and plain JSON designs retain their existing formats. There is no automatic conversion.
+Use the [reference test procedure](partdown.md) and [operation inventory](../../tools/solidscript/compat/coverage.tsv) to distinguish native replay from source preservation. The [fixture with a collision check](examples/fixture.asm) exercises contact at the authored pose. The full motion range needs a different check. Version 1 and plain JSON designs retain their existing formats. There is no automatic conversion.
 
 ## Earlier SolidScript experiments
 
