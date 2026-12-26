@@ -107,7 +107,7 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     // One of its sides is now a curve the sketch no longer has.
     loops[0][0] = "gone".into();
     let state = h.app.session.world_state().unwrap();
-    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
@@ -123,7 +123,7 @@ fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
     h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
-    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
     let mut refilled = profile_indices(ss, &selection);
@@ -166,9 +166,11 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         let curve = &state.sketch(path).unwrap().sketch.curves[0].id;
         let made = h.app.run(command, json!({"sketch":sketch,"profiles":[1,0],"distance":10,"path_sketch":path,"path":[curve]})).unwrap();
         let feature = made["feature"].as_u64().unwrap();
-        for selection in
-            [ProfileSel::Points { points }, ProfileSel::Curves { loops, sides: Vec::new() }, ProfileSel::Indices { indices: order.clone() }]
-        {
+        for selection in [
+            ProfileSel::Points { points },
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() },
+            ProfileSel::Indices { indices: order.clone() },
+        ] {
             let kind = &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind;
             match kind {
                 FeatureKind::Extrude { profiles, .. } | FeatureKind::Sweep { profiles, .. } => *profiles = selection,
@@ -550,13 +552,13 @@ fn boundary_recall_keeps_the_rows_but_not_the_curves_settings() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
     let mut boundary = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &mut boundary.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &mut boundary.kind else { panic!("boundary") };
     *continuity = Continuity::G2;
     *join = true;
     curves.push(CurveSetting { input: 0, body: "Sheet".into(), point: Vec3::new(5.0, 0.0, 0.0), continuity: None, strength: "2".into() });
     remember(&mut h.app, &boundary);
     let recalled = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &recalled.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &recalled.kind else { panic!("boundary") };
     assert!(*continuity == Continuity::G2 && *join, "the rows come back");
     assert!(curves.is_empty(), "{curves:?}");
 }

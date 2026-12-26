@@ -403,24 +403,35 @@ fn face_side(b: &ModelBody, face: usize, mid: Vec3, across: Vec3, normal: Vec3, 
 }
 
 /// Nearest face by exact trimmed-surface distance, independent of the display plan.
-fn nearest_exact_face(b: &ModelBody, p: Vec3) -> Result<Option<(f64, usize)>> {
-    let mut near: Option<(f64, usize)> = None;
+pub(crate) fn nearest_exact_face(b: &ModelBody, p: Vec3) -> Result<Option<(f64, usize)>> {
+    let measured = exact_face_distances(b, p)?;
+    Ok(measured.into_iter().map(|(f, d)| (d, f)).reduce(|near, next| if next.0 < near.0 { next } else { near }))
+}
+
+/// Every face of `b` that can be measured from `p`, in face order, with its exact distance, one
+/// kernel call a face.
+pub(crate) fn exact_face_distances(b: &ModelBody, p: Vec3) -> Result<Vec<(usize, f64)>> {
+    let mut measured = Vec::new();
     for f in 0..b.body.face_count() {
         // A face solved in closed form has no check of its own.
-        if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
-            return Err(KernelError::Stopped("the nearest face to a hole: cancelled".into()).into());
-        }
+        not_stopped()?;
+        #[cfg(test)]
+        crate::eval::cost_tests::count(|c| c.faces_alone += 1);
         let hit = match b.body.closest_to_point(&[f], &[], p.into()) {
             Ok(hit) => hit,
             Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
             // A face that cannot be measured does not take the others' place.
             Err(_) => None,
         };
-        if let Some(hit) = hit
-            && near.is_none_or(|(d, _)| hit.distance < d)
-        {
-            near = Some((hit.distance, f));
-        }
+        measured.extend(hit.map(|hit| (f, hit.distance)));
     }
-    Ok(near)
+    Ok(measured)
+}
+
+/// An error once the work over this thread was stopped.
+pub(crate) fn not_stopped() -> Result<()> {
+    if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
+        return Err(KernelError::Stopped("the nearest face to a point: cancelled".into()).into());
+    }
+    Ok(())
 }

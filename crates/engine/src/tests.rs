@@ -2748,6 +2748,7 @@ mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
+mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_open_rim_saved;
@@ -2763,6 +2764,7 @@ mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
+mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod curvature_mitre_saved;
 mod curvature_radius;
@@ -5302,6 +5304,8 @@ fn a_hole_position_of_expressions_follows_the_parameters() {
     // A bad expression is refused.
     assert!(s.execute("solid.hole", &json!({"position": ["40", "nope/2", "t"], "diameter": 3})).is_err());
 }
+
+mod notched_cone_raised_saved;
 
 /// #9088: an unreadable hole direction must not silently drill along the face normal.
 #[test]

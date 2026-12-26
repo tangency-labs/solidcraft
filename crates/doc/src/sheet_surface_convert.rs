@@ -4611,6 +4611,12 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// The base feature that keeps the body as it was saved, while this version builds another from
+    /// the sheet (#41034). Every later feature works on the body as saved; none reads its change
+    /// onto the sheet and builds the body from it. `altered_by` is the same feature until a later
+    /// one changes the body, and then that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_as_saved: Option<String>,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
     /// in the body's frame, column-major. The perforation holes, which are not in the body, are
     /// scaled by it (see [`crate::sheet_surface_perforation`]).
@@ -5162,6 +5168,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            kept_as_saved: None,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5402,6 +5409,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            kept_as_saved: None,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5436,11 +5444,25 @@ impl SurfaceSheet {
         self.perforations.iter().flat_map(|p| self.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect()
     }
 
+    /// Says that the body is kept as saved (see `kept_as_saved`), for what can't work on it.
+    pub fn kept_note(&self) -> String {
+        format!("`{}` is kept as it was saved, and this version builds it differently from its sheet metal features", self.body)
+    }
+
+    /// Why a sheet metal feature can't change the body kept as saved (see `kept_as_saved`).
+    pub fn kept_refusal(&self) -> String {
+        format!("{}, which would lose the shape as saved: choose Use Rebuilt Body first", self.kept_note())
+    }
+
     /// Whether the flat describes the body: refused while a feature the sheet can't hold changed
     /// it (see `altered_by`).
     pub fn flat_matches_body(&self) -> Result<()> {
         match &self.altered_by {
             None => Ok(()),
+            Some(_) if self.kept_as_saved.is_some() => Err(DocError::Invalid(format!(
+                "{}, so the flat pattern, DXF and bend table would not match the part: Use Rebuilt Body gives this version's body, with its flat pattern",
+                self.kept_note()
+            ))),
             Some(feature) => Err(DocError::Invalid(format!(
                 "not supported yet: the flat pattern of `{}` can't include {feature}, which changed the body after its sheet metal features, so the flat pattern, DXF and bend table would not match the part; remove or suppress {feature}, or make that shape with sheet metal features",
                 self.body
