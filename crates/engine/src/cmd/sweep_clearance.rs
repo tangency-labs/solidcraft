@@ -1511,6 +1511,7 @@ mod pose_counts {
         static SIZE_LIMITS: Cell<(Option<usize>, Option<usize>)> = const { Cell::new((None, None)) };
         static MESH_LIMITS: Cell<MeshLimits> = const { Cell::new((None, None)) };
         static MESH_BYTES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static TRIANGLES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn record() {
@@ -1587,6 +1588,16 @@ mod pose_counts {
     /// The most of each since it was last asked.
     pub(super) fn take_mesh_bytes() -> (usize, usize) {
         MESH_BYTES.with(|c| c.replace((0, 0)))
+    }
+
+    /// Triangles of a body that were taken in, to measure pairs on.
+    pub(super) fn record_triangles(count: usize) {
+        TRIANGLES.with(|c| c.set(c.get() + count));
+    }
+
+    /// How many since it was last asked.
+    pub(super) fn take_triangles() -> usize {
+        TRIANGLES.with(|c| c.replace(0))
     }
 
     /// Lowers the measurements a call may make between the positions of its sweep.

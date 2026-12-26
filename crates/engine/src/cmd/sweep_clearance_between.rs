@@ -41,9 +41,7 @@ use solidcraft_doc::{Mat, ModelBody, mat_inverse};
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet, box_gap};
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_kernel::{
-    Body, CurvedFaces, DisplayShare, FaceModes, MeshSpec, MeshTolerance, PlanStats, PlanarFaces, PointClass, WeakBodyIdentity, placed_mesh,
-};
+use solidcraft_kernel::{Body, CurvedFaces, DisplayShare, FaceModes, MeshSpec, PlanStats, PlanarFaces, PointClass, WeakBodyIdentity, placed_mesh};
 
 use super::super::clearance::{pair_shape_budget, shape_cache_budget};
 use super::super::interference::Declared;
@@ -217,20 +215,12 @@ pub(super) fn same_geometry(a: &Body, b: &Body) -> bool {
     a.same_shape(b) || if a.is_mesh() || b.is_mesh() { same_mesh_body(a, b) } else { a.same_content(b) }
 }
 
-/// Whether two bodies are mesh bodies of the same triangles. A mesh body has no faces: its triangles
-/// are its shape. False where one is a solid.
+/// Whether two bodies are mesh bodies of the same triangles, read where they are. A mesh body has no
+/// faces: its triangles are its shape. False where one is a solid.
 fn same_mesh_body(a: &Body, b: &Body) -> bool {
-    if !(a.is_mesh() && b.is_mesh()) {
-        return false;
-    }
-    // A mesh body gives its own triangles, whatever the tolerance. More than a pair may have are not
-    // looked through, and a set there is no memory for is empty.
-    let most = Room::now().pair;
-    let own = |body: &Body| {
-        let mesh = body.mesh(&MeshTolerance::chord(1.0)).ok().filter(|mesh| mesh.heap_bytes() <= most)?;
-        Some(TriangleSet::new(&mesh)).filter(|set| !set.is_empty())
-    };
-    own(a).zip(own(b)).is_some_and(|(a, b)| triangles(&a).eq(triangles(&b)))
+    let (Some((of_a, a)), Some((of_b, b))) = (a.triangle_mesh(), b.triangle_mesh()) else { return false };
+    let corners = |of: &[Vec3], triangle: &[u32; 3]| triangle.map(|corner| of.get(corner as usize).copied());
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| corners(of_a, x) == corners(of_b, y))
 }
 
 /// The triangles of `set`, in its order.
@@ -1182,6 +1172,8 @@ struct Side {
 
 impl Side {
     fn new(set: TriangleSet, off: f64) -> Self {
+        #[cfg(test)]
+        super::pose_counts::record_triangles(set.len());
         Side { set, off, parts: OnceLock::new(), too_little: AtomicUsize::new(0) }
     }
 
@@ -1231,9 +1223,13 @@ impl MeshSides {
 
     /// The gap of a pair with a mesh body, as [`Self::seen`] tells it. A pair whose triangles take
     /// more than there is room for, with their connected parts where those are asked for, is not
-    /// measured.
+    /// measured. How many a mesh body has is known, so none are made for a pair it has too many for.
     fn measure(&mut self, a: &ModelBody, b: &ModelBody) -> Seen {
         let pair = [a.name.as_str(), b.name.as_str()];
+        let own = |body: &Body| body.triangle_mesh().map_or(0, |(_, triangles)| TriangleSet::bytes_for(triangles.len()));
+        if own(&a.body).saturating_add(own(&b.body)) > self.room.pair {
+            return Seen::Unchecked;
+        }
         let (Some(of_a), Some(of_b)) = (self.side(a, &pair), self.side(b, &pair)) else { return Seen::Unchecked };
         if of_a.bytes().saturating_add(of_b.bytes()) > self.room.pair {
             self.make_room(&[]);
@@ -1284,16 +1280,17 @@ impl MeshSides {
             return kept.side.clone();
         }
         self.let_go(&b.name);
-        let shown = b.display_tol();
-        let chord = (self.aim.tolerance / 4.0).clamp(shown / 20.0, shown);
-        let made = if b.body.is_mesh() {
-            // A mesh body gives its own triangles, whatever the tolerance.
-            b.body.mesh(&MeshTolerance::chord(chord)).ok().map(|mesh| (mesh, 0.0))
+        let most = self.room.pair;
+        let side = if let Some((corners, triangles)) = b.body.triangle_mesh() {
+            // A mesh body's own triangles, read where they are: `measure` has seen that they fit.
+            TriangleSet::try_from_indexed(corners, triangles, &[], None).ok().map(|set| Side::new(set, 0.0))
         } else {
-            self.meshed(&b.body, chord)
+            let shown = b.display_tol();
+            let chord = (self.aim.tolerance / 4.0).clamp(shown / 20.0, shown);
+            let made = self.meshed(&b.body, chord).filter(|(mesh, _)| TriangleSet::bytes_for(mesh.triangle_count()) <= most);
+            made.map(|(mesh, off)| Side::new(TriangleSet::new(&mesh), off))
         };
-        let side = made.map(|(mesh, off)| Arc::new(Side::new(TriangleSet::new(&mesh), off)));
-        let side = side.filter(|side| side.bytes() <= self.room.pair);
+        let side = side.map(Arc::new);
         self.kept.insert(b.name.clone(), Kept { of: b.body.weak_identity(), side: side.clone(), bytes: 0 });
         self.weigh(&b.name);
         self.make_room(pair);

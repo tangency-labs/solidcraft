@@ -67,6 +67,12 @@ impl TriangleSet {
         Ok(TriangleSet { bvh, tris, face, bounds })
     }
 
+    /// What [`TriangleSet::estimated_bytes`] gives for a set of `count` triangles, told before it is
+    /// built. One that leaves some out takes no more.
+    pub fn bytes_for(count: usize) -> usize {
+        count.saturating_mul(std::mem::size_of::<[Vec3; 3]>() + std::mem::size_of::<u32>()).saturating_add(Bvh::bytes_for(count))
+    }
+
     /// Rough heap footprint of this triangle set and its BVH in bytes.
     pub fn estimated_bytes(&self) -> usize {
         self.tris
@@ -394,6 +400,21 @@ mod tests {
         assert!(b.estimated_bytes() > 0);
         let c = a.closest(&b, f64::INFINITY).unwrap();
         assert!((c.distance - 5.0).abs() < 1e-12, "{c:?}");
+    }
+
+    /// What a set takes is known from the number of its triangles before it is built, and one that
+    /// leaves a triangle out takes less. No number is too large to tell.
+    #[test]
+    fn what_a_set_takes_is_told_by_its_number_of_triangles() {
+        for n in [1u32, 2, 5, 12] {
+            let mut mesh = grid(Vec3::ZERO, Vec3::X, Vec3::Y, n);
+            let count = 2 * (n * n) as usize;
+            assert_eq!(TriangleSet::new(&mesh).estimated_bytes(), TriangleSet::bytes_for(count), "{count}");
+            mesh.triangles[0] = [u32::MAX; 3];
+            let fewer = TriangleSet::new(&mesh);
+            assert!(fewer.len() == count - 1 && fewer.estimated_bytes() < TriangleSet::bytes_for(count), "{count}");
+        }
+        assert_eq!((TriangleSet::bytes_for(0), TriangleSet::bytes_for(usize::MAX)), (0, usize::MAX));
     }
 
     /// An `n` by `n` grid of square cells from `at`, along `u` and `v`, two triangles a cell.

@@ -441,6 +441,48 @@ fn loose_triangles_are_told_apart_in_the_room_of_their_pair() {
     assert!(matches!(seen, Seen::Gap(g) if (g.distance - 2.0).abs() < 1e-9) && taken == whole, "{taken} {whole}");
 }
 
+/// How much two scans of 1000 triangles, 5 mm apart, take is told by how many they are: with a byte less
+/// than that they are not measured and no memory is taken for either, though each alone would fit. With
+/// just that much they are. A solid's twelve triangles are counted once it is meshed: with a byte less
+/// than they take, only the one of the scan beside it is taken in. A scan gives the same ones in the same
+/// order whether read where they are or copied to be shown.
+#[test]
+fn a_mesh_too_large_for_its_pair_is_told_by_its_number_of_triangles() {
+    use solidcraft_geom::mesh_distance::TriangleSet;
+    let mut s = Session::default();
+    block(&mut s, "Fixture", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let scan = |name: &str, z: f64, n: u32| {
+        let mut b = block.clone();
+        let (corners, triangles) = sheets(FLOOR.map(|[x, y, _]| [x, y, z]), n, Vec3::X * 0.01);
+        (b.name, b.body) = (name.into(), solidcraft_kernel::mesh_body(&corners, &triangles).unwrap());
+        b
+    };
+    let measured = |a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody, room: usize| {
+        let _limits = pose_counts::MeshLimitGuard::set(Some((usize::MAX, room)), None);
+        (pose_counts::take_mesh_bytes(), pose_counts::take_triangles());
+        let seen = between::seen_on_triangles(a, b, 0.1, None);
+        let gap = if let Seen::Gap(g) = seen { Some(g.distance) } else { None };
+        assert_eq!(gap.is_none(), matches!(seen, Seen::Unchecked));
+        (gap, pose_counts::take_triangles(), pose_counts::take_mesh_bytes().1)
+    };
+    let (low, high) = (scan("Low", -5.0, 1000), scan("High", 0.0, 1000));
+    let both = 2 * TriangleSet::bytes_for(1000);
+    assert_eq!(measured(&low, &high, both - 1), (None, 0, 0));
+    assert_eq!(measured(&low, &high, both), (Some(5.0), 2000, both));
+
+    let (one, twelve) = (TriangleSet::bytes_for(1), TriangleSet::bytes_for(12));
+    let under = scan("Under", -5.0, 1);
+    assert_eq!(measured(&block, &under, twelve - 1), (None, 1, 0));
+    assert_eq!(measured(&block, &under, one + twelve), (Some(5.0), 13, one + twelve));
+
+    let cube = mesh_cube([0.0; 3], 10.0);
+    let (corners, triangles) = cube.triangle_mesh().unwrap();
+    let read = TriangleSet::try_from_indexed(corners, triangles, &[], None).unwrap();
+    let copied = TriangleSet::new(&cube.mesh(&solidcraft_kernel::MeshTolerance::chord(1.0)).unwrap());
+    assert!((0..13).all(|t| read.triangle(t) == copied.triangle(t)) && read.len() == 12 && read.triangle(11).is_some());
+}
+
 /// `Block` (x 20 to 30, y 0 to 10) slides 19.5 mm along -x, 2 mm beside a rail. The design mirrors it
 /// and the rail in x = 0, so its image (x -30 to -20) comes to meet it: 1 mm is left between them at
 /// the end. A part placed twice leaves the image to the design itself, whose frame stands still. One
@@ -497,6 +539,10 @@ fn a_body_made_again_is_told_by_what_it_is_made_of() {
     assert!(same_geometry(&solid(0.0), &solid(0.0)) && !same_geometry(&solid(0.0), &solid(1.0)));
     let (mesh, again) = (mesh_cube([0.0; 3], 10.0), mesh_cube([0.0; 3], 10.0));
     assert!(!mesh.same_shape(&again) && same_geometry(&mesh, &again));
+    // Their triangles are read where they are: it takes no room.
+    let limits = pose_counts::MeshLimitGuard::set(Some((0, 0)), None);
+    assert!(same_geometry(&mesh, &again));
+    drop(limits);
     for other in [mesh_cube([1.0, 0.0, 0.0], 10.0), mesh_sides([0.0; 3], 10.0, 5), solid(0.0)] {
         assert!(!same_geometry(&mesh, &other) && !same_geometry(&other, &mesh));
     }

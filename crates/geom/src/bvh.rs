@@ -57,8 +57,7 @@ impl Bvh {
         let item = |i: u32| boxes.get(i as usize).copied().unwrap_or(Aabb3::EMPTY);
         let centre = |i: u32| item(i).center();
         let mut nodes: Vec<Node> = Vec::new();
-        // A binary tree with at least 1 leaf per `LEAF` items needs roughly `2 * n / LEAF` nodes.
-        nodes.try_reserve((order.len() / LEAF).saturating_mul(2).max(1))?;
+        nodes.try_reserve_exact(Self::most_nodes(order.len()))?;
         nodes.push(Node { bounds: Aabb3::EMPTY, first: 0, count: 0 });
         // (node, start, end) in `order` still to be filled in.
         let mut todo: Vec<(usize, usize, usize)> = Vec::new();
@@ -105,6 +104,22 @@ impl Bvh {
             todo.push((left + 1, start + mid, end));
         }
         Ok(Bvh { nodes, order })
+    }
+
+    /// Most nodes a hierarchy over `count` items has. Halving splits them into `spans`, the most
+    /// there are while one still holds more than [`LEAF`]; those that do are halved once more. It
+    /// has fewer nodes where the centres of a span lie on one point, which is not split.
+    fn most_nodes(count: usize) -> usize {
+        let Some(halvings) = (count.saturating_sub(1) / LEAF).checked_ilog2() else { return usize::from(count > 0) };
+        let spans = 1usize << halvings;
+        let leaves = spans.saturating_add(spans.min(count.saturating_sub(spans.saturating_mul(LEAF))));
+        leaves.saturating_mul(2).saturating_sub(1)
+    }
+
+    /// What [`Bvh::estimated_bytes`] gives for a hierarchy over `count` boxes, none of them empty,
+    /// told before it is built.
+    pub(crate) fn bytes_for(count: usize) -> usize {
+        Self::most_nodes(count).saturating_mul(std::mem::size_of::<Node>()).saturating_add(count.saturating_mul(std::mem::size_of::<u32>()))
     }
 
     /// Rough heap footprint of this hierarchy in bytes.
