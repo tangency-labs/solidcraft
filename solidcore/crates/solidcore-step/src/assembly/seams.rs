@@ -3808,9 +3808,10 @@ impl Assembly<'_> {
         self.edges.iter().zip(0..).filter(move |(x, e)| x.vertices.contains(&v) && !self.loose_seams.contains(e))
     }
 
-    /// How far `on` is from vertex `v` or from the end of an edge at it, at most.
+    /// How far `on` is from the end of an edge at vertex `v`, at most. Where the vertex is now is no matter: a circle that
+    /// starts at `on` too leaves it nothing to cover, and a tolerance as wide as the move would reach an edge that far away.
     fn farthest_end(&self, v: u32, on: Vec3) -> R<f64> {
-        let mut farthest = on.dist(self.vpoint(v)?);
+        let mut farthest = 0.0f64;
         for (e, _) in self.edges_at(v) {
             let c = CurveEval::new(&e.curve).map_err(|m| m.to_string())?;
             for (t, at) in e.interval.into_iter().zip(e.vertices) {

@@ -14912,3 +14912,27 @@ fn walls_whose_circles_start_a_little_over_the_tolerance_apart_get_no_short_edge
         assert_eq!(step_import(&text).unwrap().bodies[0].body.edge_count(), 5, "{shifts:?}");
     }
 }
+
+/// #35873: walls whose circles start under a thousandth of a millimetre apart get one start, a move that leaves the
+/// circles where they are, so the vertex's tolerance stays the file's. Grown to the length of the move, it reached the
+/// piece that the next wall's seam cuts off the next circle, whose start is too far away to go with them. Cylinders and
+/// cones by turns, each 2 high: `2 pi (20^2 + 22^2)` and `2 pi / 3 (r^2 + r (r + 2) + (r + 2)^2)` for r = 20 and 22.
+#[test]
+fn a_start_moved_beside_a_wall_that_keeps_its_own_does_not_reach_it() {
+    use std::f64::consts::{FRAC_PI_4, PI};
+    let radii = [20.0, 20.0, 22.0, 22.0, 24.0];
+    let wall = |k: usize| match k % 2 {
+        0 => format!("CYLINDRICAL_SURFACE('',#{},{:.1})", 101 + 10 * k, radii[k]),
+        _ => format!("CONICAL_SURFACE('',#{},{:.1},{FRAC_PI_4:.17})", 101 + 10 * k, radii[k]),
+    };
+    let walls: Vec<String> = (0..4).map(wall).collect();
+    let walls: Vec<&str> = walls.iter().map(String::as_str).collect();
+    let cone = |r: f64| 2.0 * PI / 3.0 * (r * r + r * (r + 2.0) + (r + 2.0) * (r + 2.0));
+    let volume = 2.0 * PI * (400.0 + 484.0) + cone(20.0) + cone(22.0);
+    // how far each circle's start is round it from the quarter line, mm
+    let starts = [[2.223e-3, 2.025e-4, -8.668e-4, -1.602e-4, 2.168e-3], [2.5e-3, 1.1e-4, -9.4e-4, -2.0e-5, 1.5e-3]];
+    for off in starts {
+        let rims: Vec<(f64, f64, f64)> = (0..5).map(|k| (2.0 * k as f64, radii[k], off[k] / radii[k])).collect();
+        assert_passes_the_check(&turned_without_seams(&rims, &walls), volume, &format!("{off:?}"));
+    }
+}
