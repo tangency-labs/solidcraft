@@ -125,11 +125,11 @@ pub(super) enum Pieces<'a> {
 }
 
 /// Picked edges blended together.
-struct Set {
+pub(super) struct Set {
     /// Their middles.
-    mids: Vec<[f64; 3]>,
+    pub(super) mids: Vec<[f64; 3]>,
     /// The edges, on the body as it was given.
-    picked: Vec<EdgeId>,
+    pub(super) picked: Vec<EdgeId>,
 }
 
 /// The edges of a [`Set`] found again on another body, by index in its edge list.
@@ -143,7 +143,7 @@ struct Found {
 }
 
 /// What [`blend_through`] made of a blend.
-enum Through {
+pub(super) enum Through {
     /// Built.
     Made,
     /// Refused as too large for the faces beside its edges: the kernel's reason and the
@@ -173,7 +173,7 @@ fn a3(v: Vec3) -> [f64; 3] {
 }
 
 /// A planned piece as the sweep's curve.
-fn curve(piece: &WallPiece) -> Curve {
+pub(super) fn curve(piece: &WallPiece) -> Curve {
     match piece {
         WallPiece::Line { a, b } => Curve::Line {
             start: a3(*a),
@@ -206,7 +206,7 @@ fn curve(piece: &WallPiece) -> Curve {
 }
 
 /// `profile` swept `distance` along `up`, capped.
-fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
+pub(super) fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
     crate::sweep::extrude(
         profile,
         a3(up),
@@ -231,7 +231,7 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 ///
 /// # Errors
 /// The blend's cancellation and the session running out of fuel, and those of joining the pieces.
-fn blend_through(
+pub(super) fn blend_through(
     on: &Body,
     snapshot: &Body,
     set: &Set,
@@ -407,6 +407,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         kind,
         size,
         options,
+        in_turn,
         split,
         ..
     } = steps;
@@ -421,7 +422,7 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
         &[],
         Corners::Filled,
         options,
-        InTurn::Yes,
+        in_turn,
         split,
     ) {
         Ok(made) => made.made,
@@ -621,6 +622,7 @@ pub(super) fn blend_into_walls(
         kind,
         size,
         options,
+        in_turn: InTurn::Yes,
         split,
         square_only,
         pieces,
@@ -812,28 +814,31 @@ thread_local! {
 
 /// How [`build`] blends, the same for each of its blends.
 #[derive(Clone, Copy)]
-struct Steps<'a> {
+pub(super) struct Steps<'a> {
     /// The picked edges' end points, where the edges a first blend finds on the part without
     /// the walls must run no further ([`run_no_further`]): asked only for the last answer
     /// with open runs of square walls; `None` elsewhere.
-    ends: Option<&'a [Vec3]>,
+    pub(super) ends: Option<&'a [Vec3]>,
     /// What the body built must pass.
-    expect: Expect,
+    pub(super) expect: Expect,
     /// The blend.
-    kind: Blend,
+    pub(super) kind: Blend,
     /// Its one size.
-    size: f64,
+    pub(super) size: f64,
     /// Its options.
-    options: BlendOptions,
+    pub(super) options: BlendOptions,
+    /// Whether the blend is itself a step of another ([`blend_impl_in`]): with [`InTurn::No`] it
+    /// may use its own ways past a refusal.
+    pub(super) in_turn: InTurn,
     /// The End split along a notch's line ([`SplitEnds`]).
-    split: SplitEnds,
+    pub(super) split: SplitEnds,
     /// With the open runs of square walls alone ([`blend_into_walls`]): the blend must end by
     /// itself without the walls. Not built where its edge runs on smoothly there (it would be
     /// capped square to the edge, not on the walls) or it cuts the material under them. No foot
     /// is left open on a cylinder then, so one blend holds every picked edge ([`turns`]).
-    square_only: bool,
+    pub(super) square_only: bool,
     /// Which edges are blended where the cut parts a picked one.
-    pieces: Pieces<'a>,
+    pub(super) pieces: Pieces<'a>,
 }
 
 /// What [`build`] made of the planned columns.
@@ -1181,7 +1186,21 @@ fn build(
             Through::Refused => return Ok(None),
         }
     }
-    let made = with_body("blend_into_walls", &out, |k, b| {
+    let made = take_marked(&out, expect, options)?;
+    Ok(made.map(|made| Built::Made(Box::new(out), made)))
+}
+
+/// The faces [`blend_through`] marked, by index in the face list of `out`, their marks taken
+/// off; `None` where none is left. The body is checked first.
+///
+/// # Errors
+/// The check of `out` refusing it.
+pub(super) fn take_marked(
+    out: &Body,
+    expect: Expect,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    with_body("blend_into_walls", out, |k, b| {
         #[cfg(test)]
         if let Some(test) = FAIL_CHECK.with(std::cell::Cell::get) {
             return Ok(Err(Error::NotSolidBecause(test)));
@@ -1208,8 +1227,7 @@ fn build(
             return Ok(Ok(None));
         }
         Ok(Ok(Some(made)))
-    })??;
-    Ok(made.map(|made| Built::Made(Box::new(out), made)))
+    })?
 }
 
 #[cfg(test)]

@@ -1,0 +1,1 @@
+blend: A round that runs round an inside corner and ends on a rail whose flat face runs smoothly into the rail's own round is built, stopping on both; it was refused.

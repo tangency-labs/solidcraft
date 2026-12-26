@@ -45264,6 +45264,330 @@ fn a_varying_round_refused_when_run_on_to_curved_sides_builds_without() {
     assert!(rel(gain, 13.727) < 1e-3, "{gain}");
 }
 
+/// A round that runs round an inside corner and ends on a rail whose flat face runs smoothly
+/// into the rail's own round: the End lies across both faces of the rail.
+mod end_across_wall {
+    use super::*;
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::{BooleanOp, CheckLevel};
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    /// A block and a plate with an inside corner between them, their top sloping, and a rail
+    /// along the plate that cuts the corner short.
+    #[derive(Debug, Clone, Copy)]
+    struct Part {
+        /// The inside corner's radius.
+        corner: f64,
+        /// How far the rail's flat face (y = 0) stands in front of the plate's (y = -`front`).
+        front: f64,
+        /// The radius of the round along the rail's top; it ends on the top's plane.
+        rail: f64,
+        /// How far the rail's round stands over touching the top.
+        proud: f64,
+        /// The top's fall along y, from z = 24 at the plate's face.
+        fall: f64,
+        /// The part's mirror image in x = 0.
+        mirrored: bool,
+    }
+
+    const PART: Part = Part {
+        corner: 3.0,
+        front: 1.38,
+        rail: 2.0,
+        proud: 0.0,
+        fall: 0.927_733,
+        mirrored: false,
+    };
+
+    fn sweep(profile: &[Curve], along: [f64; 3], by: f64) -> Body {
+        extrude(profile, along, by, 0.0, DraftCorner::default(), true).unwrap()
+    }
+
+    impl Part {
+        /// `x` in the part, mirrored or not.
+        fn x(self, x: f64) -> f64 {
+            if self.mirrored {
+                -x
+            } else {
+                x
+            }
+        }
+
+        fn lines(self, points: &[[f64; 3]]) -> Vec<Curve> {
+            points
+                .windows(2)
+                .map(|w| Curve::Line {
+                    start: [self.x(w[0][0]), w[0][1], w[0][2]],
+                    end: [self.x(w[1][0]), w[1][1], w[1][2]],
+                })
+                .collect()
+        }
+
+        /// The top's height at `y`.
+        fn top(self, y: f64) -> f64 {
+            24.0 - self.fall * (y + self.front)
+        }
+
+        /// The corner's x at `y`.
+        fn corner_x(self, y: f64) -> f64 {
+            let across = self.corner - self.front - y;
+            self.corner - (self.corner * self.corner - across * across).sqrt()
+        }
+
+        /// The height of the centre of the rail's round, and the angle about it, from +y, at
+        /// which its tangent from the top's upper edge leaves it.
+        fn rail_round(self) -> (f64, f64) {
+            let z = self.top(-self.rail) - self.rail * 1.0_f64.hypot(self.fall) + self.proud;
+            let (dy, dz) = (self.rail - self.front, 24.0 - z);
+            (z, dz.atan2(dy) - (self.rail / dy.hypot(dz)).min(1.0).acos())
+        }
+
+        /// The part, its rail with the round or, for `square`, square and higher than the block.
+        fn build(self, square: bool) -> Body {
+            let f = self.front;
+            let mut outline = self.lines(&[
+                [self.corner, -f, 0.0],
+                [25.0, -f, 0.0],
+                [25.0, -8.0, 0.0],
+                [-12.0, -8.0, 0.0],
+                [-12.0, 15.0, 0.0],
+                [0.0, 15.0, 0.0],
+                [0.0, self.corner - f, 0.0],
+            ]);
+            outline.push(Curve::Arc {
+                center: [self.x(self.corner), self.corner - f, 0.0],
+                axis: [0.0, 0.0, self.x(1.0)],
+                reference: [self.x(-1.0), 0.0, 0.0],
+                radius: self.corner,
+                start: 0.0,
+                end: FRAC_PI_2,
+            });
+            let block = sweep(&outline, [0.0, 0.0, 1.0], 24.0);
+            let along = [self.x(1.0), 0.0, 0.0];
+            let at = |x: f64, points: &[[f64; 2]]| -> Vec<Curve> {
+                let points: Vec<_> = points.iter().map(|p| [x, p[0], p[1]]).collect();
+                self.lines(&points)
+            };
+            let over = at(
+                -13.0,
+                &[
+                    [-f, 26.0],
+                    [-f, 24.0],
+                    [16.0, self.top(16.0)],
+                    [16.0, 26.0],
+                    [-f, 26.0],
+                ],
+            );
+            let block = boolean(block, sweep(&over, along, 39.0), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let rail = if square {
+                at(
+                    -12.0,
+                    &[
+                        [-4.0, 0.0],
+                        [0.0, 0.0],
+                        [0.0, 26.0],
+                        [-4.0, 26.0],
+                        [-4.0, 0.0],
+                    ],
+                )
+            } else {
+                let (z, end) = self.rail_round();
+                let mut section = at(-12.0, &[[-4.0, 0.0], [0.0, 0.0], [0.0, z]]);
+                section.push(Curve::Arc {
+                    center: [self.x(-12.0), -self.rail, z],
+                    axis: [1.0, 0.0, 0.0],
+                    reference: [0.0, 1.0, 0.0],
+                    radius: self.rail,
+                    start: 0.0,
+                    end,
+                });
+                let last = [self.rail * (end.cos() - 1.0), z + self.rail * end.sin()];
+                section.extend(at(-12.0, &[last, [-f, 24.0], [-4.0, 24.0], [-4.0, 0.0]]));
+                section
+            };
+            boolean(block, sweep(&rail, along, 37.0), BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        }
+
+        /// The round of `r` on the block's top edge and round the corner.
+        fn round(self, b: &Body, r: f64) -> solidcore_ops::Result<()> {
+            let y = 0.3 * (self.corner - self.front);
+            let edges = [
+                edge_at(b, [0.0, 8.0, self.top(8.0)]),
+                edge_at(b, [self.x(self.corner_x(y)), y, self.top(y)]),
+            ];
+            blend(b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled).map(|_| ())
+        }
+
+        /// What the round of `r` takes behind the plane y = 0 and over the rail's round: lines
+        /// along x from the round's surface (the furthest of the balls, whose centres lie `r`
+        /// under the top and `r` from the corner) to the corner's cylinder, midpoint rule.
+        fn past_the_flat_face(self, r: f64) -> f64 {
+            const N: u32 = 40;
+            const BALLS: u32 = 4000;
+            let (z, end) = self.rail_round();
+            let end = self.rail * (end.cos() - 1.0);
+            let part = |i: u32, n: u32| (f64::from(i) + 0.5) / f64::from(n);
+            let centres: Vec<[f64; 3]> = (0..BALLS)
+                .map(|i| {
+                    let turn = PI * (1.0 + 0.6 * part(i, BALLS));
+                    let y = self.corner - self.front + (self.corner + r) * turn.sin();
+                    [
+                        self.corner + (self.corner + r) * turn.cos(),
+                        y,
+                        self.top(y) - r * 1.0_f64.hypot(self.fall),
+                    ]
+                })
+                .collect();
+            let mut sum = 0.0;
+            for i in 0..N {
+                let y = part(i, N) * end;
+                let low = z + (self.rail * self.rail - (y + self.rail).powi(2)).sqrt();
+                let high = self.top(y);
+                if high <= low {
+                    // the rail's round stands over the top here
+                    continue;
+                }
+                for j in 0..N {
+                    let at = low + part(j, N) * (high - low);
+                    let mut reached = f64::NEG_INFINITY;
+                    for c in &centres {
+                        let left = r * r - (c[1] - y).powi(2) - (c[2] - at).powi(2);
+                        if left >= 0.0 {
+                            reached = reached.max(c[0] + left.sqrt());
+                        }
+                    }
+                    if reached.is_finite() {
+                        sum += (self.corner_x(y) - reached).max(0.0) * (high - low);
+                    }
+                }
+            }
+            sum * -end / f64::from(N * N)
+        }
+
+        /// The round of `r` builds, valid, and takes what it takes against the square rail and
+        /// the piece past the rail's flat face.
+        fn rounds(self, r: f64) {
+            let square = self.build(true);
+            let before = volume(&square);
+            self.round(&square, r)
+                .unwrap_or_else(|e| panic!("{self:?} R{r}, square rail: {e:?}"));
+            let against_square = before - volume(&square);
+            let b = self.build(false);
+            let before = volume(&b);
+            self.round(&b, r)
+                .unwrap_or_else(|e| panic!("{self:?} R{r}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{self:?} R{r}"
+            );
+            assert_eq!(b.solid_count().unwrap(), 1, "{self:?} R{r}");
+            let took = before - volume(&b);
+            let expect = against_square + self.past_the_flat_face(r);
+            assert!(
+                (took - expect).abs() < 1e-3,
+                "{self:?} R{r}: took {took}, not {expect}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_round_past_an_inside_corner_ends_across_a_rails_face_and_its_round() {
+        all_fixes();
+        PART.rounds(2.0);
+    }
+
+    /// The rail's back edge picked too lies in the material given back behind the wall, which
+    /// made it sharp again without a word: both rounds are there, or the two are refused.
+    #[test]
+    fn a_round_ending_across_a_rails_face_and_its_round_keeps_a_round_behind_the_rail() {
+        all_fixes();
+        let part = Part {
+            fall: 0.0,
+            corner: 4.0,
+            front: 3.0,
+            rail: 1.5,
+            ..PART
+        };
+        let r = 2.5;
+        let y = 0.3 * (part.corner - part.front);
+        let at = [
+            [0.0, 8.0, part.top(8.0)],
+            [part.corner_x(y), y, part.top(y)],
+            [5.0, -8.0, 24.0],
+        ];
+        let takes = |picks: &[[f64; 3]]| {
+            let b = part.build(false);
+            let before = volume(&b);
+            let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+            let sizes = vec![r; edges.len()];
+            blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .ok()
+                .map(|_| before - volume(&b))
+        };
+        let alone = takes(&at[..2]).unwrap() + takes(&at[2..]).unwrap();
+        if let Some(both) = takes(&at) {
+            assert!((both - alone).abs() < 1e-3, "took {both}, not {alone}");
+        }
+    }
+
+    #[test]
+    fn a_round_ending_across_a_rails_face_and_its_round_mirrored() {
+        all_fixes();
+        Part {
+            mirrored: true,
+            ..PART
+        }
+        .rounds(2.0);
+    }
+
+    /// The rail's round stands 1.9 um over the top and meets it in a crease of 2 degrees, or
+    /// 10 nm, where the moved-back part's edge has no vertex to end the round at.
+    #[test]
+    fn a_round_ending_across_a_rails_face_and_its_round_over_the_top() {
+        all_fixes();
+        for proud in [0.0019, 1e-5] {
+            Part { proud, ..PART }.rounds(2.0);
+        }
+    }
+
+    #[test]
+    fn a_round_ending_across_a_rails_face_and_its_round_at_other_sizes() {
+        all_fixes();
+        PART.rounds(2.5);
+        for (corner, front, rail, r) in [(4.0, 1.5, 1.5, 2.5), (5.0, 2.0, 2.0, 3.0)] {
+            Part {
+                corner,
+                front,
+                rail,
+                ..PART
+            }
+            .rounds(r);
+        }
+    }
+
+    #[test]
+    fn a_round_ending_across_a_rails_face_and_its_round_under_a_level_top() {
+        all_fixes();
+        for mirrored in [false, true] {
+            Part {
+                fall: 0.0,
+                corner: 4.0,
+                front: 3.0,
+                rail: 1.5,
+                mirrored,
+                ..PART
+            }
+            .rounds(2.5);
+        }
+    }
+}
+
 /// A corner in a round's radius nearer to the round's end than the shell's wall is thick: the
 /// round's last piece lies wholly in the end wall, and the cavity's round is the piece before it,
 /// run on to that wall (solidcraft#38694). At either end, at both, with a dip and with a peak.
