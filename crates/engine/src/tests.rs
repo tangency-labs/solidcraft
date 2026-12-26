@@ -2640,6 +2640,7 @@ mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
+mod blend_past_a_split_wall_saved;
 mod blend_surface_seam_saved;
 mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
@@ -2660,12 +2661,14 @@ mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
+mod crowned_patch_walls;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod cut_round_press_pull_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
+mod drafted_octagon_shell_saved;
 mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;
@@ -9228,6 +9231,44 @@ fn split_body_makes_each_piece_that_does_not_touch_a_body() {
         let total: f64 = names.iter().map(|n| volume(n)).sum();
         assert!(rel(total, whole) < 1e-5, "{plane}: {total} vs {whole}");
     }
+}
+
+/// A variable round on a cylinder's top rim whose radius has a slight low point, over a hole beside
+/// the rim (#41070): 0.72.0 built these, and 0.73.0 refused them. The low points are 0.1 %, 0.01 %
+/// and 0.1 % under the ends, so the piece of the ball between the round's two sides is a sliver.
+///
+/// What each round takes off is worked out apart from the kernel: at each place in the ring it
+/// covers, the depth taken is the least any of its balls leaves above it, summed over the ring less
+/// the hole's disc by Gauss-Legendre sums of two sizes that agree to 1e-5 mm3.
+#[test]
+fn a_variable_round_of_a_rim_with_a_slight_low_point_runs_over_a_hole() {
+    // the cylinder's radius and height; the hole's radius, depth and centre; the radius at the
+    // rim's start, at its low point, and where that lies; what the round takes off
+    type Case = ([f64; 2], [f64; 4], [f64; 3], f64);
+    let cases: [Case; 3] = [
+        ([26.72, 24.53], [2.49, 9.2, -14.872777612861016, -16.65768631258195], [3.066, 3.06214, 0.634], 329.3999),
+        ([39.03, 33.3], [2.678, 13.32, -19.324810346234997, -23.83587070597789], [6.681, 6.680332, 0.127], 2258.9695),
+        ([20.0, 20.0], [2.0, 8.0, 8.89, 12.697], [3.0, 2.997, 0.6], 234.3372),
+    ];
+    let vol = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Part").unwrap().body).unwrap().volume;
+    let check = |([radius, height], [hole, depth, x, y], [ends, low, at], want): Case| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"radius": hole, "height": depth, "base": [x, y, height - depth], "operation": "cut"}));
+        let before = vol(&s);
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, -radius, height]], "radius": ends, "type": "variable", "radius2": ends, "start": [radius, 0, height], "mid": [[at, low]]}),
+        );
+        let taken = before - vol(&s);
+        assert!((taken - want).abs() < 1e-5 * want, "radius {radius}: {taken}, want {want}");
+        // the wall, the top, the bottom, the hole's wall and floor, and the round's two sides with
+        // the ball's piece between them
+        assert_eq!(s.world_state().unwrap().body("Part").unwrap().body.face_count(), 8, "radius {radius}");
+    };
+    // as the app runs a new design, "Certify geometry" off: with it on, these were not refused
+    solidcraft_kernel::rigor::following_designs(|| cases.into_iter().for_each(check));
 }
 
 /// A variable round of a cone's top rim (r 3 to 0.5), 0.07 at the rim's start, 0.14 halfway
