@@ -10711,25 +10711,26 @@ fn look_at_sketch_from(app: &mut SolveApp, again: bool) {
     if let Some(ss) = app.session.active_sketch.and_then(|id| st.sketch(id)) {
         let n = facing(app, ss.plane.normal(), again);
         let to = square_sketch_axes(app.cam.looking_from(n), ss.plane.x, ss.plane.y);
-        if again {
-            let bounds = ss.sketch.bounds().map(|(lo, hi)| {
-                let mut bounds = Aabb3::default();
-                for point in [lo, hi, cad_values::Vec2::new(lo.x, hi.y), cad_values::Vec2::new(hi.x, lo.y)] {
-                    bounds.add(ss.plane.to_world(point));
-                }
-                bounds
-            });
-            let mut to = to;
-            to.target = bounds.as_ref().map_or(ss.plane.origin, Aabb3::center);
-            if let (Some(layout), Ok(usable)) = (app.viewport.layout.as_ref(), crate::shell::host_usable(app))
-                && let Some(centred) = crate::viewport_layout::centre_host_camera(to, bounds.as_ref(), layout, &usable, app.view_fov())
-            {
-                to = centred;
+        let bounds = ss.sketch.bounds().map(|(lo, hi)| {
+            let mut bounds = Aabb3::default();
+            for point in [lo, hi, cad_values::Vec2::new(lo.x, hi.y), cad_values::Vec2::new(hi.x, lo.y)] {
+                bounds.add(ss.plane.to_world(point));
             }
-            app.animate_to(to);
+            bounds
+        });
+        let mut to = to;
+        if again {
+            to.target = bounds.as_ref().map_or(ss.plane.origin, Aabb3::center);
         } else {
-            app.animate_to(onto_sketch(to, ss));
+            to = onto_sketch(to, ss);
         }
+        // Framed in what the panels leave uncovered, so the sketch is not behind them (#35805).
+        if let (Some(layout), Ok(usable)) = (app.viewport.layout.as_ref(), crate::shell::host_usable(app))
+            && let Some(centred) = crate::viewport_layout::centre_host_camera(to, bounds.as_ref(), layout, &usable, app.view_fov())
+        {
+            to = centred;
+        }
+        app.animate_to(to);
     }
 }
 

@@ -289,3 +289,28 @@ fn the_viewport_menu_looks_at_a_construction_plane() {
     assert!((h.app.cam.back().cross(want.normal())).len() < 1e-6, "facing the plane along its normal: {:?}", h.app.cam.back());
     assert!(near(h.app.cam.target, want.origin), "centred on the plane's origin: {:?}", h.app.cam.target);
 }
+
+/// #35805: a sketch opened on a face is framed in what the docked panels leave uncovered, not
+/// centred behind the sketch panel.
+#[test]
+fn look_at_a_new_sketch_frames_it_where_the_panels_leave_room() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1400.0, "height": 900.0}));
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [20, 0]]})).unwrap();
+    h.settle();
+    crate::dialogs::look_at_sketch(&mut h.app);
+    h.settle();
+    let layout = h.app.viewport.layout.as_ref().expect("a laid out viewport");
+    let usable = layout.usable.as_ref().expect("the shared usable region");
+    let projection = crate::viewport::projection(&h.app, layout.viewport);
+    // Centred on the sketch alone it would sit at the viewport's centre, whatever the panels cover.
+    let middle = projection.to_screen(Vec3::new(10.0, 0.0, 0.0)).unwrap();
+    assert!((middle - layout.viewport.center()).length() > 5.0, "the sketch is still at the viewport's centre: {middle:?}");
+    for point in [Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0)] {
+        let p = projection.to_screen(point).unwrap();
+        assert!(usable.free.iter().any(|piece| crate::panel_runtime::egui_rect(*piece).contains(p)), "{p:?} is behind a panel: {usable:?}");
+    }
+}
