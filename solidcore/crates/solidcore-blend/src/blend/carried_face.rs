@@ -870,6 +870,9 @@ fn hole_way(
 /// thousandth of its radius.
 const RIM_POINTS: usize = 64;
 
+/// At how many points of each of its edges the wall beside a rim is read.
+const WALL_READS: usize = 8;
+
 /// How far off square to a hole's way the normals of its walls may be read and the walls still run
 /// that way: over a blend's height that moves them far less than [`STRAIGHT_ENOUGH`].
 const READ_ONE_WAY: f64 = 1e-5;
@@ -902,7 +905,10 @@ fn read_leaning_rim(
     rim: &[(EdgeId, OrientType)],
 ) -> Result<Option<LeaningRim>> {
     let up = c.along.cross(c.across);
-    let each = (RIM_POINTS / rim.len().max(1)).max(8);
+    let each = RIM_POINTS
+        .checked_div(rim.len())
+        .unwrap_or(0)
+        .max(WALL_READS);
     let mut points = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     for &(e, sense) in rim {
@@ -915,22 +921,25 @@ fn read_leaning_rim(
             return Ok(None);
         };
         let span = edge::interval(b, e)?;
-        for i in 0..each {
+        let at = |i: usize, of: usize| {
             #[allow(clippy::cast_precision_loss)]
-            let t = i as f64 / each as f64;
+            let t = i as f64 / of as f64;
             let t = if sense == OrientType::Same {
                 t
             } else {
                 1.0 - t
             };
-            let p = curve.evaluate_point(k, span.evaluate(t))?;
-            if i % (each / 8) == 0 {
-                let Some(n) = face_normal_at(k, b, wall, p, 10.0 * b.tolerance())? else {
-                    return Ok(None);
-                };
-                normals.push(n);
-            }
-            points.push(p);
+            curve.evaluate_point(k, span.evaluate(t))
+        };
+        for i in 0..each {
+            points.push(at(i, each)?);
+        }
+        for i in 0..WALL_READS {
+            let p = at(i, WALL_READS)?;
+            let Some(n) = face_normal_at(k, b, wall, p, 10.0 * b.tolerance())? else {
+                return Ok(None);
+            };
+            normals.push(n);
         }
     }
     let crossed = normals
