@@ -226,6 +226,10 @@ struct SideClosing {
     into: Vec3,
     /// The face's outward normal.
     out: Vec3,
+    /// How far in from the edge the face runs.
+    width: f64,
+    /// Whether this run-out is the one closed along the face already.
+    closed: bool,
 }
 
 /// The air past the plane of the narrow face a round runs past: the region `region` of `frame`
@@ -414,7 +418,8 @@ impl Takes {
 const TAKES_WITHIN: f64 = 1e-7;
 
 /// One of a convex edge's flat faces that holds the whole blend's band
-/// (tangency-labs/solidcraft#36291): what the part has standing on it within the band.
+/// (tangency-labs/solidcraft#36291), or the narrow one a round runs past
+/// (tangency-labs/solidcraft#40639): what the part has standing on it within the band.
 #[derive(Debug, Clone)]
 pub struct BandFace {
     /// The face's plane: x along the edge from its start, y into the face.
@@ -467,7 +472,9 @@ impl RunOut {
         (to - from > self.tolerance).then_some([from, to])
     }
 
-    /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes.
+    /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes, and the narrow face
+    /// a round runs past, as wide as it is: a round takes that one whole, and a boss on it is held
+    /// by the round alone.
     #[must_use]
     pub fn band_faces(&self) -> Vec<BandFace> {
         let Some((_, along)) = self.x.cross(self.y).length_and_unit() else {
@@ -481,26 +488,30 @@ impl RunOut {
             return Vec::new();
         };
         let deep = 4.0 * self.reach;
-        [(self.bands[0], i0, i1), (self.bands[1], i1, i0)]
-            .into_iter()
-            .filter_map(|(band, i, other)| {
-                Some(BandFace {
-                    frame: Frame {
-                        origin: [self.origin.x, self.origin.y, self.origin.z],
-                        x_axis: [along.x, along.y, along.z],
-                        y_axis: [i.x, i.y, i.z],
-                    },
-                    // the material of a convex edge lies on the other face's side of this one
-                    outside: if along.cross(i).dot(other) < 0.0 {
-                        [0.0, deep]
-                    } else {
-                        [-deep, 0.0]
-                    },
-                    across: [-deep, deep],
-                    width: band?,
-                })
+        let past = self.side.map(|s| s.width);
+        [
+            (self.bands[0].or(past), i0, i1),
+            (self.bands[1].or(past), i1, i0),
+        ]
+        .into_iter()
+        .filter_map(|(band, i, other)| {
+            Some(BandFace {
+                frame: Frame {
+                    origin: [self.origin.x, self.origin.y, self.origin.z],
+                    x_axis: [along.x, along.y, along.z],
+                    y_axis: [i.x, i.y, i.z],
+                },
+                // the material of a convex edge lies on the other face's side of this one
+                outside: if along.cross(i).dot(other) < 0.0 {
+                    [0.0, deep]
+                } else {
+                    [-deep, 0.0]
+                },
+                across: [-deep, deep],
+                width: band?,
             })
-            .collect()
+        })
+        .collect()
     }
 }
 
@@ -513,7 +524,7 @@ impl RunOut {
     /// for the one returned.
     #[must_use]
     pub fn flush_with_side(&self) -> Option<(SideAir, Self)> {
-        let side = self.side?;
+        let side = self.side.filter(|s| !s.closed)?;
         let (_, along) = self.x.cross(self.y).length_and_unit()?;
         let [near, deep] = [self.reach * 1e-4, self.reach * 4.0];
         let ring = [
@@ -547,7 +558,10 @@ impl RunOut {
         };
         let flush = Self {
             section: side.flush,
-            side: None,
+            side: Some(SideClosing {
+                closed: true,
+                ..side
+            }),
             ..*self
         };
         Some((air, flush))
@@ -3004,6 +3018,8 @@ pub(crate) fn round_past_side(
         flush: closed(&[[-f_in[0] * h / rise, -f_in[1] * h / rise], behind_t0, t0]),
         into: f_in3,
         out: f_out3,
+        width,
+        closed: false,
     });
     // a point within the section: halfway from the arc's middle to the edge's corner
     let inside2 = [mid[0] * 0.5, mid[1] * 0.5];

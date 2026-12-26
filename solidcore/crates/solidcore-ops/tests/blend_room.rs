@@ -2334,6 +2334,23 @@ fn a_round_reaching_over_a_boss_across_the_front_edge_builds() {
     }
 }
 
+/// The area between a low step's wall and a round `r` of the step's top edge that takes the wall
+/// whole ([`step_round_taken`]), from `y[0]` to `y[1]` over the floor: what stands on the wall there
+/// keeps. The round's centre is `r` under the top, so a point `y` over the floor is `v = r - h + y`
+/// over the centre and the arc is `sqrt(r^2 - v^2)` out from it, the wall `r` out, or where the
+/// round keeps the step's foot `sqrt(r^2 - (r - h)^2)`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn beside_the_wall(r: f64, h: f64, keep: bool, y: [f64; 2]) -> f64 {
+    let area = |v: f64| 0.5 * (v * (r * r - v * v).sqrt() + r * r * (v / r).asin());
+    let wall = if keep {
+        (r * r - (r - h) * (r - h)).sqrt()
+    } else {
+        r
+    };
+    let [from, to] = y.map(|y| r - h + y);
+    wall * (to - from) - (area(to) - area(from))
+}
+
 /// #36291: a 0.4 x 0.4 pin on a step 0.2 high, 0.5 to 0.9 from the step's top edge, inside the
 /// strip a round of 1 rolled past the step's foot takes off, and a 0.5 x 2 block on a step 0.5
 /// high, 0.75 to 1.25 from the edge, inside the strip a chamfer of 2 keeping the foot takes off.
@@ -2345,9 +2362,9 @@ fn a_round_reaching_over_a_boss_across_the_front_edge_builds() {
 /// at `x` from the edge the chamfer has dropped `h (1 - x / d)`. A pocket 0.1 deep beside the
 /// pin, as far from the edge, is cut through as before: of its 0.4 x 0.4 only what the round
 /// takes under the pocket's floor goes, the drop less 0.1 where that is over 0 (from
-/// `u = sqrt(0.19)`). A peg on the step's side wall alone loses all that holds it to the round
-/// and comes loose, two pieces: the pin beside it stays joined all the same, and the peg keeps
-/// all of itself past the wall (#36434). A pin
+/// `u = sqrt(0.19)`). A peg on the step's side wall alone, 1 long and from 0.05 to 0.15 over the
+/// floor, keeps the material between it and the round too (#40639, [`beside_the_wall`]), and all of
+/// itself past the wall (#36434). A pin
 /// 0.2 to 0.6 from the edge at its middle stands over the point the blend's piece is found by:
 /// `u` from 0.4 to 0.8, the drop the step's whole height from 0.6. A block 0.4 to 0.9 from the
 /// edge there, under the chamfer, keeps `2 int 0.5 (1 - x / 2) = 0.3375`.
@@ -2395,7 +2412,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
     let under_pocket = 0.4 * ((dropped(0.5) - dropped(u)) - 0.1 * (0.5 - u));
     let pocket_strip = 0.4 * (dropped(0.5) - dropped(0.1));
     let middle_column = 0.4 * (dropped(0.6) - dropped(0.4) + 0.2 * 0.2);
-    for (label, kind, h, size, overflow, stands, pocket, solids, want_taken) in [
+    for (label, kind, h, size, overflow, stands, pocket, peg, want_taken) in [
         (
             "pin, round",
             Blend::Round,
@@ -2404,7 +2421,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (5.0, 5.4)),
             false,
-            1,
+            false,
             round - pin_column,
         ),
         (
@@ -2415,7 +2432,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (0.0, 0.4)),
             false,
-            1,
+            false,
             round - pin_column,
         ),
         (
@@ -2426,19 +2443,19 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (5.0, 5.4)),
             true,
-            1,
+            false,
             round - pin_column - pocket_strip + under_pocket,
         ),
         (
-            "pin, and a peg nothing holds, round",
+            "pin, and a peg on the wall, round",
             Blend::Round,
             0.2,
             1.0,
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (5.0, 5.4)),
             false,
-            2,
-            round - pin_column,
+            true,
+            round - pin_column - beside_the_wall(1.0, 0.2, false, [0.05, 0.15]),
         ),
         (
             "pin at the middle of the edge, round",
@@ -2448,7 +2465,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::RollPast,
             ((9.4, 9.8), (9.8, 10.2)),
             false,
-            1,
+            false,
             round - middle_column,
         ),
         (
@@ -2459,7 +2476,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::KeepEdges,
             ((9.1, 9.6), (9.0, 11.0)),
             false,
-            1,
+            false,
             20.0 * 0.5 * 2.0 * 0.5 - 0.3375,
         ),
         (
@@ -2470,7 +2487,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             EdgeOverflow::KeepEdges,
             ((8.75, 9.25), (5.0, 7.0)),
             false,
-            1,
+            false,
             20.0 * 0.5 * 2.0 * 0.5 - 0.25,
         ),
     ] {
@@ -2488,7 +2505,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
                 BooleanOp::Subtract,
             );
         }
-        if solids == 2 {
+        if peg {
             // on the step's side wall alone, clear of the floor and the top
             b = joined(b, block((9.9, 10.5), (10.05, 10.15), (14.0, 15.0)), union);
         }
@@ -2502,7 +2519,7 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             .unwrap_or_else(|e| panic!("{label}: {e:?}"));
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{label}: {report}");
-        assert_eq!(b.solid_count().unwrap(), solids, "{label}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{label}");
         let taken = before - b.volume(1e-12).unwrap();
         assert!(
             (taken - want_taken).abs() < 1e-8 * before,
@@ -4660,12 +4677,12 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
 }
 
 /// #36434: a peg 1 long and 0.1 high stands 0.5 off the side wall of a step 0.2 high, from
-/// 0.05 to 0.15 over the floor, and 0.1 into the step. A round of 1 takes the wall whole, so
-/// the peg comes loose, but all of it past the wall stays: the round takes
-/// [`step_round_taken`] along the step's 10 and nothing more. Of the body's
-/// `20 x 10 x 20 + 10 x 10 x 0.2 + 0.5 x 1 x 0.1 = 4020.05` that leaves `4019.667506` keeping
-/// the foot and `4018.867506` rolled past it. The round's tool closed through the air past the
-/// wall, 0.1 out from the foot, and took 0.007678 of the peg's foot.
+/// 0.05 to 0.15 over the floor, and 0.1 into the step. A round of 1 takes the wall whole. The peg
+/// stays joined to it, its sides carried on to the round (#40639: it came loose, a second solid),
+/// and all of it past the wall stays: the round takes [`step_round_taken`] along the step's 10 less
+/// [`beside_the_wall`] along the peg's 1. The body is
+/// `20 x 10 x 20 + 10 x 10 x 0.2 + 0.5 x 1 x 0.1 = 4020.05`. The round's tool closed through the
+/// air past the wall, 0.1 out from the foot, and took 0.007678 of the peg's foot.
 #[test]
 fn a_round_wider_than_a_low_step_takes_nothing_off_a_peg_on_its_side() {
     all_fixes();
@@ -4683,7 +4700,7 @@ fn a_round_wider_than_a_low_step_takes_nothing_off_a_peg_on_its_side() {
         )
     };
     for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
-        for (peg, solids) in [(false, 1), (true, 2)] {
+        for peg in [false, true] {
             let mut b = step();
             if peg {
                 let p = make_box([9.9, 20.05, 5.0], [0.6, 0.1, 1.0]).unwrap();
@@ -4708,9 +4725,12 @@ fn a_round_wider_than_a_low_step_takes_nothing_off_a_peg_on_its_side() {
             .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             let report = b.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{label}: {report}");
-            assert_eq!(b.solid_count().unwrap(), solids, "{label}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{label}");
             let keep = overflow == EdgeOverflow::KeepEdges;
-            let want = before - 10.0 * step_round_taken(1.0, 0.2, keep);
+            let mut want = before - 10.0 * step_round_taken(1.0, 0.2, keep);
+            if peg {
+                want += beside_the_wall(1.0, 0.2, keep, [0.05, 0.15]);
+            }
             let got = b.volume(1e-12).unwrap();
             assert!(
                 (got - want).abs() < 1e-9 * want,

@@ -12532,13 +12532,14 @@ fn pieces_between_ends(
 
 /// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
 /// standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids than `out`:
-/// a pin on the face within the band lost all the material under it and hung in the air. The
-/// part's material past each face that holds the band, over the band, is what stands there; its
+/// a pin on the face within the band lost all the material under it and hung in the air, and so did
+/// a boss on the wall of a low step rounded wider than the wall (tangency-labs/solidcraft#40639). The
+/// part's material past each of those faces, over the band, is what stands there; its
 /// faces in the face's plane are its footprints
 /// ([`solidcore::blend::run_out::regions_in_plane`]). Under each the part's material is kept, so
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
 /// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
-/// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
+/// side wall a chamfer takes whole) comes loose all the same. `None` where `cut` did not come
 /// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
 /// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
 /// bridge's other foot holds it).
@@ -12619,7 +12620,7 @@ fn leaving_what_stands(
         };
         result = less;
     }
-    // a piece nothing can hold still comes loose; what can stand stands beside it
+    // a piece nothing can hold comes loose all the same; what can stand stands beside it
     Ok((keep_all || result.solid_count()? < loose).then_some(result))
 }
 
