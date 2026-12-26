@@ -536,13 +536,14 @@ fn extend_sheet_with_splits(
 ///   record's list; the kernel's refusal of an edge given twice as its calls are worded;
 /// - [`Error::Unsupported`] (with what): a sheet of no face or of several faces, and the
 ///   kernel's refusals of the face ([`shrink_trim`]: a seam, an edge curve it cannot offset, a
-///   picked edge with a corner within it, an edge that runs on smoothly into one not picked that
-///   the moved one never meets, a closed one that turns at the seam of its surface, one that ends
-///   on the seam with the face going on beside it);
+///   picked edge with a corner within it or, a loop of its own, where it closes, an edge that runs
+///   on smoothly into one not picked that the moved one never meets, a closed one that turns at
+///   the seam of its surface, one that ends on the seam with the face going on beside it);
 /// - [`Error::TooFar`], with the kernel's reason and the longest distance that builds where one
 ///   does: a moved edge reaching the face's far side (it passes a neighbour's far end, the
-///   neighbours meet before it, or it crosses the face's other edges, a hole's included), or a
-///   curved edge's offset folding over itself or leaving the surface;
+///   neighbours meet before it, or it crosses the face's other edges, a hole's included), one
+///   that crosses itself across a narrow part of the face, a hole's that reaches the seam of the
+///   face, or an edge's offset folding over itself or leaving the surface;
 /// - [`Error::NotExact`]: an offset or a geodesic not within a tenth of the body's tolerance;
 /// - the kernel's errors.
 pub fn shrink_sheet(sheet: &Body, order: &Order, edges: &[usize], distance: f64) -> Result<Body> {

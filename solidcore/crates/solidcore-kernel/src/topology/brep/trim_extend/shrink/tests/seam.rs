@@ -7,7 +7,7 @@ use crate::nurbs::math::CPoint;
 
 /// The surface of revolution about z of the line from radius `r0` at z = 0 to radius `r1` at
 /// z = `h`, all the way round, its seam at y = 0, x > 0.
-fn round_surface(k: &Kernel, r0: f64, r1: f64, h: f64) -> Surface {
+pub(super) fn round_surface(k: &Kernel, r0: f64, r1: f64, h: f64) -> Surface {
     let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
     let mut c = Cone::create_canonical(k, &pl, r0, r1, h, false, false).unwrap();
     c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 360.0, h))
@@ -15,7 +15,7 @@ fn round_surface(k: &Kernel, r0: f64, r1: f64, h: f64) -> Surface {
     Surface::from(c)
 }
 
-fn circle(h: f64, r: f64) -> Curve {
+pub(super) fn circle(h: f64, r: f64) -> Curve {
     Curve::from(create_arc(Point3::new(0.0, 0.0, h), r, 0.0, 360.0).unwrap())
 }
 

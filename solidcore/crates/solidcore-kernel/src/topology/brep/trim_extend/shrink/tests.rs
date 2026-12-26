@@ -11,6 +11,7 @@ use crate::topology::brep::side_extend::on_edge;
 use crate::topology::brep::trim_extend::curved::extend_trim_on_surface;
 use crate::topology::brep::trim_extend::extend_trim;
 
+mod narrow;
 mod seam;
 
 const TOL: f64 = 1e-6;
@@ -773,18 +774,6 @@ fn a_stop_in_the_search_is_passed_on() {
     }
 }
 
-/// The longest is named however far past it the distance asked is: the side of a strip 0.25
-/// wide, asked for a million. The search closes to the body's tolerance, not to a millionth of the
-/// distance asked (1): within [`short_of`] of the width for a request of the width itself.
-#[test]
-fn a_distance_far_too_long_still_names_the_longest() {
-    let mut k = Kernel::default();
-    let s = holed(&mut k, rectangle(0.0, 0.0, 0.25, 1.0), vec![]);
-    let (why, l) = refused(&mut k, &s, &[[0.25, 0.5]], -1.0e6);
-    assert_eq!(why, ExtendRefusal::PastFarSide);
-    assert!(just_short(l, 0.25, 0.25), "{l:?}");
-}
-
 /// The rectangle from (x0, y0) to (x1, y1)'s sides.
 fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Curve> {
     polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
@@ -1191,40 +1180,6 @@ fn a_hole_whose_neck_closes_is_refused() {
     let (a, _) = moved(&mut k, &s, &sides, 0.25);
     let want = 1600.0 - 2.0 * 5.5 * 5.5 - 4.5 * 0.5;
     assert!((a - want).abs() < 1e-8, "{a}");
-}
-
-/// A curve crosses itself where two parts of it that do not follow one another meet: the cubic
-/// with control points (0, 0), (10, 10), (-6, 10), (4, 0) does (its ends cross over), the arch
-/// (0, 0), (0, 10), (10, 10), (10, 0) does not, nor a circle, which only closes.
-#[test]
-fn a_curve_that_crosses_itself_is_told() {
-    let k = Kernel::default();
-    let cubic = |p: [[f64; 2]; 4]| {
-        let p: Vec<Point3> = p.iter().map(|q| Point3::new(q[0], q[1], 0.0)).collect();
-        Curve::from(crate::primitive::api_curves::create_curve(&p).unwrap())
-    };
-    let looped = cubic([[0.0, 0.0], [10.0, 10.0], [-6.0, 10.0], [4.0, 0.0]]);
-    assert!(crosses_itself(&k, &looped, TOL).unwrap());
-    // the control points of the cubic with these coefficients of 1, t, t^2 and t^3
-    let power = |x: [f64; 4], y: [f64; 4]| {
-        let points =
-            |[a, b, c, d]: [f64; 4]| [a, a + b / 3.0, a + 2.0 * b / 3.0 + c / 3.0, a + b + c + d];
-        let (x, y) = (points(x), points(y));
-        cubic([0, 1, 2, 3].map(|i| [x[i], y[i]]))
-    };
-    // two that cross within the first quarter of their one span: x = 1000 (t - 0.05) (t - 0.15),
-    // y = x (t - 0.1) at t = 0.05 and 0.15; and, with s = t - 1/16, x = s^2 - 1/1024, y = 1024 s x
-    // at s = -1/32 and 1/32, whose tangents at the quarter's ends and middle are nearly one
-    let small = power([7.5, -200.0, 1000.0, 0.0], [-0.75, 27.5, -300.0, 1000.0]);
-    assert!(crosses_itself(&k, &small, TOL).unwrap());
-    let thin = power(
-        [3.0 / 1024.0, -0.125, 1.0, 0.0],
-        [-0.1875, 11.0, -192.0, 1024.0],
-    );
-    assert!(crosses_itself(&k, &thin, TOL).unwrap());
-    let arch = cubic([[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]]);
-    assert!(!crosses_itself(&k, &arch, TOL).unwrap());
-    assert!(!crosses_itself(&k, &arc(0.0, 0.0, 5.0, 0.0, 360.0), TOL).unwrap());
 }
 
 /// The 20 square's side x = 20 and its round hole's edge pulled back 2 together: 18 by 20 less

@@ -1922,6 +1922,15 @@ fn moved_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64, way:
                 }
                 (ExtendRefusal::LeavesSurface, Moving::Back) => "its offset into the face leaves the surface",
                 (ExtendRefusal::LeavesSurface, Moving::IntoHole) => "its offset into the hole leaves the surface",
+                (ExtendRefusal::CrossesItself, Moving::Back) => {
+                    "the moved edge would cross itself: a part of the face it runs along both sides of is no wider than twice the distance"
+                }
+                (ExtendRefusal::CrossesItself, Moving::IntoHole) => {
+                    "the moved edge would cross itself: a part of the hole it runs along both sides of is no wider than twice the distance"
+                }
+                (ExtendRefusal::ReachesSeam, _) => {
+                    "it would reach the seam, the line its surface closes on itself along, and a hole across the seam is not supported yet"
+                }
                 (_, Moving::IntoHole) => "it would reach the far side of the hole (or cross its other edges); Untrim takes a hole away",
                 (_, Moving::Back) if holes => "it would reach another edge of the face: its outline, another hole or the hole's own",
                 (_, Moving::Back) => "it would reach the far side of the face (or cross its other edges)",
@@ -2087,6 +2096,8 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
         ExtendRefusal::PastFarSide => "it would reach the far side of the face",
+        ExtendRefusal::CrossesItself => "the moved edge would cross itself",
+        ExtendRefusal::ReachesSeam => "it would reach the seam its surface closes on itself along",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -3725,6 +3736,43 @@ mod tests {
         assert!(corner.contains("cannot be extended 25 mm past the edges: it would run past a pole"), "{corner}");
     }
 
+    /// A pull-back or an extension into a hole too far says which way it is, each kind its own, with
+    /// the longest that builds where one does: a pull-back's as the negative distance typed for it,
+    /// the other's as a positive one. One not supported says the kernel's reason (a corner), not
+    /// that the edge is none of the face's.
+    #[test]
+    fn a_pull_back_too_far_says_why() {
+        let at = Some(Vec3::new(17.0, 23.0, 5.0));
+        let (back, hole) = (Moving::Back, Moving::IntoHole);
+        for (why, way, holes, says) in [
+            (ExtendRefusal::Folds, back, false, "folds over itself"),
+            (ExtendRefusal::Folds, hole, true, "the hole closes"),
+            (ExtendRefusal::LeavesSurface, back, false, "leaves the surface"),
+            (ExtendRefusal::CrossesItself, back, false, "the moved edge would cross itself: a part of the face"),
+            (ExtendRefusal::CrossesItself, back, true, "the moved edge would cross itself: a part of the face"),
+            (ExtendRefusal::CrossesItself, hole, true, "the moved edge would cross itself: a part of the hole"),
+            (ExtendRefusal::ReachesSeam, back, true, "it would reach the seam, the line its surface closes on itself along"),
+            (ExtendRefusal::PastFarSide, back, false, "it would reach the far side of the face"),
+            (ExtendRefusal::PastFarSide, back, true, "it would reach another edge of the face"),
+            (ExtendRefusal::PastFarSide, hole, true, "it would reach the far side of the hole"),
+        ] {
+            let (cannot, builds) = match way {
+                Moving::Back => ("cannot be pulled back 25 mm", "; it builds at a distance of -7.25 mm"),
+                Moving::IntoHole => ("cannot be extended 25 mm into its hole", "; it builds at a distance of 7.25 mm"),
+            };
+            let named = moved_error(solidcraft_smlib::Error::ExtendTooFar { largest: Some(7.25), why }, at, 25.0, way, holes).to_string();
+            assert!(named.contains(cannot) && named.contains(says), "{why:?}: {named}");
+            assert!(named.ends_with(builds), "{named}");
+            let unnamed = moved_error(solidcraft_smlib::Error::ExtendTooFar { largest: None, why }, at, 25.0, way, holes).to_string();
+            assert!(unnamed.contains(says) && !unnamed.contains("it builds at"), "{unnamed}");
+        }
+        let corner = "it is one closed edge with a corner where it closes";
+        for way in [back, hole] {
+            let e = moved_error(solidcraft_smlib::Error::Unported(corner), at, 25.0, way, true).to_string();
+            assert!(e.contains("not supported yet") && e.contains(corner), "{e}");
+        }
+    }
+
     /// An edge extended at its middle only, its offset across the surface too far for it, says
     /// the offset's own reason (fold, leaves the surface, past the continuation, across the
     /// outline, …), typed since #32982, in the words its refusal uses ([`reason`]), not one
@@ -3739,6 +3787,8 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "the moved edge's offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::CrossesItself, "the moved edge would cross itself"),
+            (ExtendRefusal::ReachesSeam, "it would reach the seam its surface closes on itself along"),
             (ExtendRefusal::PastPole, "it would run past a pole of its surface"),
             (ExtendRefusal::PastApex, "it would run past the apex of its cone"),
             (ExtendRefusal::OverATurn, "it would wrap round its surface past a full turn"),

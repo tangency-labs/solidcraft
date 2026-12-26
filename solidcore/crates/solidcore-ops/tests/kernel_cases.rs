@@ -5187,7 +5187,8 @@ fn extend_hole_replays_as_its_own_call() {
         .unwrap()
     };
     assert!(run("shrink_sheet").is_ok());
-    assert!(run("extend_hole").is_err());
+    let refused = solidcore_ops::Error::Argument.to_string();
+    assert_eq!(run("extend_hole").err(), Some(refused));
 }
 
 /// Trace errors stay replay failures, while a parsed nonpositive distance is an API refusal.
