@@ -250,6 +250,15 @@ impl Aabb3 {
     pub fn diagonal(&self) -> f64 {
         len(self.size())
     }
+    /// How far its farthest corner lies from `p`: no point of the box is farther from `p`.
+    #[must_use]
+    pub fn farthest_from(&self, p: Vec3) -> f64 {
+        len(Vec3::new(
+            (self.min.x - p.x).abs().max((self.max.x - p.x).abs()),
+            (self.min.y - p.y).abs().max((self.max.y - p.y).abs()),
+            (self.min.z - p.z).abs().max((self.max.z - p.z).abs()),
+        ))
+    }
     /// What it holds: the product of its extents, zero for an empty box.
     #[must_use]
     pub fn volume(&self) -> f64 {
@@ -437,7 +446,7 @@ impl Extend<Vec3> for Aabb3 {
 
 #[cfg(test)]
 mod image_bounds_tests {
-    use super::{Aabb3, Vec3};
+    use super::{Aabb3, Vec3, len};
 
     #[test]
     fn fractions_of_a_box_whose_span_overflows_stay_finite() {
@@ -564,5 +573,30 @@ mod image_bounds_tests {
         assert_eq!(turned.min, Vec3::new(9.0, 0.0, 0.0));
         assert_eq!(turned.max, Vec3::new(10.0, 1.0, 1.0));
         assert!(Aabb3::EMPTY.image_bounds(|p| p).is_empty());
+    }
+
+    /// From a point inside, outside and on a box, its farthest corner is as far as the largest of
+    /// the eight distances to its corners.
+    #[test]
+    fn the_farthest_corner_of_a_box_is_the_farthest_of_its_eight() {
+        let mut b = Aabb3::EMPTY;
+        b.add(Vec3::new(-1.0, 2.0, 0.5));
+        b.add(Vec3::new(4.0, 3.0, 6.0));
+        for p in [
+            Vec3::new(0.0, 2.5, 1.0),
+            Vec3::new(10.0, -7.0, 3.0),
+            Vec3::new(4.0, 3.0, 6.0),
+            Vec3::new(-20.0, 2.0, 40.0),
+        ] {
+            let mut most = 0.0_f64;
+            for x in [b.min.x, b.max.x] {
+                for y in [b.min.y, b.max.y] {
+                    for z in [b.min.z, b.max.z] {
+                        most = most.max(len(Vec3::new(x, y, z) - p));
+                    }
+                }
+            }
+            assert_eq!(b.farthest_from(p), most);
+        }
     }
 }

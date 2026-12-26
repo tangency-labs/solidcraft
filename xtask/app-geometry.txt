@@ -519,7 +519,6 @@ crates/engine/src/cmd/component_link.rs:placement_transform normalized=1
 crates/engine/src/cmd/component_matrix.rs:axis_angle dot=1,normalized=1
 crates/engine/src/cmd/component_properties.rs:proper_rotation cross=1,dot=5
 crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::gaps triangles=1
-crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::samples_within components=6
 crates/engine/src/cmd/contact_sweep.rs:contact_mesh cross=1,dot=2,normalized=1,triangles=2
 crates/engine/src/cmd/contact_sweep.rs:segment_closest dot=5
 crates/engine/src/cmd/contact_sweep.rs:segment_hits_triangle cross=2,dot=4

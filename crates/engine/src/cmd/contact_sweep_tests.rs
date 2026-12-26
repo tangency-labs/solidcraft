@@ -1227,9 +1227,80 @@ fn a_drive_finds_where_its_joints_end_without_a_copy_of_the_session() {
     crate::tests::doc_copies::take();
     let (_, reply) = driven(&mut s, "20 deg");
     assert!(reply["stopped_by_contact"].is_null(), "{reply}");
-    // Placed at the start, then at the end and back (the design the end is kept in is shared, so it
-    // is copied for the way back): a copy of the session placed at the end made one more.
-    assert_eq!(crate::tests::doc_copies::take(), 2);
+    // Placed at the start, then at the end and back, the design in place each time once copied: what
+    // the drive reads of the end is kept, not the design, which shared would be copied for the way back.
+    assert_eq!(crate::tests::doc_copies::take(), 1);
+}
+
+/// Drives the joint named "Joint" of the design `make` makes to each of `drives` in turn, on one session
+/// and on another whose drives solve their start again each time they place the design there: the
+/// replies, the designs, the joints' values, the placements, the session's moves and its revision are
+/// the same to the last bit after each. With `read_again`, the first session's drives read their end
+/// again rather than from what they kept of it. The solves each made, in all.
+fn same_as_solving_the_start_again(make: impl Fn() -> Session, drives: &[Value], read_again: bool) -> (usize, usize) {
+    let (mut kept, mut again) = (make(), make());
+    let state = |s: &Session| {
+        let values = s.doc.assembly.joints.iter().map(|j| (j.id, j.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let placed = s.doc.occurrences.iter().map(|o| (o.id, format!("{:?}", o.transform))).collect::<Vec<_>>();
+        (s.doc.to_json(), values, placed, format!("{:?}", (&s.pending_moves, &s.exploded, &s.pending_move_records)), s.revision)
+    };
+    assert_eq!(state(&kept), state(&again));
+    let drive = |s: &mut Session, value: &Value, keeps: bool| {
+        crate::cmd::motion::KEEPS_START.with(|k| k.set(keeps));
+        super::END_KEPT_COVERS.with(|k| k.set(!(keeps && read_again)));
+        crate::cmd::joints::solve_counts::take();
+        let reply = run(s, "joint.drive", json!({"joint": "Joint", "value": value.clone()}));
+        crate::cmd::motion::KEEPS_START.with(|k| k.set(true));
+        super::END_KEPT_COVERS.with(|k| k.set(true));
+        (reply.to_string(), crate::cmd::joints::solve_counts::take().0)
+    };
+    let mut solves = (0, 0);
+    for value in drives {
+        let (reply, n) = drive(&mut kept, value, true);
+        let (reply_again, n_again) = drive(&mut again, value, false);
+        assert_eq!(reply, reply_again, "{value}");
+        assert_eq!(state(&kept), state(&again), "{value}");
+        solves = (solves.0 + n, solves.1 + n_again);
+    }
+    solves
+}
+
+/// A drive solves its start once: the linkage, driven clear of its wall and onto it, is put back at the
+/// start from the end once a drive, and placed as when the start is solved again.
+#[test]
+fn a_linkage_put_back_at_its_start_is_placed_as_when_solved_again() {
+    let solves = same_as_solving_the_start_again(|| parallelogram_toward_a_wall(150.0), &[json!("20 deg"), json!("-30 deg")], false);
+    assert_eq!(solves.1 - solves.0, 2, "{solves:?}");
+    let solves = same_as_solving_the_start_again(|| parallelogram_toward_a_wall(60.0), &[json!("40 deg"), json!("0 deg"), json!("40 deg")], false);
+    assert_eq!(solves.1 - solves.0, 3, "{solves:?}");
+}
+
+/// A block pressed into the plate it rests on stops where it starts, placed there a third time: solved
+/// once, and placed as when the start is solved each time.
+#[test]
+fn a_part_held_where_it_starts_is_placed_as_when_solved_again() {
+    let solves = same_as_solving_the_start_again(block_on_plate, &[json!(-5), json!(-5), json!(5), json!(-5)], false);
+    assert_eq!(solves.1 - solves.0, 6, "{solves:?}");
+}
+
+/// A block resting on a plate, joined to it by a slider along z, the two a contact set.
+fn block_on_plate() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}))]);
+    part(&mut s, "Block", &[("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 40, 10]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Block");
+    s
+}
+
+/// Where what a drive kept of its end does not cover its start, it places the end again and reads the
+/// move at once: made so for every drive here, the linkage and the held block end as drives that solve
+/// their start each time and keep nothing of their end, to the last bit.
+#[test]
+fn a_drive_whose_kept_end_does_not_cover_its_start_reads_the_end_again() {
+    super::ENDS_READ_AGAIN.with(|n| n.set(0));
+    same_as_solving_the_start_again(|| parallelogram_toward_a_wall(60.0), &[json!("40 deg"), json!("0 deg"), json!("40 deg")], true);
+    same_as_solving_the_start_again(block_on_plate, &[json!(-5), json!(-5), json!(5), json!(-5)], true);
+    assert_eq!(super::ENDS_READ_AGAIN.with(|n| n.replace(0)), 7);
 }
 
 /// The end a drive finds is the one the design has when it is driven: the coupler, made 5 longer

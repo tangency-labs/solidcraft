@@ -4,7 +4,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
@@ -12,9 +12,9 @@ use cad_values::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
-    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, Sloped, Solution, Tree, Values, apply_links, bounded_step,
-    build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap, sloped_jacobian,
-    sloped_values, unknowns,
+    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, SharedLayout, Sloped, Solution, Tree, Values, apply_links,
+    bounded_step, build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap,
+    sloped_jacobian, sloped_values, unknowns,
 };
 use crate::{Document, ModelState, apply_point, apply_vector, mat_mul};
 
@@ -136,7 +136,13 @@ impl Default for FrameCarry {
 /// through the start of their link chain; the other values of the loops they are in follow. An
 /// error says why nothing can move.
 pub fn reach(doc: &Document, st: &ModelState, r: &Reach) -> Result<Reached, String> {
-    reach_with(doc, st, r, None)
+    reach_with(doc, st, r, None, None)
+}
+
+/// [`reach`] on the joint graph `layout` laid out for this step, where it serves the design
+/// ([`SharedLayout`]): the same reach, the graph laid out once for the step's solves and reaches.
+pub fn reach_on(doc: &Document, st: &ModelState, r: &Reach, layout: &mut SharedLayout) -> Result<Reached, String> {
+    reach_with(doc, st, r, None, Some(layout))
 }
 
 /// [`reach`] for one frame of a drag: as near as a frame's [`FRAME`] effort gets, without working
@@ -144,13 +150,27 @@ pub fn reach(doc: &Document, st: &ModelState, r: &Reach) -> Result<Reached, Stri
 /// slider's line misses on every frame, and a frame only shows where the part got to. `carry` is
 /// the drag's, from frame to frame (a new drag starts with its default).
 pub fn reach_frame(doc: &Document, st: &ModelState, r: &Reach, carry: &mut FrameCarry) -> Result<Reached, String> {
-    reach_with(doc, st, r, Some(carry))
+    reach_with(doc, st, r, Some(carry), None)
+}
+
+/// [`reach_frame`] on the joint graph `layout` laid out for this step, as [`reach_on`].
+pub fn reach_frame_on(doc: &Document, st: &ModelState, r: &Reach, carry: &mut FrameCarry, layout: &mut SharedLayout) -> Result<Reached, String> {
+    reach_with(doc, st, r, Some(carry), Some(layout))
 }
 
 /// [`reach`] (no `frame`: the nearest pose there is, with what stopped it short) or
-/// [`reach_frame`] (a frame's effort from what the drag carries, nothing explained).
-fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut FrameCarry>) -> Result<Reached, String> {
+/// [`reach_frame`] (a frame's effort from what the drag carries, nothing explained); laid out by
+/// `layout` where it is given and serves the design.
+fn reach_with(
+    doc: &Document,
+    st: &ModelState,
+    r: &Reach,
+    frame: Option<&mut FrameCarry>,
+    layout: Option<&mut SharedLayout>,
+) -> Result<Reached, String> {
     let active = doc.active_assembly();
+    // A layout is kept for the design's own assembly only.
+    let layout = layout.filter(|_| matches!(active, std::borrow::Cow::Borrowed(_)));
     let doc = &*active;
     let explain = frame.is_none();
     // In a design with linked subassemblies the joints as the solver takes them, and what it
@@ -175,7 +195,11 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
     let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
     let vals = joint_values(asm);
-    let built = build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start);
+    let built = match layout {
+        // `asm` is the design's own assembly where nothing was expanded or collapsed.
+        Some(layout) if expanded.is_none() && collapsed.is_none() => layout.built(doc, st, &held_contents, &vals, &mut Solution::default()),
+        _ => build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start),
+    };
     let tree = &built.tree;
     if tree.fixed.contains_key(&r.occurrence) {
         return Err("it is fixed in place (grounded, or the part its joints are placed from)".into());
@@ -303,6 +327,8 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     let mt = if r.axis.is_some() { 6 } else { 3 };
     let spent = Cell::new(0usize);
     let mut work = vals.clone();
+    // The values `stride` reads at each of its two ends, kept from call to call (`values_at`).
+    let stride_work = RefCell::new((vals.clone(), vals.clone()));
     let mut workspace = super::PlacementWorkspace::new(tree);
     let miss = |res: &[f64]| res.iter().take(mt).map(|v| v * v).sum::<f64>().sqrt();
     let before = misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent, &[], None)
@@ -328,7 +354,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         approach(
             &mut f,
             sloped.contains(&true),
-            &|a, b| stride(asm, &vals, &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
+            &|a, b| stride(asm, &vals, &mut stride_work.borrow_mut(), &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
             mt,
             &mut x,
             &bounds,
@@ -357,7 +383,9 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
                 approach(
                     &mut f2,
                     sloped2.contains(&true),
-                    &|a, b| stride(asm, &vals, &vars, &paced2, &apply_balls(a, &next_balls), &apply_balls(b, &next_balls)),
+                    &|a, b| {
+                        stride(asm, &vals, &mut stride_work.borrow_mut(), &vars, &paced2, &apply_balls(a, &next_balls), &apply_balls(b, &next_balls))
+                    },
                     mt,
                     &mut x2,
                     &bounds2,
@@ -778,21 +806,46 @@ fn target_at(t: &crate::Mat, r: &Reach, scale: f64) -> Vec<f64> {
 }
 
 /// How many steps apart the values `vars` at `a` and at `b` put the `paced` values (each with its
-/// step), motion links followed.
-fn stride(asm: &Assembly, vals: &Values, vars: &[(u64, usize)], paced: &[((u64, usize), f64)], a: &[f64], b: &[f64]) -> f64 {
-    let at = |x: &[f64]| {
-        let mut w = vals.clone();
-        for ((id, i), v) in vars.iter().zip(x) {
-            if let Some(slot) = w.get_mut(id).and_then(|q| q.get_mut(*i)) {
-                *slot = *v;
-            }
-        }
-        apply_links(asm, &mut w);
-        w
-    };
-    let (wa, wb) = (at(a), at(b));
+/// step), motion links followed. `work`: the values at `a` and at `b`, two copies of `vals` that
+/// calls with these `vars` write in turn ([`values_at`]), so that no call copies them.
+fn stride(
+    asm: &Assembly,
+    vals: &Values,
+    work: &mut (Values, Values),
+    vars: &[(u64, usize)],
+    paced: &[((u64, usize), f64)],
+    a: &[f64],
+    b: &[f64],
+) -> f64 {
+    let (wa, wb) = work;
+    values_at(asm, vals, vars, a, wa);
+    values_at(asm, vals, vars, b, wb);
     let get = |w: &Values, id: &u64, i: usize| w.get(id).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
-    paced.iter().map(|((id, i), step)| (get(&wb, id, *i) - get(&wa, id, *i)).abs() / step).fold(0.0, f64::max)
+    paced.iter().map(|((id, i), step)| (get(wb, id, *i) - get(wa, id, *i)).abs() / step).fold(0.0, f64::max)
+}
+
+/// `vals` with the values `vars` at `x`, motion links followed, written into `w`: a copy of
+/// `vals` that earlier calls with these `vars` may have written. Those wrote only the values of
+/// `vars` and the values links set (`apply_links` sets nothing else), so these are put back from
+/// `vals` first: `w` is then `vals` again, as a fresh copy would be, before `x` goes in.
+fn values_at(asm: &Assembly, vals: &Values, vars: &[(u64, usize)], x: &[f64], w: &mut Values) {
+    let mut put_back = |id: &u64, i: usize| {
+        if let (Some(slot), Some(v)) = (w.get_mut(id).and_then(|q| q.get_mut(i)), vals.get(id).and_then(|q| q.get(i))) {
+            *slot = *v;
+        }
+    };
+    for (id, i) in vars {
+        put_back(id, *i);
+    }
+    for l in &asm.links {
+        put_back(&l.b, l.ib);
+    }
+    for ((id, i), v) in vars.iter().zip(x) {
+        if let Some(slot) = w.get_mut(id).and_then(|q| q.get_mut(*i)) {
+            *slot = *v;
+        }
+    }
+    apply_links(asm, w);
 }
 
 /// Levenberg-Marquardt that stays on the loops: move `x` (within `bounds`, at most `cap` per value
@@ -942,6 +995,79 @@ mod tests {
     use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, placement_tree};
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// The stride read through two kept maps is the one worked out on fresh copies of the values,
+    /// to the bit, call after call: links down a chain stored from its end, one held at its
+    /// limit, a chain that comes back round on itself, a link from a value its joint lacks, and
+    /// a value of a joint that is not there.
+    #[test]
+    fn a_stride_on_kept_values_is_the_one_on_fresh_copies() {
+        fn on_copies(asm: &Assembly, vals: &Values, vars: &[(u64, usize)], paced: &[((u64, usize), f64)], a: &[f64], b: &[f64]) -> f64 {
+            let at = |x: &[f64]| {
+                let mut w = vals.clone();
+                for ((id, i), v) in vars.iter().zip(x) {
+                    if let Some(slot) = w.get_mut(id).and_then(|q| q.get_mut(*i)) {
+                        *slot = *v;
+                    }
+                }
+                apply_links(asm, &mut w);
+                w
+            };
+            let (wa, wb) = (at(a), at(b));
+            let get = |w: &Values, id: &u64, i: usize| w.get(id).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
+            paced.iter().map(|((id, i), step)| (get(&wb, id, *i) - get(&wa, id, *i)).abs() / step).fold(0.0, f64::max)
+        }
+        let link = |a: u64, ia: usize, b: u64| super::super::MotionLink {
+            a,
+            ia,
+            b,
+            ib: 0,
+            ratio: -0.5,
+            offset: 1.0,
+            offset_expr: None,
+            coupling: None,
+            lift: Vec::new(),
+            carried_cam: false,
+        };
+        let mut round = chain(6, 5.0);
+        round.links.push(link(5, 0, 1));
+        let mut lacking = chain(4, 0.0);
+        lacking.links.push(link(1, 7, 2));
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 140.0 - 70.0
+        };
+        let mut calls = 0;
+        for asm in [chain(8, 10.0), chain(8, 40.0), round, lacking, chain(3, 0.0)] {
+            // The values the links leave, and values off them (a drag's start need not be on them).
+            let settled = joint_values(&asm);
+            let mut off = settled.clone();
+            for q in off.values_mut() {
+                for v in q.iter_mut() {
+                    *v += next();
+                }
+            }
+            for vals in [settled, off] {
+                for vars in [vec![(1, 0)], vec![(3, 0), (1, 0)], vec![(2, 0), (9, 0), (4, 0)], vec![(1, 0), (2, 0), (3, 0)]] {
+                    let paced: Vec<((u64, usize), f64)> =
+                        asm.joints.iter().map(|j| ((j.id, 0), 0.25 + j.id as f64)).chain([((9, 0), 1.0), ((2, 3), 2.0)]).collect();
+                    let mut work = (vals.clone(), vals.clone());
+                    for _ in 0..40 {
+                        let a: Vec<f64> = vars.iter().map(|_| next()).collect();
+                        let b: Vec<f64> = vars.iter().map(|_| next()).collect();
+                        let want = on_copies(&asm, &vals, &vars, &paced, &a, &b);
+                        let got = stride(&asm, &vals, &mut work, &vars, &paced, &a, &b);
+                        assert_eq!(got.to_bits(), want.to_bits(), "{vars:?} {a:?} {b:?}: {got} {want}");
+                        calls += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(calls, 5 * 2 * 4 * 40);
+    }
 
     /// A ball joint's quaternion is the turn `motion` places it by, and its angles come back
     /// from it: the nearer of the two sets, and at pitch 0 the yaw it had.
