@@ -5,8 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::Document;
 use crate::ids::ObjectId;
-use crate::{Document, FeatureKind};
 
 /// Most measurements a design keeps.
 pub const MAX_MEASUREMENTS: usize = 1000;
@@ -43,8 +43,9 @@ pub struct MeasuredItem {
     /// The lasting name of the face or edge (`model.faces`, `model.edges`); empty for a body.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// The point picked on it, in the body's own coordinates (mm), so it stays on the body when
-    /// its component moves.
+    /// The point picked on it, in the body's own coordinates (mm), so it stays on the body when its
+    /// component moves, and where its `maker` put the body: before a Move in place or a move to
+    /// another component.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
     /// The configuration that was active when it was picked.
@@ -77,27 +78,19 @@ impl KeptMeasurement {
 }
 
 impl Document {
-    /// Whether a measurement of a body `maker` made is on the one `other` makes under its name: the
-    /// same feature, a maker that was not recorded, or the sheet Convert to Sheet Metal remade it as.
-    fn makes_the_same_body(&self, maker: u64, other: u64) -> bool {
-        maker == other
-            || maker == 0
-            || self.feature(maker).is_some()
-                && self.feature(other).is_some_and(|f| matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. }))
-    }
-
     /// Kept measurements follow their body through `renames`, made at once: the feature that made
     /// each body, its old name and its new one. A body of the same old name that another feature
     /// made (suppressed now, say) keeps its measurements under that name. One of a body that is
     /// gone stays gone when another body its feature made takes the name: found by that name it
-    /// would give that body's value.
+    /// would give that body's value. A body Convert to Sheet Metal remade is the sheet's feature's:
+    /// one measured before that keeps the name it had, and is found by the step.
     pub fn rename_measured_bodies(&mut self, renames: &[(u64, String, String)]) {
         if self.measurements.is_empty() || renames.is_empty() {
             return;
         }
         let mut measurements = std::mem::take(&mut self.measurements);
         for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
-            let its = |maker: &u64| self.makes_the_same_body(item.maker, *maker);
+            let its = |maker: &u64| item.maker == *maker || item.maker == 0;
             if let Some((.., new)) = renames.iter().find(|(maker, old, _)| *old == item.body && its(maker)) {
                 item.body.clone_from(new);
             } else if renames.iter().any(|(maker, _, new)| *new == item.body && its(maker)) {

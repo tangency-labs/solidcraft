@@ -29,6 +29,7 @@ use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
     same_link_target, session_bodies, stored,
 };
+use crate::cmd::measured_body::Timeline;
 use crate::cmd::measurements;
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
@@ -551,6 +552,7 @@ fn rename_measured_bodies(
             Some((world.as_ref()?.body(shown)?, *makers.get(name.as_str())?, name, *component, path, frame))
         })
         .collect();
+    let timeline = Timeline::of(s);
     // Each body measured is compared once in each placement: that takes the measure of both.
     let mut same: BTreeMap<(String, Vec<u64>), Option<usize>> = BTreeMap::new();
     measurements::follow(s, stood, |item, was| {
@@ -580,7 +582,7 @@ fn rename_measured_bodies(
             item.name = name;
             let own =
                 if **frame == was.frame { was.at } else { solidcraft_doc::mat_inverse(frame).map(|back| solidcraft_doc::apply_point(&back, near)) };
-            item.at = own.map(|at| [at.x, at.y, at.z]);
+            item.at = own.and_then(|at| timeline.made_at(&item.body, item.maker, at)).map(|at| [at.x, at.y, at.z]);
         }
     });
 }

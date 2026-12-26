@@ -1,6 +1,5 @@
 //! Atomic timeline ownership changes, preserving the selected world geometry.
 use super::*;
-use crate::cmd::markups;
 use crate::cmd::measurements::{self, Stood};
 use crate::schema::component::{BodyComponent, FromBodiesResult, MoveBodiesResult};
 use solidcraft_doc::BodyName;
@@ -148,7 +147,6 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, meas
         }
         item.component = to;
         item.path = destination.0.clone();
-        item.at = item.at.and(was.at).map(|at| markups::point(solidcraft_doc::apply_point(&transform, at)));
     });
     Ok(id)
 }

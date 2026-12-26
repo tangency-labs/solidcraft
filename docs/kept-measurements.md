@@ -48,16 +48,18 @@ Each measurement has a `state`, and each of its items too. Only an `ok` one has 
 
 - `ok`: everything was found and measured.
 - `not_now`: something it measures is not in the model now but still in the design: a feature that makes it is suppressed or behind the history marker, or another configuration is active. It comes back by itself.
-- `lost`: what made it was deleted or replaced, or its placed component was removed or replaced by another one. `measurement.edit` with new `items` picks it again.
+- `lost`: what made it was deleted or replaced, its placed component was removed or replaced by another one, or it can't be told from others of its name. `measurement.edit` with new `items` picks it again.
 - `unchecked`: it is there but could not be measured, or a newer version saved a value this one does not know.
 
-Faces, edges and bodies are found as a [review markup](review-markups.md) finds them, by the same code: by the lasting name, then by the point picked, also on another body it was joined into. A measurement follows its body when it is renamed. Another body never takes over its measurements: not one given a deleted body's name, nor the last copy left of a pattern for a copy that is gone.
+Faces, edges and bodies are found as a [review markup](review-markups.md) finds them, by the same code: by the lasting name, then by the point picked, also on another body it was joined into. A measurement follows its body when it is renamed, and to the sheet Convert to Sheet Metal makes of it. Another body never takes over its measurements: not one given a deleted body's name, nor the last copy left of a pattern for a copy that is gone.
+
+The point goes with the body. It is kept where the feature that made the body put it, and the steps after that which move the body, a Move in place or a move to another component, are applied to it as they are in the design now. So a step that is suppressed, rolled back, edited or deleted takes the point along. It matters where several edges have one name, as the four edges of a flat surface do. When a change of the shape leaves the point beside them, the nearest one is taken only if every other is at least twice as far. Else, and where two of them meet at the point, the measurement is lost rather than read off the wrong edge.
 
 They are looked up in the body's own component, then measured in the placement they were picked in, kept with its full path. So a moved component keeps its measurements and gives the new distance, and two placements of one component stay two things. A placement moved into another component takes them along. A part extracted to a file of its own, replaced with a link, or brought back by Break Link keeps them too, as do the parts inside it. A body of separate pieces is a body for each piece in a link: its faces and edges are measured on the piece that has them, and a measurement of the whole body is lost. Where the placement can't be told any more, the measurement is lost: it never takes the number of another placement, also when a subassembly is placed twice and the same part is in both. A position not captured yet counts, as does an exploded view: the number belongs to what is shown.
 
 ## What is saved
 
-`measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
+`measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (where the feature that made the body put it, in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
 
 Nothing is measured while the design is edited, only when `measurement.list` is called, and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
 

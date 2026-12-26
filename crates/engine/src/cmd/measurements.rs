@@ -23,6 +23,7 @@ use solidcraft_kernel::api::record::Vec3;
 use super::CommandSpec;
 use super::markups::{self, Found, Words};
 use super::measure_sel::{OnMesh, measure_items};
+use super::measured_body::Timeline;
 use crate::params::bad;
 use crate::schema::inspect::MeasuredItems;
 use crate::schema::measurements::{
@@ -75,6 +76,8 @@ struct Scene {
     placed: Vec<Placed>,
     /// The placements of each body, by its own name.
     of_body: HashMap<String, Vec<usize>>,
+    /// What became of each body since the feature that made it.
+    timeline: Timeline,
 }
 
 /// One placement of a body.
@@ -102,7 +105,7 @@ impl Scene {
         for (i, p) in placed.iter().enumerate() {
             of_body.entry(p.body.clone()).or_default().push(i);
         }
-        Ok(Scene { own, world, placed, of_body })
+        Ok(Scene { own, world, placed, of_body, timeline: Timeline::of(s) })
     }
 
     /// The placement of `body` that `item` was picked in, or where that stands now.
@@ -168,11 +171,18 @@ struct Spot<'a> {
 
 /// Find `item` in the model as it is now, or say why it can't be.
 fn find<'a>(s: &Session, scene: &'a Scene, item: &MeasuredItem) -> std::result::Result<Spot<'a>, (State, String)> {
-    let anchor = anchor(item).ok_or_else(|| (State::Unchecked, format!("what was picked on `{}` can't be read", item.body)))?;
+    let body = scene.timeline.now(&item.body, item.maker);
+    let anchor =
+        anchor(item, &body.name, body.maker).ok_or_else(|| (State::Unchecked, format!("what was picked on `{}` can't be read", item.body)))?;
     if item.gone {
         return Err((State::Lost, format!("the body `{}` {}", item.body, MEASURED.gone)));
     }
-    let (found, on) = markups::stand(s, &scene.own, &anchor, &MEASURED);
+    let there = scene.own.bodies.iter().any(|b| body.is(b));
+    let put = |b: &ModelBody, at: Vec3| {
+        let frame = if body.is(b) { body.frame } else { scene.timeline.onto(&item.body, item.maker, b, there) };
+        solidcraft_doc::apply_point(&frame, at)
+    };
+    let (found, on) = markups::stand_on(s, &scene.own, &anchor, &MEASURED, &put);
     let at = match found {
         Found::Hidden { why, .. } => return Err((State::NotNow, why)),
         Found::Gone { why, .. } => return Err((State::Lost, why)),
@@ -277,11 +287,11 @@ fn placed_name(s: &Session, path: &[u64]) -> String {
     path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.name.clone()).unwrap_or_default()
 }
 
-/// `item` as a review markup's anchor, in its body's own coordinates (`None`: a kind this version
-/// does not know, or a point it can't use).
-fn anchor(item: &MeasuredItem) -> Option<Anchor> {
+/// `item` as a review markup's anchor on `body`, which `maker` made: its body now, with the point
+/// where that was first (`None`: a kind this version does not know, or a point it can't use).
+fn anchor(item: &MeasuredItem, body: &str, maker: u64) -> Option<Anchor> {
     let at = item.at.filter(|p| p.iter().all(|c| c.is_finite() && c.abs() <= MAX_COORD));
-    let (body, maker, config) = (item.body.clone(), item.maker, item.config.clone());
+    let (body, config) = (body.to_string(), item.config.clone());
     match item.kind.as_str() {
         "face" => Some(Anchor::Face { body, maker, face: item.name.clone(), at: at?, config }),
         "edge" => Some(Anchor::Edge { body, maker, edge: item.name.clone(), at: at?, config }),
@@ -359,8 +369,8 @@ impl MeasuredCache {
 #[derive(PartialEq, Eq, Hash)]
 struct MeasuredKey {
     value: String,
-    /// Each item's kind, lasting name, point picked (its bits) and body's geometry key.
-    items: Vec<(String, String, Option<[u64; 3]>, u64)>,
+    /// Each item's kind, the index of its face or edge now, and its body's geometry key.
+    items: Vec<(String, Option<u64>, u64)>,
 }
 
 /// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
@@ -371,7 +381,7 @@ fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Optio
     }
     let of = |(item, found): (&MeasuredItem, &Stand)| {
         let geometry = scene.world.body(&found.row.body)?.geometry_key()?;
-        Some((item.kind.clone(), item.name.clone(), item.at.map(|p| p.map(f64::to_bits)), geometry))
+        Some((item.kind.clone(), found.pick.as_ref().ok()?.get("index").and_then(Value::as_u64), geometry))
     };
     Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
 }
@@ -504,7 +514,8 @@ fn capture_one(s: &Session, scene: &Scene, pick: &MeasurementPick, cmd: &str) ->
     let back = solidcraft_kernel::affine::inverse(&placed.frame).map_err(|e| bad(cmd, e.to_string()))?;
     item.kind = what.into();
     item.name = name.clone();
-    item.at = Some(markups::point(solidcraft_doc::apply_point(&back, on)));
+    let at = scene.timeline.made_at(&own.name, own.feature, solidcraft_doc::apply_point(&back, on));
+    item.at = Some(markups::point(at.ok_or_else(|| bad(cmd, format!("the point on `{}` can't be kept", pick.body)))?));
     Ok(item)
 }
 
