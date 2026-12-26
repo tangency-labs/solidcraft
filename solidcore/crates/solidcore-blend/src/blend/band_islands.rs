@@ -325,9 +325,14 @@ pub struct RunOn {
     /// The same three on the hole's side of the wall: open wherever the hole comes out of the blend
     /// along its own axis. `None` on a wall that faces away from the rim's middle: a boss's side.
     pub inside: Option<[Point3; 3]>,
-    /// Beside those, just behind that face: material there means that the hole ends on the face,
-    /// void that it runs on through it.
+    /// The same three on the wall's own line, the last just short of that face: a blend that holds
+    /// them on every line holds the hole's whole run.
+    pub rim: Option<[Point3; 3]>,
+    /// Beside [`Self::inside`], just behind that face: material there means that the hole ends on the
+    /// face, void that it runs on through it.
     pub past: Option<Point3>,
+    /// The direction of the line, out of the hole.
+    pub out: Vec3,
     /// Whether that face leans to the cut. The hole can then come out of the blend on one side of it
     /// or meet the face first, all round.
     pub leans: bool,
@@ -496,6 +501,7 @@ fn below(
                 0.0
             };
             let run = far - nearer;
+            let (rim, rim_run) = (p + within * 0.5, far - nearer * 0.5);
             if faces_in && run <= 8.0 * zone {
                 continue;
             }
@@ -512,7 +518,13 @@ fn below(
                         [up[0] + within, up[1] + within, foot + within]
                     }
                 }),
+                rim: faces_in.then(|| {
+                    let near = (rim_run * FOOT_STEP).max(4.0 * zone);
+                    [rim_run * PROBE_STEP, rim_run * 0.5, rim_run - near]
+                        .map(|along| rim + out * along)
+                }),
                 past: faces_in.then(|| on(run + short)),
+                out,
                 leans,
             });
         }
@@ -610,8 +622,9 @@ fn drilled_along(
 /// their normals.
 const ALONG_WALL: f64 = 1e-6;
 
-/// The least part of a cut's direction along the normal of a face for the cut to run to it.
-const RUNS_TO: f64 = 0.1;
+/// The least part of a cut's direction along the normal of a face for the cut to run to it: a wall
+/// that leans by a degree closes the column of a hole at its foot within a chamfer.
+const RUNS_TO: f64 = 1e-3;
 
 /// The least part of a cut's direction along the normal of a face that is square to the cut.
 const SQUARE_TO: f64 = 1.0 - 1e-9;

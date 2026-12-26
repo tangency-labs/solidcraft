@@ -14,7 +14,7 @@ use solidcore::blend::band_islands::{islands_in_band, BandIsland, BandSize};
 use solidcore::blend::fillet_executive::session::{
     noting_narrow_rims, with_features_kept_in_fills,
 };
-use solidcore::math::Point3;
+use solidcore::math::{Point3, Vec3};
 use solidcore::query::brep::{face_hits, Ray};
 use solidcore::topology::{edge, FaceId};
 
@@ -257,18 +257,14 @@ fn sides(body: &Body, points: &[[f64; 3]]) -> Result<Vec<Option<PointClass>>> {
         .collect()
 }
 
-/// Whether the line on from `last` through `past`, both in void, first meets a face of one of
-/// `islands` on `body`: the hole it comes into there has no way out but the one it comes in by.
+/// Whether the line on from `past`, in void, along `out` first meets a face of one of `islands` on
+/// `body`: the hole it comes into there has no way out but the one it comes in by.
 /// `false` where that cannot be read.
 ///
 /// # Errors
 /// A cancellation, and running out of fuel.
-fn ends_in(
-    body: &Body,
-    islands: &[BTreeSet<FaceId>],
-    (last, past): (Point3, Point3),
-) -> Result<bool> {
-    let Ok(ray) = Ray::new(past, past - last) else {
+fn ends_in(body: &Body, islands: &[BTreeSet<FaceId>], (past, out): (Point3, Vec3)) -> Result<bool> {
+    let Ok(ray) = Ray::new(past, out) else {
         return Ok(false);
     };
     match with_body("blend_band_features", body, |k, b| face_hits(k, b, ray)) {
@@ -296,6 +292,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
                     .into_iter()
                     .chain(&run.up)
                     .chain(run.inside.iter().flatten())
+                    .chain(run.rim.iter().flatten())
                     .chain(&run.past)
             });
             std::iter::once(&i.probe)
@@ -333,8 +330,9 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
         // whether the hole can come out of the blend beside the place where its run ends
         let mut slips = island.below.iter().any(|run| run.leans);
         let mut standing = !island.below.is_empty();
-        let mut ends = true;
-        let (mut feet, mut above, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ends, mut told) = (true, false);
+        let (mut feet, mut above, mut runs, mut rim) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for run in island.below {
             match read.next().flatten() {
                 Some(PointClass::Inside) => {}
@@ -345,30 +343,34 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
                 _ => standing = false,
             }
             let inside = run.inside.as_ref().map_or(&[][..], |points| &points[..]);
-            // where the run's last point before that face is
-            let mut end = None;
-            for (points, clear) in [(&run.up[..], &mut above), (inside, &mut runs)] {
+            let along = run.rim.as_ref().map_or(&[][..], |points| &points[..]);
+            for (points, clear) in [
+                (&run.up[..], &mut above),
+                (inside, &mut runs),
+                (along, &mut rim),
+            ] {
                 for &p in points {
-                    end = read.next().flatten();
-                    if end == Some(PointClass::Outside) {
+                    if read.next().flatten() == Some(PointClass::Outside) {
                         clear.push(p);
                     }
                 }
             }
-            if let (Some(past), Some([.., last])) = (run.past, run.inside) {
+            if let Some(past) = run.past {
                 match read.next().flatten() {
-                    Some(PointClass::Inside) => {}
-                    // (up along another wall, from the hole's corner: the runs beside it tell)
-                    Some(PointClass::OnBoundary) if end == Some(PointClass::OnBoundary) => {}
+                    Some(PointClass::Inside) => told = true,
+                    // (along a wall of the cut behind that face, from a corner of the hole: the runs
+                    // beside this one tell)
+                    Some(PointClass::OnBoundary) => slips = true,
                     // (the cut goes on behind that face, and ends there: one hole met by another)
                     Some(PointClass::Outside) if ends => {
-                        ends = ends_in(body, &faces, (last, past))?;
-                        slips = true;
+                        ends = ends_in(body, &faces, (past, run.out))?;
+                        (slips, told) = (true, true);
                     }
                     _ => ends = false,
                 }
             }
         }
+        ends &= told;
         rims.push(
             island
                 .mouth
@@ -384,7 +386,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
             if !standing {
                 // such a hole is closed where the blend holds all of its run, and comes out through the
                 // blend where it does not
-                top.extend(if slips { &runs } else { &feet });
+                top.extend(if slips { &rim } else { &feet });
             }
         }
         tops.push(if fills { top } else { Vec::new() });
