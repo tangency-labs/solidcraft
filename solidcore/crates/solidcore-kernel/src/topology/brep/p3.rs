@@ -748,6 +748,38 @@ pub fn copy_brep(
     add_analytics: bool,
 ) -> Result<Brep> {
     let _ = copy_attributes;
+    copy_brep_listed(
+        k,
+        env,
+        src,
+        source_key,
+        copy_map,
+        reverse_map,
+        add_analytics,
+        None,
+    )
+}
+
+/// The objects of a B-rep that hold attribute lists.
+type ListedObjects = std::collections::BTreeSet<EntityRef>;
+
+/// [`copy_brep`]. Not upstream: with `listed`, the objects of `src` that hold attribute
+/// lists in `env`, only those are notified of their copies, and `env` is given no record of
+/// the others. The copy is the same: its geometry and topology read no record, and a copy
+/// passes on only what a record or a list holds. For an `env` that is dropped after the copy,
+/// whose records are all default ones and which has no context to call back
+/// ([`brep_copy_into`]); its naming gives distinct objects distinct keys.
+#[allow(clippy::too_many_arguments)]
+fn copy_brep_listed(
+    k: &mut Kernel,
+    env: &mut NotifyEnv<'_>,
+    src: &Brep,
+    source_key: &dyn Fn(EntityRef) -> ObjectRef,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
+    reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
+    add_analytics: bool,
+    listed: Option<&ListedObjects>,
+) -> Result<Brep> {
     // (not upstream) a source whose read raised tolerances to cover its kept trims passes
     // that record to the copy: the copy's entities come from the source-to-copy map, a
     // local one when the caller gives none
@@ -777,7 +809,7 @@ pub fn copy_brep(
     *b.large_small_size_ratio = *src.large_small_size_ratio;
     *b.tolerance = *src.tolerance;
 
-    with_caller_identities(k, &mut b, env, Some((src, source_key)), |k, b, env| {
+    let copy = |k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>| {
         // A failed merge has only part of the source's topology: never return it as a copy.
         merge_brep_in(
             k,
@@ -792,6 +824,7 @@ pub fn copy_brep(
             reverse_map.as_deref_mut(),
             add_analytics,
             None,
+            listed,
         )?;
 
         // inform the public about the construction and the copy
@@ -805,7 +838,17 @@ pub fn copy_brep(
                 None,
             ],
         ))
-    })?;
+    };
+    if listed.is_some() {
+        // (the copy's own tag is there from its first edit on, as `with_caller_identities` has it)
+        b.progress_tag();
+        for x in [&b, src] {
+            env.records.or_default(p2::brep_ref(x).key);
+        }
+        copy(k, &mut b, env)?;
+    } else {
+        with_caller_identities(k, &mut b, env, Some((src, source_key)), copy)?;
+    }
     if carry {
         if let Some(map) = reverse_map.as_deref() {
             copy_trim_cover_raises(src, &mut b, map)?;
@@ -1966,19 +2009,58 @@ pub fn brep_copy_with_source_map(
     Ok((copy, map))
 }
 
+/// What [`brep_copy_into`] adds to a source object's key: past every key of
+/// [`notify_ref`](crate::topology::loopuse::notify_ref) (kinds 0 to 10 above 32 bits of index),
+/// below the kernel's reserved range, as [`private_source_shift`] picks it.
+const PRIVATE_SOURCE: u64 = 1 << 44;
+
 fn brep_copy_into(
     k: &mut Kernel,
     brep: &Brep,
     copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
 ) -> Result<Brep> {
-    use crate::topology::loopuse::notify_ref;
+    use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
     let mut state = p2::ArenaNotifyState::default();
     let mut env = state.env(None);
-    // both B-reps under their own naming: `api_brep_copy` names the source in a
-    // private domain for the copy, so the source's attribute lists stay its own
-    let mut copy =
-        api_brep_copy_mapped(k, &mut env, Some(brep), &notify_ref, copy_map, reverse_map)?;
+    // both B-reps under their own naming: the source is named in a private domain for the
+    // copy, as `api_brep_copy_mapped` does, so its attribute lists stay its own
+    let source = |e: EntityRef| {
+        let r = notify_ref(e);
+        ObjectRef {
+            type_code: r.type_code,
+            key: ObjectKey(r.key.0 + PRIVATE_SOURCE),
+        }
+    };
+    let listed: ListedObjects = brep
+        .attribute_store()
+        .attributed_objects()
+        .into_iter()
+        .filter_map(entity_of_notify_key)
+        .collect();
+    p2::seed_brep_attributes(env.attributes, brep.attribute_store().clone(), &source)?;
+    let mut copy = copy_brep_listed(
+        k,
+        &mut env,
+        brep,
+        &source,
+        copy_map,
+        reverse_map,
+        false,
+        Some(&listed),
+    )?;
+    // the lists lent to the copy are taken back
+    for &e in &listed {
+        let key = source(e).key;
+        for h in state.attributes.attributes(key) {
+            state.attributes.remove_attribute(key, h, false)?;
+        }
+    }
+    // (a list of the B-rep itself is not carried: it is none of the live objects)
+    p2::restore_decoded_attributes(&mut copy, state.attributes, &|key| {
+        entity_of_notify_key(key).filter(|e| !matches!(e, EntityRef::Brep(_)))
+    })?;
+    copy.refresh_cached_topology();
     // (not upstream) `copy_brep` records every geometry owner under `env.key_of`,
     // which is the Notify scheme's own identity: the copy is named as a fresh body
     copy.set_naming(crate::topology::NamingScheme::Notify);
@@ -2327,6 +2409,7 @@ fn merge_brep_lending(
             reverse_map,
             add_analytics,
             outside,
+            None,
         );
     }
     let shifted = |e: EntityRef| {
@@ -2382,6 +2465,7 @@ fn merge_brep_lending(
         reverse_map,
         add_analytics,
         outside,
+        None,
     );
     for (key, handles) in lent {
         for h in handles {
@@ -2427,6 +2511,7 @@ fn merge_brep_in(
     mut reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
     add_analytics: bool,
     outside: Option<RegionId>,
+    listed: Option<&ListedObjects>,
 ) -> Result<()> {
     let source_key = source.key_of;
     let mut map = p1::ObjectMap::new();
@@ -3088,6 +3173,10 @@ fn merge_brep_in(
     // Third pass of copying: Notify on all new topology.
     // (SM_NO_GET_BREP(..) is ((SmObject*)(0)) in the pinned SmTypes.h)
     let mut copy_notify = |env: &mut NotifyEnv<'_>, from: EntityRef, to: Option<EntityRef>| {
+        // (not upstream) for a copy that keeps no records, only an attribute list is passed on
+        if listed.is_some_and(|x| !x.contains(&from)) {
+            return Ok(());
+        }
         let to = to.map(|t| (env.key_of)(t));
         notify_copy_with_context(
             env,
@@ -8179,6 +8268,66 @@ mod tests {
                     (6, 12, 8)
                 );
             }
+        }
+    }
+
+    /// [`brep_copy`] keeps no records of the objects it copies: the copy is the one
+    /// [`api_brep_copy`] makes with every object's record, down to the last field, whether or
+    /// not some of its objects hold attributes.
+    #[test]
+    fn a_copy_without_records_is_the_copy_made_with_them() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::geom::attribute::{ids, Attribute, Behavior};
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::topology::loopuse::notify_ref;
+
+        /// The holed plate, with the attributes, and its copy, with every record or without.
+        fn copied(attributed: bool, with_records: bool) -> (String, usize) {
+            let mut k = Kernel::default();
+            let plate = create_box(&mut k, Point3::ZERO, 40.0, 20.0, 5.0).unwrap();
+            let pin = create_cylinder(&mut k, Point3::new(10.0, 10.0, -1.0), 3.0, 7.0).unwrap();
+            let mut b = boolean_difference(&mut k, plate, pin).unwrap();
+            if attributed {
+                let objects = [
+                    EntityRef::Face(b.face_list()[2]),
+                    EntityRef::Edge(b.edge_list()[3]),
+                    EntityRef::Vertex(b.vertex_list()[1]),
+                    EntityRef::Loop(b.face(b.face_list()[0]).unwrap().loops[0]),
+                ];
+                for (i, e) in (0_i64..).zip(objects) {
+                    for (id, behavior) in [
+                        (ids::USER_1, Behavior::Copy),
+                        (ids::USER_2, Behavior::Reference),
+                        (ids::USER_3, Behavior::Temp),
+                    ] {
+                        b.add_attribute(e, Attribute::long(id, 10 + i, behavior))
+                            .unwrap();
+                    }
+                }
+            }
+            let before = format!("{b:?}");
+            let copy = if with_records {
+                let mut state = p2::ArenaNotifyState::default();
+                let mut env = state.env(None);
+                let mut copy = api_brep_copy(&mut k, &mut env, Some(&b), &notify_ref).unwrap();
+                copy.set_naming(crate::topology::NamingScheme::Notify);
+                copy
+            } else {
+                brep_copy(&mut k, &b).unwrap()
+            };
+            assert_eq!(format!("{b:?}"), before, "the source changed");
+            let lists = copy.attribute_store().attributed_objects().len();
+            (format!("{copy:?}"), lists)
+        }
+
+        for (attributed, lists) in [(false, 0), (true, 4)] {
+            let (with, listed) = copied(attributed, true);
+            let (without, kept) = copied(attributed, false);
+            assert_eq!((listed, kept), (lists, lists));
+            assert!(
+                with == without,
+                "attributed {attributed}: the copies differ"
+            );
         }
     }
 
