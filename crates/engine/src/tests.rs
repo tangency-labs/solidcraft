@@ -2724,6 +2724,7 @@ mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod near_crossings_saved;
+mod needle_top_taper_saved;
 mod notch_rounds_ball_saved;
 mod nudge_slivers;
 mod offset_after_curvature_corner_saved;

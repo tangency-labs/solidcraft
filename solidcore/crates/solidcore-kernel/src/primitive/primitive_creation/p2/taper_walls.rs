@@ -1052,6 +1052,21 @@ fn straight_bspline(input: &Curve, tol: f64) -> bool {
     })
 }
 
+/// Runs a line wall's far edge `top` over `[0, 1]` where its own parameters, kept from the
+/// whole line, start too far along it (#32256). A parameter `t` rounds by up to
+/// `f64::EPSILON |t|`, so by that over the edge's length of the edge. A trim is a line from
+/// its parameter 0, and that of a cap no wider than the edge then misses its own ends by more
+/// than the `EFF_ZERO` that [`Line::assert_valid`](crate::curve::line::Line::assert_valid)
+/// allows. The edge's points stay, and so does any edge that rounds less.
+fn from_its_start(top: &mut BSplineCurve) -> Result<()> {
+    let own = top.natural_interval();
+    let furthest = max2(own.min().abs(), own.max().abs());
+    if f64::EPSILON * furthest > EFF_ZERO * own.length() {
+        top.edit_parameterization(&Extent1d::from_min_max(0.0, 1.0))?;
+    }
+    Ok(())
+}
+
 /// The line or circle among `inputs` that the profile's segment `c` is (its copy,
 /// split at tangent breaks, is a plain B-spline; a line or a circle has none, so it is
 /// the one with the same ends and middle), or `None` (`sm_DraftInput`). A straight
@@ -1145,6 +1160,9 @@ pub(super) struct WallsInput<'a> {
     pub side: OffsetDirection,
     /// The B-rep's tolerance.
     pub tol: f64,
+    /// The walls' edges are matched within the tolerance itself
+    /// ([`super::taper::EdgeMatching::Exact`]).
+    pub exact: bool,
 }
 
 /// One profile segment `pc`, run along `sense`, as its wall reads it: an arc of a circle
@@ -3430,12 +3448,16 @@ fn walls_closing_at_apexes(
                 let tx1 = param(w, end.x - h, 1.0, seam_near(w, end, n, h, near1))?;
                 let mut top = high.copy();
                 top.trim(k, &mut Extent1d::from_min_max(tx0, tx1), TrimMode::Notify)?;
+                let on_wall = top.natural_interval();
+                if input.exact && !w.arc {
+                    from_its_start(&mut top)?;
+                }
                 let top_now = top.natural_interval();
                 let pc_top = iso_pcurve(
                     u1,
-                    v0 + (top_now.min() - w.lo) * v_scale,
+                    v0 + (on_wall.min() - w.lo) * v_scale,
                     u1,
-                    v0 + (top_now.max() - w.lo) * v_scale,
+                    v0 + (on_wall.max() - w.lo) * v_scale,
                     top_now.min(),
                     top_now.max(),
                 )?;
@@ -3571,7 +3593,14 @@ fn walls_closing_at_apexes(
         };
         // the loop runs clockwise in (u, v): opposite to the surface's normal
         let (curves, surface, domain) = face;
-        a.face_with_curves(target, curves, surface, domain, OrientType::Opposite)?;
+        a.face_with_curves(
+            target,
+            curves,
+            surface,
+            domain,
+            OrientType::Opposite,
+            input.exact,
+        )?;
     }
     Ok(Ok(far_curves))
 }

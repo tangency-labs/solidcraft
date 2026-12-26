@@ -118,6 +118,25 @@ pub trait PrimitiveAccess: SweepAccess {
         })?;
         Ok(())
     }
+    /// [`Self::planar_face`] of curves that run end to end by construction (not
+    /// upstream, #32256): an edge longer than the tolerance keeps its two vertices.
+    fn exact_planar_face(
+        &mut self,
+        region: RegionRef,
+        curves: Vec<Curve>,
+        tolerance: f64,
+    ) -> Result<Option<FaceId>> {
+        with_face_env(self, region.0, |k, b, fenv| {
+            crate::topology::brep::p8::create_planar_face_with_exact_3d_curves(
+                k,
+                b,
+                Some(region.1),
+                &curves,
+                tolerance,
+                fenv,
+            )
+        })
+    }
     /// Create a wire, consuming its curve on success.
     fn wire(&mut self, brep: BrepId, curve: &mut Option<Curve>) -> Result<EdgeId> {
         let input = curve

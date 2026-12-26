@@ -8748,6 +8748,53 @@ fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
     }
 }
 
+/// #32256: drafts whose far cap is about as narrow as the tolerance. The square's, 0.00002
+/// across, is kept only with the walls' edges matched within the tolerance itself; the general
+/// outline's, narrower still, closes only as any faces' edges are matched. Each is a valid solid
+/// of its closed form's volume, built uncertified, as the application builds by default.
+#[test]
+fn a_draft_to_a_cap_about_as_narrow_as_the_tolerance_is_a_solid() {
+    let side = 30.00002;
+    let general = polygon(&[
+        [18.5606, 0.0, 0.0],
+        [7.59116, 14.18025, 0.0],
+        [-20.75719, 7.47851, 0.0],
+        [-21.41966, -11.10091, 0.0],
+        [7.16943, -17.39444, 0.0],
+    ]);
+    let parts = [
+        (
+            square(0.0, 0.0, side, 0.0),
+            20.0,
+            det::atan(0.75),
+            6_000.012_000_008,
+        ),
+        (
+            general,
+            6.56,
+            64.769_337_945_107_8_f64.to_radians(),
+            2_103.334_469_870,
+        ),
+    ];
+    for (profile, height, draft, want) in parts {
+        for corner in [DraftCorner::Curvature, DraftCorner::Tangent] {
+            let what = format!("{} sides, {corner:?}", profile.len());
+            let (body, report) = solidcore_ops::session::certifying(false, || {
+                let body = extrude(&profile, Z, height, draft, corner, true)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let report = body.check(CheckLevel::All).unwrap();
+                (body, report)
+            });
+            assert!(report.is_valid(), "{what}: {report:?}");
+            let got = body.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{what}: {got} against {want}"
+            );
+        }
+    }
+}
+
 /// #38068: a box lofted between two 8 by 8 squares 5 apart, one side of each a cubic along its
 /// straight line that runs evenly to 3/4 of its parameter and then up to `0.2 * 4 / 9` ahead
 /// (control points at 8 times the means of three neighbouring knots, the fifth moved on by 0.2,

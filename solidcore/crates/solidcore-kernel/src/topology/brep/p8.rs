@@ -632,6 +632,39 @@ pub fn create_planar_face_with_3d_curves(
     tol_3d: f64,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Option<FaceId>> {
+    planar_face_with_3d_curves(k, b, region, curves, tol_3d, false, fenv)
+}
+
+/// [`create_planar_face_with_3d_curves`] of curves that run end to end by construction, made
+/// through [`p7::make_face_with_curves_strict`]: an edge longer than the tolerance keeps its
+/// two vertices, where matching them within twice the tolerance made one of them (#32256, the
+/// far cap of a drafted extrusion 0.00002 wide). Not upstream.
+///
+/// # Errors
+///
+/// Those of [`create_planar_face_with_3d_curves`].
+pub(crate) fn create_planar_face_with_exact_3d_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    curves: &[Curve],
+    tol_3d: f64,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<Option<FaceId>> {
+    planar_face_with_3d_curves(k, b, region, curves, tol_3d, true, fenv)
+}
+
+/// [`create_planar_face_with_3d_curves`], or with `exact`
+/// [`create_planar_face_with_exact_3d_curves`].
+fn planar_face_with_3d_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    curves: &[Curve],
+    tol_3d: f64,
+    exact: bool,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<Option<FaceId>> {
     // Check for region default.
     let region = region.or_else(|| b.infinite_region());
 
@@ -668,7 +701,12 @@ pub fn create_planar_face_with_3d_curves(
             loop_points: Vec::new(),
         };
         // (one surface for every face upstream: each face gets a copy)
-        let made = p7::make_face_with_curves(
+        let make = if exact {
+            p7::make_face_with_curves_strict
+        } else {
+            p7::make_face_with_curves
+        };
+        let made = make(
             k,
             b,
             region,

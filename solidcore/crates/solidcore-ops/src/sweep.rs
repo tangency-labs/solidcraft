@@ -49,6 +49,7 @@ use solidcore::primitive::primitive_creation::SweepOptions;
 use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
+pub use solidcore::sweep::api_brep::EdgeMatching;
 use solidcore::sweep::api_brep::{
     create_curve_sweep_with_placements, create_rotational_sweep, CheckedLinearSweepProfile,
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
@@ -993,6 +994,35 @@ pub fn extrude(
     {
         return Err(Error::Argument);
     }
+    let build =
+        |matching| extrude_matching(profile, direction, distance, draft, corner, cap, matching);
+    if draft == 0.0 || !cap || corner == DraftCorner::Round {
+        return build(EdgeMatching::Wide);
+    }
+    narrowest_cap_kept(build, |made| match made {
+        Ok(body) => body
+            .check(crate::CheckLevel::All)
+            .is_ok_and(|c| c.is_valid()),
+        Err(e) => matches!(
+            e,
+            Error::Argument
+                | Error::DraftCornerRefused { .. }
+                | Error::Cancelled
+                | Error::Unported(_)
+        ),
+    })
+}
+
+/// [`extrude`] with a draft's walls matched one way ([`EdgeMatching`]).
+fn extrude_matching(
+    profile: &[Curve],
+    direction: [f64; 3],
+    distance: f64,
+    draft: f64,
+    corner: DraftCorner,
+    cap: bool,
+    matching: EdgeMatching,
+) -> Result<Body> {
     making("extrude", |k| {
         let made = parsed!(parse(k, profile));
         let drafted = (draft != 0.0).then(|| Draft {
@@ -1004,7 +1034,7 @@ pub fn extrude(
             },
         });
         let expect = if cap { Expect::SOLID } else { Expect::FACES };
-        match kextrude::extrude(
+        match kextrude::extrude_matching(
             k,
             &made.curves,
             v3(direction),
@@ -1012,6 +1042,7 @@ pub fn extrude(
             drafted,
             cap,
             &DRAFT,
+            matching,
         ) {
             Ok(TaperExtrude::Solid(r)) => finish_closed(k, r, expect),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
@@ -1021,6 +1052,41 @@ pub fn extrude(
             Err(e) => Ok(Err(status(e))),
         }
     })
+}
+
+/// A drafted solid whose far cap may be about as narrow as the tolerance (#32256), made by
+/// `build` with its walls' edges matched one way or the other. Matched as any faces' are
+/// ([`EdgeMatching::Wide`]), the sides of such a cap are taken for one another: mostly the cap
+/// then closes to an edge or a point within the tolerance, and that solid is the result. Where
+/// it does not stand, it is built once more with the edges matched within the tolerance itself
+/// ([`EdgeMatching::Exact`]), which keeps the cap. Where that does not stand either, or its cap
+/// is a point to everything that reads the solid later ([`has_point_face`]), the first outcome is
+/// the result.
+///
+/// `stands` says whether an outcome is final: a solid valid in the form the caller keeps, or an
+/// error the other matching cannot mend (a refused corner, a cancellation).
+pub fn narrowest_cap_kept<E>(
+    build: impl Fn(EdgeMatching) -> std::result::Result<Body, E>,
+    stands: impl Fn(&std::result::Result<Body, E>) -> bool,
+) -> std::result::Result<Body, E> {
+    let wide = build(EdgeMatching::Wide);
+    if stands(&wide) {
+        return wide;
+    }
+    let exact = build(EdgeMatching::Exact);
+    let whole = exact
+        .as_ref()
+        .is_ok_and(|body| has_point_face(body).is_ok_and(|found| !found));
+    if whole && stands(&exact) {
+        exact
+    } else {
+        wide
+    }
+}
+
+/// [`kextrude::has_point_face`] of `body`.
+fn has_point_face(body: &Body) -> Result<bool> {
+    read_body("point faces", body, kextrude::has_point_face)
 }
 
 /// A refused draft corner: [`Error::DraftCornerRefused`], always, with the corner's point when

@@ -87,7 +87,7 @@ pub(super) fn pick_miss(m: solidcore_ops::pick::Miss) -> Error {
 /// body it keeps. That check then finds every face, edge and vertex this one passed in the
 /// kernel's check memo, instead of checking the result twice. `None` where a step fails: the
 /// level-2 check of the result decides then.
-fn judged_as_kept(result: Body) -> Option<bool> {
+pub(super) fn judged_as_kept(result: Body) -> Option<bool> {
     let made = crate::Brep::made_core(result);
     let (record, order) = made.to_native_ordered().ok()?;
     let uncertified = made.unchecked_faces(&order).ok()?;

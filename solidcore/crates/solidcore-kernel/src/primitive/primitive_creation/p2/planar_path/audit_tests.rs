@@ -244,6 +244,18 @@ impl PrimitiveCreationAccess for FaultAccess<'_> {
         self.check("stitch_faces")?;
         self.inner.stitch_faces(b, tol)
     }
+    fn copy_exact_faces_into(&mut self, b: BrepId, f: &[FaceId], to: BrepId) -> Result<()> {
+        self.inner.copy_exact_faces_into(b, f, to)
+    }
+    // (the exact walls' stitches fail where the stitches they stand in for do)
+    fn stitch_exact_faces(&mut self, b: BrepId, tol: f64) -> Result<()> {
+        self.check("stitch_faces")?;
+        self.inner.stitch_exact_faces(b, tol)
+    }
+    fn stitch_and_orient_exact(&mut self, b: BrepId) -> Result<()> {
+        self.check("stitch_and_orient")?;
+        self.inner.stitch_and_orient_exact(b)
+    }
     fn remove_topological_edges_and_vertices(&mut self, b: BrepId) -> Result<()> {
         self.check("remove_topology")?;
         self.inner.remove_topological_edges_and_vertices(b)
