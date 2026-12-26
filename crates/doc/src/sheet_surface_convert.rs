@@ -188,6 +188,12 @@ pub struct SurfaceConversion {
     /// Where Recognize cut flanges back, each as `at` shows it: the corners whose flanges stand
     /// closer than the rule's gap lets them.
     pub cut_corners: Vec<String>,
+    /// The bend ends Recognize keeps where the body has them, set back from the corner they would
+    /// close (see [`set_back_ends`]): the joint and the end, as [`SurfaceSheet::kept_ends`] has them.
+    pub kept_ends: Vec<(usize, bool)>,
+    /// Whether walls round an opening were cut on its corners' diagonals, as a note says with the
+    /// volume they gave up.
+    pub diagonals: bool,
     /// The flat's pieces, cut once for both the flat and the folded solid.
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
@@ -2941,6 +2947,21 @@ fn read_surfaces(
     // runs, and across from that panel's tangent line by the angle turned at the rule's neutral
     // radius. Each piece left is kept with the ends of the strip it reaches.
     let mut uncovered: Vec<(usize, Region2, bool, bool)> = Vec::new();
+    // Recognizing, each modelled bend as the body has it (see `set_back_ends`).
+    let mut own_bends: Vec<OwnBend> = Vec::new();
+    for &(mi, j) in bend_of.iter().filter(|_| recognizing) {
+        let (Some(m), Some(Joint { a, b, kind: JointKind::Bend(bend), .. })) = (modelled.get(mi), joints.get(j)) else { continue };
+        let Some(place) = places.get(a.panel) else { continue };
+        let (o, d) = (place.point(a.origin.extend(0.0)), place.vector(a.dir.extend(0.0)));
+        let run = |panel: usize| {
+            let on = m.sides.iter().find(|(g, ..)| order.get(panel) == Some(g)).map(|(_, es, _)| es);
+            let along = on.into_iter().flatten().filter_map(|e| q.edge_points(*e, sag)).flatten().map(|(_, p)| (p - o).dot(d));
+            along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
+        };
+        let setback = Bend { radius: m.inside, ..bend.clone() }.setback(modelled_t);
+        let reach = (bend.radius + t) * (bend.angle / 2.0).det_tan();
+        own_bends.push(OwnBend { joint: j, a: *a, b: *b, runs: [run(a.panel), run(b.panel)], setback, reach });
+    }
     for &(mi, j) in &bend_of {
         let (Some(m), Some(Joint { a: an, kind: JointKind::Bend(bend), .. })) = (modelled.get(mi), joints.get(j)) else { continue };
         let (Some(place), Some(&face_a)) = (places.get(an.panel), order.get(an.panel)) else { continue };
@@ -3001,6 +3022,7 @@ fn read_surfaces(
         rip_origins = rip_origins.into_iter().enumerate().filter(|(j, _)| kept(*j)).map(|(_, o)| o).collect();
         modelled_radii = modelled_radii.into_iter().filter(|(j, _)| kept(*j)).map(|(j, r)| (moved(j), r)).collect();
         uncovered = uncovered.into_iter().filter(|(j, ..)| kept(*j)).map(|(j, r, s0, s1)| (moved(j), r, s0, s1)).collect();
+        own_bends = own_bends.into_iter().filter(|b| kept(b.joint)).map(|b| OwnBend { joint: moved(b.joint), ..b }).collect();
     }
     // Each corner where two bends standing on one panel meet, closed as a flanged sheet's is (see
     // `close_corners_on`): both bends run to the corner, the panels beyond them meet on the line
@@ -3008,7 +3030,8 @@ fn read_surfaces(
     // then takes the rule's relief. Only a corner the body left open closes: panels that meet
     // already (a shell's walls), or are joined to others there (five faces round a corner), stay
     // as they are, and so does a corner whose panels' sides at it are no straight edges from
-    // their bends.
+    // their bends, and, recognizing, one where the body's bends are set back from where closing
+    // would end them (see `set_back_ends`).
     let framed: Vec<Option<Rigid3>> = places.iter().copied().map(Some).collect();
     let made = model.joints.len();
     let ends_of = |joint: &Joint| match &joint.kind {
@@ -3018,9 +3041,14 @@ fn read_surfaces(
     let before: Vec<Option<(Vec2, Vec2)>> = model.joints.iter().map(ends_of).collect();
     let body_joints = model.joints.clone();
     let (mut own_gap, mut cut_corners) = (None::<f64>, Vec::new());
+    // A body cut on its opening's diagonals is not the body any more, nothing to hold the ends kept
+    // against, and a saved recognition keeps its result.
+    let keeps = require_all && own.is_some() && opening_corners.is_empty();
+    let kept_ends = if keeps { set_back_ends(&own_bends, t, tol * 10.0) } else { Vec::new() };
+    let kept = |joint: usize, at_end: bool| kept_ends.contains(&(joint, at_end));
     for j in 0..made {
         if before.get(j).copied().flatten().is_some() {
-            let closed = close_body_corners(&mut model, &panel_origins, &framed, rule.gap, j, &body_joints, tol)?;
+            let closed = close_body_corners(&mut model, &panel_origins, &framed, rule.gap, j, &body_joints, &kept, tol)?;
             panel_origins = closed.origins;
             own_gap = match (own_gap, closed.limit) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -3209,6 +3237,8 @@ fn read_surfaces(
         rule_radius: rule.bend_radius,
         own_gap,
         cut_corners,
+        kept_ends,
+        diagonals: !opening_corners.is_empty(),
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,
         rip_origins,
@@ -3289,6 +3319,69 @@ fn ring_tol(dev: &Development) -> f64 {
     (size * 1e-6).max(1e-6)
 }
 
+/// A bend modelled with its radius, as the body has it (see [`set_back_ends`]): its joint and that
+/// joint's anchors, how far its tangent line lies from each, how far along them its cylinder's edge
+/// on the `a` panel and on the `b` panel runs, and how far the rule's bend reaches from its sharp.
+struct OwnBend {
+    joint: usize,
+    a: Anchor,
+    b: Anchor,
+    runs: [(f64, f64); 2],
+    setback: f64,
+    reach: f64,
+}
+
+/// The ends of the body's bends that stand back from every corner they could close: the bend's
+/// joint, and whether the end is at its anchors' length. Two bends standing on one panel and
+/// closed at a corner of it end where their tangent lines on the panel cross, whatever relief is
+/// cut there and however far apart their flanges stand (see [`settle`]). A bend whose cylinder ends
+/// elsewhere, with its edge on that panel and with the longer of its two edges, was made to end
+/// there: a flange set back from the edge's end, or cut short. Closed, the bend would run on to the
+/// corner or stop short of its own end, a sheet of another volume than the body's, so such an end
+/// is kept as [`SurfaceSheet::kept_ends`] keeps a flange's set-back. Corners are looked for as far
+/// off as [`close_corners_on`](crate::sheet_surface_features::close_corners_on) closes them, on a
+/// sheet `t` thick; `near` is how near two points are one.
+fn set_back_ends(bends: &[OwnBend], t: f64, near: f64) -> Vec<(usize, bool)> {
+    // Each bend's end that has a corner to close: whether it ends where one of them would end it.
+    let mut ends: BTreeMap<(usize, bool), bool> = BTreeMap::new();
+    let sides = |b: &OwnBend| [(b.a, 1.0, b.runs[0], b.b.panel), (b.b, -1.0, b.runs[1], b.a.panel)];
+    for x in bends {
+        for y in bends.iter().filter(|y| y.joint != x.joint) {
+            for (on_x, side_x, run_x, wall_x) in sides(x) {
+                for (on_y, side_y, _, wall_y) in sides(y) {
+                    if on_x.panel != on_y.panel || wall_x == wall_y {
+                        continue;
+                    }
+                    let Some(corner) = crossing((on_x.origin, on_x.dir), (on_y.origin, on_y.dir)) else { continue };
+                    let line = |an: &Anchor, side: f64, setback: f64| (an.origin + an.dir.perp() * (side * setback), an.dir);
+                    let Some(met) = crossing(line(&on_x, side_x, x.setback), line(&on_y, side_y, y.setback)) else { continue };
+                    // The end of each bend nearer the corner, and how far from it.
+                    let end = |an: &Anchor, runs: &[(f64, f64); 2]| {
+                        let at = (corner - an.origin).dot(an.dir);
+                        let (lo, hi) = (runs[0].0.min(runs[1].0), runs[0].1.max(runs[1].1));
+                        if at < (lo + hi) / 2.0 { (false, lo, (at - lo).abs()) } else { (true, hi, (at - hi).abs()) }
+                    };
+                    let ((x_end, longest, off_x), (y_end, _, off_y)) = (end(&on_x, &x.runs), end(&on_y, &y.runs));
+                    let reach = x.reach + y.reach + t;
+                    if !(off_x <= reach && off_y <= reach) {
+                        continue;
+                    }
+                    // A corner the panel fills: each bend runs off into the panel's side of the other.
+                    let into = |an: &Anchor, at_end: bool| if at_end { -an.dir } else { an.dir };
+                    if !(into(&on_y, y_end).dot(on_x.dir.perp() * side_x) > 1e-9 && into(&on_x, x_end).dot(on_y.dir.perp() * side_y) > 1e-9) {
+                        continue;
+                    }
+                    let along = (met - on_x.origin).dot(on_x.dir);
+                    let beside = if x_end { run_x.1 } else { run_x.0 };
+                    let there = (along - beside).abs() <= near || (along - longest).abs() <= near;
+                    *ends.entry((x.joint, x_end)).or_insert(false) |= there;
+                }
+            }
+        }
+    }
+    ends.into_iter().filter(|(_, there)| !there).map(|(end, _)| end).collect()
+}
+
 /// What closing the corners of one bend left (see [`close_body_corners`]).
 struct ClosedCorners {
     origins: Vec<RegionOrigins>,
@@ -3304,10 +3397,11 @@ struct ClosedCorners {
 /// back from the corner's mitre line by a length that grows with the gap (see
 /// [`solidcraft_feature_sheet_metal::Lap::cuts`]), so a gap wider than the body's own cuts the body's
 /// flanges back, and a gap the body's own to within `tol` would leave a step of that size where the
-/// cut meets the flange's end, a sliver no face is built from. The gap is the body's own where it
-/// lies within `tol` of it (the cut moves a flange's end by less than `tol`: the geometry's own
-/// tolerance, a millionth of the body's size). Wider, the rule's gap stands and the corner is said
-/// to be cut back.
+/// cut meets the flange's end, a sliver no face is built from. No corner closes at a bend's end
+/// that is `kept` (the bend's joint, and whether the end is at its anchors' length). The gap is the
+/// body's own where it lies within `tol` of it (the cut moves a flange's end by less than `tol`: the
+/// geometry's own tolerance, a millionth of the body's size). Wider, the rule's gap stands and the
+/// corner is said to be cut back.
 #[allow(clippy::too_many_arguments)]
 fn close_body_corners(
     model: &mut Sheet,
@@ -3316,11 +3410,12 @@ fn close_body_corners(
     gap: f64,
     j: usize,
     body_joints: &[Joint],
+    kept: &dyn Fn(usize, bool) -> bool,
     tol: f64,
 ) -> Result<ClosedCorners> {
     let t = model.thickness;
     let before = model.clone();
-    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), kept)?;
     let limits: Vec<(f64, f64, usize, Vec2)> = model
         .joints
         .iter()
@@ -3333,7 +3428,7 @@ fn close_body_corners(
     // A flange end moves by `slope` for each mm of gap.
     if gap != limit && (gap - limit).abs() * slope <= tol {
         *model = before;
-        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), kept)?;
         return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
     }
     let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
@@ -4996,7 +5091,7 @@ impl SurfaceSheet {
             bend_reliefs: Vec::new(),
             torn: Vec::new(),
             junctions: Vec::new(),
-            kept_ends: Vec::new(),
+            kept_ends: c.kept_ends.clone(),
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: c.notes.clone(),
