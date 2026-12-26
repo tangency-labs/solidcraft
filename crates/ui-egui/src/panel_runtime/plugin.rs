@@ -32,6 +32,9 @@ struct Snapshot {
     /// The failure banners the user closed since the last frame's sync: plugin and the `seq` of
     /// the failure the banner showed, so a later failure stays shown.
     dismissed: BTreeSet<(String, u64)>,
+    /// Open plugin panels whose earlier default height this run already tried to replace, with the
+    /// height asked for (as bits), so a refused claim is not retried every frame.
+    reclaimed: BTreeSet<(String, u32)>,
 }
 struct QueuedAction {
     document: String,
@@ -278,6 +281,22 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
         (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
     let close = request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open));
     if !open && !close {
+        // A panel still at an earlier default height (one the user never chose) takes its current one.
+        let height = spec.default_size.height;
+        let stale = existing.filter(|instance| instance.requested_open).is_some_and(|instance| {
+            layout.containing(&instance.id).is_ok_and(|section| sole_side_panel(section) && stale_default_height(instance, section, height))
+        });
+        if stale
+            && state
+                .0
+                .try_borrow_mut()
+                .map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?
+                .reclaimed
+                .insert((id.clone(), height.to_bits()))
+        {
+            // Best effort, like the claim on opening: the panel stays usable at its current height.
+            let _ = claim_default_height(app, &InstanceId(id.clone()), height);
+        }
         state
             .0
             .try_borrow_mut()
@@ -332,24 +351,31 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     Ok(())
 }
 
-/// A side section a plugin panel just got for itself asks for its default height, as if the user
-/// had sized it. A column shares out its height to sized sections first, so without this the new
-/// section next to a section the user sized can be left with only its title bar (#26931).
+/// A side section a plugin panel just got for itself asks for its default height. A column shares
+/// out its height to sized sections first, so without this the new section next to a section the
+/// user sized can be left with only its title bar (#26931). The layout records the height as the
+/// panel's default, not the user's choice, so a later declared height replaces it (#34838); a
+/// height the user set, or one stored before that record existed, stays.
 fn claim_default_height(app: &mut crate::SolveApp, instance: &InstanceId, height: f32) -> PanelResult<()> {
     let integration = app.panel_runtime.as_ref().ok_or_else(|| error(Rule::Lifecycle, "plugin panel host missing"))?;
     let layout = integration.runtime.layout().layout();
     let section = layout.containing(instance)?;
-    if !section.location.zone().side() || section.tabs.len() != 1 || section.preferred_extent.is_some() {
+    if !sole_side_panel(section) || section.preferred_extent.is_some() && !stale_default_height(layout.instance(instance)?, section, height) {
         return Ok(());
     }
-    let width = match &section.column {
-        Some(column) => layout.column(column)?.width,
-        None => section.size.width,
-    };
-    let mutation = Mutation::SetSize { section: section.id.clone(), size: Size { width, height } };
+    let mutation = Mutation::ClaimDefaultHeight { instance: instance.clone(), height };
     let revision = integration.runtime.layout().inspect().revision;
     app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: Some(revision), mutations: vec![mutation] })?;
     Ok(())
+}
+
+fn sole_side_panel(section: &Section) -> bool {
+    section.location.zone().side() && section.tabs.len() == 1
+}
+
+/// The section still holds the height this panel claimed as its default, and the default is now another.
+fn stale_default_height(instance: &PanelInstance, section: &Section, height: f32) -> bool {
+    instance.default_extent.is_some() && instance.default_extent == section.preferred_extent && section.preferred_extent != Some(height)
 }
 
 pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: String, entry: String, event: model::UiEvent) {
