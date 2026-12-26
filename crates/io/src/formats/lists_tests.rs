@@ -154,7 +154,7 @@ fn each_format_offers_these_options() {
         "drawing | SolidCraft drawing | ",
         "step | STEP | up names pmi split_to_files split_folder structure",
         "iges | IGES | up names",
-        "fcstd | FreeCAD | up names history",
+        "fcstd | FreeCAD | up names history include_hidden",
         "3dm | Rhino | up names",
         "creo | Creo | up names",
         "kicad | KiCad PCB | components copper silkscreen holes stackup color thickness component_bodies representation solder_mask",

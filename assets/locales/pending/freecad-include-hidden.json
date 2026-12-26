@@ -1,0 +1,34 @@
+{
+  "en": {
+    "import_options.include_hidden": "Include hidden shapes",
+    "import_options.include_hidden_help": "Brings in the shapes the file hides too. They start hidden. No effect when the file's features are rebuilt."
+  },
+  "ar": {
+    "import_options.include_hidden": "تضمين الأشكال المخفية",
+    "import_options.include_hidden_help": "يستورد أيضًا الأشكال التي يخفيها الملف، وتبدأ مخفية. لا تأثير له عند إعادة بناء ميزات الملف."
+  },
+  "de": {
+    "import_options.include_hidden": "Ausgeblendete Formen einschließen",
+    "import_options.include_hidden_help": "Bringt auch die Formen mit, die die Datei ausblendet. Sie sind zunächst ausgeblendet. Ohne Wirkung, wenn die Merkmale der Datei neu aufgebaut werden."
+  },
+  "he": {
+    "import_options.include_hidden": "הכללת צורות מוסתרות",
+    "import_options.include_hidden_help": "מייבא גם את הצורות שהקובץ מסתיר. הן מתחילות מוסתרות. אין לכך השפעה כשהתכונות של הקובץ נבנות מחדש."
+  },
+  "ja": {
+    "import_options.include_hidden": "非表示の形状を含める",
+    "import_options.include_hidden_help": "ファイルで非表示になっている形状も読み込みます。読み込み後は非表示の状態です。ファイルのフィーチャーを再構築する場合は効果がありません。"
+  },
+  "ko": {
+    "import_options.include_hidden": "숨겨진 형상 포함",
+    "import_options.include_hidden_help": "파일에서 숨긴 형상도 가져옵니다. 가져온 형상은 숨겨진 상태로 시작합니다. 파일의 피처를 다시 만드는 경우에는 효과가 없습니다."
+  },
+  "vi": {
+    "import_options.include_hidden": "Bao gồm các hình bị ẩn",
+    "import_options.include_hidden_help": "Đưa vào cả các hình mà tệp ẩn. Lúc đầu chúng ở trạng thái ẩn. Không có tác dụng khi các tính năng của tệp được dựng lại."
+  },
+  "zh": {
+    "import_options.include_hidden": "包含隐藏的形状",
+    "import_options.include_hidden_help": "同时导入文件中隐藏的形状，导入后处于隐藏状态。重建文件的特征时不起作用。"
+  }
+}
