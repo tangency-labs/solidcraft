@@ -3278,8 +3278,8 @@ mod tests {
 
     /// #41275, review: the tool was worked on after the Combine that failed, so it holds work the
     /// rebuild has not: it stays as saved, as D does above, and Undo shows the design rebuilt. It is used
-    /// up where the later step was suppressed, worked on another body, or builds now: a fillet of
-    /// radius 1 on its edge at x = y = 12 takes 4 (1 - pi / 4) = 0.858, off the block B was joined to too.
+    /// up where the later step was suppressed or worked on another body. A fillet of radius 1 on its
+    /// edge of 4 takes 4 (1 - pi / 4) = 0.858 of the 64, a shell of 1 open at the top 2 x 2 x 3 = 12.
     #[test]
     fn a_tool_later_steps_worked_on_stays_when_its_combine_builds_now() {
         type Then<'a> = &'a dyn Fn(&mut Session, &str);
@@ -3294,7 +3294,7 @@ mod tests {
             s.execute(command, &params).unwrap();
         };
         let moved = json!({"bodies": ["B"], "translate": [200, 0, 0], "name": "M"});
-        let cases: [(&str, Then, &[(&str, f64)]); 8] = [
+        let cases: [(&str, Then, &[(&str, f64)]); 9] = [
             ("moved away", &|s, _| run(s, "solid.move", json!({"bodies": ["B"], "translate": [200, 0, 0]})), &[("B", 64.0)]),
             ("scaled", &|s, _| run(s, "solid.scale", json!({"bodies": ["B"], "factor": "2"})), &[("B", 512.0)]),
             // D shares 2 x 2 x 2 with B
@@ -3314,6 +3314,7 @@ mod tests {
                 },
                 &[("B", 64.0), ("D", 117.0)],
             ),
+            ("shelled", &|s, _| run(s, "solid.shell", json!({"body": "B", "faces": [[10, 10, 12]], "thickness": 1})), &[("B", 52.0)]),
             ("an edge rounded", &|s, _| run(s, "solid.fillet", json!({"edges": [[12, 12, 10]], "radius": 1})), &[("B", 63.142)]),
             (
                 "moved, suppressed",
@@ -3350,11 +3351,8 @@ mod tests {
                 let steps = s.undo.len();
                 let rebuilt = sizes(&s);
                 let said = super::keep_saved_model(&mut s, &model).join(" ");
-                // The joined block has B's edge, so the fillet is on it.
-                let on_the_block = operation == "join" && *what == "an edge rounded";
-                let rest = if on_the_block { &[] } else { *rest };
                 let shown = sizes(&s);
-                for body in of(&[(&a, if on_the_block { 1055.142 } else { size })]).into_iter().chain(of(rest)) {
+                for body in of(&[(&a, size)]).into_iter().chain(of(rest)) {
                     assert!(shown.contains(&body), "{operation}, {what}: {body:?} of {shown:?}: {said}");
                 }
                 assert!(said.contains("C1 failed when this design was saved"), "{operation}, {what}: {said}");
