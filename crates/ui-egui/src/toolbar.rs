@@ -1455,6 +1455,17 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(tr!(language, "ui.exported_without_pmi"));
     }
+    // The joints and cable routes the file does not hold, as the reply counts them.
+    if let Some(lost) = result.get("not_in_file") {
+        let count = |key: &str| lost.get(key).and_then(Value::as_u64).filter(|n| *n > 0).map(|n| n.to_string());
+        let joints = count("moving_joints").map(|n| tr!(language, "ui.not_in_file_joints", count = &n));
+        let routes = count("cable_routes").map(|n| tr!(language, "ui.not_in_file_routes", count = &n));
+        let items: Vec<String> = joints.into_iter().chain(routes).collect();
+        if !items.is_empty() {
+            line.push_str(" · ");
+            line.push_str(&tr!(language, "ui.exported_not_in_file", items = &items.join(", ")));
+        }
+    }
     app.set_localized_status(line, false);
 }
 
@@ -5083,6 +5094,21 @@ mod header_report_tests {
 
         exported(&mut h.app, "part.step", &json!({"path": "part.step"}), false);
         assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Exported part.step"));
+    }
+
+    /// The status line names the joints and cable routes a STEP file does not hold, from the
+    /// reply's own counts, and only those that are lost (#39234).
+    #[test]
+    fn a_step_export_names_the_joints_and_routes_the_file_does_not_hold() {
+        let mut h = crate::scenario::Harness::new();
+        for (lost, said) in [
+            (json!({"moving_joints": 1, "cable_routes": 2}), "Exported hinge.step · Not in the file: moving joints (1), cable routes (2)."),
+            (json!({"cable_routes": 1}), "Exported hinge.step · Not in the file: cable routes (1)."),
+            (json!({}), "Exported hinge.step"),
+        ] {
+            exported(&mut h.app, "hinge.step", &json!({"path": "hinge.step", "not_in_file": lost}), false);
+            assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(said));
+        }
     }
 
     /// The export status names the file. A file named like an English engine sentence keeps its

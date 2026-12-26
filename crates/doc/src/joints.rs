@@ -1055,7 +1055,7 @@ impl Joint {
     /// Each side's way down from the design, as [`Joint::owner_path`] reads it: its occurrence's
     /// parent placements (each through its component's first placement), then the occurrences
     /// the side names. Empty for a side on the design's own bodies.
-    fn side_paths(&self, doc: &Document) -> (Vec<u64>, Vec<u64>) {
+    pub fn side_paths(&self, doc: &Document) -> (Vec<u64>, Vec<u64>) {
         let way = |side: &JointOrigin| -> Vec<u64> {
             let mut path = doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| doc.first_path(o.parent)).unwrap_or_default();
             path.extend(side.occurrences().filter(|o| *o != 0));

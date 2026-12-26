@@ -675,6 +675,11 @@ fn export_replies_match_the_output_schema() {
         });
         assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
         assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
+        // #39234: what a STEP file does not hold is declared too.
+        let reply_with_losses =
+            json!({"path": at("o.step"), "bytes": 2048, "format": "Step", "not_in_file": {"moving_joints": 1, "cable_routes": 2}});
+        assert!(conforms(schema, schema, &reply_with_losses), "{reply_with_losses} doesn't match {schema}");
+        assert!(schema.to_string().contains("\"not_in_file\""), "the export reply declares not_in_file: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
