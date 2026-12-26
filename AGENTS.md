@@ -30,7 +30,7 @@ Work: ROADMAP.md, CONTRIBUTING.md, `help wanted`, `good first issue`, `needs-tri
 - Before pushing: `cargo xtask ci`, which runs what your change needs.
 
 ## Skills: read the one for your task
-Dev: `.agents/skills/` (`.claude/skills` symlink; Windows: Developer Mode, `git config core.symlinks true`). MCP: `skills/`.
+Dev: `.agents/skills/` (`.claude/skills` symlink). MCP: `skills/`.
 
 | Skill | When |
 |---|---|
@@ -45,6 +45,7 @@ Dev: `.agents/skills/` (`.claude/skills` symlink; Windows: Developer Mode, `git 
 | `.agents/skills/solidcraft-commands/SKILL.md` | a command, a crate boundary |
 | `.agents/skills/solidcraft-layers/SKILL.md` | SolidCraft or solidcore |
 | `.agents/skills/solidcraft-kernel-rules/SKILL.md` | geometry, test expectations |
+| `.agents/skills/solidcraft-surfaces/SKILL.md` | a surface tool |
 | `.agents/skills/solidcraft-ui/SKILL.md` | a dialog, panel, camera, icon, colour |
 | `.agents/skills/solidcraft-shared-controls/SKILL.md` | selection, keys, tool options |
 | `.agents/skills/solidcraft-repro-first/SKILL.md` | behaviour, OS, graphics, updater |
