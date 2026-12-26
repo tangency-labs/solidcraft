@@ -270,6 +270,17 @@ fn meetings(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Vec<(Point3, f
         .collect()
 }
 
+/// Of the meetings `found`, the one at `at` (within `tol`) reached first along the curves: a piece
+/// carried on round a face that closes on itself comes to the same point again a turn later.
+fn soonest(found: &[(Point3, f64, f64)], at: (Point3, f64, f64), tol: f64) -> (Point3, f64, f64) {
+    found
+        .iter()
+        .copied()
+        .filter(|m| (m.0 - at.0).length() <= tol)
+        .min_by(|a, b| (a.1 + a.2).total_cmp(&(b.1 + b.2)))
+        .unwrap_or(at)
+}
+
 /// The neighbour `nb`'s parameter at the vertex it shares with the picked edge: its loop end for
 /// the edge before (`before`), its loop start for the edge after.
 fn shared_end(nb: &Use, before: bool) -> f64 {
@@ -324,13 +335,14 @@ fn cut(
         }));
     }
     // the meeting nearest the shared vertex along the neighbour
-    let nearest = |found: Vec<(Point3, f64, f64)>| {
+    let nearest = |found: &[(Point3, f64, f64)]| {
         found
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(p, t, _)| keeps(*p, *t))
             .min_by(|a, b| (a.1 - shared).abs().total_cmp(&(b.1 - shared).abs()))
     };
-    if let Some((p, t, on)) = nearest(meetings(k, &nb.curve, moved, tol)?) {
+    if let Some((p, t, on)) = nearest(&meetings(k, &nb.curve, moved, tol)?) {
         return Ok(Some(Cut {
             point: p,
             on_neighbour: t,
@@ -344,9 +356,11 @@ fn cut(
     let Some(on) = carried.as_ref() else {
         return Ok(None);
     };
-    let Some((p, t, along)) = nearest(meetings(k, &nb.curve, on, tol)?) else {
+    let found = meetings(k, &nb.curve, on, tol)?;
+    let Some(met) = nearest(&found) else {
         return Ok(None);
     };
+    let (p, t, along) = soonest(&found, met, tol);
     // met at the moved edge's own end (within the tolerance): the corner is the end
     if (p - end).length() <= tol || along <= on.natural_interval().min() + tol {
         return Ok(Some(Cut {
@@ -614,11 +628,11 @@ struct SeamCut {
 }
 
 /// Where the closed moved edge `moved`, which closes at `end`, cuts the seam `uses` of the loop
-/// `round`: the first of its edges it crosses, walking away from the picked edge, the ones passed
-/// (shorter than the distance) dropped. Of several crossings with one edge the farthest along it:
-/// the seam bounds nothing, and what is left of it has to lie on the face that is left, clear of
-/// the moved edge. `None` where it crosses none past the tolerance from the seam's far end: the
-/// edge has moved past it.
+/// `round`: of all its crossings the farthest along the seam from the picked edge, since the seam
+/// bounds nothing, and what is left of it has to lie on the face that is left, clear of the moved
+/// edge. The seam's edges are looked at from the far one back; the ones passed (shorter than the
+/// distance) are dropped. `None` where it crosses none, or only at the far end within the
+/// tolerance: the edge has moved past the seam.
 fn seam_met(
     k: &Kernel,
     round: &[Use],
@@ -627,7 +641,7 @@ fn seam_met(
     end: Point3,
     tol: f64,
 ) -> Result<Option<SeamCut>> {
-    for &(i, j) in uses {
+    for &(i, j) in uses.iter().rev() {
         let Some(u) = round.get(i) else { continue };
         let near = shared_end(u, false);
         let far = u.end(k)?;
@@ -652,10 +666,9 @@ fn seam_met(
         }
         let farthest = found
             .into_iter()
-            .filter(|(p, ..)| (*p - far).length() > tol)
             .max_by(|a, b| (a.1 - near).abs().total_cmp(&(b.1 - near).abs()));
         if let Some((point, on_seam, on_moved)) = farthest {
-            return Ok(Some(SeamCut {
+            return Ok(((point - far).length() > tol).then_some(SeamCut {
                 uses: (i, j),
                 point,
                 on_seam,
