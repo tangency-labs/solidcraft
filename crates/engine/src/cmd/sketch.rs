@@ -7744,7 +7744,14 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         };
         picked.into_iter().map(moved).collect()
     };
-    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    // A point of a rebuilt offset that the offset no longer needs is gone from the sketch.
+    let kept = sketch_store::read(&s.doc, id)?;
+    for row in &mut moved {
+        if row.point.as_deref().is_some_and(|point| kept.point_index(point).is_none()) {
+            *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
+        }
+    }
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 

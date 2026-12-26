@@ -2226,9 +2226,21 @@ impl Sketch {
         }
         let mut unused = unused.into_inner();
         if !unused.is_empty() {
-            // Patterns, groups, links and the 3D constraints name their points by id.
-            let named = format!("{:?}{:?}{:?}{:?}", self.patterns, self.groups, self.links, self.wire_constraints);
-            unused.retain(|p| self.points.get(*p).is_some_and(|point| !named.contains(&format!("{:?}", point.id))));
+            // Patterns, groups and the 3D constraints name this sketch's points by id; a link's own
+            // points carry the link. A link's source may name a point of another sketch.
+            let mut named = std::collections::BTreeSet::new();
+            for pattern in &self.patterns {
+                named.extend(pattern.entities.iter().map(String::as_str));
+                if let crate::pattern::SketchPatternKind::Circular { center, .. } = &pattern.kind {
+                    named.insert(center);
+                }
+                named.extend(pattern.instances.iter().flat_map(|i| &i.points).flat_map(|(from, to)| [from.as_str(), to.as_str()]));
+            }
+            for group in &self.groups {
+                named.extend(group.points.iter().map(|(point, _)| point.as_str()).chain(group.loose.iter().map(String::as_str)));
+            }
+            named.extend(self.wire_constraints.iter().flat_map(|c| c.kind.wires()));
+            unused.retain(|p| self.points.get(*p).is_some_and(|point| point.link.is_none() && !named.contains(point.id.as_str())));
         }
         let unused: Vec<usize> = unused.into_iter().collect();
         self.remove_points(&unused);
@@ -2577,9 +2589,9 @@ mod tests {
             CurveKind::Spline { pts, .. } => pts.clone(),
             _ => panic!("the offset is a spline"),
         };
-        // Two nodes more than the fit needs, as after a shape that needed them.
+        // Three nodes more than the fit needs, as after a shape that needed them.
         let at = sk.points[nodes(&sk)[1]].pos;
-        let extra = [sk.add_point(at, None).unwrap(), sk.add_point(at, None).unwrap()];
+        let extra = [(); 3].map(|()| sk.add_point(at, None).unwrap());
         let ids = extra.map(|p| sk.points[p].id.clone());
         let mut longer = nodes(&sk);
         let last = longer.pop().unwrap();
@@ -2591,13 +2603,29 @@ mod tests {
         let count = sk.points.len();
         sk.refresh_freeform_chain_offsets().unwrap();
         assert_eq!(sk.points.len(), count, "a rebuild renumbers no point");
-        assert!(extra.iter().all(|p| !nodes(&sk).contains(p)), "the fit needs neither");
+        assert!(extra.iter().all(|p| !nodes(&sk).contains(p)), "the fit needs none of them");
         sk.add_constraint(crate::ConstraintKind::Distance { p: 0, q: extra[1], value: 5.0 }, None).unwrap();
-        let (kept, drawn, constraints) = (sk.points[extra[1]].clone(), shape(&sk, output), sk.constraints.len());
+        // A 3D constraint names the third. A link to a point of another sketch, which has the first
+        // one's id there, does not use it.
+        let held = crate::wire_solve::WirePoint { wire: ids[2].clone(), index: 0 };
+        sk.wire_constraints.push(crate::wire_solve::WireConstraint {
+            id: "w1".into(),
+            kind: crate::wire_solve::WireConstraintKind::Fix { p: held, at: cad_values::Vec3::ZERO, exprs: None },
+            param: None,
+            driven: false,
+            driven_param: None,
+        });
+        sk.links.push(crate::link::Link::new(
+            "k1".into(),
+            crate::link::LinkKind::Project,
+            crate::link::LinkSource::SketchPoint { sketch: 1, point: ids[0].clone() },
+        ));
+        let kept = [1, 2].map(|i| sk.points[extra[i]].clone());
+        let (drawn, constraints) = (shape(&sk, output), sk.constraints.len());
         assert_eq!(sk.drop_offset_leftovers(), [extra[0]]);
         assert_eq!(sk.points.len(), count - 1);
         assert!(sk.points.iter().all(|p| p.id != ids[0]));
-        assert!(sk.points.contains(&kept), "the point with a dimension stays");
+        assert!(kept.iter().all(|p| sk.points.contains(p)), "the points with a dimension and a 3D constraint stay");
         assert_eq!(sk.constraints.len(), constraints);
         assert_eq!(shape(&sk, output), drawn, "the offset stays as it is");
         assert!(sk.drop_offset_leftovers().is_empty());
