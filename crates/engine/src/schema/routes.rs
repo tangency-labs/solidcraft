@@ -143,6 +143,63 @@ fn route_required(schema: &mut schemars::Schema) {
     require(schema, "route");
 }
 
+/// Keep a rounded guide with a saved route, read off an edge the parts have: a straight corner
+/// where two flat faces meet, or any edge of a corner the part already rounds (its radius is
+/// read). The guide is kept the way `route.edit`'s `guide` is, and changing it clears the
+/// accepted installation. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_guide_required)]
+pub struct RouteGuideReadParams {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+    /// A point on the edge, in world mm: where two flat faces of a part meet in the corner the
+    /// cable rounds, or on any edge of a rounded corner. A pick on a spline edge or a face's
+    /// seam is refused.
+    pub edge: [f64; 3],
+    /// The corner's radius, in mm (above 0). A rounded corner's own radius is read, and giving
+    /// another is refused; a straight corner needs it.
+    #[serde(default)]
+    pub radius: Option<f64>,
+    /// Lean the cable on the corner's other face instead. Default: false.
+    #[serde(default)]
+    pub flip: Option<bool>,
+}
+
+fn route_guide_required(schema: &mut schemars::Schema) {
+    require(schema, "route");
+    require(schema, "edge");
+}
+
+/// What `route.guide` returns: the route now carrying the guide, and the guide as it was read.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteGuided {
+    /// The route's id, unchanged.
+    pub route: u64,
+    /// The route's name, unchanged.
+    pub name: String,
+    /// The support as it was read from the edge and kept: the part it sits on, the corner's
+    /// point, the two directions and the radius, all in world mm at the pose shown.
+    pub guide: RouteGuideShown,
+}
+
+/// A guide read off an edge, in world mm at the pose shown.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteGuideShown {
+    /// The part the corner sits on: an occurrence name, as `route.list` shows it.
+    pub occurrence: String,
+    /// The corner's point: on the edge, or where the rounded corner's faces would meet.
+    pub point: [f64; 3],
+    /// Out of the face the cable leans on.
+    pub normal: [f64; 3],
+    /// Across the corner, from that face towards the far one.
+    pub along: [f64; 3],
+    /// The corner's radius, in mm.
+    pub radius: f64,
+}
+
 /// What `route.create` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RouteCreated {

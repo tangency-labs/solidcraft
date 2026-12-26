@@ -251,6 +251,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::routes::RouteEditParams>::new())
         .output(output_schema_for::<crate::schema::routes::RouteEdited>)
         .params(routes::EDIT_DOC),
+    CommandSpec::new("route.guide", "Round the Cable by an Edge", crate::checked!("route.guide", routes::guide))
+        .icon("trace")
+        .noundo()
+        .contract(&TypedContract::<crate::schema::routes::RouteGuideReadParams>::new())
+        .output(output_schema_for::<crate::schema::routes::RouteGuided>)
+        .params(routes::GUIDE_DOC),
     CommandSpec::new("route.accept", "Accept Cable Installation", crate::checked!("route.accept", routes::accept))
         .icon("checkpoint")
         .contract(&TypedContract::<crate::schema::routes::RouteAcceptParams>::new())

@@ -8193,3 +8193,73 @@ fn undo_of_an_edited_earlier_sketch_names_the_view_shown_when_the_edit_began() {
     let shown = run(&mut s, "explode.list", json!({}))["shown"].clone();
     assert_eq!(shown, second, "the view shown when the edit began, not the first that places alike ({first})");
 }
+
+/// A grounded bracket with one vertical edge rounded R8: the corner a cable leans on, as the
+/// parts have it.
+fn rounded_bracket() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bracket", "activate": true, "grounded": true}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 8, "body": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// `route.guide` reads the rounded guide off an edge the part already rounds: the corner's
+/// point stands where the rounded corner's faces would meet, the two faces' outward directions
+/// name the support and the far side, and the corner's own radius is the one kept — the same
+/// guide `route.edit` keeps, and the check leans on it.
+#[test]
+fn a_guide_is_read_off_a_rounded_corner() {
+    let mut s = rounded_bracket();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Wrap", "od": 4, "lengths": [56],
+            "anchors": [{"occurrence": [], "point": [20, -2, 10]}, {"occurrence": [], "point": [60, 25, 10]}]}),
+    );
+    // Half way along the end arc of the R8 round on the bracket's (40, 0) edge.
+    let (r, c) = (8.0f64 / std::f64::consts::SQRT_2, 8.0f64 / std::f64::consts::SQRT_2);
+    let guided = run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [32.0 + c, 8.0 - r, 0]}));
+    let guide = &guided["guide"];
+    assert_eq!(guide["occurrence"], "Bracket:1", "{guided}");
+    assert_eq!(guide["radius"], json!(8.0), "{guided}");
+    let point = guide["point"].as_array().unwrap();
+    assert!(point.iter().zip([40.0, 0.0, 0.0]).all(|(a, b)| (a.as_f64().unwrap() - b).abs() < 1e-6), "{guided}");
+    // The two faces the round blends: x = 40 out of the material and y = 0 out of it, in one
+    // order or the other.
+    let normal = guide["normal"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let along = guide["along"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let x = [1.0, 0.0, 0.0];
+    let y = [0.0, -1.0, 0.0];
+    assert!((normal == x && along == y) || (normal == y && along == x), "the faces' own directions: normal {normal:?}, along {along:?}");
+    // The kept support is the guide the check leans on.
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["support"]["state"], "at", "{listed}");
+    assert_eq!(listed["routes"][0]["support"]["radius"], json!(8.0), "{listed}");
+    let checked = run(&mut s, "route.check", json!({"route": "Wrap", "od": 4, "current_pose": true}));
+    assert_eq!(checked["shape"]["samples"][0]["result"], "solved", "{checked}");
+}
+
+/// A straight corner is read the same way, with the radius the caller's to give; a rounded
+/// corner refuses another radius, and a pick off any edge is refused.
+#[test]
+fn a_guide_needs_a_straight_corners_radius_and_refuses_another_rounds() {
+    let mut s = rounded_bracket();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Wrap", "od": 4, "lengths": [90],
+            "anchors": [{"occurrence": "Bracket:1", "point": [40, 15, 10]}, {"occurrence": [], "point": [80, 15, 10]}]}),
+    );
+    // A straight corner the part still has: x = 40 meets y = 30.
+    let guided = run(&mut s, "route.guide", json!({"route": "Wrap", "edge": [40, 30, 10], "radius": 6}));
+    assert_eq!(guided["guide"]["radius"], json!(6.0), "{guided}");
+    // The round's own radius is read; another is refused.
+    let (r, c) = (8.0f64 / std::f64::consts::SQRT_2, 8.0f64 / std::f64::consts::SQRT_2);
+    let e = s.execute("route.guide", &json!({"route": "Wrap", "edge": [32.0 + c, 8.0 - r, 0], "radius": 5})).unwrap_err().to_string();
+    assert!(e.contains("own radius is 8"), "{e}");
+    // And a pick in the middle of a face is nobody's corner.
+    let e = s.execute("route.guide", &json!({"route": "Wrap", "edge": [20, 15, 10], "radius": 6})).unwrap_err().to_string();
+    assert!(e.contains("no edge at"), "{e}");
+}
