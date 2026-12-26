@@ -1321,6 +1321,24 @@ mod stitch_side {
         }
     }
 
+    /// An edit that does not say the side keeps it, however it is written: with the command's
+    /// name in other letters, and with null for the side.
+    #[test]
+    fn an_edit_that_leaves_the_side_open_keeps_it() {
+        for (made, faced) in [(row(json!({})), true), (before_faced(&row(json!({}))), false)] {
+            for (command, side) in
+                [("SURFACE.STITCH", json!({})), ("surface.stitch", json!({"faced": null})), ("Surface.Stitch", json!({"faced": null}))]
+            {
+                let mut s = Session::new(Document::from_json(&made.doc.to_json()).unwrap());
+                let mut params = json!({"bodies": ["PA", "PB", "PC"], "tolerance": "0.02 mm"});
+                params.as_object_mut().unwrap().extend(side.as_object().unwrap().clone());
+                run(&mut s, "timeline.redefine", json!({"feature": "Sew", "command": command, "params": params}));
+                assert_eq!(up(&s, "Part"), faced, "{command} {side}");
+                assert_eq!(saved_faced(&s, "Sew"), faced.then_some(true), "{command} {side}");
+            }
+        }
+    }
+
     /// The side can be changed on a saved Stitch by asking for it, a new Stitch in an old design
     /// follows its first patch, and a value that is no truth value is refused.
     #[test]
