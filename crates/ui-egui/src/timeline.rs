@@ -1051,8 +1051,29 @@ pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
     v
 }
 
-/// A feature's tooltip in the bottom and the left History: its name and type, its error and
-/// warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
+/// A feature's type as a user reads it, in their language: "Edge Flange", not the
+/// "EdgeFlangeFeature" that scripts read (#9076).
+pub(crate) fn type_label(kind: solidcraft_engine::doc::DefaultFeatureKind) -> String {
+    if let Some(id) = kind.fallback_ui_id() {
+        return solidcraft_ui_text::tr_by_id(id).to_string();
+    }
+    // A type with no label of its own: its default name without the number, else its words.
+    let locale = solidcraft_ui_text::locale();
+    if locale.reading(kind.message_id()).is_some() {
+        return locale.format(kind.message_id(), &[("number", "")]).trim().to_string();
+    }
+    let mut words = String::new();
+    for c in kind.prefix().chars() {
+        if c.is_ascii_uppercase() && words.ends_with(|last: char| last.is_ascii_lowercase()) {
+            words.push(' ');
+        }
+        words.push(c);
+    }
+    solidcraft_ui_text::tr_label(&words).to_string()
+}
+
+/// A feature's tooltip in the bottom and the left History: its name and type (`ty`, from
+/// [`type_label`]), its error and warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
 /// state, the time it took and the edit hint. Both Histories show this one, so the two stay
 /// identical (#14027).
 pub(crate) fn feature_tooltip(
@@ -1063,13 +1084,6 @@ pub(crate) fn feature_tooltip(
     sketch_state: Option<crate::sketch_state::SketchState>,
     transfer: Option<String>,
 ) -> StatusTip {
-    // The type as a user reads it, translated, without the programmatic `Feature` suffix: a
-    // user sees "Fillet", not "FilletFeature".
-    let kind_name = match ty.strip_suffix("Feature").unwrap_or(ty) {
-        "CapturePosition" => "Capture Position",
-        other => other,
-    };
-    let kind = solidcraft_ui_text::tr_label(kind_name);
     let mut lines = Vec::new();
     // Greyed out says only "not shown": say why (#8100).
     if rolled {
@@ -1084,7 +1098,7 @@ pub(crate) fn feature_tooltip(
     // No time for a feature taken from a design file that keeps none (#33202).
     lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
     lines.push(tr!("timeline.feature_hint").to_string());
-    StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
+    StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, ty, result) }
 }
 
 /// A feature's mark: an error, else a warning; none while it is suppressed or rolled back, as
@@ -1137,7 +1151,7 @@ pub(crate) fn feature_tip(app: &SolveApp, id: u64) -> Option<StatusTip> {
         return None;
     }
     let feature = app.session.doc.features.iter().find(|f| f.id == id)?;
-    let mut tip = feature_status_tip(&feature.name, feature.kind.type_name(), Some(result));
+    let mut tip = feature_status_tip(&feature.name, &type_label(feature.kind.default_name_kind()), Some(result));
     if let Some(report) = result.import_report.as_ref().filter(|r| !r.issues.is_empty()) {
         // A blank line before the details.
         tip.tail.push('\n');
@@ -2127,7 +2141,7 @@ impl history_bar::Contents for BarSteps<'_> {
             };
             // The feature's index in the design.
             let at = history.view.index(i);
-            let Some((id, name, icon, suppressed, ty, kind)) = self.rows.features.get(at) else {
+            let Some((id, name, icon, suppressed, _, kind)) = self.rows.features.get(at) else {
                 continue;
             };
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
@@ -2137,7 +2151,10 @@ impl history_bar::Contents for BarSteps<'_> {
                 let doc = &app.session.doc;
                 doc.feature(*id).and_then(|f| transfer_tip(doc, &f.kind)).or_else(|| kept_tip(doc, *id))
             };
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+            let tip = || {
+                let label = app.session.doc.feature(*id).map(|f| type_label(f.kind.default_name_kind())).unwrap_or_default();
+                feature_tooltip(name, &label, res, rolled, sketch_state, transfer())
+            };
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
@@ -2827,14 +2844,32 @@ mod tests {
         assert!(!crate::icon_svg::resolve(icon).placeholder);
 
         let _en = solidcraft_ui_text::scope("en");
-        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
+        let en_tip = super::feature_tooltip("CapturePosition1", &super::type_label(feature.default_name_kind()), None, false, None, None);
         assert!(en_tip.head.contains("Capture Position"), "en head: {:?}", en_tip.head);
         assert!(!en_tip.head.contains("CapturePositionFeature"), "en head: {:?}", en_tip.head);
 
         let _ja = solidcraft_ui_text::scope("ja");
-        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
+        let ja_tip = super::feature_tooltip("CapturePosition1", &super::type_label(feature.default_name_kind()), None, false, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
+    }
+
+    /// #9076: a tooltip names a feature's type in words, never by the name scripts read, and
+    /// doesn't run two words together.
+    #[test]
+    fn every_feature_type_reads_as_words() {
+        use solidcraft_engine::doc::DefaultFeatureKind as Kind;
+        crate::i18n::install();
+        let _en = solidcraft_ui_text::scope("en");
+        for &kind in Kind::ALL {
+            let label = super::type_label(kind);
+            let joined = label.as_bytes().windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+            assert!(!label.is_empty() && !joined && !label.ends_with("Feature") && !label.contains(['.', '{']), "{kind:?}: {label:?}");
+        }
+        assert_eq!(super::type_label(Kind::EdgeFlange), "Edge Flange");
+        assert_eq!(super::type_label(Kind::Sketch), "Sketch");
+        let _de = solidcraft_ui_text::scope("de");
+        assert_eq!(super::type_label(Kind::Hole), solidcraft_ui_text::Locale::for_language("de").text("ui.hole"));
     }
 
     /// A design file whose model cache holds every state keeps no evaluation times, so that its
@@ -2847,7 +2882,7 @@ mod tests {
         s.execute("solid.box", &json!({"length": 20, "width": 40, "height": 10, "name": "Block"})).unwrap();
         let id = s.doc.find_feature("Block").unwrap().id;
         let time = |s: &Session| {
-            let tip = super::feature_tooltip("Block", "BoxFeature", s.model.result(id), false, None, None);
+            let tip = super::feature_tooltip("Block", "Box", s.model.result(id), false, None, None);
             tip.tail.lines().find(|line| line.ends_with(" ms")).map(str::to_owned)
         };
         assert!(time(&s).is_some(), "evaluated here: {:?}", s.model.result(id).map(|r| r.ms));

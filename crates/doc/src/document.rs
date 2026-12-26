@@ -6756,7 +6756,7 @@ impl FeatureKind {
         }
     }
 
-    /// Short type name (timeline tooltip, `inspect`).
+    /// Short type name, as scripts read it (`inspect`); tooltips show a label in words instead.
     pub fn type_name(&self) -> &'static str {
         match self {
             FeatureKind::NewerFileFeature { .. } => "NewerFileFeature",
