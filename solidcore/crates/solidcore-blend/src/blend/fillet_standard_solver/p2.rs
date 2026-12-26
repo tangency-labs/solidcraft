@@ -2462,6 +2462,63 @@ impl VariableRadiusFs {
         Ok(found)
     }
 
+    /// The station of the point `pnt` for a law building [`RoundSection::SquareToEdge`] (not
+    /// upstream): the `t` whose plane square to the edge curve holds it, on the curve as the
+    /// solver runs it on past its ends ([`CurveBasedFs::evaluate_base_curve`]), solved for by
+    /// Newton from the station `from` the step started at. `station` is [`law_station`]'s,
+    /// which runs on along the end's tangent: an arc runs on round its circle instead, so on it
+    /// that one is the station of another point, up to a quarter turn away, and can lie before
+    /// the station the step came from. The rolling ball keeps `station`, as does a point the
+    /// solve finds no station for and one within the edge.
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve's evaluation.
+    pub(crate) fn square_station(
+        &mut self,
+        k: &Kernel,
+        station: f64,
+        from: &TsectPnt,
+        pnt: Point3,
+    ) -> Result<f64> {
+        const OP: &str = "blend::fillet_standard_solver::p2::square_station";
+        // a step is at most a quarter turn on from a station already solved for: Newton closes
+        // it within a handful of passes, or it does not close
+        const PASSES: usize = 20;
+        let within = self
+            .curve_based
+            .original_curve()
+            .is_some_and(|c| c.natural_interval().contains_value(station, 0.0));
+        if self.law.section != RoundSection::SquareToEdge || within {
+            return Ok(station);
+        }
+        let Some(&start) = from.user_doubles.first() else {
+            return Ok(station);
+        };
+        let mut t = start;
+        for _ in 0..PASSES {
+            let c = self.curve_based.evaluate_base_curve(k, t, 2)?;
+            let (c0, c1, c2) = (at3(&c, 0, OP)?, at3(&c, 1, OP)?, at3(&c, 2, OP)?);
+            let off = pnt - c0;
+            let slope = c2.dot(off) - c1.length_squared();
+            // (past the curve's evolute the plane turns back over the point: no station)
+            if slope >= 0.0 || slope.is_nan() {
+                return Ok(station);
+            }
+            let step = -c1.dot(off) / slope;
+            t += step;
+            if !t.is_finite() {
+                return Ok(station);
+            }
+            if step.abs() * c1.length()
+                <= self.curve_based.solver.conversion_tol * (1.0 + pnt.max_dimension())
+            {
+                return Ok(t);
+            }
+        }
+        Ok(station)
+    }
+
     /// [`Self::load_jacobian`] for a law building [`RoundSection::SquareToEdge`] (not
     /// upstream): the section at `t` is the circle of radius `r(t)` in the plane square to
     /// the edge curve `C` at `t`, tangent there to both faces' sections. The unknowns are
@@ -2478,7 +2535,8 @@ impl VariableRadiusFs {
     ///
     /// The station's centre is read off the faces' offsets, as the rolling ball's is, so a
     /// face whose normal at the rail leaves the station's plane (by more than the tolerance
-    /// over the radius) is not built yet: [`SolidError::Unsupported`].
+    /// over the radius) is not built yet: [`SolidError::Unsupported`], once the solve has
+    /// reached the station.
     ///
     /// # Errors
     ///
@@ -2518,6 +2576,7 @@ impl VariableRadiusFs {
         let mut mu = [zero; 2];
         let mut mv = [zero; 2];
         let mut mt = [zero; 2];
+        let mut leaves_plane = false;
         for (i, (&off, &o)) in offs.iter().zip(orient.iter()).enumerate() {
             let uv = Point2::new(at(x, off, OP)?, at(x, plus(off, 1, OP)?, OP)?);
             // the face through its offset at distance zero, which reads the face's extension
@@ -2554,14 +2613,8 @@ impl VariableRadiusFs {
             // the tracer reads the station's centre off the faces' offsets, `b + r n`: the
             // section's centre `b + r m` only while the face's normal lies in the station's
             // plane (planes, cylinders and cones along their lines, extrusions' sides, faces
-            // of revolution about a rim's axis); elsewhere not built yet
-            if (n - mi).length() * r.abs() > self.curve_based.solver.approx_tol_3d {
-                return Err(SolidError::Unsupported {
-                    operation: OP,
-                    reason: "a round square to its edge where a face's normal leaves the plane \
-                             square to the edge",
-                });
-            }
+            // of revolution about a rim's axis); elsewhere not built yet, judged below
+            leaves_plane |= (n - mi).length() * r.abs() > self.curve_based.solver.approx_tol_3d;
             let dm = |dq: Vec3| (dq - mi * mi.dot(dq)) / ql;
             let qu = nu - tt * (nu.dot(tt) / tl2);
             let qv = nv - tt * (nv.dot(tt) / tl2);
@@ -2585,6 +2638,20 @@ impl VariableRadiusFs {
         let diff = (b1 + m1 * r) - (b2 + m2 * r);
         let c0b = c0 - b1;
         let plane = tt.dot(c0b);
+        // Judged only at a station the solve has reached: a foot still away from its station is
+        // on a curved wall beside another point of the edge, whose plane its normal lies in, so
+        // a cylinder's side about an arc would leave the plane at every first guess. A foot `d`
+        // away turns the normal by `d` times the wall's curvature, so within a tenth of the
+        // tolerance it leaves the plane by less than the tolerance over the radius on every
+        // wall not curved more than ten times the round.
+        let away = diff.max_dimension().max(plane.abs() / tl2.sqrt());
+        if leaves_plane && away * 10.0 <= self.curve_based.solver.approx_tol_3d {
+            return Err(SolidError::Unsupported {
+                operation: OP,
+                reason: "a round square to its edge where a face's normal leaves the plane \
+                         square to the edge",
+            });
+        }
         if let Some(j) = jacobian {
             let last_column = minus(num_parameters, 1, OP)?;
             let [o1, o2] = offs;
@@ -3886,7 +3953,8 @@ impl CircularCrossSectionFsg {
     /// B-spline curve and its law above the tolerance over the solver's stations (one piece
     /// of a law-cornered round, not the fork's, #430: over its stations on the edge, the
     /// piece then taking the stations on past the edge's ends while the law stays so and
-    /// running on into the span where it stops, so as to reach past the end faces' cuts),
+    /// running on into the span where it stops, so as to reach past the end faces' cuts; a round
+    /// square to its edge likewise, where its law does not stay so over every station),
     /// the circles sweep a cylinder or revolve a torus (which
     /// stay those exact surfaces), the rails meet at an end (the section fades to a point
     /// there, which the definition takes only between supports of one height profile,
@@ -4064,17 +4132,18 @@ impl CircularCrossSectionFsg {
                             .and_then(|r| r.first().map(|r0| r0.x.lo > approx_tol_3d))
                             .unwrap_or(false)
                 };
-                if lb.span.is_none() {
-                    // a whole round, the fork's (0d43b4c): its law above the tolerance over
-                    // all the solver's stations
-                    let (Some(&a), Some(&b)) = (by_t.first(), by_t.last()) else {
-                        return Ok(None);
-                    };
-                    let (t0, t1) = (t_of(a), t_of(b));
-                    let whole = t1 > t0 && stays(t0, t1);
-                    if !whole {
-                        return Ok(None);
-                    }
+                // a whole round, the fork's (0d43b4c): its law above the tolerance over all the
+                // solver's stations
+                let whole = match (by_t.first(), by_t.last()) {
+                    (Some(&a), Some(&b)) => t_of(b) > t_of(a) && stays(t_of(a), t_of(b)),
+                    _ => false,
+                };
+                if lb.span.is_none() && !whole && !ball.square_to_edge() {
+                    return Ok(None);
+                }
+                // (a round square to its edge has no skin to fall back on: where its law
+                // stops beyond the edge's ends it runs on as far as one piece does)
+                if lb.span.is_none() && whole {
                     // Record when the law is identically one positive radius so that if
                     // normal-plane certification along the edge curve fails to certify
                     // (e.g. near an evolute of a tightly curved continuation edge), we can

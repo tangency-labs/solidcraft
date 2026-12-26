@@ -40,8 +40,8 @@ use solidcore::surface::surface::SurfaceKind;
 use solidcore::Vec3;
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{
-    blend, fillet_variable_from_section, make_box, make_cylinder, Blend, Body, CheckLevel, Corners,
-    RoundSection,
+    blend, fillet_variable_chain_from_section, fillet_variable_from_section, make_box,
+    make_cylinder, Blend, Body, CheckLevel, Corners, RoundSection,
 };
 
 /// One brep-bench case: the body, the edge (a point on it), the law's start, the radii at
@@ -378,6 +378,193 @@ fn a_variable_round_of_a_cylinder_rim_builds_either_way() {
             "{section:?}: {v} not between {v4} and {v2}"
         );
     }
+}
+
+/// The part of a disc of radius `r` about the z axis from angle 0 to `turn`, `height` high,
+/// closed along the two radii at the arc's ends (one line where they are one: a half disc).
+fn disc_part(r: f64, turn: f64, height: f64) -> Body {
+    let end = [r * det::cos(turn), r * det::sin(turn), 0.0];
+    let line = |start, end| Curve::Line { start, end };
+    let mut outline = vec![Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: 0.0,
+        end: turn,
+    }];
+    if turn == PI {
+        outline.push(line(end, [r, 0.0, 0.0]));
+    } else {
+        outline.push(line(end, [0.0; 3]));
+        outline.push(line([0.0; 3], [r, 0.0, 0.0]));
+    }
+    extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// The arc on top of part of a disc, whose ends are the round's ends, takes a round square to
+/// it. The radius runs from `r0` to `r1` evenly along the arc of radius `big` turning by `a`.
+/// The part ends on planes through the disc's axis, square to the arc, so the round takes the
+/// section's area `A r^2`, `A = 1 - pi / 4`, times the way its centroid turns. The centroid is
+/// `c r` from the corner, `c = (5 / 6 - pi / 4) / A`, so nearer the axis by that. With the
+/// means over the arc `m2` of `r^2` and `m3` of `r^3` the volume is `A a (big m2 - c m3)`.
+/// Where `r0 = r1` that is the constant fillet's, whose volume it must be too.
+///
+/// The solve's first guess for a station lies beside it on the wall, where the wall's normal
+/// leaves the station's plane, and the stations run on past the arc's ends round its circle:
+/// either once refused every such round.
+#[test]
+fn a_round_square_to_an_open_arc_is_its_closed_form() {
+    all_fixes();
+    let (big, height) = (15.0, 20.0);
+    let area = 1.0 - PI / 4.0;
+    let c = (5.0 / 6.0 - PI / 4.0) / area;
+    for (turn, r0, r1) in [
+        (PI, 2.0, 2.0),
+        (PI, 1.0, 2.0),
+        (1.1, 1.0, 2.0),
+        (4.2, 2.0, 2.0),
+        (4.2, 1.0, 2.0),
+    ] {
+        let part = disc_part(big, turn, height);
+        let before = volume(&part);
+        let middle = [
+            big * det::cos(turn / 2.0),
+            big * det::sin(turn / 2.0),
+            height,
+        ];
+        let arc = edge_at(&part, middle);
+        let taken_by = |section| {
+            let part = disc_part(big, turn, height);
+            let start = [big, 0.0, height];
+            let knots = [0.0, 0.0, 1.0, 1.0];
+            fillet_variable_from_section(&part, arc, start, 1, &knots, &[r0, r1], section)
+                .unwrap_or_else(|e| panic!("turn {turn}, {r0} to {r1}, {section:?}: {e:?}"));
+            assert!(part.check(CheckLevel::All).unwrap().is_valid());
+            before - volume(&part)
+        };
+        let taken = taken_by(RoundSection::SquareToEdge);
+        let m2 = (r0 * r0 + r0 * r1 + r1 * r1) / 3.0;
+        let m3 = (r0 + r1) * (r0 * r0 + r1 * r1) / 4.0;
+        let closed = area * turn * (big * m2 - c * m3);
+        assert!(
+            (taken - closed).abs() < 1e-6,
+            "turn {turn}, {r0} to {r1}: took {taken}, not {closed}"
+        );
+        if r0 == r1 {
+            blend(&part, Blend::Round, &[arc], &[r0], &[], Corners::Filled).unwrap();
+            let constant = before - volume(&part);
+            assert!(
+                (taken - constant).abs() < 1e-6,
+                "turn {turn}: took {taken}, the constant fillet {constant}"
+            );
+        }
+        // the rolling ball rounds the same arc; its section tilts with the slope `k` of the
+        // radius along the arc, which changes its area by less than `k^2` of it (the module's
+        // `A_R(k)`); and its net, unlike this one's, is off by up to a thousandth of a mm3
+        let k = (r1 - r0) / (big * turn);
+        let ball = taken_by(RoundSection::RollingBall);
+        assert!(
+            (ball - taken).abs() < k * k * taken + 1e-3,
+            "turn {turn}, {r0} to {r1}: {ball} by the ball, {taken}"
+        );
+    }
+}
+
+/// A line, a quarter circle and a line rounded in one along a plate's top, with a radius that
+/// grows so fast from the start that, carried on past the chain's start, it reaches 0 before
+/// the round's stations end out there. None of the round is left there once the plate's side
+/// has cut it, so it must not refuse the round.
+///
+/// The law runs along the joined curve, whose speed goes on through its joints: of a quarter
+/// circle of radius `q` that is `2 cos(pi / 4) q` at its ends, so it takes `sqrt(2) q` of the
+/// law's length, a line its own. The angle at the part `u` of the quarter is read off its
+/// rational quadratic. Along a line the round takes `A r^2` a length, along the arc `A r^2 (q - c r)` an angle, as
+/// in the test above, `A` and `c` as there.
+#[test]
+fn a_round_square_to_a_chain_stops_where_its_radius_does() {
+    all_fixes();
+    let (l1, q, l2, height) = (35.0, 4.5, 31.0, 10.0);
+    let (a, b) = (l2 + q, l1 + q);
+    let line = |start, end| Curve::Line { start, end };
+    let plate = extrude(
+        &[
+            line([0.0; 3], [a, 0.0, 0.0]),
+            line([a, 0.0, 0.0], [a, l1, 0.0]),
+            Curve::Arc {
+                center: [l2, l1, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: q,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            line([l2, b, 0.0], [0.0, b, 0.0]),
+            line([0.0, b, 0.0], [0.0; 3]),
+        ],
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let before = volume(&plate);
+    let half = 0.5_f64.sqrt();
+    let edges = [
+        [a, l1 / 2.0, height],
+        [l2 + q * half, l1 + q * half, height],
+        [l2 / 2.0, b, height],
+    ]
+    .map(|p| edge_at(&plate, p));
+    let (knots, radii, at) = ([0.0, 0.0, 0.72, 1.0, 1.0], [0.45, 2.0, 1.8], 0.72);
+    let start = [a, 0.0, height];
+    let square = RoundSection::SquareToEdge;
+    fillet_variable_chain_from_section(&plate, &edges, start, 1, &knots, &radii, square).unwrap();
+    assert!(plate.check(CheckLevel::All).unwrap().is_valid());
+
+    let radius = |t: f64| {
+        if t < at {
+            radii[0] + (radii[1] - radii[0]) * t / at
+        } else {
+            radii[1] + (radii[2] - radii[1]) * (t - at) / (1.0 - at)
+        }
+    };
+    let area = 1.0 - PI / 4.0;
+    let c = (5.0 / 6.0 - PI / 4.0) / area;
+    let quarter = 2.0_f64.sqrt() * q;
+    let whole = l1 + quarter + l2;
+    let angle = |u: f64| {
+        let (n0, n1, n2) = ((1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u) * half, u * u);
+        det::atan2(n1 + n2, n0 + n1)
+    };
+    let n = 20_000_u32;
+    let step = 1.0 / f64::from(n);
+    let closed: f64 = (0..n)
+        .map(|i| {
+            let (u0, u) = (f64::from(i) * step, (f64::from(i) + 0.5) * step);
+            let first = radius(u * l1 / whole);
+            let round = radius((l1 + u * quarter) / whole);
+            let last = radius((l1 + quarter + u * l2) / whole);
+            let turned = angle(u0 + step) - angle(u0);
+            area * (first * first * l1 * step
+                + round * round * (q - c * round) * turned
+                + last * last * l2 * step)
+        })
+        .sum();
+    let taken = before - volume(&plate);
+    assert!(
+        (taken - closed).abs() < 1e-3 * closed,
+        "took {taken}, not {closed}"
+    );
 }
 
 /// The four bench cases built both ways seven times over, interleaved, each build a body:
