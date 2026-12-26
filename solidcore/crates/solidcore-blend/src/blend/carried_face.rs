@@ -96,6 +96,10 @@ pub struct CarriedFace {
     /// plane (a round of the wall's top edge): how far from the edge's line the first such face
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
+    /// Where the carried face itself ends in a straight edge along this one, on which it runs on
+    /// smoothly into a face that turns back behind its plane: how far from the edge's line. A
+    /// blend that touches further off rolls on over that face, not over the slab.
+    pub turn: Option<f64>,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -337,6 +341,33 @@ pub fn before_other(
     behind_other(along, across, length, other.map(|n| -n), None, room)
 }
 
+/// The space over the slab past the carried face's own end, `turn` from the edge's line
+/// ([`CarriedFace::turn`]), as [`behind_other`] gives the one behind the other face, and as far
+/// as `room` to either side of the face's plane. `other_side`: [`CarriedFace::other_side`]. A
+/// blend adds material here only where it touches the slab past the face's end.
+#[must_use]
+pub fn past_turn(
+    along: Vec3,
+    across: Vec3,
+    length: f64,
+    other_side: f64,
+    turn: f64,
+    room: f64,
+) -> BehindOther {
+    let (near, far) = (turn + BEHIND * room, turn + room);
+    let (low, high) = if other_side > 0.0 {
+        (-far, -near)
+    } else {
+        (near, far)
+    };
+    BehindOther {
+        x: across,
+        y: along.cross(across),
+        outline: vec![[low, -room], [high, -room], [high, room], [low, room]],
+        along: [-room, length + room],
+    }
+}
+
 impl CarriedFace {
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).
@@ -390,36 +421,40 @@ fn end_trace(
 /// the other: half the kernel's angle tolerance (0.25 degrees).
 const SMOOTH: f64 = 1e-5;
 
-/// Where the flat face `face` of the edge `e` runs on smoothly into faces that turn back behind
-/// its plane ([`CarriedFace::other_turns`]): `normal` is its outward unit normal, `off` the unit
-/// direction in it away from the edge, `origin` a point of the edge's line. Such a face is found
-/// by its normal at the middle of the edge it shares with `face`, and measured at points along
-/// its edges. One that starts at the edge's line itself (a round of the wall's upright edge) is
-/// left out, as is one whose edges cannot be evaluated.
-fn turns_back(
+/// How far apart, as a part of the body's size, two points may lie to be equally far from the
+/// edge for [`ends_in_turn`]: a round's contact line is fitted, not exact.
+const TURN: f64 = 1e-6;
+
+/// Points along the edge `e`, its ends included, from `origin`.
+fn points_along(k: &Kernel, b: &Brep, e: EdgeId, origin: Point3) -> Result<Vec<Vec3>> {
+    const STEPS: u32 = 8;
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(Vec::new());
+    };
+    let interval = b.edge(e)?.interval;
+    let mut out = Vec::new();
+    for i in 0..=STEPS {
+        let t = interval.evaluate(f64::from(i) / f64::from(STEPS));
+        if let Some(p) = curve.evaluate(k, t, 0, true, false)?.first() {
+            out.push(Vec3::new(p.x, p.y, p.z) - Vec3::new(origin.x, origin.y, origin.z));
+        }
+    }
+    Ok(out)
+}
+
+/// The faces the flat face `face` of the edge `e` runs on smoothly into, `normal` being its
+/// outward unit normal: for each, points along the edge it shares with `face`, from `origin`, and
+/// how far behind `face`'s plane it reaches. Such a face is found by its normal at the middle of
+/// that edge, and measured at points along its edges. One whose shared edge cannot be evaluated
+/// is left out.
+fn smooth_neighbours(
     k: &Kernel,
     b: &mut Brep,
     (face, e): (FaceId, EdgeId),
     origin: Point3,
-    [normal, off]: [Vec3; 2],
-    tol: f64,
-) -> Result<Option<[f64; 2]>> {
-    const STEPS: u32 = 8;
-    let points = |b: &Brep, e: EdgeId| -> Result<Vec<Vec3>> {
-        let Some(curve) = edge::curve(b, e)? else {
-            return Ok(Vec::new());
-        };
-        let interval = b.edge(e)?.interval;
-        let mut out = Vec::new();
-        for i in 0..=STEPS {
-            let t = interval.evaluate(f64::from(i) / f64::from(STEPS));
-            if let Some(p) = curve.evaluate(k, t, 0, true, false)?.first() {
-                out.push(Vec3::new(p.x, p.y, p.z) - Vec3::new(origin.x, origin.y, origin.z));
-            }
-        }
-        Ok(out)
-    };
-    let mut turns: Option<[f64; 2]> = None;
+    normal: Vec3,
+) -> Result<Vec<(Vec<Vec3>, f64)>> {
+    let mut found = Vec::new();
     for shared in face_p4::edges(b, face, None, false, None)? {
         if shared == e {
             continue;
@@ -432,23 +467,66 @@ fn turns_back(
             if next == face || turned.dot(normal) < 1.0 - SMOOTH {
                 continue;
             }
-            let Ok(starts) = points(b, shared) else {
+            let starts = points_along(k, b, shared, origin).unwrap_or_default();
+            if starts.is_empty() {
                 continue;
-            };
-            let from = starts.iter().map(|p| p.dot(off)).fold(f64::MAX, f64::min);
+            }
             let mut back = 0.0_f64;
             for rim in face_p4::edges(b, next, None, false, None)? {
-                for p in points(b, rim).unwrap_or_default() {
+                for p in points_along(k, b, rim, origin).unwrap_or_default() {
                     back = back.max(-p.dot(normal));
                 }
             }
-            if starts.is_empty() || from <= tol || back <= tol {
-                continue;
-            }
-            turns = Some(turns.map_or([from, back], |[f, d]| [f.min(from), d.max(back)]));
+            found.push((starts, back));
         }
     }
-    Ok(turns)
+    Ok(found)
+}
+
+/// Where a flat face runs on smoothly into faces that turn back behind its plane
+/// ([`CarriedFace::other_turns`]), of its `neighbours` ([`smooth_neighbours`]): `off` is the unit
+/// direction in it away from the edge. One that starts at the edge's line itself (a round of the
+/// wall's upright edge) is left out.
+fn turns_back(neighbours: &[(Vec<Vec3>, f64)], off: Vec3, tol: f64) -> Option<[f64; 2]> {
+    let mut turns: Option<[f64; 2]> = None;
+    for (starts, back) in neighbours {
+        let from = starts.iter().map(|p| p.dot(off)).fold(f64::MAX, f64::min);
+        if from <= tol || *back <= tol {
+            continue;
+        }
+        turns = Some(turns.map_or([from, *back], |[f, d]| [f.min(from), d.max(*back)]));
+    }
+    turns
+}
+
+/// Where the flat face `face` ends in a straight edge along the picked one, on which it runs on
+/// smoothly into a face that turns back ([`CarriedFace::turn`]), of its `neighbours`
+/// ([`smooth_neighbours`]): `off` is the unit direction in it away from the edge's line, through
+/// `origin`. No part of the face lies further off than that edge, within `tol`, so the mouth of a
+/// hole in the face is never taken for its end.
+fn ends_in_turn(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    neighbours: &[(Vec<Vec3>, f64)],
+    origin: Point3,
+    off: Vec3,
+    tol: f64,
+) -> Result<Option<f64>> {
+    if neighbours.is_empty() {
+        return Ok(None);
+    }
+    let mut far = 0.0_f64;
+    for rim in face_p4::edges(b, face, None, false, None)? {
+        for p in points_along(k, b, rim, origin).unwrap_or_default() {
+            far = far.max(p.dot(off));
+        }
+    }
+    let ends = far > tol
+        && neighbours.iter().any(|(starts, back)| {
+            *back > tol && starts.iter().all(|p| (far - p.dot(off)).abs() <= tol)
+        });
+    Ok(ends.then_some(far))
 }
 
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
@@ -549,10 +627,15 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             // in the other face, square to the edge, to the carried face's outward side
             let off = other.cross(along);
             let off = if off.dot(normal) < 0.0 { -off } else { off };
-            turns_back(k, b, (other_face, e), origin, [other, off], tol)?
+            let neighbours = smooth_neighbours(k, b, (other_face, e), origin, other)?;
+            turns_back(&neighbours, off, tol)
         } else {
             None
         };
+        let neighbours = smooth_neighbours(k, b, (face, e), origin, normal)?;
+        // the face lies on the side of the edge the other face's material does not
+        let off = across * -other_side;
+        let turn = ends_in_turn(k, b, face, &neighbours, origin, off, size * TURN)?;
         out.push(CarriedFace {
             face,
             origin,
@@ -567,6 +650,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
+            turn,
         });
     }
     Ok(out)
@@ -2075,8 +2159,37 @@ mod tests {
                     (from - 16.0).abs() < 1e-9 && (back - 4.0).abs() < 1e-9,
                     "{from}, {back}"
                 );
+                assert_eq!(c.turn, None);
             } else {
+                // the wall carried on: it is the one that ends in the round
                 assert_eq!(c.other_turns, None);
+                assert!((c.turn.unwrap() - 16.0).abs() < 1e-9, "{:?}", c.turn);
+                // past its end the space runs up the wall, x across it: from a hair above y = 36,
+                // 10 to either side of the wall's plane and past each end of the edge
+                let room = 10.0;
+                let s = past_turn(
+                    c.along,
+                    c.across,
+                    c.length,
+                    c.other_side,
+                    c.turn.unwrap(),
+                    room,
+                );
+                let [from, to] = s.along;
+                assert!((from + 10.0).abs() < 1e-9 && (to - 20.0).abs() < 1e-9);
+                let area: f64 = (0..4)
+                    .map(|i| {
+                        let (p, q) = (s.outline[i], s.outline[(i + 1) % 4]);
+                        (p[0] * q[1] - q[0] * p[1]) / 2.0
+                    })
+                    .sum();
+                assert!((area - 20.0 * (room - 1e-4)).abs() < 1e-9, "{area}");
+                for p in &s.outline {
+                    let at = Vec3::new(20.0, 20.0, 0.0) + s.x * p[0] + s.y * p[1];
+                    let up = (at.y - 36.0001).abs() < 1e-9 || (at.y - 46.0).abs() < 1e-9;
+                    let side = ((at.x - 20.0).abs() - 10.0).abs() < 1e-9;
+                    assert!(up && side, "{at:?}");
+                }
             }
         }
     }

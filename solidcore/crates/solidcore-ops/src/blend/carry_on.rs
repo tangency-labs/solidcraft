@@ -308,7 +308,23 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
         .any(|s| matches!(ops.boolean(added, s, CarryOnBool::Intersect), Ok(Some(_))))
 }
 
-/// The solids of `space`, which lies beside `c`'s other face.
+/// Whether the material `fill` that a blend adds to the body with `c` carried on reaches past the
+/// face's own end, where it turns back smoothly ([`CarriedFace::past_turn`]): the blend touches the
+/// slab there, but on the body it rolls on over the face that turns back, and what is kept over
+/// the face's outline stops short of it. `true` too where a step fails, as in [`lacks_blend_of`].
+fn runs_past_turn<O: CarryOnOps>(ops: &O, c: &CarriedFace, fill: &O::Body, room: f64) -> bool {
+    let Some(past) = c.past_turn(room) else {
+        return false;
+    };
+    let Ok(space) = beside_other(ops, c, &past) else {
+        return true;
+    };
+    space
+        .iter()
+        .any(|s| !matches!(ops.boolean(fill, s, CarryOnBool::Intersect), Ok(None)))
+}
+
+/// The solids of `space`, which lies beside `c`'s other face, or past `c`'s own end.
 fn beside_other<O: CarryOnOps>(
     ops: &O,
     c: &CarriedFace,
@@ -557,7 +573,12 @@ fn over_holes<O: CarryOnOps>(
 /// loses the carried face, or whose blend adds material behind the other face
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
 /// taken only where it has all of the blend that the one before it has in front of its other face,
-/// but for what stands over the open bores of that face ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
+/// but for what stands over the open bores of that face ([`lacks_blend_of`]). And after any face
+/// that did not build, a face that ends in a smooth turn back is taken only where its blend stays
+/// on the face ([`runs_past_turn`]): the body's own blend rolls on over what the face turns into,
+/// and the one kept stops short (solidcraft#38792). The first face tried is not asked: some bodies
+/// without any hole build only that way. `Ok(None)` where no face builds and none failed at a
+/// later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -570,7 +591,7 @@ pub fn carry_on<O: CarryOnOps>(
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
     let filled = RefCell::new(None::<FilledBehind<O::Body>>);
     // `Err(None)`: the face does not apply.
-    let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
+    let carry = |c: &CarriedFace, first: bool| -> Result<_, Option<StepFailure<O::Error>>> {
         let plane = Plane {
             origin: v(c.origin),
             x: v(c.along),
@@ -616,6 +637,9 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
+        if !first && runs_past_turn(ops, c, &fill, room.room) {
+            return Err(None);
+        }
         let prism = ops
             .thicken_both_sides(&sheet, room.thickness)
             .map_err(failed("thickening the flat face's sheet"))?;
@@ -733,8 +757,8 @@ pub fn carry_on<O: CarryOnOps>(
         }
     };
     let mut first = None;
-    for c in found {
-        match carry(c) {
+    for (i, c) in found.iter().enumerate() {
+        match carry(c, i == 0) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}
             Err(Some(f)) => {

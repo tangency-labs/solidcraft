@@ -10689,6 +10689,9 @@ pub struct CarriedFace {
     /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
     /// edge's line, and how far back.
     pub other_turns: Option<[f64; 2]>,
+    /// Where the face itself ends in a straight edge along this one, on which it runs on smoothly
+    /// into a face that turns back behind its plane: how far from the edge's line.
+    pub turn: Option<f64>,
 }
 
 impl CarriedFace {
@@ -10740,6 +10743,24 @@ impl CarriedFace {
                 v(self.across),
                 self.length,
                 other,
+                room,
+            )
+        })
+    }
+
+    /// The space over the slab past the face's own end, where that is a smooth turn back (the
+    /// kernel's [`solidcore::blend::carried_face::past_turn`]): a blend that adds material there
+    /// touches the slab where the body turns away from it.
+    #[must_use]
+    pub fn past_turn(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.turn.map(|turn| {
+            solidcore::blend::carried_face::past_turn(
+                v(self.along),
+                v(self.across),
+                self.length,
+                self.other_side,
+                turn,
                 room,
             )
         })
@@ -10832,6 +10853,7 @@ fn carried_face_indices(
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
+            turn: c.turn,
         });
     }
     Ok(Ok(out))
@@ -10901,6 +10923,7 @@ pub fn raised_ordered(
             other_side: c.other_side,
             other: None,
             other_turns: None,
+            turn: None,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         let faces: Option<Vec<usize>> = raised
