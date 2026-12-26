@@ -17568,6 +17568,23 @@ mod settings_search_tests {
             h.app.preferences.language = "en".into();
             // The plugin limits are folded away by default: unfolded, their fields are read too.
             h.app.preferences.plugin_limits_expanded = true;
+            // Complete discovery before opening Assistant so the agent row never depends on installed tools or timing.
+            #[cfg(not(target_arch = "wasm32"))]
+            if page == crate::prefs::PAGE_ASSISTANT {
+                use crate::agent_chat::discover::{Detection, Found, Login};
+                h.app.agent_chat.detection = Some(Detection {
+                    found: vec![Found {
+                        id: "fixture",
+                        name: "Fixture agent",
+                        argv: vec!["solidcraft-fixture-agent".into(), "--acp".into()],
+                        version: None,
+                        login: Login::Unknown,
+                        problem: None,
+                        install: "",
+                    }],
+                    ..Default::default()
+                });
+            }
             crate::prefs::open_at(&mut h.app, page);
             h.frames(6);
             let body = crate::scenario::rect_of("prefs:page_body").unwrap();
@@ -17576,6 +17593,7 @@ mod settings_search_tests {
             let rows = solidcraft_ui_registry::rects("dialog:row:");
             let tree = h.output.accesskit_update.as_ref().unwrap();
             let mut settings = 0;
+            let mut saw_agent_permissions = false;
             for (_, node) in &tree.nodes {
                 let role = node.role();
                 if !matches!(
@@ -17593,6 +17611,9 @@ mod settings_search_tests {
                 settings += 1;
                 let row =
                     rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if role == Role::ComboBox && row == Some("Permissions") {
+                    saw_agent_permissions = true;
+                }
                 if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
                     continue;
                 }
@@ -17605,6 +17626,9 @@ mod settings_search_tests {
                 // "Cmd + modifiers": the same control as the listed "Ctrl + modifiers".
                 let name = if name == "Cmd + modifiers" { "Ctrl + modifiers" } else { name };
                 missing.insert((page, name.to_owned()));
+            }
+            if cfg!(not(target_arch = "wasm32")) && page == crate::prefs::PAGE_ASSISTANT {
+                assert!(saw_agent_permissions, "Assistant did not draw the discovered agent's Permissions dropdown");
             }
             // A build without usage statistics has only a note on the Privacy page.
             let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
