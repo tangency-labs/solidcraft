@@ -1236,6 +1236,9 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("sketch.insert_airfoil", None),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
+        ("config.keygen", Some("file")),
+        ("config.sign", Some("file")),
+        ("config.verify", Some("file")),
         ("library.places.add", Some("app")),
         ("doc.open", Some("doc")),
         ("doc.info", Some("doc")),
@@ -1607,6 +1610,15 @@ fn drawing_file_commands_use_granted_folders_with_read_and_write_scopes() {
     let denied_export = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg", "path": "grant:outbox/no.svg"}));
     assert!(matches!(&denied_export, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_export:?}");
     no_file.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    for (id, params) in [
+        ("config.keygen", json!({"out": "grant:outbox/key"})),
+        ("config.sign", json!({"key": "grant:shop/key", "document": "grant:outbox/document.json"})),
+        ("config.verify", json!({"public_key": "00", "document": "grant:outbox/document.json"})),
+    ] {
+        let denied = no_file.run_command(id, &params);
+        assert!(matches!(&denied, Err(HostError::PermissionDenied { permission }) if permission.contains("file")), "{id}: {denied:?}");
+    }
+    assert!(!outbox.join("key").exists(), "no key is made without `file`");
     let clear_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": null}));
     assert!(!matches!(&clear_logo, Err(HostError::PermissionDenied { .. })), "clearing a logo needs no `file`: {clear_logo:?}");
     let denied_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"}));

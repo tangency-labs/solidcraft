@@ -5,5 +5,6 @@
   "OrganizationName": "Example Corp",
   "UpdateMaxVersion": "0.56.0",
   "UpdateFeedUrl": "https://updates.example.org/solidcraft/latest.json",
-  "SettingsProfile": "/etc/solidcraft/profile.json"
+  "SettingsProfile": "/etc/solidcraft/profile.json",
+  "ShowManagedIndicator": 1
 }

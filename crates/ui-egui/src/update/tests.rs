@@ -1994,6 +1994,22 @@ fn the_update_window_shows_notes_in_the_interface_language_from_the_check() {
 }
 
 #[test]
+fn managed_config_pinned_transport() {
+    use crate::managed_fetch::{cache_path, fetch_https, fetch_pinned, verify_digest};
+    // The digest is SHA-256("abc"), independently specified by the SHA-256 test vectors.
+    const DIGEST: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(verify_digest(b"abc", DIGEST).is_ok());
+    assert!(verify_digest(b"tampered", DIGEST).is_err());
+    assert!(verify_digest(b"abc", &DIGEST.to_uppercase()).is_err());
+    assert!(fetch_https("http://example.org/theme.json", 256).is_err());
+    assert!(fetch_pinned("http://example.org/theme.json", DIGEST, 256).is_err());
+    assert!(fetch_pinned("https://example.org/theme.json", "bad", 256).is_err());
+    assert!(cache_path("../theme", DIGEST).is_none());
+    assert!(cache_path("theme", "../../policy").is_none());
+    assert!(cache_path("", DIGEST).is_none());
+}
+
+#[test]
 fn update_max_version_caps_offers_and_ignores_invalid_policy() {
     let mut h = crate::scenario::Harness::new();
     let current = parse_version(current_version()).unwrap();

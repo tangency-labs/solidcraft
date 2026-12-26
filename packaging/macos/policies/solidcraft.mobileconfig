@@ -32,6 +32,9 @@
       <string>com.example.solidcraft-policy.settings</string>
       <key>PayloadUUID</key>
       <string>6F1A6C55-2B5E-4C1F-9C3B-0B2C2D5E8A02</string>
+      <!-- Optional: omit for locks only; 0 hides the badge; 1 shows it for any policy. -->
+      <key>ShowManagedIndicator</key>
+      <integer>1</integer>
       <key>PayloadDisplayName</key>
       <string>SolidCraft</string>
       <key>Recommended</key>

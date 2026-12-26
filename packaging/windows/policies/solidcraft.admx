@@ -638,6 +638,16 @@
         <text id="LogFolder" valueName="LogFolder" maxLength="4096" required="true" expandable="true" />
       </elements>
     </policy>
+    <policy name="ShowManagedIndicator" class="Both" displayName="$(string.ShowManagedIndicator)" explainText="$(string.ShowManagedIndicator_Explain)" presentation="$(presentation.ShowManagedIndicator)" key="Software\Policies\SolidCraft" valueName="ShowManagedIndicator">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_54" />
+      <enabledValue>
+        <decimal value="1" />
+      </enabledValue>
+      <disabledValue>
+        <decimal value="0" />
+      </disabledValue>
+    </policy>
     <policy name="RecommendedDefaultUnits" class="Both" displayName="$(string.DefaultUnits)" explainText="$(string.RecommendedDefaultUnits_Explain)" presentation="$(presentation.DefaultUnits)" key="Software\Policies\SolidCraft\Recommended">
       <parentCategory ref="Recommended" />
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />

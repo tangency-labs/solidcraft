@@ -135,6 +135,7 @@ mod holes;
 mod join_pieces;
 mod living_hinge;
 mod loft_handles;
+pub(crate) mod managed_config;
 mod tab_slot;
 mod terminals;
 mod thread_engagement;
@@ -1147,6 +1148,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_sketch::COMMANDS.iter());
     v.extend(drawing_view::COMMANDS.iter());
     v.extend(settings::COMMANDS.iter());
+    v.extend(managed_config::COMMANDS.iter());
     v.extend(diagnostics::COMMANDS.iter());
     v.extend(drawing_ui::COMMANDS.iter());
     v.extend(render::COMMANDS.iter());

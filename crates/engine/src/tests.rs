@@ -18347,6 +18347,78 @@ pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str
     assert!(!built.scene.fonts.is_empty());
 }
 
+#[test]
+fn managed_config_sign_verify_rejects_tampering_and_wrong_key() {
+    use crate::config_signing::{hex, sign, verify};
+    let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+    let other = ed25519_dalek::SigningKey::from_bytes(&[18; 32]);
+    let document = br#"{"Policies":{"CheckForUpdates":1}}"#;
+    let signature = sign(document, &hex(&key.to_bytes())).unwrap();
+    assert!(verify(document, &signature, &hex(&key.verifying_key().to_bytes())).is_ok());
+    assert!(verify(b"{}", &signature, &hex(&key.verifying_key().to_bytes())).is_err());
+    assert!(verify(document, &signature, &hex(&other.verifying_key().to_bytes())).is_err());
+    assert!(verify(document, "junk", &hex(&key.verifying_key().to_bytes())).is_err());
+}
+
+#[test]
+fn managed_config_signing_commands_have_schemas_and_verify_public_key_only() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-config-signing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let private = dir.join("key");
+    let doc = dir.join("document.json");
+    std::fs::write(&doc, br#"{"Policies":{"CheckForUpdates":1}}"#).unwrap();
+    let mut session = crate::Session::default();
+    let made = session.execute("config.keygen", &serde_json::json!({"out":private})).unwrap();
+    let public = made["public_key"].as_str().unwrap();
+    session.execute("config.sign", &serde_json::json!({"key":private,"document":doc})).unwrap();
+    std::fs::remove_file(&private).unwrap();
+    assert!(session.execute("config.verify", &serde_json::json!({"public_key":public,"document":doc})).is_ok());
+    std::fs::write(&doc, b"{}").unwrap();
+    assert!(session.execute("config.verify", &serde_json::json!({"public_key":public,"document":doc})).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The signing commands read and write only inside the caller's folders: a key, its public half,
+/// a document and its signature outside them, or written to a folder granted for reading, are
+/// refused before anything is made.
+#[test]
+fn managed_config_signing_commands_stay_inside_the_callers_folders() {
+    use solidcraft_io::vfs::{PathScope, scoped};
+    let root = std::env::temp_dir().join(format!("solidcraft-config-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (inside, outside) = (root.join("inside"), root.join("outside"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("document.json"), b"{}").unwrap();
+    }
+    let mut session = crate::Session::default();
+    let made = session.execute("config.keygen", &serde_json::json!({"out": outside.join("key")})).unwrap();
+    let public = made["public_key"].as_str().unwrap().to_owned();
+    std::fs::copy(outside.join("key"), inside.join("own")).unwrap();
+    let sign =
+        |key: &std::path::Path, folder: &std::path::Path| ("config.sign", serde_json::json!({"key": key, "document": folder.join("document.json")}));
+    let mut refused = |scope: PathScope, (id, params): (&str, serde_json::Value)| {
+        let said = scoped(Some(scope), || session.execute(id, &params));
+        assert!(said.is_err(), "{id} {params}: {said:?}");
+    };
+    let own = || PathScope::new([inside.clone()]);
+    refused(own(), ("config.keygen", serde_json::json!({"out": outside.join("new")})));
+    refused(own(), sign(&outside.join("key"), &inside));
+    refused(own(), sign(&inside.join("own"), &outside));
+    refused(own(), ("config.verify", serde_json::json!({"public_key": public, "document": outside.join("document.json")})));
+    let reading = || own().with_read_only([outside.clone()]);
+    refused(reading(), ("config.keygen", serde_json::json!({"out": outside.join("new")})));
+    refused(reading(), sign(&inside.join("own"), &outside));
+    for left in ["new", "new.pub", "document.json.sig"] {
+        assert!(!outside.join(left).exists() && !inside.join(left).exists(), "{left} was written");
+    }
+    let (id, params) = sign(&inside.join("own"), &inside);
+    scoped(Some(own()), || session.execute(id, &params)).unwrap();
+    assert!(inside.join("document.json.sig").is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The constraint a drag lets go on takes its `params` as an object too.
 #[test]
 fn a_drag_end_constraint_whose_params_are_not_an_object_is_refused() {
