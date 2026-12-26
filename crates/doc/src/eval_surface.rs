@@ -1822,7 +1822,7 @@ fn untrim_pick_error(at: &str, e: DocError) -> DocError {
 /// Untrim's faces `picks` (its `face`, then its `additional_faces`, #34052), each untrimmed as
 /// [`UntrimAsk`] says. A surface body's faces are untrimmed where they are when asked, one after
 /// another on the body (each followed by the kernel's history of the untrims so far, refused where
-/// there is none or it leads to several faces; one merged into the face of an earlier pick is
+/// there is none or it leads to several faces; one merged into the face of another pick is
 /// untrimmed with it, said so), and the body replaced once; any other face is copied out as a new
 /// surface body of its own, named in pick order, from the model its own pick was made in
 /// ([`UntrimFace::shown_pick`]), as an Untrim of that face alone would make it. A pick on a face
@@ -1846,7 +1846,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[Untri
     // said so (#34053).
     let mut span_only: Vec<UntrimFace> = Vec::new();
     let mut again: Vec<&UntrimFace> = Vec::new();
-    // A pick whose face an earlier pick's untrim in place merged into its own (#34054): that face
+    // A pick whose face another pick's untrim in place merged into its own (#34054): that face
     // is untrimmed once, said so.
     let mut merged: Vec<&UntrimFace> = Vec::new();
     // The faces an untrim in place left with free edges, by body (#34054): a face sewn into a
@@ -1897,6 +1897,13 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[Untri
             } else {
                 kept.push((pick, fi));
             }
+        }
+        // With the outer boundary kept, a face without holes can only be done by being merged into
+        // another picked one (the disc sewn into the hole of a square): those with holes go first,
+        // so that the picks' order doesn't matter.
+        if ask.outer == kernel::UntrimOuter::Kept {
+            let topology = mb.body.topology();
+            kept.sort_by_key(|(_, fi)| topology.face_loops(*fi).is_some_and(|loops| loops.len() < 2));
         }
         let mut current = mb.clone();
         // The faces of `mb` each face of `current` came from, by the history of the untrims so far
@@ -2021,7 +2028,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[Untri
         append_warning(
             warning,
             format!(
-                "Untrim: `{}` at {} picks a face an earlier pick's untrim merged into its own face: it is untrimmed with that face.",
+                "Untrim: `{}` at {} picks a face another pick's untrim merged into its own face: it is untrimmed with that face.",
                 pick.body, pick.point.0
             ),
         );

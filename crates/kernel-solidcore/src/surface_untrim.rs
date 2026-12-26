@@ -13,6 +13,7 @@
 //! own edges. The body goes to SMLib tagged as operand 0, so the result's history comes from
 //! SMLib's tags: the untrimmed face is the face it was, trimmed differently.
 
+use solidcore_ops::untrim::{CLOSED_IN_PLACE, SOLID_IN_PLACE};
 use solidcore_record::Vec3;
 use solidcraft_smlib::history::Order;
 use solidcraft_smlib::trim::{Holes, Outer};
@@ -100,6 +101,10 @@ pub fn untrim_noted(body: &Body, face: usize, holes: UntrimHoles, outer: impl In
     };
     let (r, freed) = tagged.untrim_face_noted(at, reach, which, outer, in_place).map_err(|e| match e {
         solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid("no hole of the face at a picked point".into()),
+        // a hole that can't be taken away for what is sewn into it: said where that is (#34054)
+        solidcraft_smlib::Error::Unported(why) if why == SOLID_IN_PLACE || why == CLOSED_IN_PLACE => {
+            KernelError::Failed(format!("not supported yet: {why}{}", sewn_into_holes(body, &record, face)))
+        }
         // ops' reason: what about this face it cannot untrim
         solidcraft_smlib::Error::Unported(why) => KernelError::Failed(format!("not supported yet: {why}")),
         solidcraft_smlib::Error::Unsupported => KernelError::Failed("not supported yet: untrimming this face".into()),
@@ -129,6 +134,31 @@ pub fn untrim_noted(body: &Body, face: usize, holes: UntrimHoles, outer: impl In
         _ => None,
     };
     Ok((out.with_checked_history(history, &crate::record::counts(&[body])), freed))
+}
+
+/// Most faces [`sewn_into_holes`] gives a point of.
+const MAX_SEWN_SAID: usize = 5;
+
+/// Where the faces sewn into the holes of `body`'s face `face` are, for a refusal: a point inside
+/// each, the first [`MAX_SEWN_SAID`] in face order (nothing for a face the kernel gives no point of).
+fn sewn_into_holes(body: &Body, record: &solidcore_record::brep::Brep, face: usize) -> String {
+    use solidcore_record::brep::Loop;
+    let edges = record.faces.get(face).into_iter().flat_map(|f| f.loops.iter().skip(1)).flat_map(|l| match l {
+        Loop::Edges { edges } => edges.as_slice(),
+        Loop::Vertex { .. } => &[],
+    });
+    let mut sewn: Vec<usize> =
+        edges.filter_map(|u| record.edges.get(u.edge as usize)).flat_map(|e| &e.uses).map(|u| u.face as usize).filter(|&f| f != face).collect();
+    sewn.sort_unstable();
+    sewn.dedup();
+    let more = sewn.len().saturating_sub(MAX_SEWN_SAID);
+    let at: Vec<String> = sewn.iter().take(MAX_SEWN_SAID).filter_map(|&f| face_point(body, f).ok()).map(crate::text::point_text).collect();
+    match at.as_slice() {
+        [] => String::new(),
+        [one] if more == 0 => format!(": the face at {one} is sewn into its hole"),
+        _ if more > 0 => format!(": the faces at {} and {more} more are sewn into its holes", at.join(", ")),
+        _ => format!(": the faces at {} are sewn into its holes", at.join(", ")),
+    }
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
@@ -706,6 +736,72 @@ mod tests {
         let (out, freed) = untrim_noted(&b, a, UntrimHoles::All, UntrimOuter::Kept, true).unwrap();
         assert_eq!((freed, inner_loops(&out), free_edges(&out)), (vec![1 - a], 0, 6));
         assert!(rel(measure(&out).unwrap().area, 800.0 + ring_wall) < 1e-3);
+    }
+
+    /// The box 20 × 20 × 10, and a circle of diameter 10 round (10, 10).
+    fn closed_box() -> (Body, Loop2) {
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]);
+        let solid = extrude(&Plane::XY, &[Region2 { outer: square, holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
+        (solid, Loop2::circle(Vec2::new(10.0, 10.0), 5.0))
+    }
+
+    /// The box as a closed surface body, its top split by the circle into the holed square and a
+    /// disc on the same plane: a closed sheet has a second region, empty space, and is no solid. The
+    /// disc merges into the square: six faces, 2 · 400 + 4 · 200 = 1600 mm², no hole. With the outer
+    /// boundary kept the body is as closed as before and no face is named. With it restored the
+    /// square is on its own (8 free edges: its sides and what they were sewn to), the four walls
+    /// named; 0.73.0 left the disc lying free over it too, 1600 + 25π.
+    #[test]
+    fn a_disc_sewn_into_the_hole_of_a_closed_surface_merges_in() {
+        let (solid, circle) = closed_box();
+        let top = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
+        let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]);
+        let holed = crate::patch_region(&top, &Region2 { outer: square, holes: vec![circle.clone().reversed()] }).unwrap();
+        let disc = crate::patch_region(&top, &Region2 { outer: circle, holes: vec![] }).unwrap();
+        let walls = [(0.0, 10.0), (20.0, 10.0), (10.0, 0.0), (10.0, 20.0)].map(|(x, y)| Vec3::new(x, y, 5.0));
+        let others = crate::copy_faces(&solid, &[walls.as_slice(), &[Vec3::new(2.0, 2.0, 0.0)]].concat()).unwrap();
+        let b = crate::as_surface(&crate::stitch(&[&holed, &disc, &others], 1e-3).unwrap()).unwrap();
+        assert_eq!((b.is_surface(), b.face_count(), free_edges(&b)), (true, 7, 0), "a closed surface");
+        let a = face_at(&b, Vec3::new(2.0, 2.0, 10.0));
+        let mut sides = walls.map(|p| face_at(&b, p)).to_vec();
+        sides.sort_unstable();
+        for (outer, free, named) in [(UntrimOuter::Kept, 0, vec![]), (UntrimOuter::Span, 8, sides)] {
+            let (out, freed) = untrim_noted(&b, a, UntrimHoles::All, outer, true).unwrap();
+            assert_eq!((out.is_surface(), out.face_count(), inner_loops(&out), free_edges(&out)), (true, 6, 0, free), "{outer:?}");
+            assert!(rel(measure(&out).unwrap().area, 1600.0) < 1e-9, "{outer:?}: {}", measure(&out).unwrap().area);
+            assert_eq!(freed, named, "{outer:?}");
+            if outer == UntrimOuter::Kept {
+                assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+            }
+        }
+    }
+
+    /// The box with a blind hole of diameter 10, 4 deep, as a closed surface body. The hole's wall is
+    /// not on the top's plane, and the top made whole would leave it inside with a free edge:
+    /// refused with the outer boundary kept (0.73.0 refused it too), saying where the wall is. With
+    /// the outer boundary restored it builds as in 0.73.0: eight faces, 2 · 400 + 4 · 200 and the
+    /// hole's wall and floor, 2π · 5 · 4 + 25π = 65π: 1804.204 mm². Free are the square's sides, the
+    /// box walls' top edges and the hole's rim; the box walls and the hole's wall are named.
+    #[test]
+    fn a_blind_hole_in_a_closed_surface_is_refused_saying_where_or_left_free() {
+        let (solid, circle) = closed_box();
+        let pin = extrude(&Plane::XY, &[Region2 { outer: circle, holes: vec![] }], 6.0, 10.0).unwrap().pop().unwrap();
+        let b = crate::as_surface(&crate::boolean(&solid, &pin, crate::BoolOp::Cut).unwrap().unwrap()).unwrap();
+        assert_eq!((b.is_surface(), b.face_count(), free_edges(&b)), (true, 8, 0), "a closed surface");
+        let a = face_at(&b, Vec3::new(2.0, 2.0, 10.0));
+        let wall = face_at(&b, Vec3::new(15.0, 10.0, 8.0));
+        let refused = untrim_noted(&b, a, UntrimHoles::All, UntrimOuter::Kept, true).unwrap_err().to_string();
+        let at = crate::text::point_text(face_point(&b, wall).unwrap());
+        assert!(refused.contains(&format!("not supported yet: {CLOSED_IN_PLACE}: the face at {at} is sewn into its hole")), "{refused}");
+        let (out, freed) = untrim_noted(&b, a, UntrimHoles::All, UntrimOuter::Span, true).unwrap();
+        assert_eq!((out.face_count(), inner_loops(&out), free_edges(&out)), (8, 0, 9));
+        let mut named: Vec<usize> =
+            [(0.0, 10.0), (20.0, 10.0), (10.0, 0.0), (10.0, 20.0)].iter().map(|&(x, y)| face_at(&b, Vec3::new(x, y, 5.0))).collect();
+        named.push(wall);
+        named.sort_unstable();
+        assert_eq!(freed, named);
+        let want = 1600.0 + 65.0 * PI;
+        assert!(rel(measure(&out).unwrap().area, want) < 1e-3, "{} vs {want}", measure(&out).unwrap().area); // (measured on meshes)
     }
 
     /// Two half discs (y ≥ 10 and y ≤ 10) filling the hole, both on the plane, sewn to the square

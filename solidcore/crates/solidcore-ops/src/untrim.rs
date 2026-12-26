@@ -20,7 +20,6 @@ use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::surface::surface::{Surface, SurfaceKind};
-use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{copy_source_ref, CopyNotifyState};
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, delete_face, new_brep, split_disconnected_shells, with_kernel_callbacks,
@@ -274,8 +273,9 @@ fn rebuild_hole(
 /// - [`Error::Argument`]: a face or edge past the record's list, an edge on no hole of the
 ///   face, or no hole asked for without `outer`;
 /// - [`Error::Unsupported`] (with what): a face with no loop or surface, a hole of a face of a
-///   solid taken away in place (it would open the solid), a hole edge the face itself uses
-///   again, an outer loop with no box, a hole edge with no curve;
+///   solid or of a closed sheet taken away in place, its outer boundary kept, while a face that
+///   doesn't merge into it is sewn there ([`SOLID_IN_PLACE`], [`CLOSED_IN_PLACE`]), a hole edge
+///   the face itself uses again, an outer loop with no box, a hole edge with no curve;
 /// - [`Error::Empty`]: the face not copied out as one face;
 /// - [`Error::Exception`]: a kept hole that does not close round one disc when rebuilt;
 /// - the kernel's errors.
@@ -459,10 +459,7 @@ pub fn untrim_face_noted(
             Vec::new()
         };
         if in_place {
-            match merge_sewn_holes(k, &mut w, f, &removed, along.is_none())? {
-                Ok(now) => removed = now,
-                Err(e) => return Ok(Err(e)),
-            }
+            removed = merge_sewn_holes(k, &mut w, f, &removed, along.is_none())?;
             // and the faces sewn to what the merged faces brought (their holes' edges)
             for (g, edges) in sharing_faces(&w, f)? {
                 match sharing.iter_mut().find(|(x, _)| *x == g) {
@@ -483,6 +480,13 @@ pub fn untrim_face_noted(
         };
         let freed_from = |w: &Brep, now: FaceId| freed_faces(w, now, &sharing, &record_faces);
         if outer == Outer::Kept {
+            // a hole still there is sewn to a face that stays apart, or lamina: then the face has
+            // one region on both sides
+            if in_place && !removed.is_empty() {
+                if let Some(why) = parted_regions(&w, f)? {
+                    return Ok(Err(Error::Unsupported(why)));
+                }
+            }
             let mut kept_for_others = false;
             for &l in &removed {
                 for e in loop_edges(&w, l)?.into_iter().flatten() {
@@ -676,10 +680,32 @@ fn freed_faces(
 pub const SOLID_IN_PLACE: &str =
     "taking a hole of a solid's face away in place (it would open the solid)";
 
-/// Whether `b` holds material: it has a region besides the infinite one (a solid's inside; a
-/// body of sheets has the infinite region alone, the kernel's `is_sheets`).
-fn holds_material(b: &Brep) -> solidcore::Result<bool> {
-    Ok(brep_p1::regions(b, None)?.len() > 1)
+/// The refusal of a hole of a closed sheet's face taken away in place where a face sewn into it
+/// stays apart: that face, on the closed sheet's inside and outside until then, would lie on one
+/// side of it alone.
+pub const CLOSED_IN_PLACE: &str =
+    "taking a hole of a closed surface's face away in place when a face sewn into it can't be merged in";
+
+/// Why a hole of `f` that is still sewn to another face can't be taken away with the outer
+/// boundary kept: `f` parts two regions of `b`, a solid's inside ([`SOLID_IN_PLACE`]) or a closed
+/// sheet's ([`CLOSED_IN_PLACE`]) from the space round it, and the face left with free edges would
+/// have one of them on each side, though the two meet round its free edges. `None` where `f` has one
+/// region on both sides, as a sheet that is not closed has. Read of `f` alone: a body may hold
+/// sheets, closed sheets and solids side by side. The infinite region is void in every body (the
+/// kernel makes it so, and marks it so wherever it sets it); one the kernel is unsure of counts as
+/// material.
+fn parted_regions(b: &Brep, f: FaceId) -> solidcore::Result<Option<&'static str>> {
+    let sides = face_p2::face_side_regions(b, f)?;
+    let [x, y] = sides;
+    if x == y {
+        return Ok(None);
+    }
+    for r in sides.into_iter().flatten() {
+        if b.region(r)?.is_void() != 1 {
+            return Ok(Some(SOLID_IN_PLACE));
+        }
+    }
+    Ok(Some(CLOSED_IN_PLACE))
 }
 
 /// Most rounds of [`merge_sewn_holes`]: each merges at least one face into the face, so a
@@ -718,16 +744,13 @@ fn surface_kind(
 /// Round after round until none merges; with `every`, the holes the
 /// merged faces bring are taken too. Returns the holes of `f` to take away now: those holding
 /// an edge asked for that is still there (with `every`, all of `f`'s inner loops).
-///
-/// A solid's face is refused when a hole taken away is sewn to another face: taking it away
-/// in place would open the solid.
 fn merge_sewn_holes(
     k: &mut Kernel,
     b: &mut Brep,
     f: FaceId,
     removed: &[LoopId],
     every: bool,
-) -> solidcore::Result<Result<Vec<LoopId>>> {
+) -> solidcore::Result<Vec<LoopId>> {
     let mut asked: Vec<EdgeId> = Vec::new();
     for &l in removed {
         asked.extend(loop_edges(b, l)?.into_iter().flatten());
@@ -763,9 +786,6 @@ fn merge_sewn_holes(
         }
         if sewn.is_empty() {
             break;
-        }
-        if holds_material(b)? {
-            return Ok(Err(Error::Unsupported(SOLID_IN_PLACE)));
         }
         // the edges between the faces sewn in, which they bring to the face as they merge (two
         // half discs filling one hole: their diameter); not an edge one shares with `f`
@@ -827,7 +847,7 @@ fn merge_sewn_holes(
             break;
         }
     }
-    Ok(Ok(holes))
+    Ok(holes)
 }
 
 #[cfg(test)]

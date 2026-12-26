@@ -10477,22 +10477,115 @@ mod tests {
         }
     }
 
-    /// #34054 with #34052's several faces: the square picked, then the disc sewn into its hole. The
-    /// square's untrim merges the disc into it (one face of 20 · 20 = 400 mm²), so the disc's pick
-    /// now lies on the face already untrimmed: it is untrimmed once, said so, kept and restored
-    /// outer boundary alike (without the outer boundary, a second untrim of the whole square
-    /// would have found no hole and failed the feature).
+    /// #34054 with #34052's several faces: the square and the disc sewn into its hole, picked in
+    /// either order, the outer boundary kept. The square's untrim merges the disc into it (one face
+    /// of 20 · 20 = 400 mm²), so the disc's pick is untrimmed with it, once, said so. (On its own
+    /// the disc has no hole to take away: done first, it would have failed the feature.) With the
+    /// outer boundary restored and the square first, the same.
     #[test]
     fn untrim_in_place_of_a_square_and_the_disc_merged_into_it_untrims_once() {
-        for outer in [false, true] {
+        let (square, disc) = (json!({"body": "A", "point": [2, 2, 0]}), json!({"body": "A", "point": [10, 10, 0]}));
+        for (faces, outer) in [([&square, &disc], false), ([&disc, &square], false), ([&square, &disc], true)] {
             let mut s = Session::default();
             sewn_into_the_hole(&mut s, "A", 0.0, "surface.patch", json!({}));
-            let faces = json!([{"body": "A", "point": [2, 2, 0]}, {"body": "A", "point": [10, 10, 0]}]);
             let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": outer}));
             let said = reply["warning"].as_str().unwrap_or_default();
-            assert!(said.contains("merged into its own face: it is untrimmed with that face"), "{outer}: {reply}");
-            assert!((area(&s, "A") - 400.0).abs() < 1e-9, "{outer}: {}", area(&s, "A"));
-            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{outer}");
+            assert!(
+                said.contains("`A` at [10, 10, 0] picks a face another pick's untrim merged into its own face: it is untrimmed with that face"),
+                "{faces:?} {outer}: {reply}"
+            );
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9, "{faces:?} {outer}: {}", area(&s, "A"));
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{faces:?} {outer}");
+        }
+        // The disc alone still has nothing to take away.
+        let mut s = Session::default();
+        sewn_into_the_hole(&mut s, "A", 0.0, "surface.patch", json!({}));
+        let refused = s.execute("surface.untrim", &json!({"faces": [disc], "in_place": true})).unwrap_err().to_string();
+        assert!(refused.contains("the face has no holes"), "{refused}");
+    }
+
+    /// The box 20 × 20 × 10 `B`, its top split by the Ø10 circle round (10, 10), and its seven faces
+    /// copied and sewn into the closed surface body `S`.
+    fn untrim_closed_sheet(s: &mut Session) {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "B"}));
+        run(s, "sketch.create", json!({"name": "C", "plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.split_face", json!({"faces": [[2, 2, 10]], "body": "B", "sketch": "C"}));
+        let faces = json!([[2, 2, 10], [10, 10, 10], [0, 10, 5], [20, 10, 5], [10, 0, 5], [10, 20, 5]]);
+        run(s, "surface.offset", json!({"faces": faces, "distance": 0, "body_name": "S"}));
+        run(s, "surface.offset", json!({"faces": [[2, 2, 0]], "body": "B", "distance": 0, "body_name": "Bottom"}));
+        run(s, "surface.stitch", json!({"bodies": ["S", "Bottom"], "stays_surface": true}));
+        let st = s.world_state().unwrap();
+        let body = &st.body("S").unwrap().body;
+        assert_eq!((body.is_surface(), body.face_count()), (true, 7));
+    }
+
+    /// A closed surface body is not a solid: Untrim in place merges the disc into the square of its
+    /// top as on an open sheet, 2 · 400 + 4 · 20 · 10 = 1600 mm² in six faces. With the outer
+    /// boundary kept nothing is said; restored, the square is on its own and the four walls it was
+    /// sewn to are named. 0.73.0 refused the first and left the disc free over the second (1600 +
+    /// 25π = 1678.540).
+    #[test]
+    fn untrim_in_place_merges_a_disc_in_a_closed_surface() {
+        for (outer, named) in [(false, 0), (true, 4)] {
+            let mut s = Session::default();
+            untrim_closed_sheet(&mut s);
+            let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "S", "point": [2, 2, 10]}, "in_place": true, "outer": outer}));
+            assert!((area(&s, "S") - 1600.0).abs() < 1e-6, "{outer}: {}", area(&s, "S"));
+            let st = s.world_state().unwrap();
+            let body = &st.body("S").unwrap().body;
+            assert_eq!((body.is_surface(), body.face_count()), (true, 6), "{outer}");
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert_eq!(said.matches("face ").count(), named, "{outer}: {reply}");
+            assert_eq!(said.contains("of `S` are left with free edges where they were sewn to the untrimmed face"), outer, "{reply}");
+        }
+    }
+
+    /// `untrim-closed-sheet-outer-0.73.0.sc`, written by the 0.73.0 release CLI: the design of
+    /// [`untrim_in_place_merges_a_disc_in_a_closed_surface`] with the outer boundary restored, the
+    /// disc left free over the square: 1600 + 25π. It opens showing that, is said to come out
+    /// differently, not to fail, and undo shows it rebuilt: 1600 in six faces.
+    #[test]
+    fn an_untrim_in_place_of_a_closed_surface_saved_by_0_73_0_says_it_came_out_differently() {
+        let saved = 1600.0 + 25.0 * std::f64::consts::PI;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/untrim-closed-sheet-outer-0.73.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert!((area(&opened, "S") - saved).abs() < 1e-6, "shown as 0.73.0 saved it at first: {}", area(&opened, "S"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "S") - 1600.0).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "S"));
+        assert_eq!(opened.world_state().unwrap().body("S").unwrap().body.face_count(), 6);
+    }
+
+    /// A surface body may hold a solid beside a sheet: the square with the disc sewn into its hole
+    /// (400 at z = 30) and the box's six faces, sewn by one Stitch into `A` without `stays_surface`,
+    /// so the box in it holds material (0.73.0 writes `A` to STEP as a solid and an open shell).
+    /// Whether a hole can be taken away in place goes by the face, not the body: the disc merges
+    /// in, 400 + 1600 = 2000 mm² in seven faces, kept and restored outer boundary alike, and nothing
+    /// is named: the square was sewn to the disc alone.
+    #[test]
+    fn untrim_in_place_of_a_sheet_beside_a_solid_in_one_body() {
+        for outer in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "B"}));
+            sewn_into_the_hole(&mut s, "A", 30.0, "surface.patch", json!({}));
+            let faces = json!([[2, 2, 10], [0, 10, 5], [20, 10, 5], [10, 0, 5], [10, 20, 5]]);
+            run(&mut s, "surface.offset", json!({"faces": faces, "distance": 0, "body_name": "S"}));
+            run(&mut s, "surface.offset", json!({"faces": [[2, 2, 0]], "body": "B", "distance": 0, "body_name": "Bottom"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "S", "Bottom"], "allow_open": true}));
+            {
+                let st = s.world_state().unwrap();
+                let body = &st.body("A").unwrap().body;
+                assert_eq!((body.is_surface(), body.face_count()), (true, 8));
+                assert_eq!(body.record().material_regions().len(), 1, "the box in it is a solid");
+            }
+            let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [2, 2, 30]}, "in_place": true, "outer": outer}));
+            assert!(reply["warning"].is_null(), "{outer}: {reply}");
+            assert!((area(&s, "A") - 2000.0).abs() < 1e-6, "{outer}: {}", area(&s, "A"));
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 7, "{outer}");
         }
     }
 

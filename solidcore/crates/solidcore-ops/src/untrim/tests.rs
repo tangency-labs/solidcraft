@@ -93,6 +93,58 @@ fn a_hole_of_a_solid_stays_in_place() {
     ));
 }
 
+/// [`block`] as a closed sheet: the same faces, its inside empty space instead of material (a
+/// surface body whose shells close).
+fn closed_sheet() -> (Body, Order) {
+    let (b, o) = block();
+    {
+        let mut g = b.lock();
+        let infinite = g.infinite_region();
+        let regions = solidcore::topology::brep::p1::regions(&g, None).unwrap();
+        assert_eq!(regions.len(), 2, "the infinite region and the inside");
+        for r in regions {
+            // (void in every body: what tells a closed sheet from a solid is the other one)
+            if Some(r) == infinite {
+                assert_eq!(g.region(r).unwrap().is_void(), 1);
+            } else {
+                assert_eq!(g.region(r).unwrap().is_void(), 0);
+                g.region_mut(r).unwrap().set_is_void(1);
+            }
+        }
+    }
+    (b, o)
+}
+
+/// A solid and a closed sheet of the same faces, the bore's wall sewn into the top's hole. With
+/// the outer boundary kept, the top can't be made whole: the wall would lie inside with a free
+/// edge. Each is refused as what it is, by its own reason, a closed sheet not as a solid.
+#[test]
+fn a_hole_the_bore_is_sewn_into_is_refused_as_what_the_body_is() {
+    for ((b, o), why) in [(block(), SOLID_IN_PLACE), (closed_sheet(), CLOSED_IN_PLACE)] {
+        for holes in [Holes::All, Holes::Along(&[4])] {
+            let r = untrim_face(&b, &o, 0, holes, false, true);
+            assert_eq!(r.err(), Some(Error::Unsupported(why)));
+        }
+    }
+}
+
+/// The same two with the outer boundary restored: the top is a square of its own, 20 x 20 = 400,
+/// and its old edges are its neighbours' alone: the four sides (4 x 20 x 10 = 800), the bottom
+/// (400 - 16 pi) and the bore (2 pi x 4 x 10 = 80 pi) stay, 1600 + 64 pi in all, and the four
+/// sides and the bore are named. The body is open then, whatever it was.
+#[test]
+fn a_solids_and_a_closed_sheets_outer_boundary_go_back_in_place() {
+    for (what, (b, o)) in [("solid", block()), ("closed sheet", closed_sheet())] {
+        rig_fixes();
+        let u = untrim_face_noted(&b, &o, 0, Holes::All, true, true).unwrap();
+        assert_eq!(u.body.counts().unwrap()[0], 7, "{what}: faces");
+        let a = area(&u.body);
+        assert!(rel(a, 1600.0 + 64.0 * PI) < 1e-9, "{what}: area {a}");
+        assert_eq!(u.freed.len(), 5, "{what}: {:?}", u.freed);
+        assert!(!u.freed.contains(&0), "{what}: {:?}", u.freed);
+    }
+}
+
 #[test]
 fn bad_asks_are_refused() {
     let (b, o) = sheet();
