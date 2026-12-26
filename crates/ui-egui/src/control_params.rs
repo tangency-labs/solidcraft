@@ -493,6 +493,12 @@ pub(crate) struct AssistantSend {
     pub document: Option<IdOrName>,
 }
 
+/// `assistant.send_now {document?}` (#35916).
+#[derive(Deserialize)]
+pub(crate) struct AssistantSendNow {
+    pub document: Option<IdOrName>,
+}
+
 /// `assistant.stop {document?}`.
 #[derive(Deserialize)]
 pub(crate) struct AssistantStop {

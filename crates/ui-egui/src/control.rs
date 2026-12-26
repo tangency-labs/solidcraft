@@ -1567,6 +1567,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "assistant.list" => wrap(crate::agent_chat::bridge::list(app)),
         "assistant.read" => with(p, |q| wrap(crate::agent_chat::bridge::read(app, q))),
         "assistant.send" => with(p, |q| wrap(crate::agent_chat::bridge::send(app, ctx, q))),
+        "assistant.send_now" => with(p, |q| wrap(crate::agent_chat::bridge::send_now(app, ctx, q))),
         "assistant.stop" => with(p, |q| wrap(crate::agent_chat::bridge::stop(app, q))),
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
@@ -5368,6 +5369,7 @@ pub(crate) mod tests {
         assert_eq!(h.call("assistant.send", json!({"prompt": "  "}))["ok"], false);
         assert_eq!(h.call("assistant.send", json!({}))["ok"], false, "a prompt is required");
         assert_eq!(h.call("assistant.read", json!({"limit": -1}))["ok"], false);
+        assert_eq!(h.call("assistant.send_now", json!({"document": "nothing"}))["ok"], false);
         assert_eq!(h.call("assistant.stop", json!({"document": "nothing"}))["ok"], false);
         for method in ["assistant.approve", "assistant.permission"] {
             let reply = h.call(method, json!({}));
@@ -5378,6 +5380,7 @@ pub(crate) mod tests {
             ("assistant.list", json!({})),
             ("assistant.read", json!({})),
             ("assistant.send", json!({"prompt": "hello"})),
+            ("assistant.send_now", json!({})),
             ("assistant.stop", json!({})),
             ("assistant.reset", json!({})),
             ("assistant.wait", json!({})),

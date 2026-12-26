@@ -3590,6 +3590,9 @@ mod prefs_writer_tests {
         assert_eq!(b.0.app.agent_chat.input, "a half-written message");
         assert!(!b.0.app.agent_chat.items.iter().any(|i| matches!(i, solidcraft_ui_egui::agent_chat::Item::User { .. })));
 
+        let send_now = solidcraft_mcp::call_tool(&mut b, "assistant_send_now", &json!({}));
+        assert_eq!(send_now["isError"], true, "{send_now}");
+        assert!(text(&send_now).contains("no queued messages"), "{send_now}");
         let stop = solidcraft_mcp::call_tool(&mut b, "assistant_stop", &json!({}));
         assert_ne!(stop["isError"], true, "{stop}");
         let reset = solidcraft_mcp::call_tool(&mut b, "assistant_reset", &json!({}));
@@ -3597,12 +3600,13 @@ mod prefs_writer_tests {
         let reset_val: Value = serde_json::from_str(&text(&reset)).unwrap();
         assert_eq!(reset_val["reset"], true, "{reset_val}");
         assert_eq!(b.0.app.agent_chat.input, "a half-written message");
-        // With the Assistant off, all six say so.
+        // With the Assistant off, all seven say so.
         b.0.app.preferences.ai_features = false;
         for (tool, args) in [
             ("assistant_list", json!({})),
             ("assistant_read", json!({})),
             ("assistant_send", json!({"prompt": "x"})),
+            ("assistant_send_now", json!({})),
             ("assistant_stop", json!({})),
             ("assistant_reset", json!({})),
             ("assistant_wait", json!({})),
