@@ -1,1 +1,1 @@
-blend: a fillet whose radius changes along a notched bore's rim is made where it was refused (#38863)
+blend: a fillet whose radius changes along a notched bore's rim is made where it was refused, and one along a cut-off disc's or cone's rim that came out too small is whole (#38863)
