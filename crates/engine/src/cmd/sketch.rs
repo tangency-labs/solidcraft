@@ -7363,6 +7363,13 @@ fn seg2_to_record_curve(seg: &cad_values::Seg2) -> Option<(solidcraft_kernel::ap
             let points: Vec<[f64; 3]> = p.get(0..=deg)?.iter().map(|q| [q.x, q.y, 0.0]).collect();
             Some((RecordCurve::Spline { knots, points }, None))
         }
+        Seg2::Rational { n, p, w } => {
+            let deg = usize::from(n);
+            let mut knots = vec![0.0; deg + 1];
+            knots.extend(std::iter::repeat_n(1.0, deg + 1));
+            let homogeneous: Vec<[f64; 4]> = p.get(0..=deg)?.iter().zip(w.get(0..=deg)?).map(|(q, k)| [q.x * k, q.y * k, 0.0, *k]).collect();
+            Some((RecordCurve::RationalSpline { knots, homogeneous }, None))
+        }
     }
 }
 

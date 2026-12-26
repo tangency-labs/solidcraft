@@ -58,6 +58,15 @@ pub enum ProfileSeg {
         /// Controls; entries past `n` are unused.
         p: [[f64; 2]; 10],
     },
+    /// Rational Bézier of degree `n` over `p[0..=n]` with positive weights `w[0..=n]`.
+    Rational {
+        /// Degree.
+        n: u8,
+        /// Controls; entries past `n` are unused.
+        p: [[f64; 2]; 10],
+        /// Their weights; entries past `n` are unused.
+        w: [f64; 10],
+    },
 }
 
 /// Sketch frame: world point `origin + u axis_x + v axis_y`.
@@ -172,6 +181,11 @@ fn seg(s: Seg2) -> ProfileSeg {
             w,
         },
         Seg2::Bezier { n, p } => ProfileSeg::Bezier { n, p: controls(p) },
+        Seg2::Rational { n, p, w } => ProfileSeg::Rational {
+            n,
+            p: controls(p),
+            w,
+        },
     }
 }
 
@@ -192,6 +206,7 @@ fn kseg(s: ProfileSeg) -> KSeg {
         ProfileSeg::Cubic { p0, p1, p2, p3 } => KSeg::Cubic { p0, p1, p2, p3 },
         ProfileSeg::Conic { a, apex, b, w } => KSeg::Conic { a, apex, b, w },
         ProfileSeg::Bezier { n, p } => KSeg::Bezier { n, p },
+        ProfileSeg::Rational { n, p, w } => KSeg::Rational { n, p, w },
     }
 }
 

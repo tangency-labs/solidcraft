@@ -526,8 +526,9 @@ pub enum SpaceSeg {
     Curve {
         /// The sketch plane.
         plane: Plane,
-        /// The segment in that plane.
-        seg: Seg2,
+        /// The segment in that plane (boxed: a rational piece's controls and weights make it
+        /// far larger than the other kinds).
+        seg: Box<Seg2>,
     },
     /// A rational Bézier span on 0…1, its homogeneous control points `(x·w, y·w, z·w, w)`.
     Bezier(Vec<[f64; 4]>),

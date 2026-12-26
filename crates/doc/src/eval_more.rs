@@ -1172,6 +1172,12 @@ fn exact_rib_outline(
             }
             Seg2::Bezier { n: degree, p }
         }
+        Seg2::Rational { n: degree, mut p, w } => {
+            for q in p.iter_mut().take(usize::from(degree) + 1) {
+                *q += d;
+            }
+            Seg2::Rational { n: degree, p, w }
+        }
     };
     let mut outline: Vec<(Seg2, usize)> = near.clone();
     let (near0, near1) = (tip0, tip1);

@@ -1144,14 +1144,15 @@ fn regions_area_bounded(regions: &[Region2]) -> Result<Area> {
 }
 
 /// A length a segment does not exceed: a line's and an arc's own (`|r · sweep|`), a Bézier's or
-/// a conic's control polygon (the curve lies in the polygon's convex hull, so is no longer).
+/// a conic's or a rational piece's control polygon (the curve lies in the polygon's convex hull,
+/// so is no longer: with positive weights each de Casteljau step cuts the polygon's corners).
 fn length_at_most(s: &Seg2) -> f64 {
     match s {
         Seg2::Line { a, b } => a.distance(*b),
         Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
         Seg2::Cubic { p0, p1, p2, p3 } => p0.distance(*p1) + p1.distance(*p2) + p2.distance(*p3),
         Seg2::Conic { a, apex, b, .. } => a.distance(*apex) + apex.distance(*b),
-        Seg2::Bezier { n, p } => {
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
             let used = usize::from(*n) + 1;
             p.iter()
                 .take(used)

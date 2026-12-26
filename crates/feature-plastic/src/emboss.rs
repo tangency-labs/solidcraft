@@ -24,6 +24,7 @@ mod strip;
 mod wall;
 
 use cad_geom::det::DetMath;
+use cad_geom::rational_piece::polynomial_bounds;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::forms as form;
@@ -2436,6 +2437,11 @@ fn crossings(seg: &Seg2, x: f64) -> Vec<f64> {
             bernstein_roots(&c, 0.0, 1.0, &mut 4096, &mut out)
         }
         Seg2::Conic { a, apex, b, w } => bernstein_roots(&[a.x - x, w * (apex.x - x), b.x - x], 0.0, 1.0, &mut 4096, &mut out),
+        // the numerator less `x` times the denominator: Σ w_i (p_i.x - x) B_i
+        Seg2::Rational { n, ref p, ref w } => {
+            let c: Vec<f64> = p.iter().zip(w).take(usize::from(n) + 1).map(|(q, k)| k * (q.x - x)).collect();
+            bernstein_roots(&c, 0.0, 1.0, &mut 4096, &mut out)
+        }
     }
     out.retain(|t| t.is_finite() && *t > 1e-12 && *t < 1.0 - 1e-12);
     out
@@ -2862,6 +2868,7 @@ fn derivative_bounds(seg: &Seg2) -> Option<[f64; 4]> {
             let b4 = (4.0 * d1 * b3 + 6.0 * d2 * b2) / dmin;
             [b1, b2, b3, b4]
         }
+        Seg2::Rational { n, ref p, ref w } => cad_geom::rational_piece::derivative_bounds(p.get(..=usize::from(n))?, w.get(..=usize::from(n))?)?,
     };
     b.iter().all(|x| x.is_finite()).then_some(b)
 }
@@ -2875,23 +2882,6 @@ fn across_bounds(seg: &Seg2) -> Option<[f64; 4]> {
         Seg2::Arc { .. } => derivative_bounds(seg),
         _ => derivative_bounds(&seg.map_controls(|p| Vec2::new(p.x, 0.0))),
     }
-}
-
-/// [`derivative_bounds`] of the polynomial Bézier with control points `p`.
-fn polynomial_bounds(p: &[Vec2]) -> [f64; 4] {
-    let mut out = [0.0; 4];
-    let mut diffs: Vec<Vec2> = p.to_vec();
-    let mut factor = 1.0;
-    for slot in &mut out {
-        let degree = diffs.len().saturating_sub(1);
-        if degree == 0 {
-            break;
-        }
-        factor *= degree as f64;
-        diffs = diffs.windows(2).map(|w| w[1] - w[0]).collect();
-        *slot = factor * diffs.iter().map(|d| d.len()).fold(0.0, f64::max);
-    }
-    out
 }
 
 /// How many even spans a cubic Hermite fit of the wrap of a segment needs to stay within `room`
@@ -2939,7 +2929,7 @@ fn seg_box(seg: &Seg2) -> (Vec2, Vec2) {
         Seg2::Line { a, b } => vec![a, b],
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, ref p } => p.iter().take(usize::from(n) + 1).copied().collect(),
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => p.iter().take(usize::from(n) + 1).copied().collect(),
         Seg2::Arc { center, radius, start, sweep } => {
             let mut v = vec![seg.start(), seg.end()];
             let (lo, hi) = if sweep >= 0.0 { (start, start + sweep) } else { (start + sweep, start) };
@@ -3145,6 +3135,15 @@ fn profile_interval_overlaps(plane: &Plane, regions: &[Region2], o: Vec3, axis: 
                         add(*p)?;
                     }
                 }
+                // positive weights keep a rational piece in its controls' hull too
+                Seg2::Rational { n, p, w }
+                    if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n)
+                        && w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 0.0) =>
+                {
+                    for p in p.iter().take(usize::from(n) + 1) {
+                        add(*p)?;
+                    }
+                }
                 _ => return Err(fail("unsupported profile geometry")),
             }
         }
@@ -3197,6 +3196,11 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
                 && s.end().dist(t.start()) <= tol
                 && s.mid().dist(t.mid()) <= tol
         }
+        // A rational piece run back over itself: its control points and weights the other way
+        // round (the weights up to a common factor, which leaves the curve as it is), each weight
+        // within a relative 1e-9 of the other's, so a small weight that bends the curve counts as
+        // much as a large one.
+        (Seg2::Rational { n, p, w }, Seg2::Rational { n: n2, p: q, w: w2 }) => n == n2 && rational_reversed(usize::from(*n), p, w, q, w2, tol),
         _ => match (curve_controls(s), curve_controls(t)) {
             // A spline run back over itself: its control points the other way round.
             (Some((p, w)), Some((q, w2))) => {
@@ -3256,6 +3260,19 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
         }
     }
     Ok((joined, true))
+}
+
+/// Whether the rational pieces of degree `n` over `p`, `w` and `q`, `w2` are one curve run the
+/// two ways: the controls of one those of the other reversed, within `tol`, and the weights
+/// reversed up to a common factor (taken from the first and last), each within a relative 1e-9.
+fn rational_reversed(n: usize, p: &[Vec2], w: &[f64], q: &[Vec2], w2: &[f64], tol: f64) -> bool {
+    let k = n + 1;
+    let (Some(first), Some(last)) = (w.first(), w2.get(n)) else { return false };
+    p.iter().take(k).zip(q.iter().take(k).rev()).all(|(a, b)| a.dist(*b) <= tol)
+        && w.iter().take(k).zip(w2.iter().take(k).rev()).all(|(a, b)| {
+            let (a, b) = (a / first, b / last);
+            (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
+        })
 }
 
 /// The control points of a spline piece (a cubic, a conic or a higher Bezier) and the conic's
@@ -3364,6 +3381,17 @@ mod tests {
     }
     fn volume(b: &Body) -> f64 {
         solidcraft_kernel::measure(b).unwrap().volume
+    }
+    /// A rational cubic and the same one run back (its weights times 3) are one curve; the
+    /// review's pair, weights 10⁸, 1, 1, 1 and 1, 1.05, 1.05, 10⁸ the other way round, whose
+    /// small weights differ by 5% (the curves 0.0016 apart at x = 5), is not, though its weights
+    /// over the largest differ by only 5e-10.
+    #[test]
+    fn a_rational_piece_run_back_matches_only_with_its_weights() {
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(0.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 0.0)];
+        let back: Vec<Vec2> = p.iter().rev().copied().collect();
+        assert!(rational_reversed(3, &p, &[1.0, 2.0, 2.0, 1.0], &back, &[3.0, 6.0, 6.0, 3.0], 1e-7));
+        assert!(!rational_reversed(3, &p, &[1e8, 1.0, 1.0, 1.0], &back, &[1.0, 1.05, 1.05, 1e8], 1e-7));
     }
     /// A slab with one end round: a half cylinder of radius 10 about z, from y = 10 round by
     /// x = -10 to y = -10, carried on by the planes y = ±10 out to x = `length`, 20 tall.

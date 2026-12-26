@@ -96,6 +96,7 @@ pub mod process_spread;
 pub mod profile;
 pub mod random_shapes;
 pub mod raster;
+pub mod rational_piece;
 pub mod ray_frame;
 pub mod retained_triangle;
 pub mod ribbon;

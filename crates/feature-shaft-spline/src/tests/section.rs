@@ -72,7 +72,7 @@ fn ends(s: &Seg2) -> (Vec2, Vec2) {
             (at(start), at(start + sweep))
         }
         Seg2::Cubic { p0, p3, .. } => (p0, p3),
-        Seg2::Bezier { n, p } => (p[0], p[usize::from(n)]),
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => (p[0], p[usize::from(n)]),
     }
 }
 
@@ -143,7 +143,7 @@ fn an_outline_is_one_loop_with_its_pieces_in_order() {
             .filter_map(|s| match *s {
                 Seg2::Cubic { p3, .. } => Some(p3),
                 Seg2::Conic { b, .. } => Some(b),
-                Seg2::Bezier { n, p } => p.get(usize::from(n)).copied(),
+                Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.get(usize::from(n)).copied(),
                 Seg2::Line { .. } | Seg2::Arc { .. } => None,
             })
             .collect();

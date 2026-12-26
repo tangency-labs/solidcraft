@@ -381,7 +381,8 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
         }
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().collect(),
+        // a rational piece's weights are positive: its control points hold it too
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.iter().take(usize::from(n) + 1).copied().collect(),
     }
 }
 
@@ -412,6 +413,13 @@ fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
             let pts: Vec<Vec2> = p.iter().take(usize::from(n) + 1).copied().collect();
             roots(&steps(pts.as_slice()), size(pts.as_slice()))
         }
+        // The slope's numerator A'W - AW' of A / W, A = Σ w_i (p_i - p_0)·way B_i, W = Σ w_i B_i
+        // (measured from p_0, which leaves the slope as it was), its roots read on the signs of
+        // its coefficients alone (no rounding floor): weights far apart leave coefficients far
+        // below the size of the terms some others cancel from, and a floor set by that size took
+        // a whole bump for a constant (#34064). A root rounding adds is a point of the curve
+        // too, which can't reach past it; `roots` bounds the halvings.
+        Seg2::Rational { n, p, w } => roots(&cad_geom::rational_piece::slope_along(n, &p, &w, way).0, 0.0),
         Seg2::Conic { a, apex, b, w } => {
             // In powers of t, measured from `a` (which moves N by a constant times D, and leaves
             // N/D's rate as it was): N = 2 w q₁ t + (q₂ − 2 w q₁) t²,
@@ -522,6 +530,7 @@ fn check_joint(sheet: &Sheet, j: usize, joint: &Joint) -> Result<(), Refusal> {
                 Seg2::Cubic { p0, p1, p2, p3 } => p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite(),
                 Seg2::Conic { a, apex, b, w } => a.is_finite() && apex.is_finite() && b.is_finite() && w.is_finite(),
                 Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| q.is_finite()),
+                Seg2::Rational { n, p, w } => p.iter().zip(&w).take(usize::from(n) + 1).all(|(q, k)| q.is_finite() && k.is_finite()),
             };
             if !rip.edges.0.iter().chain(&rip.edges.1).all(|p| p.is_finite())
                 || !rip.turns.iter().all(|t| t.is_finite())
@@ -1346,16 +1355,17 @@ fn apart(qa: &[Vec2], qb: &[Vec2], margin: f64) -> bool {
 }
 
 /// A curve through `points` in order: a line where they lie on one, else a clamped cubic spline
-/// through every one of them, joined with no change of curvature.
+/// through every one of them, joined with no change of curvature. Points that end where they start
+/// (a closed edge's) have the spline too, with the corner they close in; empty only for points
+/// that are all in one place.
 pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
     let (Some(&a), Some(&b)) = (points.first(), points.last()) else {
         return Vec::new();
     };
-    let Some(d) = (b - a).normalized() else {
-        return Vec::new();
-    };
-    if points.iter().all(|p| (*p - a).cross(d).abs() <= RIP_TOL) {
-        return vec![Seg2::Line { a, b }];
+    match (b - a).normalized() {
+        Some(d) if points.iter().all(|p| (*p - a).cross(d).abs() <= RIP_TOL) => return vec![Seg2::Line { a, b }],
+        None if points.iter().all(|p| p.dist(a) <= RIP_TOL) => return Vec::new(),
+        _ => {}
     }
     let n = points.len();
     // Its way at its ends to second order: (-3 p0 + 4 p1 - p2) / 2, and the same from the end.
@@ -2115,6 +2125,15 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
             },
             [0.0, 1.0],
         ),
+        Seg2::Rational { n, p, w } => {
+            let homogeneous: Vec<[f64; 4]> = cad_geom::rational_piece::homogeneous(n, &p, &w).into_iter().map(|[x, y, k]| [x, y, 0.0, k]).collect();
+            let n = usize::from(n);
+            if homogeneous.len() != n + 1 {
+                return None;
+            }
+            let knots = (0..=n).map(|_| 0.0).chain((0..=n).map(|_| 1.0)).collect();
+            (Curve::RationalSpline { knots, homogeneous }, [0.0, 1.0])
+        }
     })
 }
 
@@ -2796,10 +2815,57 @@ mod tests {
     use cad_geom::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    use super::{JointFrame, band_extent, crossings, crossings_of, meetings, prune};
+    use super::{JointFrame, band_extent, crossings, crossings_of, meetings, prune, square_to};
     use crate::flat::Rigid2;
     use cad_values::Vec2;
     use cad_values::{Loop2, Region2, Seg2};
+
+    /// #34064 (review): the bump (493, 0), (497, 2), (497, 4), (493, 6) with weights 2·10⁻⁶, 10⁶,
+    /// 10⁶, 2·10⁻⁶ turns back along x half way, by its symmetry, at `x = 493 + Σ B_i w_i (x_i −
+    /// 493) / Σ B_i w_i = 493 + 3·10⁶ / (7.5·10⁵ + 5·10⁻⁷)`, within 3·10⁻¹² of 497. Over the
+    /// largest weight its slope's coefficients are 2.4·10⁻¹¹, 1.2·10⁻¹¹, 0, −1.2·10⁻¹¹,
+    /// −2.4·10⁻¹¹, all under the floor the controls' size set (about 5.6·10⁻¹¹), which read it as
+    /// constant and gave only its ends: a band holding the bump reached x = 493, not 497. On the
+    /// 493 × 60 panel with this bump on its right side, the band from −4 to 2 across (y −2..4)
+    /// holds that turn (y = 3 there by the symmetry) and reaches 0 to 497 along.
+    #[test]
+    fn a_bump_of_weights_far_apart_turns_half_way() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        p[..4].copy_from_slice(&[Vec2::new(493.0, 0.0), Vec2::new(497.0, 2.0), Vec2::new(497.0, 4.0), Vec2::new(493.0, 6.0)]);
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        w[..4].copy_from_slice(&[2e-6, 1e6, 1e6, 2e-6]);
+        let bump = Seg2::Rational { n: 3, p, w };
+        let ts = square_to(&bump, Vec2::new(1.0, 0.0));
+        let half = ts.iter().find(|t| (*t - 0.5).abs() < 1e-9).unwrap_or_else(|| panic!("{ts:?}"));
+        assert!(bump.point_at(*half).dist(Vec2::new(497.0, 3.0)) < 1e-9, "{:?}", bump.point_at(*half));
+        let segs = vec![
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(493.0, 0.0) },
+            bump,
+            Seg2::Line { a: Vec2::new(493.0, 6.0), b: Vec2::new(493.0, 60.0) },
+            Seg2::Line { a: Vec2::new(493.0, 60.0), b: Vec2::new(0.0, 60.0) },
+            Seg2::Line { a: Vec2::new(0.0, 60.0), b: Vec2::ZERO },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let frame = JointFrame { origin: Vec2::ZERO, along: Vec2::X, toward_b: Vec2::new(0.0, -1.0) };
+        let whole = band_extent(&region, &Rigid2::IDENTITY, &frame, -4.0, 6.0);
+        assert!(whole.is_some_and(|(lo, hi)| lo.abs() < 1e-12 && (hi - 497.0).abs() < 1e-9), "{whole:?}");
+    }
+
+    /// #34064: a rational bump, controls (93, 0), (97, 2), (97, 4), (93, 6), turns back along x
+    /// half way (t = 1/2 by its symmetry, x = 96.43) with weights 1, 2, 2, 1 at any common
+    /// scale: with them all 10⁻⁸ its slope's numerator was under the rounding floor and only the
+    /// ends were found.
+    #[test]
+    fn a_rational_bump_turns_half_way_at_any_weight_scale() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        p[..4].copy_from_slice(&[Vec2::new(93.0, 0.0), Vec2::new(97.0, 2.0), Vec2::new(97.0, 4.0), Vec2::new(93.0, 6.0)]);
+        for scale in [1.0, 1e-8] {
+            let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+            w[..4].copy_from_slice(&[scale, 2.0 * scale, 2.0 * scale, scale]);
+            let ts = square_to(&Seg2::Rational { n: 3, p, w }, Vec2::new(1.0, 0.0));
+            assert!(ts.iter().any(|t| (t - 0.5).abs() < 1e-9), "{scale}: {ts:?}");
+        }
+    }
     use solidcraft_math::prelude::*;
 
     /// Where a panel's outline lies inside a band across a bend is read off its own curves. The

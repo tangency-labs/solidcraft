@@ -58,7 +58,8 @@ type Run = Vec<Seg2>;
 const ONE_FACE: f64 = 1.001e-5;
 
 /// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
-/// one smooth curve is two.
+/// one smooth curve is two, and so is one with a single corner (a closed spline with a corner where
+/// it closes): a sewn edge does not end where it starts.
 fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Option<Vec<ConvertedEdge>>)> {
     let source = if charge_sources(work, source, 2, false) { source } else { &[] };
     let free = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
@@ -93,6 +94,14 @@ fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWor
                 tags.push(vec![source.get(i).cloned().flatten()]);
             }
         }
+    }
+    if let ([run], [row]) = (out.as_mut_slice(), tags.as_mut_slice())
+        && run.len() > 1
+    {
+        let half = run.len() / 2;
+        let (rest, rest_tags) = (run.split_off(half), row.split_off(half));
+        out.push(rest);
+        tags.push(rest_tags);
     }
     out.into_iter().zip(tags).map(|(run, tags)| (run, union_sources(&tags, work))).collect()
 }

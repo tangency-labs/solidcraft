@@ -43,17 +43,24 @@ fn bezier_spans(knots: &[f64], c: &[HPoint], d: usize, (lo, hi): (f64, f64)) -> 
     Some(spans)
 }
 
-/// How far a span raised in degree may miss its lower-degree form and still be read as it,
-/// relative to the span's largest coordinate (its largest weight for the weights). Raising a
-/// degree and inserting knots round at about 1e-16 of it (4e-16 on T-4688's projected
-/// rims, conics the kernel raised to cubics); a span truly of its degree misses by far more.
+/// How far a span raised in degree may miss its lower-degree form and still be read as it, per
+/// control point: relative to that point's own weight (times the span's largest plane coordinate
+/// for x, y and z). Raising a degree and inserting knots are convex combinations of homogeneous
+/// points with positive weights, so each point's rounding is about 1e-16 of its own weight (times
+/// that size): 4e-16 on T-4688's projected rims, conics the kernel raised to cubics. A miss
+/// within this moves the point it is read as by at most twice this of the span's size, however
+/// small its weight (#34064: a miss of 2·10⁻¹² against a whole span's weight 1 moved an end
+/// of weight 2·10⁻¹² by 1); a span truly of its degree misses by far more.
 const RAISED_ROUNDOFF: f64 = 1e-12;
 
 /// The homogeneous Bézier `span` of degree `n` as the one of degree `n - 1` it was raised from
 /// (`P_i = i/n Q_(i-1) + (1 - i/n) Q_i`), when it is one to within [`RAISED_ROUNDOFF`]: the
 /// lower points solved from the first `n` and the raised curve checked against every point,
-/// the last too. `None` for a span below degree two or not raised from a lower degree.
-fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
+/// the last too. `None` for a span below degree two, a weight that is not positive, or a span
+/// not raised from a lower degree. With `whole`, the miss is held against the whole span's
+/// largest point and weight instead of each point's own weight, and the weights are not looked
+/// at: how a curve drawn in chords ([`crate::Curve::chords`]) was read.
+fn lowered_exactly(span: &[HPoint], whole: bool) -> Option<Vec<HPoint>> {
     let n = span.len().checked_sub(1)?;
     if n < 2 {
         return None;
@@ -66,18 +73,66 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
         q.push((*span.get(i)? * nf - prev * fi) * (1.0 / (nf - fi)));
     }
     let size = |p: &HPoint| p.x.abs().max(p.y.abs()).max(p.z.abs());
-    let scale = span.iter().map(size).fold(0.0, f64::max);
-    let weights = span.iter().map(|p| p.w.abs()).fold(0.0, f64::max);
+    let (mut scale, mut top) = (0.0_f64, 0.0_f64);
+    for p in span {
+        if !whole && !(p.w > 0.0 && p.w.is_finite()) {
+            return None;
+        }
+        scale = scale.max(if whole { size(p) } else { size(p) / p.w });
+        top = top.max(p.w.abs());
+    }
     for (i, p) in span.iter().enumerate() {
         let fi = i as f64;
         let left = if i == 0 { HPoint::ZERO } else { *q.get(i - 1)? * (fi / nf) };
         let right = if i == n { HPoint::ZERO } else { *q.get(i)? * (1.0 - fi / nf) };
         let miss = left + right - *p;
-        if !(size(&miss) <= RAISED_ROUNDOFF * scale && miss.w.abs() <= RAISED_ROUNDOFF * weights) {
+        let (reach, weight) = if whole { (scale, top) } else { (scale * p.w, p.w) };
+        if !(size(&miss) <= RAISED_ROUNDOFF * reach && miss.w.abs() <= RAISED_ROUNDOFF * weight) {
             return None;
         }
     }
     Some(q)
+}
+
+/// The factor taking the spline's homogeneous weights (its weights over the largest, as
+/// [`Nurbs::homogeneous`] gives them) to the weights a piece or record carries: the spline's own
+/// scale (the largest weight) when every weight lies within 10⁻⁹…10⁹, the range the kernel takes;
+/// otherwise the scale whose least and largest weight are reciprocal (`√(top / low)` on the
+/// homogeneous ones), which brings any ratio the spline check allows (up to 10¹²) within
+/// 10⁻⁶…10⁶. A common factor of the weights leaves the curve and its parameter as they are.
+fn weight_scale(weights: &[f64]) -> f64 {
+    let (top, low) = weights.iter().fold((0.0_f64, f64::INFINITY), |(t, l), w| (t.max(*w), l.min(*w)));
+    if low > 1e-9 && top < 1e9 { top } else { (top / low).sqrt() }
+}
+
+/// Whether a profile takes this conic: its weight within 10⁻⁹…10⁹ and its apex within 10⁹ of the
+/// origin. A raised conic's middle weight is 0 for half an ellipse, whose end tangents are parallel
+/// and meet nowhere, and near 0 it puts the apex far off; the span's own points lie by the curve.
+fn held_by_a_profile(conic: &Seg2) -> bool {
+    let Seg2::Conic { apex, w, .. } = *conic else { return false };
+    w > 1e-9 && w < 1e9 && apex.x.abs() < 1e9 && apex.y.abs() < 1e9
+}
+
+/// The homogeneous span `span` (degree 3 to [`cad_values::MAX_BEZIER_DEGREE`]) as the rational
+/// piece of its degree: its control points and their homogeneous weights times `scale` (from
+/// [`weight_scale`]). A span's weights are convex combinations of the spline's, so they keep
+/// within the spline's least and largest weight on that scale.
+fn rational_piece(span: &[HPoint], scale: f64) -> Option<Seg2> {
+    let n = u8::try_from(span.len().checked_sub(1)?).ok()?;
+    if !(3..=cad_values::MAX_BEZIER_DEGREE).contains(&usize::from(n)) {
+        return None;
+    }
+    let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+    let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+    for ((slot, weight), q) in p.iter_mut().zip(w.iter_mut()).zip(span) {
+        if !(q.w > 0.0 && q.w.is_finite()) {
+            return None;
+        }
+        let at = q.project()?;
+        *slot = Vec2::new(at.x, at.y);
+        *weight = q.w * scale;
+    }
+    Some(Seg2::Rational { n, p, w })
 }
 
 /// The Bézier pieces of the closed control spline of `degree` over `ctrl`: the closed uniform
@@ -123,7 +178,9 @@ impl Nurbs {
     }
 
     /// A weighted spline with no exact `Seg2` form, as a rational curve over [0, 1].
-    /// A common weight scale preserves the shape and keeps the homogeneous coordinates finite.
+    /// Its weights as given, or brought into 10⁻⁹…10⁹ by a common factor (as [`rational_piece`]'s,
+    /// [`weight_scale`]): a common weight scale preserves the shape and keeps the homogeneous
+    /// coordinates finite.
     pub fn rational_record(&self, points: &[Vec2], degree: u8) -> Option<solidcraft_kernel::api::record::brep::Curve> {
         if degree == 2 || !self.weights.windows(2).any(|pair| pair[0] != pair[1]) {
             return None;
@@ -131,15 +188,25 @@ impl Nurbs {
         self.check(points.len(), degree).ok()?;
         let (lo, hi) = self.domain(points.len(), usize::from(degree))?;
         let knots = self.knots.iter().map(|t| (t - lo) / (hi - lo)).collect();
-        let scale = self.weights.iter().copied().fold(0.0, f64::max);
-        let homogeneous = points
+        // The spline's weights on the scale `weight_scale` gives the homogeneous points: each over
+        // the largest first, then times that scale, so weights below the least normal number
+        // (10⁻³¹⁰, a ratio of 2) don't overflow the factor taking them there; as given where
+        // they need no scale.
+        let (top, scale) = (self.weights.iter().copied().fold(0.0, f64::max), weight_scale(&self.weights));
+        if !(top > 0.0 && top.is_finite() && scale > 0.0 && scale.is_finite()) {
+            return None;
+        }
+        let homogeneous: Vec<[f64; 4]> = points
             .iter()
             .zip(&self.weights)
             .map(|(p, w)| {
-                let w = w / scale;
+                let w = if scale == top { *w } else { w / top * scale };
                 [p.x * w, p.y * w, 0.0, w]
             })
             .collect();
+        if !homogeneous.iter().flatten().all(|x| x.is_finite()) {
+            return None;
+        }
         Some(solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, homogeneous })
     }
 
@@ -214,30 +281,72 @@ impl Nurbs {
             .map_err(|e| SketchError::Invalid(e.to_string()))
     }
 
-    /// The spline over `p` as its exact [`Seg2`] pieces, one a knot span: Béziers, or conics
-    /// for a rational spline whose spans are conics, of degree two or raised from it (a
-    /// conic's edge the kernel carries as a cubic, T-4688). `None` for other rational splines,
-    /// which have no such pieces.
+    /// The spline over `p` as its exact [`Seg2`] pieces, one a knot span: Béziers; for a
+    /// rational spline, conics where a span is one, of degree two or raised from it (a conic's
+    /// edge the kernel carries as a cubic, T-4688), lines at degree one (weights only move the
+    /// parameter along a straight span), and rational Béziers of the spline's degree otherwise
+    /// (#34064): also for a raised conic whose middle weight a profile's conic cannot hold (0 for
+    /// half an ellipse), and as two for a span that ends where it starts, as a segment of a profile
+    /// ends apart from its start. `None` for knots that do not fit the points.
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
+        self.segs_as(p, degree, false)
+    }
+
+    /// [`Nurbs::segs`], or with `chords` ([`crate::Curve::chords`]) as designs saved before the
+    /// rational pieces read them: a rational spline has pieces only where every span is a conic,
+    /// and `None` leaves it to its polyline.
+    pub(crate) fn segs_as(&self, p: &[Vec2], degree: u8, chords: bool) -> Option<Vec<Seg2>> {
         let spans = self.spans(p, degree)?;
         let rational = self.weights.windows(2).any(|w| w[0] != w[1]);
+        let scale = weight_scale(&self.weights);
         let flat = |q: &HPoint| q.project().map(|v| Vec2::new(v.x, v.y));
-        spans
+        let pieces: Vec<Seg2> = spans
             .iter()
             .map(|span| {
                 if !rational {
                     let pts: Vec<Vec2> = span.iter().map(flat).collect::<Option<_>>()?;
                     return solidcraft_geom::bezier(&pts);
                 }
+                if let [a, b] = span.as_slice() {
+                    if chords {
+                        return None;
+                    }
+                    return Some(Seg2::Line { a: flat(a)?, b: flat(b)? });
+                }
                 let mut h = span.clone();
                 while h.len() > 3 {
-                    h = lowered_exactly(&h)?;
+                    match lowered_exactly(&h, chords) {
+                        Some(lower) => h = lower,
+                        None if chords => return None,
+                        None => return rational_piece(span, scale),
+                    }
+                }
+                // The conic ends on the span's own last point: the check above holds the lowered
+                // one within rounding of it, and the next span starts on it exactly.
+                if !chords && let (Some(last), Some(end)) = (h.last_mut(), span.last()) {
+                    *last = *end;
                 }
                 let [a, apex, b] = h.as_slice() else { return None };
                 let w = apex.w / (a.w * b.w).sqrt();
-                (w.is_finite() && w > 0.0).then_some(Seg2::Conic { a: flat(a)?, apex: flat(apex)?, b: flat(b)?, w })
+                let conic = || (w.is_finite() && w > 0.0).then_some(Seg2::Conic { a: flat(a)?, apex: flat(apex)?, b: flat(b)?, w });
+                if chords || span.len() == 3 {
+                    return conic();
+                }
+                conic().filter(held_by_a_profile).or_else(|| rational_piece(span, scale))
             })
-            .collect()
+            .collect::<Option<_>>()?;
+        if chords || !rational {
+            return Some(pieces);
+        }
+        Some(
+            pieces
+                .into_iter()
+                .flat_map(|piece| match cad_geom::rational_piece::opened(&piece, crate::profiles::MERGE_TOL) {
+                    Some((first, second)) => vec![first, second],
+                    None => vec![piece],
+                })
+                .collect(),
+        )
     }
 
     /// The spline over `p`, sampled evenly within each knot span.

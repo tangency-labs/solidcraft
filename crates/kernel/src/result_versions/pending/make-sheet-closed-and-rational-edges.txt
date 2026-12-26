@@ -1,0 +1,1 @@
+make: a sheet converted from a roll keeps a hole bounded by one closed free-form edge, which was left out, and a rational edge above degree 2 is followed exactly instead of by a curve through its points (#34064)

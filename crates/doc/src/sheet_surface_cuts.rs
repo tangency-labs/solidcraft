@@ -1430,6 +1430,7 @@ fn kind(s: &Seg2) -> String {
         Seg2::Cubic { .. } => "cubic".into(),
         Seg2::Conic { .. } => "conic".into(),
         Seg2::Bezier { n, .. } => format!("curve of degree {n}"),
+        Seg2::Rational { n, .. } => format!("weighted curve of degree {n}"),
     }
 }
 
@@ -1452,7 +1453,8 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
         }
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().collect(),
+        // a rational piece's weights are positive: its control points hold it too
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.iter().take(usize::from(n) + 1).copied().collect(),
     }
 }
 
@@ -1564,6 +1566,9 @@ fn line_near(a: Vec2, b: Vec2, s: &Seg2, near: f64) -> bool {
             let half = (radius * radius - across * across).sqrt();
             [along - half, along + half].iter().any(|f| (0.0..=length).contains(f) && on_arc(a + u * *f - center, start, sweep))
         }
+        // Read in its Bernstein form, each half from its own end: weights far apart in size cancel
+        // in the power basis (#34064).
+        Seg2::Rational { n, p: ref controls, ref w } => cad_geom::rational_piece::comes_near(n, controls, w, a, b, near),
         _ => rational(s).is_some_and(|curve| curve_line_near(a, b, s, &curve, near)),
     }
 }
@@ -1638,7 +1643,9 @@ fn power_basis(ctrl: &[f64]) -> Poly {
 }
 
 /// A Bézier or a conic as polynomials in its own parameter: its point is (x, y) / w, w being 1
-/// but for a conic. None for an arc.
+/// but for a conic. None for an arc, and for a rational piece, whose crossings and nearness
+/// `cad_geom::rational_piece` reads in its Bernstein form (weights far apart in size cancel in
+/// the power basis, #34064).
 fn rational(s: &Seg2) -> Option<[Poly; 3]> {
     let (pts, weights): (Vec<Vec2>, Vec<f64>) = match *s {
         Seg2::Line { a, b } => (vec![a, b], vec![1.0; 2]),
@@ -1649,7 +1656,7 @@ fn rational(s: &Seg2) -> Option<[Poly; 3]> {
             let k = pts.len();
             (pts, vec![1.0; k])
         }
-        Seg2::Arc { .. } => return None,
+        Seg2::Rational { .. } | Seg2::Arc { .. } => return None,
     };
     let weighted = |f: fn(&Vec2) -> f64| power_basis(&pts.iter().zip(&weights).map(|(p, w)| f(p) * w).collect::<Vec<f64>>());
     Some([weighted(|p| p.x), weighted(|p| p.y), power_basis(&weights)])
@@ -1848,6 +1855,8 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
             stops.push(1.0);
             count_stops(&mut stops)
         }
+        // Read in its Bernstein form: weights far apart in size cancel in the power basis (#34064).
+        Seg2::Rational { n, p: ref controls, ref w } => cad_geom::rational_piece::ray_crossings(n, controls, w, end, p),
         _ => {
             let Some(curve) = rational(s) else { return 0 };
             let [x, y, w] = &curve;
@@ -3435,7 +3444,65 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, holds, left, loop_box_in, pick_largest, ray_crossings, reaches, seg_box};
+    use super::{Left, holds, left, line_near, loop_box_in, pick_largest, rational, ray_crossings, reaches, seg_box};
+
+    /// #34064: the review's degree-9 piece, controls (i, i² mod 7) and weights 10⁶ then 10⁻⁶ for
+    /// the rest, has no power basis here (which put it at (9.07, 3.81) at t = 0.99): the piece is
+    /// read at t = 0.99 where its Bernstein sum Σ B_i w_i p_i / Σ B_i w_i puts it,
+    /// (8.909991, 3.737196).
+    #[test]
+    fn a_rational_piece_is_read_where_its_bernstein_sum_is() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1e-6; cad_values::MAX_BEZIER_CTRL]);
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        w[0] = 1e6;
+        let s = Seg2::Rational { n: 9, p, w };
+        let t = 0.99_f64;
+        let choose = |k: usize| (0..k).fold(1.0, |acc, i| acc * (9 - i) as f64 / (i + 1) as f64);
+        let (mut num, mut den) = (Vec2::ZERO, 0.0);
+        for i in 0..=9 {
+            let b = choose(i) * t.det_powi(i as i32) * (1.0 - t).det_powi(9 - i as i32) * w[i];
+            num += p[i] * b;
+            den += b;
+        }
+        let want = num * (1.0 / den);
+        assert!(rational(&s).is_none());
+        let got = s.point_at(t);
+        assert!(got.dist(want) < 1e-9 && got.dist(Vec2::new(8.909991, 3.737196)) < 1e-6, "{got:?} {want:?}");
+    }
+
+    /// #34064: a ray from (8.9, 3.7) toward +x misses the review's degree-9 piece (controls
+    /// (i, i² mod 7), weights 10⁶ then 10⁻⁶), as dense sampling of its Bernstein sum finds
+    /// (`cad_geom::rational_piece`'s `ray_crossings_match_dense_sampling`, on the same piece);
+    /// its power basis counted one crossing.
+    #[test]
+    fn a_rational_piece_counts_its_ray_crossings_in_its_bernstein_form() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1e-6; cad_values::MAX_BEZIER_CTRL]);
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        w[0] = 1e6;
+        let s = Seg2::Rational { n: 9, p, w };
+        assert_eq!(ray_crossings(&s, p[9], Vec2::new(8.9, 3.7)), 0);
+    }
+
+    /// #34064: the review's degree-9 piece passes (8.909991, 3.737196) at t = 0.99 (its Bernstein
+    /// sum, the test above), so a vertical segment through that point, 1 either side, comes within
+    /// 1e-6 of it; one moved 0.01 to the right of the piece's furthest x (9, its last control, in
+    /// whose hull it lies) does not.
+    #[test]
+    fn a_rational_piece_comes_near_a_segment_through_its_point() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1e-6; cad_values::MAX_BEZIER_CTRL]);
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        w[0] = 1e6;
+        let s = Seg2::Rational { n: 9, p, w };
+        let on = s.point_at(0.99);
+        assert!(line_near(on - Vec2::new(0.0, 1.0), on + Vec2::new(0.0, 1.0), &s, 1e-6));
+        assert!(!line_near(Vec2::new(9.01, 0.0), Vec2::new(9.01, 6.0), &s, 1e-6));
+    }
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;

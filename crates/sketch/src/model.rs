@@ -387,6 +387,13 @@ pub struct Curve {
     /// by constraints and follows it when the link rebuilds; the source is hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_from: Option<String>,
+    /// A weighted control spline of degree 1 or above 2 drawn as designs saved before its spans
+    /// had exact pieces drew it (#34064): 24 chords a knot span, unless every span is a conic.
+    /// Such a design names walls and edges by the chords (`F5:side:s1#6`), so opening it sets
+    /// this on its splines (`format/pending/rational-profile-pieces.rs`); a curve made now is
+    /// never marked, but a copy is drawn as its source is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chords: bool,
 }
 
 impl Curve {
@@ -1574,6 +1581,7 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1629,6 +1637,7 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1667,6 +1676,7 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
         Ok(self.curves.len() - 1)
     }
@@ -2728,8 +2738,9 @@ impl Sketch {
     /// Exact boundary segments of a free-form curve: ellipses as four conics, conics, fit
     /// splines and control splines up to `MAX_BEZIER_DEGREE` as Béziers (one a knot span for a
     /// spline with its own knots, conics for a rational one whose spans are conics, raised in
-    /// degree or not). None for other curves (and for higher-degree or other rational splines,
-    /// which stay polylines).
+    /// degree or not, or else a rational piece a span, two for one that ends where it starts).
+    /// None for other curves (and for splines of a higher degree, or marked [`Curve::chords`]
+    /// with a span that is no conic, which stay polylines).
     pub fn exact_segs(&self, ci: usize) -> Option<Vec<Seg2>> {
         let cu = self.curves.get(ci)?;
         let pt = |i: &usize| self.point(*i);
@@ -2768,7 +2779,7 @@ impl Sketch {
             }
             CurveKind::Spline { pts, control: true, degree, nurbs: Some(nurbs), .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
-                nurbs.segs(&p, *degree)
+                nurbs.segs_as(&p, *degree, cu.chords)
             }
             CurveKind::Spline { pts, control: true, degree, nurbs: None, .. } if (*degree as usize) <= cad_values::MAX_BEZIER_DEGREE => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
@@ -2939,6 +2950,7 @@ impl Sketch {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
         Ok(self.curves.len() - 1)
     }

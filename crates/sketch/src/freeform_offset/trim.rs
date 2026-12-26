@@ -57,6 +57,7 @@ pub enum FreeformOffsetOutput {
 
 /// One piece of the plain offset.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // a rational piece's weights make `Seg2` large; these are short-lived and few
 enum Src {
     /// An exact source piece, offset along its normal.
     Seg(Seg2),
@@ -205,11 +206,15 @@ impl Raw {
         }
         // The joints as given, before any stationary tail is replaced.
         let ends: Vec<(Vec2, Vec2)> = segs.iter().map(|s: &Seg2| (s.point_at(0.0), s.point_at(1.0))).collect();
+        let given = segs.clone();
         let segs = segs.into_iter().map(resolve_stationary_ends).collect::<Result<Vec<_>>>()?;
         let (Some(first), Some(last)) = (ends.first(), ends.last()) else {
             return Err(bad("offset source has no pieces"));
         };
         let closed = first.0.dist(last.1) <= SNAP;
+        if !closed && rational_end_cut(&given, &segs, first.0, last.1) {
+            return Err(bad("an open offset chain ends on a weighted piece whose end does not turn"));
+        }
         let mut pieces = Vec::with_capacity(segs.len() * 2);
         let mut kinds = Vec::with_capacity(segs.len() * 2);
         let mut curves = Vec::with_capacity(segs.len() * 2);
@@ -290,6 +295,17 @@ fn exact_pieces(seg: Seg2) -> Result<Vec<Seg2>> {
         Seg2::Line { a, b } if a.dist(b) < 1e-9 => Ok(Vec::new()),
         other => Ok(vec![other]),
     }
+}
+
+/// Whether an open chain's first or last piece is a rational one whose stationary end
+/// [`resolve_stationary_ends`] cut away (`given` the pieces before, `segs` after, `start` and
+/// `end` the chain's ends): an open end is not bridged back to where it was, so the offset would
+/// start or stop short of the source's end (#34064).
+fn rational_end_cut(given: &[Seg2], segs: &[Seg2], start: Vec2, end: Vec2) -> bool {
+    let moved = |g: Option<&Seg2>, s: Option<&Seg2>, at: f64, to: Vec2| {
+        matches!(g, Some(Seg2::Rational { .. })) && s.is_some_and(|s| s.point_at(at).dist(to) > SNAP)
+    };
+    moved(given.first(), segs.first(), 0.0, start) || moved(given.last(), segs.last(), 1.0, end)
 }
 
 /// A piece whose parameter speed vanishes at an end (a zero-length Bézier handle) has a
@@ -2220,6 +2236,22 @@ mod crossings_tests;
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// #34064: the review's open rational cubic, controls (0, 0), (1, 1e-4), (2, 1e-4), (3, 0)
+    /// and weights 1, 1e-7, 1, 1, has a start that does not turn (its derivative there about
+    /// 9e-7, under 1e-6 of its length): the tail is cut, so at an open chain's end it is
+    /// refused rather than offset from short of its start; the same piece unweighted is not.
+    #[test]
+    fn an_open_rational_end_that_does_not_turn_is_refused() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [0.0; cad_values::MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 1e-4), Vec2::new(2.0, 1e-4), Vec2::new(3.0, 0.0)]);
+        for (weights, cut) in [([1.0, 1e-7, 1.0, 1.0], true), ([1.0, 1.0, 1.0, 1.0], false)] {
+            w[..4].copy_from_slice(&weights);
+            let given = [Seg2::Rational { n: 3, p, w }];
+            let segs = [resolve_stationary_ends(given[0]).unwrap()];
+            assert_eq!(rational_end_cut(&given, &segs, p[0], p[3]), cut, "{weights:?}");
+        }
+    }
 
     fn spline(coords: &[(f64, f64)], periodic: bool) -> (Sketch, usize) {
         let mut sk = Sketch::new();

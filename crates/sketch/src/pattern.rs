@@ -868,6 +868,7 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
             cut_from: None,
+            chords: cu.chords,
         });
     }
     let mut made = Vec::with_capacity(clones.len());

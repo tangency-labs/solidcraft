@@ -505,6 +505,10 @@ fn short_seg(s: &Seg2, near: f64) -> bool {
         Seg2::Cubic { p1, p2, p3, .. } => [p1, p2, p3].into_iter().all(within),
         Seg2::Conic { apex, b, w, .. } => w > 0.0 && within(apex) && within(b),
         Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| within(*q)),
+        Seg2::Rational { n, p, w } => {
+            w.iter().take(usize::from(n) + 1).all(|k| *k > 0.0)
+                && p.iter().take(usize::from(n) + 1).all(|q| within(*q))
+        }
     }
 }
 

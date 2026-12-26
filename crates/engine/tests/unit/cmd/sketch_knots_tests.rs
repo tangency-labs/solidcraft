@@ -185,7 +185,6 @@ fn a_spline_with_knots_is_saved_and_read_back_bit_identically() {
 fn spline_knots_that_do_not_fit_the_points_are_refused_and_the_sketch_is_unchanged() {
     let p3 = [[0.0, 0.0], [1.0, 2.0], [2.0, 2.0], [3.0, 0.0]];
     let clamped4 = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-    let weights_ok = json!([1, 2, 1, 2]);
     let cases: Vec<(&str, Value)> = vec![
         ("degree 0", json!({"points": p3, "degree": 0, "knots": clamped4})),
         ("degree 10", json!({"points": p3, "degree": 10, "knots": clamped4})),
@@ -208,7 +207,7 @@ fn spline_knots_that_do_not_fit_the_points_are_refused_and_the_sketch_is_unchang
             json!({"points": [[2, 0], [2, 2], [0, 2]], "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 0, 1]}),
         ),
         ("one weight too few", json!({"points": [[2, 0], [2, 2], [0, 2]], "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 2]})),
-        ("weights on a cubic", json!({"points": p3, "degree": 3, "knots": clamped4, "weights": weights_ok})),
+        ("a weight that is not positive on a cubic", json!({"points": p3, "degree": 3, "knots": clamped4, "weights": [1, 2, 0, 2]})),
     ];
     for (what, params) in cases {
         let mut s = new_sketch();
@@ -297,4 +296,407 @@ fn a_control_point_of_a_spline_with_its_own_knots_cannot_be_removed() {
     let err = s.execute("sketch.spline.remove_point", &json!({"curve": sk.curves[ci].id, "point": inner})).expect_err("refused");
     assert!(matches!(err, EngineError::BadParams { .. }), "{err:?}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// The issue's rational cubic (#34064): control points (0, 0), (10, 10), (20, 10), (30, 0) with
+/// weights 1, 2, 2, 1 on one clamped span. Its profile is one rational piece whose middle is
+/// `Σ C(3, i) w_i p_i / Σ C(3, i) w_i = ((0, 0) + 6 (10, 10) + 6 (20, 10) + (30, 0)) / 14 =
+/// (15, 60/7)`; extruded 10 along z it is a rational spline face of degree 3 along the curve and
+/// 1 across, its weights along the curve 1, 2, 2, 1 as given and its control points the curve's
+/// at z = 0 and z = 10.
+#[test]
+fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let points = [[0.0, 0.0], [10.0, 10.0], [20.0, 10.0], [30.0, 0.0]];
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}));
+    let sk = sketch(&s);
+    let ci = spline_index(&sk);
+    let pieces = sk.exact_pieces(ci);
+    let [piece @ solidcraft_kernel::api::record::Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("one rational cubic: {pieces:?}") };
+    assert!(piece.point_at(0.5).dist(Vec2::new(15.0, 60.0 / 7.0)) < 1e-12, "{:?}", piece.point_at(0.5));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "W"}));
+    let net = run(&mut s, "model.control_net", json!({"face": {"index": 0}, "body": "W"}));
+    assert_eq!(net["surface"], "rational_spline", "{net}");
+    let (du, dv) = (net["degree"]["u"].as_u64().unwrap(), net["degree"]["v"].as_u64().unwrap());
+    let along_u = du == 3;
+    assert!((du, dv) == (3, 1) || (du, dv) == (1, 3), "degrees {du}, {dv}");
+    let grid = |key: &str| -> Vec<Vec<Value>> { net[key].as_array().unwrap().iter().map(|r| r.as_array().unwrap().clone()).collect() };
+    let (cps, ws) = (grid("control_points"), grid("weights"));
+    // The curve's run of points and weights at each of the two ends across it, one at z = 0 and
+    // the other at z = 10.
+    let mut heights = Vec::new();
+    for side in 0..2 {
+        let run_of = |g: &Vec<Vec<Value>>| -> Vec<Value> { if along_u { g.iter().map(|r| r[side].clone()).collect() } else { g[side].clone() } };
+        let (pts, wts) = (run_of(&cps), run_of(&ws));
+        assert_eq!(pts.len(), 4);
+        let w: Vec<f64> = wts.iter().map(|v| v.as_f64().unwrap()).collect();
+        for (got, want) in w.iter().zip([1.0, 2.0, 2.0, 1.0]) {
+            assert!((got - want).abs() < 1e-12, "weights {w:?}");
+        }
+        let xyz: Vec<[f64; 3]> = pts.iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+        let forward = xyz[0][0] < xyz[3][0];
+        for (i, q) in xyz.iter().enumerate() {
+            let want = points[if forward { i } else { 3 - i }];
+            assert!((q[0] - want[0]).abs() < 1e-9 && (q[1] - want[1]).abs() < 1e-9, "{xyz:?}");
+            assert!((q[2] - xyz[0][2]).abs() < 1e-9 && (q[2].abs() < 1e-9 || (q[2] - 10.0).abs() < 1e-9), "{xyz:?}");
+        }
+        heights.push(xyz[0][2]);
+    }
+    heights.sort_by(f64::total_cmp);
+    assert!(heights[0].abs() < 1e-9 && (heights[1] - 10.0).abs() < 1e-9, "rows at z {heights:?}");
+}
+
+/// The issue's rational cubic closed by its chord along y = 0 and extruded 10 is a solid of
+/// volume `10 · 900 I`. Homogeneously `X = 60t − 30t³`, `Y = 60t − 60t²`, `k = 1 + 3t − 3t²`, so
+/// `x y' − y x' = −1800 t² (t² − 2t + 2) / k²` and the chord adds nothing (y = 0 on it): the area
+/// is `900 I`, `I = ∫_0^1 t² (t² − 2t + 2) / (3t² − 3t − 1)² dt = 8/21 + (2/7) J`, `J = (2/√21)
+/// ln((5 − √21)/2)` (by partial fractions, as in solidcore's `rational_area` tests).
+#[test]
+fn a_closed_weighted_cubic_extrudes_to_its_closed_form_volume() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(
+        &mut s,
+        KNOTS_CMD,
+        json!({"points": [[0, 0], [10, 10], [20, 10], [30, 0]], "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}),
+    );
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Rational"}));
+    let result = s.model.result(s.doc.features.last().unwrap().id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let volume = solidcraft_kernel::measure(&st.bodies[0].body).unwrap().volume;
+    let r = 21f64.sqrt();
+    let want = 9000.0 * (8.0 / 21.0 + 2.0 / 7.0 * (2.0 / r * ((5.0 - r) / 2.0).det_ln()));
+    assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, closed form {want}");
+}
+
+/// #34064: trimming a weighted cubic whose first span is a rational cubic and whose second is a
+/// raised conic (T-4688's half ellipse of semi-axes 5 and 2 about (9, 1), one weight moved by
+/// 1%) keeps the rest as one spline: the kept part of the first span and the whole conic, raised
+/// to the cubic it was, not refused for mixing degrees. The line x = 13 cuts the first span; the
+/// pick at (13.8, 1.56) takes the short end away.
+#[test]
+fn trimming_a_weighted_cubic_keeps_its_rational_and_conic_spans() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let (c, a, b) = (Vec2::new(9.0, 1.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 2.0));
+    let blend = |(p, wp): (Vec2, f64), (q, wq): (Vec2, f64), t: f64| {
+        let wt = wp * (1.0 - t) + wq * t;
+        ((p * (wp * (1.0 - t)) + q * (wq * t)) * (1.0 / wt), wt)
+    };
+    let (mut points, mut weights) = (Vec::new(), Vec::new());
+    for (k, [p0, p1, p2]) in [[c + a, c + a + b, c + b], [c + b, c + b - a, c - a]].into_iter().enumerate() {
+        let h = [(p0, 1.0), (p1, w), (p2, 1.0)];
+        for (i, (p, wt)) in [h[0], blend(h[0], h[1], 2.0 / 3.0), blend(h[1], h[2], 1.0 / 3.0), h[2]].into_iter().enumerate() {
+            if k == 0 || i > 0 {
+                points.push([p.x, p.y]);
+                weights.push(wt);
+            }
+        }
+    }
+    weights[1] *= 1.01;
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": knots, "weights": weights}));
+    let before = sketch(&s);
+    let ci = spline_index(&before);
+    let id = before.curves[ci].id.clone();
+    let source = before.exact_pieces(ci);
+    assert!(
+        matches!(source[..], [solidcraft_kernel::api::record::Seg2::Rational { .. }, solidcraft_kernel::api::record::Seg2::Conic { .. }]),
+        "{source:?}"
+    );
+    run(&mut s, "sketch.line", json!({"points": [[13, 0], [13, 5]]}));
+    run(&mut s, "sketch.trim", json!({"curve": id, "at": [13.8, 1.56]}));
+    let after = sketch(&s);
+    let kept = spline_index(&after);
+    let pieces = after.exact_pieces(kept);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    // The kept spline runs from the cut on x = 13 to the ellipse's end (4, 1), on the source.
+    let (start, end) = (pieces[0].start(), pieces[1].end());
+    assert!((start.x - 13.0).abs() < 1e-9 && end.dist(Vec2::new(4.0, 1.0)) < 1e-12, "{start:?} {end:?}");
+    let on_source = |q: Vec2| (0..=20_000).map(|i| source[0].point_at(f64::from(i) / 20_000.0).dist(q)).fold(f64::INFINITY, f64::min);
+    for i in 0..=8 {
+        let q = pieces[0].point_at(f64::from(i) / 8.0);
+        assert!(on_source(q) < 1e-3, "{q:?}");
+        let r = pieces[1].point_at(f64::from(i) / 8.0) - c;
+        assert!(((r.x / 5.0).det_powi(2) + (r.y / 2.0).det_powi(2) - 1.0).abs() < 1e-12, "{r:?}");
+    }
+}
+
+/// The spline curves of the sketch, in order: their exact pieces.
+fn spline_pieces(sk: &Sketch) -> Vec<Vec<solidcraft_kernel::api::record::Seg2>> {
+    (0..sk.curves.len()).filter(|i| matches!(sk.curves[*i].kind, CurveKind::Spline { .. })).map(|i| sk.exact_pieces(i)).collect()
+}
+
+/// #34064 (review): breaking a weighted cubic of 170 points (simple knots, so 167 spans, each a
+/// rational cubic) inside its first span keeps two splines on the source's own knots and
+/// weights. Joined span by span, at knots three times over, the longer one took 1 + 167 · 3 =
+/// 502 control points, past the 500 a spline may have, and the break was refused.
+#[test]
+fn breaking_a_long_weighted_cubic_near_its_start_keeps_both_pieces() {
+    let points: Vec<[f64; 2]> = (0..170).map(|i| [f64::from(i), if i % 2 == 0 { 0.0 } else { 3.0 }]).collect();
+    let weights: Vec<f64> = (0..170).map(|i| 1.0 + f64::from(i % 3)).collect();
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..=166).map(f64::from));
+    knots.extend([167.0; 4]);
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": knots, "weights": weights}));
+    let before = sketch(&s);
+    let ci = spline_index(&before);
+    let id = before.curves[ci].id.clone();
+    let source = before.exact_pieces(ci);
+    assert_eq!(source.len(), 167);
+    let at = source[0].point_at(0.5);
+    run(&mut s, "sketch.break", json!({"curve": id, "points": [[at.x, at.y]]}));
+    let pieces = spline_pieces(&sketch(&s));
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    let (first, rest) = (&pieces[0], &pieces[1]);
+    let (start, end) = (source[0].start(), source[166].end());
+    let ends = |p: &[solidcraft_kernel::api::record::Seg2]| (p[0].start(), p[p.len() - 1].end());
+    let (a, b) = (ends(first), ends(rest));
+    // The break point is placed on the spline's record to its 1e-9 projection tolerance.
+    let near = |p: Vec2, q: Vec2| p.dist(q) < 1e-8;
+    assert!(
+        (near(a.0, start) && near(a.1, at) && near(b.0, at) && near(b.1, end))
+            || (near(b.0, start) && near(b.1, at) && near(a.0, at) && near(a.1, end)),
+        "{a:?} {b:?}"
+    );
+}
+
+/// #34064 (review): a weighted cubic of three spans, a rational cubic (weights 1, M, 1, 1), a
+/// conic raised to a cubic (its weights 1, 1, M raised: 1, 1, (2 + M)/3, M) and a rational cubic
+/// (M, 1, 1, 1), M = 10⁷, broken half way along its first span keeps the rest on the source's
+/// own weights, their ratio M. Joined span by span, the conic came with its end weights made 1,
+/// so the last span was scaled by 1/M, a ratio past M²/4, beyond the 10¹² a spline may have,
+/// and the break was refused.
+#[test]
+fn breaking_a_weighted_cubic_beside_a_conic_keeps_its_weight_ratio() {
+    let m = 1e7;
+    let (a, apex, b) = (Vec2::new(15.0, 0.0), Vec2::new(20.0, -8.0), Vec2::new(25.0, 0.0));
+    let h1 = (a + apex * 2.0) * (1.0 / 3.0);
+    let h2 = (apex * 2.0 + b * m) * (1.0 / (2.0 + m));
+    let points = [[0.0, 0.0], [5.0, 8.0], [10.0, 8.0], [a.x, a.y], [h1.x, h1.y], [h2.x, h2.y], [b.x, b.y], [30.0, 8.0], [35.0, 8.0], [40.0, 0.0]];
+    let weights = [1.0, m, 1.0, 1.0, 1.0, (2.0 + m) / 3.0, m, 1.0, 1.0, 1.0];
+    let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": knots, "weights": weights}));
+    let before = sketch(&s);
+    let ci = spline_index(&before);
+    let id = before.curves[ci].id.clone();
+    let source = before.exact_pieces(ci);
+    assert!(
+        matches!(
+            source[..],
+            [
+                solidcraft_kernel::api::record::Seg2::Rational { .. },
+                solidcraft_kernel::api::record::Seg2::Conic { .. },
+                solidcraft_kernel::api::record::Seg2::Rational { .. }
+            ]
+        ),
+        "{source:?}"
+    );
+    let at = source[0].point_at(0.5);
+    run(&mut s, "sketch.break", json!({"curve": id, "points": [[at.x, at.y]]}));
+    let after = sketch(&s);
+    let kept: Vec<usize> = (0..after.curves.len()).filter(|i| matches!(after.curves[*i].kind, CurveKind::Spline { .. })).collect();
+    assert_eq!(kept.len(), 2);
+    for i in kept {
+        let CurveKind::Spline { nurbs, .. } = &after.curves[i].kind else { unreachable!() };
+        let w = nurbs.as_ref().map(|n| n.weights.clone()).unwrap_or_default();
+        let (top, low) = w.iter().fold((0.0_f64, f64::INFINITY), |(t, l), x| (t.max(*x), l.min(*x)));
+        assert!(w.is_empty() || top / low <= m * (1.0 + 1e-9), "weights {w:?}");
+        // The break point is placed on the spline's record to its 1e-9 projection tolerance.
+        let pieces = after.exact_pieces(i);
+        let (start, end) = (pieces[0].start(), pieces[pieces.len() - 1].end());
+        assert!(
+            (start.dist(Vec2::ZERO) < 1e-8 && end.dist(at) < 1e-8) || (start.dist(at) < 1e-8 && end.dist(Vec2::new(40.0, 0.0)) < 1e-8),
+            "{start:?} {end:?}"
+        );
+    }
+}
+
+/// A closed drop as a DXF SPLINE of degree 3 on XY, in the finished sketch "S": from (0, 0) back to
+/// it over `knots`, with `weights` (none: a plain spline).
+fn insert_drop(s: &mut Session, knots: &[f64], points: &[[f64; 2]], weights: &[f64]) {
+    insert_drop_on(s, "XY", knots, points, weights);
+}
+
+/// [`insert_drop`] on another plane.
+fn insert_drop_on(s: &mut Session, plane: &str, knots: &[f64], points: &[[f64; 2]], weights: &[f64]) {
+    let flags = if weights.is_empty() { 0 } else { 4 };
+    let mut dxf = format!("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n{flags}\n71\n3\n72\n{}\n73\n{}\n", knots.len(), points.len());
+    for knot in knots {
+        dxf += &format!("40\n{knot}\n");
+    }
+    for weight in weights {
+        dxf += &format!("41\n{weight}\n");
+    }
+    for [x, y] in points {
+        dxf += &format!("10\n{x}\n20\n{y}\n30\n0\n");
+    }
+    dxf += "0\nENDSEC\n0\nEOF\n";
+    run(s, "sketch.create", json!({"plane": plane, "name": "S"}));
+    run(s, "sketch.insert_dxf", json!({"text": dxf}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The weighted drop of one knot span: controls (0, 0), (20, 20), (−20, 20), (0, 0), weights 1, 2, 2, 1.
+fn insert_weighted_drop(s: &mut Session) {
+    let points = [[0.0, 0.0], [20.0, 20.0], [-20.0, 20.0], [0.0, 0.0]];
+    insert_drop(s, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &points, &[1.0, 2.0, 2.0, 1.0]);
+}
+
+/// The weighted drop's area, `(4800/7)(3 − 4J)`, `J = (2/√21) ln((5 + √21)/2)`, derived at the
+/// sketch's `a_closed_weighted_span_is_two_pieces`.
+fn weighted_drop_area() -> f64 {
+    let r = 21f64.sqrt();
+    4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln())
+}
+
+/// The drop of the same controls without weights. With `u = t(1 − t)` it is `x = 60 u u'`, `y = 60 u`,
+/// so `x dy − y dx = 7200 u² dt`, and its area is `3600 ∫ t²(1 − t)² dt = 3600/30 = 120`.
+fn insert_plain_drop(s: &mut Session) {
+    let points = [[0.0, 0.0], [20.0, 20.0], [-20.0, 20.0], [0.0, 0.0]];
+    insert_drop(s, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &points, &[]);
+}
+
+/// #34064 (review): a closed spline of one knot span cuts a sheet, weighted or plain: 2 mm deep
+/// into a 60 × 60 one. The cut's floor is bounded by one closed edge, read back as two pieces of a
+/// profile, no segment of which ends where it starts. As 24 chords the weighted one cut too; the
+/// plain one was refused. A converted body takes the default rule's 2.5 mm, from z = 2 down, so the
+/// cut from z = 0 to 2 is a pocket with a floor: 9 faces with the two walls.
+#[test]
+fn a_closed_weighted_span_cuts_a_sheet() {
+    let drops: [(fn(&mut Session), f64); 2] = [(insert_weighted_drop, weighted_drop_area()), (insert_plain_drop, 120.0)];
+    for (insert, area) in drops {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [0, -15, 2]}));
+        insert(&mut s);
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "cut"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        let want = 2.5 * 3600.0 - 2.0 * area;
+        assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, closed form {want}");
+        assert_eq!(body.face_count(), 9);
+    }
+}
+
+/// #34064: a half pipe (radii 20 and 22, 60 long) with a closed spline cut through it square to its
+/// axis keeps the hole when it is converted to sheet metal, weighted or plain. The hole's edge on
+/// the pipe is one closed edge that no plane holds, read as a curve through its points; for a
+/// closed edge that was no curve at all, and the plain hole was lost without a word (0.72.0: 9778.207
+/// mm³, the pipe without it). The weighted one kept its hole as 24 chords (9731.034).
+///
+/// By hand: converted, the pipe is 2.5 thick inward from 22, `(π/2)(22² − 19.5²) 60`. The hole goes
+/// through square to the pipe, so it takes `(22² − 19.5²)/2` times its area in angle and length,
+/// `|∮ asin(y/22) dz|` over the drawn curve (a third of the drop, at y = X/3, z = 20 + Y/3), summed
+/// here in 20000 steps: 47.645 and 31.468 mm³. The hole is a cubic spline through points of its edge
+/// 6 µm of sag apart; through as few as 16 of them it would hold 0.08 mm³ less.
+#[test]
+fn a_closed_spline_hole_in_a_roll_is_kept_when_it_converts() {
+    let controls = [[0.0, 0.0], [20.0, 20.0], [-20.0, 20.0], [0.0, 0.0]].map(|[x, y]: [f64; 2]| [x / 3.0, y / 3.0 + 20.0]);
+    for given in [&[1.0, 2.0, 2.0, 1.0][..], &[]] {
+        let weights: [f64; 4] = given.try_into().unwrap_or([1.0; 4]);
+        let at = |t: f64| {
+            let u = 1.0 - t;
+            let b = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            let sum = |f: &dyn Fn(usize) -> f64| (0..4).map(|i| b[i] * weights[i] * f(i)).sum::<f64>();
+            let w = sum(&|_| 1.0);
+            ((sum(&|i| controls[i][0]) / w / 22.0).det_asin(), sum(&|i| controls[i][1]) / w)
+        };
+        let n = 20000;
+        let hole: f64 = (0..n)
+            .map(|k| (at(f64::from(k) / f64::from(n)), at(f64::from(k + 1) / f64::from(n))))
+            .map(|((a, z), (b, y))| 0.5 * (a + b) * (y - z))
+            .sum();
+        let ring = 22.0 * 22.0 - 19.5 * 19.5;
+        let want = 30.0 * std::f64::consts::PI * ring - 0.5 * ring * hole.abs();
+
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+        for r in [22, 20] {
+            run(&mut s, "sketch.arc.three_point", json!({"start": [0, -r], "through": [r, 0], "end": [0, r]}));
+        }
+        for e in [-1, 1] {
+            run(&mut s, "sketch.line", json!({"points": [[0, 22 * e], [0, 20 * e]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 60, "body_name": "Pipe"}));
+        insert_drop_on(&mut s, "YZ", &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], &controls, given);
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "cut"}));
+        run(&mut s, "sheet.convert", json!({"body": "Pipe", "face": [22, 0, 5]}));
+        let body = &s.model.state().bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - want).abs() < 0.1, "weights {given:?}: volume {volume}, by hand {want}");
+    }
+}
+
+/// #40578: a round hole of radius 3 drilled square through the half pipe of
+/// [`a_closed_spline_hole_in_a_roll_is_kept_when_it_converts`] is kept when it converts; 0.72.0 filled
+/// it in without a word. By hand as there, with `y = 3 cos a`, `z = 24 + 3 sin a`: it takes
+/// `(22² − 19.5²)/2 ∮ asin(y/22) dz`, 66.826 mm³. Its wall is two faces, as any closed edge's is, so
+/// the sheet has the pipe's six and those.
+#[test]
+fn a_round_hole_in_a_roll_is_kept_when_it_converts() {
+    let ring = 22.0 * 22.0 - 19.5 * 19.5;
+    let n = 20000;
+    let step = 2.0 * std::f64::consts::PI / f64::from(n);
+    let hole: f64 = (0..n).map(|k| f64::from(k) * step).map(|a| (3.0 * a.det_cos() / 22.0).det_asin() * 3.0 * a.det_cos() * step).sum();
+    let want = 30.0 * std::f64::consts::PI * ring - 0.5 * ring * hole;
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for r in [22, 20] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, -r], "through": [r, 0], "end": [0, r]}));
+    }
+    for e in [-1, 1] {
+        run(&mut s, "sketch.line", json!({"points": [[0, 22 * e], [0, 20 * e]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 60, "body_name": "Pipe"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 24], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "cut"}));
+    run(&mut s, "sheet.convert", json!({"body": "Pipe", "face": [22, 0, 5]}));
+    let body = &s.model.state().bodies[0].body;
+    let volume = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((volume - want).abs() < 0.1, "volume {volume}, by hand {want}");
+    assert_eq!(body.face_count(), 8);
+}
+
+/// #34064: a plate whose outline is one closed spline with a corner where it closes converts to
+/// sheet metal, weighted or plain. The conversion folds each smooth run of an outline as one edge,
+/// and here that run is the whole outline: one wall and two caps, one face fewer than a sewn solid
+/// needs, so 0.72.0 refused the plain one (it had the weighted one as 24 chords). That wall is two
+/// now. A converted body takes the default rule's 2.5 mm. The drops of one knot span are
+/// [`a_closed_weighted_span_cuts_a_sheet`]'s; the plain one of two spans has the area 390, half the
+/// integral of x dy - y dx over its two cubic pieces.
+#[test]
+fn a_plate_of_one_closed_spline_converts_weighted_or_plain() {
+    let converted = |insert: &dyn Fn(&mut Session), area: f64| {
+        let mut s = crate::session();
+        insert(&mut s);
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 2, "body_name": "Plate"}));
+        run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [0, 8, 2]}));
+        let body = &s.model.state().bodies[0].body;
+        let volume = solidcraft_kernel::measure(body).unwrap().volume;
+        assert!((volume - 2.5 * area).abs() < 1e-6 * area, "volume {volume}, by hand {}", 2.5 * area);
+        assert_eq!(body.face_count(), 4);
+    };
+    converted(&insert_weighted_drop, weighted_drop_area());
+    converted(&insert_plain_drop, 120.0);
+    let plain = |s: &mut Session| {
+        let points = [[0.0, 0.0], [20.0, 20.0], [0.0, 30.0], [-20.0, 20.0], [0.0, 0.0]];
+        insert_drop(s, &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], &points, &[]);
+    };
+    converted(&plain, 390.0);
 }

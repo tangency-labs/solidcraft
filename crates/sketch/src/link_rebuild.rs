@@ -850,12 +850,32 @@ impl Sketch {
         // not stable ids still named by offsets, equations, patterns or features.
         let retired: BTreeMap<String, String> = curve_ids.iter().map(|(new, old)| (old.clone(), new.clone())).collect();
         let old_curves: BTreeSet<usize> = curves.iter().copied().collect();
+        // Which new splines are drawn in chords, so the walls named after the chords stay (#34064).
+        // One that is an old curve is drawn as that one was. One that is no old curve may be a
+        // piece of an edge that was split, so it is in chords while an old curve in chords is not
+        // seen whole, its new curve ending where it ended. Where each is, it is another edge, exact.
+        let ends = |c: &crate::Curve| {
+            let (a, b) = c.kind.ends()?;
+            Some((self.points.get(a)?.pos, self.points.get(b)?.pos))
+        };
+        let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
+        let whole = |old: &crate::Curve| {
+            let new = retired.get(&old.id).and_then(|new| self.curves.iter().skip(first_curve).find(|c| c.id == *new));
+            let ((a0, a1), (b0, b1)) = (ends(old)?, ends(new?)?);
+            Some(near(a0, b0) && near(a1, b1) || near(a0, b1) && near(a1, b0))
+        };
+        let split_in_chords = curves.iter().filter_map(|c| self.curves.get(*c)).any(|c| c.chords && whole(c) != Some(true));
+        let in_chords: BTreeMap<String, bool> =
+            curves.iter().filter_map(|c| self.curves.get(*c)).filter_map(|old| Some((retired.get(&old.id)?.clone(), old.chords))).collect();
         for (i, curve) in self.curves.iter_mut().enumerate() {
             if old_curves.contains(&i) {
                 if let Some(temporary) = retired.get(&curve.id) {
                     curve.id.clone_from(temporary);
                 }
             } else {
+                if i >= first_curve && matches!(curve.kind, CurveKind::Spline { nurbs: Some(_), .. }) {
+                    curve.chords = in_chords.get(&curve.id).copied().unwrap_or(split_in_chords);
+                }
                 if let Some((construction, centerline)) = curve_flags.get(&curve.id) {
                     (curve.construction, curve.centerline) = (*construction, *centerline);
                 }

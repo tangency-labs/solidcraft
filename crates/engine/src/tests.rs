@@ -2929,6 +2929,7 @@ mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
 mod varying_round_curved_side_saved;
 mod weaving_blend_saved;
+mod weighted_profile_chords_saved;
 mod window_round_saved;
 mod xz_plane;
 

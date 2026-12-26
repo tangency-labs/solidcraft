@@ -419,7 +419,7 @@ fn derivative(s: &Seg2, t: f64) -> Vec2 {
             let (x, y) = (px / pw, py / pw);
             Vec2::new((dpx - x * dpw) / pw, (dpy - y * dpw) / pw)
         }
-        Seg2::Bezier { .. } => {
+        Seg2::Bezier { .. } | Seg2::Rational { .. } => {
             span(s).map_or(Vec2::new(f64::NAN, f64::NAN), |sp| span_derivative(&sp, t))
         }
     }
@@ -432,7 +432,9 @@ fn controls(s: &Seg2) -> Vec<Point2> {
         Seg2::Arc { .. } => Vec::new(),
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, p } => p.get(..=usize::from(n)).unwrap_or(p.as_slice()).to_vec(),
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
+            p.get(..=usize::from(n)).unwrap_or(p.as_slice()).to_vec()
+        }
     }
 }
 
@@ -469,17 +471,27 @@ fn integrate(f: impl Fn(f64) -> f64) -> f64 {
     sum
 }
 
+/// A rational piece as `cad_geom`'s segment, whose integrals settle wherever its weights crowd the
+/// curve in its parameter, where [`integrate`]'s fixed pieces do not (#34064). `None` for the
+/// other kinds.
+fn rational(s: &Seg2) -> Option<cad_values::Seg2> {
+    let Seg2::Rational { n, p, w } = *s else {
+        return None;
+    };
+    let p = p.map(|q| cad_values::Vec2::new(q.x, q.y));
+    Some(cad_values::Seg2::Rational { n, p, w })
+}
+
 /// A segment's length.
 fn length(s: &Seg2) -> f64 {
-    match *s {
-        Seg2::Line { a, b } => dist(a, b),
-        Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
-        _ => integrate(|t| len(derivative(s, t))),
-    }
+    length_to(s, 1.0)
 }
 
 /// The length of a segment from its start to its parameter `t` (in [0, 1]); at 1, [`length`].
 fn length_to(s: &Seg2, t: f64) -> f64 {
+    if let Some(l) = rational(s).and_then(|r| cad_geom::rational_piece::length_to(&r, t)) {
+        return l;
+    }
     match *s {
         Seg2::Line { a, b } => dist(a, b) * t,
         Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs() * t,
@@ -581,6 +593,19 @@ fn bezier(like: &Seg2, h: &[H2]) -> Option<Seg2> {
             }
             Some(Seg2::Bezier { n, p: q })
         }
+        // a rational piece keeps its weights: the homogeneous points' last coordinates
+        Seg2::Rational {
+            n,
+            p: old,
+            w: old_w,
+        } => {
+            let (mut q, mut w) = (old, old_w);
+            for ((slot, weight), x) in q.iter_mut().zip(w.iter_mut()).zip(h) {
+                *slot = point_of(*x);
+                *weight = x[2];
+            }
+            Some(Seg2::Rational { n, p: q, w })
+        }
         _ => None,
     }
 }
@@ -618,7 +643,7 @@ fn split_at(s: &Seg2, t: f64) -> Option<(Seg2, Seg2)> {
             let (l, r) = split_span(&span(s)?, t);
             Some((conic(&l)?, conic(&r)?))
         }
-        Seg2::Cubic { .. } | Seg2::Bezier { .. } => {
+        Seg2::Cubic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
             let (l, r) = split_span(&span(s)?, t);
             Some((bezier(s, &l)?, bezier(s, &r)?))
         }
@@ -636,7 +661,8 @@ fn reach(s: &Seg2) -> f64 {
         Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
         Seg2::Cubic { p0, p1, p2, p3 } => dist(p0, p1) + dist(p1, p2) + dist(p2, p3),
         Seg2::Conic { a, apex, b, .. } => dist(a, apex) + dist(apex, b),
-        Seg2::Bezier { n, p } => p
+        // a rational piece's too: with positive weights its de Casteljau steps cut corners
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p
             .windows(2)
             .take(usize::from(n))
             .map(|w| match *w {
@@ -691,6 +717,24 @@ fn conic_moments(s: &Seg2, chord: &impl Fn(Point2, Point2) -> (f64, f64)) -> Opt
     Some((x + region * c.x, y + region * c.y))
 }
 
+/// A rational piece's first moments `∫ ½ x² dy` and `−∫ ½ y² dx`, settled as its [`length`] is, or
+/// `None` when the segment is not one or they do not settle (then the caller integrates).
+fn rational_moments(s: &Seg2) -> Option<(f64, f64)> {
+    use cad_geom::profile::{piece_integral, Seg2Geom as _};
+    let r = rational(s)?;
+    let size = controls(s).iter().map(|q| len(*q)).fold(0.0, f64::max);
+    let scale = size * size * size;
+    let x = piece_integral(&r, scale, |s, t| {
+        let (p, d) = (s.point_at(t), s.derivative(t));
+        0.5 * p.x * p.x * d.y
+    })?;
+    let y = piece_integral(&r, scale, |s, t| {
+        let (p, d) = (s.point_at(t), s.derivative(t));
+        -0.5 * p.y * p.y * d.x
+    })?;
+    Some((x, y))
+}
+
 /// A loop's centroid by area; with no area, the mean of its vertices.
 pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
     let (local, o) = about_start(segs);
@@ -709,6 +753,9 @@ pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
             sy += y;
         } else if let Some((x, y)) = conic_moments(s, &chord) {
             // Exact: a high weight crowds the arc into a sliver of its parameter range.
+            sx += x;
+            sy += y;
+        } else if let Some((x, y)) = rational_moments(s) {
             sx += x;
             sy += y;
         } else {
@@ -5843,6 +5890,42 @@ mod tests {
             b: p(40.0, 0.0),
             w: 2.0,
         });
+    }
+
+    /// #34064: the cubic of `a_cut_carried_to_a_cubic_lands_at_its_share_of_the_length` with
+    /// weights 1, r, r², r³, r = 0.002: the same curve, crowded into the end of its parameter
+    /// (`t = u / (r (1 − u) + u)` for the cubic's u). A cut carried to it lands at half its length
+    /// too, and a section of it has the same length, length to a point and centroid as with the
+    /// plain cubic. Summed over fixed pieces of the parameter, the length is short of the chord's 40.
+    #[test]
+    fn a_cut_carried_to_a_crowded_rational_piece_lands_at_its_share_of_the_length() {
+        let ctrl = [p(0.0, 0.0), p(5.0, -8.0), p(12.0, -3.0), p(40.0, 0.0)];
+        let [p0, p1, p2, p3] = ctrl;
+        let plain = Seg2::Cubic { p0, p1, p2, p3 };
+        let n = crate::prism::profile::MAX_BEZIER_CTRL;
+        let (mut q, mut w) = (vec![p(0.0, 0.0); n], vec![0.0; n]);
+        q[..4].copy_from_slice(&ctrl);
+        w[..4].copy_from_slice(&[1.0, 0.002, 4e-6, 8e-9]);
+        let crowded = Seg2::Rational {
+            n: 3,
+            p: q.try_into().unwrap(),
+            w: w.try_into().unwrap(),
+        };
+        assert!((length(&crowded) - length(&plain)).abs() < 1e-9);
+        for u in [0.2, 0.5, 0.9] {
+            let t = u / (0.002 * (1.0 - u) + u);
+            assert!((length_to(&crowded, t) - length_to(&plain, u)).abs() < 1e-8);
+        }
+        let section = |bottom: Seg2| {
+            centroid(&[
+                bottom,
+                line((40.0, 0.0), (40.0, 20.0)),
+                line((40.0, 20.0), (0.0, 20.0)),
+                line((0.0, 20.0), (0.0, 0.0)),
+            ])
+        };
+        assert!(dist(section(crowded), section(plain)) < 1e-9);
+        carried_cut_lands_at_half_the_length(crowded);
     }
 
     /// A [`Seg2::Bezier`] whose first two control points coincide leaves towards the first one

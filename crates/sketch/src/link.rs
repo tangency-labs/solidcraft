@@ -693,7 +693,7 @@ pub enum LinkGeom {
 impl LinkGeom {
     /// A boundary segment as the link geometry of the same curve: an arc counter-clockwise
     /// whichever way it was swept, a conic of weight `w` as rho `w / (1 + w)`, a Bézier as its
-    /// control spline. `None` for a Bézier whose degree is past its control points.
+    /// control spline, a rational piece as its weighted control spline. `None` for a Bézier whose degree is past its control points.
     pub fn from_seg(s: &Seg2) -> Option<LinkGeom> {
         Some(match *s {
             Seg2::Line { a, b } => LinkGeom::Line(a, b),
@@ -707,6 +707,13 @@ impl LinkGeom {
             Seg2::Cubic { p0, p1, p2, p3 } => LinkGeom::Spline { pts: vec![p0, p1, p2, p3], control: true, degree: 3, periodic: false, nurbs: None },
             Seg2::Bezier { n, p } => {
                 LinkGeom::Spline { pts: p.get(..=usize::from(n))?.to_vec(), control: true, degree: n, periodic: false, nurbs: None }
+            }
+            // a weighted span: its control spline over one clamped span, with its weights
+            Seg2::Rational { n, p, w } => {
+                let k = usize::from(n);
+                let knots = std::iter::repeat_n(0.0, k + 1).chain(std::iter::repeat_n(1.0, k + 1)).collect();
+                let nurbs = crate::Nurbs { knots, weights: w.get(..=k)?.to_vec() };
+                LinkGeom::Spline { pts: p.get(..=k)?.to_vec(), control: true, degree: n, periodic: false, nurbs: Some(nurbs) }
             }
         })
     }
@@ -1931,6 +1938,7 @@ impl Sketch {
                 spline_handle_of: None,
                 spline_control_polygon_of: None,
                 cut_from: None,
+                chords: false,
             });
         }
         for li in &lay.lone {

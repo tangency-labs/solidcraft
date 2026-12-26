@@ -2935,6 +2935,7 @@ fn shift_seg(g: Seg2, d: [f64; 2]) -> Seg2 {
             w,
         },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(m) },
+        Seg2::Rational { n, p, w } => Seg2::Rational { n, p: p.map(m), w },
     }
 }
 

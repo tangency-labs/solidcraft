@@ -78,7 +78,17 @@ pub fn region_reach_lower(region: &Region2, at: Point2, dx: Ivl, dy: Ivl) -> Opt
                     lo = lo.min(extend(p)?);
                 }
             }
-            Seg2::Conic { .. } => return None,
+            // Positive weights keep the curve in its control points' hull, as a conic's.
+            Seg2::Rational { n, ref p, ref w }
+                if w.iter()
+                    .take(usize::from(n) + 1)
+                    .all(|k| k.is_finite() && *k > 0.0) =>
+            {
+                for &p in p.get(..=usize::from(n))? {
+                    lo = lo.min(extend(p)?);
+                }
+            }
+            Seg2::Conic { .. } | Seg2::Rational { .. } => return None,
         }
     }
     lo.is_finite().then_some(lo)

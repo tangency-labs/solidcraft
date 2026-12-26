@@ -349,6 +349,11 @@ fn check_regions<'a>(regions: impl Iterator<Item = &'a Region2>, tol: f64) -> Re
                 Seg2::Bezier { n, ref p } => {
                     p.get(..=usize::from(n)).is_some_and(|p| p.iter().copied().all(finite)) && s.start().dist(s.end()) > 1e-12
                 }
+                Seg2::Rational { n, ref p, ref w } => {
+                    p.get(..=usize::from(n)).is_some_and(|p| p.iter().copied().all(finite))
+                        && w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 1e-9 && *k < 1e9)
+                        && s.start().dist(s.end()) > 1e-12
+                }
             };
             if !valid {
                 let what = if s.is_line_or_arc() { "lines and circular arcs" } else { "free-form segments" };

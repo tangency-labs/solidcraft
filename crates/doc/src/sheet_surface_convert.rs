@@ -451,11 +451,12 @@ fn rip_plane(nx: Vec3, ny: Vec3, e: Vec3) -> Option<Vec3> {
 type RipEnds = (usize, [Vec3; 2], [Option<Vec3>; 2], [Vec3; 2]);
 
 /// An edge read exactly in a plane as segments, one per Bezier span: a free-form curve of several
-/// spans split at its knots (exact: knot insertion on its homogeneous points). None for a rational
-/// span above degree two, which no segment holds. A span whose control points all lie within `tol`
-/// of its start (a knot a hair inside the edge's ends, as an arc read from its circle's seam has)
-/// is no segment: its neighbour runs on to where it ends, moving a control point less than `tol`.
-/// An edge all of whose spans are that short keeps them.
+/// spans split at its knots (exact: knot insertion on its homogeneous points), a rational span
+/// above degree two with its weights ([`rational_span`]). A span whose control points all lie
+/// within `tol` of its start (a knot a hair inside the edge's ends, as an arc read from its
+/// circle's seam has) is no segment: its neighbour runs on to where it ends, moving a control point
+/// less than `tol`. An edge all of whose spans are that short keeps them. A longer span that ends
+/// within `tol` of its start is its two halves: no segment of a profile ends where it starts.
 fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<Seg2>> {
     use solidcraft_geom::bspline::HPoint;
     use solidcraft_geom::spline_space::{Space, embed};
@@ -486,19 +487,14 @@ fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<S
         let spans = embed(&from, &ctrl, &Space::new(d, knots).ok()?).ok()?;
         let rational = s.weights.windows(2).any(|w| w[0] != w[1]);
         // Clamped, every inner knot of multiplicity d: span i is control points i d ..= i d + d.
-        let mut read: Vec<(Vec<Vec2>, Option<f64>)> = Vec::new();
+        let mut read: Vec<(Vec<Vec2>, Option<Vec<f64>>)> = Vec::new();
         for span in (0..(spans.len() - 1) / d).filter_map(|i| spans.get(i * d..=i * d + d)) {
             let pts: Vec<Vec2> = span.iter().map(|h| h.project().map(|p| Vec2::new(p.x, p.y))).collect::<Option<_>>()?;
-            let w = match (rational, span) {
-                (true, [h0, h1, h2]) => Some(h1.w / (h0.w * h2.w).sqrt()),
-                (true, _) => return None,
-                (false, _) => None,
-            };
-            read.push((pts, w));
+            read.push((pts, rational.then(|| span.iter().map(|h| h.w).collect())));
         }
         let short = |pts: &[Vec2]| pts.first().is_some_and(|a| pts.iter().all(|p| p.dist(*a) <= tol));
         if read.iter().any(|(pts, _)| !short(pts)) {
-            let mut kept: Vec<(Vec<Vec2>, Option<f64>)> = Vec::with_capacity(read.len());
+            let mut kept: Vec<(Vec<Vec2>, Option<Vec<f64>>)> = Vec::with_capacity(read.len());
             let mut from: Option<Vec2> = None;
             for (mut pts, w) in read {
                 if short(&pts) {
@@ -516,14 +512,42 @@ fn segments(pieces: &[solidcraft_kernel::PlanarPiece], tol: f64) -> Option<Vec<S
             read = kept;
         }
         for (pts, w) in read {
-            out.push(match (w, pts.as_slice()) {
+            let seg = match (w.as_deref(), pts.as_slice()) {
                 (None, _) => solidcraft_geom::bezier(&pts)?,
-                (Some(w), &[a, apex, b]) => Seg2::Conic { a, apex, b, w },
-                _ => return None,
-            });
+                (Some([w0, w1, w2]), &[a, apex, b]) => Seg2::Conic { a, apex, b, w: w1 / (w0 * w2).sqrt() },
+                (Some(w), _) => rational_span(&pts, w)?,
+            };
+            if short(&pts) || seg.start().dist(seg.end()) > tol {
+                out.push(seg);
+            } else {
+                let (first, second) = cad_geom::rational_piece::opened(&seg, tol).unwrap_or_else(|| seg.split_half());
+                out.extend([first, second]);
+            }
         }
     }
     Some(out)
+}
+
+/// The rational span over `pts` with weights `w` as the piece of its degree. Weights that leave
+/// the 10⁻⁹…10⁹ a profile takes are scaled so that the least and the largest are reciprocal: a
+/// common factor leaves the curve and its parameter as they are. None for a degree no piece has
+/// (one, or above nine) and for weights that don't fit scaled either.
+fn rational_span(pts: &[Vec2], w: &[f64]) -> Option<Seg2> {
+    let held = |low: f64, top: f64| low > 1e-9 && top < 1e9;
+    let (low, top) = w.iter().fold((f64::INFINITY, 0.0_f64), |(l, t), k| (l.min(*k), t.max(*k)));
+    let scale = if held(low, top) { 1.0 } else { 1.0 / (low * top).sqrt() };
+    if pts.len() < 4 || !held(low * scale, top * scale) {
+        return None;
+    }
+    let span: Vec<[f64; 3]> = pts.iter().zip(w).map(|(p, k)| [p.x * k * scale, p.y * k * scale, k * scale]).collect();
+    let mut seg = cad_geom::rational_piece::from_homogeneous(&span)?;
+    // The points as read, not multiplied by their weight and divided by it again.
+    if let Seg2::Rational { p, .. } = &mut seg {
+        for (slot, q) in p.iter_mut().zip(pts) {
+            *slot = *q;
+        }
+    }
+    Some(seg)
 }
 
 /// How far (mm) a roll's edge may lie off a helix and still unroll to the straight line a helix
@@ -4995,7 +5019,7 @@ fn pushed(plane: &Plane, seg: &Seg2, id: &str, width: f64, flip: bool, (z0, z1):
                 ends: [at(v0), at(v1)],
             })
         }
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => Err(free_form_contour(id)),
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => Err(free_form_contour(id)),
     }
 }
 
@@ -6433,7 +6457,7 @@ mod tests {
     use std::f64::consts::PI;
 
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
-    use solidcraft_geom::{PlaneGeom, Seg2Geom};
+    use solidcraft_geom::{PlaneGeom, Seg2Geom, Vec2Geom};
 
     use super::{extent_across, strip_steps};
 
@@ -6902,6 +6926,46 @@ mod tests {
             let area: f64 = both.iter().map(Region2::area).sum();
             assert!((area - want).abs() < 1e-6, "start {k}: {area} against {want}");
         }
+    }
+
+    /// A wall over a closed weighted cubic (#34064) is bounded by one closed edge: the drop with
+    /// controls (0, 0), (20, 20), (−20, 20), (0, 0) and weights 1, 2, 2, 1, given as one knot span and
+    /// as its two halves joined. Halved by de Casteljau on `(w x, w y, w)`: (0, 0, 1), (20, 20, 1.5),
+    /// (10, 30, 1.75), (0, 30, 1.75), and the mirror image back. Either way it is two rational pieces
+    /// with those points and weights, meeting at (0, 120/7). Weights 1e-10, 1, 1, 1e-10 leave the
+    /// range a profile takes and are read times 1e5. A plain closed cubic is two cubics.
+    #[test]
+    fn a_closed_weighted_edge_is_read_as_rational_pieces() {
+        use solidcraft_kernel::{PlanarPiece, PlanarSpline};
+        let edge = |knots: Vec<f64>, points: &[(f64, f64)], weights: &[f64]| {
+            let points = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+            let piece = PlanarPiece::Spline(PlanarSpline { degree: 3, knots, points, weights: weights.to_vec() });
+            super::segments(std::slice::from_ref(&piece), 1e-6).unwrap_or_default()
+        };
+        let whole = [(0.0, 0.0), (20.0, 20.0), (-20.0, 20.0), (0.0, 0.0)];
+        let one_span = || vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let one = edge(one_span(), &whole, &[1.0, 2.0, 2.0, 1.0]);
+        let (x1, y1, x2, y2, top) = (40.0 / 3.0, 40.0 / 3.0, 40.0 / 7.0, 120.0 / 7.0, 120.0 / 7.0);
+        let halves = [(0.0, 0.0), (x1, y1), (x2, y2), (0.0, top), (-x2, y2), (-x1, y1), (0.0, 0.0)];
+        let weights = [1.0, 1.5, 1.75, 1.75, 1.75, 1.5, 1.0];
+        let two = edge(vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], &halves, &weights);
+        for read in [one, two] {
+            let [Seg2::Rational { n: 3, p, w }, Seg2::Rational { n: 3, p: q, w: v }] = read[..] else { panic!("two pieces, not {read:?}") };
+            for (i, (&(x, y), want)) in halves.iter().zip(&weights).enumerate() {
+                for (at, k) in [(i < 4).then(|| (p[i], w[i])), i.checked_sub(3).map(|j| (q[j], v[j]))].into_iter().flatten() {
+                    assert!(at.dist(Vec2::new(x, y)) < 1e-12 && (k - want).abs() < 1e-12, "point {i}: {at:?}, weight {k}");
+                }
+            }
+        }
+        let open = [(0.0, 0.0), (10.0, 10.0), (20.0, 10.0), (30.0, 0.0)];
+        let far = edge(one_span(), &open, &[1e-10, 1.0, 1.0, 1e-10]);
+        let [Seg2::Rational { n: 3, p, w }] = far[..] else { panic!("one piece, not {far:?}") };
+        for (i, want) in [1e-5, 1e5, 1e5, 1e-5].into_iter().enumerate() {
+            assert!((w[i] - want).abs() < 1e-12 * want, "{w:?}");
+            assert!(p[i].dist(Vec2::new(open[i].0, open[i].1)) < 1e-12, "{p:?}");
+        }
+        let plain = edge(one_span(), &whole, &[]);
+        assert!(matches!(plain[..], [Seg2::Cubic { .. }, Seg2::Cubic { .. }]), "{plain:?}");
     }
 
     /// Two strips 10 × 10 join a plate to a far plate, each with two 90° bends (1 mm sheet, R 1,

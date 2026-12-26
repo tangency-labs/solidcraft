@@ -66,7 +66,7 @@ fn start(s: &Seg2) -> Vec2 {
             center.y + radius * det::sin(start),
         ),
         Seg2::Cubic { p0, .. } => p0,
-        Seg2::Bezier { p, .. } => p[0],
+        Seg2::Bezier { p, .. } | Seg2::Rational { p, .. } => p[0],
     }
 }
 
@@ -83,7 +83,7 @@ fn end(s: &Seg2) -> Vec2 {
             center.y + radius * det::sin(start + sweep),
         ),
         Seg2::Cubic { p3, .. } => p3,
-        Seg2::Bezier { n, p } => p[usize::from(n)],
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p[usize::from(n)],
     }
 }
 

@@ -157,7 +157,7 @@ pub fn seg_start(s: &Seg2) -> Vec2 {
     match *s {
         Seg2::Line { a, .. } | Seg2::Conic { a, .. } => a,
         Seg2::Cubic { p0, .. } => p0,
-        Seg2::Bezier { p, .. } => p[0],
+        Seg2::Bezier { p, .. } | Seg2::Rational { p, .. } => p[0],
         Seg2::Arc {
             center,
             radius,
@@ -172,7 +172,9 @@ pub fn seg_end(s: &Seg2) -> Vec2 {
     match *s {
         Seg2::Line { b, .. } | Seg2::Conic { b, .. } => b,
         Seg2::Cubic { p3, .. } => p3,
-        Seg2::Bezier { n, ref p } => bezier_controls(n, p).last().copied().unwrap_or(p[0]),
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
+            bezier_controls(n, p).last().copied().unwrap_or(p[0])
+        }
         Seg2::Arc {
             center,
             radius,
@@ -202,6 +204,7 @@ pub fn seg_point_at(s: &Seg2, t: f64) -> Vec2 {
             (a * (u * u) + apex * (2.0 * w * u * t) + b * (t * t)) / d.max(1e-300)
         }
         Seg2::Bezier { n, ref p } => casteljau(bezier_controls(n, p), t).0,
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::point_at(n, p, w, t),
     }
 }
 
@@ -216,7 +219,7 @@ pub fn seg_start_tangent(s: &Seg2) -> Vec2 {
         Seg2::Conic { a, apex, b, .. } => {
             unit2(apex - a).or_else(|| unit2(b - a)).unwrap_or(Vec2::X)
         }
-        Seg2::Bezier { n, ref p } => {
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
             let c = bezier_controls(n, p);
             let first = c.first().copied().unwrap_or(p[0]);
             c.iter()
@@ -238,7 +241,7 @@ pub fn seg_end_tangent(s: &Seg2) -> Vec2 {
         Seg2::Conic { a, apex, b, .. } => {
             unit2(b - apex).or_else(|| unit2(b - a)).unwrap_or(Vec2::X)
         }
-        Seg2::Bezier { n, ref p } => {
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
             let c = bezier_controls(n, p);
             let last = c.last().copied().unwrap_or(p[0]);
             c.iter()
@@ -377,6 +380,7 @@ pub fn seg_reversed(s: &Seg2) -> Seg2 {
             }
             Seg2::Bezier { n, p: q }
         }
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::reversed(n, p, w),
     }
 }
 
@@ -415,6 +419,7 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
                     * (f64::from(n) - 1.0),
             )
         }
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::chords(n, p, w, tol),
     }
 }
 
@@ -429,16 +434,92 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
         tol
     }
     .max(1e-9);
+    if let Seg2::Rational { n, ref p, ref w } = *s {
+        let mut out = vec![rational_end(s, false)];
+        rational_polyline(&crate::rational_piece::balanced(n, p, w), tol, &mut out);
+        return out;
+    }
     let n = (seg_chords(s, tol).ceil() as usize).clamp(2, 4096);
     (0..=n)
         .map(|i| seg_point_at(s, i as f64 / n as f64))
         .collect()
 }
 
+/// The points after the start of a rational piece's polyline: each part of
+/// [`rational_parts`] in its chords, evenly in its own parameter.
+fn rational_polyline(s: &Seg2, tol: f64, out: &mut Vec<Vec2>) {
+    for (piece, k) in rational_parts(s, tol).0 {
+        out.extend((1..k).map(|i| seg_point_at(&piece, i as f64 / k as f64)));
+        out.push(rational_end(&piece, true));
+    }
+}
+
+/// A rational piece (already [`crate::rational_piece::balanced`]) in order along it as parts, each
+/// with its chord count, every chord within `tol` in at most 4096 chords in all, as for every
+/// kind; and whether the parts asked for more than 4096 (the tolerance then not met). A piece
+/// whose bound asks for more than 64 even chords is halved and each half balanced
+/// ([`crate::rational_piece::halves`]), each half's own bound counting its chords: weights far
+/// apart crowd a piece's curve into slivers of its parameter, where its bound (which grows with the
+/// spread of its weights) asks for many times the chords the curve needs, and balanced halves
+/// carry the crowding into their middles, where their bounds fall towards the curve's own
+/// (#34064). Halving stops 48 times down or at 1024 parts. Parts that still ask for more than 4096
+/// chords in all share them: one each, the rest in proportion to what each asks beyond one.
+pub(crate) fn rational_parts(s: &Seg2, tol: f64) -> (Vec<(Seg2, usize)>, bool) {
+    const CAP: usize = 4096;
+    let tol = tol.max(1e-9);
+    let mut parts: Vec<(Seg2, usize)> = Vec::new();
+    let mut stack = vec![(*s, 48u8)];
+    while let Some((piece, depth)) = stack.pop() {
+        let chords = seg_chords(&piece, tol);
+        if chords > 64.0
+            && depth > 0
+            && parts.len() + stack.len() < 1023
+            && let Some((a, b)) = crate::rational_piece::halves(&piece)
+        {
+            stack.push((b, depth - 1));
+            stack.push((a, depth - 1));
+            continue;
+        }
+        let asked = if chords.is_finite() {
+            chords.ceil().clamp(1.0, CAP as f64) as usize
+        } else {
+            CAP
+        };
+        parts.push((piece, asked));
+    }
+    if let [(_, asked)] = parts.as_mut_slice() {
+        *asked = (*asked).max(2);
+    }
+    let beyond: usize = parts.iter().map(|(_, k)| k - 1).sum();
+    let capped = parts.len() + beyond > CAP;
+    if capped {
+        let room = CAP.saturating_sub(parts.len());
+        for (_, asked) in &mut parts {
+            *asked = 1 + ((*asked - 1) as f64 * room as f64 / beyond as f64).floor() as usize;
+        }
+    }
+    (parts, capped)
+}
+
+/// A rational piece's first or last control point: its end exactly (an evaluation divides by
+/// the end weight, and rounds).
+fn rational_end(s: &Seg2, last: bool) -> Vec2 {
+    match *s {
+        Seg2::Rational { n, ref p, .. } => {
+            let i = if last { usize::from(n) } else { 0 };
+            p.get(i)
+                .copied()
+                .unwrap_or_else(|| seg_point_at(s, if last { 1.0 } else { 0.0 }))
+        }
+        _ => seg_point_at(s, if last { 1.0 } else { 0.0 }),
+    }
+}
+
 /// A box `(low, high)` round every point [`seg_point_at`] gives on the segment for `t` in 0…1,
 /// before round-off: a line's ends, an arc's whole circle, the control points of a cubic, of a
-/// Bézier (all its slots) and of a conic of weight >= 0 (each point is a mix of them with weights
-/// >= 0 that sum to 1). `None` when one of those is not finite, or for a conic of another weight.
+/// Bézier (all its slots), of a conic of weight >= 0 and of a rational piece of weights >= 0 (its
+/// own slots; each point is a mix of them with weights >= 0 that sum to 1). `None` when one of
+/// those is not finite, or for a conic or a rational piece of another weight.
 pub fn seg_hull(s: &Seg2) -> Option<(Vec2, Vec2)> {
     let mut low = Vec2::new(f64::INFINITY, f64::INFINITY);
     let mut high = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -462,8 +543,19 @@ pub fn seg_hull(s: &Seg2) -> Option<(Vec2, Vec2)> {
         Seg2::Conic { a, apex, b, w } if w >= 0.0 && w.is_finite() => {
             [a, apex, b].into_iter().try_for_each(&mut add)?;
         }
-        Seg2::Conic { .. } => return None,
         Seg2::Bezier { p, .. } => p.into_iter().try_for_each(&mut add)?,
+        // Positive weights: each point is a mix of the controls with weights >= 0 summing to 1.
+        // Only the piece's own controls and weights: the slots past its degree are unused.
+        Seg2::Rational { n, p, w }
+            if w.iter()
+                .take(usize::from(n) + 1)
+                .all(|k| *k >= 0.0 && k.is_finite()) =>
+        {
+            p.into_iter()
+                .take(usize::from(n) + 1)
+                .try_for_each(&mut add)?;
+        }
+        Seg2::Conic { .. } | Seg2::Rational { .. } => return None,
     }
     Some((low, high))
 }
@@ -976,6 +1068,13 @@ pub fn seg_with_end_at(s: &Seg2, q: Vec2, start: bool) -> Seg2 {
             }
             Seg2::Bezier { n, p }
         }
+        Seg2::Rational { n, mut p, w } => {
+            let k = if start { 0 } else { usize::from(n) };
+            if let Some(x) = p.get_mut(k) {
+                *x = q;
+            }
+            Seg2::Rational { n, p, w }
+        }
     }
 }
 
@@ -1225,6 +1324,76 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vec_geom::Vec2Geom;
+
+    /// The review's crowded rational cubic (`profile::tests::crowded`, the curve (30u, 30u³) with
+    /// u = r t / (1 − t + r t), r = 0.002) needs more than 4096 even chords at 0.01 by its own
+    /// bound. Balanced (weights 1, 0.002·500, 4e-6·500², 8e-9·500³, all 1) it is the polynomial
+    /// cubic of its controls, which needs a few dozen: at 0.01 and at 1e-6 each chord holds the
+    /// curve within the tolerance (eight points of the curve between each pair of polyline
+    /// points, read in u = x / 30 from the closed form), with at most 5000 points at 1e-6, where
+    /// halving without balancing took over 33 000.
+    #[test]
+    fn a_crowded_rational_piece_keeps_its_chords_within_the_tolerance() {
+        let s = crate::profile::tests::crowded();
+        assert!(seg_chords(&s, 0.01) > 4096.0);
+        for tol in [0.01, 1e-6] {
+            let pts = seg_polyline(&s, tol);
+            assert!(tol > 1e-3 || pts.len() <= 5000, "{}", pts.len());
+            let (first, last) = (pts.first().copied().unwrap(), pts.last().copied().unwrap());
+            assert!(
+                first == Vec2::new(0.0, 0.0) && last.dist(Vec2::new(30.0, 30.0)) < 1e-12,
+                "{first:?} {last:?}"
+            );
+            for pair in pts.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let chord = b - a;
+                for k in 1..8 {
+                    let u = (a.x + (b.x - a.x) * f64::from(k) / 8.0) / 30.0;
+                    let q = Vec2::new(30.0 * u, 30.0 * u * u * u) - a;
+                    let off = if chord.len() > 0.0 {
+                        chord.cross(q).abs() / chord.len()
+                    } else {
+                        q.len()
+                    };
+                    assert!(
+                        off <= tol * (1.0 + 1e-6) + 1e-12,
+                        "{tol}: {a:?} {b:?} {off}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The review's spiked piece (`profile::tests::spiked`) at 1e-9 asks for more chords than
+    /// any kind gets: its polyline keeps to 4096 chords in all, as every kind's does, and starts
+    /// and ends at the piece's ends.
+    #[test]
+    fn a_rational_polyline_keeps_to_4096_chords() {
+        let s = crate::profile::tests::spiked();
+        let pts = seg_polyline(&s, 1e-9);
+        assert!(pts.len() <= 4097, "{}", pts.len());
+        let (first, last) = (pts.first().copied().unwrap(), pts.last().copied().unwrap());
+        assert!(
+            first == Vec2::new(0.0, 10.0) && last.dist(Vec2::new(30.0, 30.0)) < 1e-12,
+            "{first:?} {last:?}"
+        );
+    }
+
+    /// A rational cubic's hull is the box of its own four controls: a weight of -1 and a far
+    /// control in the unused fifth slot (which the profile check lets through) change nothing.
+    #[test]
+    fn a_rational_hull_reads_only_its_own_slots() {
+        let s = crate::profile::tests::spiked();
+        let Seg2::Rational { n, mut p, mut w } = s else {
+            panic!("not rational");
+        };
+        w[4] = -1.0;
+        p[4] = Vec2::new(1e6, -1e6);
+        let want = (Vec2::new(0.0, 0.0), Vec2::new(30.0, 30.0));
+        assert_eq!(seg_hull(&s), Some(want));
+        assert_eq!(seg_hull(&Seg2::Rational { n, p, w }), Some(want));
+    }
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.

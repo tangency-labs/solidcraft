@@ -65,6 +65,11 @@ fn seg_ok(s: &Seg2) -> bool {
         Seg2::Cubic { p0, p1, p2, p3 } => p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite(),
         Seg2::Conic { a, apex, b, w } => a.is_finite() && apex.is_finite() && b.is_finite() && w.is_finite() && w > 1e-9,
         Seg2::Bezier { n, p } => (4..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(&n) && p.iter().all(|q| q.is_finite()),
+        Seg2::Rational { n, p, w } => {
+            (3..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(&n)
+                && p.iter().all(|q| q.is_finite())
+                && w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 1e-9)
+        }
     }
 }
 
@@ -101,7 +106,7 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
     match *s {
         Seg2::Conic { .. } => Some(2),
         Seg2::Cubic { .. } => Some(3),
-        Seg2::Bezier { n, .. } => Some(n),
+        Seg2::Bezier { n, .. } | Seg2::Rational { n, .. } => Some(n),
         Seg2::Line { .. } | Seg2::Arc { .. } => None,
     }
 }
@@ -863,6 +868,33 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
             }
             q
         }
+        Seg2::Rational { n, p, w } => {
+            let k = (n as usize).clamp(1, solidcore_record::MAX_BEZIER_DEGREE);
+            let mut q = offset_polygon(p.get(..=k)?, n0, n1, d)?;
+            let mut all = p;
+            for (dst, src) in all.iter_mut().zip(&q) {
+                *dst = *src;
+            }
+            // The middle is Σ C(k, i) w_i p_i / Σ C(k, i) w_i: moving the inner points by v moves
+            // it by v times their share of that sum.
+            let mut binom = 1.0;
+            let (mut whole, mut inner) = (0.0, 0.0);
+            for (i, wi) in w.iter().take(k + 1).enumerate() {
+                whole += binom * wi;
+                if i > 0 && i < k {
+                    inner += binom * wi;
+                }
+                binom = binom * (k - i) as f64 / (i + 1) as f64;
+            }
+            let shift = middle(&Seg2::Rational { n, p: all, w })? * (whole / inner);
+            if !shift.is_finite() {
+                return None;
+            }
+            for point in q.iter_mut().take(k).skip(1) {
+                *point += shift;
+            }
+            q
+        }
         Seg2::Line { .. } | Seg2::Arc { .. } => return None,
     };
     // The ends to where the neighbours meet; a handle the move would turn round goes with it.
@@ -896,6 +928,13 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
                 *dst = *src;
             }
             Seg2::Bezier { n, p: all }
+        }
+        (Seg2::Rational { n, p, w }, q) => {
+            let mut all = p;
+            for (dst, src) in all.iter_mut().zip(q) {
+                *dst = *src;
+            }
+            Seg2::Rational { n, p: all, w }
         }
         _ => return None,
     })
@@ -1113,6 +1152,13 @@ fn with_end(s: &Seg2, x: Vec2) -> Seg2 {
             }
             Seg2::Bezier { n, p: q }
         }
+        Seg2::Rational { n, p, w } => {
+            let mut q = p;
+            if let Some(last) = q.get_mut((n as usize).clamp(1, solidcore_record::MAX_BEZIER_DEGREE)) {
+                *last = x;
+            }
+            Seg2::Rational { n, p: q, w }
+        }
         Seg2::Arc { .. } => *s,
     }
 }
@@ -1129,6 +1175,13 @@ fn with_start(s: &Seg2, x: Vec2) -> Seg2 {
                 *first = x;
             }
             Seg2::Bezier { n, p: q }
+        }
+        Seg2::Rational { n, p, w } => {
+            let mut q = p;
+            if let Some(first) = q.first_mut() {
+                *first = x;
+            }
+            Seg2::Rational { n, p: q, w }
         }
         Seg2::Arc { .. } => *s,
     }

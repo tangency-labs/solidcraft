@@ -190,7 +190,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SPLINE_KNOTS_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("points: control points (2…500); degree: 1…9; knots: the clamped knot vector, points + degree + 1 non-decreasing numbers (the first and last degree + 1 equal to its ends, no interior knot more than degree times): the curve is exactly this B-spline, drawn and extruded as given; weights?: one positive number per point (none: all 1), with degree 2 only (a rational quadratic, exact as conics)", sketch_target_doc!(), created_doc!())),
+        .params(concat!("points: control points (2…500); degree: 1…9; knots: the clamped knot vector, points + degree + 1 non-decreasing numbers (the first and last degree + 1 equal to its ends, no interior knot more than degree times): the curve is exactly this B-spline, drawn and extruded as given; weights?: one positive number per point, the largest at most 1e12 times the smallest (none: all 1), at any degree: each span is a conic at degree 2 and a rational Bézier above it, both exact", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.spline.insert_point", "Add Spline Point", crate::checked!("sketch.spline.insert_point", spline_insert_point))
         .icon("spline")
         .enabled(in_sketch)
@@ -1356,8 +1356,8 @@ fn knots_refused(cmd: &str, refusal: &str, degree: u8, points: usize, nurbs: &so
 }
 
 /// `sketch.spline.control_knots`: a control spline of the degree, knots and weights it is given.
-/// A weighted spline is exact only at degree 2, where each span is a conic: a higher degree with
-/// unequal weights has no exact profile, so it is refused rather than drawn as a polyline.
+/// Weights at any degree make it rational: each knot span is a conic at degree 2 and a rational
+/// Bézier of the spline's degree above it, both exact in the profile (#34064).
 fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.control_knots";
     let degree = p
@@ -1371,12 +1371,6 @@ fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => Vec::new(),
         Some(_) => number_list(p, "weights", cmd)?,
     };
-    if weights.windows(2).any(|w| w[0] != w[1]) && degree != 2 {
-        return Err(bad(
-            cmd,
-            "a weighted spline has an exact profile only at degree 2 (a rational quadratic); give equal weights or none at this degree",
-        ));
-    }
     spline(s, p, cmd, true, degree, Some(solidcraft_sketch::Nurbs { knots, weights }))
 }
 
@@ -2207,7 +2201,7 @@ mod blend_tests {
                 x.remove(0);
                 x.into_iter().enumerate().map(|(i, v)| v * factorial(i + 1)).collect()
             }
-            Seg2::Bezier { .. } => panic!("a test piece is not a high-degree Bézier"),
+            Seg2::Bezier { .. } | Seg2::Rational { .. } => panic!("a test piece is not a high-degree Bézier"),
         };
         d.truncate(order);
         d

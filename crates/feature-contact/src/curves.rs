@@ -52,7 +52,7 @@ pub(crate) fn too_many_pieces(profiles: &[WallCurve], band: f64) -> bool {
 
 /// A loop's segment as the outlines take it: as it is, or a free-form one held between arcs.
 enum Run {
-    Kept(Seg2),
+    Kept(Box<Seg2>),
     Held(Vec<ArcBand>),
 }
 
@@ -83,7 +83,7 @@ fn bounded_counted(regions: &[Region2], profiles: &[WallCurve], band: f64, compa
                         segs: runs
                             .iter()
                             .flat_map(|run| match run {
-                                Run::Kept(s) => vec![*s],
+                                Run::Kept(s) => vec![**s],
                                 Run::Held(pieces) => pieces.iter().map(|p| if outer { p.outer_seg() } else { p.inner_seg() }).collect(),
                             })
                             .collect(),
@@ -122,7 +122,9 @@ fn meet_held(lp: &mut [Run]) {
             _ => None,
         };
         let (before, after) = (ends(lp.get((k + count - 1) % count), false), ends(lp.get((k + 1) % count), true));
-        if let Some(Run::Kept(Seg2::Line { a, b })) = lp.get_mut(k) {
+        if let Some(Run::Kept(kept)) = lp.get_mut(k)
+            && let Seg2::Line { a, b } = kept.as_mut()
+        {
             *a = before.unwrap_or(*a);
             *b = after.unwrap_or(*b);
         }
@@ -134,7 +136,7 @@ fn meet_held(lp: &mut [Run]) {
 /// in no more than `left` pieces, which it takes from them.
 fn held(s: &Seg2, end: Vec2, profiles: &[WallCurve], band: f64, left: &mut usize) -> Option<Run> {
     if matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
-        return Some(Run::Kept(*s));
+        return Some(Run::Kept(Box::new(*s)));
     }
     let trace = [s.start(), s.point_at(0.25), s.point_at(0.5), s.point_at(0.75), end];
     let pieces = profiles.iter().find_map(|profile| profile.held(trace, s.derivative(0.5), MATCH, band, *left))?;
@@ -167,7 +169,7 @@ fn simple(runs: &[Vec<Vec<Run>>], compared: &mut usize) -> bool {
             let mut at = Vec::new();
             for run in lp {
                 match run {
-                    Run::Kept(s) => at.push((*s, None, s.start())),
+                    Run::Kept(s) => at.push((**s, None, s.start())),
                     Run::Held(pieces) => at.extend(pieces.iter().map(|p| (p.outer_seg(), Some(*p), p.a))),
                 }
             }

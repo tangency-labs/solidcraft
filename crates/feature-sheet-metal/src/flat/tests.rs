@@ -1108,6 +1108,28 @@ fn two_points_the_line_test_misses_make_one_straight_cubic() {
     assert_eq!(super::curve_through(&[a, b]), vec![Seg2::Cubic { p0: a, p1: a + third, p2: b - third, p3: b }]);
 }
 
+/// A closed edge's points, the first given again as the last, make one closed curve, where they made
+/// none and the hole they bound was lost. Sixty-four steps round a circle of radius 5: 64 cubics end
+/// to end, back on the first point to the bit. A cubic spline strays from the curve by a multiple of
+/// the fourth power of its step, `5 (2 pi / 64)^4 / 384 = 1.2e-6`, a little more beside the ends,
+/// whose way is only known to second order (`5 (2 pi / 64)^3 / 3 = 1.6e-3` in the rate, which moves
+/// the first step's curve by at most 4/27 of it): the area is `25 pi` to 1e-3. Points all in one
+/// place still make nothing.
+#[test]
+fn a_closed_run_of_points_makes_a_closed_curve() {
+    let mut points: Vec<Vec2> = (0..64).map(|k| 2.0 * PI * f64::from(k) / 64.0).map(|a| Vec2::new(5.0 * a.det_cos(), 5.0 * a.det_sin())).collect();
+    points.push(points[0]);
+    let segs = super::curve_through(&points);
+    assert_eq!(segs.len(), 64);
+    for (s, p) in segs.iter().zip(points.windows(2)) {
+        assert_eq!((s.start(), s.end()), (p[0], p[1]));
+        assert!((s.point_at(0.5).len() - 5.0).abs() < 3e-4, "{s:?}");
+    }
+    let area = Loop2 { segs }.signed_area();
+    assert!((area - 25.0 * PI).abs() < 1e-3, "{area}");
+    assert_eq!(super::curve_through(&[points[0]; 3]), Vec::new());
+}
+
 /// The sheet's rule is bounded as the rule's own check bounds it: a thickness of more than 0, and
 /// a K-factor from 0 to 1. Past that a bend's zone, as wide as angle x (R + K x T), is no number
 /// wide (a NaN thickness or K: the bracket's would be π/2 x (2 + NaN)), its neutral surface lies

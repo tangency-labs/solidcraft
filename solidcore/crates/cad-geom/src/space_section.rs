@@ -146,8 +146,12 @@ fn collapses(seg: &Seg2) -> bool {
         Seg2::Arc { radius, sweep, .. } => radius.abs() * sweep.abs(),
         Seg2::Cubic { p0, p1, p2, p3 } => polygon(&[p0, p1, p2, p3]),
         Seg2::Conic { a, apex, b, w } if w > 0.0 => polygon(&[a, apex, b]),
-        Seg2::Conic { .. } => f64::INFINITY,
         Seg2::Bezier { n, p } => p.get(..=usize::from(n)).map_or(f64::INFINITY, polygon),
+        // Positive weights keep the curve in its controls' hull, the polygon bounding its length.
+        Seg2::Rational { n, p, w } if w.iter().take(usize::from(n) + 1).all(|k| *k > 0.0) => {
+            p.get(..=usize::from(n)).map_or(f64::INFINITY, polygon)
+        }
+        Seg2::Conic { .. } | Seg2::Rational { .. } => f64::INFINITY,
     };
     if most <= JOIN {
         return true;
@@ -573,7 +577,8 @@ fn with_end(seg: &Seg2, p: Vec2, first: bool) -> Option<Seg2> {
     match &mut s {
         Seg2::Line { a, b } | Seg2::Conic { a, b, .. } => *(if first { a } else { b }) = p,
         Seg2::Cubic { p0, p3, .. } => *(if first { p0 } else { p3 }) = p,
-        Seg2::Bezier { n, p: pts } => {
+        // the first and the last weight stay: the curve still starts and ends at its end points
+        Seg2::Bezier { n, p: pts } | Seg2::Rational { n, p: pts, .. } => {
             let k = if first { 0 } else { usize::from(*n) };
             *pts.get_mut(k)? = p;
         }
@@ -1135,7 +1140,7 @@ fn in_space(s: &PathSpan) -> Option<Vec<PathSpan>> {
             }
         }
         // A free-form span placed as `PathSpan::space_bezier` places it.
-        Seg2::Conic { .. } | Seg2::Cubic { .. } | Seg2::Bezier { .. } => {
+        Seg2::Conic { .. } | Seg2::Cubic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
             PathSpan::Bezier(s.space_bezier()?)
         }
     }])

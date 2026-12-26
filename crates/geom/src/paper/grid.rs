@@ -343,7 +343,7 @@ impl Walk<'_> {
                 let c = self.grid.point(apex)?;
                 self.push(Piece::Quadratic { c, to: end });
             }
-            Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+            Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
                 let (cubics, _) = cubic_pieces(seg, CURVE_ERROR_MM)?;
                 self.report.curve_cubics = self.report.curve_cubics.saturating_add(cubics.len());
                 require(self.report.curve_cubics <= MAX_CURVE_CUBICS, "a scene's curves need more than 1,000,000 cubics on paper")?;

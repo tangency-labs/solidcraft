@@ -21,7 +21,8 @@ use crate::model::{CurveKind, Sketch};
 use crate::shape::{Shape, intersections, intersections_within};
 use crate::union_find::{find, union};
 
-const MERGE_TOL: f64 = 1e-6;
+/// Curve ends within this of each other are one corner.
+pub(crate) const MERGE_TOL: f64 = 1e-6;
 /// How far apart (mm) curve ends may be and still join into one corner of a profile. Two ends
 /// within it join only when each is the other's unique nearest end, so a third end as near
 /// leaves the gap open.
@@ -644,6 +645,7 @@ enum Cut {
 }
 
 /// A stretch of a profile loop: plain segments, or (part of) an exact free-form segment.
+#[allow(clippy::large_enum_variant)] // a rational piece's weights make `Seg2` large; these are short-lived and few
 enum Run {
     Plain(Vec<Seg2>),
     /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
@@ -1325,6 +1327,9 @@ fn curvature(s: &Seg2) -> f64 {
     match *s {
         Seg2::Line { .. } => 0.0,
         Seg2::Arc { radius, sweep, .. } => sweep.signum() / radius.max(1e-12),
+        // a weighted piece's exact first and second derivatives at its start: a difference over
+        // a fixed step misjudges the turn where the weights crowd the parameter (#34064)
+        Seg2::Rational { .. } => cad_geom::rational_piece::start_curvature(s),
         Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;
@@ -2152,6 +2157,12 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
         Seg2::Bezier { n, ref p } if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
             out.push(hull(p.get(..=n as usize).unwrap_or(p)));
         }
+        // positive weights keep a rational piece in its controls' hull too
+        Seg2::Rational { n, ref p, ref w }
+            if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) && w.iter().take(n as usize + 1).all(|k| k.is_finite() && *k > 0.0) =>
+        {
+            out.push(hull(p.get(..=n as usize).unwrap_or(p)));
+        }
         // Anything else: the very points the search samples.
         _ => out.push(hull(&s.polyline(1e-3))),
     }
@@ -2241,6 +2252,12 @@ pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
             4u8.hash(x);
             n.hash(x);
             p.iter().for_each(|q| v(x, *q));
+        }
+        Seg2::Rational { n, ref p, ref w } => {
+            5u8.hash(x);
+            n.hash(x);
+            p.iter().for_each(|q| v(x, *q));
+            w.iter().for_each(|k| x.write_u64(k.to_bits()));
         }
     }
 }
@@ -3787,6 +3804,16 @@ fn hull_box(l: &Loop2) -> Option<Aabb2> {
                     put(*q)?;
                 }
             }
+            // Positive weights keep the curve inside its control points, as a Bézier.
+            Seg2::Rational { n, p, w } => {
+                let used = usize::from(*n).clamp(1, MAX_BEZIER_DEGREE) + 1;
+                if !w.iter().take(used).all(|k| k.is_finite() && *k > 0.0) {
+                    return None;
+                }
+                for q in p.iter().take(used) {
+                    put(*q)?;
+                }
+            }
         }
     }
     (!out.is_empty()).then_some(out)
@@ -4072,6 +4099,12 @@ fn started_at(s: Seg2, p: Vec2) -> Seg2 {
             }
             Seg2::Bezier { n, p: ctrl }
         }
+        Seg2::Rational { n, p: mut ctrl, w } => {
+            if let Some(c) = ctrl.first_mut() {
+                *c = p;
+            }
+            Seg2::Rational { n, p: ctrl, w }
+        }
     }
 }
 
@@ -4155,7 +4188,10 @@ fn partial_overlap(a: Seg2, b: Seg2, end_tol: f64, carrier_tol: f64) -> Option<(
         (a, b),
         (Seg2::Line { .. }, Seg2::Line { .. })
             | (Seg2::Arc { .. }, Seg2::Arc { .. })
-            | (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }, Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. })
+            | (
+                Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. },
+                Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. }
+            )
     );
     if !same_family {
         return None;
@@ -4636,6 +4672,19 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcraft_geom::Aabb2;
+
+    /// #34064: the start curvature of a rational cubic is the closed form `(n − 1)/n · w0 w2 /
+    /// w1² · (p1 − p0) × (p2 − p1) / |p1 − p0|³`, here 2/3 for controls (0, 0), (1, 0), (2, 1),
+    /// (3, −1) whatever the last weight (10⁸ here, where a difference over a fixed step gave
+    /// −332.7, the wrong way round).
+    #[test]
+    fn a_rational_piece_starts_with_its_exact_curvature() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [0.0; cad_values::MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(2.0, 1.0), Vec2::new(3.0, -1.0)]);
+        w[..4].copy_from_slice(&[1.0, 1.0, 1.0, 1e8]);
+        let k = curvature(&Seg2::Rational { n: 3, p, w });
+        assert!((k - 2.0 / 3.0).abs() < 1e-9, "{k}");
+    }
 
     /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
     /// differing in order differ, and neighbouring cells and indices spread over the low bits a
@@ -5848,6 +5897,36 @@ mod tests {
         let wavy = solidcraft_geom::bezier(&pts).unwrap();
         assert!(wavy.point_at(0.125).y.abs() > 5.0 * MERGE_TOL, "bulge at 0.125: {:?}", wavy.point_at(0.125));
         assert!(partial_overlap(straight, wavy.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none());
+    }
+
+    /// #34064: two regions side by side along one weighted cubic (the issue's: weights 1, 2, 2, 1),
+    /// the upper one from its start to t = 0.7 and the lower one from its end back to t = 0.3, merge
+    /// into one: the stretch they share cancels, as on a plain cubic, and the areas add up.
+    #[test]
+    fn merging_regions_cancels_a_staggered_overlap_of_a_rational_piece() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let given = [((0.0, 0.0), 1.0), ((10.0, 10.0), 2.0), ((20.0, 10.0), 2.0), ((30.0, 0.0), 1.0)];
+        for ((slot, weight), ((x, y), k)) in p.iter_mut().zip(w.iter_mut()).zip(given) {
+            (*slot, *weight) = (Vec2::new(x, y), k);
+        }
+        let c = Seg2::Rational { n: 3, p, w };
+        // Beside `along`, from its end out to the level `y` and back to its start.
+        let beside = |along: Seg2, y: f64| {
+            let (a, b) = (along.start(), along.end());
+            let corners = [b, Vec2::new(b.x, y), Vec2::new(a.x, y), a];
+            let lines = corners.windows(2).map(|q| Seg2::Line { a: q[0], b: q[1] });
+            Region2 { outer: Loop2 { segs: std::iter::once(along).chain(lines).collect() }, holes: Vec::new() }
+        };
+        let above = beside(exact_part(c, 0.0, 0.7), 20.0);
+        let below = beside(exact_part(c, 0.3, 1.0).reversed(), -10.0);
+        let want = above.area() + below.area();
+        let merged = merge_regions(&[above, below]);
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert!((merged[0].area() - want).abs() < 1e-6, "got {}, want {want}", merged[0].area());
+        assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-6));
+        let left = merged[0].outer.segs.iter().filter(|s| matches!(s, Seg2::Rational { .. })).count();
+        assert_eq!(left, 2, "the two ends of the curve, not the stretch between: {merged:?}");
     }
 
     /// #11924: the reporter's sketch: a circle and an arc drawn almost on it (its centre 1.4 micron

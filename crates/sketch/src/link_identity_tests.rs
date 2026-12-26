@@ -1024,6 +1024,97 @@ fn a_rebuilt_link_keeps_its_curves_set_to_construction() {
     assert!(rim.iter().all(|c| !sk.curves[*c].construction));
 }
 
+/// #34064: a projected weighted spline drawn in chords, as a design saved before its spans had
+/// rational pieces has it, stays in chords when the link is read again: its control points and
+/// weights changed (the curve is kept), and the face changed shape (a notch splits its straight
+/// edge, so the link is rebuilt and the new curve takes the old one's id). So do both pieces when
+/// the curve itself is split: the halves of the cubic at t = 1/2, by de Casteljau on (w x, w y, w).
+/// A projection made now is not in chords.
+#[test]
+fn a_projected_spline_in_chords_stays_so_when_its_link_is_read_again() {
+    let (left, right) = (Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0));
+    let spline = |top: f64, weight: f64| LinkGeom::Spline {
+        pts: vec![left, Vec2::new(10.0, 14.0), Vec2::new(25.0, top), right],
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, weight, 1.0] }),
+    };
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &[LinkGeom::Line(right, left), spline(18.0, 2.5)]).unwrap();
+    let marked = |sk: &Sketch, id: &str| sk.curves.iter().find(|c| c.id == id).map(|c| c.chords);
+    assert_eq!(marked(&sk, "s1"), Some(false));
+    let s1 = sk.curve_index("s1").unwrap();
+    sk.curves[s1].chords = true;
+    assert_eq!(sk.segs(s1).len(), 24);
+
+    sk.update_link(&link, &[LinkGeom::Line(right, left), spline(20.0, 3.0)]).unwrap();
+    assert_eq!(marked(&sk, "s1"), Some(true));
+
+    let notch = Vec2::new(20.0, 0.0);
+    let now = [LinkGeom::Line(right, notch), LinkGeom::Line(notch, left), spline(20.0, 3.0)];
+    assert!(sk.update_link(&link, &now).unwrap());
+    assert_eq!(marked(&sk, "s1"), Some(true));
+    assert_eq!(sk.exact_segs(sk.curve_index("s1").unwrap()), None);
+
+    let mid = |a: [f64; 3], b: [f64; 3]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+    let whole = [[0.0, 0.0, 1.0], [20.0, 28.0, 2.0], [75.0, 60.0, 3.0], [40.0, 0.0, 1.0]];
+    let (ab, bc, cd) = (mid(whole[0], whole[1]), mid(whole[1], whole[2]), mid(whole[2], whole[3]));
+    let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+    let top = mid(abc, bcd);
+    let piece = |p: [[f64; 3]; 4]| LinkGeom::Spline {
+        pts: p.iter().map(|h| Vec2::new(h[0] / h[2], h[1] / h[2])).collect(),
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: p.iter().map(|h| h[2]).collect() }),
+    };
+    let [line_a, line_b, _] = now;
+    sk.update_link(&link, &[line_a, line_b, piece([whole[0], ab, abc, top]), piece([top, bcd, cd, whole[3]])]).unwrap();
+    let splines: Vec<bool> = sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.chords).collect();
+    assert_eq!(splines, [true, true]);
+}
+
+/// #34064 (review): a face that gains an edge beside one drawn in chords keeps that one in chords,
+/// where it was, and its new weighted edge is exact: no wall was ever named after chords of it. It
+/// stays exact when the link is rebuilt again, by a notch in the straight edge, beside the one
+/// still in chords.
+#[test]
+fn a_new_edge_beside_a_projected_spline_in_chords_is_exact() {
+    let (left, right) = (Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0));
+    let spline = |a: Vec2, b: Vec2, up: f64| LinkGeom::Spline {
+        pts: vec![a, Vec2::new(10.0, up), Vec2::new(25.0, up * 1.3), b],
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 2.5, 1.0] }),
+    };
+    let (corner, end) = (Vec2::new(40.0, -5.0), Vec2::new(0.0, -5.0));
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &[LinkGeom::Line(right, left), spline(left, right, 14.0)]).unwrap();
+    let old = sk.curve_index("s1").unwrap();
+    sk.curves[old].chords = true;
+    let marks = |sk: &Sketch| -> Vec<(String, bool)> {
+        sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| (c.id.clone(), c.chords)).collect()
+    };
+
+    let sides = [LinkGeom::Line(right, corner), LinkGeom::Line(end, left)];
+    let (top, bottom) = (spline(left, right, 14.0), spline(end, corner, -20.0));
+    assert!(sk.update_link(&link, &[sides[0].clone(), bottom.clone(), sides[1].clone(), top.clone()]).unwrap());
+    let mut now = marks(&sk);
+    now.sort();
+    let new = now.iter().find(|(id, _)| id != "s1").unwrap().0.clone();
+    assert_eq!(now.len(), 2);
+    assert!(now.contains(&("s1".into(), true)) && now.contains(&(new.clone(), false)), "{now:?}");
+    assert_eq!(sk.exact_segs(sk.curve_index(&new).unwrap()).map(|s| s.len()), Some(1));
+
+    let notch = Vec2::new(40.0, -2.0);
+    let cut = [LinkGeom::Line(right, notch), LinkGeom::Line(notch, corner), bottom, sides[1].clone(), top];
+    assert!(sk.update_link(&link, &cut).unwrap());
+    let now = marks(&sk);
+    assert!(now.contains(&("s1".into(), true)) && now.contains(&(new, false)) && now.len() == 2, "{now:?}");
+}
+
 /// #17172 made a fresh projection of a closed circular edge one circle, not its two halves. A
 /// saved sketch's halves stay halves when the edge is read again as that circle (#18250):
 /// others name each half by id. Both keep their ids, a dimension on the second half stays on
@@ -2009,6 +2100,7 @@ fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Resul
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
     }
     for li in &lay.lone {

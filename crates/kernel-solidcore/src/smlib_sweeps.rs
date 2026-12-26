@@ -209,6 +209,11 @@ mod imp {
                 let pts = pts.get(..=usize::from(degree)).ok_or_else(|| KernelError::Invalid("Bézier degree".into()))?;
                 bezier(pts, &vec![1.0; pts.len()])
             }
+            Seg2::Rational { n: degree, p: pts, w: wts } => {
+                let k = usize::from(degree);
+                let (pts, wts) = pts.get(..=k).zip(wts.get(..=k)).ok_or_else(|| KernelError::Invalid("rational degree".into()))?;
+                bezier(pts, wts)
+            }
         })
     }
 
@@ -1674,7 +1679,10 @@ mod imp {
                 }
                 Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().map(along).fold(f64::MIN, f64::max),
                 Seg2::Conic { a, apex, b, .. } => [a, apex, b].into_iter().map(along).fold(f64::MIN, f64::max),
-                Seg2::Bezier { n, ref p } => p.iter().take(usize::from(n) + 1).copied().map(along).fold(f64::MIN, f64::max),
+                // positive weights keep a rational piece in its controls' hull too
+                Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
+                    p.iter().take(usize::from(n) + 1).copied().map(along).fold(f64::MIN, f64::max)
+                }
             })
             .fold(f64::MIN, f64::max)
     }
@@ -1749,7 +1757,7 @@ mod imp {
                 Seg2::Arc { center, radius, .. } => center.len() + radius.abs(),
                 Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().map(Vec2::len).fold(0.0, f64::max),
                 Seg2::Conic { a, apex, b, .. } => [a, apex, b].into_iter().map(Vec2::len).fold(0.0, f64::max),
-                Seg2::Bezier { n, ref p } => p.iter().take(usize::from(n) + 1).map(|q| q.len()).fold(0.0, f64::max),
+                Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => p.iter().take(usize::from(n) + 1).map(|q| q.len()).fold(0.0, f64::max),
             })
             .filter(|s| s.is_finite())
             .fold(1.0, f64::max);

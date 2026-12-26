@@ -223,6 +223,7 @@ fn line(a: usize, b: usize, id: &str) -> ClipCurve {
         infinite: false,
         spline_handle_of: None,
         spline_control_polygon_of: None,
+        chords: false,
     }
 }
 

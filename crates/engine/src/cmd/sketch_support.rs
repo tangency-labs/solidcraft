@@ -133,6 +133,12 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
         Seg2::Bezier { n, p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(n)) => {
             (p[..=usize::from(n)].to_vec(), vec![1.0; usize::from(n) + 1])
         }
+        Seg2::Rational { n, p, w }
+            if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(n))
+                && w[..=usize::from(n)].iter().all(|k| k.is_finite() && *k > 0.0) =>
+        {
+            (p[..=usize::from(n)].to_vec(), w[..=usize::from(n)].to_vec())
+        }
         _ => return Err(bad(cmd, "invalid exact curve piece")),
     };
     if points.iter().any(|p| !p.is_finite()) {
@@ -166,6 +172,18 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
     for t in roots(&c, budget, cmd)? {
         let p = seg.point_at(t);
         if !p.is_finite() || support.project(p).dist(p) > 1e-7 {
+            // The polynomial carries a rational piece's weights: where they are small beside its
+            // largest it is near zero well off the support, and the crossing sits in a sliver of
+            // the parameter (#34064). Its halves, balanced, spread that out.
+            if let Some((first, second)) = cad_geom::rational_piece::uneven_halves(seg) {
+                let mut out = hits_for(cmd, support, &first, budget)?;
+                for p in hits_for(cmd, support, &second, budget)? {
+                    if !out.iter().any(|q| q.dist(p) < 1e-7) {
+                        out.push(p);
+                    }
+                }
+                return Ok(out);
+            }
             return Err(bad(cmd, "the intersection could not be resolved accurately"));
         }
         if !out.iter().any(|q: &Vec2| q.dist(p) < 1e-7) {
@@ -257,5 +275,23 @@ mod tests {
         let found = hits(&support, &target, &mut 10000).unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].dist(Vec2::new(8.0, 6.0)) < 1e-7);
+    }
+
+    /// #34064 (review): controls (−0.01, 0), (1, 1), (2, 1), (3, 0) with weights 10⁻⁶, 10⁶, 10⁶, 10⁶:
+    /// over the largest weight, x's polynomial starts at −10⁻¹⁴, so t = 0 passes for its root 0.01
+    /// off the line x = 0. The curve crosses that line once, at t ≈ 3.3·10⁻¹⁵ where
+    /// `−10⁻⁸ + 3·10⁶ t = 0`: there y = `3·10⁶ t / (10⁻⁶ + 3·10⁶ t)` = 1/101, to parts in 10¹⁴. It is
+    /// found once, as it is on the unweighted cubic, and a line the curve doesn't reach has none.
+    #[test]
+    fn a_crossing_hidden_by_far_apart_weights_is_found() {
+        let (mut p, mut w) = ([Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL], [0.0; solidcraft_kernel::api::record::MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::new(-0.01, 0.0), Vec2::new(1.0, 1.0), Vec2::new(2.0, 1.0), Vec2::new(3.0, 0.0)]);
+        w[..4].copy_from_slice(&[1e-6, 1e6, 1e6, 1e6]);
+        let target = Seg2::Rational { n: 3, p, w };
+        let upright = |x: f64| Shape::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, -1.0) };
+        let found = hits(&upright(0.0), &target, &mut 100_000).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].dist(Vec2::new(0.0, 1.0 / 101.0)) < 1e-7, "{found:?}");
+        assert_eq!(hits(&upright(-5.0), &target, &mut 100_000).unwrap(), Vec::new());
     }
 }

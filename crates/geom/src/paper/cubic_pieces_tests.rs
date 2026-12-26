@@ -199,3 +199,31 @@ fn fuzz_random_curves_keep_within_the_error() {
         }
     }
 }
+
+/// A rational cubic (#34064): the quarter circle of radius 100 raised from its conic (apex
+/// weight w = 1/√2: controls a, (a + 2w·apex)/(1 + 2w), (2w·apex + b)/(1 + 2w), b with weights
+/// 1, (1 + 2w)/3, (1 + 2w)/3, 1) keeps within the error of the circle; and the issue's spline,
+/// (0, 0), (10, 10), (20, 10), (30, 0) with weights 1, 2, 2, 1, within the error of itself.
+#[test]
+fn rational_pieces_keep_within_the_error() {
+    let w = FRAC_1_SQRT_2;
+    let (a, apex, b) = (p(100.0, 0.0), p(100.0, 100.0), p(0.0, 100.0));
+    let m = (1.0 + 2.0 * w) / 3.0;
+    let rational = |points: &[Vec2], weights: &[f64]| {
+        let (mut q, mut k) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        q[..points.len()].copy_from_slice(points);
+        k[..weights.len()].copy_from_slice(weights);
+        Seg2::Rational { n: (points.len() - 1) as u8, p: q, w: k }
+    };
+    let quarter = rational(&[a, (a + apex * (2.0 * w)) / (1.0 + 2.0 * w), (apex * (2.0 * w) + b) / (1.0 + 2.0 * w), b], &[1.0, m, m, 1.0]);
+    for error in [1e-2, 1e-4] {
+        let (pieces, _) = cubic_pieces(&quarter, error).unwrap();
+        for piece in &pieces {
+            for i in 0..=64 {
+                let off = (piece.point_at(f64::from(i) / 64.0).len() - 100.0).abs();
+                assert!(off <= error + 1e-9, "{error}: {off}");
+            }
+        }
+    }
+    within_by(&rational(&[p(0.0, 0.0), p(10.0, 10.0), p(20.0, 10.0), p(30.0, 0.0)], &[1.0, 2.0, 2.0, 1.0]), 1e-4, 32);
+}

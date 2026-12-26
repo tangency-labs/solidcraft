@@ -180,6 +180,11 @@ impl H {
                 (p[..=usize::from(n)].to_vec(), vec![1.0; usize::from(n) + 1])
             }
             Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => (vec![a, apex, b], vec![1.0, w, 1.0]),
+            Seg2::Rational { n, p, w }
+                if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n) && w[..=usize::from(n)].iter().all(|k| k.is_finite() && *k > 0.0) =>
+            {
+                (p[..=usize::from(n)].to_vec(), w[..=usize::from(n)].to_vec())
+            }
             _ => return Err(bad("unsupported exact free-form offset piece")),
         };
         if points.iter().any(|p| !p.is_finite()) {

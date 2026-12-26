@@ -1254,6 +1254,12 @@ fn on_grid(r: &Region2) -> Region2 {
             }
             Seg2::Bezier { n, p }
         }
+        Seg2::Rational { n, mut p, w } => {
+            for q in p.iter_mut().take(usize::from(n) + 1) {
+                *q = g(*q);
+            }
+            Seg2::Rational { n, p, w }
+        }
     };
     let lp = |l: &Loop2| Loop2 { segs: l.segs.iter().map(seg).collect() };
     Region2 { outer: lp(&r.outer), holes: r.holes.iter().map(lp).collect() }

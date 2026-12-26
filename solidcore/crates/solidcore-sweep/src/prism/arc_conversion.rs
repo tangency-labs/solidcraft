@@ -386,6 +386,17 @@ fn admit(seg: &Seg2, piece: Piece) -> Result<()> {
             p.get(..=usize::from(n))
                 .is_some_and(|pts| pts.iter().all(RecognitionVector::is_finite))
         }
+        Seg2::Rational { n, ref p, ref w } => {
+            if !(3..=MAX_BEZIER_DEGREE).contains(&usize::from(n)) {
+                return Err(piece.invalid(format_args!("unsupported rational degree {n}")));
+            }
+            let weights = w.get(..=usize::from(n)).unwrap_or(&[]);
+            if !weights.iter().all(|k| k.is_finite() && *k > 0.0) {
+                return Err(piece.invalid("rational weights must be finite and positive"));
+            }
+            p.get(..=usize::from(n))
+                .is_some_and(|pts| pts.iter().all(RecognitionVector::is_finite))
+        }
     };
     if !finite {
         return Err(piece.invalid("non-finite coordinate"));
@@ -580,6 +591,17 @@ fn exact(seg: &Seg2, piece: Piece, encoding: ScalarEncoding) -> Result<Shape> {
                 .get(..=usize::from(n))
                 .ok_or_else(|| piece.invalid(format_args!("unsupported Bezier degree {n}")))?;
             bezier_spline(pts, None)
+        }
+        // a weighted span is written as the weighted Bézier spline it is
+        Seg2::Rational { n, ref p, ref w } => {
+            let (pts, weights) = p
+                .get(..=usize::from(n))
+                .zip(w.get(..=usize::from(n)))
+                .ok_or_else(|| piece.invalid(format_args!("unsupported rational degree {n}")))?;
+            for k in weights {
+                encoded_positive(*k, piece, "spline weight", encoding.dimensionless)?;
+            }
+            bezier_spline(pts, Some(weights.to_vec()))
         }
     };
     if let Shape::Spline { ctrl, .. } = &shape {
@@ -833,10 +855,12 @@ fn written_as_one_point(seg: &Seg2, encoding: ScalarEncoding) -> bool {
             cubic = [p0, p1, p2, p3];
             &cubic
         }
-        Seg2::Bezier { n, ref p } => match p.get(..=usize::from(n)) {
-            Some(p) => p,
-            None => return false,
-        },
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
+            match p.get(..=usize::from(n)) {
+                Some(p) => p,
+                None => return false,
+            }
+        }
         Seg2::Arc { .. } => return false,
     };
     let Some(first) = support.first() else {

@@ -74,6 +74,8 @@ pub struct ClipCurve {
     pub infinite: bool,
     pub spline_handle_of: Option<String>,
     pub spline_control_polygon_of: Option<String>,
+    /// Drawn in chords ([`solidcraft_sketch::Curve::chords`]), as its copy is.
+    pub chords: bool,
 }
 
 /// A constraint or dimension of the clipboard, over clipboard points and curves. A dimension
@@ -347,6 +349,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             infinite: cu.infinite,
             spline_handle_of: cu.spline_handle_of.clone().filter(|owner| parents.contains(owner)),
             spline_control_polygon_of: cu.spline_control_polygon_of.clone().filter(|owner| parents.contains(owner)),
+            chords: cu.chords,
         });
     }
     for &q in &ps {
@@ -784,6 +787,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             curve.infinite = c.infinite;
             curve.spline_handle_of = tangent;
             curve.spline_control_polygon_of = polygon;
+            curve.chords = c.chords;
         }
     }
     let mut ids = BTreeMap::new();

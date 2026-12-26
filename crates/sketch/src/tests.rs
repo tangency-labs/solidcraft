@@ -3340,7 +3340,7 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
 /// T-4688: a projected rim the kernel carries as a rational cubic (an ellipse's quarters raised
 /// from conics, each joint knot three times) is its conics exactly, one a span, not 24 chords a
 /// span: an extrusion of the chords had a flat wall each (11,522 faces, 144 s). A rational cubic
-/// that is not a raised conic still has no exact pieces.
+/// that is not a raised conic is its rational cubic spans (#34064).
 #[test]
 fn a_rational_cubic_raised_from_conics_is_its_conics() {
     let mut sk = Sketch::new();
@@ -3385,10 +3385,269 @@ fn a_rational_cubic_raised_from_conics_is_its_conics() {
         let q = nurbs.point(&ctrl, 3, k as f64 / 40.0).unwrap() - c;
         assert!(((q.x / 5.0).det_powi(2) + (q.y / 2.0).det_powi(2) - 1.0).abs() < 1e-12, "{k}");
     }
-    // One weight moved: a cubic no conic was raised to, which keeps no exact pieces.
+    // One weight moved: a cubic no conic was raised to. Its first span is a rational cubic and
+    // its second, untouched, still the raised conic; each piece's point at t is the spline's at
+    // (k + t) / 2, the knot 0.5 between the spans.
     let mut bent = nurbs.clone();
     bent.weights[1] *= 1.01;
-    assert!(bent.segs(&ctrl, 3).is_none());
+    let pieces = bent.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces.as_slice(), [Seg2::Rational { n: 3, .. }, Seg2::Conic { .. }]), "{pieces:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = i as f64 / 8.0;
+            let want = bent.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-12, "{k} {t}");
+        }
+    }
+}
+
+/// #34064 (review): a span is read as the conic it was raised from only where each of its points
+/// is, against that point's own weight. The first span here, controls (0, 0), (10, 10),
+/// (10, 10), (1, 0) with weights 2·10⁻¹², 1, 1, 2·10⁻¹², misses the conic its first three
+/// points give by 2·10⁻¹² in x at its last point (the lowered `Q₂ = 3 P₂ − 2 Q₁` has x
+/// `30 − 2 · 15 = 0` and weight `3 − 2 · (3 − 2·10⁻¹²) / 2 = 2·10⁻¹²`, P₃ has x 2·10⁻¹²): all of
+/// that point's weight, so read as the conic it ended at (0, 0), not (1, 0). Both spans are
+/// rational cubics, meeting at (1, 0), each piece's point at t the spline's at (k + t) / 2.
+#[test]
+fn a_span_is_its_conic_only_where_each_of_its_points_is() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, 10.0), v(1.0, 0.0), v(2.0, 2.0), v(3.0, 2.0), v(4.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let nurbs = Nurbs { knots, weights: vec![2e-12, 1.0, 1.0, 2e-12, 1.0, 0.5, 1.0] };
+    let pieces = nurbs.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces[..], [Seg2::Rational { n: 3, .. }, Seg2::Rational { n: 3, .. }]), "{pieces:?}");
+    assert!(pieces[0].end().dist(v(1.0, 0.0)) < 1e-12 && pieces[1].start().dist(v(1.0, 0.0)) < 1e-12, "{pieces:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let want = nurbs.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-9, "{k} {t}: {:?} {want:?}", piece.point_at(t));
+        }
+    }
+}
+
+/// #34064 (review): half an ellipse is a conic whose middle weight is 0 (its end tangents are
+/// parallel and meet nowhere), so raised to a cubic it stays the rational cubic it is: controls
+/// (1, 0), (1, 2), (−1, 2), (−1, 0) with weights 1, 1/3, 1/3, 1 are the upper unit half circle. So
+/// does one whose middle weight, 10⁻¹⁰, is below what a profile's conic holds: apex (0, 10¹⁰),
+/// raised to inner weights (1 + 2·10⁻¹⁰)/3 and points (±1, 2)/(1 + 2·10⁻¹⁰), within 10⁻⁹ of that
+/// circle. A saved spline's stays chords. A quarter circle is still its conic.
+#[test]
+fn a_raised_half_circle_is_its_rational_cubic() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for middle in [0.0, 1e-10] {
+        let (w, k) = ((1.0 + 2.0 * middle) / 3.0, 1.0 / (1.0 + 2.0 * middle));
+        let ctrl = [v(1.0, 0.0), v(k, 2.0 * k), v(-k, 2.0 * k), v(-1.0, 0.0)];
+        let half = Nurbs { knots: knots.clone(), weights: vec![1.0, w, w, 1.0] };
+        let pieces = half.segs(&ctrl, 3).unwrap();
+        let [piece @ Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("{pieces:?}") };
+        for i in 0..=16 {
+            let q = piece.point_at(f64::from(i) / 16.0);
+            assert!((q.len() - 1.0).abs() < 1e-9 && q.y > -1e-12, "{middle} {i}: {q:?}");
+        }
+    }
+    let half = Nurbs { knots: knots.clone(), weights: vec![1.0, 1.0 / 3.0, 1.0 / 3.0, 1.0] };
+    assert_eq!(half.segs_as(&[v(1.0, 0.0), v(1.0, 2.0), v(-1.0, 2.0), v(-1.0, 0.0)], 3, true), None);
+    let m = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = Nurbs { knots, weights: vec![1.0, (1.0 + m) / 3.0, (1.0 + m) / 3.0, 1.0] };
+    let ctrl = [v(1.0, 0.0), v(1.0, m / (1.0 + m)), v(m / (1.0 + m), 1.0), v(0.0, 1.0)];
+    let pieces = quarter.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces[..], [Seg2::Conic { .. }]), "{pieces:?}");
+}
+
+/// #34064 (review): a weighted spline of one span that ends where it starts is two rational
+/// pieces, as a segment of a profile ends apart from its start: controls (0, 0), (20, 20),
+/// (−20, 20), (0, 0) with weights 1, 2, 2, 1 split at t = ½, the point (0, 120/7), each half's point
+/// at t the spline's at (k + t) / 2. Its one region has the area `(4800/7)(3 − 4J)`, `J = (2/√21)
+/// ln((5 + √21)/2)`: `k = 1 + 3v`, `v = t(1 − t)`, `y = 120 v / k` and `x = (1 − 2t) y`, so
+/// `½ ∮ (x y′ − y x′) dt = ∫ y² dt = 1600 ∫ (1 − 1/k)² dt = 1600 (1 − 2J + 2(1 + J)/7)`.
+#[test]
+fn a_closed_weighted_span_is_two_pieces() {
+    let ctrl = [v(0.0, 0.0), v(20.0, 20.0), v(-20.0, 20.0), v(0.0, 0.0)];
+    let drop = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 2.0, 1.0] };
+    let pieces = drop.segs(&ctrl, 3).unwrap();
+    let [a @ Seg2::Rational { n: 3, .. }, b @ Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("{pieces:?}") };
+    assert_eq!(a.end(), b.start());
+    assert!(a.end().dist(v(0.0, 120.0 / 7.0)) < 1e-12, "{a:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let want = drop.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-12, "{k} {t}");
+        }
+    }
+    let mut sk = Sketch::new();
+    let start = sk.add_point(ctrl[0], None).unwrap();
+    let inner: Vec<usize> = ctrl[1..3].iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    let pts = vec![start, inner[0], inner[1], start];
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(drop), handles: Vec::new() }, None).unwrap();
+    let profiles = find_profiles(&sk);
+    let [profile] = &profiles[..] else { panic!("{} profiles", profiles.len()) };
+    assert_eq!(profile.region.outer.segs.len(), 2);
+    let r = 21f64.sqrt();
+    let want = 4800.0 / 7.0 * (3.0 - 8.0 / r * ((5.0 + r) / 2.0).det_ln());
+    assert!((profile.region.area() - want).abs() < 1e-9 * want, "{} {want}", profile.region.area());
+}
+
+/// #34064 (review): a spline's record carries its weights as given where they lie within the
+/// kernel's 10⁻⁹…10⁹ (1, 2, 2, 1), and otherwise each over the largest times the scale making the
+/// least and largest reciprocal: for 10⁻³¹⁰, 2·10⁻³¹⁰, 2·10⁻³¹⁰, 10⁻³¹⁰ (subnormal, ratio 2, which
+/// the spline check takes) that is 0.5, 1, 1, 0.5 times √2. The factor `√2 / 2·10⁻³¹⁰` taking
+/// them there in one step overflows, which gave no record. (Subnormals keep about 44 bits, so
+/// the ratio is 2 to about 10⁻¹⁴.)
+#[test]
+fn a_record_keeps_its_weights_or_brings_tiny_ones_into_range() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 10.0), v(30.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let r = std::f64::consts::SQRT_2;
+    for (given, want) in [([1.0, 2.0, 2.0, 1.0], [1.0, 2.0, 2.0, 1.0]), ([1e-310, 2e-310, 2e-310, 1e-310], [r / 2.0, r, r, r / 2.0])] {
+        let spline = Nurbs { knots: knots.clone(), weights: given.to_vec() };
+        let Some(solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. }) = spline.rational_record(&ctrl, 3) else {
+            panic!("{given:?}: no record")
+        };
+        for ((h, p), w) in homogeneous.iter().zip(&ctrl).zip(want) {
+            assert!((h[3] - w).abs() <= 1e-12 * w, "{given:?}: {homogeneous:?}");
+            assert!((h[0] - p.x * h[3]).abs() <= 1e-12 * p.x.abs() && (h[1] - p.y * h[3]).abs() <= 1e-12 * p.y.abs(), "{homogeneous:?}");
+        }
+    }
+}
+
+/// #34064: a spline of every degree from 3 with weights 1 has exactly the pieces of the same
+/// spline without weights (the polynomial path, bit for bit); with unequal weights each span is
+/// a rational Bézier of the spline's degree, and a degree-1 weighted spline is its sides.
+#[test]
+fn weights_at_any_degree_give_rational_pieces_and_weight_one_changes_nothing() {
+    for degree in 3u8..=5 {
+        // three spans (inner knots 1 and 2) need the degree plus three control points
+        let n = usize::from(degree) + 3;
+        let ctrl: Vec<Vec2> = (0..n).map(|i| v(i as f64 * 10.0, if i % 2 == 0 { 0.0 } else { 7.0 })).collect();
+        let mut knots = vec![0.0; usize::from(degree) + 1];
+        knots.extend([1.0, 2.0]);
+        knots.extend(vec![3.0; usize::from(degree) + 1]);
+        let plain = Nurbs { knots: knots.clone(), weights: Vec::new() }.segs(&ctrl, degree).unwrap();
+        let ones = Nurbs { knots: knots.clone(), weights: vec![1.0; n] }.segs(&ctrl, degree).unwrap();
+        assert_eq!(plain, ones, "degree {degree}");
+        let mut weights = vec![1.0; n];
+        weights[1] = 3.0;
+        let weighted = Nurbs { knots, weights };
+        let pieces = weighted.segs(&ctrl, degree).unwrap();
+        assert_eq!(pieces.len(), 3);
+        for (k, piece) in pieces.iter().enumerate() {
+            assert!(matches!(piece, Seg2::Rational { n, .. } if *n == degree), "{piece:?}");
+            for i in 0..=4 {
+                let t = i as f64 / 4.0;
+                let want = weighted.point(&ctrl, degree, (k as f64 + t) / 3.0).unwrap();
+                assert!(piece.point_at(t).dist(want) < 1e-11, "{degree} {k} {t}");
+            }
+        }
+    }
+    let ctrl = [v(0.0, 0.0), v(4.0, 3.0), v(9.0, 3.0)];
+    let lines = Nurbs { knots: vec![0.0, 0.0, 1.0, 2.0, 2.0], weights: vec![1.0, 5.0, 2.0] }.segs(&ctrl, 1).unwrap();
+    let [Seg2::Line { a: a0, b: b0 }, Seg2::Line { a: a1, b: b1 }] = lines[..] else { panic!("{lines:?}") };
+    for (got, want) in [(a0, ctrl[0]), (b0, ctrl[1]), (a1, ctrl[1]), (b1, ctrl[2])] {
+        assert!(got.dist(want) < 1e-12, "{got:?} {want:?}");
+    }
+}
+
+/// #34064: a spline marked [`Curve::chords`], one of a design saved before the rational pieces, is
+/// drawn as it was then, so the walls named after its chords stay: no exact pieces and 24 chords
+/// a knot span, each corner the spline's point at k / 24 of its span. That holds at degree 1
+/// too, and for a span that is a conic beside one that is not. Unmarked, each span is one piece.
+/// The mark changes nothing where there were exact pieces: weights all equal, or every span a
+/// conic.
+#[test]
+fn a_spline_marked_chords_is_drawn_as_before_it_had_rational_pieces() {
+    let open = |degree: usize, inner: &[f64], end: f64| [vec![0.0; degree + 1], inner.to_vec(), vec![end; degree + 1]].concat();
+    // The conic (0, 0), (0, 12), (12, 12) with weights 1, 2, 1 as a cubic: inner weights
+    // (1 + 2 * 2) / 3 and inner points (end + 4 apex) / 5.
+    let conic = [v(0.0, 0.0), v(0.0, 9.6), v(2.4, 12.0), v(12.0, 12.0)];
+    let raised = [1.0, 5.0 / 3.0, 5.0 / 3.0, 1.0];
+    let both = [&conic[..], &[v(22.0, 12.0), v(32.0, 16.0), v(40.0, 0.0)]].concat();
+    let cases = [
+        (3, conic.to_vec(), vec![1.0, 2.0, 2.5, 1.0], open(3, &[], 1.0), 1, 24),
+        (3, both, [&raised[..], &[2.0, 2.5, 1.0]].concat(), open(3, &[1.0, 1.0, 1.0], 2.0), 2, 48),
+        (1, vec![v(0.0, 0.0), v(4.0, 3.0), v(9.0, 3.0)], vec![1.0, 5.0, 2.0], open(1, &[1.0], 2.0), 2, 48),
+        (3, conic.to_vec(), raised.to_vec(), open(3, &[], 1.0), 1, 1),
+        (3, conic.to_vec(), vec![2.0; 4], open(3, &[], 1.0), 1, 1),
+    ];
+    for (degree, ctrl, weights, knots, spans, drawn) in cases {
+        let nurbs = Nurbs { knots, weights };
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> = ctrl.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let kind = CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() };
+        let ci = sk.add_curve(kind, None).unwrap();
+        assert!(!sk.curves[ci].chords, "a curve made now is not marked");
+        let exact = sk.exact_segs(ci).unwrap();
+        assert_eq!(exact.len(), spans, "{nurbs:?}");
+        sk.curves[ci].chords = true;
+        if drawn == spans {
+            // the marked conic ends within rounding of the span's last point, the other on it
+            let marked = sk.exact_segs(ci).unwrap();
+            assert_eq!(marked.len(), spans, "{nurbs:?}");
+            for (m, e) in marked.iter().zip(&exact) {
+                assert_eq!(std::mem::discriminant(m), std::mem::discriminant(e), "{nurbs:?}");
+                assert!((0..=8).map(|i| f64::from(i) / 8.0).all(|t| m.point_at(t).dist(e.point_at(t)) < 1e-12), "{m:?} {e:?}");
+            }
+            continue;
+        }
+        assert_eq!(sk.exact_segs(ci), None, "{nurbs:?}");
+        let segs = sk.segs(ci);
+        assert_eq!(segs.len(), drawn, "{nurbs:?}");
+        for (k, seg) in segs.iter().enumerate() {
+            let Seg2::Line { a, b } = *seg else { panic!("{seg:?}") };
+            let at = |k: usize| nurbs.point(&ctrl, degree, k as f64 / drawn as f64).unwrap();
+            assert!(a.dist(at(k)) < 1e-12 && b.dist(at(k + 1)) < 1e-12, "{nurbs:?} {k}: {a:?} {b:?}");
+        }
+    }
+}
+
+/// #34064: a marked spline is also held to being a conic as before, against the whole span's
+/// largest point and weight. The span (0, 0), (10, 10), (10, 10), (1, 0) with weights 2·10⁻¹², 1, 1,
+/// 2·10⁻¹² (see `a_span_is_its_conic_only_where_each_of_its_points_is`) misses the conic its
+/// first three points give by 2·10⁻¹² against 10, so it is that conic, which ends at (0, 0).
+#[test]
+fn a_spline_marked_chords_is_a_conic_where_it_was_one() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, 10.0), v(1.0, 0.0)];
+    let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![2e-12, 1.0, 1.0, 2e-12] };
+    let before = nurbs.segs_as(&ctrl, 3, true).unwrap();
+    let [Seg2::Conic { b, .. }] = before[..] else { panic!("{before:?}") };
+    assert!(b.dist(v(0.0, 0.0)) < 1e-2, "{b:?}");
+    let now = nurbs.segs(&ctrl, 3).unwrap();
+    assert!(matches!(now[..], [Seg2::Rational { n: 3, .. }]) && now[0].end().dist(v(1.0, 0.0)) < 1e-12, "{now:?}");
+}
+
+/// #34064: the mark is saved with the curve, and only where it is set.
+#[test]
+fn the_chords_mark_is_saved_only_where_it_is_set() {
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(1.0, 0.0), None).unwrap());
+    let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    assert!(!serde_json::to_string(&sk).unwrap().contains("chords"));
+    sk.curves[line].chords = true;
+    let back: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+    assert!(back.curves[line].chords);
+}
+
+/// #34064: a rational piece keeps its spline's weights where they lie within the kernel's
+/// 10⁻⁹…10⁹ (1, 2, 2, 1 as given), and brings weights reaching outside it (1, 10¹⁰, 10¹⁰, 1, a
+/// ratio the spline check takes) within 10⁻⁶…10⁶ by a common factor, which leaves the curve: 1/√10¹⁰
+/// and √10¹⁰ here, the piece's points still the spline's.
+#[test]
+fn rational_pieces_keep_their_weights_within_the_kernels_range() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 10.0), v(30.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for (given, want) in [([1.0, 2.0, 2.0, 1.0], [1.0, 2.0, 2.0, 1.0]), ([1.0, 1e10, 1e10, 1.0], [1e-5, 1e5, 1e5, 1e-5])] {
+        let spline = Nurbs { knots: knots.clone(), weights: given.to_vec() };
+        let pieces = spline.segs(&ctrl, 3).unwrap();
+        let [Seg2::Rational { n: 3, w, .. }] = pieces[..] else { panic!("{pieces:?}") };
+        for (got, want) in w.iter().zip(want) {
+            assert!((got - want).abs() <= 1e-12 * want, "{w:?}");
+        }
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let at = spline.point(&ctrl, 3, t).unwrap();
+            assert!(pieces[0].point_at(t).dist(at) < 1e-9, "{t}");
+        }
+    }
 }
 
 /// #8639: two rounded rectangles drawn as closed control-point splines with the same straight
@@ -6418,6 +6677,7 @@ mod chain_adjacency {
             spline_handle_of: None,
             spline_control_polygon_of: None,
             cut_from: None,
+            chords: false,
         });
         sk.curves.len() - 1
     }

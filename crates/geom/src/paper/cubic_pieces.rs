@@ -14,6 +14,10 @@
 //!   distance at t is |Q(t)·D(t) − N(t)| / D(t), with N and D the conic's numerator and denominator.
 //!   The top is a polynomial of degree 5, no larger than its largest Bernstein coefficient, and D is
 //!   never below (1 + w) / 2 on [0, 1] when w < 1, nor below 1 otherwise.
+//! - for a rational Bézier of degree n (control points p_j, weights w_j), the cubic with its end
+//!   derivatives: likewise |Q(t)·D(t) − N(t)| / D(t), the top of degree n + 3 with Bernstein
+//!   coefficients Σ_(i+j=m) C(3, i) C(n, j) w_j (q_i − p_j) / C(n + 3, m), and D (a convex
+//!   combination of the weights) never below the least weight.
 //!
 //! A piece over the error is halved, exactly ([`Seg2::split_half`]), and each half tried again, up
 //! to [`MAX_CUBICS`] pieces: past that the curve is refused, never drawn coarser.
@@ -92,6 +96,33 @@ fn cubic_of(seg: &Seg2) -> Result<(Seg2, f64)> {
                 })
                 .fold(0.0, f64::max);
             Ok((Seg2::Cubic { p0: c[0], p1: c[1], p2: c[2], p3: c[3] }, off))
+        }
+        Seg2::Rational { n, ref p, ref w } => {
+            let degree = usize::from(n);
+            let (Some(p), Some(w)) = (p.get(..=degree), w.get(..=degree)) else { return Err(Invalid("a rational piece's degree")) };
+            let least = w.iter().copied().fold(f64::INFINITY, f64::min);
+            require(degree >= 1 && least > 0.0 && least.is_finite(), "a rational piece's weights are above 0")?;
+            let (&[first, second, ..], &[.., before_last, last]) = (p, p) else { return Err(Invalid("a rational piece's degree")) };
+            let (&[w0, w1, ..], &[.., w_before_last, w_last]) = (w, w) else { return Err(Invalid("a rational piece's degree")) };
+            // The curve's end derivatives, n (w_1 / w_0)(p_1 - p_0) and n (w_(n-1) / w_n)(p_n -
+            // p_(n-1)), a third of each the cubic's handle.
+            let n3 = degree as f64 / 3.0;
+            let c = [first, first + (second - first) * (n3 * w1 / w0), last - (last - before_last) * (n3 * w_before_last / w_last), last];
+            // Q·D − N in degree n + 3, term by term: C(3, i) C(n, j) w_j (q_i − p_j) / C(n + 3, m).
+            let off = (0..=degree + 3)
+                .map(|m| {
+                    let mut top = Vec2::ZERO;
+                    for (i, &qi) in c.iter().enumerate() {
+                        if let Some(j) = m.checked_sub(i)
+                            && let (Some(&pj), Some(&wj)) = (p.get(j), w.get(j))
+                        {
+                            top += (qi - pj) * (wj * choose(3, i) * choose(degree, j));
+                        }
+                    }
+                    (top / choose(degree + 3, m)).len()
+                })
+                .fold(0.0, f64::max);
+            Ok((Seg2::Cubic { p0: c[0], p1: c[1], p2: c[2], p3: c[3] }, off / least))
         }
         Seg2::Line { .. } | Seg2::Arc { .. } => Err(Invalid("only conics and Béziers become cubic pieces here")),
     }

@@ -540,6 +540,11 @@ pub fn seg2(s: &Seg2) -> kp::Seg2 {
             w,
         },
         Seg2::Bezier { n, p } => kp::Seg2::Bezier { n, p: p.map(vec2) },
+        Seg2::Rational { n, p, w } => kp::Seg2::Rational {
+            n,
+            p: p.map(vec2),
+            w,
+        },
     }
 }
 
@@ -577,6 +582,11 @@ pub fn record_seg2(s: &kp::Seg2) -> Seg2 {
         kp::Seg2::Bezier { n, p } => Seg2::Bezier {
             n,
             p: p.map(record_vec2),
+        },
+        kp::Seg2::Rational { n, p, w } => Seg2::Rational {
+            n,
+            p: p.map(record_vec2),
+            w,
         },
     }
 }

@@ -1353,8 +1353,9 @@ pub struct ControlKnotsSplineParams {
     /// The clamped knot vector: points + degree + 1 non-decreasing numbers, the first and last
     /// degree + 1 equal to the domain's ends, no interior knot repeated more than degree times.
     pub knots: Vec<f64>,
-    /// One positive weight per point; none: all 1. A weighted spline must have degree 2 (a
-    /// rational quadratic, exact as conics).
+    /// One positive weight per point, the largest at most 10¹² times the smallest; none: all 1.
+    /// Weights make the spline rational at any degree: each knot span is a conic at degree 2 and a
+    /// rational Bézier above it, both exact in the profile.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub weights: Option<Vec<f64>>,
     /// Make it construction geometry. Default: false.
