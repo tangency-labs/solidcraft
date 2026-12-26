@@ -21,6 +21,49 @@ use std::marker::PhantomData;
 #[cfg(not(target_arch = "wasm32"))]
 const WORKER: &str = "viewport pipelines";
 
+/// How many of the pipeline jobs a build is made of have finished, for a host that says how far
+/// along it is while another thread builds ([`Progress::watch`]).
+#[derive(Debug, Default)]
+pub struct Progress {
+    done: std::sync::atomic::AtomicU32,
+    total: u32,
+}
+
+thread_local! {
+    static WATCHED: std::cell::RefCell<Option<std::sync::Arc<Progress>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Progress {
+    /// For a build of `total` jobs (`Renderer::JOBS` for each renderer it makes).
+    pub fn of(total: u32) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { done: Default::default(), total })
+    }
+
+    /// The jobs finished so far.
+    pub fn done(&self) -> u32 {
+        self.done.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The share finished, 0 to 1. A renderer built again (at a lower sample count) finishes more
+    /// jobs than were announced: the share stays at 1.
+    pub fn share(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { (self.done() as f32 / self.total as f32).min(1.0) }
+    }
+
+    /// Run `build`, counting the jobs it hands out on this thread.
+    pub fn watch<R>(self: &std::sync::Arc<Self>, build: impl FnOnce() -> R) -> R {
+        let before = WATCHED.with(|w| w.replace(Some(self.clone())));
+        let built = build();
+        WATCHED.with(|w| *w.borrow_mut() = before);
+        built
+    }
+
+    /// One more job is done.
+    pub fn finish_one(&self) {
+        self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Jobs on `device`, collected before [`scope`] returns.
 pub struct Jobs<'scope, 'env> {
     device: &'env wgpu::Device,
@@ -34,6 +77,8 @@ pub struct Jobs<'scope, 'env> {
 /// Work handed to [`Jobs::spawn`].
 pub struct Job<'scope, T, F> {
     work: F,
+    /// Told once, when the job has built what it returns.
+    progress: Option<std::sync::Arc<Progress>>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<std::thread::ScopedJoinHandle<'scope, Option<T>>>,
     #[cfg(target_arch = "wasm32")]
@@ -87,15 +132,24 @@ impl<'scope, 'env> Jobs<'scope, 'env> {
         F: Fn() -> T + Copy + Send + 'scope,
     {
         let device = self.device;
-        let worker = self.threads.and_then(|s| std::thread::Builder::new().name(WORKER.into()).spawn_scoped(s, move || checked(device, work)).ok());
-        Job { work, worker }
+        let progress = WATCHED.with(|w| w.borrow().clone());
+        let told = progress.clone();
+        let run = move || {
+            let built = checked(device, work);
+            if built.is_some() {
+                told.iter().for_each(|p| p.finish_one());
+            }
+            built
+        };
+        let worker = self.threads.and_then(|s| std::thread::Builder::new().name(WORKER.into()).spawn_scoped(s, run).ok());
+        Job { work, progress, worker }
     }
 
     /// Run `work` when it is joined: the browser has no threads.
     #[cfg(target_arch = "wasm32")]
     pub fn spawn<T, F: Fn() -> T>(&self, work: F) -> Job<'scope, T, F> {
         let _ = self.device;
-        Job { work, worker: PhantomData }
+        Job { work, progress: WATCHED.with(|w| w.borrow().clone()), worker: PhantomData }
     }
 }
 
@@ -107,7 +161,9 @@ impl<T, F: Fn() -> T> Job<'_, T, F> {
         if let Some(built) = self.worker.take().and_then(|w| w.join().ok().flatten()) {
             return built;
         }
-        (self.work)()
+        let built = (self.work)();
+        self.progress.iter().for_each(|p| p.finish_one());
+        built
     }
 }
 
@@ -235,6 +291,29 @@ mod tests {
         });
         assert_eq!(built, (1, 2));
         assert_eq!(runs.load(Ordering::Relaxed), 2, "a job that went well runs once");
+    }
+
+    /// The share a loading bar shows is real: each job of a renderer counts once, on its own
+    /// thread or the caller's, and all of them are `Renderer::JOBS`.
+    #[test]
+    fn a_watched_build_counts_every_job_of_a_renderer() {
+        let Ok((_, device, _)) = crate::open_headless(crate::test_env::policy()) else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        use crate::view::{GpuTarget, Renderer};
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let progress = Progress::of(2 * Renderer::JOBS);
+        assert_eq!(progress.share(), 0.0);
+        progress.watch(|| Renderer::new(&device, target, None));
+        assert_eq!(progress.done(), Renderer::JOBS);
+        assert_eq!(progress.share(), 0.5);
+        Renderer::new(&device, target, None);
+        assert_eq!(progress.done(), Renderer::JOBS, "a build nobody watches is not counted");
+        let caller = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        progress.watch(|| scope(&device, |jobs| jobs.spawn(|| drop(refused_buffer(&device))).join()));
+        assert!(crate::popped(caller.pop()).is_some());
+        assert_eq!(progress.done(), Renderer::JOBS + 1, "a job that ran again counts once");
     }
 
     #[test]
