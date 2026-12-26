@@ -97,7 +97,23 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
     for (k, it) in items.iter().enumerate() {
         selectable(s, it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
     }
+    // An item given twice is kept once, as `select.set` selects it once (#41338).
+    let mut listed = std::collections::HashSet::new();
+    let items = items.into_iter().filter(|it| listed.insert(selected_as(s, it))).collect();
     Ok(with_references(s, items))
+}
+
+/// What `select.set` makes of an item, as text to compare items by; the item itself where it makes
+/// nothing of it (one marked `gone`, whose body's name another body may have now).
+fn selected_as(s: &Session, item: &Value) -> String {
+    if item.get("gone").and_then(Value::as_bool) == Some(true) {
+        return item.to_string();
+    }
+    let mut probe = item.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.remove("made_by");
+    }
+    super::edit::selection_item(s, probe).ok().and_then(|sel| serde_json::to_string(&sel).ok()).unwrap_or_else(|| item.to_string())
 }
 
 /// An item is kept only when `select.set` would take it now, so applying the selection later does
