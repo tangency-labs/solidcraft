@@ -96,6 +96,288 @@ fn bad_profiles_are_refused_with_the_reason() {
     assert!(profile_areas(&s).is_empty());
 }
 
+/// Sketch `name` on `plane`, with the curves of `draw`, finished.
+fn draw_section(s: &mut Session, name: &str, plane: &Value, draw: &[(&str, Value)]) {
+    run(s, "sketch.create", json!({"plane": plane, "name": name}));
+    for (id, p) in draw {
+        run(s, id, p.clone());
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
+/// `r`'s area, centroid, Ixx, Iyy and Ixy are `want`, within a billionth of the size each has for a
+/// section `size` across.
+fn check_section(r: &Value, want: [f64; 6], size: f64, what: &str) {
+    let got = [&r["area"], &r["centroid"][0], &r["centroid"][1], &r["ixx"], &r["iyy"], &r["ixy"]].map(f);
+    let (square, fourth) = (size * size, size.det_powi(4));
+    for ((g, w), scale) in got.iter().zip(want).zip([square, size, size, fourth, fourth, fourth]) {
+        assert!((g - w).abs() < 1e-9 * scale, "{what}: {got:?}, not {want:?}");
+    }
+}
+
+/// #37735: a 20 x 10 bar with a hole of 4 through its middle, drawn as a sketch, has its section
+/// before there is a member, a path or a body: b h³/12 and h b³/12 less π d⁴/64 = 4π. The figures
+/// are the same far from the sketch's origin and on a slanted plane, and a member made of the
+/// sketch later changes nothing.
+#[test]
+fn a_sketchs_section_is_worked_out_before_there_is_a_member() {
+    let bar = run(&mut Session::default(), "frame.profile.properties", json!({"profile": {"kind": "bar", "width": 20, "height": 10}}));
+    // Unit x and y square to each other: 0.6 · −0.48 + 0.8 · 0.36 = 0.
+    let (origin, x, y) = ([500.0, -20.0, 70.0], [0.6, 0.8, 0.0], [-0.48, 0.36, 0.8]);
+    let slanted = json!({"origin": origin, "x_dir": x, "y_dir": y});
+    for (plane, at) in
+        [(json!("XY"), [0.0, 0.0]), (json!("XY"), [90_000.0, -70_000.0]), (slanted.clone(), [0.0, 0.0]), (slanted, [90_000.0, -70_000.0])]
+    {
+        let mut s = Session::default();
+        let made = run(&mut s, "sketch.create", json!({"plane": plane, "name": "Stock"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [at[0] - 10.0, at[1] - 5.0], "p1": [at[0] + 10.0, at[1] + 5.0]}));
+        run(&mut s, "sketch.circle.center", json!({"center": at, "radius": 2}));
+        let ask = json!({"profile_sketch": "Stock", "density": 7850});
+        let drawing = run(&mut s, "frame.profile.properties", ask.clone());
+        run(&mut s, "sketch.finish", json!({}));
+        let r = run(&mut s, "frame.profile.properties", ask.clone());
+        assert_eq!(r, drawing, "the same while the sketch is open");
+        check_section(&r, [200.0 - 4.0 * PI, at[0], at[1], 5000.0 / 3.0 - 4.0 * PI, 20000.0 / 3.0 - 4.0 * PI, 0.0], 20.0, "plate");
+        assert!((f(&r["ixx"]) - 1654.100296).abs() < 1e-6 && (f(&r["iyy"]) - 6654.100296).abs() < 1e-6 && f(&r["ixy"]).abs() < 1e-6, "{r}");
+        // The solid bar's section, less the hole's.
+        assert!((f(&bar["ixx"]) - f(&r["ixx"]) - 4.0 * PI).abs() < 1e-6 && (f(&bar["iyy"]) - f(&r["iyy"]) - 4.0 * PI).abs() < 1e-6, "{bar}");
+        assert!((f(&r["width"]) - 20.0).abs() < 1e-9 && (f(&r["height"]) - 10.0).abs() < 1e-9, "{r}");
+        assert!(rel(f(&r["mass_per_m"]), (200.0 - 4.0 * PI) * 1e-6 * 7850.0) < 1e-9, "{r}");
+        assert_eq!((&r["profile_sketch"], r["profiles"].as_array().map(Vec::len)), (&made["sketch"], Some(1)), "{r}");
+        assert!(r.get("profile").is_none() && r.get("warning").is_none(), "{r}");
+        // Its axes: the sketch's own, through the centroid.
+        let (o, u, v) = if plane == json!("XY") { ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) } else { (origin, x, y) };
+        for k in 0..3 {
+            assert!((f(&r["axes"]["centroid"][k]) - (o[k] + at[0] * u[k] + at[1] * v[k])).abs() < 1e-6, "{r}");
+            assert!((f(&r["axes"]["x_axis"][k]) - u[k]).abs() < 1e-12 && (f(&r["axes"]["y_axis"][k]) - v[k]).abs() < 1e-12, "{r}");
+        }
+        assert!(bodies(&mut s).is_empty(), "nothing was built");
+        if at == [0.0, 0.0] {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Post"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "frame.member", json!({"sketch": "Post", "profile_sketch": "Stock"}));
+            assert!(rel(bodies(&mut s)[0].1, f(&r["area"]) * 1000.0) < MEASURED, "the member's own section");
+            assert_eq!(run(&mut s, "frame.profile.properties", ask), r, "a member changes nothing");
+        }
+    }
+}
+
+/// An unequal angle, 40 x 10 with 10 x 20 standing on its left end: areas 400 and 200 about
+/// (20, 5) and (5, 20), so the whole's 600 about (15, 10). By the parallel axis theorem
+/// Ixx = 40·10³/12 + 400·5² + 10·20³/12 + 200·10² = 40000,
+/// Iyy = 10·40³/12 + 400·5² + 20·10³/12 + 200·10² = 85000 and
+/// Ixy = 400·5·(−5) + 200·(−10)·10 = −30000: the material lies towards (−x, +y) and (+x, −y).
+/// Its mirror image has the opposite Ixy.
+#[test]
+fn an_unsymmetric_sketch_section_has_a_product_of_inertia() {
+    for side in [1.0, -1.0] {
+        let mut s = Session::default();
+        let corners = [[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [10.0, 10.0], [10.0, 30.0], [0.0, 30.0], [0.0, 0.0]].map(|[x, y]| [side * x, y]);
+        draw_section(&mut s, "Angle", &json!("XY"), &[("sketch.line", json!({ "points": corners }))]);
+        let r = run(&mut s, "frame.profile.properties", json!({"profile_sketch": "Angle"}));
+        check_section(&r, [600.0, side * 15.0, 10.0, 40000.0, 85000.0, side * -30000.0], 40.0, "angle");
+    }
+}
+
+/// Curved outlines, integrated along the curves themselves.
+#[test]
+fn curved_sketch_sections_match_their_closed_forms() {
+    let arc = |c: [f64; 2], a: [f64; 2], b: [f64; 2]| ("sketch.arc.center_point", json!({"center": c, "start": a, "end": b}));
+    let line = |points: Value| ("sketch.line", json!({ "points": points }));
+    let hole = ("sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    let cases = [
+        // A half disc of radius 6 on the x axis: πr²/2 = 18π, its centroid 4r/3π = 8/π up,
+        // Iyy = πr⁴/8 = 162π and Ixx = 162π − 18π·(8/π)² = 162π − 1152/π.
+        (
+            "half disc",
+            vec![line(json!([[-6, 0], [6, 0]])), arc([0.0, 0.0], [6.0, 0.0], [-6.0, 0.0])],
+            [18.0 * PI, 0.0, 8.0 / PI, 162.0 * PI - 1152.0 / PI, 162.0 * PI, 0.0],
+            12.0,
+        ),
+        // A 30 x 12 link, 18 x 12 between two half discs of radius 6, with a hole of 4 in the
+        // middle. Ixx = 18·12³/12 + π6⁴/4 − 4π = 2592 + 320π. Each half disc, its centroid
+        // 9 + 8/π out, adds 162π − 1152/π + 18π(9 + 8/π)² = 1620π + 2592 to Iyy, so
+        // Iyy = 12·18³/12 + 3240π + 5184 − 4π = 11016 + 3236π.
+        (
+            "link",
+            vec![
+                line(json!([[-9, -6], [9, -6]])),
+                arc([9.0, 0.0], [9.0, -6.0], [9.0, 6.0]),
+                line(json!([[9, 6], [-9, 6]])),
+                arc([-9.0, 0.0], [-9.0, 6.0], [-9.0, -6.0]),
+                hole.clone(),
+            ],
+            [216.0 + 32.0 * PI, 0.0, 0.0, 2592.0 + 320.0 * PI, 11016.0 + 3236.0 * PI, 0.0],
+            30.0,
+        ),
+        // An ellipse of half axes 7 and 3 with the same hole: πab − 4π, πab³/4 − 4π, πa³b/4 − 4π.
+        (
+            "ellipse",
+            vec![("sketch.ellipse", json!({"center": [0, 0], "major": [7, 0], "minor_radius": 3})), hole],
+            [17.0 * PI, 0.0, 0.0, 189.0 * PI / 4.0 - 4.0 * PI, 1029.0 * PI / 4.0 - 4.0 * PI, 0.0],
+            14.0,
+        ),
+        // The parabola y = 4h x(L − x)/L² over its base, L = 9 and h = 5, as a cubic spline:
+        // 2Lh/3 = 30, its centroid 2h/5 = 2 up, Ixx = 8Lh³/175 = 360/7 and Iyy = L³h/30 = 121.5.
+        (
+            "parabola",
+            vec![
+                line(json!([[0, 0], [9, 0]])),
+                ("sketch.spline.control_point", json!({"points": [[9, 0], [6, 20.0 / 3.0], [3, 20.0 / 3.0], [0, 0]]})),
+            ],
+            [30.0, 4.5, 2.0, 360.0 / 7.0, 121.5, 0.0],
+            9.0,
+        ),
+    ];
+    for (what, draw, want, size) in cases {
+        let mut s = Session::default();
+        draw_section(&mut s, what, &json!("XY"), &draw);
+        let r = run(&mut s, "frame.profile.properties", json!({"profile_sketch": what}));
+        check_section(&r, want, size, what);
+    }
+}
+
+/// A sketch of several pieces names what to pick for each, as `frame.member` does, and each pick
+/// is taken; nested loops alternate, and a pick takes the inner one.
+#[test]
+fn a_sketch_section_of_several_pieces_names_the_picks() {
+    let mut s = Session::default();
+    let apart = [
+        ("sketch.rectangle.two_point", json!({"p0": [-10, -5], "p1": [10, 5]})),
+        ("sketch.rectangle.two_point", json!({"p0": [40, -5], "p1": [45, 5]})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 2})),
+    ];
+    draw_section(&mut s, "Pair", &json!("XY"), &apart);
+    let refused = s.execute("frame.profile.properties", &json!({"profile_sketch": "Pair"})).unwrap_err().to_string();
+    assert!(refused.contains("`Pair` is 2 separate pieces") && refused.contains("`profiles`"), "{refused}");
+    assert!(refused.contains("187.433629 mm² around (0, 0)") && refused.contains("50 mm² around (42.5, 0)"), "{refused}");
+    // The picks the message names: `[n] (187.43…` and `[n] (50 …`.
+    let pick = |size: &str| -> Value {
+        let head = refused.split(&format!(" ({size}")).next().unwrap();
+        serde_json::from_str(&head[head.rfind('[').unwrap()..]).unwrap()
+    };
+    for (size, area, ixx) in [("187.4", 200.0 - 4.0 * PI, 5000.0 / 3.0 - 4.0 * PI), ("50 mm²", 50.0, 5000.0 / 12.0)] {
+        let r = run(&mut s, "frame.profile.properties", json!({"profile_sketch": "Pair", "profiles": pick(size)}));
+        assert!(rel(f(&r["area"]), area) < 1e-9 && rel(f(&r["ixx"]), ixx) < 1e-9, "{size}: {r}");
+        assert_eq!(r["profiles"], pick(size), "{r}");
+    }
+    // A pick by a point: the disc the default leaves out as a hole.
+    let r = run(&mut s, "frame.profile.properties", json!({"profile_sketch": "Pair", "profiles": [{"point": [0, 0]}]}));
+    check_section(&r, [4.0 * PI, 0.0, 0.0, 4.0 * PI, 4.0 * PI, 0.0], 4.0, "disc");
+    // Two picks that are one piece no more than the sketch is.
+    let both = json!({"profile_sketch": "Pair", "profiles": [pick("187.4")[0].clone(), pick("50 mm²")[0].clone()]});
+    assert!(s.execute("frame.profile.properties", &both).unwrap_err().to_string().contains("2 separate pieces"));
+    // The member of the same sketch is refused for the same reason.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Post"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [1000, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let member = s.execute("frame.member", &json!({"sketch": "Post", "profile_sketch": "Pair"})).unwrap_err().to_string();
+    assert!(member.contains("2 separate pieces") && member.contains("50 mm² around (42.5, 0)"), "{member}");
+}
+
+/// A spline that crosses itself. A figure eight has two lobes, each picked by what the refusal
+/// names and each exact: it crosses between two of its spans. The cubic x = 5 (s³ − 3s), y = 5 s²
+/// crosses within one span, at (0, 15) for s = ±√3, and closes the loop between: ∮ x dy = 50 ∫ (s⁴ −
+/// 3 s²) ds is 120√3 mm². The profile search follows that one in short straight pieces, which the
+/// answer says. A drop, a spline that ends at its own start, has nothing to say.
+#[test]
+fn a_spline_that_crosses_itself_is_named() {
+    let fit = |points: Value| ("sketch.spline.fit_point", json!({ "points": points }));
+    let control = |points: Value| ("sketch.spline.control_point", json!({ "points": points }));
+    let ask = json!({"profile_sketch": "Stock"});
+    let mut s = Session::default();
+    draw_section(&mut s, "Stock", &json!("XY"), &[fit(json!([[0, 0], [10, 8], [20, 0], [10, -8], [0, 0], [-10, 8], [-20, 0], [-10, -8], [0, 0]]))]);
+    let refused = s.execute("frame.profile.properties", &ask).unwrap_err().to_string();
+    assert!(refused.contains("`s1` crosses or touches itself: the profile of `Stock` is 2 separate pieces"), "{refused}");
+    let lobes = [0, 1].map(|i| run(&mut s, "frame.profile.properties", json!({"profile_sketch": "Stock", "profiles": [i]})));
+    assert!(rel(f(&lobes[0]["area"]), f(&lobes[1]["area"])) < 1e-9, "{lobes:?}");
+    for lobe in &lobes {
+        let warning = lobe["warning"].as_str().unwrap();
+        assert!(warning.contains("`s1` crosses or touches itself") && !warning.contains("straight pieces"), "{warning}");
+    }
+
+    let mut s = Session::default();
+    draw_section(&mut s, "Stock", &json!("XY"), &[control(json!([[-90, 45], [150, -15], [-150, -15], [90, 45]]))]);
+    let r = run(&mut s, "frame.profile.properties", ask.clone());
+    assert!(rel(f(&r["area"]), 120.0 * 3.0_f64.sqrt()) < 1e-3, "{r}");
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("`s1` crosses or touches itself") && warning.contains("follows `s1` in short straight pieces"), "{warning}");
+
+    let mut s = Session::default();
+    draw_section(&mut s, "Stock", &json!("XY"), &[control(json!([[0, 0], [20, 40], [-20, 40], [0, 0]]))]);
+    let r = run(&mut s, "frame.profile.properties", ask);
+    assert!(f(&r["area"]) > 0.0 && r.get("warning").is_none(), "{r}");
+}
+
+/// While a circle is dragged, the sketches made after its own stay as they were until a command reads
+/// the model. The section of a sketch that projects the circle is that of the circle as it is now.
+#[test]
+fn a_sketchs_section_follows_a_drag_still_under_way() {
+    let mut s = Session::default();
+    draw_section(&mut s, "Pipe", &json!("XY"), &[("sketch.circle.center", json!({"center": [0, 0], "radius": 10}))]);
+    draw_section(&mut s, "Stock", &json!("XY"), &[("sketch.project", json!({"refs": [{"sketch": "Pipe", "curve": "c1"}]}))]);
+    let area = |s: &mut Session, sketch: &str| f(&run(s, "frame.profile.properties", json!({"profile_sketch": sketch, "profiles": [0]}))["area"]);
+    assert!(rel(area(&mut s, "Stock"), 100.0 * PI) < 1e-9);
+    run(&mut s, "sketch.edit", json!({"sketch": "Pipe", "restore_marker": false}));
+    run(&mut s, "sketch.drag", json!({"entity": "c1", "from": [10, 0], "to": [12, 0], "live": true}));
+    assert!(s.model.is_stale(), "the drag leaves the later sketch as it was");
+    let (stock, pipe) = (area(&mut s, "Stock"), area(&mut s, "Pipe"));
+    assert!(rel(pipe, 144.0 * PI) < 1e-9 && rel(stock, pipe) < 1e-9, "{stock} {pipe}");
+}
+
+/// A sketch with no section says why: where it is open, or which of its curves cross.
+#[test]
+fn a_sketch_with_no_section_says_why() {
+    let refused = |draw: &[(&str, Value)], extra: Value| {
+        let mut s = Session::default();
+        draw_section(&mut s, "Stock", &json!("XY"), draw);
+        let mut p = json!({"profile_sketch": "Stock"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        s.execute("frame.profile.properties", &p).unwrap_err().to_string()
+    };
+    let line = |points: Value| ("sketch.line", json!({ "points": points }));
+    let open = refused(&[line(json!([[0, 0], [20, 0], [20, 10], [0, 10]]))], json!({}));
+    assert!(open.contains("Stock has no closed profiles") && open.contains("(0, 0) and (0, 10)"), "{open}");
+    let empty = refused(&[], json!({}));
+    assert!(empty.contains("Stock has no closed profiles"), "{empty}");
+    // A bow tie: two triangles that meet where its slanted sides cross. At the origin its ends are
+    // held together, elsewhere they only lie at one place.
+    for at in [0, 300] {
+        let tie = [line(json!([[at, 0], [at + 20, 10], [at + 20, 0], [at, 10], [at, 0]]))];
+        let crossed = refused(&tie, json!({}));
+        assert!(crossed.contains("the outline of `Stock` crosses itself (`l1` and `l3` cross)"), "{crossed}");
+        assert!(crossed.contains("2 separate pieces") && crossed.matches("50 mm² around").count() == 2, "{crossed}");
+    }
+    let square = ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    for (extra, why) in [
+        (json!({"profiles": [7]}), "profile 7"),
+        (json!({"profiles": [{"point": [90, 90]}]}), "profile at"),
+        (json!({"profiles": "none"}), "profiles"),
+        (json!({"profile_sketch": "Nowhere"}), "Nowhere"),
+        (json!({"profile_sketch": null}), "`profile_sketch` must be a sketch"),
+        (json!({"profile": {"kind": "round_bar", "diameter": 10}}), "one of them"),
+        (json!({"density": 0}), "density"),
+    ] {
+        let e = refused(std::slice::from_ref(&square), extra.clone());
+        assert!(e.contains(why), "{extra}: {e}");
+    }
+    // A five-pointed star drawn in one stroke crosses itself but is one piece of material: the
+    // whole of it, as `frame.member` takes it, and the answer says so.
+    let mut s = Session::default();
+    let tip = |k: i32| [50.0 * (f64::from(k) * 0.8 * PI).det_sin(), 50.0 * (f64::from(k) * 0.8 * PI).det_cos()];
+    draw_section(&mut s, "Star", &json!("XY"), &[line(json!([tip(0), tip(1), tip(2), tip(3), tip(4), tip(0)]))]);
+    let r = run(&mut s, "frame.profile.properties", json!({"profile_sketch": "Star"}));
+    // Ten triangles from the centre between a tip and the notch beside it, 36° apart.
+    let notch = 50.0 * (0.4 * PI).det_cos() / (0.2 * PI).det_cos();
+    assert!(rel(f(&r["area"]), 5.0 * 50.0 * notch * (0.2 * PI).det_sin()) < 1e-9, "{r}");
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("the outline of `Star` crosses itself") && warning.contains("the section takes each of them"), "{warning}");
+    assert_eq!(r["profiles"].as_array().map(Vec::len), Some(6), "{r}");
+}
+
 #[test]
 fn insert_needs_a_sketch() {
     let mut s = Session::default();

@@ -3405,18 +3405,76 @@ fn profile_regions(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSta
         }
         MemberProfile::Sketch { sketch, profiles } => {
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
-            let picked = match profiles {
-                ProfileSel::All => material(ss)?,
-                sel => select_profiles(ss, sel)?,
-            };
-            (solidcraft_sketch::merge_regions(&picked), ss.name.clone(), Vec2::ZERO)
+            (vec![section_region(ss, profiles)?], ss.name.clone(), Vec2::ZERO)
         }
     };
-    match regions.len() {
-        1 => Ok((regions, description, origin)),
-        0 => Err(DocError::Invalid("the member profile has no area".into())),
-        n => Err(DocError::Invalid(format!("the member profile is {n} separate pieces (pick one with `profiles`)"))),
+    Ok((regions, description, origin))
+}
+
+/// The section a member has with the profiles `profiles` of `sketch`, before there is a member: in
+/// the sketch's own x and y, one piece of material, holes and all; and which of the sketch's
+/// profiles, by index, it is made of. An error says why they make none.
+pub fn sketch_section(doc: &Document, st: &ModelState, sketch: crate::SketchId, profiles: &ProfileSel) -> Result<(Region2, Vec<usize>)> {
+    let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
+    let region = section_region(ss, profiles)?;
+    let made_of = profiles_of(ss, &region);
+    Ok((region, made_of))
+}
+
+/// The one piece of material the picked profiles of `ss` are.
+fn section_region(ss: &SolvedSketch, profiles: &ProfileSel) -> Result<Region2> {
+    let picked = match profiles {
+        ProfileSel::All => material(ss)?,
+        sel => select_profiles(ss, sel)?,
+    };
+    let mut pieces = solidcraft_sketch::merge_regions(&picked);
+    match (pieces.pop(), pieces.is_empty()) {
+        (Some(one), true) => Ok(one),
+        (Some(last), false) => {
+            pieces.push(last);
+            Err(separate_pieces(ss, &pieces))
+        }
+        (None, _) => Err(DocError::Invalid("the member profile has no area".into())),
     }
+}
+
+/// The profiles of `ss`, by index, that `region` is made of.
+fn profiles_of(ss: &SolvedSketch, region: &Region2) -> Vec<usize> {
+    let inside = region.prepared();
+    ss.profiles.iter().enumerate().filter(|(_, p)| inside.contains(p.region.interior_point())).map(|(i, _)| i).collect()
+}
+
+/// The refusal of a section in several pieces: why there are several where the outline crosses
+/// itself, and what to give as `profiles` for each of the first few, with the piece's area and
+/// centroid (in the sketch's own coordinates) to tell them apart.
+fn separate_pieces(ss: &SolvedSketch, pieces: &[Region2]) -> DocError {
+    const NAMED: usize = 6;
+    let choices: Vec<String> = pieces
+        .iter()
+        .take(NAMED)
+        .map(|piece| {
+            let s = frame::section(piece);
+            let [x, y] = s.centroid.map(crate::eval::show_coordinate);
+            format!("{:?} ({} mm² around ({x}, {y}))", profiles_of(ss, piece), crate::eval::show_mm(s.area))
+        })
+        .collect();
+    let more = match pieces.len() - choices.len() {
+        0 => String::new(),
+        n => format!(", or one of {n} more that sketch.inspect lists"),
+    };
+    let all: Vec<usize> = pieces.iter().flat_map(|piece| profiles_of(ss, piece)).collect();
+    let crossing: Vec<String> = solidcraft_sketch::crossing_loops(&ss.sketch)
+        .iter()
+        .map(|l| format!("{}: ", crate::profile_refs::crossing_outline(ss, l)))
+        .chain(crate::profile_refs::own_crossings(ss, &all).iter().map(|id| format!("`{id}` crosses or touches itself: ")))
+        .collect();
+    DocError::Invalid(format!(
+        "{}the profile of `{}` is {} separate pieces, and a section is one; pick it with `profiles`: {}{more}",
+        crossing.concat(),
+        ss.name,
+        pieces.len(),
+        choices.join(", ")
+    ))
 }
 
 /// The material of a profile sketch: of what was drawn (as `solid.extrude` takes all profiles:

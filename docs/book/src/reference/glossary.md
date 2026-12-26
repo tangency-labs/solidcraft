@@ -1219,6 +1219,21 @@ are kept, not deleted.
 - **For translators:** "history" is the undo history, not the timeline. French had three names
   for this marker while English did.
 
+### second moment of area
+
+How a cross-section's shape resists bending about an axis: its area times the square of the
+distance from that axis, summed over the section, in mm⁴.
+
+SolidCraft gives `ixx` = ∫ y² dA (bending about the x axis), `iyy` = ∫ x² dA (about the y axis) and
+the *product* `ixy` = ∫ x·y dA, about axes through the section's centroid. `ixy` is 0 for a section
+that is its own mirror image in one of those axes.
+
+- **In SolidCraft:** `ixx`, `iyy` and `ixy` in `frame.profile.properties` and
+  `frame.profile.insert`.
+- **Don't use:** moment of inertia, which is a body's and has mass in it.
+- **Elsewhere:** area moment of inertia, moment of inertia of area.
+- **For translators:** the quantity of a cross-section in beam tables, not of a body.
+
 ### section plane
 
 A plane of a Section Analysis; the view hides what lies beyond any section plane.

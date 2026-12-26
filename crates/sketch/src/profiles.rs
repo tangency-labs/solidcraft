@@ -1403,8 +1403,9 @@ pub struct CrossingLoop {
 const MAX_CROSSING_LOOP_CURVES: usize = 1000;
 
 /// The closed loops of drawn lines and arcs that cross themselves (#29849): loops in which each
-/// end of a curve is the end of exactly one other curve (the same point, or one held on it by a
-/// coincident constraint), and two of whose curves cross away from their ends. Such a loop bounds
+/// end of a curve is the end of exactly one other curve (the same point, one held on it by a
+/// coincident constraint, or one within [`ENDPOINT_JOIN_TOL`] of it, as the profile search joins
+/// them), and two of whose curves cross away from their ends. Such a loop bounds
 /// several regions where one was drawn, and "every profile" takes each of them. A loop that only
 /// touches itself is not one: a corner on another of its curves, two corners at one point (that
 /// end then meets more than one other end), or a curve tangent to another. Construction,
@@ -1426,7 +1427,8 @@ pub fn crossing_loops(sk: &Sketch) -> Vec<CrossingLoop> {
             pieces.push((ci, shape, a, b));
         }
     }
-    // The corners: the sketch's points, those a coincident constraint holds together as one.
+    // The corners: the sketch's points, those a coincident constraint holds together as one, and
+    // those at one place: a polyline that a command draws closes with no constraint.
     let points = pieces.iter().flat_map(|&(_, _, a, b)| [a, b]).chain(sk.constraints.iter().flat_map(|c| match c.kind {
         crate::ConstraintKind::Coincident { p, q } => vec![p, q],
         _ => Vec::new(),
@@ -1436,6 +1438,15 @@ pub fn crossing_loops(sk: &Sketch) -> Vec<CrossingLoop> {
     for c in &sk.constraints {
         if let crate::ConstraintKind::Coincident { p, q } = c.kind {
             union(&mut corner, p, q);
+        }
+    }
+    let mut places = Corners::default();
+    let mut point_at: Vec<usize> = Vec::new();
+    for p in pieces.iter().flat_map(|&(_, _, a, b)| [a, b]) {
+        let Some(at) = sk.point(p).filter(|at| at.is_finite()) else { continue };
+        match point_at.get(places.at(at)) {
+            Some(&there) => union(&mut corner, there, p),
+            None => point_at.push(p),
         }
     }
     let ends: Vec<(usize, usize)> = pieces.iter().map(|&(_, _, a, b)| (find(&mut corner, a), find(&mut corner, b))).collect();
@@ -1686,31 +1697,40 @@ pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile], fill_twice_covered:
         .collect()
 }
 
+/// The corners curve ends make: ends within [`ENDPOINT_JOIN_TOL`] of the first one there are one
+/// corner, found through a grid of cells that wide.
+#[derive(Default)]
+struct Corners {
+    places: Vec<Vec2>,
+    grid: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl Corners {
+    /// The number of the corner at `p`: the next one when no corner is there yet.
+    fn at(&mut self, p: Vec2) -> usize {
+        let (cx, cy) = ((p.x / ENDPOINT_JOIN_TOL).floor() as i64, (p.y / ENDPOINT_JOIN_TOL).floor() as i64);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let cell = (cx.saturating_add(dx), cy.saturating_add(dy));
+                let near = |i: &&usize| self.places.get(**i).is_some_and(|q| q.dist(p) <= ENDPOINT_JOIN_TOL);
+                if let Some(found) = self.grid.get(&cell).and_then(|there| there.iter().find(near)) {
+                    return *found;
+                }
+            }
+        }
+        self.places.push(p);
+        let i = self.places.len() - 1;
+        self.grid.entry((cx, cy)).or_default().push(i);
+        i
+    }
+}
+
 /// The sketch's closed drawn loops, each as its curves and the loop they make: closed curves on
 /// their own, and runs of open curves end to end through corners where exactly two curve ends
 /// meet (ends within [`ENDPOINT_JOIN_TOL`] are one corner).
 fn drawn_loops(sk: &Sketch) -> Vec<(Vec<usize>, Loop2)> {
     let mut out = Vec::new();
-    // Corners: positions of curve ends, found through a grid of cells ENDPOINT_JOIN_TOL wide.
-    let mut corners: Vec<Vec2> = Vec::new();
-    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
-    let cell = |p: Vec2| ((p.x / ENDPOINT_JOIN_TOL).floor() as i64, (p.y / ENDPOINT_JOIN_TOL).floor() as i64);
-    let mut corner = |p: Vec2| -> usize {
-        let (cx, cy) = cell(p);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(found) =
-                    grid.get(&(cx + dx, cy + dy)).and_then(|v| v.iter().find(|i| corners.get(**i).is_some_and(|q| q.dist(p) <= ENDPOINT_JOIN_TOL)))
-                {
-                    return *found;
-                }
-            }
-        }
-        corners.push(p);
-        let i = corners.len() - 1;
-        grid.entry((cx, cy)).or_default().push(i);
-        i
-    };
+    let mut corners = Corners::default();
     // Open curves by their end corners.
     let mut open: Vec<(usize, usize, usize)> = Vec::new();
     for (ci, c) in sk.curves.iter().enumerate() {
@@ -1729,12 +1749,12 @@ fn drawn_loops(sk: &Sketch) -> Vec<(Vec<usize>, Loop2)> {
                 if !pa.is_finite() || !pb.is_finite() {
                     continue;
                 }
-                let (u, v) = (corner(pa), corner(pb));
+                let (u, v) = (corners.at(pa), corners.at(pb));
                 open.push((ci, u, v));
             }
         }
     }
-    let mut at: Vec<Vec<usize>> = vec![Vec::new(); corners.len()];
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); corners.places.len()];
     for (k, (_, u, v)) in open.iter().enumerate() {
         if let Some(list) = at.get_mut(*u) {
             list.push(k);

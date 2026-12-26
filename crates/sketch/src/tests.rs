@@ -6960,3 +6960,29 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
+
+/// A bow tie whose ends only lie at one place, as a polyline drawn by a command does, closes for
+/// the crossing check as it does for the profile search. Two squares that meet at a corner do not
+/// cross: four curve ends lie there.
+#[test]
+fn crossing_loops_close_where_their_ends_lie_at_one_place() {
+    let polyline = |sk: &mut Sketch, corners: &[(f64, f64)]| {
+        let mut points: Vec<usize> = corners.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let (x, y) = corners[0];
+        points.push(sk.add_point(Vec2::new(x, y), None).unwrap());
+        for ends in points.windows(2) {
+            sk.add_line_pts(ends[0], ends[1], None).unwrap();
+        }
+    };
+    let mut tie = Sketch::new();
+    polyline(&mut tie, &[(30.0, 40.0), (50.0, 50.0), (50.0, 40.0), (30.0, 50.0)]);
+    let found = crossing_loops(&tie);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].curves.len(), found[0].crossings.len()), (4, 1), "{found:?}");
+    assert_eq!(find_profiles(&tie).len(), 2);
+
+    let mut squares = Sketch::new();
+    polyline(&mut squares, &[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]);
+    polyline(&mut squares, &[(20.0, 20.0), (30.0, 20.0), (30.0, 30.0), (20.0, 30.0)]);
+    assert_eq!(crossing_loops(&squares), Vec::new());
+}

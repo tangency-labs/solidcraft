@@ -11,7 +11,7 @@
 
 use std::ops::{Add, AddAssign, Mul, Sub};
 
-use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Vec3};
+use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2, Vec2, Vec3};
 
 /// A homogeneous control point `(x·w, y·w, z·w, w)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -139,7 +139,8 @@ const MEET_PIECES: usize = 2048;
 /// stretches nearer than a millionth of the curve's size, or too many pieces.
 ///
 /// A stretch whose control polygon legs all lie within a right angle of one direction only goes
-/// forward along it, so it cannot meet itself; two other pieces cannot meet where the boxes round
+/// forward along it, so it cannot meet itself, nor can a closed chain's stretch through its end,
+/// but for the point it ends and starts at; two other pieces cannot meet where the boxes round
 /// their control points are apart. Pieces neither settles are halved and asked again.
 pub fn chain_meets_itself(chain: &[Vec<HPoint>], closed: bool) -> bool {
     let usable = |p: &HPoint| p.is_finite() && p.w > 0.0;
@@ -157,33 +158,34 @@ pub fn chain_meets_itself(chain: &[Vec<HPoint>], closed: bool) -> bool {
         }
         let shapes: Vec<PlaneShape> = pieces.iter().map(|c| PlaneShape::of(c)).collect();
         let mut open = vec![false; shapes.len()];
-        // The directions every piece up to one goes forward along, and every piece from one on:
-        // a closed chain's other way round from one piece to another.
-        let up_to: Vec<u8> = shapes
+        // Where every piece up to one heads, and every piece from one on: a closed chain's other
+        // way round from one piece to another.
+        let up_to: Vec<Heading> = shapes
             .iter()
-            .scan(u8::MAX, |m, s| {
-                *m &= s.forward;
-                Some(*m)
+            .scan(Heading::Any, |h, s| {
+                *h = h.and(s.heading);
+                Some(*h)
             })
             .collect();
-        let mut from: Vec<u8> = shapes
+        let mut from: Vec<Heading> = shapes
             .iter()
             .rev()
-            .scan(u8::MAX, |m, s| {
-                *m &= s.forward;
-                Some(*m)
+            .scan(Heading::Any, |h, s| {
+                *h = h.and(s.heading);
+                Some(*h)
             })
             .collect();
         from.reverse();
         let mut unsettled = Vec::new();
         for (i, (a, before)) in shapes.iter().zip(&up_to).enumerate() {
-            let mut run = a.forward;
-            if run == 0 {
+            let mut run = a.heading;
+            if run.turns() {
                 unsettled.push(i);
             }
             for (j, (b, after)) in shapes.iter().zip(&from).enumerate().skip(i + 1) {
-                run &= b.forward;
-                if run == 0 && !(closed && before & after != 0) && a.may_meet(b, near) {
+                run = run.and(b.heading);
+                let apart = || closed && !before.and(*after).turns();
+                if run.turns() && a.may_meet(b, near) && !apart() {
                     unsettled.extend([i, j]);
                 }
             }
@@ -212,28 +214,111 @@ pub fn chain_meets_itself(chain: &[Vec<HPoint>], closed: bool) -> bool {
     true
 }
 
+/// Whether the plane curve made of the pieces `segs`, end to end, crosses or touches itself, by
+/// [`chain_meets_itself`]. Where it ends at its own start, to within `join` (how far apart the
+/// caller joins two ends into one corner), it is closed and does not count as touching itself
+/// there, at whatever angle but straight back. An arc has no Bézier of its own here, so a curve
+/// with one answers `true`, as one that cannot be shown to stay clear of itself does.
+#[must_use]
+pub fn curve_meets_itself(segs: &[Seg2], join: f64) -> bool {
+    let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
+        return false;
+    };
+    let start = crate::sketch::seg_start(first);
+    let gap = crate::sketch::seg_end(last) - start;
+    let closed = (gap.x * gap.x + gap.y * gap.y).sqrt() <= join;
+    // Taken from its own start: the answer is the same wherever the curve lies.
+    let flat = |p: Vec2, w: f64| {
+        let p = p - start;
+        HPoint {
+            x: p.x * w,
+            y: p.y * w,
+            z: 0.0,
+            w,
+        }
+    };
+    let chain: Vec<Vec<HPoint>> = segs
+        .iter()
+        .map(|s| match *s {
+            Seg2::Line { a, b } => vec![flat(a, 1.0), flat(b, 1.0)],
+            Seg2::Arc { .. } => Vec::new(),
+            Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].map(|p| flat(p, 1.0)).to_vec(),
+            Seg2::Conic { a, apex, b, w } => vec![flat(a, 1.0), flat(apex, w), flat(b, 1.0)],
+            Seg2::Bezier { n, ref p } => {
+                let count = usize::from(n) + 1;
+                p.iter().take(count).map(|q| flat(*q, 1.0)).collect()
+            }
+        })
+        .collect();
+    chain_meets_itself(&chain, closed)
+}
+
+/// The directions the legs of a control polygon run in, or of several end to end.
+#[derive(Clone, Copy, Debug)]
+enum Heading {
+    /// No leg has a length.
+    Any,
+    /// All within the angle from the first of these unit directions counter-clockwise to the
+    /// second, which is less than a straight one: every leg goes forward along its middle.
+    Within((f64, f64), (f64, f64)),
+    /// They do not all go forward along any one direction, or it is too near to tell.
+    Turns,
+}
+
+impl Heading {
+    /// These legs and one in the unit direction `d`.
+    fn with(self, d: (f64, f64)) -> Heading {
+        /// How much less than a straight angle still tells forward from back (radians).
+        const STRAIGHT: f64 = 1e-6;
+        let cross = |p: (f64, f64), q: (f64, f64)| p.0 * q.1 - p.1 * q.0;
+        let dot = |p: (f64, f64), q: (f64, f64)| p.0 * q.0 + p.1 * q.1;
+        let (a, b) = match self {
+            Heading::Any => return Heading::Within(d, d),
+            Heading::Within(a, b) => (a, b),
+            Heading::Turns => return Heading::Turns,
+        };
+        let (after_a, before_b) = (cross(a, d), cross(d, b));
+        let (a, b) = if after_a >= 0.0 && before_b >= 0.0 && dot(a, d).max(dot(b, d)) > 0.0 {
+            (a, b)
+        } else if after_a < 0.0 && before_b > 0.0 {
+            (d, b)
+        } else if after_a > 0.0 && before_b < 0.0 {
+            (a, d)
+        } else {
+            return Heading::Turns;
+        };
+        if dot(a, b) > 0.0 || cross(a, b) > STRAIGHT {
+            Heading::Within(a, b)
+        } else {
+            Heading::Turns
+        }
+    }
+
+    /// These legs and those of `o`.
+    fn and(self, o: Heading) -> Heading {
+        match o {
+            Heading::Any => self,
+            Heading::Within(a, b) => self.with(a).with(b),
+            Heading::Turns => Heading::Turns,
+        }
+    }
+
+    fn turns(self) -> bool {
+        matches!(self, Heading::Turns)
+    }
+}
+
 /// What [`chain_meets_itself`] asks of one piece.
 struct PlaneShape {
     /// The low and high corners of the box round its control points.
     low: (f64, f64),
     high: (f64, f64),
-    /// A bit for each of eight directions that every leg of its control polygon goes forward
-    /// along.
-    forward: u8,
+    /// Where the legs of its control polygon run.
+    heading: Heading,
 }
 
 impl PlaneShape {
     fn of(ctrl: &[HPoint]) -> PlaneShape {
-        const WAYS: [(f64, f64); 8] = [
-            (1.0, 0.0),
-            (1.0, 1.0),
-            (0.0, 1.0),
-            (-1.0, 1.0),
-            (-1.0, 0.0),
-            (-1.0, -1.0),
-            (0.0, -1.0),
-            (1.0, -1.0),
-        ];
         let points: Vec<(f64, f64)> = ctrl.iter().map(|p| (p.x / p.w, p.y / p.w)).collect();
         let mut low = (f64::INFINITY, f64::INFINITY);
         let mut high = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -241,19 +326,20 @@ impl PlaneShape {
             low = (low.0.min(x), low.1.min(y));
             high = (high.0.max(x), high.1.max(y));
         }
-        let mut forward = u8::MAX;
+        let mut heading = Heading::Any;
         for (a, b) in points.iter().zip(points.iter().skip(1)) {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             if dx == 0.0 && dy == 0.0 {
                 continue;
             }
-            for (bit, way) in WAYS.iter().enumerate() {
-                if dx * way.0 + dy * way.1 <= 0.0 {
-                    forward &= !(1 << bit);
-                }
-            }
+            let length = (dx * dx + dy * dy).sqrt();
+            heading = if length > 0.0 && length.is_finite() {
+                heading.with((dx / length, dy / length))
+            } else {
+                Heading::Turns
+            };
         }
-        PlaneShape { low, high, forward }
+        PlaneShape { low, high, heading }
     }
 
     fn may_meet(&self, o: &PlaneShape, near: f64) -> bool {
@@ -563,6 +649,135 @@ mod tests {
         };
         assert!(!chain_meets_itself(&sides([0, 1, 2, 3, 0]), true));
         assert!(chain_meets_itself(&sides([0, 2, 1, 3, 0]), true));
+    }
+
+    /// How far apart (mm) the tests join two ends into one corner.
+    const JOIN: f64 = 1e-4;
+
+    /// The looped cubic of the test above and a figure eight of two cubics cross themselves. A
+    /// drop, one cubic that ends at its own start with a corner of 53° there, only closes, and so
+    /// does an ellipse.
+    #[test]
+    fn a_curve_that_ends_at_its_own_start_does_not_meet_itself_there() {
+        let cubic = |p: [(f64, f64); 4]| {
+            let [p0, p1, p2, p3] = p.map(|(x, y)| Vec2::new(x, y));
+            Seg2::Cubic { p0, p1, p2, p3 }
+        };
+        let looped = [cubic([
+            (-90.0, 45.0),
+            (150.0, -15.0),
+            (-150.0, -15.0),
+            (90.0, 45.0),
+        ])];
+        assert!(curve_meets_itself(&looped, JOIN));
+        let eight = [
+            cubic([(-10.0, 0.0), (-10.0, 20.0), (10.0, -20.0), (10.0, 0.0)]),
+            cubic([(10.0, 0.0), (10.0, 20.0), (-10.0, -20.0), (-10.0, 0.0)]),
+        ];
+        assert!(curve_meets_itself(&eight, JOIN));
+        let drop = [cubic([(0.0, 0.0), (20.0, 40.0), (-20.0, 40.0), (0.0, 0.0)])];
+        assert!(!curve_meets_itself(&drop, JOIN));
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quarter = |a: Vec2, b: Vec2| Seg2::Conic {
+            a,
+            apex: a + b,
+            b,
+            w,
+        };
+        let (x, y) = (Vec2::new(7.0, 0.0), Vec2::new(0.0, 3.0));
+        let ellipse = [
+            quarter(x, y),
+            quarter(y, -x),
+            quarter(-x, -y),
+            quarter(-y, x),
+        ];
+        assert!(!curve_meets_itself(&ellipse, JOIN));
+    }
+
+    /// Closed outlines of straight pieces, asked from each of their corners in turn. The first two
+    /// cross themselves next to a corner, 0.75 mm and 0.5 mm from it on a side of 100 mm and
+    /// 1000 mm. The others only close: a wedge of 2.6° at (0, 0), and an outline with one of 1°.
+    #[test]
+    fn a_closed_curve_answers_the_same_from_whichever_corner_it_starts() {
+        let near_a_corner = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 10.0),
+            (0.75, 10.0),
+            (0.75, -1.0),
+            (-1.0, -1.0),
+            (-1.0, 0.5),
+        ];
+        let nearer = [
+            (0.0, 0.0),
+            (1000.0, 0.0),
+            (1000.0, 1000.0),
+            (0.5, 1000.0),
+            (0.5, -100.0),
+            (-100.0, -100.0),
+            (-100.0, 0.0),
+        ];
+        let wedge = [(0.0, 0.0), (100.0, 35.0), (100.0, 30.0)];
+        let spike = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 50.0),
+            (300.0, 51.75),
+            (100.0, 53.5),
+            (0.0, 60.0),
+        ];
+        let outlines: [(&[(f64, f64)], bool); 4] = [
+            (&near_a_corner, true),
+            (&nearer, true),
+            (&wedge, false),
+            (&spike, false),
+        ];
+        for (corners, crosses) in outlines {
+            for start in 0..corners.len() {
+                let ring: Vec<Vec2> = corners
+                    .iter()
+                    .cycle()
+                    .skip(start)
+                    .take(corners.len() + 1)
+                    .map(|&(x, y)| Vec2::new(x, y))
+                    .collect();
+                let sides: Vec<Seg2> = ring
+                    .iter()
+                    .zip(ring.iter().skip(1))
+                    .map(|(&a, &b)| Seg2::Line { a, b })
+                    .collect();
+                let met = curve_meets_itself(&sides, JOIN);
+                assert_eq!(met, crosses, "{corners:?} from {start}");
+            }
+        }
+    }
+
+    /// An open curve whose last side ends 0.05 mm across its first, 0.11 mm from its start, and the
+    /// wedge of the test above, which closes: at the origin, and with the origin 1 km and 10 km off.
+    #[test]
+    fn a_curve_crosses_itself_or_not_wherever_it_lies() {
+        let open = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 10.0),
+            (-10.0, 10.0),
+            (-10.0, -10.0),
+            (0.1, 0.05),
+        ];
+        let wedge = [(0.0, 0.0), (100.0, 35.0), (100.0, 30.0), (0.0, 0.0)];
+        let curves: [(&[(f64, f64)], bool); 2] = [(&open, true), (&wedge, false)];
+        for (corners, crosses) in curves {
+            for off in [0.0, 1e6, -1e7] {
+                let at = |&(x, y): &(f64, f64)| Vec2::new(x + off, y - off);
+                let sides: Vec<Seg2> = corners
+                    .iter()
+                    .zip(corners.iter().skip(1))
+                    .map(|(a, b)| Seg2::Line { a: at(a), b: at(b) })
+                    .collect();
+                let met = curve_meets_itself(&sides, JOIN);
+                assert_eq!(met, crosses, "{corners:?} {off} mm off");
+            }
+        }
     }
 
     fn spans() -> Vec<SpaceBezier> {

@@ -196,11 +196,9 @@ crates/doc/src/forms/preview_compaction.rs:tensor components=3
 crates/doc/src/forms/profile/partition.rs:build components=3
 crates/doc/src/frame.rs:anchor_point components=2
 crates/doc/src/frame.rs:group_axes cross=1,dot=1,normalized=3
-crates/doc/src/frame.rs:loop_moments components=14
 crates/doc/src/frame.rs:member_axes components=2,cross=1,dot=3
 crates/doc/src/frame.rs:placed components=2
 crates/doc/src/frame.rs:rounded_polygon cross=1,dot=2,normalized=2
-crates/doc/src/frame.rs:section components=2
 crates/doc/src/frame_corners.rs:away normalized=1
 crates/doc/src/frame_corners.rs:corner_cuts dot=1,normalized=2
 crates/doc/src/frame_corners.rs:extension dot=2

@@ -73,7 +73,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<ProfileListParams>(), &["family"]);
-    assert_keys(input_schema_for::<ProfilePropertiesParams>(), &["density", "profile"]);
+    assert_keys(input_schema_for::<ProfilePropertiesParams>(), &["density", "exact_regions", "profile", "profile_sketch", "profiles"]);
     assert_keys(input_schema_for::<ProfileInsertParams>(), &["anchor", "angle", "at", "fixed", "profile", "sketch"]);
     assert_keys(input_schema_for::<RemoveMemberParams>(), &["members"]);
 }
@@ -198,6 +198,14 @@ fn strict_keeps_todays_errors() {
         ("frame.profile.properties", json!({"profile": bar, "density": "steel"})),
         ("frame.profile.properties", json!({"profile": bar, "density": 1e7})),
         ("frame.profile.properties", json!({"profile": bar, "density": true})),
+        ("frame.profile.properties", json!({"profile": bar, "profile_sketch": sketch})),
+        ("frame.profile.properties", json!({"profile_sketch": null})),
+        ("frame.profile.properties", json!({"profile_sketch": true})),
+        ("frame.profile.properties", json!({"profile_sketch": "Nowhere"})),
+        ("frame.profile.properties", json!({"profile_sketch": sketch, "profiles": "none"})),
+        ("frame.profile.properties", json!({"profile_sketch": sketch, "profiles": []})),
+        ("frame.profile.properties", json!({"profile_sketch": sketch, "profiles": [99]})),
+        ("frame.profile.properties", json!({"profile_sketch": sketch, "density": -1})),
         // frame.profile.insert
         ("frame.profile.insert", json!({})),
         ("frame.profile.insert", json!({"profile": {"kind": "bar", "width": 5}})),
@@ -344,6 +352,12 @@ fn the_types_read_each_key_as_the_handlers_do() {
         (json!({"profile": bar, "density": 1e6 + 1.0}), false),
         (json!({"profile": bar, "density": 0}), false),
         (json!({"profile": bar, "density": "7850"}), false),
+        (json!({"profile_sketch": "Section"}), true),
+        (json!({"profile_sketch": "Section", "profiles": [{"point": [0, 0]}], "exact_regions": true, "density": 7850}), true),
+        (json!({"profile_sketch": "Section", "profiles": "none"}), false),
+        (json!({"profile_sketch": null}), false),
+        // The picks are the sketch's: never read with a built-in profile.
+        (json!({"profile": bar, "profiles": "none", "exact_regions": "yes"}), true),
     ] {
         let outcome = s.execute("frame.profile.properties", &p);
         assert_eq!(outcome.is_ok(), takes, "{p}: {outcome:?}");
@@ -673,6 +687,16 @@ fn profile_library_replies_match_the_output_schema() {
         run("frame.profile.properties", json!({"profile": {"kind": "rect_tube", "width": "40 mm", "height": 40, "wall": "wall"}, "density": null}));
     matches(output_schema_for::<ProfilePropertiesResult>(), "frame.profile.properties", &by_parameter);
     assert_eq!(by_parameter["area"], run("frame.profile.properties", json!({"profile": tube()}))["area"]);
+
+    // A sketch's section: a triangle, and a star drawn in one stroke, which adds the warning.
+    for points in [json!([[0, 0], [30, 0], [0, 20], [0, 0]]), json!([[0, 50], [29, -40], [-47, 15], [47, 15], [-29, -40], [0, 50]])] {
+        let made = run("sketch.create", json!({"plane": "XZ"}));
+        run("sketch.line", json!({ "points": points }));
+        run("sketch.finish", json!({}));
+        let drawn = run("frame.profile.properties", json!({"profile_sketch": made["sketch"], "density": 7850}));
+        matches(output_schema_for::<ProfilePropertiesResult>(), "frame.profile.properties", &drawn);
+        assert_eq!(drawn["profile_sketch"], made["sketch"], "{drawn}");
+    }
 
     // A misspelt key still runs in Warn and says so, with a reply that matches.
     for (id, p) in [("frame.profile.list", json!({"kinds": true})), ("frame.profile.properties", json!({"profile": tube(), "densty": 7850}))] {

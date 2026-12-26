@@ -1,4 +1,5 @@
 //! Exact profile references through analytic offset topology transitions.
+use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -534,6 +535,89 @@ pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]
 /// the feature takes; empty for any other selection. Public so that a command's reply can say it
 /// too, from the same words.
 pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &crate::Feature) -> Vec<String> {
+    let verb = match &feature.kind {
+        crate::FeatureKind::Extrude { .. } => "extrudes",
+        crate::FeatureKind::Revolve { .. } => "revolves",
+        _ => "takes",
+    };
+    crossing_notes(ss, selection, &format!("`{}` {verb}", feature.name))
+}
+
+/// [`crossing_loop_notes`] for a section worked out before there is a feature: what to check about
+/// the section that `selection` makes of the profiles `made_of` (by index). Two notes more are
+/// about splines: one that crosses itself, and one the outline only follows closely.
+pub fn crossing_section_notes(ss: &SolvedSketch, selection: &ProfileSel, made_of: &[usize]) -> Vec<String> {
+    let mut notes = crossing_notes(ss, selection, "the section takes");
+    notes.extend(
+        own_crossings(ss, made_of).iter().map(|id| format!("`{id}` crosses or touches itself, so the section may not be all that it closes")),
+    );
+    notes.extend(
+        sampled_splines(ss, made_of)
+            .iter()
+            .map(|id| format!("the outline follows `{id}` in short straight pieces, so the figures are close to the curve's, not exact")),
+    );
+    notes
+}
+
+/// The curves of `ss` by id.
+fn curves_by_id(ss: &SolvedSketch) -> std::collections::HashMap<&str, usize> {
+    ss.sketch.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect()
+}
+
+/// Whether curve `ci` of `ss` is a spline.
+fn is_spline(ss: &SolvedSketch, ci: usize) -> bool {
+    ss.sketch.curves.get(ci).is_some_and(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }))
+}
+
+/// The ids of the curves `curves` (by index) of `ss`.
+fn curve_ids(ss: &SolvedSketch, curves: BTreeSet<usize>) -> Vec<String> {
+    curves.into_iter().filter_map(|ci| ss.sketch.curves.get(ci)).map(|c| c.id.clone()).collect()
+}
+
+/// The splines round the profiles `made_of` (by index) of `ss` that cross or touch themselves
+/// ([`cad_geom::bezier::curve_meets_itself`]), one whose ends the profile search joins being closed.
+/// [`solidcraft_sketch::crossing_loops`] asks lines and arcs only.
+pub(crate) fn own_crossings(ss: &SolvedSketch, made_of: &[usize]) -> Vec<String> {
+    let by_id = curves_by_id(ss);
+    let profiles = made_of.iter().filter_map(|i| ss.profiles.get(*i));
+    let mut curves: BTreeSet<usize> = profiles.flat_map(|p| p.curve_ids()).filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+    let meets_itself = |segs: Vec<Seg2>| cad_geom::bezier::curve_meets_itself(&segs, solidcraft_sketch::ENDPOINT_JOIN_TOL);
+    curves.retain(|&ci| is_spline(ss, ci) && ss.sketch.exact_segs(ci).is_some_and(meets_itself));
+    curve_ids(ss, curves)
+}
+
+/// The splines round those of the profiles `made_of` (by index) of `ss` whose outline has straight
+/// pieces that none of its curves has. The profile search looks for crossings on short chords of a
+/// spline and puts the curve itself back afterwards; the chords stay where one span of a spline
+/// crosses itself, and for a spline with no exact pieces ([`solidcraft_sketch::Sketch::exact_segs`]).
+fn sampled_splines(ss: &SolvedSketch, made_of: &[usize]) -> Vec<String> {
+    let by_id = curves_by_id(ss);
+    let ends = |s: &Seg2| if let Seg2::Line { a, b } = *s { Some((a, b)) } else { None };
+    let pieces = |ci: usize| ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.line_or_arc_seg(ci).into_iter().collect());
+    let mut sampled = BTreeSet::new();
+    for profile in made_of.iter().filter_map(|i| ss.profiles.get(*i)) {
+        let curves: BTreeSet<usize> = profile.curve_ids().iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+        if !curves.iter().any(|&ci| is_spline(ss, ci)) {
+            continue;
+        }
+        let straight: Vec<(Vec2, Vec2)> = curves.iter().flat_map(|&ci| pieces(ci)).filter_map(|s| ends(&s)).collect();
+        let drawn =
+            |p: Vec2| straight.iter().any(|&(a, b)| cad_geom::polyline::point_segment_distance(p, a, b) <= solidcraft_sketch::ENDPOINT_JOIN_TOL);
+        if profile.region.loops().flat_map(|l| &l.segs).any(|s| ends(s).is_some() && !drawn(s.point_at(0.5))) {
+            sampled.extend(curves.into_iter().filter(|&ci| is_spline(ss, ci)));
+        }
+    }
+    curve_ids(ss, sampled)
+}
+
+/// That the outline `crossing` of `ss` crosses itself, and which of its curves do.
+pub(crate) fn crossing_outline(ss: &SolvedSketch, crossing: &solidcraft_sketch::CrossingLoop) -> String {
+    let pairs: Vec<String> = crossing.crossings.iter().map(|(a, b)| format!("`{a}` and `{b}`")).collect();
+    format!("the outline of `{}` crosses itself ({} cross)", ss.name, pairs.join(", "))
+}
+
+/// The notes of [`crossing_loop_notes`], with `takes` saying who takes each region.
+fn crossing_notes(ss: &SolvedSketch, selection: &ProfileSel, takes: &str) -> Vec<String> {
     // The default pick takes every profile too while the sketch has no loop inside another.
     let every = match selection {
         ProfileSel::All => true,
@@ -551,28 +635,11 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
     if taken.len() < 2 {
         return Vec::new();
     }
-    let loops = solidcraft_sketch::crossing_loops(&ss.sketch);
-    if loops.is_empty() {
-        return Vec::new();
-    }
-    let verb = match &feature.kind {
-        crate::FeatureKind::Extrude { .. } => "extrudes",
-        crate::FeatureKind::Revolve { .. } => "revolves",
-        _ => "takes",
-    };
-    loops
+    solidcraft_sketch::crossing_loops(&ss.sketch)
         .iter()
         .filter_map(|l| {
             let regions = taken.iter().filter(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|c| l.curves.contains(c))).count();
-            (regions > 1).then(|| {
-                let pairs: Vec<String> = l.crossings.iter().map(|(a, b)| format!("`{a}` and `{b}`")).collect();
-                format!(
-                    "the outline of `{}` crosses itself ({} cross), so it bounds {regions} regions and `{}` {verb} each of them",
-                    ss.name,
-                    pairs.join(", "),
-                    feature.name
-                )
-            })
+            (regions > 1).then(|| format!("{}, so it bounds {regions} regions and {takes} each of them", crossing_outline(ss, l)))
         })
         .collect()
 }

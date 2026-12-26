@@ -2653,6 +2653,16 @@ pub(crate) fn sketch_profiles(s: &Session, p: &Value, sketch: u64, cmd: &str) ->
     })
 }
 
+/// [`sketch_profiles`] as a feature with these parameters keeps them ([`stable_profiles`]), for a
+/// command that reads the picks and makes no feature.
+pub(super) fn kept_profiles(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ProfileSel> {
+    let mut picked = sketch_profiles(s, p, sketch, cmd)?;
+    if let Some(ss) = s.model.state().sketch(sketch) {
+        stable_one(s, sketch, ss, &mut picked, exact_regions(p))?;
+    }
+    Ok(picked)
+}
+
 /// A solid feature's `profiles`: as given, or, when omitted, what an extrude takes (#14395).
 fn profiles_or_default(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ProfileSel> {
     if p.get("profiles").is_none() { Ok(default_extrude_profiles(s, sketch)) } else { sketch_profiles(s, p, sketch, cmd) }

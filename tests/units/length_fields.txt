@@ -586,6 +586,7 @@ frame.plate .width LengthExpr
 frame.plate .x_offset LengthExpr
 frame.plate .y_offset LengthExpr
 frame.profile.insert .at Point2
+frame.profile.properties .profiles<Profiles>[].point Point2
 frame.rotate_member .face<FacePick>.face Point3
 frame.rotate_member .move_across LengthExpr
 frame.rotate_member .move_up LengthExpr
