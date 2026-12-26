@@ -288,12 +288,15 @@ mod tests {
         );
         assert!(named.in_sketches.is_empty() && named.in_features.is_empty());
     }
+
     /// A closed spline `s1` of sketch 1, projected into sketch 2, which feature 3 extrudes by its
     /// profiles. `points` more fit points in sketch 1 than sketch 2 has stored.
     fn projected(points: usize) -> Document {
+        // A closed spline's first point stands again at its end.
         let fit = |n: usize| solidcraft_sketch::LinkGeom::Spline {
             pts: [(20.0, 0.0), (0.0, 10.0), (-20.0, 0.0), (0.0, -10.0), (14.0, -7.0)][..n]
                 .iter()
+                .chain([&(20.0, 0.0)])
                 .map(|(x, y)| cad_values::Vec2::new(*x, *y))
                 .collect(),
             control: false,
