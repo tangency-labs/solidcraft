@@ -1805,6 +1805,10 @@ pub struct OpenParams {
     /// 5000000.
     #[serde(default)]
     pub max_points: Option<MaxPoints>,
+    /// For a point cloud file only (ignored for other files): the least distance between two
+    /// points kept, in mm, as `pointcloud.insert` takes it. Default: none.
+    #[serde(default)]
+    pub spacing: Option<super::point_cloud::CloudSpacing>,
     /// For a KiCad board only (ignored for other files): its thickness in mm. Default: the board's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_thickness_schema")]

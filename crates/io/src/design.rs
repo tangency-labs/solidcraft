@@ -3642,6 +3642,7 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
+            spacing: None,
         };
         let encoded = encode_cloud(&cloud);
         let limit = max_design();
@@ -4922,6 +4923,7 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
+            spacing: None,
         });
         let mut evaluated = solidcraft_doc::Model::new();
         evaluated.evaluate(&doc);
@@ -6812,6 +6814,7 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
+            spacing: None,
         }
     }
 

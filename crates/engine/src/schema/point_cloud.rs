@@ -7,7 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_doc::point_cloud::{Filter, MAX_COORD, MAX_FILTERS, MAX_NAMES, POINT_SIZE};
+use solidcraft_doc::point_cloud::{Filter, MAX_COORD, MAX_FILTERS, MAX_NAMES, POINT_SIZE, SPACING_ASKED};
 
 use super::check::whole;
 use super::component::{MatrixParam, MatrixTolerance, refusal};
@@ -51,6 +51,12 @@ pub struct PointCloudInsertParams {
     /// The most points kept; a file with more is thinned evenly. Default: 5000000.
     #[serde(default)]
     pub max_points: Option<MaxPoints>,
+    /// The least distance between two points kept, in mm: going through the file in its order, a
+    /// point nearer than this to a kept one is left out. The same file and spacing always keep the
+    /// same points. More than `max_points` left is refused. Default: none, so a file is thinned
+    /// only past `max_points`.
+    #[serde(default)]
+    pub spacing: Option<CloudSpacing>,
     /// `true` moves the cloud so the middle of its base sits at the origin. Default: false.
     #[serde(default)]
     pub center: Option<bool>,
@@ -167,6 +173,33 @@ pub struct PointCloudEditResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The least distance between two points kept from a file, in mm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudSpacing(pub f64);
+
+impl<'de> Deserialize<'de> for CloudSpacing {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)?.as_f64() {
+            Some(spacing) if SPACING_ASKED.contains(&spacing) => Ok(CloudSpacing(spacing)),
+            _ => Err(D::Error::custom(format!("must be a distance in mm from {} to {}", SPACING_ASKED.start(), SPACING_ASKED.end()))),
+        }
+    }
+}
+
+impl JsonSchema for CloudSpacing {
+    fn schema_name() -> Cow<'static, str> {
+        "CloudSpacing".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The least distance between two points kept, in mm.",
+            "type": "number",
+            "minimum": SPACING_ASKED.start(),
+            "maximum": SPACING_ASKED.end()
+        })
+    }
 }
 
 /// The size of a point on screen, in pixels: a number within the range the design draws at.
@@ -443,6 +476,9 @@ pub struct PointCloudInfo {
     pub triangles: usize,
     /// How many points the file had (more than `points` when the cloud was thinned coming in).
     pub source_points: u64,
+    /// The least distance between two points it was thinned to, in mm; left out when it was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<f64>,
     /// The file's length unit: `mm`, `cm`, `m`, `in` or `ft`.
     pub units: String,
     /// The file's up axis the points were turned from: `z` or `y`.

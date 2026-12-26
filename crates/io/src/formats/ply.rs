@@ -30,7 +30,7 @@ impl FormatReader for Reader {
         }
         // An empty file is no PLY: it is refused for having no points.
         let table: Option<crate::point_cloud::CloudTable> = if file.bytes.is_empty() { None } else { Some(crate::ply_complex::read_ply_cloud) };
-        let cloud = crate::point_cloud::read_with(file.bytes, options.mm_per_unit, options.max_points, table)?;
+        let cloud = crate::point_cloud::read_with(file.bytes, options, table)?;
         Ok(Imported::PointCloud(Box::new(cloud)))
     }
 

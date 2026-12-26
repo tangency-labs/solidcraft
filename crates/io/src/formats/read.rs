@@ -49,11 +49,20 @@ pub struct ReadOptions {
     pub mm_per_unit: f64,
     /// Points kept from a scan.
     pub max_points: usize,
+    /// Keep a scan's points at least this far apart (mm), instead of every n-th past `max_points`.
+    pub spacing: Option<f64>,
 }
 
 impl Default for ReadOptions {
     fn default() -> Self {
-        Self { names: StepNames::default(), reader: StepReader::default(), body_index: None, mm_per_unit: 1.0, max_points: crate::DEFAULT_MAX_POINTS }
+        Self {
+            names: StepNames::default(),
+            reader: StepReader::default(),
+            body_index: None,
+            mm_per_unit: 1.0,
+            max_points: crate::DEFAULT_MAX_POINTS,
+            spacing: None,
+        }
     }
 }
 

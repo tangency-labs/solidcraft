@@ -3,12 +3,13 @@
 //! with theirs. Positions are `x`, `y`, `z` and colours `red`, `green`, `blue`; every other
 //! scalar property becomes a column named as in the file, whole-numbered when its type is an
 //! integer. A comment `property: 0 name, 1 name` names the values of a whole-numbered property.
-//! A file whose vertices fit keeps them all, with its edges and faces. One with more keeps every
-//! `stride`th vertex and leaves its edges and faces out, since thinning would cut them.
+//! A file whose vertices all stay keeps its edges and faces. One that is thinned leaves them
+//! out, since thinning would cut them.
 
 use solidcraft_doc::point_cloud::{Column, Complex, Floats, Indices, MAX_CELLS, MAX_COLUMNS, Names, On};
 
 use crate::ply::{Element, Kind, Rows, Scalar, header};
+use crate::point_cloud::{Pick, Thin};
 use crate::{IoError, Result};
 
 fn invalid(m: impl std::fmt::Display) -> IoError {
@@ -56,13 +57,17 @@ fn index(v: f64, n: usize) -> Option<u32> {
     (v >= 0.0 && v < n as f64 && v.fract() == 0.0).then(|| u32::try_from(v as u64).ok()).flatten()
 }
 
-/// Read a PLY file: every vertex with the edges and faces when they fit in `max_points`, else
-/// every `stride`th vertex alone.
-pub(crate) fn read_ply_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud> {
+/// Read a PLY file: every vertex with the edges and faces when they fit, else the vertices alone,
+/// thinned as `thin` says.
+pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyCloud> {
+    let thin = thin.into();
     let h = header(bytes)?;
     let vertex = h.elements.iter().find(|e| e.name == "vertex").ok_or_else(|| invalid("no `vertex` element"))?;
-    let stride = vertex.count.div_ceil(max_points.max(1) as u64).max(1);
-    let whole = stride == 1;
+    let mut picker = thin.picker(vertex.count)?;
+    // False once a vertex is thinned out. A spacing finds that out only as it reads them.
+    let mut whole = thin.stride(vertex.count) == 1;
+    let is_cell = |e: &Element| e.name == "edge" || e.name == "face";
+    let has_cells = h.elements.iter().any(|e| is_cell(e) && e.count > 0);
     let body = bytes.len().saturating_sub(h.body) as u64;
     let mut rows = Rows::new(&h, bytes);
     let mut out = PlyCloud {
@@ -81,9 +86,6 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
     for e in &h.elements {
         if e.count > body {
             return Err(invalid(format!("the file is too short for its {} {}", e.count, e.name)));
-        }
-        if !whole && (e.name == "edge" || e.name == "face") {
-            out.cells_left_out = out.cells_left_out.saturating_add(e.count);
         }
         let (on, taken, xyz, rgb, ends, face) = match e.name.as_str() {
             "vertex" => {
@@ -124,7 +126,7 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
         if rgb.is_some() {
             out.colors = Some(Vec::new());
         }
-        for r in 0..e.count {
+        for _ in 0..e.count {
             list.clear();
             for (i, p) in e.properties.iter().enumerate() {
                 match p.kind {
@@ -148,8 +150,18 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
             let v = |i: usize| row.get(i).copied().unwrap_or(0.0);
             // How many elements this row stands for: a vertex kept, a segment, a fan's triangles.
             let copies = if let Some([x, y, z]) = xyz {
-                if !r.is_multiple_of(stride) {
-                    continue;
+                match picker.take([v(x), v(y), v(z)])? {
+                    Pick::Keep => {}
+                    Pick::Drop => {
+                        whole = false;
+                        continue;
+                    }
+                    // Its place among the vertices is kept for the edges and faces to name.
+                    Pick::Unread if has_cells => {}
+                    Pick::Unread => {
+                        out.skipped += 1;
+                        continue;
+                    }
                 }
                 out.positions.push([v(x), v(y), v(z)]);
                 if let (Some(c), Some(ks)) = (out.colors.as_mut(), rgb) {
@@ -191,6 +203,14 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
                 return Err(invalid(format!("more than {MAX_CELLS} edges or triangles")));
             }
         }
+    }
+    if !whole {
+        // Also those read before the vertices.
+        out.cells_left_out = h.elements.iter().filter(|e| is_cell(e)).fold(0, |n, e| n.saturating_add(e.count));
+        out.bad_faces = 0;
+        segments.clear();
+        triangles.clear();
+        columns.retain(|(on, ..)| *on == On::Point);
     }
     let columns: Vec<Column> = columns.into_iter().map(|(_, values, c)| Column { values: Floats(values.into()), ..c }).collect();
     // Names only for whole-numbered properties the file has, the first comment for each.

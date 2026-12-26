@@ -21,6 +21,7 @@ use cad_geom::det::DetMath;
 use solidcraft_doc::point_cloud::{Column, Complex, Floats, MAX_POINTS, On};
 
 use crate::ply_complex::PlyCloud;
+use crate::point_cloud::{Pick, Thin};
 use crate::{IoError, Result};
 
 const SIGNATURE: &[u8] = b"ASTM-E57";
@@ -601,8 +602,9 @@ impl<'s, 'a> Points<'s, 'a> {
     }
 }
 
-/// Read an E57 file: every point when they fit in `max_points`, else every `stride`th point.
-pub(crate) fn read_e57_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud> {
+/// Read an E57 file: every point when they fit, else thinned as `thin` says.
+pub(crate) fn read_e57_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyCloud> {
+    let thin = thin.into();
     let h = header(bytes)?;
     let l = logical(bytes, h.page)?;
     let xml_length = usize::try_from(h.xml_length).ok().filter(|n| *n <= MAX_XML).ok_or_else(|| invalid("the XML part is too long"))?;
@@ -622,12 +624,11 @@ pub(crate) fn read_e57_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
     }
     let roles = scans.iter().map(|s| Roles::of(&s.fields)).collect::<Result<Vec<_>>>()?;
     let total: u64 = scans.iter().map(|s| s.records).sum();
-    let max = max_points.max(1) as u64;
     let position_fields = |r: &Roles| r.position.iter().copied().chain(r.invalid).collect::<Vec<_>>();
     // Points without a position are left out before thinning, so they never take the place of
     // points that have one.
     let mut eligible = total;
-    if total > max {
+    if thin.counts(total) {
         eligible = 0;
         for (s, r) in scans.iter().zip(&roles) {
             let mut points = Points::new(s, r, &position_fields(r));
@@ -636,7 +637,6 @@ pub(crate) fn read_e57_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
             }
         }
     }
-    let stride = eligible.div_ceil(max).max(1);
     let colored = roles.iter().any(|r| r.color.is_some());
     let intensity = roles.iter().any(|r| r.intensity.is_some());
     let mut out = PlyCloud {
@@ -649,7 +649,7 @@ pub(crate) fn read_e57_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
         skipped: 0,
     };
     let mut intensities: Vec<f32> = Vec::new();
-    let mut seen = 0u64;
+    let mut picker = thin.picker(eligible)?;
     for (s, r) in scans.iter().zip(&roles) {
         let mut used = position_fields(r);
         used.extend(r.color.into_iter().flatten().chain(r.color_invalid).chain(r.intensity).chain(r.intensity_invalid));
@@ -663,9 +663,13 @@ pub(crate) fn read_e57_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
                 out.skipped += 1;
                 continue;
             };
-            seen += 1;
-            if !(seen - 1).is_multiple_of(stride) {
-                continue;
+            match picker.take(p)? {
+                Pick::Keep => {}
+                Pick::Drop => continue,
+                Pick::Unread => {
+                    out.skipped += 1;
+                    continue;
+                }
             }
             out.positions.push(p);
             if let Some(colors) = out.colors.as_mut() {
@@ -990,6 +994,11 @@ mod tests {
         let r = read_e57_cloud(&file, 2).unwrap();
         assert!(near(&r.positions, &[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]), "{:?}", r.positions);
         assert_eq!(intensity(&r), vec![0.0, 5.0]);
+        // At least 1.5 apart, the one at 5 goes, and each point keeps its own intensity.
+        let spaced = crate::formats::ReadOptions { spacing: Some(1.5), ..Default::default() };
+        let r = read_e57_cloud(&file, &spaced).unwrap();
+        assert!(near(&r.positions, &[[0.0; 3], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0], [6.0, 0.0, 0.0]]), "{:?}", r.positions);
+        assert_eq!((intensity(&r), r.skipped), (vec![0.0, 2.0, 4.0, 6.0], 2));
         assert!(r.complex.column("intensity", On::Point).unwrap().integer);
     }
 

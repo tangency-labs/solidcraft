@@ -13,6 +13,7 @@
 use solidcraft_doc::point_cloud::{Column, Complex, Floats, MAX_COLUMNS, On};
 
 use crate::ply_complex::PlyCloud;
+use crate::point_cloud::{Pick, Thin};
 use crate::{IoError, Result};
 
 /// Largest header read (bytes).
@@ -337,12 +338,13 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Read a PCD file: every point when they fit in `max_points`, else every `stride`th point.
-pub(crate) fn read_pcd_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud> {
-    read_pcd_cloud_limited(bytes, max_points, crate::limits::Kind::PointCloud.limit())
+/// Read a PCD file: every point when they fit, else thinned as `thin` says.
+pub(crate) fn read_pcd_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyCloud> {
+    read_pcd_cloud_limited(bytes, thin, crate::limits::Kind::PointCloud.limit())
 }
 
-fn read_pcd_cloud_limited(bytes: &[u8], max_points: usize, limit: u64) -> Result<PlyCloud> {
+fn read_pcd_cloud_limited(bytes: &[u8], thin: impl Into<Thin>, limit: u64) -> Result<PlyCloud> {
+    let thin = thin.into();
     let h = header(bytes)?;
     // The first `x`, `y` and `z` are the position and the first packed `rgb` or `rgba` the
     // colour; every other field with one value a point is a column.
@@ -393,7 +395,6 @@ fn read_pcd_cloud_limited(bytes: &[u8], max_points: usize, limit: u64) -> Result
             Source::Columns { b: lzf(data, expanded)?, points: h.points as usize }
         }
     };
-    let max = max_points.max(1) as u64;
     let tokens = || body.split(u8::is_ascii_whitespace).filter(|t| !t.is_empty());
     let position = |s: &Source, r: usize| -> Result<Option<[f64; 3]>> {
         let p = [s.value(x, r)?, s.value(y, r)?, s.value(z, r)?];
@@ -406,8 +407,9 @@ fn read_pcd_cloud_limited(bytes: &[u8], max_points: usize, limit: u64) -> Result
         + usize::from(rgb.is_some()) * std::mem::size_of::<[u8; 3]>()
         + others.len() * std::mem::size_of::<f32>()) as u64;
     let max_retained = limit / point_bytes;
+    let by_spacing = thin.spacing.is_some();
     let mut eligible = h.points;
-    if h.points > max || h.points > max_retained {
+    if thin.counts(h.points) || (!by_spacing && h.points > max_retained) {
         let mut t = tokens();
         eligible = 0;
         // The checks above leave no more points than a slice can hold.
@@ -416,13 +418,16 @@ fn read_pcd_cloud_limited(bytes: &[u8], max_points: usize, limit: u64) -> Result
             eligible += u64::from(position(&source, r)?.is_some());
         }
     }
-    let stride = eligible.div_ceil(max).max(1);
-    let retained = eligible.div_ceil(stride);
-    if retained > max_retained {
-        return Err(invalid(format!(
+    let too_large = || {
+        invalid(format!(
             "the decoded point arrays exceed the {} limit for point cloud files; keep fewer points or raise the file limit",
             crate::limits::describe(limit)
-        )));
+        ))
+    };
+    // How many a spacing keeps is known only once they are read: they are counted as they come.
+    let retained = if by_spacing { 0 } else { eligible.div_ceil(thin.stride(eligible)) };
+    if retained > max_retained {
+        return Err(too_large());
     }
     let retained = usize::try_from(retained).map_err(|_| invalid("too many decoded points"))?;
     let mut out = PlyCloud {
@@ -444,16 +449,23 @@ fn read_pcd_cloud_limited(bytes: &[u8], max_points: usize, limit: u64) -> Result
     for values in &mut columns {
         values.try_reserve_exact(retained).map_err(allocation_failed)?;
     }
-    let (mut t, mut seen) = (tokens(), 0u64);
+    let (mut t, mut picker) = (tokens(), thin.picker(eligible)?);
     for r in 0..h.points as usize {
         source.load(&mut t, h.values)?;
         let Some(p) = position(&source, r)? else {
             out.skipped += 1;
             continue;
         };
-        seen += 1;
-        if !(seen - 1).is_multiple_of(stride) {
-            continue;
+        match picker.take(p)? {
+            Pick::Keep => {}
+            Pick::Drop => continue,
+            Pick::Unread => {
+                out.skipped += 1;
+                continue;
+            }
+        }
+        if out.positions.len() as u64 >= max_retained {
+            return Err(too_large());
         }
         out.positions.push(p);
         if let (Some(colors), Some(f)) = (out.colors.as_mut(), rgb) {
