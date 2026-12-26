@@ -267,6 +267,7 @@ pub use preferences_small::*;
 pub use radial::RADIAL_RADIUS;
 pub use radial::radial_menu;
 pub use radial::radial_menu_preview;
+pub use radial::radial_menu_with_center;
 pub use reports::*;
 pub use review::ReviewAndApply;
 pub use search::CommandSearch;
