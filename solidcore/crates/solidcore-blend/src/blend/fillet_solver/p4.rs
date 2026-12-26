@@ -1757,18 +1757,77 @@ fn c2_sort_points(
             t += adjustment;
         }
 
-        // sort by dT values - don't insert points already present
-        if let Some(index) = c2_insert_index(&proj_params, t, d_scale) {
-            // sTsectPnts and sProjParams grow together from empty
-            if index > st.tsect_pnts.len() {
-                return Err(invalid("sorted intersection point index out of range"));
+        // sort by dT values - don't insert points already present.
+        // `c2_insert_index` uses `EFF_ZERO_SQRT * d_scale` in curve-parameter units,
+        // which on large or arc-length-parameterized edges can exceed `approx_tol_3d`
+        // in 3D and drop a distinct corner rail crossing (#40547). Confirm in 3D along
+        // `st.curve` before dropping, and at the ends keep the outermost point.
+        match c2_insert_or_collide(&proj_params, t, d_scale) {
+            C2Insert::At(index) => {
+                if index > st.tsect_pnts.len() {
+                    return Err(invalid("sorted intersection point index out of range"));
+                }
+                proj_params.insert(index, t);
+                st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
+                st.tsect_pnts.insert(index, r);
             }
-            proj_params.insert(index, t);
-            st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
-            st.tsect_pnts.insert(index, r);
+            C2Insert::Near(kk) => {
+                let Some(&p) = proj_params.get(kk) else {
+                    return Err(invalid("sorted intersection point index out of range"));
+                };
+                let speed = c2_curve_speed(cx.k, &st.edge_curve, &st.ivl, p)?;
+                let dist_3d = (t - p).abs() * speed;
+                let dedup_tol = 0.25 * approx_tol_3d;
+                if dist_3d >= dedup_tol {
+                    let index = proj_params.partition_point(|&q| q < t);
+                    if index > st.tsect_pnts.len() {
+                        return Err(invalid("sorted intersection point index out of range"));
+                    }
+                    proj_params.insert(index, t);
+                    st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
+                    st.tsect_pnts.insert(index, r);
+                } else if (kk == 0 && t < p) || (kk + 1 == proj_params.len() && t > p) {
+                    if let (Some(p_slot), Some(r_slot)) =
+                        (proj_params.get_mut(kk), st.tsect_pnts.get_mut(kk))
+                    {
+                        *p_slot = t;
+                        st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
+                        *r_slot = r;
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+enum C2Insert {
+    At(usize),
+    Near(usize),
+}
+
+fn c2_insert_or_collide(proj_params: &[f64], t: f64, d_scale: f64) -> C2Insert {
+    use crate::math::EFF_ZERO_SQRT;
+    let mut index_of_insert = proj_params.len();
+    for (kk, &p) in proj_params.iter().enumerate() {
+        if (t - p).abs() < EFF_ZERO_SQRT * d_scale {
+            return C2Insert::Near(kk);
+        } else if t < p {
+            index_of_insert = kk;
+            break;
+        }
+    }
+    C2Insert::At(index_of_insert)
+}
+
+fn c2_curve_speed(k: &Kernel, curve: &Curve, ivl: &Extent1d, param: f64) -> Result<f64> {
+    let clamped = param.clamp(ivl.min(), ivl.max());
+    let pv = curve.evaluate(k, clamped, 1, true, false)?;
+    let deriv = pv
+        .get(1)
+        .copied()
+        .ok_or_else(|| invalid("short curve evaluation"))?;
+    Ok(deriv.length())
 }
 
 /// `lWhichSurf` as a `UVPos` index.
@@ -1784,18 +1843,12 @@ fn c2_srf_index(which_surf: usize) -> Result<crate::intersect::surface_intersect
 /// The `kk` loop of :1830-1843: `None` when `t` is within `SM_EFF_ZERO_SQRT*dScale`
 /// of a parameter already present (the scan stops at the first entry that is either
 /// that close or greater than `t`), else the insert index.
+#[cfg(test)]
 fn c2_insert_index(proj_params: &[f64], t: f64, d_scale: f64) -> Option<usize> {
-    use crate::math::EFF_ZERO_SQRT;
-    let mut index_of_insert = proj_params.len();
-    for (kk, &p) in proj_params.iter().enumerate() {
-        if (t - p).abs() < EFF_ZERO_SQRT * d_scale {
-            return None;
-        } else if t < p {
-            index_of_insert = kk;
-            break;
-        }
+    match c2_insert_or_collide(proj_params, t, d_scale) {
+        C2Insert::At(index) => Some(index),
+        C2Insert::Near(_) => None,
     }
-    Some(index_of_insert)
 }
 
 /// `pOffsetSrf1->EvaluatePoint(uv, sPnt)`: a failed evaluation is returned, as the fork
@@ -2224,6 +2277,68 @@ mod tests_c2 {
             assert_eq!(cp, if marked { -BIG_DOUBLE } else { 0.5 }, "point {i}");
         }
         assert!(c2_sort_points(&mut fs, &mut cx, &mut st, 2, &pass).is_err());
+    }
+
+    /// Issue #40547: on a large edge (`500 mm` over `[0, 1]`, where `EFF_ZERO_SQRT * d_scale`
+    /// is `2e-6` in parameter space = `1e-3 mm` in 3D, well above `approx_tol_3d = 4e-5`),
+    /// two distinct corner rail crossings `3e-4 mm` apart (`Δt = 6e-7 < 2e-6`) must both be
+    /// kept, and a true duplicate within `0.25 * approx_tol_3d` at an end must keep the
+    /// outermost point rather than shrinking the trace interval.
+    #[test]
+    fn sort_keeps_distinct_corner_crossings_on_large_parameter_interval() {
+        let k = Kernel::default();
+        let mut fs = solver(&k, 4.0e-5);
+        let mut target = Brep::new();
+        let mut fillets = FilletBrep::new();
+        let mut cx = Cx {
+            k: &k,
+            target: &mut target,
+            fillets: &mut fillets,
+            solvers: GeometrySolvers::Indexed(&[]),
+            error_info: None,
+        };
+        let edge_curve = Curve::from(
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(500.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let mut st = CalcState::new(
+            edge_curve,
+            Extent1d::from_min_max(0.0, 1.0),
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(500.0, 0.0, 0.0)],
+            [Vec3::new(500.0, 0.0, 0.0), Vec3::new(500.0, 0.0, 0.0)],
+            [plane(), plane()],
+            FilletGeomId(0),
+            false,
+        );
+        // Inner crossing arrives first, outer crossing arrives second (Δt = 6e-7 → 3e-4 mm),
+        // followed by a true duplicate 1e-8 earlier (5e-6 mm < 0.25 * 4e-5) than the outer crossing.
+        let coords = [
+            (0.2 + 6.0e-7, 0.5),
+            (0.2, 0.5),
+            (0.2 - 1.0e-8, 0.5),
+            (1.0, 0.5),
+        ];
+        let refs: Vec<TsRef> = coords
+            .iter()
+            .map(|&(u, v)| {
+                let mut p = TsectPnt::new();
+                *p.uv_pos_mut(SrfIndex::First) = Point2::new(u, v);
+                *p.uv_pos_mut(SrfIndex::Second) = Point2::new(u, v);
+                p.curve_parameter = 0.5;
+                st.store.alloc(p)
+            })
+            .collect();
+        let pass = SurfPass {
+            uv_curve: uv_line(),
+            all: refs.clone(),
+        };
+        c2_sort_points(&mut fs, &mut cx, &mut st, 1, &pass).unwrap();
+        // Outer true duplicate (refs[2]) replaces refs[1]; inner crossing (refs[0]) is kept.
+        assert_eq!(st.tsect_pnts, vec![refs[2], refs[0], refs[3]]);
     }
 
     #[test]
