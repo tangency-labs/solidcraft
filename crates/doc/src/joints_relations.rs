@@ -181,6 +181,11 @@ mod tests {
         // Line on plane: the origin on the plane and z along it.
         let m = at(JointKind::LineOnPlane);
         assert!(m[3][2].abs() < 1e-12 && z_of(&m).z.abs() < 1e-12);
+        // Symmetric: B faces the opposite way across the plane and its origin sits `distance` off it.
+        let m = at(JointKind::Symmetric);
+        assert!((z_of(&m).z + 1.0).abs() < 1e-12, "B's z stays against A's (the two face opposite ways)");
+        assert!((m[3][2] - q[3]).abs() < 1e-12, "B's origin sits `distance` off the reference plane");
+        assert!((m[3][0] - q[0]).abs() < 1e-12 && (m[3][1] - q[1]).abs() < 1e-12, "B is free in the plane");
     }
 
     /// Whether `m`, a placement of B by the Angle relation `j`, is the nearest to `now`: the origin

@@ -44,7 +44,7 @@ pub(crate) use trace::stop_text;
 pub use trace::{TraceForm, picked_point};
 
 /// Joint types in the order the Type box lists them (command names).
-pub const TYPES: [&str; 13] = [
+pub const TYPES: [&str; 14] = [
     "rigid",
     "revolute",
     "slider",
@@ -58,8 +58,9 @@ pub const TYPES: [&str; 13] = [
     "point_on_plane",
     "point_on_line",
     "line_on_plane",
+    "symmetric",
 ];
-const TYPE_LABELS: [&str; 13] = [
+const TYPE_LABELS: [&str; 14] = [
     "Rigid",
     "Revolute",
     "Slider",
@@ -73,6 +74,7 @@ const TYPE_LABELS: [&str; 13] = [
     "Point on plane",
     "Point on line",
     "Line on plane",
+    "Symmetric",
 ];
 /// A joint type's label, as the Type box lists it ("Pin-slot", "Point on plane").
 pub(crate) fn kind_label(kind: JointKind) -> &'static str {
@@ -95,6 +97,7 @@ fn kind_body(name: &str) -> &'static str {
         "point_on_plane" => tr!("joint.kind.point_on_plane"),
         "point_on_line" => tr!("joint.kind.point_on_line"),
         "line_on_plane" => tr!("joint.kind.line_on_plane"),
+        "symmetric" => tr!("joint.kind.symmetric"),
         _ => "",
     }
 }

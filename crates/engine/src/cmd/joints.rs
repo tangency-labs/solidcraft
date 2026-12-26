@@ -2934,7 +2934,7 @@ fn joint_origin(s: &mut Session, p: &Value) -> Result<Value> {
 fn kind_param(p: &Value, cmd: &str) -> Result<JointKind> {
     str_(p, "type")
         .and_then(JointKind::parse)
-        .ok_or_else(|| bad(cmd, "`type` must be rigid, revolute, slider, cylindrical, pin_slot, planar, ball, parallel, perpendicular, angle, point_on_plane, point_on_line or line_on_plane"))
+        .ok_or_else(|| bad(cmd, "`type` must be rigid, revolute, slider, cylindrical, pin_slot, planar, ball, parallel, perpendicular, angle, point_on_plane, point_on_line, line_on_plane or symmetric"))
 }
 
 fn new_joint_name(s: &Session, p: &Value, kind: JointKind) -> String {
@@ -2957,6 +2957,7 @@ const fn automatic_name_prefix(kind: JointKind) -> &'static str {
         JointKind::PointOnPlane => "Point_on_plane Joint",
         JointKind::PointOnLine => "Point_on_line Joint",
         JointKind::LineOnPlane => "Line_on_plane Joint",
+        JointKind::Symmetric => "Symmetric Joint",
     }
 }
 
