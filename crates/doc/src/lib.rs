@@ -656,7 +656,8 @@ impl DocError {
 /// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
 pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
 
-/// What a feature that lost a reference says ([`DocError::Reselect`]).
+/// What a feature that lost a reference says ([`DocError::Reselect`]), with the way to pick it again
+/// where the feature has none of the usual ones.
 fn reselect_message(feature: &str, reference: &str) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
     if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
@@ -664,15 +665,24 @@ fn reselect_message(feature: &str, reference: &str) -> String {
             "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
         );
     }
-    format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
+    format!("{feature}: the reference `{reference}{RESELECT}{}", reselect_tip(reference))
+}
+
+/// How a [`DocError::Reselect`] message goes on after the reference.
+const RESELECT: &str = "` no longer exists as it was picked; reselect it";
+
+/// How it ends, where the feature has a way of its own to pick the reference again.
+fn reselect_tip(reference: &str) -> String {
+    tspline_surface::LostTip::of(reference).map_or_else(String::new, |tip| format!(". Tip: {}", tip.text()))
 }
 
 /// The feature and the reference of a [`DocError::Reselect`] message, read back from its text
-/// (a feature's error is kept as text): `None` for any other message.
+/// (a feature's error is kept as text): `None` for any other message. The tip may be missing: a
+/// design saved before there was one keeps its message as it was.
 pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
     let (feature, rest) = text.split_once(": the reference `")?;
-    let reference = rest.strip_suffix("` no longer exists as it was picked; reselect it")?;
-    Some((feature, reference))
+    let (reference, after) = rest.split_once(RESELECT)?;
+    (after.is_empty() || after == reselect_tip(reference)).then_some((feature, reference))
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";

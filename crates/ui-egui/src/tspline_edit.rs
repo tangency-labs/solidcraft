@@ -2288,6 +2288,19 @@ mod tests {
         h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
         h.settle();
         assert!(picked(&h) == 1 && marks(&h).is_empty(), "the rim picked again starts unmarked: {:?}", marks(&h));
+        // Its last mark just taken off, the preview yet to answer, and the rim cleared: that mark
+        // is forgotten too, and can't come back on the next rim.
+        let d = h.app.dialog.as_mut().unwrap();
+        if let Kind::Tspline(k) = &mut d.kind {
+            k.dropped = Some(vec![(Vec3::new(r, r, 10.0), true)]);
+        }
+        crate::dialogs::clear_input(d, 0);
+        h.frame();
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Tspline(k)) if k.dropped.is_none()), "no mark kept to put back");
+        h.settle();
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        h.settle();
+        assert!(picked(&h) == 1 && marks(&h).is_empty(), "the next rim starts unmarked: {:?}", marks(&h));
         h.step(&json!({"click": {"world": [-r, r, 10]}})).unwrap();
         h.settle();
         assert_eq!(marks(&h).len(), 1, "and can be marked again");

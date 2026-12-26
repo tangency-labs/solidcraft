@@ -591,7 +591,14 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
-            return tr!(self, "diagnostic.reselect_reference", feature = &self.given_name(feature), reference = reference);
+            let message = tr!(self, "diagnostic.reselect_reference", feature = &self.given_name(feature), reference = reference);
+            use solidcraft_engine::doc::tspline_surface::LostTip;
+            return match LostTip::of(reference) {
+                None => message,
+                Some(LostTip::Side) => tr!(self, "diagnostic.tspline_lost_side", message = &message),
+                Some(LostTip::Fill) => tr!(self, "diagnostic.tspline_lost_fill", message = &message),
+                Some(LostTip::Replace) => tr!(self, "diagnostic.tspline_lost_face", message = &message),
+            };
         }
         if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
             let feature = self.given_name(lost.feature);
@@ -1572,6 +1579,23 @@ mod tests {
             assert_ne!(translated, message, "{language}");
             // Right-to-left text comes back in display order, so only what it holds is checked.
             assert!(translated.contains("Fillet {2}") && translated.contains("`F4:side:c1#1|F4:top`"), "{language}: {translated}");
+        }
+        // A T-spline's says how to pick again, in each language.
+        for reference in ["side t0's edge F1:+y|F1:+z", "the fill's rim's edge F1:+y|F1:+z", "the replaced face F1:+z"] {
+            let message = solidcraft_engine::doc::DocError::reselect(reference).in_feature("Sheet").to_string();
+            assert!(message.contains(". Tip: "), "{message}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            // Saved before there was a tip, it is read as the same message; with other words after it, not.
+            let saved = message.split_once(". Tip: ").map(|(saved, _)| saved).unwrap_or_default();
+            assert_eq!(solidcraft_engine::doc::reselect_parts(saved), Some(("Sheet", reference)));
+            assert_eq!(solidcraft_engine::doc::reselect_parts(&format!("{saved} later")), None);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                assert_eq!(locale.diagnostic(saved), locale.diagnostic(&message), "{language}");
+                let plain = tr!(locale, "diagnostic.reselect_reference", feature = "Sheet", reference = reference);
+                let translated = locale.diagnostic(&message);
+                assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
+            }
         }
     }
 
