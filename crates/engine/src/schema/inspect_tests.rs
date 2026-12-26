@@ -1815,6 +1815,57 @@ fn measure_and_document_inspect_count_and_page() {
     ]);
 }
 
+/// A reader asks `document.inspect` which bodies are hidden, instead of working it out from the
+/// hidden lists or by casting rays: `visible` takes in the body's own eye, the placements above it,
+/// its Browser folder and an Isolate, for each placed copy, and reading changes nothing.
+#[test]
+fn document_inspect_says_which_bodies_are_hidden_whatever_hides_them() {
+    let mut s = Session::default();
+    let id = |r: &Value, key: &str| r[key].as_u64().unwrap();
+    let assembly = run(&mut s, "component.create", json!({"name": "Asm"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 8, "width": 8, "height": 4, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Root", "operation": "new"}));
+    let (asm, first) = (id(&assembly, "occurrence"), id(&part, "occurrence"));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [20, 0, 0], "parent": assembly["component"]}));
+    let second = id(&copy, "occurrence");
+    run(&mut s, "occurrence.copy", json!({"component": assembly["component"], "translate": [0, 30, 0]}));
+
+    // The hidden bodies' names, sorted; what is read, twice, is the same design with the same history.
+    let hidden = |s: &mut Session| -> Vec<String> {
+        let r = run(s, "document.inspect", json!({"timeline": false}));
+        matches::<DocumentInspectResult>("document.inspect", &r, false);
+        assert_eq!(run(s, "document.inspect", json!({"timeline": false})), r, "a read changes nothing");
+        let bodies = r["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 5, "{r}");
+        let mut names: Vec<String> = bodies.iter().filter(|b| b["visible"] == false).map(|b| b["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(hidden(&mut s), none);
+    let copies = ["Box (Asm:1/Part:2)", "Box (Asm:2/Part:1)", "Box (Asm:2/Part:2)"];
+    let show_all = json!({"visible": true, "unisolate": true});
+    for (what, hide, show, expected) in [
+        ("a body", json!({"items": ["Root"], "visible": false}), json!({"items": ["Root"], "visible": true}), vec!["Root"]),
+        (
+            "one of two copies",
+            json!({"paths": [[asm, second]], "visible": false}),
+            json!({"paths": [[asm, second]], "visible": true}),
+            vec![copies[0]],
+        ),
+        ("a parent", json!({"paths": [[asm]], "visible": false}), json!({"paths": [[asm]], "visible": true}), vec!["Box", copies[0]]),
+        ("an Isolate", json!({"paths": [[asm, first]], "visible": true, "isolate": true}), show_all, vec![copies[0], copies[1], copies[2], "Root"]),
+        ("a folder", json!({"tree_folders": ["c0/bodies"], "visible": false}), json!({"tree_folders": ["c0/bodies"], "visible": true}), vec!["Root"]),
+    ] {
+        run(&mut s, "browser.visibility", hide);
+        assert_eq!(hidden(&mut s), expected, "{what}");
+        run(&mut s, "browser.visibility", show);
+        assert_eq!(hidden(&mut s), none, "{what}, shown again");
+    }
+}
+
 /// The JSON paths of every negative zero in a reply.
 fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
     match v {

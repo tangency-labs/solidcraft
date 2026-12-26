@@ -12339,3 +12339,26 @@ fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_param
         }
     }
 }
+
+/// An agent learns from the tool itself that `inspect_design` tells which bodies are hidden, in
+/// both output modes: agents that did not know cast thousands of rays to find out.
+#[test]
+fn inspect_design_tells_and_describes_which_bodies_are_hidden() {
+    for compact in [false, true] {
+        let opts = crate::Options { compact, ..Default::default() };
+        let tools = crate::tool_definitions_with(opts);
+        let described = tools.iter().find(|t| t["name"] == "inspect_design").unwrap()["description"].as_str().unwrap();
+        assert!(described.contains("`visible`: false for a body hidden"), "compact {compact}: {described}");
+        let mut s = server().with_options(opts);
+        for (name, x) in [("Shown", 0), ("Hidden", 20)] {
+            let params = json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "body_name": name, "operation": "new"});
+            tool(&mut s, "execute", json!({"command": "solid.box", "params": params}));
+        }
+        tool(&mut s, "execute", json!({"command": "browser.visibility", "params": {"items": ["Hidden"], "visible": false}}));
+        for measure in [false, true] {
+            let r = tool(&mut s, "inspect_design", json!({"measure": measure}));
+            let seen: Vec<_> = r["bodies"].as_array().unwrap().iter().map(|b| (b["name"].clone(), b["visible"].clone())).collect();
+            assert_eq!(seen, [(json!("Shown"), json!(true)), (json!("Hidden"), json!(false))], "compact {compact}, measure {measure}");
+        }
+    }
+}

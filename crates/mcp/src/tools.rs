@@ -1117,7 +1117,8 @@ fn inspect_design_tool(opts: Options) -> Value {
             "Inspect the design",
             "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
-         counts), sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve \
+         counts, and `visible`: false for a body hidden itself, by a placement above it, by its folder or by an Isolate), \
+         sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve \
          status), assembly joints (what each origin is attached to: occurrence, the feature, face, edge or sketch \
          curve its face names refer to, whether it resolves and why not; `execute` `joint.inspect {joint}` gives one; with \
          `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in \
@@ -1145,7 +1146,8 @@ fn inspect_design_tool(opts: Options) -> Value {
         "Inspect the design",
         "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
-         counts), sketches, the active sketch, selection and undo depth. Sketches are summarised by default (id, name, \
+         counts, and `visible`: false for a body hidden itself, by a placement above it, by its folder or by an Isolate), \
+         sketches, the active sketch, selection and undo depth. Sketches are summarised by default (id, name, \
          plane, counts of points, curves, constraints and profiles, degrees of freedom, solve status); their full contents \
          (curves with ids and coordinates, points, constraints, profiles) only for the sketches named in `sketches`, or \
          all with `sketches: true` (large: a 720-point sketch is some 200 KB). Assembly joints: what each origin is \

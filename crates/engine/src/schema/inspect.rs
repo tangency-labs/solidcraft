@@ -1166,7 +1166,8 @@ pub enum DocumentBodies {
 pub struct DocumentBody {
     #[serde(flatten)]
     pub detail: DocumentBodyDetail,
-    /// Whether it is shown.
+    /// Whether it is shown: false when it is hidden itself, by a placement above it, by its
+    /// Browser folder or by an Isolate.
     pub visible: bool,
     /// Present, and true, when the timeline is rolled back and the body is deleted further on.
     #[serde(skip_serializing_if = "Option::is_none")]
