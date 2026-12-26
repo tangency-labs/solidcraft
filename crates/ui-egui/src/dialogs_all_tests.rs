@@ -2510,14 +2510,30 @@ form_case!(surface_match, "surface.match", ["Continuity"]);
 /// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
 #[test]
 fn surface_fillet() {
-    check_form_with("surface.fillet", &["Type", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
+    check_form_with("surface.fillet", &["Type", "Continuity", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
 }
 /// Surface Fillet with a hold line picked: the line sets the radius, and its round is circular, so there
-/// is no Radius and no Type row.
+/// is no Radius, Type or Continuity row, nor those of a variable radius chosen before the line.
 #[test]
 fn surface_fillet_with_a_hold_line() {
-    check_form_with("surface.fillet", &["ui.trim"], &["Type", "Radius"], |d| {
-        assert!(!d.inputs[2].items.is_empty(), "the representative fills the hold line")
+    for chosen in [0, 2] {
+        let absent = ["Type", "Continuity", "Radius", "ui.surface_fillet_start_radius", "End Radius"];
+        check_form_with("surface.fillet", &["ui.trim"], &absent, |d| {
+            assert!(!d.inputs[2].items.is_empty(), "the representative fills the hold line");
+            let Kind::Surface(crate::dialogs_surface::Surf::Fillet { ftype, .. }) = &mut d.kind else { panic!("expected Surface Fillet") };
+            *ftype = chosen;
+        });
+    }
+}
+/// The rows of a variable radius, which a hold line hides, are there without one.
+#[test]
+fn surface_fillet_of_variable_radius() {
+    check_form_with("surface.fillet", &["Type", "Continuity", "ui.surface_fillet_start_radius", "End Radius", "ui.trim"], &["Radius"], |d| {
+        d.inputs[2].items.clear();
+        let Kind::Surface(crate::dialogs_surface::Surf::Fillet { ftype, .. }) = &mut d.kind else { panic!("expected Surface Fillet") };
+        *ftype = 2;
+        // The form keeps no radii in between as an empty list.
+        d.extra.extend([("radius2".into(), json!("1 mm")), ("mid".into(), json!([]))]);
     });
 }
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);

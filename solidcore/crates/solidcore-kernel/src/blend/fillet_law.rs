@@ -26,6 +26,20 @@ mod radii;
 pub use arc_length::ArcLengthMap;
 pub use hold_line::{HoldPoint, HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
 
+/// One edge's share of a radius law, in order from the chosen end of the chain.
+#[derive(Clone, Copy, Debug)]
+pub struct RadiusSpan {
+    /// Index in the list passed to [`FilletLaw::chain_spans`].
+    pub index: usize,
+    /// The edge's curve runs against the chain.
+    pub reversed: bool,
+    /// The interval in the whole law, before reversing it for the edge.
+    pub interval: [f64; 2],
+    /// The chain was refused before #32976, so its rounds are proved the short way
+    /// ([`FilletLaw::short_proof`]).
+    pub short_proof: bool,
+}
+
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
 pub const ONE_DERIVATIVE: &str =
@@ -114,6 +128,7 @@ impl ProofWork {
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // independent choices of how the law is read and proved
 pub struct FilletLaw {
     /// The law's class and its data.
     pub kind: FilletLawKind,
@@ -126,6 +141,9 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Split the arc-length fit at smooth stations. A rolling-ball chain
+    /// that cannot close with these pieces can use the original fit.
+    pub split_stations: bool,
     /// Not upstream: the law was read off its edge, each radius at the edge's own parameter
     /// ([`FilletLaw::measured_along_its_edge`]).
     pub measured: bool,
@@ -153,6 +171,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            split_stations: true,
             measured: false,
             run_on: RunOn::Held,
             keeps_parameter: false,

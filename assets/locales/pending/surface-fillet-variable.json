@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.surface_fillet_start_help": "The end nearest the first face pick is the start. Swap Ends measures from the other end of the tangent seam.",
+    "ui.surface_fillet_start_radius": "Start radius"
+  },
+  "de": {
+    "ui.surface_fillet_start_help": "Der Anfang liegt am Ende, das dem ersten Flächenpunkt am nächsten ist. Mit „Enden tauschen“ wird vom anderen Ende der tangentialen Naht aus gemessen.",
+    "ui.surface_fillet_start_radius": "Anfangsradius"
+  },
+  "ar": {
+    "ui.surface_fillet_start_help": "تبدأ الوصلة المماسية من الطرف الأقرب إلى نقطة اختيار الوجه الأول. بدّل الطرفين للقياس من الطرف الآخر.",
+    "ui.surface_fillet_start_radius": "نصف قطر البداية"
+  },
+  "he": {
+    "ui.surface_fillet_start_help": "ההתחלה היא בקצה הקרוב לנקודת הבחירה בפאה הראשונה. החלפת הקצוות מאפשרת מדידה מהקצה השני של התפר המשיק.",
+    "ui.surface_fillet_start_radius": "רדיוס התחלתי"
+  },
+  "ja": {
+    "ui.surface_fillet_start_help": "最初の面の選択点に近い端が始点です。両端を入れ替えると、接線連続の継ぎ目の反対側から測定します。",
+    "ui.surface_fillet_start_radius": "開始半径"
+  },
+  "vi": {
+    "ui.surface_fillet_start_help": "Đầu gần điểm chọn trên mặt thứ nhất là điểm bắt đầu. Đảo hai đầu để đo từ đầu kia của đường nối tiếp tuyến.",
+    "ui.surface_fillet_start_radius": "Bán kính đầu"
+  },
+  "zh": {
+    "ui.surface_fillet_start_help": "起点为最靠近第一个面选取点的一端。交换两端后，从相切接缝的另一端开始测量。",
+    "ui.surface_fillet_start_radius": "起始半径"
+  },
+  "ko": {
+    "ui.surface_fillet_start_help": "첫 번째 면에서 선택한 점과 가까운 끝이 시작점입니다. 양 끝을 바꾸면 접선 이음선의 반대쪽 끝에서 측정합니다.",
+    "ui.surface_fillet_start_radius": "시작 반지름"
+  }
+}

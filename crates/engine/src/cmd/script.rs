@@ -605,6 +605,9 @@ fn not_supported(what: &str) -> EngineError {
 /// whether the design has a body of that name now, for the columns of the configuration table,
 /// and `own` is the design's own file, for the paths of linked designs.
 pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own: Option<&str>) -> Result<(Vec<Value>, Vec<String>)> {
+    if doc.newer_file.as_ref().is_some_and(|file| file.has_unread_fields_in("features", doc.features.iter().map(|f| f.id))) {
+        return Err(EngineError::Other("this version could not read all feature fields. Update SolidCraft before exporting a command script".into()));
+    }
     if doc.components.iter().any(|c| c.parent != 0) {
         return Err(not_supported("nested components"));
     }

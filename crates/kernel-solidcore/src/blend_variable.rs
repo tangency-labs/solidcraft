@@ -75,6 +75,45 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
     crate::blend_smlib::fillet_variable(body, edge_at, start, spline)
 }
 
+/// Resolve measured stations for both preview and rebuild.
+pub fn fillet_stations(
+    body: &Body,
+    edges: &[usize],
+    start: Vec3,
+    stations: &[solidcraft_kernel_api::op_values::FilletStation],
+    smooth: bool,
+) -> Result<(f64, Vec<Option<f64>>)> {
+    use solidcore_ops::blend::FilletStation as Input;
+    use solidcraft_kernel_api::op_values::FilletStation as Station;
+    let form = body.ops_body_result("fillet", || unsupported("a fillet needs a solid"))?;
+    let (ops, order) = &*form;
+    let inputs: Vec<_> = stations
+        .iter()
+        .map(|&at| match at {
+            Station::Fraction(t) => Input::Fraction(t),
+            Station::Distance(d) => Input::Distance(d),
+            Station::Point(p) => Input::Point(p.into()),
+        })
+        .collect();
+    solidcore_ops::blend::fillet_stations(ops, order, edges, start.into(), &inputs, smooth, solidcraft_geom::LINEAR_TOL)
+        .map_err(|e| crate::body::ops_failure("measuring intermediate fillet radii", e))
+}
+
+/// Ordered edge directions and radius spline intervals for an open tangent chain.
+pub fn fillet_chain_spans(body: &Body, edges: &[usize], start: Vec3) -> Result<Vec<solidcraft_kernel_api::op_values::FilletChainSpan>> {
+    let form = body.ops_body_result("fillet", || unsupported("a fillet needs a solid"))?;
+    let (ops, order) = &*form;
+    let spans = solidcore_ops::blend::fillet_chain_spans(ops, order, edges, start.into())
+        .map_err(|e| crate::body::ops_failure("measuring the fillet chain", e))?;
+    spans
+        .into_iter()
+        .map(|span| {
+            let &edge = edges.get(span.index).ok_or_else(|| KernelError::Internal("missing fillet chain edge".into()))?;
+            Ok(solidcraft_kernel_api::op_values::FilletChainSpan { edge, reversed: span.reversed, interval: span.interval })
+        })
+        .collect()
+}
+
 /// Fillet the edges at `edges`, one tangent chain (as [`crate::tangent_chain`] gives it), with
 /// one radius `spline` along the whole chain: 0 at the chain's end nearest `start`, 1 at its
 /// other end, each edge taking the part its share of the chain's length gives, so the radius
@@ -85,15 +124,15 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     let checked = || crate::checks::fillet_variable_chain(edges, start, spline);
     body.require_brep("fillet")?;
     checked()?;
-    checked_chain(crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?)
+    checked_chain(body, crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?)
 }
 
-/// A round along a chain, passed on where its body checks.
-fn checked_chain(made: Body) -> Result<Body> {
+/// A round along a chain of `body`, passed on where its body checks.
+fn checked_chain(body: &Body, made: Body) -> Result<Body> {
     // SMLib can build a law that varies along a chain through a curved edge with its round's
     // edges off its surfaces; refused here, so a caller can round the picked edge alone instead
     // GATE: kept only on a check that ran; one SMLib's check does not run on is refused (gate)
-    if let Some(failure) = crate::validation::failing_check(&made)?.gate()? {
+    if let Some(failure) = crate::validation::variable_blend_failure(&made, body)? {
         return Err(KernelError::Failed(format!("SMLib's check refuses the round along the chain: {failure}")));
     }
     Ok(made)
@@ -115,7 +154,7 @@ pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize
     for share in HOLD_SHARES.into_iter().skip(if corner { 3 } else { 0 }) {
         let Some(law) = RadiusSpline::following(&points, share * length)? else { continue };
         crate::checks::fillet_variable_chain(edges, start, &law)?;
-        match crate::blend_smlib::fillet_measured_chain(body, edges, start, &law).and_then(checked_chain) {
+        match crate::blend_smlib::fillet_measured_chain(body, edges, start, &law).and_then(|made| checked_chain(body, made)) {
             Ok(made) => return Ok(made),
             Err(KernelError::TooLarge(_)) if !corner => {
                 return Err(no_round("the round along it is larger than the surfaces beside the seam have room for: draw the line nearer the seam"));

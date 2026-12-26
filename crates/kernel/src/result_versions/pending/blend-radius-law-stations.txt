@@ -1,0 +1,1 @@
+blend: fit smooth variable fillet laws on each side of a radius station so a change of second derivative keeps the station at its measured arc length

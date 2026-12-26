@@ -480,10 +480,12 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
     }
     if let Some(Value::Array(mid)) = extra.get_mut("mid") {
         for point in mid {
-            if let Some(value) = point.as_array_mut().and_then(|p| p.get_mut(1))
-                && let Some(text) = value.as_str()
-            {
-                *value = json!(convert(text));
+            let Some([position, radius]) = point.as_array_mut().map(Vec::as_mut_slice) else { continue };
+            // Only a distance has units. A fraction or a construction point's ID stays as entered.
+            for value in position.get_mut("distance").into_iter().chain([radius]) {
+                if let Some(text) = value.as_str() {
+                    *value = json!(convert(text));
+                }
             }
         }
     }

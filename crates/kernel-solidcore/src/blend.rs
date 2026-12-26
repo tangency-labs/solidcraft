@@ -177,6 +177,55 @@ pub(crate) fn curve_tangent(c: &Curve, t: f64) -> Option<Vec3> {
     v3(d).normalized().filter(|d| d.is_finite())
 }
 
+fn smooth_order(g: crate::Continuity) -> Result<solidcraft_smlib::SmoothOrder> {
+    use solidcraft_smlib::SmoothOrder;
+    match crate::continuity_order::built_by(g, crate::Construction::Fillet)? {
+        crate::Continuity::G2 => Ok(SmoothOrder::G2),
+        crate::Continuity::G3 => Ok(SmoothOrder::G3),
+        crate::Continuity::G4 => Ok(SmoothOrder::G4),
+        _ => Err(KernelError::Invalid("a smooth fillet needs G2, G3 or G4".into())),
+    }
+}
+
+/// Smooth sections with the requested radii or chord widths, one size per edge.
+pub fn fillet_smooth(body: &Body, edges: &[Vec3], sizes: &[f64], chord: bool, g: crate::Continuity) -> Result<Body> {
+    body.require_brep("fillet")?;
+    if sizes.len() != edges.len() || edges.is_empty() {
+        return Err(KernelError::Invalid("one size per edge".into()));
+    }
+    let order = smooth_order(g)?;
+    let build = |b: &Body| crate::blend_smlib::smooth(b, edges, sizes, chord, order);
+    let plain = build(body).and_then(|b| closed(body, b)).and_then(|b| joined(body, b));
+    if let Some(size) = sizes.first().filter(|s| !chord && sizes.iter().all(|v| v.to_bits() == s.to_bits())) {
+        return or_carried_on(plain, body, edges, *size, build);
+    }
+    plain
+}
+
+/// Smooth sections whose contact lines are specified by two face setbacks.
+pub fn fillet_smooth_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool, g: crate::Continuity) -> Result<Body> {
+    body.require_brep("fillet")?;
+    crate::checks::fillet_two_distances(edges, distances)?;
+    crate::blend_smlib::smooth_distances(body, edges, distances, flip, smooth_order(g)?).and_then(|b| closed(body, b))
+}
+
+/// Smooth sections following one radius law along an edge or tangent chain.
+pub fn fillet_smooth_law(body: &Body, edges: &[Vec3], start: Vec3, spline: &crate::RadiusSpline, g: crate::Continuity) -> Result<Body> {
+    body.require_brep("fillet")?;
+    crate::checks::fillet_variable_chain(edges, start, spline)?;
+    // A variable surface fillet specifies the radius in a section normal
+    // to the seam. A rolling ball's contact circle tilts as its radius varies.
+    let section = match g {
+        crate::Continuity::G1 if body.is_surface() => solidcraft_smlib::LawSection::SquareToEdge,
+        _ => smooth_order(g)?.into(),
+    };
+    let made = crate::blend_smlib::smooth_law(body, edges, start, spline, section)?;
+    if let Some(failure) = crate::validation::variable_blend_failure(&made, body)? {
+        return Err(KernelError::Failed(format!("the smooth variable fillet failed its geometry check: {failure}")));
+    }
+    closed(body, made).and_then(|b| joined(body, b))
+}
+
 /// Curvature-continuous (G2) fillets: each section is SMLib's G2 blend curve between the contact
 /// lines the round of `radius` has (zero curvature at the contacts on planar faces), not a
 /// circle. A configuration SMLib cannot blend so is refused, never given a circular round. The

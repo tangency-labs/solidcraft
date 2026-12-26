@@ -841,6 +841,10 @@ impl FeatureKind {
                     face.point.0 = apply_point(&d, face.point.0);
                 }
             }
+            // The saved start of a variable radius is in the feature's component, not on a body.
+            if let FeatureKind::SurfaceFillet { section: crate::SurfaceFilletType::Variable { start: Some(start), .. }, .. } = self {
+                start.0 = apply_point(m, start.0);
+            }
             return;
         }
         let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {

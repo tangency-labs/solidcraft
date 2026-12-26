@@ -268,7 +268,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // Each of the two faces is kept on its own body, so it stays on it when a part moves (#37978).
-        "surface.fillet" | "surface.chamfer" => &[("a", Picks), ("b", Picks)],
+        // A variable fillet's start is a point near the seam, in the feature's component.
+        "surface.fillet" => &[("a", Picks), ("b", Picks), ("start", Make)],
+        "surface.chamfer" => &[("a", Picks), ("b", Picks)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
         "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],

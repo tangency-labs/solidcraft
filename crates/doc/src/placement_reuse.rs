@@ -758,7 +758,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     .all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
-        FeatureKind::Fillet {
+        FeatureKind::Fillet { continuity: _,
             faces: _,
             edges: _,
             radius: _,

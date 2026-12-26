@@ -937,7 +937,7 @@ fn recertify_in_frame(
     let stations = definition_stations(k, &system, [seed0, seed1], &sigma, &used)?;
     let solved: Vec<GnStation> = stations.iter().flatten().copied().collect();
     let mut vary = from.map_or_else(
-        || varying(n, r, &solved, equal_area),
+        || varying(n, r, &solved, equal_area, d.law.is_some()),
         |from| from.vary.clone(),
     );
 
@@ -1440,7 +1440,7 @@ fn spans_of_definition(
             BlendFailure::SectionInputInvalid(SectionInput::SpanPastLastStation),
         ));
     }
-    let mut vary = varying(n, r, &solved, equal_area);
+    let mut vary = varying(n, r, &solved, equal_area, d.law.is_some());
     let mut spans = Vec::new();
     let mut certified = 0.0_f64;
     for (a, b) in solved.iter().zip(solved.iter().skip(1)) {
