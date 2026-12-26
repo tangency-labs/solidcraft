@@ -159,7 +159,7 @@ impl Shared {
     /// room for: the points, the sides and the tree, with either the triangles' boxes or the edges
     /// and their triangles (at most one edge for each side).
     fn sorting_bytes(mesh: &Mesh, cells: usize) -> usize {
-        let triangles = mesh.triangles.len();
+        let triangles = mesh.triangle_count();
         let sides = triangles.saturating_mul(3);
         let edges = sides.saturating_mul(size_of::<Edge>() + size_of::<u32>());
         [
@@ -176,7 +176,7 @@ impl Shared {
     /// The most memory making it of `mesh` can take, were no two of its positions the same point.
     fn most_bytes(mesh: &Mesh) -> usize {
         let positions = mesh.positions.len();
-        welding_bytes(positions, positions, positions).max(Self::sorting_bytes(mesh, positions))
+        welding_bytes(positions, positions, positions).max(Self::sorting_bytes(mesh, table_points(positions)))
     }
 
     fn new(mesh: &Arc<Mesh>, eps: f64, room: Room, progress: &Stage) -> Result<Self, Refused> {
@@ -186,7 +186,7 @@ impl Shared {
         room.check(Self::sorting_bytes(mesh, cells.capacity()))?;
         let cell = |k: u32| cells.get(k as usize).copied().unwrap_or([i64::MAX; 3]);
         let mut boxes = list(mesh.triangles.len())?;
-        let mut sides = list(mesh.triangles.len().saturating_mul(3))?;
+        let mut sides = list(mesh.triangle_count().saturating_mul(3))?;
         for (i, indices) in mesh.triangles.iter().enumerate() {
             if i.is_multiple_of(1024) {
                 progress.check()?;
@@ -240,15 +240,22 @@ struct Welded {
     points: Vec<u32>,
 }
 
+/// The slots of a standard hash table with room for `points`: a power of two, eight or
+/// more, at most seven in eight of them taken.
+fn table_slots(points: usize) -> usize {
+    points.saturating_mul(8).div_ceil(7).checked_next_power_of_two().unwrap_or(usize::MAX).max(8)
+}
+
+/// The points such a table then has room for.
+fn table_points(points: usize) -> usize {
+    (table_slots(points) / 8).saturating_mul(7).max(points)
+}
+
 /// The memory [`weld`] holds while its table for `from` points grows to hold `to`: both tables, both
-/// lists of cells, and each position's point.
+/// lists of cells, and each position's point. A slot of the table has a byte beside it.
 fn welding_bytes(positions: usize, from: usize, to: usize) -> usize {
-    // The standard table: a power of two of slots, at most seven in eight taken, a byte beside each.
-    let table = |points: usize| {
-        let slots = (points.saturating_mul(8) / 7 + 1).checked_next_power_of_two().unwrap_or(usize::MAX);
-        slots.saturating_mul(size_of::<([i64; 3], (Vec3, u32))>() + 1)
-    };
-    let cells = from.saturating_add(to).saturating_mul(size_of::<[i64; 3]>());
+    let table = |points: usize| table_slots(points).saturating_mul(size_of::<([i64; 3], (Vec3, u32))>() + 1);
+    let cells = table_points(from).saturating_add(table_points(to)).saturating_mul(size_of::<[i64; 3]>());
     [table(from), table(to), cells, positions.saturating_mul(size_of::<u32>())].into_iter().fold(0, usize::saturating_add)
 }
 
@@ -276,8 +283,10 @@ fn weld(positions: &[Vec3], eps: f64, room: Room, progress: &Stage) -> Result<We
     let grow = |first: &mut HashMap<[i64; 3], (Vec3, u32)>, found: &mut Vec<[i64; 3]>, points: usize| {
         let bytes = welding_bytes(positions.len(), first.capacity(), points);
         room.check(bytes)?;
-        let more = points.saturating_sub(first.len());
-        first.try_reserve(more).and_then(|()| found.try_reserve_exact(more)).map_err(|_| Refused::IndexMemory(bytes.div_ceil(1 << 20)))
+        let none = |_| Refused::IndexMemory(bytes.div_ceil(1 << 20));
+        first.try_reserve(points.saturating_sub(first.len())).map_err(none)?;
+        // Every point the table has room for, or the list would grow by itself, uncounted.
+        found.try_reserve_exact(first.capacity().saturating_sub(found.len())).map_err(none)
     };
     grow(&mut first, &mut found, (positions.len() / 6 + 1).min(positions.len()))?;
     let mut keys = list(positions.len())?;
@@ -750,7 +759,7 @@ fn index_limited(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex, always: u
     // No count of triangles refuses a view (#33179): the memory its index needs does. Meshes are
     // indexed side by side as far as they are sure to fit together, and one that may not fit on
     // its own is indexed alone, each step refused once it needs more than is left.
-    let triangles = scene.meshes.iter().map(|m| m.triangles.len()).fold(0usize, usize::saturating_add);
+    let triangles = scene.meshes.iter().map(|m| m.triangle_count()).fold(0usize, usize::saturating_add);
     let budget = index_budget();
     let progress = Stage::new("dxf_index", scene.meshes.len());
     // The indexes the last draw left are already gone from the free memory: they take no room.
@@ -1289,6 +1298,21 @@ mod tests {
         assert!(Arc::ptr_eq(&index.shared[0], &first.shared[0]));
         assert_eq!(index.shared.len(), 2);
         assert!(!Arc::ptr_eq(&index.shared[1], &first.shared[1]));
+    }
+
+    /// The welded points' table and their list never have more room than was counted.
+    #[test]
+    fn a_table_of_points_has_the_room_that_was_counted() {
+        for n in [1, 3, 4, 7, 8, 14, 15, 28, 29, 1000, 57_344, 57_345] {
+            let mut table: HashMap<[i64; 3], (Vec3, u32)> = HashMap::new();
+            table.try_reserve(n).unwrap();
+            assert!((n..=table_points(n)).contains(&table.capacity()), "{n}: {} of {}", table.capacity(), table_points(n));
+            assert!(n < 8 || table.capacity() == table_points(n), "{n}: {} is not {}", table.capacity(), table_points(n));
+        }
+        let sheet = loose_sheet(60, 0.5);
+        let welded = weld(&sheet.positions, 1e-6, Room(usize::MAX), &Stage::new("dxf_index", 1)).unwrap();
+        assert!(welded.cells.len() > sheet.positions.len() / 6, "the table grew");
+        assert!(welded.cells.capacity() <= table_points(sheet.positions.len()));
     }
 
     /// The tree has as many nodes as it asked room for.
