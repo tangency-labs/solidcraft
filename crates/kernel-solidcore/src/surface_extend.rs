@@ -366,7 +366,7 @@ fn on_an_outline(e: &brep::Edge) -> bool {
 
 /// The picks `at`, one moved where it is at a point where an edge that can't be extended and an
 /// outline edge both end (where a full cylinder's seam meets its rim, [r, 0, h]), and
-/// [`picked_edges`] would take the first of the two or a rim that closes on itself there: to the
+/// [`picked_edges`] would take the first of them or a rim that closes on itself there: to the
 /// middle of that outline edge, so that every later pick from the point finds it.
 fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let on = size * 1e-9 + 1e-9;
@@ -3132,8 +3132,8 @@ mod tests {
     }
 
     /// Where a tube's seam meets its rim, (5, 0, 10), both edges are at no distance: the pick
-    /// takes the first of the two, whichever comes first (not the rim for being closed), and is
-    /// moved to the rim's middle, half a turn round at (-5, 0, 10).
+    /// takes the rim, whichever comes first (the seam has the same face on both sides, #41013), and
+    /// is moved to the rim's middle, half a turn round at (-5, 0, 10).
     #[test]
     fn a_pick_where_a_seam_meets_its_rim_is_moved_onto_the_rim() {
         let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
@@ -3145,9 +3145,10 @@ mod tests {
                 let c = ExactCurve::read(e.parameters()).unwrap();
                 e.interval.into_iter().any(|t| c.point(t).unwrap().dist(corner) < 1e-9)
             };
-            let first = record.edges.iter().position(ends_there);
+            let rim = record.edges.iter().position(|e| ends_there(e) && e.uses.len() == 1);
             let taken = nearest_record_edge(&record, corner, tube.size() * 0.05 + 1e-6).map(|(_, i)| i);
-            assert_eq!(taken, first);
+            assert!(rim.is_some());
+            assert_eq!(taken, rim);
             let moved = off_seams(&record, tube.size(), &[corner]).unwrap();
             assert!(moved[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "{moved:?}");
             record.edges.reverse();

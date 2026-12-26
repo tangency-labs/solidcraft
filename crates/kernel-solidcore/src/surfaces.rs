@@ -682,29 +682,59 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
 }
 
 /// How far the edge of `record` nearest `p` is, within `reach` (a twentieth of the body's size),
-/// and its index. The distance is to each edge's own curve over its interval, ends included. A
-/// point on several edges, as a corner they share is, takes the first of them. Of edges as near a
-/// point off them, one whose nearest point lies inside it comes before one whose nearest point is
-/// an end; else the first.
+/// and its index. The distance is to each edge's own curve over its interval, ends included. Of
+/// edges as near, a seam ([`same_face_on_both_sides`]) comes last: where a cone's seam meets its
+/// rim, the point is the rim's (#41013). Among the others a point on several edges, as a corner
+/// they share is, takes the first of them; of edges as near a point off them, one whose nearest
+/// point lies inside it comes before one whose nearest point is an end; else the first.
 pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
     // As near: within a billionth of the body's size.
     let on = reach * 2e-8 + 1e-9;
-    let mut best: Option<(f64, bool, usize)> = None;
+    let mut best: Option<NearEdge> = None;
     for (i, e) in record.edges.iter().enumerate() {
         // An edge whose box is farther than the reach, or than the best so far, is not the nearest:
         // the closest point is solved only for the few edges near `p`.
         let mut held = solidcraft_geom::Aabb3::EMPTY;
         if crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut held).is_some()
-            && held.distance_to(p) > best.map_or(reach, |(bd, ..)| bd.min(reach)) + on
+            && held.distance_to(p) > best.as_ref().map_or(reach, |b| b.distance.min(reach)) + on
         {
             continue;
         }
-        let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
-        if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
-            best = Some((d, inside, i));
+        let Some((distance, inside)) = edge_from_point(e, p, on) else { continue };
+        let found = NearEdge { distance, inside, seam: same_face_on_both_sides(e), index: i };
+        if best.as_ref().is_none_or(|b| found.comes_before(b, on)) {
+            best = Some(found);
         }
     }
-    best.filter(|(d, ..)| *d <= reach).map(|(d, _, i)| (d, i))
+    best.filter(|b| b.distance <= reach).map(|b| (b.distance, b.index))
+}
+
+/// Whether `e` is a seam: one face lies on both its sides, as on the line that closes a cylinder's
+/// or a cone's side. A sheet's rim has one face on one side only, so it is none.
+fn same_face_on_both_sides(e: &b::Edge) -> bool {
+    matches!(e.uses.as_slice(), [first, rest @ ..] if !rest.is_empty() && rest.iter().all(|u| u.face == first.face))
+}
+
+/// An edge as [`nearest_record_edge`] compares it with the others.
+struct NearEdge {
+    distance: f64,
+    /// Whether its nearest point lies inside it, not at an end.
+    inside: bool,
+    seam: bool,
+    index: usize,
+}
+
+impl NearEdge {
+    /// Whether this edge is taken over `best`, found before it; distances within `on` are equal.
+    fn comes_before(&self, best: &NearEdge, on: f64) -> bool {
+        if (self.distance - best.distance).abs() > on {
+            return self.distance < best.distance;
+        }
+        if self.seam != best.seam {
+            return best.seam;
+        }
+        self.distance > on && self.inside && !best.inside
+    }
 }
 
 /// The distance from `p` to edge `e`, and whether the nearest point lies inside the edge, not at
@@ -6018,14 +6048,15 @@ mod tests {
         let (record, reach) = (body.record(), body.size() * 0.05 + 1e-6);
         let on = reach * 2e-8 + 1e-9;
         let every = |p: Vec3| {
-            let mut best: Option<(f64, bool, usize)> = None;
-            for (i, e) in record.edges.iter().enumerate() {
-                let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
-                if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
-                    best = Some((d, inside, i));
+            let mut best: Option<NearEdge> = None;
+            for (index, e) in record.edges.iter().enumerate() {
+                let Some((distance, inside)) = edge_from_point(e, p, on) else { continue };
+                let found = NearEdge { distance, inside, seam: same_face_on_both_sides(e), index };
+                if best.as_ref().is_none_or(|b| found.comes_before(b, on)) {
+                    best = Some(found);
                 }
             }
-            best.filter(|(d, ..)| *d <= reach).map(|(d, _, i)| (d, i))
+            best.filter(|b| b.distance <= reach).map(|b| (b.distance, b.index))
         };
         let mut found = 0;
         for e in &record.edges {
@@ -6042,6 +6073,50 @@ mod tests {
         }
         assert!(found >= 12 * record.edges.len(), "{found} picks of {} edges", record.edges.len());
         assert_eq!(nearest_record_edge(record, Vec3::new(1000.0, 0.0, 0.0), reach), None);
+    }
+
+    /// Where a seam ends on a rim, both are at no distance: the pick takes the rim, whichever comes
+    /// first in the body's list (#41013). On a cone, a turned vase of three
+    /// cones, a cylinder and a ball cut flat at both ends, and on a tube open at both ends, whose rims have one face.
+    /// Off the rim along the seam, the seam is nearer and is taken.
+    #[test]
+    fn a_pick_where_a_seam_meets_a_rim_takes_the_rim() {
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let turned = |pts: &[[f64; 2]]| crate::build::revolve_about_axis(o, -z, pts).pop().unwrap();
+        let cone = turned(&[[0.0, 0.0], [13.685, 0.0], [6.883555, 20.722], [0.0, 20.722]]);
+        let vase = turned(&[[0.0, 0.0], [8.0, 0.0], [12.0, 9.0], [5.0, 20.0], [7.0, 24.0], [0.0, 24.0]]);
+        let post = cylinder(o, z, 5.0, 10.0).unwrap();
+        let ball = crate::sphere(o, 10.0).unwrap();
+        let slab = cylinder(Vec3::new(0.0, 0.0, -6.0), z, 30.0, 14.0).unwrap();
+        let ball = crate::boolean(&ball, &slab, crate::BoolOp::Intersect).unwrap().unwrap();
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        for (name, body) in [("cone", cone), ("vase", vase), ("cylinder", post), ("ball", ball), ("tube", tube)] {
+            let reach = body.size() * 0.05 + 1e-6;
+            let mut record = crate::native::brep_record(&body).unwrap();
+            let seams: Vec<[Vec3; 3]> = record
+                .edges
+                .iter()
+                .filter(|e| same_face_on_both_sides(e))
+                .map(|e| {
+                    let c = ExactCurve::read(e.parameters()).unwrap();
+                    let [a, b] = e.interval;
+                    [a, b, 0.5 * (a + b)].map(|t| c.point(t).unwrap())
+                })
+                .collect();
+            assert_eq!(seams.len(), if name == "vase" { 3 } else { 1 }, "{name}");
+            for _ in 0..2 {
+                for [a, b, middle] in &seams {
+                    let taken = |p: Vec3| record.edges.get(nearest_record_edge(&record, p, reach).unwrap().1).unwrap();
+                    for end in [a, b] {
+                        let rim = taken(*end);
+                        assert!(!same_face_on_both_sides(rim), "{name} at {end:?}: {rim:?}");
+                    }
+                    assert!(same_face_on_both_sides(taken(*middle)), "{name}");
+                }
+                record.edges.reverse();
+            }
+        }
     }
 
     /// The nearest parameter is the same, bit for bit, as the search that measured each sample
