@@ -635,8 +635,11 @@ mod part_number_tests {
 
     /// #36258: whole spheres are written with a pole for their boundary instead of the seam run
     /// out and back, wherever they are: a ball, a hollow ball and a ball void in a box. Each reads
-    /// back with its faces, volume and area, closed. A sphere face with a hole in it keeps its
-    /// edges, whether the hole misses the seam (its rim is a loop of its own) or cuts it.
+    /// back with its faces, volume and area, closed. A sphere face with a hole clear of the seam
+    /// keeps its edges.
+    /// Test change (scx PF9170, gate 1274): a ball whose hole cuts the seam kept the seam's pieces. scx
+    /// now bounds it by its two rims and one pole on the sphere's axis, so the file has one
+    /// `VERTEX_LOOP`; the body read back is held to the same faces, volume and area as before.
     #[test]
     fn whole_spheres_are_written_bounded_by_a_pole_and_read_back() {
         use std::f64::consts::PI;
@@ -656,7 +659,7 @@ mod part_number_tests {
             ("hollow ball", cut(&ball(12.5), &ball(10.0)), (volume(12.5) - volume(10.0), area(12.5) + area(10.0)), 2, 2),
             ("void in a box", cut(&cube, &ball(10.0)), (64_000.0 - volume(10.0), 9600.0 + area(10.0)), 7, 1),
             ("hole clear of the seam", cut(&ball(radius), &drill(Vec3::Y)), ring, 2, 0),
-            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 0),
+            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 1),
         ];
         for (case, body, (volume, area), faces, poles) in cases {
             let text = crate::step_export(&[&body], "test").unwrap();

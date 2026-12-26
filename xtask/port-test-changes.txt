@@ -331,6 +331,7 @@ crates/kernel/src/step_in/tests.rs::a_lone_sliver_planar_face_is_kept_whole D17 
 crates/kernel/src/step_in/tests.rs::a_mapped_item_placed_by_an_operator_with_axis1_along_y_and_no_axis2_takes_z_cross_x PF3206 scx left the cube unplaced, and the import warned that its placement was not known
 crates/kernel/src/step_in/tests.rs::a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part unknown main edits a record; here scx's own vertex takes the point and accuracy
 crates/kernel/src/step_in/tests.rs::a_refused_solid_with_a_cavity_comes_in_as_surfaces unknown the port's import words a left-out face differently, with the reason
+crates/kernel/src/step_out.rs::whole_spheres_are_written_bounded_by_a_pole_and_read_back PF9170 a ball with a hole across its seam is written with its rims and one pole, not the seam's pieces; it reads back the same
 crates/kernel/src/surface_offset.rs::a_sheet_kinked_a_hair_offsets_face_by_face D7 main's last assertion here, that the stitch's own pass is not taken as the record's check...
 crates/kernel/src/surface_offset.rs::a_smooth_sheet_whose_offset_meets_itself_is_not_welded D139+PF7474 main leaves all five faces apart where one weld fails (5 shells, 20 edges); the 4 smooth seams stay now: 1 shell, 16 edges, 12 free
 crates/kernel/src/surface_offset.rs::apart_faces_are_never_sewn_where_one_lands_on_another unknown main compares two records' text; the port compares the topology and every vertex
