@@ -3389,6 +3389,52 @@ fn a_changed_corner_radius_leaves_the_lines_where_they_are() {
     assert!((end("l1.start").dist(end("l1.end")) - 37.0).abs() < 1e-6 && (sk.radius(4).unwrap() - 5.0).abs() < 1e-6, "{r}");
 }
 
+/// A tab 60 mm long with a round end of radius 10, its sides `lean` degrees off parallel each and
+/// held by nothing but the arc, before and after its radius is changed to `radius`.
+fn tab_given_a_radius(lean: f64, radius: f64) -> [Sketch; 2] {
+    let (sin, cos) = (lean.to_radians().det_sin(), lean.to_radians().det_cos());
+    let (x, y) = (50.0 + 10.0 * sin, 10.0 * cos);
+    let base = y + x * sin / cos;
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.line", json!({"points": [[x, y], [0, base], [0, -base], [x, -y]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [50, 0], "start": [x, -y], "end": [x, y]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "a1.start", "b": "l3.end"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "a1.end", "b": "l1.start"}));
+    for side in ["l1", "l3"] {
+        run(&mut s, "sketch.constraint.tangent", json!({"a": side, "b": "a1"}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "radius", "value": "r"}));
+    let before = sketch(&s);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": format!("{radius} mm")}));
+    [before, sketch(&s)]
+}
+
+/// The round end of a tab whose sides are nearly parallel stays in its place when its radius
+/// changes from 10 to 8 or 12. Scaled about the point where the sides meet, `10 / sin(lean)` away, it
+/// slid along the tab by `2 / sin(lean)`: 11.5 mm at 10 degrees, 57 at 2 and 229 at a half. From
+/// 14.5 degrees, where that point is 4 radii away, it is a corner like any other: the sides stay
+/// where they are.
+#[test]
+fn a_changed_radius_leaves_the_round_end_of_a_tapered_tab_in_its_place() {
+    for lean in [0.001, 0.5, 2.0, 10.0, 14.4, 14.6, 20.0] {
+        for radius in [8.0, 12.0] {
+            let [before, after] = tab_given_a_radius(lean, radius);
+            let case = format!("{lean} degrees, radius {radius}");
+            let arc = after.curves.iter().position(|c| matches!(c.kind, CurveKind::Arc { .. })).unwrap();
+            assert!((after.radius(arc).unwrap() - radius).abs() < 1e-6, "{case}");
+            assert_eq!(before.points.len(), after.points.len(), "{case}");
+            let far = before.points.iter().zip(&after.points).map(|(p, q)| p.pos.dist(q.pos)).fold(0.0, f64::max);
+            if lean < 14.5 {
+                assert!(far < 5.0, "{case}: a point moved {far} mm");
+            } else {
+                let slid = 2.0 / f64::to_radians(lean).det_sin();
+                assert!((far - slid).abs() < 1e-6, "{case}: the arc moved {far} mm, not {slid}");
+            }
+        }
+    }
+}
+
 /// #40731: one edit gives the corners a new radius and takes a copy out of a pattern drawn before
 /// them, so the corners' points move up the list. The edit goes through as it did before, with the
 /// outline still square: by one formula, by two parameters, and with a second pattern growing by the
