@@ -50,6 +50,7 @@ use crate::query::face::p2::{
     curve_on_classify, curve_on_classify_mut, point_classify, CurveOnClassifyBrep,
     CurveOnClassifyObjects, FaceBrep, PointClassifyOptions,
 };
+use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
 use crate::topology::brep::p1 as bp1;
@@ -345,6 +346,40 @@ impl ArenaPair<'_> {
     fn brep_r(&self, h: H) -> crate::Result<&Brep> {
         self.brep(h)
             .ok_or_else(|| invalid("handle names an absent B-rep"))
+    }
+
+    /// Whether face `f` and `other`, a face of the other operand, pass through each other at
+    /// `point`, on both within `tolerance`: their normals there are more than the angle of
+    /// coincident tangents apart ([`COINCIDENT_TANGENT_SINE`]). `false` where they touch, and
+    /// where `other` is no face or either has no normal at the point.
+    fn faces_cross_at(
+        &mut self,
+        k: &Kernel,
+        f: H,
+        other: Option<H>,
+        point: Point3,
+        tolerance: f64,
+    ) -> crate::Result<bool> {
+        let Some(other) = other.filter(|o| o.kind == K_FACE) else {
+            return Ok(false);
+        };
+        let mut normals = Vec::new();
+        for h in [f, other] {
+            let b = self.brep_m(h)?;
+            let Some(u) = b.face(fid(h))?.faceuse else {
+                return Ok(false);
+            };
+            match crate::query::api_queries::face_normal_at_point(k, b, fid(h), point, tolerance, u)
+            {
+                Ok(Some(n)) => normals.push(n.value),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                _ => return Ok(false),
+            }
+        }
+        let &[n, m] = normals.as_slice() else {
+            return Ok(false);
+        };
+        Ok(n.cross(m).length() > COINCIDENT_TANGENT_SINE)
     }
 
     fn brep_m(&mut self, h: H) -> crate::Result<&mut Brep> {
@@ -1107,6 +1142,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         k: &Kernel,
         topo: H,
         found: Option<H>,
+        other: Option<H>,
         other_class: PointClassType,
         point: Point3,
         tolerance: f64,
@@ -1153,7 +1189,18 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                         }
                     }
                 }
-                if !slit_sibling {
+                // (tangency-labs/solidcraft#40935) nor where a face passes through an edge or
+                // vertex of others of its own shell with no edge of its own there: the solid
+                // touches itself (a hole's flat floor on the wall of a bore), and a curve in
+                // that face has its split point in the face. Only where the other operand's face
+                // crosses it there: a second floor that touches the bore along the same line
+                // parts nothing, and its vertex would be left in the bore's face.
+                let touches_itself = !slit_sibling
+                    && topo.kind == K_FACE
+                    && found.kind != K_FACE
+                    && other_class == PointClassType::Face
+                    && self.faces_cross_at(k, topo, other, point, tolerance)?;
+                if !slit_sibling && !touches_itself {
                     return Ok(None);
                 }
             }

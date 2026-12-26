@@ -479,9 +479,11 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
     /// classification found `found`, an object `topo` is not connected to. `other_class`
     /// is the other operand's whole-B-rep classification at `point`, used on same-shell
     /// back-to-back slits to avoid punching an interior vertex loop onto a slit face when
-    /// the other operand only grazes `point` along an edge or vertex. `None` unless
+    /// the other operand only grazes `point` along an edge or vertex. `other` is the other
+    /// operand's object the curve through `point` lies on. `None` unless
     /// `found` lies on another shell of the B-rep than `topo` (two solids touching
-    /// there) or across a back-to-back slit on the same shell, or when the point is not
+    /// there), across a back-to-back slit on the same shell, or where that shell touches
+    /// itself and `other` crosses `topo` (#40935), or when the point is not
     /// on `topo` within `tolerance`; the default (an owner with no B-rep behind its
     /// handles) has no such classification.
     ///
@@ -494,6 +496,7 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         _k: &Kernel,
         _topo: O,
         _found: Option<O>,
+        _other: Option<O>,
         _other_class: PointClassType,
         _point: Point3,
         _tolerance: f64,
