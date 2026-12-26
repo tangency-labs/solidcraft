@@ -1332,6 +1332,8 @@ pub struct Tokens {
     pub preview_sketch: Color32,
     /// Removed material in a feature preview (translucent).
     pub preview_cut: Color32,
+    /// A tool design's body tagged Remove (Amalgam Tag, translucent), apart from a running cut.
+    pub amalgam_remove: Color32,
     /// Navigator faces, outline and labels.
     pub navigator_face: Color32,
     pub navigator_border: Color32,
@@ -1745,6 +1747,7 @@ impl Tokens {
             preview_new: view.preview_new,
             preview_sketch: view.preview_sketch,
             preview_cut: view.preview_cut,
+            amalgam_remove: view.amalgam_remove,
             navigator_face: view.navigator_face,
             navigator_border: view.navigator_border,
             navigator_text: view.navigator_text,

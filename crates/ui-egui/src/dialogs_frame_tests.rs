@@ -1437,6 +1437,27 @@ fn a_placed_models_preview_keeps_the_ghost_colour() {
     assert_eq!(drawn.into_iter().collect::<Vec<_>>(), [colors.new_body], "in the ghost colour, its alpha {}", colors.new_body[3]);
 }
 
+/// A body an Amalgam Tag labels Remove is drawn in magenta at 20 %, and the Add body inside it as
+/// before. Its own look comes back when the tag is suppressed, and nothing is saved on the body.
+#[test]
+fn a_body_tagged_remove_is_a_see_through_ghost_until_the_tag_goes() {
+    let mut app = app_with(&[
+        ("solid.box", json!({"length": 20, "width": 20, "height": 6, "body_name": "Pocket"})),
+        ("solid.box", json!({"length": 8, "width": 8, "height": 4, "corner": [6, 6, 1], "body_name": "Boss", "operation": "new"})),
+    ]);
+    let (pocket, boss) = (drawn(&app, "Pocket"), drawn(&app, "Boss"));
+    assert_eq!(pocket[3], 255, "solid before it is tagged");
+    let tag = app.run("solid.amalgam_tag", json!({"remove": "Pocket", "add": "Boss"})).unwrap()["feature"].clone();
+    let alpha = crate::viewport::glass_alpha(0.2, 1.0);
+    assert_eq!(drawn(&app, "Pocket"), [255, 0, 255, alpha]);
+    assert_eq!(drawn(&app, "Boss"), boss, "an Add body keeps its look");
+    let st = crate::open_meshing::shown_world(&app);
+    assert!(crate::viewport::tool_ghosted(&app, &model_body(&st, "Pocket")));
+    assert!(app.session.doc.model_body_opacity(&model_body(&st, "Pocket")) >= 1.0, "the look is not saved on the body");
+    app.run("timeline.suppress", json!({"feature": tag})).unwrap();
+    assert_eq!(drawn(&app, "Pocket"), pocket, "its own look is back");
+}
+
 #[test]
 fn with_ghosting_off_members_draw_and_pick_as_today() {
     let mut app = railed_box();

@@ -1329,25 +1329,7 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
         return Err(bad(cmd, format!("give `{fk}` or `{other}`, not both")));
     }
     let st = s.model.state();
-    let (frame, on) = match v.get("sketch") {
-        Some(sk) => {
-            let sketch = super::features::sketch_id(s, Some(sk), cmd, &fk)?;
-            let frame = match sketch_frame_id(v) {
-                Some(SketchFrameId::Point(point)) => AlignFrame::SketchPoint { sketch: SketchId(sketch), point },
-                Some(SketchFrameId::Curve(curve)) => AlignFrame::SketchCurve { sketch: SketchId(sketch), curve },
-                None => return Err(bad(cmd, format!("`{fk}`: a sketch frame takes `point` or `curve` (an id of 1 to {MAX_SKETCH_ID} characters)"))),
-            };
-            (frame, s.doc.feature(sketch).map_or(0, |f| f.component))
-        }
-        None => {
-            // On its part, in the part's own coordinates: the same in every copy of a
-            // sub-assembly the part is in, wherever it was picked.
-            let picked = super::joints::origin_param(s, Some(v), cmd)?;
-            let origin = solidcraft_doc::joints::JointOrigin::new(picked.part(), picked.snap);
-            let on = super::joints::component_of(s, origin.occurrence);
-            (AlignFrame::Origin { origin: Box::new(origin) }, on)
-        }
-    };
+    let (frame, on) = frame_param(s, v, cmd, &fk)?;
     // The move is worked out in that component's coordinates: every body must be in it, and a
     // component placed twice would not say which placement the picks were made in.
     if bodies.iter().any(|b| st.body(b).map_or(0, |b| s.doc.model_body_component(b)) != on) {
@@ -1362,6 +1344,29 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
         frame.resolve(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
     }
     Ok(Some(frame))
+}
+
+/// Shared frame reader for Align sides and an Amalgam Tag seat.
+pub(super) fn frame_param(s: &Session, v: &Value, cmd: &str, key: &str) -> Result<(AlignFrame, u64)> {
+    Ok(match v.get("sketch") {
+        Some(sk) => {
+            let sketch = super::features::sketch_id(s, Some(sk), cmd, key)?;
+            let frame = match sketch_frame_id(v) {
+                Some(SketchFrameId::Point(point)) => AlignFrame::SketchPoint { sketch: SketchId(sketch), point },
+                Some(SketchFrameId::Curve(curve)) => AlignFrame::SketchCurve { sketch: SketchId(sketch), curve },
+                None => return Err(bad(cmd, format!("`{key}`: a sketch frame takes `point` or `curve` (an id of 1 to {MAX_SKETCH_ID} characters)"))),
+            };
+            (frame, s.doc.feature(sketch).map_or(0, |f| f.component))
+        }
+        None => {
+            // On its part, in the part's own coordinates: the same in every copy of a
+            // sub-assembly the part is in, wherever it was picked.
+            let picked = super::joints::origin_param(s, Some(v), cmd)?;
+            let origin = solidcraft_doc::joints::JointOrigin::new(picked.part(), picked.snap);
+            let on = super::joints::component_of(s, origin.occurrence);
+            (AlignFrame::Origin { origin: Box::new(origin) }, on)
+        }
+    })
 }
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {

@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.solid_amalgam_tag": "Amalgam Tag",
+    "feature_name.AmalgamTag": "Amalgam Tag",
+    "ui.feature_kind.amalgam_tag": "Amalgam Tag"
+  },
+  "ar": {
+    "cmd.solid_amalgam_tag": "وسم الملغم",
+    "feature_name.AmalgamTag": "وسم الملغم",
+    "ui.feature_kind.amalgam_tag": "وسم الملغم"
+  },
+  "de": {
+    "cmd.solid_amalgam_tag": "Amalgam-Kennzeichnung",
+    "feature_name.AmalgamTag": "Amalgam-Kennzeichnung",
+    "ui.feature_kind.amalgam_tag": "Amalgam-Kennzeichnung"
+  },
+  "he": {
+    "cmd.solid_amalgam_tag": "תג אמלגם",
+    "feature_name.AmalgamTag": "תג אמלגם",
+    "ui.feature_kind.amalgam_tag": "תג אמלגם"
+  },
+  "ja": {
+    "cmd.solid_amalgam_tag": "アマルガムタグ",
+    "feature_name.AmalgamTag": "アマルガムタグ",
+    "ui.feature_kind.amalgam_tag": "アマルガムタグ"
+  },
+  "ko": {
+    "cmd.solid_amalgam_tag": "아말감 태그",
+    "feature_name.AmalgamTag": "아말감 태그",
+    "ui.feature_kind.amalgam_tag": "아말감 태그"
+  },
+  "vi": {
+    "cmd.solid_amalgam_tag": "Thẻ Amalgam",
+    "feature_name.AmalgamTag": "Thẻ Amalgam",
+    "ui.feature_kind.amalgam_tag": "Thẻ Amalgam"
+  },
+  "zh": {
+    "cmd.solid_amalgam_tag": "融合标签",
+    "feature_name.AmalgamTag": "融合标签",
+    "ui.feature_kind.amalgam_tag": "融合标签"
+  }
+}

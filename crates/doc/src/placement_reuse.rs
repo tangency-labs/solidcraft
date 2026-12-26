@@ -1246,6 +1246,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         FeatureKind::NewerFileFeature { .. } => false,
         // Records the occurrences' placements: it reads them by definition.
         FeatureKind::CapturePosition { .. } => false,
+        // Its seat may read another component's geometry. Recheck the tag after a placement.
+        FeatureKind::AmalgamTag { .. } => false,
         // Not classified yet: their inputs have not been checked against the rule above. Give a kind
         // its own arm, with a test, once every input it reads is known to be in its component. There
         // is no catch-all on purpose: a new kind cannot compile until it is placed in one of these.

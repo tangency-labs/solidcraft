@@ -371,6 +371,7 @@ fn has_legacy_names(doc: &Document) -> bool {
             {
                 return true;
             }
+            FeatureKind::AmalgamTag { seat: Some(crate::AlignFrame::Origin { origin }), .. } if marked_origin(origin) => return true,
             _ => {}
         }
         let encoded = match &f.kind {

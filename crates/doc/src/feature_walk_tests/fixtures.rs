@@ -513,6 +513,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("mesh_reduce", json!({"type": "mesh_reduce", "body": "B", "triangle_count": 10})),
         ("mesh_import", json!({"type": "mesh_import", "file": "a.stl", "meshes": []})),
         ("repair", json!({"type": "repair", "body": "B", "gap": "repair.gap", "patch_holes": true})),
+        (
+            "amalgam_tag",
+            json!({"type": "amalgam_tag", "remove": ["B"], "add": ["B"], "new": ["B"], "seat": {"type": "sketch_point", "sketch": 1, "point": "p"}}),
+        ),
     ]
 }
 

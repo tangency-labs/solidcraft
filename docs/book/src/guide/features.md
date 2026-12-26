@@ -985,3 +985,18 @@ including after a joined extrusion and in a rotated component occurrence. The cu
 the current material into axial sections, preserving the hole through undo, redo, and reopen.
 Walls that cannot be qualified as a parallel extrusion still use the general Boolean path
 and may report an unsupported coincident-surface operation atomically.
+
+## Amalgam Tag
+
+`solid.amalgam_tag` makes the current design a reusable tool by labelling its bodies
+`remove`, `add` or `new`. A body has one role. Remove and Add bodies must be closed
+solids; mesh bodies are refused. Remove runs before Add whenever the tool is placed.
+The tag changes no geometry. Its `name` distinguishes it from other tags in the design.
+A Remove body is drawn see-through in magenta, so the Add and New bodies inside it show. It
+keeps its own appearance, which comes back when the tag no longer removes it. A theme file
+can set the colour as `amalgam_remove`.
+
+The optional `seat` uses the same frame picks as Align's `from_frame`: a sketch point,
+a sketch circle's centre or a joint origin. Without it, the seat is the design origin.
+A body rename follows through to its tags; a missing body makes its tag report an error.
+Tags can be edited with the timeline commands and are checked again on rebuild.
