@@ -94,6 +94,7 @@ mod distance;
 mod draft_corners;
 mod eval_geometry;
 pub mod exact;
+mod extend_crossing;
 mod face_debug;
 mod face_flux;
 #[cfg(test)]
@@ -305,6 +306,7 @@ pub use blend::blend_edges;
 pub use blend::blend_edges_along;
 pub use blend::blend_too_large;
 pub use blend::built_fit_note;
+pub use blend::chamfer_angle_builds;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_max_why;
@@ -702,6 +704,7 @@ pub use solidcraft_smlib::trace as smlib_trace;
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::write_kernel_profiles;
 
+pub use extend_crossing::extension_crossings;
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
@@ -956,6 +959,7 @@ pub use topo::cylinder_start_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::running_on_vertices;
+pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;
