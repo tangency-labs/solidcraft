@@ -9541,3 +9541,32 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
     }
     assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
+
+/// The bodies of one imported STEP file have the same edge names. A joint on an edge of the second
+/// or third body sits on that edge; it used to sit, without an error, on the first body's.
+#[test]
+fn a_joint_on_an_edge_of_an_imported_body_sits_on_that_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-joint-edge-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let step = dir.join("blocks.step");
+    let mut source = Session::default();
+    for (name, x) in [("A", 0), ("B", 80), ("C", 160)] {
+        let block = json!({"length": 40, "width": 40, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name});
+        run(&mut source, "solid.box", block);
+    }
+    run(&mut source, "file.export", json!({"path": step}));
+
+    let mut s = Session::default();
+    let blocks = run(&mut s, "file.insert_step", json!({"path": step}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.ground", json!({"occurrence": blocks, "grounded": true}));
+    for (name, x) in [("OnA", 20.0), ("OnB", 100.0), ("OnC", 180.0)] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let part = run(&mut s, "component.create", json!({"name": name, "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let (a, b) = (json!({"occurrence": blocks, "edge": [x, 0, 10]}), json!({"occurrence": part, "point": [0, 0, 0], "z": [0, 0, 1]}));
+        run(&mut s, "joint.create", json!({"type": "rigid", "name": name, "flip": true, "a": a, "b": b}));
+        let at = s.doc.occurrences.iter().find(|o| o.id == part).unwrap().transform[3];
+        assert!((at[0] - x).abs() < 1e-6 && at[1].abs() < 1e-6 && (at[2] - 10.0).abs() < 1e-6, "{name} sits at {at:?}, not on its edge at x = {x}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
