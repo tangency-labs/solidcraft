@@ -2569,6 +2569,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         face_bodies: Vec<BodyName>,
         plane: PlaneRef,
+        // The tool face is picked (and named), so the split follows it (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<FaceAt>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2869,13 +2871,21 @@ pub enum FeatureKind {
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
-    /// Turns one frame member about its own line: the step's `angle` is added to the member's own
+    /// Turns one frame member about its own line, and may move it square to that line: the step's `angle` is added to the member's own
     /// `angle` for that line, about the centre of the profile (`eval_frame::member_turns`, the
     /// latest active step winning); the member is rebuilt turned.
     FrameMemberTurn {
         member: crate::end_cap::Member,
         #[walk(angle = "Angle")]
         angle: Expr,
+        /// How far the member stands from where the Frame Member laid it, along its profile's x and y as they lie
+        /// before this turn, so another angle turns it about where it stands. None: not moved.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Move Across")]
+        move_across: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Move Up")]
+        move_up: Option<Expr>,
     },
     /// Structural members (#4003): one body per selected line, arc or pair of points,
     /// or one continuous tangent sketch path. Ordinary straight members retain corner processing.
@@ -4585,6 +4595,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        // A face it goes up to is picked (and named), so the extension follows it (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ExtendTo>,
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
@@ -4821,6 +4833,8 @@ pub enum FeatureKind {
     SurfaceTrim {
         body: BodyName,
         plane: PlaneRef,
+        // The tool face is picked (and named), so the trim follows it (#38548).
+        #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<FaceAt>,
         /// The complete bounded cutting sheet, or the cutting solid. Older designs use `tool` for one extended face.
@@ -5503,6 +5517,9 @@ pub struct FilletMid(pub FilletPosition, #[walk(length = "Mid radius")] pub Expr
 pub enum FilletStyle {
     #[default]
     Constant,
+    /// A constant round replacing a straight chamfer. The face picks are its two
+    /// planar supports followed by the named chamfer face to heal on rebuild.
+    AcrossChamfer,
     /// Replace a flat end with a round tangent to the end and both parallel sides.
     FullRound,
     /// `radius` is the chord: the width across the blend.
@@ -5573,7 +5590,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant | FilletStyle::FullRound => "Radius",
+            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",

@@ -9537,6 +9537,132 @@ fn split_face_edit_restores_named_targets_and_refuses_a_missing_face() {
     assert!(crate::dialogs_surface::commands(&app, &kind, &inputs, &extra).is_err());
 }
 
+/// The dialogs of Trim, Split Face and Extend open with the tool face the feature follows, where a
+/// parameter took it, not with the face that lies at the saved point now (#38548).
+#[test]
+fn surface_tool_dialogs_reopen_on_the_face_that_moved() {
+    for (command, params) in [
+        ("surface.trim", json!({"body":"Sheet","tool":{"body":"Tool","point":[40,30,20]},"keep":[10,30,2],"name":"Cut"})),
+        ("solid.split_face", json!({"body":"Sheet","faces":[[10,30,2]],"tool":{"body":"Tool","point":[40,30,20]},"name":"Cut"})),
+        ("surface.extend", json!({"body":"Sheet","edges":[[20,30,2]],"up_to":{"body":"Tool","point":[40,30,20]},"name":"Cut"})),
+    ] {
+        let long = if command == "surface.extend" { 20 } else { 100 };
+        let mut app = app_with(json!([
+            {"command":"parameters.add","params":{"name":"X","expression":"40 mm"}},
+            {"command":"solid.box","params":{"corner":["X",-5,-10],"length":10,"width":70,"height":40,"operation":"new","body_name":"Tool"}},
+            {"command":"sketch.create","params":{"plane":"XY","offset":2,"name":"K"}},
+            {"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[long,60]}},
+            {"command":"sketch.finish","params":{}},
+            {"command":"surface.patch","params":{"sketch":"K","body_name":"Sheet"}},
+            {"command":command,"params":params}
+        ]));
+        app.session.execute("parameters.change", &json!({"name":"X","expression":"30 mm"})).unwrap();
+        let cut = app.session.doc.find_feature("Cut").unwrap().id;
+        let before = app.session.doc.feature_index(cut).unwrap();
+        app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+        let dialog = crate::dialogs::for_feature(&app, cut, Some(before)).unwrap();
+        let tools: Vec<f64> = dialog
+            .inputs
+            .iter()
+            .flat_map(|input| &input.items)
+            .filter_map(|item| match item {
+                Sel::Face { body, point, .. } if body == "Tool" => Some(point.x),
+                _ => None,
+            })
+            .collect();
+        assert!(tools.len() == 1 && (tools[0] - 30.0).abs() < 1e-6, "{command}: {tools:?}");
+    }
+}
+
+/// Edit Feature and OK without a change keeps the flat tool face of a Trim or a Split Face a face,
+/// with its name, so the feature goes on following it (#38548). The sheet is 60 wide: cut at x = 40,
+/// 30 and 50, its piece from x = 0 is 2400, 1800 and 3000. `W` at 20 mm leaves the tool y -5 to 15,
+/// off the point picked at y = 30, and the face is still sent at a point inside its own edges. The
+/// tool is also in a part shown 7 mm along x, and a design saved without the name gets one on OK. A
+/// face the user picks in the window is a plane, as in a new Trim.
+#[test]
+fn an_unchanged_ok_keeps_the_flat_tool_face_of_a_trim_or_a_split_face() {
+    for (command, params) in [
+        ("surface.trim", json!({"body":"Sheet","tool":{"body":"Tool","point":[40,30,20]},"keep":[10,30,2],"name":"Cut"})),
+        ("solid.split_face", json!({"body":"Sheet","faces":[[10,30,2]],"tool":{"body":"Tool","point":[40,30,20]},"name":"Cut"})),
+    ] {
+        for (shift, named) in [(0.0, true), (7.0, true), (0.0, false)] {
+            let case = format!("{command}, shifted {shift}, named {named}");
+            let at = |x: f64| format!("{} mm", x - shift);
+            let mut steps = vec![
+                json!({"command":"parameters.add","params":{"name":"X","expression":at(40.0)}}),
+                json!({"command":"parameters.add","params":{"name":"W","expression":"70 mm"}}),
+            ];
+            if shift != 0.0 {
+                steps.push(json!({"command":"component.create","params":{"name":"ToolPart","grounded":false}}));
+            }
+            let tool = json!({"corner":["X",-5,-10],"length":10,"width":"W","height":40,"operation":"new","body_name":"Tool"});
+            steps.push(json!({"command":"solid.box","params":tool}));
+            if shift != 0.0 {
+                steps.push(json!({"command":"component.activate","params":{"component":"root"}}));
+                let by = json!({"occurrence":"ToolPart:1","space":"world","translate":[shift,0,0],"capture":true});
+                steps.push(json!({"command":"occurrence.move","params":by}));
+            }
+            steps.extend([
+                json!({"command":"sketch.create","params":{"plane":"XY","offset":2,"name":"K"}}),
+                json!({"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[100,60]}}),
+                json!({"command":"sketch.finish","params":{}}),
+                json!({"command":"surface.patch","params":{"sketch":"K","body_name":"Sheet"}}),
+                json!({"command":command,"params":params.clone()}),
+            ]);
+            let mut app = app_with(serde_json::Value::Array(steps));
+            if !named {
+                let mut saved: serde_json::Value = serde_json::from_str(&app.session.doc.to_json()).unwrap();
+                for feature in saved["features"].as_array_mut().unwrap() {
+                    feature.as_object_mut().unwrap().remove("face_names");
+                }
+                app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&saved.to_string()).unwrap());
+            }
+            let cut = app.session.doc.find_feature("Cut").unwrap().id;
+            let marker = app.session.doc.marker;
+            let before = app.session.doc.feature_index(cut).unwrap();
+            // Trim leaves the piece from x = 0; Split Face leaves it beside the rest of the 100 mm.
+            let cut_at = |app: &mut crate::SolveApp, x: f64| {
+                let faces = app.session.execute("model.faces", &json!({"body":"Sheet"})).unwrap();
+                let areas: Vec<f64> = faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+                let pieces = if command == "surface.trim" { 1 } else { 2 };
+                let piece = areas.iter().copied().fold(f64::INFINITY, f64::min);
+                assert!(areas.len() == pieces && (piece - 60.0 * x).abs() < 1e-6, "{case}, x = {x}: {areas:?}");
+            };
+            cut_at(&mut app, 40.0);
+            for (narrow, x) in [(false, 40.0), (true, 30.0)] {
+                if narrow {
+                    app.session.execute("parameters.change", &json!({"name":"W","expression":"20 mm"})).unwrap();
+                    app.session.execute("parameters.change", &json!({"name":"X","expression":at(x)})).unwrap();
+                }
+                app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+                let mut dialog = crate::dialogs::for_feature(&app, cut, marker).unwrap();
+                let sent = apply_commands(&app, &dialog).unwrap().remove(0);
+                assert_eq!(sent.0, "timeline.redefine", "{case}");
+                let made = &sent.1["params"];
+                assert!(made.get("plane").is_none() && made.get("_kept_tool").is_none(), "{case}: {made}");
+                assert_eq!(made["tool"]["body"], "Tool", "{case}: {made}");
+                let y = made["tool"]["point"][1].as_f64().unwrap();
+                assert!(!narrow || (y > -5.0 && y < 15.0), "{case}: {made}");
+                dialog.inputs[1].items = vec![crate::dialogs::face_sel_on(&app.session, Some("Tool"), Vec3::new(x, 5.0, 10.0)).unwrap()];
+                let picked = apply_commands(&app, &dialog).unwrap().remove(0).1["params"].clone();
+                assert!(picked.get("tool").is_none() && picked["plane"]["normal"].is_array(), "{case}: {picked}");
+                app.session.execute("timeline.roll_to", &json!({"position":marker})).unwrap();
+                app.session.execute(&sent.0, &sent.1).unwrap();
+                let feature = app.session.doc.feature(cut).unwrap();
+                assert!(feature.face_names.last().is_some_and(|name| !name.is_empty()), "{case}: {:?}", feature.face_names);
+                cut_at(&mut app, x);
+                if !named {
+                    break;
+                }
+            }
+            let r = app.session.execute("parameters.change", &json!({"name":"X","expression":at(50.0)})).unwrap();
+            assert_eq!(r["errors"], json!([]), "{case}: {r}");
+            cut_at(&mut app, 50.0);
+        }
+    }
+}
+
 /// #16400: Plane Through Three Points takes a point on a mesh body's surface, the exact point of
 /// the triangle under the pointer.
 #[test]

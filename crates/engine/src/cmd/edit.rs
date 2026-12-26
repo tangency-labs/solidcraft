@@ -3507,6 +3507,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             }
             let (distance2, flip) = match style {
                 FilletStyle::Constant => (None, false),
+                FilletStyle::AcrossChamfer => return Err("remove this fillet to restore the earlier chamfer".into()),
                 FilletStyle::FullRound => return Err("cannot convert a full round to a chamfer".into()),
                 FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
                 FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
@@ -5129,6 +5130,7 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                 }
             }
             solidcraft_doc::FilletStyle::Constant
+            | solidcraft_doc::FilletStyle::AcrossChamfer
             | solidcraft_doc::FilletStyle::FullRound
             | solidcraft_doc::FilletStyle::Chord
             | solidcraft_doc::FilletStyle::Curvature => {}
