@@ -689,6 +689,8 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
 /// refused for it. A bar's top rim and the foot of a post on it that touches that side.
 #[test]
 fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
     let bar = crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
     let post = crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap();
     let body = crate::boolean::boolean(bar, post, crate::BooleanOp::Union)
