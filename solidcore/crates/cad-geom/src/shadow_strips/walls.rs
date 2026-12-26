@@ -103,7 +103,7 @@ pub(super) fn stuck(
             .any(|&e| (height_at(e, right) - height_at(e, left)).abs() > SAME_LIMIT)
             || over.iter().any(|b| !b.level);
         let long = (right - left) * wall.course.scale() > SHORT;
-        out.divided |= sloping && long;
+        out.sloped |= sloping;
         let parts = if sloping && long { tol.steps.max(1) } else { 1 };
         let width = (right - left) / parts as f64;
         for part in 0..parts {

@@ -169,8 +169,8 @@ pub struct Shaded {
     pub blocked: f64,
     /// What only a face that could not be read may cover.
     pub unsure: f64,
-    /// `false` when a stretch of a wall was tilted or round and was divided, which makes the
-    /// areas approximate.
+    /// `false` when a stretch of a wall sloped: its own edge, or what lies over it, was tilted
+    /// or round, which makes the areas approximate.
     pub level: bool,
     /// Some of it is blocked, and no part is free or unsure.
     pub whole: bool,
@@ -254,11 +254,11 @@ fn shade_on(
     // wrong.
     let mut alone: Vec<Alone<'_>> = Vec::with_capacity(parts.len());
     for part in parts {
-        let Part::Exact(patch) = part else {
-            alone.push(Alone::Unread);
-            continue;
+        let found = match part {
+            Part::Exact(patch) => Alone::of(patch, &view, tol, poll),
+            Part::Unread { .. } => poll.tick(1).map(|()| Alone::Unread),
         };
-        match Alone::of(patch, &view, tol, poll) {
+        match found {
             Ok(found) => alone.push(found),
             Err(Halt::Stopped) => return Err(Halt::Stopped),
             Err(Halt::Spent) => break,
@@ -520,8 +520,12 @@ impl Cover<'_> {
                 for b in near {
                     let edges = u32::try_from(b.seen.edges.len()).unwrap_or(u32::MAX);
                     poll.tick(edges)?;
-                    if let Ok(Some(seen)) = Seen::new(b.patch, &view, b.seen.side) {
-                        blockers.push(seen);
+                    match Seen::new(b.patch, &view, b.seen.side) {
+                        Ok(Some(seen)) => blockers.push(seen),
+                        // No outline on that side in this view: it casts no shadow here.
+                        Ok(None) => {}
+                        // It may cover the face, and where is not known.
+                        Err(_) => return Ok(None),
                     }
                 }
                 let blockers: Vec<&Seen> = blockers.iter().collect();
@@ -553,7 +557,7 @@ struct Sum {
     edge_on: f64,
     blocked: f64,
     unsure: f64,
-    divided: bool,
+    sloped: bool,
     widest: Option<(f64, Vec3)>,
     by: BTreeSet<usize>,
 }
@@ -564,7 +568,7 @@ impl Sum {
         self.total += found.total;
         self.blocked += found.blocked;
         self.unsure += found.unsure;
-        self.divided |= found.divided;
+        self.sloped |= found.sloped;
         self.by.extend(found.by);
         if let Some(piece) = found.widest
             && self.widest.is_none_or(|(widest, _)| piece.0 > widest)
@@ -582,7 +586,7 @@ impl Sum {
             edge_on: self.edge_on,
             blocked: self.blocked,
             unsure: self.unsure,
-            level: !self.divided,
+            level: !self.sloped,
             whole: self.blocked > 0.0 && free + self.unsure <= 1e-9 * self.total,
             at: self.widest.map(|(_, at)| at),
             blocked_by: self.by.into_iter().collect(),
@@ -669,9 +673,10 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
     if patch.rings.is_empty() || patch.rings.iter().any(|ring| ring.len() < 2) {
         return None;
     }
-    // A round face can bulge past its corners.
+    // A round face can bulge past its corners: with its corners on one side only, as far as
+    // twice its radius.
     let grow = match patch.shape {
-        Shape::Cylinder { radius, .. } => radius.abs(),
+        Shape::Cylinder { radius, .. } => 2.0 * radius.abs(),
         Shape::Plane { .. } | Shape::Box => 0.0,
     };
     let mut low = [f64::INFINITY; 3];
@@ -816,11 +821,13 @@ mod tests {
 
     use cad_values::Vec3;
 
+    use super::grid::Grid;
+    use super::seen::Seen;
     use super::strips::tests::{SAG, arc, cylinder, flat, near, rect, tolerances, v};
     use super::walls::tests::{circle, read, shelf, upright_wall, wall};
     use super::{
-        Halt, Part, Patch, Poll, Shade, Shaded, Shades, Shape, Tolerances, faces_away,
-        outline_area, shade, shade_on,
+        Blocker, Cover, Halt, Judged, Part, Patch, Poll, Shade, Shaded, Shades, Shape, Tolerances,
+        View, faces_away, outline_area, shade, shade_on,
     };
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
@@ -1179,17 +1186,18 @@ mod tests {
 
     #[test]
     fn an_open_wall_blocks_as_a_box() {
-        // A round wall whose loop runs up a seam and back holds no area. Its corners, grown
-        // by the radius 5, are the box x 0..10, y -5..5, z -5..15.
+        // A round wall whose loop runs up a seam and back holds no area. It may reach twice its
+        // radius from the seam, so its corners grown by 2 × 5 are the box x -5..15, y -10..10,
+        // z -10..20.
         let seam = vec![v(5.0, 0.0, 0.0), v(5.0, 0.0, 10.0)];
         let line = cylinder(v(0.0, 0.0, 0.0), z(), 5.0, 1.0, vec![seam]);
         let parts = [
-            exact(0, rect(-10.0, -10.0, 20.0, -10.0, 10.0, true)),
+            exact(0, rect(-20.0, -10.0, 20.0, -10.0, 10.0, true)),
             exact(1, line),
         ];
         let got = run(&parts, z());
-        // 30 × 20, of it 10 × 10 under the box.
-        areas(&got, 0, [500.0, 0.0, 0.0, 0.0, 100.0], 1e-9);
+        // 30 × 20, of it 20 × 20 under the box.
+        areas(&got, 0, [200.0, 0.0, 0.0, 0.0, 400.0], 1e-9);
         assert_eq!(got.parts[1], Shade::Unread);
 
         // A flat one has no shadow to speak of, and is not measured either.
@@ -1456,5 +1464,84 @@ mod tests {
         // Half the top, 5 × 10, lies under a face that faces the same way.
         areas(&got, 0, [50.0, 0.0, 0.0, 50.0, 0.0], 1e-9);
         assert_eq!(measured(&got, 0).blocked_by, [6]);
+    }
+
+    #[test]
+    fn a_short_stretch_under_a_steep_roof_is_not_level() {
+        // A wall 0.04 long, too short to be divided, under a roof that rises 4 over it.
+        let roof = flat(
+            v(0.0, 100.0, -1.0),
+            &[
+                v(10.0, 0.0, 5.0),
+                v(40.0, 0.0, 5.0),
+                v(40.0, 0.04, 9.0),
+                v(10.0, 0.04, 9.0),
+            ],
+        );
+        let parts = [
+            exact(0, upright_wall(0.0, 0.04, 0.0, 10.0)),
+            exact(1, roof),
+            exact(2, shelf(2, 0.0, 0.0, 0.04, true)),
+        ];
+        let got = run(&parts, z());
+        // Read at y = 0.02, where the roof is at 7: 0.04 × 7 of 0.04 × 10.
+        areas(&got, 0, [0.0, 0.0, 0.12, 0.28, 0.0], 1e-9);
+        assert!(!measured(&got, 0).level);
+    }
+
+    #[test]
+    fn unread_parts_alone_notice_a_stop_and_a_limit() {
+        let parts = [
+            unread(0, 0, v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)),
+            unread(1, 0, v(2.0, 0.0, 0.0), v(3.0, 1.0, 1.0)),
+        ];
+        let stopped = || true;
+        let mut poll = Poll::new(&stopped, None);
+        assert_eq!(
+            shade(&parts, z(), &tolerances(), &mut poll),
+            Err(Halt::Stopped)
+        );
+        let running = || false;
+        for (limit, spent) in [(0, true), (1, true), (2, false)] {
+            let mut poll = Poll::new(&running, Some(limit));
+            let got = shade(&parts, z(), &tolerances(), &mut poll).unwrap();
+            assert_eq!(got.parts, [Shade::Unread, Shade::Unread]);
+            assert_eq!(got.spent, spent, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn a_blocker_that_cannot_be_seen_again_leaves_the_round_face_unread() {
+        let view = View::along(z()).unwrap();
+        let hole = read(lying(-1.0));
+        let lid = read(rect(20.0, 0.0, 12.0, 0.0, 30.0, false));
+        // Seen along the direction as a lid, but its patch can't be read a second time.
+        let broken = Patch {
+            shape: Shape::Plane {
+                normal: v(0.0, 0.0, 0.0),
+            },
+            ..lid.clone()
+        };
+        let seen = |patch: &Patch, side| Seen::new(patch, &view, side).unwrap().unwrap();
+        let blockers = vec![
+            Blocker {
+                patch: &hole,
+                seen: seen(&hole, 1.0),
+            },
+            Blocker {
+                patch: &broken,
+                seen: seen(&lid, -1.0),
+            },
+        ];
+        let rects = blockers.iter().map(Blocker::rect).collect();
+        let cover = Cover {
+            grid: Grid::new(rects, 1),
+            blockers,
+            view,
+            tol: tolerances(),
+        };
+        let stopped = || false;
+        let got = cover.judge(&Judged::Faces(0..1), &mut Poll::new(&stopped, None));
+        assert_eq!(got, Ok(None));
     }
 }

@@ -27,9 +27,9 @@ pub(super) struct Covered {
     pub(super) widest: Option<(f64, Vec3)>,
     /// The faces that block some of it.
     pub(super) by: BTreeSet<usize>,
-    /// A stretch of a wall was tilted or round and long enough to be divided. Never set for a
-    /// region, which is summed without steps.
-    pub(super) divided: bool,
+    /// A stretch of a wall sloped: its own edge or a blocker over it was tilted or round.
+    /// Never set for a region, which is summed without steps.
+    pub(super) sloped: bool,
     /// The outline doesn't close, or the view or a tolerance is not a finite number: none of
     /// these numbers can be trusted.
     pub(super) open: bool,
