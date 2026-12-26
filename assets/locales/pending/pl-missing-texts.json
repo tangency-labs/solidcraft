@@ -246,7 +246,7 @@
     "diagnostic.profile_side_right": "na prawo od {curve}",
     "diagnostic.profile_sided_cut": "profil szkicu {sketch} leżący {sides} jest teraz przecięty inną krzywą; użyto części wewnątrz niego (liczba: {count}; wyspy wewnątrz pozostają otworami)",
     "diagnostic.profile_sided_shared": "żaden profil szkicu {sketch} nie leży już {sides}; użyto profilu, który leży tak samo względem {shared} z tych {total} krzywych",
-    "dialog.angle_plane_base_tip": "Wybierz płaszczyznę lub płaską ścianę albo zostaw puste, aby płaszczyzna przechodziła przez oś. Przy 0°: osie początkowe lub konstrukcyjne używają płaszczyzny XY wyrównanej do osi (XZ tylko wtedy, gdy sinus kąta względem pionu jest ≤ 1e-6); proste krawędzie wymagają przylegającej płaskiej ściany wzdłuż krawędzi; linie szkicu 2D używają płaszczyzny prostopadłej do szkicu.",
+    "dialog.angle_plane_base_tip": "Wybierz płaszczyznę lub płaską ścianę albo zostaw puste, aby płaszczyzna przechodziła przez oś. Przy 0°: osie początkowe lub konstrukcyjne używają płaszczyzny XY wyrównanej do osi (XZ tylko wtedy, gdy sinus kąta względem pionu jest ≤ 10⁻⁶); proste krawędzie wymagają przylegającej płaskiej ściany wzdłuż krawędzi; linie szkicu 2D używają płaszczyzny prostopadłej do szkicu.",
     "dialog.cone_face_tip": "Ściana lub wierzchołek modelu, na którym stoi stożek: kliknij tutaj, a potem kliknij go w widoku. Gdy puste, położenie wyznaczają X, Y i Z.",
     "dialog.custom_axis_help": "Własna oś\nKliknij, aby wybrać inną oś",
     "dialog.custom_axis_help_at": "Własna oś\nKrawędź lub ściana w punkcie {point}\nKliknij, aby wybrać inną oś",
