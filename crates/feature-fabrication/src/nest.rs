@@ -120,6 +120,9 @@ pub struct NestPart {
     pub id: String,
     /// Closed outer contour vertices in millimetres (implicit closing edge from last to first).
     pub contour: Vec<[f64; 2]>,
+    /// True when `contour` is a conservative bounding-box collision envelope synthesized for an
+    /// unclosed DXF part (so exporters and cut-length/pierce estimates must skip `contour`).
+    pub outer_is_envelope: bool,
     /// Number of copies to place.
     pub quantity: usize,
     /// Allowed rotation angles in degrees. Empty defaults to `[0.0]`.
@@ -141,6 +144,8 @@ pub struct Placement {
     pub rotation_deg: f64,
     /// Placed polygon vertices in sheet coordinates (ready for preview rendering or DXF export).
     pub contour: Vec<[f64; 2]>,
+    /// True when `contour` is a collision-only envelope (not a real cutting path).
+    pub outer_is_envelope: bool,
     /// Attached geometry (holes, bend lines, etch marks) transformed into sheet coordinates.
     pub attached: Vec<AttachedPath>,
 }
@@ -231,9 +236,9 @@ pub fn auto_rotations_for(contour: &[[f64; 2]]) -> Vec<f64> {
     }
 }
 
-/// Loads an ASCII DXF file's `LWPOLYLINE`, `LINE`, `CIRCLE`, and `ARC` entities into a
-/// [`NestPart`], applying optional per-layer role overrides (uppercase keys) and falling back to
-/// [`infer_layer_role`].
+/// Loads an ASCII DXF file's `LWPOLYLINE`, `LINE`, `CIRCLE`, and `ARC` entities from disk into a
+/// [`NestPart`]. Engine commands should read through `solidcraft_io::vfs` and call
+/// [`parse_dxf_part`] instead.
 pub fn load_dxf_part(
     path: &str,
     id: String,
@@ -242,11 +247,40 @@ pub fn load_dxf_part(
     overrides: &std::collections::BTreeMap<String, LayerRole>,
 ) -> std::result::Result<NestPart, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("could not read DXF `{path}`: {e}"))?;
+    parse_dxf_part(&text, path, id, quantity, rotations_deg, overrides)
+}
+
+/// Parses ASCII DXF text (honouring `$INSUNITS` conversion to millimetres) into a [`NestPart`],
+/// applying optional per-layer role overrides (uppercase keys) and falling back to
+/// [`infer_layer_role`].
+pub fn parse_dxf_part(
+    text: &str,
+    source_name: &str,
+    id: String,
+    quantity: usize,
+    rotations_deg: &[f64],
+    overrides: &std::collections::BTreeMap<String, LayerRole>,
+) -> std::result::Result<NestPart, String> {
     let mut pairs: Vec<(i32, String)> = Vec::new();
     let mut lines = text.lines();
     while let (Some(code_s), Some(val)) = (lines.next(), lines.next()) {
         if let Ok(code) = code_s.trim().parse::<i32>() {
             pairs.push((code, val.trim().to_string()));
+        }
+    }
+
+    // Detect DXF `$INSUNITS` header variable and scale coordinates into millimetres.
+    let mut unit_scale = 1.0_f64;
+    for w in pairs.windows(2) {
+        if w[0].0 == 9 && w[0].1.eq_ignore_ascii_case("$INSUNITS") && w[1].0 == 70 {
+            unit_scale = match w[1].1.parse::<i32>().unwrap_or(4) {
+                1 => 25.4,   // inches
+                2 => 304.8,  // feet
+                5 => 10.0,   // centimetres
+                6 => 1000.0, // metres
+                _ => 1.0,    // millimetres / unitless
+            };
+            break;
         }
     }
 
@@ -481,7 +515,7 @@ pub fn load_dxf_part(
     }
 
     if !all_min_x.is_finite() || all_max_x <= all_min_x || all_max_y <= all_min_y {
-        return Err(format!("DXF `{path}` has no usable cut geometry"));
+        return Err(format!("DXF `{source_name}` has no usable cut geometry"));
     }
 
     let mut best_idx = 0;
@@ -502,7 +536,9 @@ pub fn load_dxf_part(
         });
 
     let mut contour = Vec::new();
+    let outer_is_envelope;
     if best_encloses_all {
+        outer_is_envelope = false;
         for (idx, (layer, pts)) in cut_loops.into_iter().enumerate() {
             if idx == best_idx {
                 contour = pts;
@@ -512,13 +548,27 @@ pub fn load_dxf_part(
         }
     } else {
         // Fallback: safe outer bounding box enclosing every CUT loop, line, and arc.
+        // Marked as an envelope so exporters and cut-length/pierce estimates never treat it as a cut.
+        outer_is_envelope = true;
         contour = vec![[all_min_x, all_min_y], [all_max_x, all_min_y], [all_max_x, all_max_y], [all_min_x, all_max_y]];
         for (layer, pts) in cut_loops {
             attached.push(AttachedPath { layer, role: LayerRole::Cut, points: pts, closed: true });
         }
     }
 
-    Ok(NestPart { id, contour, quantity, rotations_deg: rotations_deg.to_vec(), attached })
+    if (unit_scale - 1.0).abs() > EPS {
+        for p in &mut contour {
+            p[0] *= unit_scale;
+            p[1] *= unit_scale;
+        }
+        for a in &mut attached {
+            for p in &mut a.points {
+                p[0] *= unit_scale;
+                p[1] *= unit_scale;
+            }
+        }
+    }
+    Ok(NestPart { id, contour, outer_is_envelope, quantity, rotations_deg: rotations_deg.to_vec(), attached })
 }
 
 /// A single unplaced copy together with the reason it could not be nested.
@@ -540,9 +590,9 @@ pub struct NestResult {
 }
 
 impl Placement {
-    /// Outer contour cutting length in millimetres.
+    /// Outer contour cutting length in millimetres (`0.0` when `contour` is a collision envelope).
     pub fn outer_cut_length_mm(&self) -> f64 {
-        polyline_length_mm(&self.contour, true)
+        if self.outer_is_envelope { 0.0 } else { polyline_length_mm(&self.contour, true) }
     }
 
     /// Total length of all attached `LayerRole::Cut` paths (holes, slots, open cuts) in mm.
@@ -562,11 +612,11 @@ impl SheetResult {
         self.placements.iter().map(Placement::cut_length_mm).sum()
     }
 
-    /// Total laser/plasma pierce points on this sheet (outer contours + attached CUT paths).
+    /// Total laser/plasma pierce points on this sheet (real outer contours + attached CUT paths).
     pub fn pierce_count(&self) -> usize {
         self.placements
             .iter()
-            .map(|pl| 1 + pl.attached.iter().filter(|a| a.role == LayerRole::Cut).count())
+            .map(|pl| usize::from(!pl.outer_is_envelope) + pl.attached.iter().filter(|a| a.role == LayerRole::Cut).count())
             .sum()
     }
 }
@@ -637,6 +687,7 @@ struct PreparedPart {
     area: f64,
     bbox_w: f64,
     bbox_h: f64,
+    outer_is_envelope: bool,
     orientations: Vec<Oriented>,
     attached: Vec<AttachedPath>,
     quantity: usize,
@@ -735,6 +786,7 @@ pub fn nest_parts_live(
             area,
             bbox_w,
             bbox_h,
+            outer_is_envelope: part.outer_is_envelope,
             orientations,
             attached: part.attached.clone(),
             quantity: part.quantity,
@@ -792,6 +844,7 @@ pub fn nest_parts_live(
                             position: pos,
                             rotation_deg: ori.rotation_deg,
                             contour: existing.last().map(|p| p.pts.clone()).unwrap_or_default(),
+                            outer_is_envelope: part.outer_is_envelope,
                             attached: transform_attached(&part.attached, ori, pos),
                         });
                     }
@@ -809,9 +862,9 @@ pub fn nest_parts_live(
                         unplaced.push(part.id.clone());
                         unplaced_reasons.push(UnplacedPart { id: part.id.clone(), reason: reason.clone() });
                         done_copies += 1;
-                    }
-                    if !on_step(done_copies, total_copies, &sheets) {
-                        break 'outer;
+                        if !on_step(done_copies, total_copies, &sheets) {
+                            break 'outer;
+                        }
                     }
                     break;
                 }
@@ -830,6 +883,7 @@ pub fn nest_parts_live(
                             position: pos,
                             rotation_deg: ori.rotation_deg,
                             contour,
+                            outer_is_envelope: part.outer_is_envelope,
                             attached: transform_attached(&part.attached, ori, pos),
                         }],
                         used_area,
@@ -1066,7 +1120,7 @@ mod tests {
     #[test]
     fn packs_four_rectangles_with_exact_margin_and_spacing() {
         let sheet = SheetSpec { width: 220.0, height: 220.0, margin_x: 10.0, margin_y: 10.0, spacing: 10.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Plate".into(), contour: rect(95.0, 95.0), quantity: 4, rotations_deg: vec![0.0], attached: Vec::new() }];
+        let parts = vec![NestPart { id: "Plate".into(), contour: rect(95.0, 95.0), outer_is_envelope: false, quantity: 4, rotations_deg: vec![0.0], attached: Vec::new() }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert_eq!(res.unplaced.len(), 0);
         assert_eq!(res.sheets.len(), 1);
@@ -1078,7 +1132,7 @@ mod tests {
     #[test]
     fn rotates_long_bar_to_fit_sheet() {
         let sheet = SheetSpec { width: 100.0, height: 300.0, margin_x: 5.0, margin_y: 5.0, spacing: 2.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Bar".into(), contour: rect(250.0, 20.0), quantity: 1, rotations_deg: vec![0.0, 90.0], attached: Vec::new() }];
+        let parts = vec![NestPart { id: "Bar".into(), contour: rect(250.0, 20.0), outer_is_envelope: false, quantity: 1, rotations_deg: vec![0.0, 90.0], attached: Vec::new() }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert!(res.unplaced.is_empty());
         assert_eq!(res.sheets.len(), 1);
@@ -1088,7 +1142,7 @@ mod tests {
     #[test]
     fn spills_excess_parts_onto_second_sheet() {
         let sheet = SheetSpec { width: 100.0, height: 100.0, margin_x: 0.0, margin_y: 0.0, spacing: 0.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Tile".into(), contour: rect(60.0, 60.0), quantity: 2, rotations_deg: vec![0.0], attached: Vec::new() }];
+        let parts = vec![NestPart { id: "Tile".into(), contour: rect(60.0, 60.0), outer_is_envelope: false, quantity: 2, rotations_deg: vec![0.0], attached: Vec::new() }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert!(res.unplaced.is_empty());
         assert_eq!(res.sheets.len(), 2);
@@ -1099,7 +1153,7 @@ mod tests {
     #[test]
     fn respects_max_sheets_cap() {
         let sheet = SheetSpec { width: 100.0, height: 100.0, margin_x: 0.0, margin_y: 0.0, spacing: 0.0, max_sheets: Some(1) };
-        let parts = vec![NestPart { id: "Tile".into(), contour: rect(60.0, 60.0), quantity: 3, rotations_deg: vec![0.0], attached: Vec::new() }];
+        let parts = vec![NestPart { id: "Tile".into(), contour: rect(60.0, 60.0), outer_is_envelope: false, quantity: 3, rotations_deg: vec![0.0], attached: Vec::new() }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert_eq!(res.sheets.len(), 1);
         assert_eq!(res.sheets[0].placements.len(), 1);
@@ -1122,6 +1176,7 @@ mod tests {
         let parts = vec![NestPart {
             id: "L".into(),
             contour: l_bracket(),
+            outer_is_envelope: false,
             quantity: 2,
             rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
             attached: Vec::new(),
@@ -1135,7 +1190,7 @@ mod tests {
     #[test]
     fn reports_oversized_parts_as_unplaced() {
         let sheet = SheetSpec { width: 100.0, height: 100.0, margin_x: 5.0, margin_y: 5.0, spacing: 2.0, max_sheets: None };
-        let parts = vec![NestPart { id: "Huge".into(), contour: rect(200.0, 200.0), quantity: 1, rotations_deg: vec![0.0, 90.0], attached: Vec::new() }];
+        let parts = vec![NestPart { id: "Huge".into(), contour: rect(200.0, 200.0), outer_is_envelope: false, quantity: 1, rotations_deg: vec![0.0, 90.0], attached: Vec::new() }];
         let res = nest_parts(&sheet, &parts).unwrap();
         assert!(res.sheets.is_empty());
         assert_eq!(res.unplaced, vec!["Huge".to_string()]);
@@ -1177,6 +1232,7 @@ mod tests {
         let parts = vec![NestPart {
             id: "Box".into(),
             contour: rect(100.0, 100.0),
+            outer_is_envelope: false,
             quantity: 2,
             rotations_deg: vec![0.0],
             attached: vec![
@@ -1206,5 +1262,20 @@ mod tests {
         assert!((b.width() - 100.0).abs() < 1.0, "width was {}", b.width());
         assert!((b.height() - 50.0).abs() < 1.0, "height was {}", b.height());
         assert_eq!(part.attached.len(), 1, "circle hole should stay attached inside semicircle");
+    }
+
+    #[test]
+    fn parses_dxf_inches_to_millimetres() {
+        let dxf = "\
+0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nLWPOLYLINE\n8\n0\n70\n1\n\
+10\n0\n20\n0\n10\n2\n20\n0\n10\n2\n20\n1\n10\n0\n20\n1\n\
+0\nENDSEC\n0\nEOF\n";
+        let part = parse_dxf_part(dxf, "inch.dxf", "InchPlate".into(), 1, &[0.0], &std::collections::BTreeMap::new()).unwrap();
+        let b = Bounds::of(&part.contour).unwrap();
+        assert!((b.width() - 50.8).abs() < 1e-6, "width was {}", b.width());
+        assert!((b.height() - 25.4).abs() < 1e-6, "height was {}", b.height());
+        assert!(!part.outer_is_envelope);
     }
 }
