@@ -242,19 +242,19 @@ fn passes_a_skin(k: &Kernel, b: &Brep, face: FaceId, by: Vec3) -> Result<bool> {
             .collect()
     };
     let own = shells(face)?;
-    let mut swept: Option<Extent3d> = None;
+    let mut others: Vec<FaceId> = Vec::new();
     for &g in b.face_list() {
-        if shells(g)?.iter().any(|s| own.contains(s)) {
-            continue;
+        if !shells(g)?.iter().any(|s| own.contains(s)) {
+            others.push(g);
         }
-        let swept = match &swept {
-            Some(swept) => swept,
-            None => {
-                let before = face_reach_box(k, b, face)?;
-                let after = Extent3d::from_points(before.min() + by, before.max() + by);
-                swept.insert(before.union(&after))
-            }
-        };
+    }
+    if others.is_empty() {
+        return Ok(false);
+    }
+    let before = face_reach_box(k, b, face)?;
+    let after = Extent3d::from_points(before.min() + by, before.max() + by);
+    let swept = before.union(&after);
+    for g in others {
         if !swept.are_disjoint(&face_reach_box(k, b, g)?, b.tolerance()) {
             return Ok(true);
         }
