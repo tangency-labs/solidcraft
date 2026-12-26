@@ -8033,9 +8033,13 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
 
     let h = Harness::new();
     let commands = solidcraft_engine_app::command_specs();
+    // Tools that were in review before definitions were required: exempt once they land. The list
+    // only shrinks (`cargo xtask ui-modules`), so every later tool gets the full check.
+    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(|id| commands.iter().any(|spec| spec.id == *id));
+    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).collect::<Vec<_>>().join("\n");
     let report = registration::audit(
         commands.iter().map(|spec| spec.id),
-        include_str!("../../../xtask/viewport-legacy.txt"),
+        &exempt,
         crate::tools::REGISTRATIONS,
         |id| solidcraft_engine_app::find_command(id)?.contract.map(|contract| contract.input_schema().as_value().clone()),
         |id| can_start_tool(&h.app, id),

@@ -840,7 +840,7 @@ fn registered_tool_accounts_for_collapsed_fields_and_every_command_input() {
 }
 
 /// A new command without a definition is told by name, with the file, and the line to copy where it
-/// opens no tool.
+/// opens no tool. A removed command is told where its line stands.
 #[test]
 fn a_command_without_a_definition_says_what_to_add() {
     let told = form::registration::audit(["test.a", "test.b", "test.old"], "test.old", &[], |_| None, |id| id == "test.b").unwrap_err();
@@ -852,6 +852,9 @@ fn a_command_without_a_definition_says_what_to_add() {
         "|| Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: \"test.a\", reason: \"why it never opens a tool\" }),"
     );
     assert!(lines[2].starts_with("test.b can open a tool") && lines[2].contains("docs/design/ui-architecture.md"), "{told}");
+
+    let removed = form::registration::audit(["test.a"], "test.gone", &[], |_| None, |_| false).unwrap_err();
+    assert!(removed.starts_with("test.gone is in xtask/viewport-legacy.txt") && removed.contains("Remove its line there."), "{removed}");
 }
 
 #[test]

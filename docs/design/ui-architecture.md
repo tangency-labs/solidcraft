@@ -200,7 +200,9 @@ The registry test compares each mode with the input schema, including
 Supply an explicit inventory only if the schema is absent. A finite top-level
 `mode` enumerates required modes. Check other mode lists during review.
 When migrating a legacy tool, remove its ID from `xtask/viewport-legacy.txt`
-and register the whole command. The exemption list can only shrink.
+and register the whole command. The exemption list can only shrink. So can
+`xtask/viewport-tools-in-review.txt`, the tools that were in review before
+definitions were required.
 
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.

@@ -379,7 +379,9 @@ pub fn audit<'a>(
     }
     for id in legacy.lines() {
         if !remaining.remove(id) {
-            return Err(format!("unknown or repeated legacy command {id}"));
+            return Err(format!(
+                "{id} is in xtask/viewport-legacy.txt, but no command has that name any more, or it is listed twice. Remove its line there. A renamed command needs a definition under its new name."
+            ));
         }
     }
     let mut report = Vec::new();
