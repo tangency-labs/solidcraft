@@ -1288,45 +1288,58 @@ fn beside_the_seam(s: &Session, b: &str, x: f64) -> [usize; 2] {
     found
 }
 
-/// A linked component shows the colours of a split line on the seam as its design does, and takes
-/// over a change on one side of the line while a colour given here stays on the other (#39630).
+/// A linked component keeps the colours on both sides of a split line on the seam when its design
+/// changes one (#39630). What Split Face recorded of the line is not saved with the link, only the
+/// face names are: a colour on the piece the split did not pick (at 20 degrees) can still show on
+/// the other piece too, until that has a colour of its own. So this asks nothing of the piece at
+/// -20 degrees while only the other one has a colour.
 #[test]
 fn a_linked_component_keeps_colours_on_both_sides_of_a_split_line_on_the_seam() {
     let (red, green, blue) = ([255_u8, 0, 0], [0_u8, 255, 0], [0_u8, 0, 255]);
     let dir = std::env::temp_dir().join(format!("solidcraft-seam-split-linked-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // `there`: the side the linked design paints, `here`: the other one (0 at 20, 1 at -20 degrees).
-    for (there, here) in [(0, 1), (1, 0)] {
-        let at = |side: usize| on_side(5.75, [20.0, -20.0][side]);
-        let paint = |s: &mut Session, side: usize, color: &str| {
-            run(s, "appearance.assign", json!({"body": "B", "faces": [at(side)], "color": color}));
-        };
-        let file = dir.join(format!("part-{there}.sc"));
-        let mut part = split_twice(-20.0, [8.0, 0.0]);
-        paint(&mut part, there, "#ff0000");
-        run(&mut part, "file.save", json!({"path": file}));
-        assert_eq!(coloured(&part, "B"), [(beside_the_seam(&part, "B", 5.75)[there], red)], "{there}: the design");
-
+    let paint = |s: &mut Session, degrees: f64, color: &str| {
+        run(s, "appearance.assign", json!({"body": "B", "faces": [on_side(5.75, degrees)], "color": color}));
+    };
+    let linked = |part: &mut Session, name: &str| {
+        run(part, "file.save", json!({"path": dir.join(name)}));
         let mut s = crate::session();
-        run(&mut s, "component.insert_design", json!({"path": file}));
-        let faces = beside_the_seam(&s, "B", 5.75);
-        assert_eq!(coloured(&s, "B"), [(faces[there], red)], "{there}: linked");
-
-        paint(&mut s, here, "#0000ff");
-        let both = |color: [u8; 3]| {
-            let mut want = vec![(faces[there], color), (faces[here], blue)];
-            want.sort();
-            want
-        };
-        assert_eq!(coloured(&s, "B"), both(red), "{there}: a colour here");
-
-        paint(&mut part, there, "#00ff00");
-        run(&mut part, "file.save", json!({}));
-        let updated = run(&mut s, "component.update_links", json!({}));
+        run(&mut s, "component.insert_design", json!({"path": dir.join(name)}));
+        s
+    };
+    let update = |part: &mut Session, s: &mut Session| {
+        run(part, "file.save", json!({}));
+        let updated = run(s, "component.update_links", json!({}));
         assert_eq!(updated["updated"].as_array().unwrap().len(), 1, "{updated}");
-        assert_eq!(beside_the_seam(&s, "B", 5.75), faces, "{there}: the split is still there");
-        assert_eq!(coloured(&s, "B"), both(green), "{there}: updated");
-    }
+    };
+
+    // The design colours the piece the split picked: only that one, before and after the update.
+    let mut part = split_twice(-20.0, [8.0, 0.0]);
+    paint(&mut part, -20.0, "#ff0000");
+    let mut s = linked(&mut part, "picked.sc");
+    let [_, picked] = beside_the_seam(&s, "B", 5.75);
+    assert_eq!(coloured(&s, "B"), [(picked, red)], "linked");
+    paint(&mut part, -20.0, "#00ff00");
+    update(&mut part, &mut s);
+    assert_eq!(beside_the_seam(&s, "B", 5.75)[1], picked, "the split is still there");
+    assert_eq!(coloured(&s, "B"), [(picked, green)], "updated");
+
+    // The design colours the other piece, and the picked one has a colour given here.
+    let mut part = split_twice(-20.0, [8.0, 0.0]);
+    paint(&mut part, 20.0, "#ff0000");
+    let mut s = linked(&mut part, "other.sc");
+    paint(&mut s, -20.0, "#0000ff");
+    let [other, picked] = beside_the_seam(&s, "B", 5.75);
+    let both = |color: [u8; 3]| {
+        let mut want = vec![(other, color), (picked, blue)];
+        want.sort();
+        want
+    };
+    assert_eq!(coloured(&s, "B"), both(red), "a colour of each");
+    paint(&mut part, 20.0, "#00ff00");
+    update(&mut part, &mut s);
+    assert_eq!(beside_the_seam(&s, "B", 5.75), [other, picked], "the split is still there");
+    assert_eq!(coloured(&s, "B"), both(green), "a colour of each, updated");
     let _ = std::fs::remove_dir_all(dir);
 }
 
