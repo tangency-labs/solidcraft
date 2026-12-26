@@ -2560,11 +2560,16 @@ impl Line {
         // bit. `edit_parameterization` leaves an interval within the scaled zero of the asked one,
         // and the line just rebuilt is on its step parameters, which round: an edge given the
         // trim's interval then ran past its line's by up to 2 units in the last place, over the
-        // 1e-12 its check allows on a line a few metres long.
-        let parameter_status = if domain_status.is_ok() && rebuilt {
-            self.base.reparam_to(trim_interval)
-        } else {
-            self.base.edit_parameterization(trim_interval)
+        // 1e-12 its check allows on a line a few metres long. (On the knots themselves: a copy
+        // with its knots fixed up would join the two of a line short against its parameters.)
+        let parameter_status = match self.base.nurb.as_mut() {
+            Some(nurb) if domain_status.is_ok() && rebuilt => {
+                nurb.reparam_to_interval(crate::nurbs::geom::Interval {
+                    ul: trim_interval.min(),
+                    ur: trim_interval.max(),
+                })
+            }
+            _ => self.base.edit_parameterization(trim_interval),
         };
         if collect_source
             && domain_status.is_ok()
@@ -3174,10 +3179,21 @@ mod tests {
     /// bit, however long the line is: an edge is given the same interval and must not run past its
     /// curve's. So it is on a line whose step parameters are its interval's, on one where they are
     /// the heights read back off its ends (an iso-line of a cone, here one unit in the last place
-    /// longer), and on one turned inside out. The ends stay on the line's points there.
+    /// longer), and on one turned inside out. The ends stay on the line's points there. A piece
+    /// 1.2e-4 long at a parameter of 1e9 keeps its two ends apart.
     #[test]
     fn a_trimmed_line_has_the_interval_asked_for() {
         let step = Vec3::new(0.48, -0.64, 0.6);
+        let far = f64::from(1u32 << 30);
+        let mut short = Line::bounded(
+            Point3::ZERO,
+            step,
+            &Extent1d::from_min_max(0.0, 2.0 * far),
+            &BoundedLineOptions::default(),
+        );
+        let asked = Extent1d::from_min_max(far, far + 0.000_122_070_312_5); // 2^-13
+        short.trim(&asked, TrimMode::Notify).unwrap();
+        assert_eq!(short.natural_interval(), asked);
         for length in [12.0, 1234.5678, 9891.865483, 18233.50216, 39000.7] {
             let whole = Extent1d::from_min_max(0.1 * length, length);
             let origin = Point3::new(3.0, -7.0, 11.0);
