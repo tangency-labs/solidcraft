@@ -83,6 +83,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_check_body;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;

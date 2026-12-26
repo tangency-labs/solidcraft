@@ -2531,7 +2531,7 @@ mod tests {
         assert_eq!(panels("MANAGE"), ["PARAMETERS", "CONFIGURATIONS", "MATERIALS", "RULES", "DESIGN"]);
         // The former sketch/solid INSPECT panels now share a global INSPECT tab.
         for (panel, commands) in [
-            ("CHECK", vec!["inspect.interference", "inspect.draft", "inspect.accessibility"]),
+            ("CHECK", vec!["inspect.interference", "inspect.check_body", "inspect.draft", "inspect.accessibility"]),
             ("MEASURE", vec!["inspect.center_of_mass"]),
             (
                 "SURFACE QUALITY",

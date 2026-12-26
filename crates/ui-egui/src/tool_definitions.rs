@@ -207,6 +207,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Package(_)
         | Kind::Part { .. }
         | Kind::PartSize { .. }
+        | Kind::CheckBody { .. }
         | Kind::Pulley { .. }
         | Kind::Tspline { .. }
         | Kind::TsplineEdit { .. }

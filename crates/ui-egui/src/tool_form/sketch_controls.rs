@@ -17,6 +17,68 @@ fn paragraph_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Co
     }
 }
 
+/// A table of grouped results that fold. `picked`: a click on a row is written to its second part as
+/// the row's group and place in it, and the row its first part names is drawn selected.
+fn results(
+    ui: &mut egui::Ui,
+    id: &str,
+    [first, second]: [&str; 2],
+    groups: Vec<solidcraft_ui_intent::form::ResultGroup>,
+    picked: Option<(Option<(usize, usize)>, &mut Option<(usize, usize)>)>,
+) {
+    use solidcraft_ui_intent::form::ResultSeverity;
+    let t = solidcraft_theme::Tokens::get();
+    // A picked row's name is a place on a body; what was found there is the longer text.
+    let (name, value) = if picked.is_some() { (1.0, 1.7) } else { (1.5, 1.0) };
+    let columns = [ui_kit::Column::new(first, name).flex(), ui_kit::Column::new(second, value).flex()];
+    let selected = picked.as_ref().and_then(|(selected, _)| *selected);
+    let mut hit = None;
+    ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
+        for (g, group) in groups.into_iter().enumerate() {
+            let fold = ui.make_persistent_id((id, &group.key));
+            let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(true);
+            table.group(ui, &group.key, &group.label, group.rows.len(), &mut open);
+            ui.data_mut(|data| data.insert_temp(fold, open));
+            if !open {
+                continue;
+            }
+            let ink = match group.severity {
+                ResultSeverity::Normal => t.text,
+                ResultSeverity::Warning => t.warning,
+                ResultSeverity::Error => t.error,
+            };
+            for (i, row) in group.rows.into_iter().enumerate() {
+                // Two rows of a picked list may read the same: their place tells them apart.
+                let name = if picked.is_some() { i.to_string() } else { row.label.clone() };
+                let key = format!("{}:{name}", group.key);
+                // The text cells take the click over the row, so each counts.
+                let mut clicked = false;
+                let response = table.row(ui, &key, selected == Some((g, i)), |cells| {
+                    let label = cells.cell(|ui| ui_kit::text(ui, &row.label, ui_kit::Text::Cell));
+                    let value = cells
+                        .cell(|ui| ui.add(egui::Label::new(egui::RichText::new(&row.value).color(ink)).truncate()).backing_on_hover_text(&row.help));
+                    clicked = label.clicked() || value.clicked();
+                    crate::scenario::publish_rect(&format!("dialog:label:{}", row.label), label.rect);
+                    crate::scenario::publish_rect(&format!("dialog:control:{}", row.label), value.rect);
+                });
+                if picked.is_some() {
+                    crate::scenario::publish_target(&format!("dialog:row:{key}"), response.rect);
+                } else {
+                    crate::scenario::publish_target(&format!("dialog:row:{}", row.label), response.rect);
+                }
+                if clicked || response.clicked() {
+                    hit = Some((g, i));
+                }
+            }
+        }
+    });
+    if let Some((_, clicked)) = picked
+        && hit.is_some()
+    {
+        *clicked = hit;
+    }
+}
+
 /// The symbol of a vertical alignment: "Ag" with an accent line where the text's anchor is, at the
 /// capitals' tops, halfway down them, on the baseline or under the g's tail.
 fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Color32) {
@@ -110,38 +172,9 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 }
             });
         }
-        Control::Results { id, columns: [first, second], groups } => {
-            use solidcraft_ui_intent::form::ResultSeverity;
-            let t = solidcraft_theme::Tokens::get();
-            let columns = [ui_kit::Column::new(first, 1.5).flex(), ui_kit::Column::new(second, 1.0).flex()];
-            ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
-                for group in groups {
-                    let fold = ui.make_persistent_id((id, &group.key));
-                    let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(true);
-                    table.group(ui, &group.key, &group.label, group.rows.len(), &mut open);
-                    ui.data_mut(|data| data.insert_temp(fold, open));
-                    if !open {
-                        continue;
-                    }
-                    let ink = match group.severity {
-                        ResultSeverity::Normal => t.text,
-                        ResultSeverity::Warning => t.warning,
-                        ResultSeverity::Error => t.error,
-                    };
-                    for row in group.rows {
-                        let key = format!("{}:{}", group.key, row.label);
-                        let response = table.row(ui, &key, false, |cells| {
-                            let label = cells.cell(|ui| ui_kit::text(ui, &row.label, ui_kit::Text::Cell));
-                            let value = cells.cell(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&row.value).color(ink)).truncate()).backing_on_hover_text(&row.help)
-                            });
-                            crate::scenario::publish_rect(&format!("dialog:label:{}", row.label), label.rect);
-                            crate::scenario::publish_rect(&format!("dialog:control:{}", row.label), value.rect);
-                        });
-                        crate::scenario::publish_target(&format!("dialog:row:{}", row.label), response.rect);
-                    }
-                }
-            });
+        Control::Results { id, columns, groups } => results(ui, id, columns, groups, None),
+        Control::PickedResults { id, answer, columns, groups, selected, clicked } => {
+            ui.push_id(answer, |ui| results(ui, id, columns, groups, Some((selected, clicked))));
         }
         Control::FocusedExpression { id, label, value, select_all } => {
             return ui_kit::row(ui, label, |ui| {

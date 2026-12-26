@@ -543,7 +543,7 @@ pub use rigor::with_rigor;
 pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
 /// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
 pub use solidcraft_kernel_api::pull_side;
-pub use validity::{Crossing, SmlibCheck, Validity, crossing, largest_gap, validity};
+pub use validity::{Crossing, LooseEdge, Measured, NarrowFace, SmlibCheck, Validity, crossing, largest_gap, loose_edges, narrow_faces, validity};
 
 use solidcraft_kernel_api::OpKind;
 

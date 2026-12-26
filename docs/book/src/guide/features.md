@@ -60,7 +60,7 @@ does the same.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+| Inspect | measure, section analysis, interference, check body, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
 
 **Move/Copy** (M) can move several parts in succession. Select a body or component, position it
 and click **Apply**. The window stays open with the selection cleared, ready for the next part.
@@ -808,6 +808,35 @@ type a name and press **Save as…** to keep the section on show, **Rename** or 
 delete one. They are saved with the design. Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
+
+## Checking a body
+
+**Check Body** (`inspect.check_body`, in the menu of **INSPECT › CHECK**) says whether a body is
+sound, for example an imported part or one an operation fails on. Pick bodies and press **Check**,
+or press it with nothing picked to check the whole design, hidden bodies too. A body picked before
+you open the window is checked at once. The check runs on a copy beside the window, and **Cancel**
+stops it and keeps what it found. The button goes once everything was checked, and comes back when
+you change the picks, the limit or the design.
+
+The answer is one line:
+
+- **Sound**: every check ran and found nothing.
+- **Usable, 8 notes**: nothing is wrong, but there are things worth knowing.
+- **2 errors**: the body has faults that operations can fail on.
+- **Not fully checked**: no error was found, but something could not be checked, and the line or
+  the list says what and why. Mesh bodies are not checked, and a check you cancel is never called
+  sound.
+
+The list below it has the errors first, then open edges, edges shared by more than two faces, tiny
+edges and faces, and edges that lie off their faces. **Tiny is below** sets what counts as tiny:
+the length of an edge, or the width of a face. Click a row to see its face or edge in the view.
+The list shows 200 rows at most and says how many there are; for one body it has the first 200
+findings. **Copy as table** puts what is listed, and the rows past the 200, on the clipboard for a
+spreadsheet, in millimetres.
+
+Whether a tiny face is a fault or wanted is for you to say. **Check Body** changes nothing;
+**Repair part** is offered under the list when a listed body with an error is one that command is
+made for.
 
 ## Comparing two bodies
 

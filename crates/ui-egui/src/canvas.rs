@@ -755,6 +755,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
+    if let Kind::CheckBody(k) = &d.kind {
+        crate::dialogs_check_body::overlay(app, painter, proj, k);
+        app.dialog = Some(d);
+        return;
+    }
     if matches!(d.kind, Kind::TsplineEdit(_)) {
         app.dialog = Some(d);
         crate::tspline_edit::canvas(app, ui, painter, proj);
