@@ -748,6 +748,12 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         value: |p| &mut p.browser_body_features,
                     },
                     Check {
+                        label: msg!("prefs.browser_hide_pattern_copies"),
+                        help: msg!("prefs.browser_hide_pattern_copies_note"),
+                        key: "browser_hide_pattern_copies",
+                        value: |p| &mut p.browser_hide_pattern_copies,
+                    },
+                    Check {
                         label: msg!("prefs.browser_indent_guides"),
                         help: msg!("prefs.browser_indent_guides_note"),
                         key: "browser_indent_guides",

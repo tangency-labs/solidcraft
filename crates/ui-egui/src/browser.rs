@@ -252,6 +252,35 @@ fn open_found_item_rows(app: &mut SolveApp, component: u64, path: &[u64], folder
     open_found_rows(app, rows);
 }
 
+/// Whether the Browser collapses pattern and same-component mirror copies under their source
+/// right now (active search reveals individual copies so hits remain visible).
+pub(crate) fn hide_pattern_copies(app: &SolveApp) -> bool {
+    app.preferences.browser_hide_pattern_copies && !app.tree.search.on()
+}
+
+/// Resolve an occurrence path to the visible Browser row representing it: when
+/// `browser_hide_pattern_copies` is enabled, each pattern or same-component mirror copy segment
+/// maps to its root source occurrence. A copy and its source are active occurrences of the same
+/// parent (`model::pattern_copy_map`), so the mapped path is a placement whenever `path` is one.
+fn visible_occurrence_path(app: &SolveApp, path: &[u64]) -> Vec<u64> {
+    if !hide_pattern_copies(app) || path.is_empty() {
+        return path.to_vec();
+    }
+    let cached = app.tree.model.as_ref().filter(|model| model.matches(&app.session)).map(|model| &model.copy_sources);
+    let owned;
+    let map = match cached {
+        Some(map) => map,
+        None => {
+            owned = model::pattern_copy_map(&app.session.doc).0;
+            &owned
+        }
+    };
+    if map.is_empty() {
+        return path.to_vec();
+    }
+    path.iter().map(|id| map.get(id).copied().unwrap_or(*id)).collect()
+}
+
 /// Open the rows that hold a body and no others: the document, the placements down to it, its
 /// Bodies folder and any group around it. Rows that started closed and were opened by the last
 /// find close again, unless they were opened or closed by hand since or are on this path. The
@@ -262,11 +291,22 @@ fn find_in_tree(app: &mut SolveApp, body: &str) {
     app.tree.reveal_feature = None;
     app.tree.reveal_occurrence = None;
     app.tree.reveal_construction = None;
-    app.tree.reveal = Some(body.to_string());
-    remember_reveal_source(app, body);
-    let Some((component, source, path)) = body_placement(app, body) else { return };
-    open_found_item_rows(app, component, &path, "bodies", &source);
-    app.tree.found = Some(Found { body: body.to_string(), path, selection: app.session.selection.clone() });
+    let Some((component, source, path)) = body_placement(app, body) else {
+        app.tree.reveal = Some(body.to_string());
+        remember_reveal_source(app, body);
+        return;
+    };
+    let visible_path = visible_occurrence_path(app, &path);
+    let revealed_body = if visible_path != path {
+        let state = app.session.model.state();
+        app.session.doc.world_body_name(&state, &source, component, &visible_path)
+    } else {
+        body.to_string()
+    };
+    app.tree.reveal = Some(revealed_body.clone());
+    remember_reveal_source(app, &revealed_body);
+    open_found_item_rows(app, component, &visible_path, "bodies", &source);
+    app.tree.found = Some(Found { body: revealed_body, path: visible_path, selection: app.session.selection.clone() });
 }
 
 /// Find in Browser for a construction plane, axis or point (#15355): select it, show the Browser
@@ -319,7 +359,8 @@ pub(crate) fn reveal_construction(app: &mut SolveApp, id: u64) {
 /// Rows that started closed and were opened by the previous reveal close again unless toggled by
 /// hand since or needed by this path.
 fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
-    if path.is_empty() || app.session.doc.placement_frame(path).is_err() {
+    let target = visible_occurrence_path(app, path);
+    if target.is_empty() || app.session.doc.placement_frame(&target).is_err() {
         return;
     }
     app.tree.reveal = None;
@@ -327,12 +368,12 @@ fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
     app.tree.reveal_feature = None;
     app.tree.reveal_construction = None;
     app.tree.found = None;
-    app.tree.reveal_occurrence = Some(path.to_vec());
+    app.tree.reveal_occurrence = Some(target.clone());
     let start_open = rows_start_open(app);
     let placement_start_open = app.preferences.browser_components_open && start_open;
     let mut rows = vec![("c0".to_string(), true)];
-    open_component_group_ancestors(app, path, start_open, &mut rows);
-    rows.extend((1..path.len()).map(|depth| (occurrence_key(&path[..depth]), placement_start_open)));
+    open_component_group_ancestors(app, &target, start_open, &mut rows);
+    rows.extend((1..target.len()).map(|depth| (occurrence_key(&target[..depth]), placement_start_open)));
     open_found_rows(app, rows);
 }
 
@@ -1768,7 +1809,7 @@ pub(crate) fn reveal_pick(app: &mut SolveApp) {
     }
     match app.session.selection.last() {
         Some(Sel::Occurrence { path }) if !path.is_empty() => {
-            let path = path.clone();
+            let path = visible_occurrence_path(app, path);
             if app.tree.search.hits().is_none_or(|hits| hits.matches(&path)) {
                 find_occurrence_in_tree(app, &path);
             }
@@ -2016,6 +2057,10 @@ struct Lit {
     hovered: Option<Thing>,
     /// The placements holding a lit body, and the components holding a lit sketch or plane.
     paths: Vec<Vec<u64>>,
+    /// Visible source placements mapped from a currently selected hidden pattern or mirror copy.
+    mapped_occurrences: std::collections::HashSet<Vec<u64>>,
+    /// The row of the active placement: its source's when it is a hidden copy.
+    active: Option<Vec<u64>>,
     components: Vec<u64>,
     /// The feature of what is under the pointer in the 3D view, and of the face or edge picked
     /// there ([`Lit::features_from_view`]), once worked out this frame.
@@ -2047,6 +2092,7 @@ impl Lit {
         let mut holding = std::collections::HashSet::new();
         let follows = follows_view(app);
         let (mut paths, mut components) = (Vec::new(), Vec::new());
+        let mut mapped_occurrences = std::collections::HashSet::new();
         // Bodies chosen in an open dialog light up even when the click was in the 3D view,
         // which does not rewrite the browser selection.
         let dialog_picks = app.dialog.as_ref().map(|d| d.items()).unwrap_or_default();
@@ -2083,8 +2129,12 @@ impl Lit {
                 Sel::Axis { name, .. } => Thing::Axis(name.clone()),
                 Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
                 Sel::Occurrence { path } if !path.is_empty() => {
+                    let visible = visible_occurrence_path(app, path);
+                    if visible != *path {
+                        mapped_occurrences.insert(visible.clone());
+                    }
                     if follows {
-                        paths.push(path.clone());
+                        paths.push(visible);
                     }
                     continue;
                 }
@@ -2136,7 +2186,7 @@ impl Lit {
             match thing {
                 Thing::Body(b) if follows => {
                     if let Some(path) = app.tree.model.as_mut().and_then(|model| model.body_path(&app.session, b)) {
-                        paths.push(path);
+                        paths.push(visible_occurrence_path(app, &path));
                     }
                 }
                 Thing::Body(b) => {
@@ -2162,7 +2212,8 @@ impl Lit {
         // A body both holding the selection and under the pointer leads to its placement once.
         paths.sort_unstable();
         paths.dedup();
-        Lit { selected, holding, hovered, paths, components, from_view: None }
+        let active = app.session.active_occurrence_path.as_deref().map(|path| visible_occurrence_path(app, path));
+        Lit { selected, holding, hovered, paths, mapped_occurrences, active, components, from_view: None }
     }
 
     fn any(&self) -> bool {
@@ -2195,9 +2246,13 @@ impl Lit {
         if entries.into_iter().any(|e| self.row(app, e) != (false, Mark::None)) { Mark::Branch } else { Mark::None }
     }
 
-    /// The mark of a placement row: a faint bar when a lit body is placed in it or below it, or
-    /// a lit sketch or plane belongs to its component or one inside it.
+    /// The mark of a placement row: a solid bar when a hidden copy mapped to it is selected, or a
+    /// faint bar when a lit body is placed in it or below it, or a lit sketch or plane belongs to
+    /// its component or one inside it.
     fn placement(&self, doc: &solidcraft_engine::doc::Document, path: &[u64], component: u64) -> Mark {
+        if self.mapped_occurrences.contains(path) {
+            return Mark::Here;
+        }
         let below = self.paths.iter().any(|p| p.starts_with(path)) || self.components.iter().any(|c| doc.component_within(*c, component));
         if below { Mark::Branch } else { Mark::None }
     }
@@ -2276,10 +2331,15 @@ pub(crate) fn fold_other_components(app: &mut SolveApp) {
         return;
     }
     let placements = app.session.doc.placements();
-    let active = app.session.active_occurrence_path.clone().or_else(|| {
-        let component = app.session.active_component;
-        (component != 0).then(|| placements.iter().find(|(c, ..)| *c == component).map(|(_, path, _)| path.clone())).flatten()
-    });
+    let active = app
+        .session
+        .active_occurrence_path
+        .clone()
+        .or_else(|| {
+            let component = app.session.active_component;
+            (component != 0).then(|| placements.iter().find(|(c, ..)| *c == component).map(|(_, path, _)| path.clone())).flatten()
+        })
+        .map(|path| visible_occurrence_path(app, &path));
     for (_, path, _) in &placements {
         if active.as_ref().is_some_and(|active| active.starts_with(path)) {
             continue;
@@ -2941,6 +3001,7 @@ fn component_level(
                 occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
                 continue;
             }
+            cache::ComponentRow::Hidden(_) => continue,
             cache::ComponentRow::Group(g) => g,
         };
         let (id, gkey) = (group.id, &group.key);
@@ -3201,6 +3262,8 @@ pub(crate) struct PlacementRowWork {
 thread_local! {
     pub(crate) static PLACEMENT_ROW_WORK: std::cell::Cell<PlacementRowWork> =
         const { std::cell::Cell::new(PlacementRowWork { rows: 0, painted: 0, decorated: 0 }) };
+    /// The placement rows marked active, as they were drawn.
+    pub(crate) static ACTIVE_PLACEMENT_ROWS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -3237,7 +3300,7 @@ fn occurrence_rows_inner(
     let key = &placement.key;
     let open = is_open(app, key, true);
     let on_screen = rows.next_visible();
-    let active = app.session.active_occurrence_path.as_deref() == Some(path)
+    let active = acts.lit.active.as_deref() == Some(path)
         || (app.session.active_occurrence_path.is_none() && app.session.active_component == placement.component && placement.first);
     let visible = !on_screen || app.session.occurrence_visible(path);
     let own_visible = !on_screen || !app.session.occurrence_hidden(path);
@@ -3263,6 +3326,10 @@ fn occurrence_rows_inner(
     app.tree.remember(key);
     #[cfg(test)]
     count_placement_row(|work| work.rows += 1);
+    #[cfg(test)]
+    if active {
+        ACTIVE_PLACEMENT_ROWS.with(|rows| rows.borrow_mut().push(path.to_vec()));
+    }
     let (appearance, colour_bar, cut) =
         placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
     // A catalogue part adds its configuration after the placement name. Keep the instance
@@ -3276,6 +3343,9 @@ fn occurrence_rows_inner(
         let start = base.rfind(part.size.trim()).unwrap_or(base.len());
         Some((name, name.get(start..)?))
     });
+    let copies = (placement.hidden_copies > 0).then(|| format!("×{}", placement.hidden_copies + 1));
+    let joined = copies.map(|c| if appearance.count.is_empty() { c } else { format!("{c} · {}", appearance.count) });
+    let count = joined.as_deref().unwrap_or(&appearance.count);
     let row = Row {
         depth,
         fold: folds.then_some(open),
@@ -3286,7 +3356,7 @@ fn occurrence_rows_inner(
         swatch: appearance.swatch,
         colour_bar,
         secondary: &appearance.name,
-        count: &appearance.count,
+        count,
         name: true,
         rename: true,
         selected,

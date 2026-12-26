@@ -1489,3 +1489,422 @@ fn clicking_an_occurrence_reveals_its_ancestors_even_while_rows_start_closed() {
     h.frames(2);
     assert!(h.app.tree.reveal_occurrence.is_none());
 }
+
+/// Helper: collect all painted text strings from the last Harness frame.
+fn painted_texts(h: &Harness) -> Vec<String> {
+    let mut texts = Vec::new();
+    for shape in &h.shapes {
+        crate::test_support::each_shape(&shape.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                texts.push(text.galley.job.text.clone());
+            }
+        });
+    }
+    texts
+}
+
+/// Build a small synthetic assembly with a plain plate, a circular pattern of 6 screws, and a
+/// same-component mirrored bracket (returns `(plate_occ, screw_source, screw_copies, bracket_source, bracket_mirror)`).
+fn synthetic_pattern_and_mirror_assembly(h: &mut Harness) -> (u64, u64, Vec<u64>, u64, u64) {
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let plate = h.app.run("component.create", json!({"name": "Plate"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 8, "corner": [-50, -50, 0], "body_name": "PlateBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+
+    let screw = h.app.run("component.create", json!({"name": "Screw"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 16, "corner": [32, -3, 8], "body_name": "ScrewBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let pat = h.app.run("solid.pattern.circular", json!({"components": ["Screw"], "axis": "Z", "count": 6})).unwrap();
+    let pat_feature = pat["feature"].as_u64().unwrap();
+    let screw_copies: Vec<u64> = h
+        .app
+        .session
+        .doc
+        .feature(pat_feature)
+        .and_then(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+            _ => None,
+        })
+        .expect("circular pattern occurrences");
+    assert_eq!(screw_copies.len(), 5, "6 total instances = 1 source + 5 copies");
+
+    let bracket = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 12, "width": 12, "height": 12, "corner": [24, -6, 8], "body_name": "BracketBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let mirrored = h.app.run("component.mirror", json!({"components": ["Bracket"], "plane": "YZ", "as": "instance"})).unwrap();
+    let bracket_mirror = mirrored["occurrences"][0].as_u64().unwrap();
+
+    (plate, screw, screw_copies, bracket, bracket_mirror)
+}
+
+#[test]
+fn browser_hides_component_pattern_and_mirror_copies_by_default_and_shows_count() {
+    let mut h = Harness::new();
+    let (plate, screw, screw_copies, bracket, bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    // An independent manual copy stays visible, and an opposite-hand mirror (distinct component) stays visible.
+    let manual_copy = h.app.run("occurrence.copy", json!({"occurrence": plate, "translate": [140, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let opp_mirror = h.app.run("component.mirror", json!({"components": ["Bracket"], "plane": "XZ", "as": "opposite_hand"})).unwrap()["occurrences"]
+        [0]
+    .as_u64()
+    .unwrap();
+
+    // Preference defaults to ON.
+    let prefs = h.call("ui.prefs", json!({}));
+    assert_eq!(prefs["result"]["browser_hide_pattern_copies"], json!(true), "default ON: {prefs}");
+
+    h.frames(4);
+    let visible_paths: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(visible_paths.contains(&vec![plate]), "plate source visible: {visible_paths:?}");
+    assert!(visible_paths.contains(&vec![manual_copy]), "manual copy stays visible: {visible_paths:?}");
+    assert!(visible_paths.contains(&vec![screw]), "screw source visible: {visible_paths:?}");
+    assert!(visible_paths.contains(&vec![bracket]), "bracket source visible: {visible_paths:?}");
+    assert!(visible_paths.contains(&vec![opp_mirror]), "opposite-hand mirror stays visible: {visible_paths:?}");
+    for copy in &screw_copies {
+        assert!(!visible_paths.contains(&vec![*copy]), "pattern copy {copy} hidden by default: {visible_paths:?}");
+    }
+    assert!(!visible_paths.contains(&vec![bracket_mirror]), "same-component mirror copy hidden by default: {visible_paths:?}");
+
+    let texts = painted_texts(&h);
+    assert!(texts.iter().any(|t| t == "×6"), "screw source row shows ×6 count: {texts:?}");
+    assert!(texts.iter().any(|t| t == "×2"), "bracket source row shows ×2 count: {texts:?}");
+
+    // Turning the preference OFF restores every copy row and removes the collapsed counts.
+    assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": false}))["ok"], true);
+    h.frames(4);
+    let expanded_paths: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    for copy in &screw_copies {
+        assert!(expanded_paths.contains(&vec![*copy]), "pattern copy {copy} visible when pref is off: {expanded_paths:?}");
+    }
+    assert!(expanded_paths.contains(&vec![bracket_mirror]), "mirror copy visible when pref is off: {expanded_paths:?}");
+    let texts_off = painted_texts(&h);
+    assert!(!texts_off.iter().any(|t| t == "×6" || t == "×2"), "no collapsed count badges when pref is off: {texts_off:?}");
+
+    // Turning it back ON immediately collapses copies again.
+    assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": true}))["ok"], true);
+    h.frames(4);
+    let collapsed_again: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    for copy in &screw_copies {
+        assert!(!collapsed_again.contains(&vec![*copy]), "pattern copy {copy} hidden again");
+    }
+    assert!(!collapsed_again.contains(&vec![bracket_mirror]), "mirror copy hidden again");
+}
+
+/// Double-clicking a face of a hidden copy makes that copy's own placement active: its source's row
+/// is the one marked, so the tree still shows where a new sketch will go.
+#[test]
+fn browser_marks_the_source_row_when_a_hidden_copy_is_active() {
+    let mut h = Harness::new();
+    let (_, screw, screw_copies, bracket, bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    let marked = |h: &mut Harness| {
+        h.frames(4);
+        super::ACTIVE_PLACEMENT_ROWS.with(|rows| rows.borrow_mut().clear());
+        h.frames(1);
+        let mut rows = super::ACTIVE_PLACEMENT_ROWS.with(|rows| rows.borrow().clone());
+        rows.dedup();
+        rows
+    };
+    for (copy, source) in [(screw_copies[2], screw), (bracket_mirror, bracket)] {
+        let component = h.app.session.doc.occurrences.iter().find(|o| o.id == copy).unwrap().component;
+        h.app.run("component.activate", json!({"component": component, "occurrence": copy, "path": [copy]})).unwrap();
+        assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([copy].as_slice()), "the copy itself is active");
+
+        assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": true}))["ok"], true);
+        assert_eq!(marked(&mut h), [vec![source]], "hidden, the copy is marked on its source's row");
+
+        assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": false}))["ok"], true);
+        assert_eq!(marked(&mut h), [vec![copy]], "listed, the copy is marked on its own row");
+    }
+}
+
+#[test]
+fn browser_revealing_or_picking_hidden_pattern_copy_resolves_to_source_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    // Nested subassembly: SubAsm -> Pin (patterned inside SubAsm) and SubAsm itself patterned at root.
+    let sub_created = h.app.run("component.create", json!({"name": "SubAsm"})).unwrap();
+    let sub_comp = sub_created["component"].as_u64().unwrap();
+    let sub_source = sub_created["occurrence"].as_u64().unwrap();
+    let pin_source = h.app.run("component.create", json!({"name": "Pin", "parent": sub_comp, "parent_path": [sub_source]})).unwrap()["occurrence"]
+        .as_u64()
+        .unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 10, "body_name": "PinBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": sub_comp, "occurrence": sub_source})).unwrap();
+    let inner_pat =
+        h.app.run("solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    let pin_copy = h
+        .app
+        .session
+        .doc
+        .feature(inner_pat)
+        .and_then(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::Pattern { occurrences, .. } => occurrences.first().copied(),
+            _ => None,
+        })
+        .expect("inner pin pattern copy");
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let outer_pat =
+        h.app.run("solid.pattern.rectangular", json!({"components": ["SubAsm"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    let sub_copy = h
+        .app
+        .session
+        .doc
+        .feature(outer_pat)
+        .and_then(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::Pattern { occurrences, .. } => occurrences.first().copied(),
+            _ => None,
+        })
+        .expect("outer subassembly pattern copy");
+    h.frames(4);
+
+    let hidden_path = vec![sub_copy, pin_copy];
+    let source_path = vec![sub_source, pin_source];
+    let sub_source_key = super::occurrence_key(&[sub_source]);
+    assert!(!super::is_open(&h.app, &sub_source_key, true), "subassembly starts closed");
+
+    // Clicking the hidden copy in 3D keeps 3D selection on the copy while revealing & lighting the source row.
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: hidden_path.clone() }), false, false);
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: hidden_path.clone() }], "3D selection stays on the picked copy");
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&source_path), "reveal resolves hidden copy path to source row");
+    assert!(super::is_open(&h.app, &sub_source_key, true), "source ancestor expanded");
+    assert_eq!(super::Lit::of(&mut h.app).paths, vec![source_path.clone()], "Lit tracks source row");
+
+    h.frames(4);
+    assert!(h.app.tree.reveal_occurrence.is_none(), "source row acknowledged reveal cleanly");
+    let visible_paths: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(visible_paths.contains(&source_path), "source nested row is drawn");
+    assert!(!visible_paths.contains(&hidden_path), "no ghost row for hidden nested copy");
+    assert!(!visible_paths.contains(&vec![sub_copy]), "no ghost row for hidden outer copy");
+
+    // Revealing a body inside a hidden copy resolves to the source occurrence's body without panic.
+    let hidden_body = h.app.session.occurrence_bodies(&hidden_path, true).unwrap().into_iter().next().expect("hidden copy body");
+    let source_body = h.app.session.occurrence_bodies(&source_path, true).unwrap().into_iter().next().expect("source body");
+    super::reveal_body(&mut h.app, &hidden_body);
+    assert_eq!(h.app.tree.reveal.as_deref(), Some(source_body.as_str()), "body reveal maps hidden copy body to source body");
+    h.frames(4);
+    assert!(h.app.tree.reveal.is_none(), "source body acknowledged reveal cleanly");
+}
+
+#[test]
+fn component_list_keeps_all_pattern_and_mirror_occurrences_when_browser_hides_copies() {
+    let mut h = Harness::new();
+    let (_plate, screw, screw_copies, bracket, bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    h.frames(4);
+
+    // Browser hides pattern & mirror copies by default.
+    let drawn: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert_eq!(drawn.len(), 3, "Browser shows 3 source rows (Plate, Screw, Bracket), got {drawn:?}");
+
+    // Engine / MCP `component.list` MUST still list every single occurrence unchanged.
+    let list = h.app.run("component.list", json!({})).unwrap();
+    let root_children: Vec<u64> = list["components"].as_array().unwrap().iter().find(|c| c["id"] == 0).unwrap()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(root_children.len(), 9, "component.list still returns all 9 occurrences (1 plate + 6 screws + 2 brackets): {root_children:?}");
+    assert!(root_children.contains(&screw));
+    for copy in &screw_copies {
+        assert!(root_children.contains(copy), "component.list keeps pattern copy {copy}");
+    }
+    assert!(root_children.contains(&bracket));
+    assert!(root_children.contains(&bracket_mirror), "component.list keeps mirror copy {bracket_mirror}");
+
+    // World state still has all 9 bodies.
+    let world = h.app.session.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 9, "world geometry keeps all 9 placed bodies");
+}
+
+#[test]
+fn browser_handles_chained_and_multiple_patterns_on_same_source() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let stud = h.app.run("component.create", json!({"name": "Stud"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 12, "corner": [20, 0, 0], "body_name": "StudBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+
+    // Pattern 1: rectangular 3 copies (1 source + 2 copies)
+    let pat1 =
+        h.app.run("solid.pattern.rectangular", json!({"components": ["Stud"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    // Pattern 2: second pattern referencing the same source (adds 2 more copies -> 5 total)
+    let pat2 =
+        h.app.run("solid.pattern.rectangular", json!({"components": ["Stud"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 15})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    // Plus a mirror of the source (+1 copy -> 6 total)
+    let mirror =
+        h.app.run("component.mirror", json!({"components": ["Stud"], "plane": "YZ", "as": "instance"})).unwrap()["occurrences"][0].as_u64().unwrap();
+
+    h.frames(4);
+    let visible: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert_eq!(visible, vec![vec![stud]], "only the single source row is shown: {visible:?}");
+    assert!(!visible.contains(&vec![mirror]));
+    assert!(painted_texts(&h).iter().any(|t| t == "×6"), "combined count shows ×6");
+
+    // Suppressing pat2 excludes its inactive copies from the count (now 1 + 2 + 1 = ×4).
+    h.app.run("timeline.suppress", json!({"feature": pat2, "suppressed": true})).unwrap();
+    h.frames(4);
+    let visible_suppressed: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert_eq!(visible_suppressed, vec![vec![stud]]);
+    assert!(painted_texts(&h).iter().any(|t| t == "×4"), "suppressed pattern copies excluded from count (expected ×4)");
+
+    // Suppressing pat1 too leaves only the mirror copy (1 + 1 = ×2).
+    h.app.run("timeline.suppress", json!({"feature": pat1, "suppressed": true})).unwrap();
+    h.frames(4);
+    assert!(painted_texts(&h).iter().any(|t| t == "×2"), "only active mirror copy remains (expected ×2)");
+}
+
+/// Render crisp BEFORE (`browser_hide_pattern_copies = false`) and AFTER (`true`) PNG screenshots
+/// of the Browser tree on the synthetic assembly when `SOLIDCRAFT_BROWSER_PATTERN_COPIES_EVIDENCE`
+/// is set.
+#[test]
+#[ignore = "writes before/after Browser PNG screenshots when SOLIDCRAFT_BROWSER_PATTERN_COPIES_EVIDENCE is set"]
+fn capture_browser_pattern_copies_evidence() {
+    let dir =
+        std::env::var("SOLIDCRAFT_BROWSER_PATTERN_COPIES_EVIDENCE").expect("set SOLIDCRAFT_BROWSER_PATTERN_COPIES_EVIDENCE to the output folder");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (hide, filename) in [(false, "browserpatterncopies-before.png"), (true, "browserpatterncopies-after.png")] {
+        let mut h = Harness::new();
+        h.app.preferences.language = "en".into();
+        let _ = synthetic_pattern_and_mirror_assembly(&mut h);
+        assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": hide}))["ok"], true);
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.frames(6);
+
+        h.ctx = egui::Context::default();
+        crate::fonts::setup_bundled_fonts(&h.ctx);
+        h.ctx.set_pixels_per_point(2.0);
+        let mut textures = std::collections::HashMap::new();
+        let mut output = None;
+        for frame in 0..8 {
+            let mut drawn = h.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                    time: Some(frame as f64 / 60.0),
+                    ..Default::default()
+                },
+                |ui| h.app.ui(ui),
+            );
+            crate::ui_kit::test_textures_update(&mut textures, &drawn.textures_delta);
+            drawn.textures_delta.clear();
+            output = Some(drawn);
+        }
+        let output = output.unwrap();
+        let card = crate::scenario::rect_of("browser:card").expect("browser:card rect");
+        let bounds = card.expand(12.0).intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+        let image = crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures);
+        image.save(std::path::Path::new(&dir).join(filename)).unwrap();
+    }
+}
+
+#[test]
+fn browser_search_reveals_hidden_pattern_copy_and_recollapses_when_cleared() {
+    let mut h = Harness::new();
+    let (_plate, _screw, screw_copies, _bracket, _bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    h.frames(4);
+
+    let copy_id = screw_copies[0];
+    let copy_name = h.app.session.doc.occurrences.iter().find(|o| o.id == copy_id).expect("pattern copy occurrence").name.clone();
+    let hidden: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(!hidden.contains(&vec![copy_id]), "copy {copy_id} starts hidden before search: {hidden:?}");
+    assert!(painted_texts(&h).iter().any(|t| t == "×6"));
+
+    // Filtering by an individual copy's name must reveal its row rather than showing 1 hit / 0 rows.
+    h.app.tree.search.show();
+    h.app.tree.search.text = copy_name;
+    h.frames(4);
+    let during_search: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(during_search.contains(&vec![copy_id]), "copy {copy_id} row must be drawn during search: {during_search:?}");
+
+    // Clearing the search re-collapses pattern copies under their source and restores ×6.
+    h.app.tree.search.clear();
+    h.frames(4);
+    let after_clear: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    assert!(!after_clear.contains(&vec![copy_id]), "copy {copy_id} collapses again after search clear: {after_clear:?}");
+    assert!(painted_texts(&h).iter().any(|t| t == "×6"), "×6 badge returns after search clear");
+}
+
+#[test]
+fn render_source_row_keeps_hidden_copy_count_alongside_face_appearance_count() {
+    let mut h = Harness::new();
+    h.app.preferences.language = "en".into();
+    let (_plate, screw, _screw_copies, _bracket, _bracket_mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    crate::render_workspace::enter(&mut h.app, true).unwrap();
+
+    let screw_bodies = h.app.session.occurrence_bodies(&[screw], true).unwrap();
+    assert!(!screw_bodies.is_empty());
+    let point = cad_values::Vec3::new(35.0, 0.0, 24.0);
+    h.app.run("appearance.assign", json!({"body": screw_bodies[0], "faces": [[point.x, point.y, point.z]], "appearance": "ABS - Red"})).unwrap();
+    h.frames(4);
+
+    let texts = painted_texts(&h);
+    assert!(texts.iter().any(|t| t == "×6 · 1 face"), "Render source row keeps ×6 alongside face count: {texts:?}");
+}
+
+/// A copy put in a Browser group its source is not in keeps its row, so the group shows what it
+/// holds and the source counts only the copies it stands for. A copy in its source's group is
+/// hidden like any other, and picking that group still takes its body.
+#[test]
+fn a_copy_grouped_apart_from_its_source_keeps_its_row() {
+    let mut h = Harness::new();
+    let (_plate, screw, copies, bracket, mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    let keys = |ids: &[u64]| ids.iter().map(u64::to_string).collect::<Vec<_>>();
+    h.app.run("browser.group", json!({"folder": "components", "name": "Spares", "items": keys(&copies[..2])})).unwrap();
+    h.app.run("browser.group", json!({"folder": "components", "name": "Brackets", "items": keys(&[bracket, mirror])})).unwrap();
+    h.frames(4);
+    let drawn: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    for id in [copies[0], copies[1], screw, bracket] {
+        assert!(drawn.contains(&vec![id]), "{id} has a row: {drawn:?}");
+    }
+    for id in [copies[2], copies[3], copies[4], mirror] {
+        assert!(!drawn.contains(&vec![id]), "{id} is under its source: {drawn:?}");
+    }
+    let texts = painted_texts(&h);
+    assert!(texts.iter().any(|t| t == "×4") && !texts.iter().any(|t| t == "×6"), "the screw stands for itself and three copies: {texts:?}");
+
+    let mut cache = super::cache::Cache::default();
+    cache.prepare(&h.app);
+    let group = |name: &str| {
+        cache.root.component_rows.iter().find_map(|r| match r {
+            super::cache::ComponentRow::Group(g) if g.label == name => Some((g.count, g.placements())),
+            _ => None,
+        })
+    };
+    assert_eq!(group("Spares"), Some((2, vec![&[copies[0]][..], &[copies[1]][..]])));
+    assert_eq!(group("Brackets"), Some((1, vec![&[bracket][..], &[mirror][..]])), "one row, both placements");
+}
+
+/// A row dragged to another place saves an order that still names the hidden copies where they
+/// were, so turning the preference off shows them there and not at the end.
+#[test]
+fn dragging_a_row_keeps_the_saved_place_of_the_hidden_copies() {
+    let mut h = Harness::new();
+    let (plate, screw, copies, bracket, mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    let entries = |ids: &[u64]| ids.iter().map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).collect::<Vec<_>>();
+    let mut before = vec![plate, screw];
+    before.extend(&copies);
+    before.extend([mirror, bracket]);
+    let order: Vec<String> = before.iter().map(u64::to_string).collect();
+    h.app.run("browser.order", json!({"folder": "components", "order": order})).unwrap();
+    h.frames(4);
+
+    let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let (from, to) = (row(bracket), row(plate));
+    assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y - 10.0, "steps": 12}))["ok"], true);
+    h.frames(4);
+
+    let mut after = vec![bracket, plate, screw];
+    after.extend(&copies);
+    after.push(mirror);
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&entries(&after)), "only the bracket moved");
+}
