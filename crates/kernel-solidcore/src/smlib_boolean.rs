@@ -9,7 +9,7 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -446,7 +446,7 @@ mod smlib {
     }
 
     /// [`boolean`] with the contacts read as this thread's calls read them.
-    fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;

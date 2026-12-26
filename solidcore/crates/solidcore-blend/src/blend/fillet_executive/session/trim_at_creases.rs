@@ -179,6 +179,46 @@ fn takes_off_past_the_sheet<'a>(
     Ok(false)
 }
 
+/// How far edge `e` of `b` lies at most from the surface of face `f` of `target`, or from `wall`,
+/// that face continued, at the five points [`edge_on_surface`] takes.
+fn edge_off_wall(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    target: &Brep,
+    f: FaceId,
+    wall: Option<&ContinuedWall>,
+) -> Result<f64> {
+    let curve = edge_curve(k, b, e)?;
+    let ivl = edge::interval(b, e)?;
+    let mut most = 0.0;
+    for i in 0..=4_u32 {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        let off = match wall {
+            Some(wall) => wall.distance(p),
+            None => distance_to_surface(k, target, f, p)?,
+        };
+        most = smos_max(most, off);
+    }
+    Ok(most)
+}
+
+/// Whether the loop of one of `extensions` runs along the whole of `curve`: a curve of it has the
+/// same ends and middle within `tol`.
+fn runs_along(k: &Kernel, extensions: &[Extension], curve: &Curve, tol: f64) -> Result<bool> {
+    let at = |c: &Curve, share: f64| c.evaluate_point(k, c.natural_interval().evaluate(share));
+    let (start, middle, end) = (at(curve, 0.0)?, at(curve, 0.5)?, at(curve, 1.0)?);
+    for piece in extensions.iter().flat_map(|x| &x.lp) {
+        let ends = (at(&piece.curve, 0.0)?, at(&piece.curve, 1.0)?);
+        let same = start.distance(ends.0) <= tol && end.distance(ends.1) <= tol;
+        let turned = start.distance(ends.1) <= tol && end.distance(ends.0) <= tol;
+        if (same || turned) && middle.distance(at(&piece.curve, 0.5)?) <= tol {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A step the executive's own construction guarantees, failed ([`BlendFailure::Defect`],
 /// status `SM_ERR`), `why` saying why it is the kernel's fault.
 fn defect(why: &'static str) -> SolidError {
@@ -488,11 +528,17 @@ fn coordinate_scale(p: Point3) -> f64 {
 /// the reading at the face builds. So [`FilletSession::trim_at_creases`] reads at the face first,
 /// and on the whole surface only where that trim is refused and a face was read away from the rail.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // two choices, and what each met
 struct RailReading {
     /// On the face's whole surface, not at the nearest point of the face.
     whole_surface: bool,
     /// A face was read further from the rail than the trim's tolerance.
     away: bool,
+    /// A rail that rises off its own face by less than the trim's tolerance, and lies far nearer to
+    /// a wall beside it, is that wall's alone (solidcraft#39443).
+    near_lines: bool,
+    /// Such a rail was met.
+    met_near: bool,
 }
 
 /// An enclosed bound on the distance from every point of `crease` to the line through
@@ -3146,53 +3192,45 @@ impl FilletSession<'_> {
                 })?,
             );
         }
-        let mut note = None;
-        let mut site = None;
+        let (mut note, mut site);
 
         // the target is trimmed in place; a failed trim puts it back as it was, from a
         // snapshot that keeps its geometry's owners (#2715: a clone's surfaces have none)
         let mut kept = self.objects.target.snapshot()?;
-        // what a second try starts from: the sheet, and the session's notes and stores
-        let whole_sheet = sheet.snapshot()?;
+        // what another try starts from: the sheet, and the session's notes and stores
+        let mut whole_sheet = sheet.snapshot()?;
         let error = self.executive.error.clone();
         let records = self.objects.notification_records.clone();
         let attributes = self.objects.attributes.clone();
-        let mut reading = RailReading::default();
-        let mut trimmed = self.trim_sheet_into(
-            k,
-            sheet,
-            &solvers,
-            &faces_of,
-            &blended_edges,
-            &approx,
-            &tangency,
-            face_tangency,
-            &section_ends,
-            &mut reading,
-            &mut note,
-            &mut site,
-        );
-        // Not the fork's (solidcraft#38216): refused with a face read away from the rail, the trim
-        // is tried once more with every face read at the rail ([`RailReading`]). Refused again, the
-        // first refusal is the one given.
-        if reading.away
-            && trimmed
-                .as_ref()
-                .is_err_and(|e| !e.is_unported_or_cancelled())
-        {
-            self.objects.target.restore(kept);
-            kept = self.objects.target.snapshot()?;
-            let first_error = std::mem::replace(&mut self.executive.error, error);
-            let first_records = std::mem::replace(&mut self.objects.notification_records, records);
-            let first_attributes = std::mem::replace(&mut self.objects.attributes, attributes);
-            let mut sheet = Brep::new();
-            sheet.restore(whole_sheet);
-            let mut reading = RailReading {
-                whole_surface: true,
-                away: false,
+        // Not the fork's: refused, the trim is tried again from the same start, and the first
+        // refusal of a trim without near lines is the one given.
+        // - With a line read as a neighbouring wall's as it runs only just over a face's rim
+        //   ([`RailReading::near_lines`], solidcraft#39443): with none read so. A chamfer at the
+        //   rim is such a wall and takes no such line.
+        // - With a face read away from the rail (solidcraft#38216): with every face read at the
+        //   rail ([`RailReading::whole_surface`]).
+        let mut reading = RailReading {
+            near_lines: true,
+            ..RailReading::default()
+        };
+        let mut start = Some(sheet);
+        let mut first = None;
+        let trimmed = loop {
+            let sheet = if let Some(sheet) = start.take() {
+                sheet
+            } else {
+                self.objects.target.restore(kept);
+                kept = self.objects.target.snapshot()?;
+                self.executive.error = error.clone();
+                self.objects.notification_records = records.clone();
+                self.objects.attributes = attributes.clone();
+                let mut sheet = Brep::new();
+                sheet.restore(whole_sheet);
+                whole_sheet = sheet.snapshot()?;
+                sheet
             };
-            let (mut second_note, mut second_site) = (None, None);
-            let second = self.trim_sheet_into(
+            (note, site) = (None, None);
+            let made = self.trim_sheet_into(
                 k,
                 sheet,
                 &solvers,
@@ -3203,22 +3241,39 @@ impl FilletSession<'_> {
                 face_tangency,
                 &section_ends,
                 &mut reading,
-                &mut second_note,
-                &mut second_site,
+                &mut note,
+                &mut site,
             );
-            match second {
-                Err(e) if !e.is_unported_or_cancelled() => {
-                    self.executive.error = first_error;
-                    self.objects.notification_records = first_records;
-                    self.objects.attributes = first_attributes;
-                }
-                other => {
-                    trimmed = other;
-                    note = second_note;
-                    site = second_site;
-                }
+            let refused = match made {
+                Err(e) if !e.is_unported_or_cancelled() => e,
+                made => break made,
+            };
+            if reading.near_lines && reading.met_near {
+                reading = RailReading::default();
+                continue;
             }
-        }
+            if let Some((e, error, records, attributes, said)) = first.take() {
+                self.executive.error = error;
+                self.objects.notification_records = records;
+                self.objects.attributes = attributes;
+                (note, site) = said;
+                break Err(e);
+            }
+            if !reading.away {
+                break Err(refused);
+            }
+            first = Some((
+                refused,
+                self.executive.error.clone(),
+                self.objects.notification_records.clone(),
+                self.objects.attributes.clone(),
+                (note.take(), site.take()),
+            ));
+            reading = RailReading {
+                whole_surface: true,
+                ..RailReading::default()
+            };
+        };
         if let Some(refused) = note.take() {
             self.note_refusal(refused);
             if let Some((edge, at)) = site {
@@ -3960,7 +4015,11 @@ impl FilletSession<'_> {
         // Matching another face's surface does not make that face a support of this round,
         // whether the faces share a surface or merely meet along the rail. Creases and
         // section ends with no own-face match keep all the faces they lie on.
+        // (tangency-labs/solidcraft#39443) A round that runs just over a face's rim ends on the
+        // wall there in a line that rises off the face by less than `on_tol`. It is that wall's
+        // rail, not the face's ([`RailReading::near_lines`]).
         let mut on_faces: Vec<Vec<FaceId>> = Vec::new();
+        let mut only_near: BTreeSet<(EdgeId, FaceId)> = BTreeSet::new();
         for &e in &lamina_edges {
             let mut on = Vec::new();
             for &f in &target_faces {
@@ -3988,11 +4047,31 @@ impl FilletSession<'_> {
                     own.extend(edge::faces(self.objects.target, be, None)?);
                 }
             }
+            let mut off = Vec::new();
+            for &f in &on {
+                let wall = continued_wall_geoms.get(&f);
+                off.push(edge_off_wall(k, &sheet, e, self.objects.target, f, wall)?);
+            }
+            let others = on.iter().zip(&off).filter(|(f, _)| !own.contains(f));
+            let nearest = others.fold(f64::INFINITY, |least, (_, &d)| smos_min(least, d));
+            for (&f, &d) in on.iter().zip(&off) {
+                if reading.near_lines
+                    && own.contains(&f)
+                    && d > smos_max(10.0 * nearest, 0.01 * tol)
+                {
+                    reading.met_near = true;
+                    only_near.insert((e, f));
+                }
+            }
+            on.retain(|&f| !only_near.contains(&(e, f)));
             if on.iter().any(|f| own.contains(f)) {
                 on.retain(|f| own.contains(f));
             }
             on_faces.push(on);
         }
+        // such lines that an extension of the wall runs along whole: the extension ends the wall
+        // there. Imprinted on the wall, one this near its rim would cut the rim in pieces.
+        let mut extended_to: BTreeSet<(EdgeId, FaceId)> = BTreeSet::new();
         let mut extensions: Vec<Extension> = Vec::new();
         let mut along: Vec<Curve> = Vec::new();
         let mut void_loops: Vec<Curve> = Vec::new();
@@ -4059,6 +4138,11 @@ impl FilletSession<'_> {
                         );
                     }
                     ExtendOutcome::Extended(made) => {
+                        for &(e, _) in &only_near {
+                            if runs_along(k, &made, &edge_curve(k, &sheet, e)?, tol)? {
+                                extended_to.insert((e, f));
+                            }
+                        }
                         for ext in &made {
                             for &e in &ext.along {
                                 along.push(edge_curve(k, self.objects.target, e)?);
@@ -4118,16 +4202,19 @@ impl FilletSession<'_> {
         for &f in &target_faces {
             let mut on = Vec::new();
             for &e in &lamina_edges {
-                if edge_lies_along_face(
-                    k,
-                    &sheet,
-                    e,
-                    self.objects.target,
-                    f,
-                    &target_faces,
-                    tol,
-                    on_tol,
-                )? {
+                if !only_near.contains(&(e, f))
+                    && !extended_to.contains(&(e, f))
+                    && edge_lies_along_face(
+                        k,
+                        &sheet,
+                        e,
+                        self.objects.target,
+                        f,
+                        &target_faces,
+                        tol,
+                        on_tol,
+                    )?
+                {
                     on.push(edge_curve(k, &sheet, e)?);
                 }
             }

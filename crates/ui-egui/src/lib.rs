@@ -69,6 +69,7 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
+pub(crate) mod cut_face;
 pub mod deferred;
 pub mod delete;
 pub mod design_properties;
@@ -248,6 +249,8 @@ mod prompt_cards_tests;
 mod scale_tests;
 #[cfg(test)]
 mod surface_errors_tests;
+#[cfg(test)]
+mod surface_fullness_tests;
 #[cfg(test)]
 mod timeline_dependents_tests;
 #[cfg(test)]
@@ -1365,6 +1368,8 @@ pub struct SolveApp {
     pub recovery_discard_all: bool,
     /// The selection's measurement in the view's corner (#7000).
     pub(crate) quick_measure: quick_measure::QuickMeasure,
+    /// Finding a section's cut faces for the picks and the highlight (#6620).
+    pub(crate) cut_faces: cut_face::Finder,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
@@ -1854,6 +1859,7 @@ impl SolveApp {
             reopen_guard_dir: None,
             recovery_discard_all: false,
             quick_measure: Default::default(),
+            cut_faces: Default::default(),
             mesh_units: None,
             revision_dialog: None,
             import_options: None,
@@ -5930,7 +5936,7 @@ impl SolveApp {
     /// Open a chosen file; one whose format has import options (a STEP file, a KiCad board) asks
     /// them first (`import_options`).
     pub fn open_chosen_file(&mut self, path: &str) {
-        self.open_path_async(path);
+        self.open_path_async(&whole_path(path));
     }
 
     /// Open the files the system hands over (at launch, from a second launch or a macOS open), each
@@ -5956,6 +5962,7 @@ impl SolveApp {
     /// whatever its name (`part.sc.bak`), so it opens read-only too.
     pub fn open_chosen_file_read_only(&mut self, path: &str) {
         use solidcraft_engine::io::formats::{ImportTarget, import_for_path};
+        let path = &whole_path(path);
         let import = import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target);
         let plugin = solidcraft_engine::cmd::runs_plugin_importer(&self.session, "doc.open", &json!({"path": path}));
         if !plugin && import.is_none_or(|target| target == ImportTarget::Design) {
@@ -7252,7 +7259,11 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
-            // The quit waits for its answer, clean view or not.
+            // Quitting waits for an export, then for its answer, clean view or not. The operations
+            // panel is in the clean view too; the card is there for when it can't show the export.
+            if self.quit_waits_for_export() {
+                file_load::show(self, ui.ctx());
+            }
             update::at_quit::show(self, ui.ctx());
             return;
         }
@@ -7404,15 +7415,17 @@ impl SolveApp {
     }
 
     /// A close nobody chose: the system is stopping, or the graphics device is lost for good.
-    /// It doesn't wait for an export, since unsaved changes have to be kept while there is time.
+    /// It doesn't wait for an export, since unsaved changes have to be kept while there is time,
+    /// nor for an answer about the background programs still at work (`update::at_quit`).
     pub fn force_close(&mut self) {
         self.quit_requested = true;
         self.close_forced = true;
+        update::at_quit::system_quit(self);
     }
 
     /// Quitting the person chose waits for an export still to be written. A close the host forces
     /// doesn't, also one that comes while a chosen quit is waiting.
-    fn quit_waits_for_export(&self) -> bool {
+    pub(crate) fn quit_waits_for_export(&self) -> bool {
         self.quit_requested && self.docs.quit_chosen && !self.close_forced && self.file_load.exporting(self.docs.current_tab())
     }
 
@@ -8120,6 +8133,17 @@ fn with_queued(mut result: Value, queued: bool) -> Value {
 /// A command's name as people see it (its label), for the status bar.
 pub fn command_label(id: &str) -> &str {
     solidcraft_engine_app::find_command(id).map_or(id, |c| c.label)
+}
+
+/// `path` as a whole path. A file named on the command line may be relative to the folder
+/// SolidCraft was started in, while the tab's file is also kept for the recent list, the designs
+/// reopened at the next start and recovery, which are read from any folder.
+fn whole_path(path: &str) -> String {
+    let typed = std::path::Path::new(path);
+    if cfg!(target_arch = "wasm32") || !typed.is_relative() || path.contains("://") {
+        return path.to_string();
+    }
+    std::path::absolute(typed).ok().and_then(|p| p.into_os_string().into_string().ok()).unwrap_or_else(|| path.to_string())
 }
 
 /// Format a file path for user-facing notices and labels.

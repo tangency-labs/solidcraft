@@ -183,6 +183,9 @@ use super::p1::{
 use super::p2::ProtoBrep;
 
 const OP: &str = "topology::proto_topology::p3";
+/// Pieces a B-spline curve is halved into at most to prove that a stretch of it only cuts off a
+/// corner ([`crosses_edges_clear`]): the stretch is a few tolerances long, so few settle it.
+const CORNER_STRETCH_PIECES: usize = 64;
 const OP_RESOLVE_OVERLAPPING: &str =
     "topology::proto_topology::p3::resolve_overlapping_proto_edges";
 /// Overlapping proto edge groups one
@@ -464,7 +467,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         along: [bool; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
         let along = along.map(|along| if along { Along::Edge } else { Along::No });
-        self.find_or_create_proto_vertex_crossing_in(k, geometry, pc1, pc2, crossing, None, along)
+        self.find_or_create_proto_vertex_crossing_in(
+            k, geometry, pc1, pc2, crossing, None, None, along,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -476,6 +481,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc2: &mut PointClassification<O>,
         crossing: Option<(O, f64)>,
         crossing_domain: Option<Extent1d>,
+        stretch: Option<Extent1d>,
         along: [Along; 2],
     ) -> Result<(Option<ProtoVertexId>, bool)> {
         // Skip PtXSects that don't classify to Region, Face, Edge, or Vertex in both Breps
@@ -501,7 +507,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if pc1.point_class() == PointClassType::Edge && pc2.point_class() == PointClassType::Edge {
             if let (Some(e1), Some(e2)) = (pc1.object(), pc2.object()) {
                 if self.are_coincident_edges(e1, e2)
-                    && !crosses_edges_clear(k, geometry, crossing, pc1, pc2)?
+                    && !crosses_edges_clear(k, geometry, crossing, stretch, pc1, pc2)?
                 {
                     return Ok((None, false));
                 }
@@ -776,6 +782,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &mut ci2.start,
                 crossing,
                 crossing_domain,
+                Some(ci1.interval),
                 along,
             ))? {
                 Ok(r) => start_pv = r.0,
@@ -830,6 +837,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &mut ci2.start,
                         crossing,
                         retry_domain,
+                        Some(ci1.interval),
                         retry_along,
                     ))? {
                         Ok(r) => {
@@ -882,6 +890,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &mut ci2.end,
                 crossing,
                 crossing_domain,
+                Some(ci1.interval),
                 along,
             ))? {
                 Ok(r) => end_pv = r.0,
@@ -933,6 +942,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &mut ci2.end,
                         crossing,
                         retry_domain,
+                        Some(ci1.interval),
                         retry_along,
                     ))? {
                         Ok(r) => {
@@ -4742,6 +4752,18 @@ fn crossing_sine<O: ClassObject>(
 /// enclosure. `false` with no curve, for the own curve of either edge, where a
 /// classification has no edge curve or parameter, and where no reach is proved.
 ///
+/// `false` too where the curve only cuts off a corner (#38274): the whole `stretch` of it
+/// between its two ends is proved no longer than that greatest reach, and an end of either edge
+/// lies within the reach of `at`. Neither end of the stretch is then placed apart from the
+/// corner, and the two faces meet at that one point: a sliver whose corner lies in the other
+/// face's plane reads as crossed 4e-5 beside the corner, and a vertex there cuts a triangle of
+/// that size off the sliver, whose edges no longer order the faces round them. A longer
+/// stretch that starts beside a corner is a crossing.
+///
+/// The length does not settle every such corner: some curves of 2e-5 need their vertex, and some
+/// of 2e-4 build only without. So an operation that is refused may read these ends the other way
+/// ([`crate::kernel::CornerEnds`]).
+///
 /// The curve is taken as the surface intersection gave it. Where the two faces touch at
 /// that point (a twisted face through the plane of the other face), a face moved within its
 /// tolerance meets the other in another curve, which need not end on the edges at all: the
@@ -4755,6 +4777,7 @@ fn crosses_edges_clear<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ProtoBrep<O>,
     crossing: Option<(O, f64)>,
+    stretch: Option<Extent1d>,
     pc1: &PointClassification<O>,
     pc2: &PointClassification<O>,
 ) -> Result<bool> {
@@ -4781,6 +4804,7 @@ fn crosses_edges_clear<O: ClassObject>(
         pc2.obj_zone_tol_3d(k, geometry)?,
     );
     let limit = tolerance / crate::math::det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let mut edges = Vec::with_capacity(2);
     for pc in [pc1, pc2] {
         if !pc.are_parameters_set() {
             return Ok(false);
@@ -4798,8 +4822,52 @@ fn crosses_edges_clear<O: ClassObject>(
         if !reach.is_some_and(|reach| reach <= limit) {
             return Ok(false);
         }
+        let Some(interval) = pc.edge_object().and_then(|e| geometry.edge_interval(e)) else {
+            return Ok(false);
+        };
+        edges.push((edge, interval));
     }
-    Ok(true)
+    let crossing = !only_cuts_a_corner(k, curve, at, stretch, &edges, limit)?;
+    Ok(k.contact_readings().is_crossing(crossing))
+}
+
+/// Not upstream (#38274): whether `curve` only cuts off a corner between the ends of its
+/// `stretch`, one of them `at`: an end of one of `edges` lies within `limit` of `at`, and the
+/// whole stretch is proved no longer than `limit`.
+///
+/// # Errors
+///
+/// An unported or cancelled evaluation.
+fn only_cuts_a_corner(
+    k: &Kernel,
+    curve: &Curve,
+    at: Point3,
+    stretch: Option<Extent1d>,
+    edges: &[(&Curve, Extent1d)],
+    limit: f64,
+) -> Result<bool> {
+    let Some(stretch) = stretch else {
+        return Ok(false);
+    };
+    let mut beside_corner = false;
+    for (edge, interval) in edges {
+        for end in [interval.min(), interval.max()] {
+            let corner = match edge.evaluate_point(k, end) {
+                Ok(corner) => corner,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            beside_corner |= corner.distance(at) <= limit;
+        }
+    }
+    if beside_corner {
+        match curve.proved_length_at_most(k, &stretch, limit, CORNER_STRETCH_PIECES) {
+            Ok(Some(true)) => return Ok(true),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (solidcraft#22787): whether `pc` lies on an edge whose curve is `curve`.

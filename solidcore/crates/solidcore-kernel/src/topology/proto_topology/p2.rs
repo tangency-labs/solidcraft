@@ -985,15 +985,24 @@ pub fn make_edge_in_face_in_context<O>(
 }
 
 /// Not upstream: the index of one child of a split face, for the classifications of
-/// [`ProtoTopologyManager::update_faces`]. It is made at the second one: a single point is
-/// not worth going over the whole face for.
-#[derive(Default)]
+/// [`ProtoTopologyManager::update_faces`]. It is made at the one after [`ASKED_WITHOUT_INDEX`]:
+/// a few points are not worth going over the whole face for.
 enum ChildIndex {
-    #[default]
-    NotAsked,
-    AskedOnce,
+    /// Not made yet, with how many classifications there were.
+    Asked(u32),
     /// `None` for a face that has no index.
     Made(Option<Box<FaceClassifyIndex>>),
+}
+
+/// How many points of a split's child are classified one by one before its index is made.
+/// Most splits ask for a handful: in a pattern of square pockets on a plate, making the index at
+/// the second point cost more than it saved.
+const ASKED_WITHOUT_INDEX: u32 = 7;
+
+impl Default for ChildIndex {
+    fn default() -> Self {
+        Self::Asked(0)
+    }
 }
 
 impl ChildIndex {
@@ -1006,11 +1015,11 @@ impl ChildIndex {
         tolerance: f64,
     ) -> Result<PointClassType> {
         match self {
-            Self::NotAsked => {
-                *self = Self::AskedOnce;
+            Self::Asked(times) if *times < ASKED_WITHOUT_INDEX => {
+                *times += 1;
                 brep.face_point_classify_uv(k, face, uv, tolerance)
             }
-            Self::AskedOnce => {
+            Self::Asked(_) => {
                 let index = brep.face_classify_index(k, face).map(Box::new);
                 let class =
                     brep.face_point_classify_uv_by(k, face, uv, tolerance, index.as_deref());

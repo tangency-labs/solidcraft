@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.form.prototype.cage_check": "Check Form Cage",
+    "forms.cage_check.free_edges": "Free edges: {count}, open rims: {rims}",
+    "forms.cage_check.help": "Marks where the cage is irregular, which is where the surface tends to ripple: star points, where other than four edges meet (more than three on an open rim); faces with other than four sides; on a refined Form, T-points, where an edge ends on the side of a face; and free edges, the open rims. The marks follow your edits. Select picks all of one kind.",
+    "forms.cage_check.hide": "Hide cage check",
+    "forms.cage_check.n_gons": "Faces with other than four sides: {count}",
+    "forms.cage_check.select": "Select",
+    "forms.cage_check.star_points": "Star points: {count}",
+    "forms.cage_check.t_points": "T-points: {count}"
+  },
+  "de": {
+    "cmd.form.prototype.cage_check": "Formkäfig prüfen",
+    "forms.cage_check.free_edges": "Freie Kanten: {count}, offene Ränder: {rims}",
+    "forms.cage_check.help": "Markiert, wo der Käfig unregelmäßig ist, denn dort wirft die Fläche gern Wellen: Sternpunkte, an denen nicht vier Kanten zusammentreffen (an einem offenen Rand mehr als drei); Flächen mit anderen als vier Seiten; an einer verfeinerten Form T-Punkte, an denen eine Kante an der Seite einer Fläche endet; und freie Kanten, die offenen Ränder. Die Markierungen folgen Ihren Änderungen. Auswählen wählt alle einer Art aus.",
+    "forms.cage_check.hide": "Käfigprüfung ausblenden",
+    "forms.cage_check.n_gons": "Flächen mit anderen als vier Seiten: {count}",
+    "forms.cage_check.select": "Auswählen",
+    "forms.cage_check.star_points": "Sternpunkte: {count}",
+    "forms.cage_check.t_points": "T-Punkte: {count}"
+  },
+  "ar": {
+    "cmd.form.prototype.cage_check": "فحص قفص الشكل",
+    "forms.cage_check.free_edges": "الحواف الحرة: {count}، الحواف المفتوحة: {rims}",
+    "forms.cage_check.help": "يعلّم المواضع التي يكون فيها القفص غير منتظم، وهي المواضع التي يميل فيها السطح إلى التموّج: النقاط النجمية، حيث يلتقي عدد من الحواف غير أربع (أكثر من ثلاث على حافة مفتوحة)؛ والأوجه ذات عدد أضلاع غير أربعة؛ ونقاط T في الشكل المنقّح، حيث تنتهي حافة على جانب وجه؛ والحواف الحرة، أي الحواف المفتوحة. تتبع العلامات تعديلاتك. يحدد زر التحديد كل عناصر نوع واحد.",
+    "forms.cage_check.hide": "إخفاء فحص القفص",
+    "forms.cage_check.n_gons": "أوجه بعدد أضلاع غير أربعة: {count}",
+    "forms.cage_check.select": "تحديد",
+    "forms.cage_check.star_points": "النقاط النجمية: {count}",
+    "forms.cage_check.t_points": "نقاط T: {count}"
+  },
+  "he": {
+    "cmd.form.prototype.cage_check": "בדיקת הכלוב של צורה חופשית",
+    "forms.cage_check.free_edges": "קצוות חופשיים: {count}, שוליים פתוחים: {rims}",
+    "forms.cage_check.help": "מסמן היכן הכלוב אינו סדיר, ושם המשטח נוטה ליצור אדוות: נקודות כוכב, שבהן נפגשים מספר קצוות שאינו ארבעה (יותר משלושה בשוליים פתוחים); פאות שאין להן ארבע צלעות; בצורה מעודנת, נקודות T, שבהן קצה מסתיים בצלע של פאה; וקצוות חופשיים, השוליים הפתוחים. הסימונים עוקבים אחר העריכות שלך. בחירה בוחרת את כל הרכיבים מסוג אחד.",
+    "forms.cage_check.hide": "הסתרת בדיקת הכלוב",
+    "forms.cage_check.n_gons": "פאות שאין להן ארבע צלעות: {count}",
+    "forms.cage_check.select": "בחירה",
+    "forms.cage_check.star_points": "נקודות כוכב: {count}",
+    "forms.cage_check.t_points": "נקודות T: {count}"
+  },
+  "ja": {
+    "cmd.form.prototype.cage_check": "フォームのケージを検査",
+    "forms.cage_check.free_edges": "自由エッジ: {count}、開いた縁: {rims}",
+    "forms.cage_check.help": "ケージが不規則な箇所に印を付けます。面が波打ちやすいのはそこです。スターポイント（集まるエッジが4本でない点。開いた縁では3本を超える点）、辺が4本でない面、細分化したフォームのTポイント（エッジが面の辺の途中で終わる点）、自由エッジ（開いた縁）です。印は編集に追従します。「選択」で同じ種類をすべて選択します。",
+    "forms.cage_check.hide": "ケージ検査を隠す",
+    "forms.cage_check.n_gons": "辺が4本でない面: {count}",
+    "forms.cage_check.select": "選択",
+    "forms.cage_check.star_points": "スターポイント: {count}",
+    "forms.cage_check.t_points": "Tポイント: {count}"
+  },
+  "vi": {
+    "cmd.form.prototype.cage_check": "Kiểm tra lưới điều khiển của hình",
+    "forms.cage_check.free_edges": "Cạnh tự do: {count}, viền mở: {rims}",
+    "forms.cage_check.help": "Đánh dấu những chỗ lưới không đều, là nơi bề mặt dễ bị gợn sóng: điểm sao, nơi số cạnh gặp nhau khác bốn (trên viền mở là nhiều hơn ba); bề mặt có số cạnh khác bốn; trên hình đã tinh chỉnh, điểm T, nơi một cạnh kết thúc trên cạnh bên của một bề mặt; và cạnh tự do, tức các viền mở. Các dấu cập nhật theo chỉnh sửa của bạn. Chọn sẽ chọn tất cả của một loại.",
+    "forms.cage_check.hide": "Ẩn kiểm tra lưới",
+    "forms.cage_check.n_gons": "Bề mặt có số cạnh khác bốn: {count}",
+    "forms.cage_check.select": "Chọn",
+    "forms.cage_check.star_points": "Điểm sao: {count}",
+    "forms.cage_check.t_points": "Điểm T: {count}"
+  },
+  "zh": {
+    "cmd.form.prototype.cage_check": "检查形态控制笼",
+    "forms.cage_check.free_edges": "自由边：{count}，开放边缘：{rims}",
+    "forms.cage_check.help": "标记控制笼不规则之处，曲面容易在那里起波纹：星点，即交汇的边不是四条的点（开放边缘上多于三条）；边数不是四的面；细分后的形态上的T点，即一条边终止于某个面的边上的点；以及自由边，即开放边缘。标记会随编辑更新。“选择”会选中同一类的全部元素。",
+    "forms.cage_check.hide": "隐藏控制笼检查",
+    "forms.cage_check.n_gons": "边数不是四的面：{count}",
+    "forms.cage_check.select": "选择",
+    "forms.cage_check.star_points": "星点：{count}",
+    "forms.cage_check.t_points": "T点：{count}"
+  },
+  "ko": {
+    "cmd.form.prototype.cage_check": "폼 케이지 검사",
+    "forms.cage_check.free_edges": "자유 모서리: {count}, 열린 테두리: {rims}",
+    "forms.cage_check.help": "케이지가 불규칙한 곳을 표시합니다. 표면에 물결이 생기기 쉬운 곳입니다. 만나는 모서리가 네 개가 아닌 스타 포인트(열린 테두리에서는 세 개보다 많은 점), 변이 네 개가 아닌 면, 세분화한 폼에서 모서리가 면의 변 중간에서 끝나는 T 포인트, 그리고 열린 테두리인 자유 모서리입니다. 표시는 편집을 따라갑니다. 선택은 한 종류를 모두 선택합니다.",
+    "forms.cage_check.hide": "케이지 검사 숨기기",
+    "forms.cage_check.n_gons": "변이 네 개가 아닌 면: {count}",
+    "forms.cage_check.select": "선택",
+    "forms.cage_check.star_points": "스타 포인트: {count}",
+    "forms.cage_check.t_points": "T 포인트: {count}"
+  }
+}
