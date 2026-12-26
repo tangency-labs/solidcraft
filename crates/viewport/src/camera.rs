@@ -102,6 +102,15 @@ pub fn ease_in_out(t: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Whether any part of a pointer step reaches the dial's central circle.
+pub fn dial_enters_circle(centre: [f64; 2], from: [f64; 2], to: [f64; 2], radius: f64) -> bool {
+    let point = |p: [f64; 2]| Vec3::new(p[0], p[1], 0.0);
+    // By its path: imported, the trait's `dot`, `dist` and others would clash with `Vec3Ops`.
+    let distance = cad_geom::vec_geom::Vec3Geom::dist_to_segment(point(centre), point(from), point(to));
+    // Not `<=`: a point that isn't a number has to count as inside, so that `dial_turn` gives 0.
+    !(distance > radius.max(0.0))
+}
+
 /// How far a pointer moving from `from` to `to` turned around `centre`, as a dial turns: the
 /// signed angle (radians) between the two directions from the centre, positive clockwise on a
 /// screen whose y grows downwards (the way [`Camera::roll_by`] turns the picture). Motion straight
@@ -112,19 +121,8 @@ pub fn ease_in_out(t: f64) -> f64 {
 pub fn dial_turn(centre: [f64; 2], from: [f64; 2], to: [f64; 2], dead_zone: f64) -> f64 {
     let (ax, ay) = (from[0] - centre[0], from[1] - centre[1]);
     let (bx, by) = (to[0] - centre[0], to[1] - centre[1]);
-    let zone = dead_zone.max(0.0);
-    let near = |x: f64, y: f64| !(x.hypot(y) > zone);
-    if near(ax, ay) || near(bx, by) {
+    if dial_enters_circle(centre, from, to, dead_zone) {
         return 0.0;
-    }
-    // The point of the step nearest the centre: the segment's parameter, clamped to its ends.
-    let (dx, dy) = (bx - ax, by - ay);
-    let length2 = dx * dx + dy * dy;
-    if length2 > 0.0 {
-        let t = (-(ax * dx + ay * dy) / length2).clamp(0.0, 1.0);
-        if near(ax + dx * t, ay + dy * t) {
-            return 0.0;
-        }
     }
     let turn = (ax * by - ay * bx).atan2(ax * bx + ay * by);
     if turn.is_finite() { turn } else { 0.0 }
@@ -1644,6 +1642,21 @@ mod tests {
         c.orbit(20.0, 0.0);
         let x1 = c.to_screen(near, 800.0, 600.0, 10.0).unwrap().0;
         assert!(x1 > x0, "dragging right must move the near side right: {x0} -> {x1}");
+    }
+
+    #[test]
+    fn dial_entry_counts_a_crossing_or_tangent_but_not_a_near_miss() {
+        let c = [20., 30.];
+        assert!(dial_enters_circle(c, [10., 30.], [30., 30.], 5.));
+        assert!(dial_enters_circle(c, [10., 35.], [30., 35.], 5.));
+        assert!(!dial_enters_circle(c, [10., 36.], [30., 36.], 5.));
+        assert!(!dial_enters_circle(c, [10., 30.], [10., 30.], 5.));
+        // A step of no length counts by its point, inside or exactly on the rim.
+        assert!(dial_enters_circle(c, [22., 31.], [22., 31.], 5.));
+        assert!(dial_enters_circle(c, [25., 30.], [25., 30.], 5.));
+        // A point that isn't a number counts as inside.
+        assert!(dial_enters_circle(c, [f64::NAN, 30.], [30., 36.], 5.));
+        assert!(dial_enters_circle(c, [10., 36.], [30., f64::NAN], 5.));
     }
 
     #[test]
