@@ -1888,6 +1888,11 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
     if !woken.points.iter().any(|p| p.at.dist(*point) <= tol) {
         return sel;
     }
+    // A picked axis midpoint is never the near end. In a far-from-origin
+    // assembly the ordinary pick tolerance can span the whole cylinder.
+    if woken.points.iter().any(|p| p.kind == Kind::AxisMiddle && p.at == *point && &p.body == body) {
+        return sel;
+    }
     // The rim's item, or a face of its body crossed on the way to its centre.
     [&woken.item, &woken.face]
         .into_iter()
@@ -1957,9 +1962,9 @@ pub(crate) fn picked_snap(app: &SolveApp, sel: &Sel) -> Option<SnapPt> {
     snap
 }
 
-/// Where a woken point picked in a joint origin input came from, when a hovered flat face
-/// offered it (#11476): one of the face's corners, edge middles or hole centres, with the face,
-/// its outward normal and the edge. `None` for anything else, the face's own centre included
+/// Where a woken point picked in a joint origin input came from: a corner, edge
+/// middle or hole centre on a flat face (#11476), or a point halfway along a
+/// cylinder and the direction of its axis. `None` for the flat face's own centre
 /// (that one is picked as the face, [`woken_pick`]). `snaps`: the active input takes joint
 /// origins (the caller knows: the overlay holds the dialog apart from `app`).
 pub(crate) fn face_point_source(
@@ -1968,13 +1973,19 @@ pub(crate) fn face_point_source(
     sel: &Sel,
 ) -> Option<(solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)> {
     use solidcraft_engine::snap::SnapKind as Kind;
-    let Sel::Vertex { point, .. } = sel else { return None };
-    let item = app.viewport.woken.item.as_ref().filter(|i| snaps && matches!(i, Sel::Face { .. }))?;
+    let Sel::Vertex { body, point } = sel else { return None };
+    let woken = &app.viewport.woken;
+    let middle = woken.points.iter().any(|p| p.kind == Kind::AxisMiddle && p.at == *point && &p.body == body);
+    let source = if middle { woken.face.as_ref().or(woken.item.as_ref()) } else { woken.item.as_ref() };
+    let item = source.filter(|i| snaps && matches!(i, Sel::Face { body: owner, .. } if owner == body))?;
     let tol = 1e-4 * (1.0 + point.len());
     let scratch = crate::viewport::interaction_session(app);
-    solidcraft_engine::snap::snap_points_from(scratch.as_ref().unwrap_or(&app.session), item)
+    solidcraft_engine::snap::placement_points_from(scratch.as_ref().unwrap_or(&app.session), item)
         .into_iter()
-        .find(|(p, from)| p.at.dist(*point) <= tol && matches!(p.kind, Kind::End | Kind::Middle | Kind::Centre) && from.normal.is_some())
+        .find(|(p, from)| {
+            let eligible = if middle { p.kind == Kind::AxisMiddle } else { matches!(p.kind, Kind::End | Kind::Middle | Kind::Centre) };
+            eligible && from.normal.is_some() && p.at.dist(*point) <= tol
+        })
         .map(|(p, from)| (p.kind, from))
 }
 
@@ -1988,6 +1999,9 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     let (kind, param) = match kind {
         Kind::End => (SnapKind::Vertex, json!({"edge": pt(from.edge?), "corner": pt(*point), "on": pt(face)})),
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
+        // No physical edge or rim through the middle. Preserve the point and the cylinder
+        // direction in this placement, without retargeting the joint to an end.
+        Kind::AxisMiddle => (SnapKind::Vertex, json!({"point": pt(*point), "z": pt(normal)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,
     };
@@ -2184,6 +2198,17 @@ fn shown_offsets(app: &SolveApp, j: &solidcraft_engine::doc::joints::Joint) -> O
 
 // ---- rows ----
 
+/// Keep the repair message beside the picks. Changing from a component to an
+/// alignment hides the snap controls and must not scroll the message out of view.
+pub(crate) fn joint_error_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return };
+    refresh_lost_sides(&app.session, f, &d.inputs);
+    for (i, line) in joint_error_lines(app, f).iter().enumerate() {
+        let target = format!("dialog:joint_error_{i}");
+        host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
+    }
+}
+
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
@@ -2239,11 +2264,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 if unground {
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
-            }
-            refresh_lost_sides(&app.session, f, inputs);
-            for (i, line) in joint_error_lines(app, f).iter().enumerate() {
-                let target = format!("dialog:joint_error_{i}");
-                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);

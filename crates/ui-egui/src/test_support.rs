@@ -259,3 +259,36 @@ pub(crate) fn capture_tool_panel_with_card(app: &mut SolveApp, path: std::ffi::O
         }
     }
 }
+
+/// Hold the top face of a 60 × 40 plate while crossing a cap whose centre is
+/// offset from the plate's. Both clicks project to the same screen position.
+pub(crate) fn pick_covered_plate_center(command: &str, through: bool) -> Harness {
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body","body_name":"Cap"})).unwrap();
+    h.settle();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[30,20,5],"distance":160}));
+    h.app.start(command);
+    if command == "solid.align" {
+        h.app.dialog.as_mut().unwrap().active = 1;
+    }
+    h.frames(3);
+    assert!(!h.app.dialog.as_ref().unwrap().point_pick_through);
+    if through {
+        h.step(&json!({"click":{"handle":"dialog:Pick through bodies with Shift"}})).unwrap();
+        assert!(h.app.dialog.as_ref().unwrap().point_pick_through);
+    }
+    h.step(&json!({"move":{"world":[8,30,10]}})).unwrap();
+    // Scenario clicks first hover without modifiers. Keep Shift down across
+    // the whole crossing here, including the frame that moves over the cap.
+    let [x, y] = h.at(&json!({"world":[30,20,10]})).unwrap();
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(x as f32, y as f32))], egui::Modifiers::SHIFT);
+    assert!(h.app.viewport.holding_points);
+    assert!(h.app.viewport.woken.points.iter().any(|p| p.body == "Plate" && p.at.dist(cad_values::Vec3::new(30., 20., 10.)) < 1e-6));
+    h.call("ui.click", json!({"x":x,"y":y,"shift":true}));
+    h
+}

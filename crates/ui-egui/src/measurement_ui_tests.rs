@@ -988,3 +988,46 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
 }
+
+/// A Measure user only needs the hold key once there are points to keep.
+#[test]
+fn measure_explains_holding_snap_points_and_the_held_state() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let shown = |h: &Harness, text: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)));
+    let shift = crate::tool_modifiers::ModifierCombo::SHIFT.shown_label();
+    let hint = crate::tr!("pick_snap.hold", key = &shift);
+    let held = crate::tr!("pick_snap.held");
+    assert!(!shown(&h, &hint));
+    h.step(&json!({"move":{"world":[8,6,10]}})).unwrap();
+    h.frames(3);
+    assert!(shown(&h, &hint) && !shown(&h, held));
+    for _ in 0..3 {
+        h.frame_with_modifiers(Vec::new(), egui::Modifiers::SHIFT);
+    }
+    assert!(shown(&h, held) && !shown(&h, &hint));
+    crate::prefs::set(&mut h.app, &json!({"snap_points":false})).unwrap();
+    h.frames(3);
+    assert!(!shown(&h, held) && !shown(&h, &hint));
+    assert!(!shown(&h, crate::tr!("pick_snap.filter")));
+}
+
+#[test]
+fn measure_picks_a_covered_center_only_with_pick_through_enabled() {
+    for through in [false, true] {
+        let h = crate::test_support::pick_covered_plate_center("inspect.measure", through);
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        if through {
+            assert!(
+                matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Plate" && point.dist(cad_values::Vec3::new(30., 20., 10.)) < 1e-6),
+                "{picked:?}"
+            );
+        } else {
+            assert!(matches!(picked.as_slice(), [Sel::Face { body, .. }] if body == "Cap"), "{picked:?}");
+        }
+    }
+}

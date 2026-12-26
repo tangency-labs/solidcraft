@@ -399,3 +399,21 @@ fn a_hovered_shape_is_the_measured_one() {
         assert_eq!(shape_of(&s, &sel), measured_shape(&s, &sel), "edge {index}");
     }
 }
+
+/// The bore is cut through ten millimetres of material, not the full 12 mm of the cutter.
+#[test]
+fn placement_snaps_use_the_trimmed_cylinders_axial_middle() {
+    let s = plate();
+    let wall = face(&s, |p| ((p - Vec3::new(15.0, 20.0, p.z)).len() - 3.0).abs() < 1e-3);
+    let found = crate::snap::placement_points_from(&s, &wall);
+    assert_eq!(found.len(), 3, "{found:?}");
+    let (mid, source) = found.iter().find(|(p, _)| p.kind == SnapKind::AxisMiddle).unwrap();
+    assert!(mid.at.dist(Vec3::new(15., 20., 5.)) < 1e-9);
+    assert!(source.normal.unwrap().z.abs() > 1.0 - 1e-9);
+    assert!(source.face.is_some() && source.edge.is_none());
+    assert_eq!(mid.body, "Body1");
+    let end_centres: Vec<_> = found.iter().filter(|(p, _)| p.kind == SnapKind::Centre).map(|(p, _)| p.at).collect();
+    assert!(same(&end_centres, &[Vec3::new(15., 20., 0.), Vec3::new(15., 20., 10.)], 1e-9));
+    let flat = face(&s, |p| (p.z - 10.0).abs() < 1e-9);
+    assert_eq!(crate::snap::placement_points_from(&s, &flat), snap_points_from(&s, &flat));
+}

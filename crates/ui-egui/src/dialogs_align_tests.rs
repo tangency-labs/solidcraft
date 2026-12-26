@@ -1112,6 +1112,22 @@ fn the_options_and_advanced_sections_start_folded_and_stay_as_left() {
 }
 
 #[test]
+fn align_picks_a_covered_center_only_with_pick_through_enabled() {
+    for through in [false, true] {
+        let h = crate::test_support::pick_covered_plate_center("solid.align", through);
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        if through {
+            assert!(
+                matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Plate" && point.dist(Vec3::new(30., 20., 10.)) < 1e-6),
+                "{picked:?}"
+            );
+        } else {
+            assert!(matches!(picked.as_slice(), [Sel::Face { body, .. }] if body == "Cap"), "{picked:?}");
+        }
+    }
+}
+
+#[test]
 fn align_frame_match_seats_a_keyed_tab_using_each_parts_long_edge() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"})).unwrap();

@@ -1096,7 +1096,7 @@ pub fn refine_snap(
             let vertex = app.session.can_link_sketch_vertex(&body, point).then(|| format!("vertex:{},{},{}", point.x, point.y, point.z));
             let (label, arg) = match crate::snap_wake::woken_at(app, point).map(|p| p.kind) {
                 Some(SnapKind::Centre | SnapKind::FaceCentre) => ("Ctr", None),
-                Some(SnapKind::Middle) => ("Mid", None),
+                Some(SnapKind::Middle | SnapKind::AxisMiddle) => ("Mid", None),
                 Some(SnapKind::End) if body.is_empty() => ("End", None),
                 Some(SnapKind::End) => ("End", vertex),
                 Some(SnapKind::Vertex) | None => ("Pt", vertex),

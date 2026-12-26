@@ -1516,7 +1516,7 @@ fn snap_candidates(app: &SolveApp, hit: &crate::viewport::Hit) -> Vec<(u8, Vec3)
         .map(|p| {
             let rank = match p.kind {
                 SnapKind::Vertex | SnapKind::End => 0,
-                SnapKind::Middle => 1,
+                SnapKind::Middle | SnapKind::AxisMiddle => 1,
                 SnapKind::Centre | SnapKind::FaceCentre => 2,
             };
             (rank, p.at)

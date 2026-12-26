@@ -29,6 +29,8 @@ pub enum SnapKind {
     Centre,
     /// The middle of an edge (along its length).
     Middle,
+    /// Halfway along a cylinder's axis, between the bounds of its trimmed face.
+    AxisMiddle,
     /// One end of an edge.
     End,
     /// The centre of a flat face (of its area).
@@ -89,6 +91,16 @@ pub fn snap_points(s: &Session, sel: &Sel) -> Vec<SnapPoint> {
 
 /// [`snap_points`], each with where it came from.
 pub fn snap_points_from(s: &Session, sel: &Sel) -> Vec<(SnapPoint, SnapSource)> {
+    points_from(s, sel, false)
+}
+
+/// Point placements can also use a cylinder's axis midpoint. Construction picks
+/// keep their original set because these can only save a middle on an edge.
+pub fn placement_points_from(s: &Session, sel: &Sel) -> Vec<(SnapPoint, SnapSource)> {
+    points_from(s, sel, true)
+}
+
+fn points_from(s: &Session, sel: &Sel, placement: bool) -> Vec<(SnapPoint, SnapSource)> {
     let body = match sel {
         Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Vertex { body, .. } => body.clone(),
         _ => String::new(),
@@ -99,7 +111,7 @@ pub fn snap_points_from(s: &Session, sel: &Sel) -> Vec<(SnapPoint, SnapSource)> 
         Sel::Vertex { point, .. } => vec![(*point, SnapKind::Vertex, SnapSource::default())],
         Sel::Edge { point, .. } => tagged(edge_points(s, sel), SnapSource { edge: Some(*point), ..SnapSource::default() }),
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => tagged(edge_points(s, sel), SnapSource::default()),
-        Sel::Face { .. } => face_points(s, sel),
+        Sel::Face { .. } => face_points(s, sel, placement),
         _ => Vec::new(),
     };
     merged(found, &body)
@@ -240,15 +252,31 @@ fn along(pts: &[Vec3], f: f64) -> Option<Vec3> {
 
 /// A face's points: a flat face its area's centre and its outline ([`outline_points`]); a
 /// cylinder or cone the centres of its two ends on the axis; a sphere or torus its centre.
-fn face_points(s: &Session, sel: &Sel) -> Vec<Found> {
+fn face_points(s: &Session, sel: &Sel, placement: bool) -> Vec<Found> {
     let Sel::Face { body, index, point } = sel else { return Vec::new() };
     let Ok(st) = s.world_state() else { return Vec::new() };
     let Some(b) = st.body(body) else { return Vec::new() };
+    let on = SnapSource { face: Some(*point), ..SnapSource::default() };
+    let surface = crate::cmd::face_surface_of(b, *index);
+    // Use the same exact trimmed range as a joint end, even for an oblique rim.
+    if placement
+        && let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, .. }) = surface
+        && let Some(extent) = solidcraft_kernel::query::Query::of(&b.body).cylinder_axial_extent(*index, (b.body.size() * 1e-9).max(1e-9))
+        && extent.within_tolerance
+    {
+        let [lo, hi] = extent.range;
+        let [a, b] = extent.range.map(|distance| solidcraft_kernel::form_maths::translate(origin, axis.vec(), distance));
+        let middle = a.lerp(b, 0.5);
+        if a.is_finite() && b.is_finite() && middle.is_finite() && hi > lo {
+            let mut found = ends_out(vec![(a, SnapKind::Centre), (b, SnapKind::Centre)], axis, &on);
+            found.push((middle, SnapKind::AxisMiddle, SnapSource { normal: Some(axis.vec()), ..on }));
+            return found;
+        }
+    }
     let Some((shape, _, tris)) = crate::cmd::shape_of(s, sel) else { return Vec::new() };
     let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
-    let on = SnapSource { face: Some(*point), ..SnapSource::default() };
     let tagged = |points: Vec<(Vec3, SnapKind)>| -> Vec<Found> { points.into_iter().map(|(at, kind)| (at, kind, on.clone())).collect() };
-    match crate::cmd::face_surface_of(b, *index) {
+    match surface {
         Some(solidcraft_kernel::FaceSurface::Sphere { center, .. } | solidcraft_kernel::FaceSurface::Torus { center, .. }) => {
             return tagged(vec![(center, SnapKind::Centre)]);
         }
