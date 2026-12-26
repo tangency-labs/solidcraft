@@ -873,7 +873,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().set_favorite(&name, f)?;
     }
     let live_driven = s.model.state().driven_params();
-    let (vals, _) = s.doc.param_values_with(Some(&live_driven));
+    // A text parameter's text may read any number; a number's reply reads its own value only.
+    let vals = if s.doc.text_param(&name).is_some() {
+        s.doc.param_values_with(Some(&live_driven)).0
+    } else {
+        s.doc.param_values_for(&name, Some(&live_driven))
+    };
     let value = match text_now(s, cmd, &name, &vals)? {
         Some(text) => AddedValue::Text { unit: solidcraft_doc::text_params::TEXT_UNIT.into(), text, value: None },
         None => AddedValue::Number {

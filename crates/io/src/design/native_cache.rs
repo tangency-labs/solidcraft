@@ -155,7 +155,10 @@ impl std::io::Write for ByteCount {
 /// Checks cancellation in 1 MiB chunks so a cancelled save does not stall here.
 pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
     use std::io::Write as _;
-    let level = u32::try_from(part_level(entry, bytes.len()).clamp(0, 9)).unwrap_or(1);
+    let level = deflate_level(entry, bytes.len());
+    if deflate::in_pieces(bytes.len()) {
+        return Ok(deflate::deflated(bytes, level)?.iter().fold(0, |n, piece| n.saturating_add(piece.len())));
+    }
     let mut encoder = flate2::write::DeflateEncoder::new(ByteCount(0), flate2::Compression::new(level));
     for piece in bytes.chunks(1 << 20) {
         if crate::safe_write::cancelled() {

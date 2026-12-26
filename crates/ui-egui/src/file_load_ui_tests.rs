@@ -1888,6 +1888,32 @@ fn the_stand_up_offer_waits_beside_the_window_for_the_bodies_meshed_on_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An offer still waiting for its estimate stays with its design through a tab switch (#6990). The
+/// switch moves the design's revision on, which read as a change to the design and dropped the
+/// offer: of several files opened at once, only the last was offered.
+#[test]
+fn a_waiting_stand_up_offer_waits_with_its_design_through_a_tab_switch() {
+    let dir = scratch("stand-up-later-tabs");
+    let path = dir.join("on_its_back.step").to_string_lossy().to_string();
+    let mut src = solidcraft_engine_app::session();
+    src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
+    src.execute("file.export", &json!({"path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("'SolidCraft','SolidCraft'", "'SolidCraft','Example CAD'")).unwrap();
+    let mut w = Win::new();
+    let result = w.app.session.execute("file.insert_step", &json!({"path": path})).unwrap();
+    crate::open_meshing::start(&mut w.app, None);
+    crate::stand_up::offer(&mut w.app, &path, &[], Some(&result));
+    assert!(w.app.stand_up_later.is_some(), "the offer waits for its estimate");
+    crate::documents::new_design(&mut w.app);
+    assert!(w.app.stand_up_later.is_none(), "it waits in the other design's tab");
+    w.frame(vec![]);
+    crate::documents::switch(&mut w.app, 0);
+    frames_until(&mut w, "the offer is made", |app| app.stand_up_later.is_none());
+    assert!(w.app.stand_up.is_some() && w.app.stand_up_note, "the file is offered once its tab is shown again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An offer waiting for its estimate is not made when the offer was turned off meanwhile, and a
 /// file from another program gets no estimate at all when such files get no offer.
 #[test]
