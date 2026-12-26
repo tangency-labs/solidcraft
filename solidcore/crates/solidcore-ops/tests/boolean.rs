@@ -1481,6 +1481,67 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
     }
 }
 
+/// tangency-labs/solidcraft#39797: a cylinder (radius 3) or a 4 x 4 box standing a gap `g` above
+/// the middle of a larger flat face, or a cylinder above one of its own radius. Parallel planes
+/// within the coincidence rule (the larger zone tolerance, 1e-5) are one place, so up to there
+/// the union is one solid; the faces were compared at half of that, and from 5e-6 the union left
+/// two. The gap may be filled or not: the volume lies between the two solids' sum `v` and
+/// `v` + `g` times the contact's area. Past the tolerance sum (2e-5) the two stay apart.
+#[test]
+fn flat_faces_apart_by_up_to_the_tolerance_join_whatever_their_outline() {
+    all_fixes();
+    let cylinder = |z: f64, h: f64| solidcore_ops::make_cylinder([0.0, 0.0, z], 3.0, h).unwrap();
+    let block = || make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let (disc, square) = (PI * 9.0, 16.0);
+    for (g, solids) in [
+        (0.0, 1),
+        (5e-6, 1),
+        (5.5e-6, 1),
+        (7e-6, 1),
+        (9.9e-6, 1),
+        (1e-5, 1),
+        (2.1e-5, 2),
+    ] {
+        let z = 10.0 + g;
+        let cases = [
+            (
+                "equal cylinders",
+                cylinder(0.0, 10.0),
+                cylinder(z, 5.0),
+                disc,
+                disc * 15.0,
+            ),
+            (
+                "cylinder on a block",
+                block(),
+                cylinder(z, 5.0),
+                disc,
+                1000.0 + disc * 5.0,
+            ),
+            (
+                "box on a block",
+                block(),
+                make_box([-2.0, -2.0, z], [4.0, 4.0, 5.0]).unwrap(),
+                square,
+                1000.0 + square * 5.0,
+            ),
+        ];
+        for (what, a, b, area, v) in cases {
+            let u = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{what}, gap {g}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}, gap {g}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), solids, "{what}, gap {g}");
+            let (got, rounding) = (volume(&u), 1e-9 * v);
+            assert!(
+                got >= v - rounding && got <= v + g * area + rounding,
+                "{what}, gap {g}: {got}, at least {v}"
+            );
+        }
+    }
+}
+
 /// #30012: a boss (a circle swept with its seam at 0.6131 rad, as SolidCraft builds a
 /// cylinder) joined onto a block's top face, its axis `r - h` from the block's edge at x = 0,
 /// so that it overhangs the edge by `h`. Past the tolerance sum (2e-5) the union keeps the

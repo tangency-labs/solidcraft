@@ -2566,6 +2566,62 @@ fn join_touching_along_a_line_reports_along_line_and_inspect_shows_notice() {
     assert_eq!(insp["timeline"][1]["notice"]["contact"], "at_point", "{insp}");
 }
 
+/// #39797: flat faces a hair apart are one place up to the kernel's tolerance (0.00001 mm), so a
+/// join there gives one solid; past it the pieces are apart, and the join says that. It never
+/// says that two whole faces "only touch along a line or at a point". The volume is the two
+/// solids' (a gap that is filled adds at most itself times the contact's area, 28.3 mm²), and the
+/// outline of the faces makes no difference.
+#[test]
+fn a_join_of_flat_faces_a_hair_apart_is_one_solid_or_says_they_are_apart() {
+    let disc = std::f64::consts::PI * 9.0;
+    for round_base in [true, false] {
+        for (gap, lumps) in [(0.0, 1), (5e-6, 1), (7e-6, 1), (1e-5, 1), (1.2e-5, 2), (1.5e-5, 2), (1.9e-5, 2), (2.1e-5, 2)] {
+            let label = format!("round base {round_base}, gap {gap}");
+            let mut s = Session::default();
+            let base = if round_base {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"radius": 3, "height": 10, "base": [0, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "A"}),
+                );
+                disc * 10.0
+            } else {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 0], "operation": "new", "body_name": "A"}),
+                );
+                1000.0
+            };
+            let r = run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3, "height": 5, "base": [0, 0, 10.0 + gap], "axis": [0, 0, 1], "operation": "join", "targets": ["A"]}),
+            );
+            assert!(r.get("notice").is_none_or(Value::is_null), "{label}: {r}");
+            assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("doesn't touch `A`")), lumps == 2, "{label}: {r}");
+            let st = s.model.state();
+            assert_eq!(st.bodies.len(), 1, "{label}");
+            assert_eq!(st.bodies[0].body.lumps().unwrap().len(), lumps, "{label}");
+            let (got, want) = (volume(&mut s), base + disc * 5.0);
+            assert!(got >= want - 1e-6 && got <= want + gap * disc + 1e-6, "{label}: {got}, two solids {want}");
+        }
+    }
+
+    // As reported: a direction rounded to 6 decimals puts the cone 0.0000071 mm past the cylinder.
+    let axis = [-0.374607, 0.0, 0.927184];
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 24.6, "base": [0, 0, 0], "axis": axis, "operation": "new", "body_name": "TB"}));
+    let cone = json!({"radius": 3, "top_radius": 1.6, "height": 1.4, "base": [-9.2153322, 0, 22.8087264], "axis": axis, "operation": "join", "targets": ["TB"]});
+    let r = run(&mut s, "solid.cone", cone);
+    assert!(r.get("notice").is_none_or(Value::is_null) && r["warning"].is_null(), "{r}");
+    let st = s.model.state();
+    assert!(st.bodies.len() == 1 && st.bodies[0].body.lumps().unwrap().len() == 1);
+    // The cylinder, and the frustum h/3 of (R² + Rr + r²) discs.
+    let want = disc * 24.6 + std::f64::consts::PI * 1.4 / 3.0 * (9.0 + 4.8 + 2.56);
+    assert!((volume(&mut s) - want).abs() < 1e-3, "{} against {want}", volume(&mut s));
+}
+
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
 /// disc's wall lies on the hole's and its foot in the plate's bottom face. A wedge extruded
 /// sideways on top keeps the plate from being a prism along Z (the 2D route would take it

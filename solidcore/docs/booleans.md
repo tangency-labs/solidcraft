@@ -658,6 +658,13 @@ block less a box reaching `depth` past its face, 10 wide) comes out as the block
 and a boss overhanging a cut ball's rim by as much is dropped by the union.
 
 The sites move to the rule one at a time (§10, "The coincidence rule in migration"). Reading it:
+- two parallel planar faces in the intersector's coincidence check (`intersect_topology`,
+  `topology_intersector/p2.rs`): one place within `coincidence_reach_3d` of each other,
+  whatever the shape of their edges, where the check read the operation's own tolerance and
+  only faces with a mated line edge pair more. Two equal cylinders end to end 7e-6 apart had
+  their rims related and their end faces not, so the union left two solids
+  (`solidcore-ops` `boolean.rs`,
+  `flat_faces_apart_by_up_to_the_tolerance_join_whatever_their_outline`);
 - the side test of an edge use (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`; the
   check's Loop test 2): a sample of the edge, dropped onto the surface, lies on a non-periodic
   side of the surface's domain within the larger of the surface's zone tolerance and the
@@ -1621,7 +1628,8 @@ A reviewer can check each of these on a change to the boolean.
   touch to a crossing along both edges (a boss 5e-8 past a rim at a zone tolerance of 1e-7),
   is kept as a curve; the contact makes it no event (§6).
 - The coincidence rule in migration (§5, "The coincidence rule"): the side test of an edge use
-  reads `zone_reach_3d` (the body's own tolerances, no contact floor); the proto vertices
+  reads `zone_reach_3d` (the body's own tolerances, no contact floor); parallel planar faces
+  in the intersector's coincidence check read `coincidence_reach_3d`; the proto vertices
   (`find_proto_vertex_within`, `DeclaredContact::overlaps`) and a seam's end vertex in the
   seam stretch of `edge_solutions` read `coincidence_tol_3d`; the intersection
   curve along an edge (`edge_solutions`), a vertex on a line edge (`split_edges_at_vertices`),

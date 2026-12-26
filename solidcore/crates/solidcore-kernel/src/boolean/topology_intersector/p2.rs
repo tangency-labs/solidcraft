@@ -145,7 +145,7 @@ use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionObject, SolutionType};
-use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones};
+use crate::geom::tol::{coincidence_reach_3d, xsect_tol3d, xsect_tol_3d_from_zones};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{
@@ -1893,22 +1893,39 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         }
                     }
                 }
-                // Not upstream: two parallel planar faces that already share a pre-mated
+                // Not upstream: two parallel planar faces are one place within the coincidence
+                // rule (`coincidence_reach_3d`, the larger of their zone tolerances), whatever
+                // the shape of their edges. At `tol` alone, two discs farther apart than `tol`
+                // but within the rule were two faces here while their rims were one, and a union
+                // left two solids (tangency-labs/solidcraft#39797). Faces that share a pre-mated
                 // coincident line edge pair (`coincident_line_edges`) check plane coincidence at
-                // the same threshold that mated their edges, so parallel faces within
-                // `[tol, edge_tol]` imprint their remaining edges rather than disagreeing with
-                // their mated edges. Guarding on parallel normals keeps `Plane::coincidence_check`
-                // from widening its angular tolerance on tilted planar faces.
+                // the threshold that mated their edges, where that is larger, so they imprint
+                // their remaining edges rather than disagreeing with their mated edges. Guarding
+                // on parallel normals keeps `Plane::coincidence_check` from widening its angular
+                // tolerance on tilted planar faces.
                 let coinc_tol = match (
-                    coincident_face_pairs.get(&(f1, f2)).copied(),
                     brep.surface(surf1).and_then(plane_of),
                     brep.surface(surf2).and_then(plane_of),
                 ) {
-                    (Some(edge_tol), Some(p1), Some(p2))
-                        if edge_tol.is_finite()
-                            && p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO =>
-                    {
-                        max2(tol, edge_tol)
+                    (Some(p1), Some(p2)) if p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO => {
+                        let size = [boxes1.get(ii), boxes2.get(jj)]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|b| [b.min(), b.max()])
+                            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+                            .fold(0.0, max2);
+                        let one_place = coincidence_reach_3d(
+                            k,
+                            object_zone_tol_3d(k, brep, Some(f1))?,
+                            object_zone_tol_3d(k, brep, Some(f2))?,
+                            size,
+                        );
+                        let mated = coincident_face_pairs.get(&(f1, f2)).copied();
+                        [Some(one_place), mated]
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| t.is_finite())
+                            .fold(tol, max2)
                     }
                     _ => tol,
                 };
