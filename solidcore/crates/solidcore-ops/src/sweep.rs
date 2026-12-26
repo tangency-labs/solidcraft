@@ -5275,6 +5275,62 @@ mod tests {
         assert!(loft(&valid, 2, true).is_ok());
     }
 
+    /// The skin of matched sections joins each corner to the one given in the same place, also
+    /// where the step between the sections, (0, 40, 6), leaves the first plane upwards and comes
+    /// to the second, tilted 40 degrees, from below its normal. The skin of unmatched sections
+    /// turns the second loop round there. (A loft of these sections is refused, as its walls
+    /// cross; the skin is not.)
+    #[test]
+    fn a_matched_skin_keeps_a_start_the_unmatched_one_turns_round() {
+        // the cosine and the sine of 40 degrees
+        let (c, s) = (0.766_044_443_118_978, 0.642_787_609_686_539_3);
+        let tilted = |x: f64, y: f64| [x, y * c + 40.0, y * s + 6.0];
+        let corners = [
+            [10.0, -10.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [-10.0, 10.0, 0.0],
+            [-10.0, -10.0, 0.0],
+        ];
+        let given = [
+            tilted(8.0, 8.0),
+            tilted(-8.0, 8.0),
+            tilted(-8.0, -8.0),
+            tilted(8.0, -8.0),
+        ];
+        let all: Vec<Curve> = [corners, given]
+            .iter()
+            .flat_map(|loop_| (0..4).map(|i| (loop_[i], loop_[(i + 1) % 4])))
+            .map(|(start, end)| Curve::Line { start, end })
+            .collect();
+        let near = |p: [f64; 3], q: [f64; 3]| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-6);
+        // how many of the four corners an edge joins to their partner
+        let joined = |starts: SkinStarts| {
+            let skin = making("loft", |k| {
+                let made = parsed!(parse(k, &all));
+                let free = [SkinEnd::Free; 2];
+                let refs = made.refs();
+                match create_skin_primitive_with_ends(k, &[4, 4], &refs, 1, true, free, starts) {
+                    Ok(r) => finish_closed(k, r.brep, Expect::SOLID),
+                    Err(e) => Ok(Err(status(e))),
+                }
+            })
+            .expect("the skin builds");
+            let (record, _) = skin.to_record().unwrap();
+            let pairs = corners.into_iter().zip(given);
+            pairs
+                .filter(|&(from, to)| {
+                    record.edges.iter().any(|e| {
+                        let [a, b] = e.vertices.map(|j| record.vertices[j as usize].point);
+                        (near(a, from) && near(b, to)) || (near(a, to) && near(b, from))
+                    })
+                })
+                .count()
+        };
+        assert_eq!(joined(matched(false)), 4);
+        // a loop of four that runs the other way round meets two of its partners at most
+        assert_eq!(joined(SkinStarts::default()), 2);
+    }
+
     /// The closed outline through `corners` at `x`.
     fn outline(x: f64, corners: &[[f64; 2]]) -> Vec<Curve> {
         let next = corners.iter().cycle().skip(1);
