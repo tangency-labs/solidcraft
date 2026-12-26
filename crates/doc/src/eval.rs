@@ -27565,7 +27565,11 @@ impl CopiedEdges {
     fn on(&self, body: &Body, images: &[(usize, Mat, Vec3)]) -> kernel::Result<Vec<Option<(usize, Vec3)>>> {
         let sought = |&(i, m, at): &(usize, Mat, Vec3)| kernel::EdgeSought {
             at,
-            along: self.along.get(i).copied().flatten().map(|a| kernel::EdgeBeside { direction: crate::apply_vector(&m, a.direction), ..a }),
+            along: self.along.get(i).copied().flatten().map(|a| kernel::EdgeBeside {
+                direction: crate::apply_vector(&m, a.direction),
+                normals: a.normals.map(|n| n.map(|n| crate::apply_vector(&m, n))),
+                ..a
+            }),
         };
         kernel::blend_edges_along(body, &images.iter().map(sought).collect::<Vec<_>>())
     }

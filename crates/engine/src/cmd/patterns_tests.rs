@@ -4431,6 +4431,61 @@ fn a_patterned_chamfer_is_not_put_on_an_edge_that_crosses_the_line_of_its_own() 
     assert!((v - (5402.07 - 0.264)).abs() < 1e-3, "{v}");
 }
 
+/// #37045: a round of r = 0.308 patterned to a boss turned by 60.4 degrees takes its nearest top edge.
+/// The boss's other top edge is turned by only 29.6 degrees, but it is further off. The plate of
+/// 60 × 40 × 10 and two bosses of a × b × 5.091 are 24000 + 2 × 5.091 a b, and a round takes
+/// (1 − π / 4) r² off along b = 9.163 at each: 24517.709.
+#[test]
+fn a_round_patterned_to_a_boss_turned_past_60_degrees_takes_its_nearest_edge() {
+    let (a, b, h, r) = (5.553, 9.163, 5.091, 0.308);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 10}));
+    let (sin, cos) = 60.4_f64.to_radians().det_sin_cos();
+    let half = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5), (-0.5, -0.5)];
+    let corners: Vec<[f64; 2]> = half.iter().map(|(x, y)| (x * a, y * b)).map(|(x, y)| [-15.0 + x * cos - y * sin, x * sin + y * cos]).collect();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": corners}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": h, "operation": "join"}));
+    run(&mut s, "solid.box", json!({"corner": [15.0 - a / 2.0, -b / 2.0, 10], "length": a, "width": b, "height": h, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15.0 + a / 2.0, 0, 10.0 + h]], "radius": r, "name": "Blend"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -30}));
+    let want = 24000.0 + 2.0 * a * b * h - 2.0 * (1.0 - PI / 4.0) * r * r * b;
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
+}
+
+/// #37045: the sides of an octagon are not chamfers of a square corner. A chamfer of c = 0.417 on a
+/// corner of a square boss, patterned to an octagon boss as high (4.081), lands 0.3 off its corner and
+/// takes it. The square of half diagonal 2.383 holds 2 × 2.383², the octagon of radius 2.683
+/// 2√2 × 2.683². The chamfer takes c² / 2 off the square corner and c² sin 135° / 2 off the octagon's:
+/// 24128.835.
+#[test]
+fn a_chamfer_patterned_to_a_corner_of_an_octagon_takes_it() {
+    let (square, octagon, h, c) = (2.383_f64, 2.683_f64, 4.081, 0.417);
+    let root = 2.0_f64.sqrt();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 10}));
+    let d = octagon / root;
+    let of_square = vec![[15.0 + square, 0.0], [15.0, square], [15.0 - square, 0.0], [15.0, -square], [15.0 + square, 0.0]];
+    let of_octagon: Vec<[f64; 2]> =
+        [(octagon, 0.0), (d, d), (0.0, octagon), (-d, d), (-octagon, 0.0), (-d, -d), (0.0, -octagon), (d, -d), (octagon, 0.0)]
+            .iter()
+            .map(|(x, y)| [x - 15.0, *y])
+            .collect();
+    for outline in [of_square, of_octagon] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": outline}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": h, "operation": "join"}));
+    }
+    run(&mut s, "solid.chamfer", json!({"edges": [[15.0 + square, 0, 10.0 + h / 2.0]], "distance": c, "name": "Blend"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -30}));
+    let want = 24000.0 + 2.0 * h * (square * square + root * octagon * octagon) - h * c * c / 2.0 * (1.0 + 1.0 / root);
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
+}
+
 /// #37045: the same mirror onto a corner still sharp rounds it.
 #[test]
 fn a_fillet_mirrored_onto_the_sharp_image_of_its_corner_rounds_it() {
