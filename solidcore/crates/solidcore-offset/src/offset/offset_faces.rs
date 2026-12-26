@@ -170,6 +170,7 @@ use crate::offset::offset_executive::p2::{
     local_operation_simple, local_operation_simple_swallowing,
 };
 use crate::offset::offset_geometry_creation::{FaceOffsetBrep, OffsetGeometryCreation};
+use crate::offset::torus_net;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_definition::sheet_bound;
 use crate::surface::offset_surface::OffsetSurface;
@@ -1686,6 +1687,104 @@ fn retained_offset_target_patch(
     Ok(true)
 }
 
+/// What [`offset_from_the_first`] makes of a face.
+enum FromTheFirst {
+    /// Its new surface, and whether the face goes on the way its earlier offset went.
+    Moved(Box<Surface>, bool),
+    /// The face was cut back from a surface it goes back towards, and that surface cannot be
+    /// used: its net would be carried on where the surface was, straight.
+    CutOff,
+    /// No earlier offset, or one that holds nothing its net does not: offset as any face.
+    No,
+}
+
+/// (not upstream, solidcraft#40841) The surface of face `f` offset by `distance`, where the face is
+/// an earlier offset's: of the surface that one was of, by the two distances together. A face moved
+/// out reaches past its walls and is cut there; moved back in it needs what was cut, which its net
+/// has lost and its definition keeps (`keep_the_whole_base`). Offsets that add up to nothing give
+/// that surface itself, and a run of them is one offset, one fit off it and not one more each time.
+///
+/// Only where the definition holds more than the net does (`OffsetDefinition::reaches_past`): a
+/// shell's wall, a face moved in first and a body saved before are offset as before. And only where
+/// it is this face's as the face now is, which is proved and not taken from its history: the
+/// kernel's certificate of the face's own net against the definition (`OffsetDefinition::recertify`,
+/// within the body's tolerance), on the net's own parameters. Whatever moved, scaled, cut or joined
+/// the face since either took the definition with it, and the proof holds, or it does not.
+///
+/// # Errors
+///
+/// Those of the face's surfaces and their evaluation; a cancel and an empty fuel tank.
+fn offset_from_the_first(
+    k: &Kernel,
+    b: &Brep,
+    make: &OffsetGeometryCreation,
+    f: FaceId,
+    distance: f64,
+) -> Result<FromTheFirst> {
+    let Some(own) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(FromTheFirst::No);
+    };
+    let (Some(first), SurfaceKind::BSpline(net)) = (own.offset_definition(), own.kind()) else {
+        return Ok(FromTheFirst::No);
+    };
+    let domain = own.natural_uv_domain_with_nurb(k)?;
+    if !first.reaches_past(k, &domain)? {
+        return Ok(FromTheFirst::No);
+    }
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(FromTheFirst::No);
+    };
+    // the way out of the body along the net's own normal, and that along the first surface's
+    let out = match b.faceuse(fu)?.orientation {
+        OrientType::Opposite => -distance,
+        _ => distance,
+    };
+    let middle = domain.evaluate(0.5, 0.5);
+    let own_normal = own.evaluate_normal(k, middle, Side::Right, Side::Right)?;
+    let base_normal =
+        first
+            .base()
+            .evaluate_normal(k, first.base_parameters(middle), Side::Right, Side::Right)?;
+    let same = own_normal.dot(base_normal);
+    let further = if same < 0.0 { -out } else { out };
+    // the net's proof as it now stands (on other parameters than the first surface's that surface
+    // does not fit the face's trims, and is not taken)
+    let proved = first.at_the_bases_parameters()
+        && same.abs() > SAME_WAY
+        && match first.recertify(k, net) {
+            Ok(bound) => bound <= first.bound().max(b.tolerance()),
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Err(_) => false,
+        };
+    if !proved {
+        // (which way it goes back is not known either)
+        return Ok(
+            if same.abs() > SAME_WAY && further * first.distance() > 0.0 {
+                FromTheFirst::No
+            } else {
+                FromTheFirst::CutOff
+            },
+        );
+    }
+    let onward = further * first.distance() > 0.0;
+    let total = first.distance() + further;
+    if total.abs() <= crate::math::EFF_ZERO {
+        return Ok(FromTheFirst::Moved(Box::new(first.base().clone()), onward));
+    }
+    match first
+        .base()
+        .create_offset_surface(k, total, make.this_approx_tol_3d() / 10.0)?
+    {
+        Some(moved) => Ok(FromTheFirst::Moved(Box::new(moved), onward)),
+        None => Err(failed(OffsetFailure::MoveCollapses { face: f, distance })),
+    }
+}
+
+/// The least cosine between a face's normal and that of the surface it is an offset of, at the
+/// same parameters, for the two to point the same way or opposite ways: they are parallel where the
+/// offset is regular, so any value well inside tells the two apart.
+const SAME_WAY: f64 = 0.5;
+
 /// Offset one ordinary face with the existing geometry-creation executive.
 fn ordinary_face_offset(
     k: &Kernel,
@@ -1705,6 +1804,18 @@ fn ordinary_face_offset(
                 .into_error(),
         );
     };
+    // (not upstream, solidcraft#40804) a torus whose tube reaches its axis is held as a net, and
+    // a net's offset is fitted: its own offset is a net too, exact, so the next move finds the
+    // circle to carry it on along
+    if let Some(own) = crate::topology::face::p2::surface(b, f)? {
+        let signed = match b.faceuse(fu)?.orientation {
+            OrientType::Opposite => -make.offset_distance(),
+            _ => make.offset_distance(),
+        };
+        if let Some(moved) = torus_net::offset_torus_net(k, own, signed, b.tolerance())? {
+            return Ok(moved);
+        }
+    }
     let mut adapter = MoveBrep {
         b,
         surfaces: Vec::new(),
@@ -1733,7 +1844,8 @@ fn ordinary_face_offset(
 /// its NURBS form is bounded to where it was made, the extent of the face it was offset
 /// from, and a face the move grew (a cap growing along a cone, two adjacent walls each
 /// extended to meet the other) reaches past that extent, where a drop onto the bounded
-/// form stops at its edge and finds the face off a surface it lies on.
+/// form stops at its edge and finds the face off a surface it lies on. So is a torus held as a
+/// net (solidcraft#40804), one whose tube reaches its axis.
 ///
 /// (not upstream) A target that is an implicit offset surface (`S + d n` of a B-spline or an
 /// extrusion) is bounded the same way, to the extent of the face it was offset from, and the
@@ -1761,6 +1873,14 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         if let Some(support) = AnalyticSupport::of(t) {
             let implicit = support.implicit();
             if points.iter().all(|&p| implicit.distance(p) <= tol) {
+                return Ok(true);
+            }
+            continue;
+        }
+        if let Some(torus) = torus_net::torus_of_net(k, t)? {
+            let near =
+                |&p: &crate::math::Vec3| torus_net::distance(&torus, p).is_some_and(|d| d <= tol);
+            if points.iter().all(near) {
                 return Ok(true);
             }
             continue;
@@ -2087,7 +2207,12 @@ fn planar_face_beyond_plane(
 /// which yields `||P(u, v) - Q(u, v)|| <= max_i ||P_i - Q_i|| + (max_i |1 - c v_i / w_i|) * diam(Q)`
 /// at every parameter `(u, v)` in the shared box, plus any certified procedural net bounds and
 /// outward-rounded arithmetic / refinement rounding enclosures.
-fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Result<bool> {
+pub(crate) fn lies_on_extension(
+    k: &Kernel,
+    s: &Surface,
+    target: &Surface,
+    tol: f64,
+) -> Result<bool> {
     use crate::geom::certified::{gamma, next_up, product_bounds, quotient_bounds, sum_bounds};
     use crate::nurbs::math::NOW;
     use crate::nurbs::srf_basic::Direction;
@@ -4440,14 +4565,39 @@ impl OffsetFacesExecutive {
         }
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
+        // (solidcraft#40841) which way the faces go that are moved from what they are offsets of
+        let mut from_the_first = None;
         for f in moved {
-            let surface = ordinary_face_offset(k, b, &make, f, distance)?;
+            let surface = match offset_from_the_first(k, b, &make, f, distance)? {
+                FromTheFirst::Moved(surface, onward) => {
+                    from_the_first = Some(from_the_first.unwrap_or(true) && onward);
+                    *surface
+                }
+                // no net of what is left of the face shows the part it needs back
+                FromTheFirst::CutOff => {
+                    return Err(failed(OffsetFailure::ReachUncertified { face: f }));
+                }
+                FromTheFirst::No => ordinary_face_offset(k, b, &make, f, distance)?,
+            };
             faces.push(f);
             surfaces.push(surface);
         }
-        let targets: Vec<Surface> = surfaces.clone();
+        let mut targets: Vec<Surface> = surfaces.clone();
         // The local operation takes the surfaces over, also when it fails.
-        let swallowed = local_operation_simple_swallowing(k, b, &faces, surfaces)?;
+        let made = local_operation_simple_swallowing(k, b, &faces, surfaces);
+        let swallowed = match made {
+            // (#40841) every such face going on the way it went needs nothing it was cut back
+            // from: its net does as well, as it did before
+            Err(e) if from_the_first == Some(true) && !e.is_cancelled() && !e.is_out_of_fuel() => {
+                let surfaces = faces
+                    .iter()
+                    .map(|&f| ordinary_face_offset(k, b, &make, f, distance))
+                    .collect::<Result<Vec<_>>>()?;
+                targets.clone_from(&surfaces);
+                local_operation_simple_swallowing(k, b, &faces, surfaces)?
+            }
+            made => made?,
+        };
 
         self.join_across_closed_walls(k, b, &targets, tol, swallowed)
     }

@@ -50,6 +50,7 @@ use crate::blend::fillet_section::recertify::transform_rounding;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::Point2;
@@ -65,6 +66,9 @@ use crate::surface::procedural_sweep::ProceduralSweep;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 
 const OP: &str = "surface::offset_definition";
+/// The part of a domain's length by which one must go past another to count as longer
+/// ([`OffsetDefinition::reaches_past`]): a trim lands on the end it was cut at within rounding.
+const DOMAIN_REL: f64 = 1e-9;
 /// How the net's parameters reach the base's: the base's parameter `i` is
 /// `a[i] + b[i] t`, `t` the net's u for `i = 0` and its v for `i = 1`, or the other way
 /// round where `swapped`.
@@ -200,7 +204,8 @@ pub(crate) fn moved_offset_bound(
 /// the certified bound of the net from `S + d n` (module docs).
 #[derive(Debug, Clone)]
 pub struct OffsetDefinition {
-    /// The surface the offset is of (the sub-net the sheet was certified on).
+    /// The surface the offset is of: the sub-net the sheet was certified on, or that surface
+    /// whole ([`give_wider_base`]).
     pub(crate) base: Surface,
     /// The signed distance along the base's NURB normal.
     distance: f64,
@@ -318,6 +323,40 @@ impl OffsetDefinition {
     #[must_use]
     pub const fn bound(&self) -> f64 {
         self.bound
+    }
+
+    /// Whether the net has the base's own parameters (no reversal, swap or change of them since
+    /// it was made), so that a surface on the base's parameters fits the trims of the net's face.
+    #[must_use]
+    pub fn at_the_bases_parameters(&self) -> bool {
+        self.map == OffsetMap::default()
+    }
+
+    /// The base's parameters at the net's `uv`.
+    #[must_use]
+    pub fn base_parameters(&self, uv: Point2) -> Point2 {
+        self.map.base_uv(uv)
+    }
+
+    /// Whether the base goes on past `net`, the natural domain of the definition's net, on some
+    /// side, by more than rounding: the definition then holds a part of the surface that the net
+    /// was cut back from (solidcraft#40841).
+    ///
+    /// # Errors
+    ///
+    /// Those of the base's domain.
+    pub fn reaches_past(&self, k: &Kernel, net: &Extent2d) -> Result<bool> {
+        let base = self.base.natural_uv_domain_with_nurb(k)?;
+        let (a, b) = (self.map.base_uv(net.min()), self.map.base_uv(net.max()));
+        let past = |lo: f64, hi: f64, from: f64, to: f64| {
+            let (from, to) = (from.min(to), from.max(to));
+            let slack = DOMAIN_REL * (hi - lo);
+            lo < from - slack || hi > to + slack
+        };
+        Ok(
+            past(base.min().x, base.max().x, a.x, b.x)
+                || past(base.min().y, base.max().y, a.y, b.y),
+        )
     }
 
     /// The definition's point at the net's `uv`: `S + d n` at the base's parameters the map
@@ -969,6 +1008,37 @@ pub fn sampled_sheet_surface(
     Ok(surface)
 }
 
+/// Gives the certified sheet `sheet` (its net at its base's own parameters) the surface `base` as
+/// the base of its definition, one that goes on past the net and holds the old one
+/// (solidcraft#40841), where the net is proved within `limit` of the offset of `base` by the same
+/// distance: the bound kept is that proof's ([`sheet_bound`], the one its record states). Whether
+/// it was; a surface that keeps no such definition, one not proved when it was made, and one the
+/// proof does not reach stay as they are.
+///
+/// # Errors
+///
+/// A cancel and an empty fuel tank.
+pub fn give_wider_base(k: &Kernel, sheet: &mut Surface, base: Surface, limit: f64) -> Result<bool> {
+    let Some(kept) = sheet
+        .offset_definition()
+        .filter(|kept| !kept.uncertified && kept.at_the_bases_parameters())
+    else {
+        return Ok(false);
+    };
+    let distance = kept.distance;
+    let SurfaceKind::BSpline(net) = sheet.kind() else {
+        return Ok(false);
+    };
+    let bound = match sheet_bound(k, &base, net, distance) {
+        Ok(bound) if bound <= limit => bound,
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+        Ok(_) | Err(_) => return Ok(false),
+    };
+    let wider = OffsetDefinition::new(base, distance, bound)?;
+    sheet.set_offset_definition(wider);
+    Ok(true)
+}
+
 /// Marks `definition` as built with "Certify geometry" off: its stated bound taken as it is,
 /// not proved (a record's face the caller names so, `adopt_unchecked_definitions`).
 pub(crate) fn mark_uncertified(definition: &mut OffsetDefinition) {
@@ -1044,6 +1114,51 @@ mod tests {
             digest(&Surface::from(bare.clone())),
             "the net without its definition is another content"
         );
+    }
+
+    /// solidcraft#40841: a sheet made on a piece of a surface takes the whole surface as its
+    /// definition's base where its net is proved an offset of that too, and then says that the base
+    /// goes on past it, whichever way its parameters are swapped. Another surface is not taken.
+    #[test]
+    fn a_sheet_on_a_piece_takes_the_whole_surface_it_is_an_offset_of() {
+        let k = Kernel::default();
+        let whole = BSplineSurface::from_nurb(parabola(), false);
+        let mut piece = whole.copy();
+        piece
+            .trim_with_domain(&mut Extent2d::from_bounds(0.2, 0.0, 0.8, 1.0))
+            .unwrap();
+        let cut = piece.gw_nurb().unwrap().clone();
+        let made = certified_offset(&k, &cut, 2.0, 1e-6).unwrap();
+        let cut = Surface::from(BSplineSurface::from_nurb(cut, false));
+        let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+        let bound = sheet_bound(&k, &cut, &net, 2.0).unwrap();
+        let mut sheet = certified_sheet_surface(made.surface, cut, 2.0, bound).unwrap();
+        let domain = sheet.natural_uv_domain_with_nurb(&k).unwrap();
+        let past = |s: &Surface| {
+            let kept = s.offset_definition().unwrap();
+            kept.reaches_past(&k, &domain).unwrap()
+        };
+        assert!(!past(&sheet), "its own piece ends where it does");
+
+        // another surface: the same parabola 0.1 higher
+        let higher = Axis2Placement::new(Vec3::new(0.0, 0.1, 0.0), Vec3::X, Vec3::Y);
+        let mut other = Surface::from(whole.copy());
+        other.transform(&k, &higher, None).unwrap();
+        assert!(!give_wider_base(&k, &mut sheet, other, 1e-5).unwrap());
+        assert!(!past(&sheet), "left as it was");
+
+        assert!(give_wider_base(&k, &mut sheet, Surface::from(whole.copy()), 1e-5).unwrap());
+        assert!(past(&sheet));
+        let kept = sheet.offset_definition().unwrap();
+        assert_eq!(kept.distance().to_bits(), 2.0_f64.to_bits());
+        assert!(kept.at_the_bases_parameters());
+        // the proof is of the net as it stands, within the bound now kept
+        assert!(kept.recertify(&k, &net).unwrap() <= kept.bound() && kept.bound() < 1e-5);
+        let mut swapped = kept.clone();
+        swapped.swap_map();
+        assert!(!swapped.at_the_bases_parameters());
+        let turned = Extent2d::from_bounds(0.0, 0.2, 1.0, 0.8);
+        assert!(swapped.reaches_past(&k, &turned).unwrap());
     }
 
     /// check-once: a bound the builder took on every patch of the net it made, kept with

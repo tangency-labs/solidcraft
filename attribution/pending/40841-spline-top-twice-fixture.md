@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/offset-spline-top-twice-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated ring with a spline top and two Offset Faces (issue #40841), saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

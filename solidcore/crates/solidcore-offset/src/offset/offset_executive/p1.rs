@@ -127,9 +127,11 @@ use crate::math::{Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::offset::offset_faces::lies_on_extension;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
+use crate::surface::offset_definition::{give_wider_base, OffsetDefinition};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -1637,6 +1639,38 @@ impl OffsetExecutive {
         approximation_tol_3d: f64,
         notifications: &mut NotificationStores<'_>,
     ) -> Result<()> {
+        Self::replace_implicit_offsets_of(kernel, brep, approximation_tol_3d, &[], notifications)
+    }
+
+    /// [`Self::replace_implicit_offsets`], where the faces' offsets were asked of the surfaces
+    /// `asked` (not upstream, solidcraft#40841): the net of a face on one of them keeps as its
+    /// definition's base that surface's own base, as far as it goes and not cut to the face
+    /// ([`keep_the_whole_base`]). The nets are the same with and without.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::replace_implicit_offsets`].
+    pub fn replace_implicit_offsets_of(
+        kernel: &mut Kernel,
+        brep: &mut Brep,
+        approximation_tol_3d: f64,
+        asked: &[OffsetSurface],
+        notifications: &mut NotificationStores<'_>,
+    ) -> Result<()> {
+        // (#40841) the bases as the operation carried them on, before the shrink cuts them
+        let mut carried_on: BTreeMap<FaceId, Surface> = BTreeMap::new();
+        if !asked.is_empty() {
+            for f in bp1::faces(brep, None)? {
+                if let Some(SurfaceKind::OffsetSurface(offset)) =
+                    brep.face(f)?.surface.as_ref().map(Surface::kind)
+                {
+                    let base = offset.with_extended_base_surface(|extended| {
+                        extended.unwrap_or_else(|| offset.base_surface()).clone()
+                    });
+                    carried_on.insert(f, base);
+                }
+            }
+        }
         // remove curve and surface portions not used by edges and faces (status
         // ignored upstream)
         shrink_geometry(kernel, brep)?;
@@ -1687,6 +1721,13 @@ impl OffsetExecutive {
             }
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
+        }
+
+        for (f, net, _) in &mut fix {
+            if let Some(base) = carried_on.get(f) {
+                let body = brep.tolerance();
+                keep_the_whole_base(kernel, net, base, asked, approximation_tol_3d, body)?;
+            }
         }
 
         // for every face that had an approximate surface built for an exact offset
@@ -4961,6 +5002,82 @@ pub fn certified_offset_surface_with_joints(
 ) -> Result<(Surface, f64, bool)> {
     // as [`certified_offset_surface`]: sampled with "Certify geometry" off
     offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
+}
+
+/// (not upstream, solidcraft#40841) Gives `net`, a face's certified net of an offset, the surface
+/// the offset was asked of as its definition's base: the base of the one of `asked` it is proved an
+/// offset of, whole. What a face moved out reaches past its walls is cut off the net, and a later
+/// offset back in needs it again. Where the face goes past that surface on some side, the base is
+/// `carried_on`, the same surface as the operation carried it on, over the face and the surface's
+/// own extent. Every face moved in the same step is in `asked`, by the same distance, so either way
+/// the surface must first be proved the face's own: one with `carried_on` over the box they share,
+/// all of it, within the body's tolerance ([`lies_on_extension`]). The net's proof alone would not
+/// tell: it covers the face only, and to the tolerance the net was fitted to
+/// ([`offset_fit_tolerance`] of `asked_tol` and the body's: 2e-4 for an offset by 2), within which
+/// another face's surface can run along this one's and part from it past the walls. Nothing is
+/// changed where a proof is not found ([`give_wider_base`]).
+///
+/// # Errors
+///
+/// A cancel and an empty fuel tank; those of the surfaces' domains.
+fn keep_the_whole_base(
+    kernel: &Kernel,
+    net: &mut Surface,
+    carried_on: &Surface,
+    asked: &[OffsetSurface],
+    asked_tol: f64,
+    body: f64,
+) -> Result<()> {
+    let Some(distance) = net.offset_definition().map(OffsetDefinition::distance) else {
+        return Ok(());
+    };
+    let limit = offset_fit_tolerance(asked_tol, distance, body);
+    let used = net.natural_uv_domain_with_nurb(kernel)?;
+    let Some(carried_on) = bare_net(kernel, carried_on)? else {
+        return Ok(());
+    };
+    let there = carried_on.natural_uv_domain_with_nurb(kernel)?;
+    for offset in asked {
+        if offset.offset_distance().to_bits() != distance.to_bits() {
+            continue;
+        }
+        let Some(own) = bare_net(kernel, offset.base_surface())? else {
+            continue;
+        };
+        match lies_on_extension(kernel, &carried_on, &own, body) {
+            Ok(true) => {}
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Ok(false) | Err(_) => continue,
+        }
+        let whole = own.natural_uv_domain_with_nurb(kernel)?;
+        let holds = |uv| whole.contains_point(uv, 0.0);
+        let base = if holds(used.min()) && holds(used.max()) {
+            own
+        } else {
+            // the face goes past its surface on some side: the two together
+            let mut both = there.intersect(&whole.union(&used))?;
+            let mut base = carried_on.clone();
+            if crate::error::ignored(base.trim_with_domain(kernel, &mut both))?.is_none() {
+                continue;
+            }
+            base
+        };
+        if give_wider_base(kernel, net, base, limit)? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// The NURBS form of `surface` as a surface of its own, as an offset's definition keeps its base.
+fn bare_net(kernel: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+    Ok(as_b_spline(kernel, surface)?
+        .and_then(|form| form.gw_nurb().cloned())
+        .map(|form| {
+            Surface::from(
+                crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(form, false),
+            )
+        }))
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"

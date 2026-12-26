@@ -2437,6 +2437,14 @@ fn local_operation_on(
         }
         meets = points;
     }
+    // (solidcraft#40841) the offsets asked for, whose surfaces the nets made of them keep whole
+    let asked: Vec<crate::surface::offset_surface::OffsetSurface> = new_list
+        .iter()
+        .filter_map(|given| match given.kind() {
+            SurfaceKind::OffsetSurface(offset) => Some(offset.clone()),
+            _ => None,
+        })
+        .collect();
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
     if read_tori {
@@ -2511,10 +2519,11 @@ fn local_operation_on(
             );
     }
     if implicit {
-        OffsetExecutive::replace_implicit_offsets(
+        OffsetExecutive::replace_implicit_offsets_of(
             k,
             &mut new_brep,
             b.tolerance(),
+            &asked,
             &mut NotificationStores {
                 records: &mut *notifications.records,
                 attributes: &mut *notifications.attributes,

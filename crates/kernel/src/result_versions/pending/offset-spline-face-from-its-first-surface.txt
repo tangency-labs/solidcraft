@@ -1,0 +1,1 @@
+offset: a spline face that was cut at its walls when it was offset is offset again from the surface it was drawn on, by the distances together, so moved out and back it is as drawn; it was carried on straight where it had been cut (#40841)
