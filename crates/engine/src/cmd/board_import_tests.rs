@@ -672,6 +672,119 @@ fn a_kicad_board_takes_its_own_options_only() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
 }
 
+/// A board whose drill files are Gerber X2 (`Plated` and `NonPlated`, and one classified only by
+/// `.gbrjob`) imports with its holes and slots; when Excellon and Gerber X2 repeat the same hole,
+/// reversed slot, or curved slot, each is made once.
+#[test]
+fn gerber_x2_drill_files_import_holes_and_deduplicate_with_excellon() {
+    let outline = "\
+%TF.FileFunction,Profile,NP*%
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.1*%
+D10*
+X0Y0D02*
+X20000000Y0D01*
+X20000000Y10000000D01*
+X0Y10000000D01*
+X0Y0D01*
+M02*
+";
+    let pth_x2 = "\
+%TF.FileFunction,Plated,1,2,PTH,Drill*%
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,1.0*%
+D10*
+X5000000Y5000000D03*
+G01*
+X14000000Y3000000D02*
+X10000000Y3000000D01*
+M02*
+";
+    let npth_x2 = "\
+%TF.FileFunction,NonPlated,1,2,NPTH,Drill*%
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,0.4*%
+D10*
+X3000000Y8000000D03*
+M02*
+";
+    let plain_x2 = "\
+%FSLAX46Y46*%
+%MOMM*%
+%ADD10C,1.2*%
+D10*
+X17000000Y7000000D03*
+M02*
+";
+    let job = r#"{"FilesAttributes": [{"Path": "board-job-drill.gbr", "FileFunction": "Plated,1,2,PTH,Drill"}]}"#;
+    let dir = std::env::temp_dir().join(format!("solidcraft-board-x2-{}", std::process::id())).join("X2");
+    let _ = std::fs::create_dir_all(&dir);
+    for (name, text) in [
+        ("board-Edge_Cuts.gbr", outline),
+        ("board-PTH-drl.gbr", pth_x2),
+        ("board-NPTH-drl.gbr", npth_x2),
+        ("board-job-drill.gbr", plain_x2),
+        ("board.gbrjob", job),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let mut s = Session::default();
+    let r = s.execute("file.insert_gerber", &json!({"set": dir.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    // 1.0 mm plated hole, 0.4 mm non-plated hole (cut, not a via), 1.2 mm .gbrjob drill hole, and one 4x1 mm slot.
+    assert_eq!((r["holes"].as_u64(), r["vias"].as_u64(), r["slots"].as_u64(), r["skipped"].as_u64()), (Some(3), Some(0), Some(1), Some(0)), "{r}");
+    let want = 1.6 * (200.0 - PI * 0.5 * 0.5 - PI * 0.2 * 0.2 - PI * 0.6 * 0.6 - (4.0 * 1.0 + PI * 0.5 * 0.5));
+    near(volume(&mut s), want);
+
+    // Add an Excellon file with the same 1.0 mm hole and the same slot written in the opposite direction.
+    let excellon = "M48\nMETRIC\nT1C1.000\n%\nG90\nG05\nT1\nX5.0Y5.0\nX10.0Y3.0G85X14.0Y3.0\nM30\n";
+    std::fs::write(dir.join("board-PTH.drl"), excellon).unwrap_or_else(|e| panic!("{e}"));
+    let mut s2 = Session::default();
+    let r2 = s2.execute("file.insert_gerber", &json!({"set": dir.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((r2["holes"].as_u64(), r2["slots"].as_u64(), r2["skipped"].as_u64()), (Some(3), Some(1), Some(2)), "{r2}");
+    assert!(r2["warnings"].to_string().contains("2 holes or slots drilled twice"), "{r2}");
+    near(volume(&mut s2), want);
+
+    // Arc slots are deduplicated too.
+    let mut s3 = Session::default();
+    let arc = DrillArc { c: v(10.0, 5.0), a: v(13.0, 5.0), b: v(10.0, 8.0), diameter: 1.0, plated: Some(true) };
+    let drills = Drills { arcs: vec![arc.clone(), arc], ..Drills::default() };
+    let r3 = build(&mut s3, &rectangle(Vec2::ZERO, 20.0, 10.0), &drills, 1.6, Origin::File);
+    assert_eq!((r3.slots, r3.skipped), (1, 1), "{r3:?}");
+    assert!(r3.warnings.iter().any(|w| w.contains("1 holes or slots drilled twice")), "{:?}", r3.warnings);
+
+    // Explicit `NonPlated` metadata on a duplicate 0.4 mm hit wins over an earlier unknown hit
+    // (order-independent), cutting a hole instead of keeping it as a via.
+    let mut s4 = Session::default();
+    let unknown_hit = DrillHit { at: v(5.0, 5.0), diameter: 0.4, plated: None, via: None };
+    let nonplated_hit = DrillHit { at: v(5.0, 5.0), diameter: 0.4, plated: Some(false), via: None };
+    let r4 = build(
+        &mut s4,
+        &rectangle(Vec2::ZERO, 20.0, 10.0),
+        &Drills { hits: vec![unknown_hit, nonplated_hit], ..Drills::default() },
+        1.6,
+        Origin::File,
+    );
+    assert_eq!((r4.holes, r4.vias, r4.skipped), (1, 0, 1), "{r4:?}");
+
+    // Job-file `NonPlated` plating propagates to a 0.4 mm drill file with no in-file attribute.
+    let npth_dir = std::env::temp_dir().join(format!("solidcraft-board-x2-npth-{}", std::process::id())).join("JobNp");
+    let _ = std::fs::create_dir_all(&npth_dir);
+    let small_plain = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.4*%\nD10*\nX5000000Y5000000D03*\nM02*\n";
+    let npth_job = r#"{"FilesAttributes": [{"Path": "plain-npth.gbr", "FileFunction": "NonPlated,1,2,NPTH,Drill"}]}"#;
+    for (name, text) in [("board-Edge_Cuts.gbr", outline), ("plain-npth.gbr", small_plain), ("board.gbrjob", npth_job)] {
+        std::fs::write(npth_dir.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let mut s5 = Session::default();
+    let r5 = s5.execute("file.insert_gerber", &json!({"set": npth_dir.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((r5["holes"].as_u64(), r5["vias"].as_u64()), (Some(1), Some(0)), "{r5}");
+    let _ = std::fs::remove_dir_all(npth_dir.parent().unwrap_or(&npth_dir));
+
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+}
+
 /// A board is not a set of fabrication files, so the command that lists a set's files says which
 /// command does read it, in any case.
 #[test]
