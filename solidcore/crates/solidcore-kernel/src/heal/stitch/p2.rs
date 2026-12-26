@@ -157,8 +157,8 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// order says nothing about the pairing, and the gluing is upstream's. Faces tangent at the
 /// line are put in order where they have parted ([`Self::parted_ways`]).
 ///
-/// Of the pairs that do not cross, two faces tangent at the line that leave it the same way are
-/// not glued where each can run straight on into another face ([`Self::folds_back`]).
+/// Where walls that touch along the line are all cut there, two ways to glue them cross nothing,
+/// and [`Self::other_way_is_right`] tells which one is taken.
 struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
@@ -175,8 +175,9 @@ struct RadialGlue {
 const TANGENT: f64 = 1e-3;
 
 impl RadialGlue {
-    /// Whether gluing `first` to `second` folds back ([`Self::folds_back`]) or (each edge with its
-    /// curve parameter at [`Self::point`]) leaves one of the `others` lamina edges on the same curve
+    /// Whether gluing `first` to `second` is the wrong one of two ways
+    /// ([`Self::other_way_is_right`]) or (each edge with its curve parameter at
+    /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
     /// between their faces on each side round the curve. Edges in `others` that are not
     /// coincident with `first` ([`Self::coincident`]) are not on it and are left out;
     /// with none left the pair is the only one there and does not cross. Nor does it
@@ -217,10 +218,11 @@ impl RadialGlue {
         for &at in &edges {
             ways.push(Self::into_face(k, b, at)?.project_to_plane(axis));
         }
-        if Self::folds_back(&ways) {
+        let parted = self.parted_ways(k, b, axis, &edges, &ways)?;
+        if Self::other_way_is_right(axis, &ways, parted.as_deref()) {
             return Ok(true);
         }
-        if let Some(parted) = self.parted_ways(k, b, axis, &edges, &ways)? {
+        if let Some(parted) = parted {
             ways = parted;
         }
         let Some((&start, others)) = ways.split_first() else {
@@ -245,22 +247,47 @@ impl RadialGlue {
         Ok(inside && outside)
     }
 
-    /// Whether the pair's two faces (the first two of `ways`, the directions from the edges into
-    /// their faces) leave the line in one direction, while each could run straight on into another
-    /// of the faces there.
+    /// Whether the pair, the first two of `ways` (the directions from the edges into their faces),
+    /// is not to be glued because its faces belong with others there. `parted` are the ways read
+    /// where tangent faces have parted ([`Self::parted_ways`]).
     ///
-    /// The walls of two round holes that touch meet so, each cut at the line: gluing one hole's
-    /// wall to the other's there bounds the material between them, a wedge of no angle, as well as
-    /// gluing each wall to its own other half does. But then neither hole has a wall of its own,
-    /// and a shell cannot offset the wedge.
-    fn folds_back(ways: &[Vec3]) -> bool {
+    /// Two round walls that touch along a line, each cut there, leave it in two directions, one of
+    /// each wall in either. Gluing each wall to its own other half crosses nothing, and nor does
+    /// gluing one wall to the other, round the wedge of no angle between them:
+    ///
+    /// - The walls of two holes side by side bend apart. Each goes on as itself: a hole glued to
+    ///   the next one has no wall of its own, and a shell cannot offset the wedge.
+    /// - The walls of a disc and a bore that touches it from inside bend the same way, one inside
+    ///   the other. They are glued to each other, which makes the ring's outline one loop, open
+    ///   there: with each glued to itself its end faces can't be moved.
+    ///
+    /// A flat wall counts as bending apart from a round one.
+    fn other_way_is_right(axis: Vec3, ways: &[Vec3], parted: Option<&[Vec3]>) -> bool {
         let [first, second, others @ ..] = ways else {
             return false;
         };
         let in_line =
             |a: &Vec3, c: &Vec3| a.cross(*c).length() <= TANGENT * a.length() * c.length();
-        let goes_on = |w: &Vec3| others.iter().any(|o| w.dot(*o) < 0.0 && in_line(w, o));
-        first.dot(*second) > 0.0 && in_line(first, second) && goes_on(first) && goes_on(second)
+        // how far each face has bent from its direction at the line, to one side of the first's
+        let across = axis.cross(*first);
+        let bent = |i: usize| parted.and_then(|p| p.get(i)).map_or(0.0, |p| p.dot(across));
+        let nested = |i: usize, j: usize| {
+            let (a, c) = (bent(i), bent(j));
+            a * c > 0.0 && a.abs().min(c.abs()) > crate::math::EFF_ZERO_SQRT * a.abs().max(c.abs())
+        };
+        if !in_line(first, second) {
+            return false;
+        }
+        if first.dot(*second) > 0.0 {
+            let goes_on = |w: &Vec3| others.iter().any(|o| w.dot(*o) < 0.0 && in_line(w, o));
+            return !nested(0, 1) && goes_on(first) && goes_on(second);
+        }
+        let has_another_round_it = |i: usize, w: &Vec3| {
+            (2..)
+                .zip(others)
+                .any(|(j, o)| w.dot(*o) > 0.0 && in_line(w, o) && nested(i, j))
+        };
+        has_another_round_it(0, first) && has_another_round_it(1, second)
     }
 
     /// The directions from the edges into their faces, read where faces tangent at the edges have

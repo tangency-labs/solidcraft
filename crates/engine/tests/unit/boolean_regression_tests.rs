@@ -9650,3 +9650,32 @@ fn a_plate_with_touching_holes_cut_at_the_same_line_is_shelled() {
     let got = volume(&s, "P");
     assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
 }
+
+/// Rings whose bore touches the disc's wall from inside, at (radius, 0): the top is moved up. The
+/// walls of the disc and the bore leave the line where they touch in one direction, as those of two
+/// holes side by side do, but they belong together there, and joined as in two holes the move was
+/// refused. The two rings failed one after the other, by different rules.
+#[test]
+#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
+fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
+    use std::f64::consts::PI;
+    for [radius, height, bore, x, up] in [
+        [4.04_f64, 4.127, 2.607, 1.4329999999999998, 1.428],
+        [2.909318523502869, 4.827708362397066, 1.749523105516593, 1.159795417986276, 1.238699331641705],
+    ] {
+        let mut s = crate::session();
+        s.execute("solid.cylinder", &json!({"base": [0, 0, 0], "radius": radius, "height": height, "operation": "new", "body_name": "P"})).unwrap();
+        let hole = json!({"base": [x, 0, -1], "radius": bore, "height": height + 2.0, "operation": "cut", "targets": ["P"]});
+        s.execute("solid.cylinder", &hole).unwrap();
+        let area = PI * (radius * radius - bore * bore);
+        let part = volume(&s, "P");
+        assert!((part - area * height).abs() < 1e-6 * part, "{radius}: {part}");
+        for d in [up, 0.3, 3.0] {
+            let mut s = s.scratch();
+            s.execute("solid.offset_face", &json!({"body": "P", "faces": [[-bore, 0, height]], "distance": d}))
+                .unwrap_or_else(|e| panic!("{radius} by {d}: {e}"));
+            let (got, want) = (volume(&s, "P"), area * (height + d));
+            assert!((got - want).abs() < 1e-6 * want, "{radius} by {d}: {got}, not {want}");
+        }
+    }
+}
