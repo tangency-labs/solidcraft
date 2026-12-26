@@ -1384,6 +1384,7 @@ fn file_scopes_require_separate_read_and_write_approvals() {
         "component.replace_with_link",
         "component.update_links",
         "inspect.where_used",
+        "file.import",
         "file.insert_step",
         "file.insert_mesh",
         "file.insert_gerber",
@@ -6095,6 +6096,45 @@ mod importers {
         assert!(s.execute("doc.open", &json!({"path": stl})).map_or(true, |r| r.get("loss_report").is_none()));
         assert_eq!(s.execute("file.import", &json!({"path": stl})).unwrap()["format"], "smp.convert");
         assert_eq!(s.execute("doc.open", &json!({"path": stl, "format": "smp.convert"})).unwrap()["bodies"], 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #35183: `file.import` only reads its input file, so a command plugin with a read-only
+    /// folder grant may call it with `grant:<name>/<path>`, while write commands in that same
+    /// folder stay refused.
+    #[test]
+    fn read_only_folder_grant_allows_file_import_without_granting_writes() {
+        let (mut session, root) = installed("read-only-grant", &[("smp", &["smp"], false)]);
+        let models = root.join("files");
+        let empty_design = solidcraft_io::write_design(&solidcraft_doc::Document::new("Bracket")).unwrap();
+        put(&root, "bracket.smp", &empty_design);
+        let before_bytes = std::fs::read(models.join("bracket.smp")).unwrap();
+        session.plugin_state.file_grants = vec![FileGrant { name: "models".into(), folder: models.clone(), read: true, write: false }];
+        let mut host = SolidCraftHost {
+            session,
+            transaction: None,
+            sketch_exits: Vec::new(),
+            view: None,
+            groups: BTreeSet::from(["file".into()]),
+            file_folders: Vec::new(),
+            file_read_folders: vec![models.clone()],
+            evaluation: None,
+            forms: Vec::new(),
+            form_source: None,
+            input_folders: Vec::new(),
+            messages: Vec::new(),
+            usage: None,
+            user_data: None,
+        };
+        host.begin_transaction().unwrap();
+        let imported = host.run_command("file.import", &json!({"path": "grant:models/bracket.smp", "format": "smp.convert"}));
+        assert!(imported.is_ok(), "read-only grant should allow file.import: {imported:?}");
+        assert_eq!(imported.unwrap()["name"], "Bracket");
+        let refused = host.run_command("file.save_as", &json!({"path": "grant:models/forbidden.sc"}));
+        assert!(matches!(&refused, Err(HostError::PermissionDenied { .. })), "write commands stay refused on a read-only grant: {refused:?}");
+        assert!(!models.join("forbidden.sc").exists());
+        assert_eq!(std::fs::read(models.join("bracket.smp")).unwrap(), before_bytes);
+        host.rollback_transaction().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

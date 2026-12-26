@@ -476,6 +476,7 @@ fn input_only_command(id: &str) -> bool {
             | "drawing.template.import"
             | "drawing.title_block.logo"
             | "inspect.where_used"
+            | "file.import"
             | "file.insert_step"
             | "file.insert_mesh"
             | "file.insert_gerber"
