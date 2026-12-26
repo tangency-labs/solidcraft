@@ -450,10 +450,10 @@ mod tests {
         assert!(bound <= 1e-11, "bound {bound}");
     }
 
-    /// A piece along the x axis (y = 0 throughout) has no area: its term is 0, bounded by the
-    /// rounding of its controls' reach squared at the first level, not refined to the last.
+    /// A piece along the x axis (y = 0 throughout) has no area: its term is 0, to the rounding of
+    /// its controls' reach squared.
     #[test]
-    fn a_term_of_no_area_is_zero_at_once() {
+    fn a_term_of_no_area_is_zero() {
         let span = [
             [0.0, 0.0, 1.0],
             [10.0, 0.0, 2.0],
