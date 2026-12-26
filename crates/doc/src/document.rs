@@ -4241,7 +4241,7 @@ pub enum FeatureKind {
         /// features saved before and in one-face Untrims, which save as before.
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        additional_faces: Vec<FaceAt>,
+        additional_faces: Vec<UntrimFace>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         outer: bool,
         /// With `outer`: the outer boundary full (`outer: "full"`, #34053). Absent in features
@@ -4250,8 +4250,9 @@ pub enum FeatureKind {
         full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
-        /// The picks are where the source sheet, in another, moved component, is shown
-        /// from this feature's component. Features saved before pick it where it is modelled.
+        /// `face` and its holes are picked where the source sheet, in another, moved component, is
+        /// shown from this feature's component; each of `additional_faces` says so for itself.
+        /// Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
     },
@@ -5555,6 +5556,18 @@ impl SplitSheet {
 pub struct FaceAt {
     pub body: BodyName,
     pub point: Position,
+}
+
+/// One face of an Untrim: a [`FaceAt`] that says which model it is picked in. Each pick has its
+/// own frame, as if it were the only one of its Untrim, so moving one body changes nothing about
+/// the picks on the others.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct UntrimFace {
+    pub body: BodyName,
+    pub point: Position,
+    /// Picked where the body is shown from the feature's component; else where it is modelled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_pick: bool,
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two

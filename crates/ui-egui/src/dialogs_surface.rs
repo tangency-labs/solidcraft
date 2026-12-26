@@ -2754,18 +2754,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 // face or none: one not found again leaves the box empty, to be picked again,
                 // rather than an edit that quietly drops it.
                 vec![
-                    std::iter::once(face)
-                        .chain(additional_faces)
+                    std::iter::once((&face.body, face.point.0))
+                        .chain(additional_faces.iter().map(|face| (&face.body, face.point.0)))
                         .enumerate()
-                        .map(|(k, face)| {
+                        .map(|(k, (body, point))| {
                             // Only ever on the face's own body: a body that is gone finds nothing.
-                            let body: &str = face.body.as_ref();
+                            let body: &str = body.as_ref();
                             crate::open_meshing::session_world(s).body(body)?;
                             face_names
                                 .get(k)
                                 .filter(|name| !name.is_empty())
-                                .and_then(|name| crate::dialogs::named_refill_on_body(s, body, name, face.point.0))
-                                .or_else(|| crate::dialogs::saved_face_sel(s, Some(body), face.point.0))
+                                .and_then(|name| crate::dialogs::named_refill_on_body(s, body, name, point))
+                                .or_else(|| crate::dialogs::saved_face_sel(s, Some(body), point))
                         })
                         .collect::<Option<Vec<_>>>()
                         .unwrap_or_default(),

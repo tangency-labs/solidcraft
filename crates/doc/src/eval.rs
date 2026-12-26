@@ -10940,8 +10940,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // These find their picks on the source where it is shown from this feature's component.
         FeatureKind::SurfaceOffset { body, shown_pick: true, .. } => reads.placed_body(st, body.as_ref().map_or("", |b| b)),
         FeatureKind::SurfaceRuled { body, shown_pick: true, .. } => reads.placed_body(st, body),
-        FeatureKind::SurfaceUntrim { face, additional_faces, shown_pick: true, .. } => {
-            for face in std::iter::once(face).chain(additional_faces) {
+        FeatureKind::SurfaceUntrim { .. } => {
+            for face in f.kind.untrim_faces().iter().filter(|face| face.shown_pick) {
                 reads.placed_body(st, &face.body);
             }
         }

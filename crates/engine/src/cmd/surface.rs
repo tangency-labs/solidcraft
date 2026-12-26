@@ -4,7 +4,7 @@
 use serde_json::Value;
 use solidcraft_doc::{
     BlendSide, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, PatchContinuity, PlaneRef, ProfileSel, RuledCorners,
-    RuledMode, SurfaceFilletType, TrimCurves, expr::Kind,
+    RuledMode, SurfaceFilletType, TrimCurves, UntrimFace, expr::Kind,
 };
 use solidcraft_doc::{BodyName, SketchId};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -590,7 +590,7 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = FeatureKind::SurfaceUntrim {
         face,
         holes: holes.map(|h| h.into_iter().map(Position).collect()),
-        additional_faces: faces.collect(),
+        additional_faces: faces.map(|f| UntrimFace { body: f.body, point: f.point, shown_pick: false }).collect(),
         outer,
         full,
         in_place,
@@ -821,42 +821,47 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
 /// Sets `shown_pick` on an Offset Surface, Ruled, Untrim or Patch by edges being made: true when
 /// its source is placed apart from the component the feature is made in (without a body named,
 /// any body). An edit that keeps the body and picks keeps what the feature had, so one saved with
-/// picks where the sheet is modelled stays so.
+/// picks where the sheet is modelled stays so. Each face of an Untrim (#34052) has its own, for its
+/// own body, and keeps it when an edit keeps that pick.
 fn pick_frame(s: &Session, mut kind: FeatureKind) -> FeatureKind {
     use FeatureKind::{Patch, SurfaceOffset, SurfaceRuled, SurfaceUntrim};
     let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind);
+    // Whether the body, or without one named any body, is placed apart from the active component.
+    let inverse = solidcraft_doc::mat_inverse(&s.placed_document().component_transform(s.active_component));
+    let frames = s.body_frames();
+    let apart = |body: Option<&str>| -> bool {
+        let Some(inverse) = &inverse else { return false };
+        let moved = |m: &solidcraft_doc::Mat| !solidcraft_doc::is_identity(&solidcraft_doc::mat_mul(inverse, m));
+        match body {
+            Some(body) => frames.iter().find(|(_, own, _)| own == body).is_some_and(|(_, _, m)| moved(m)),
+            None => frames.iter().any(|(_, _, m)| moved(m)),
+        }
+    };
+    if let SurfaceUntrim { face, additional_faces, shown_pick, .. } = &mut kind {
+        let had = old.map(FeatureKind::untrim_faces).unwrap_or_default();
+        let shown = |body: &BodyName, point: &Position| {
+            had.iter().find(|had| had.body == *body && had.point == *point).map_or_else(|| apart(Some(body.as_ref())), |had| had.shown_pick)
+        };
+        *shown_pick = shown(&face.body, &face.point);
+        for face in additional_faces {
+            face.shown_pick = shown(&face.body, &face.point);
+        }
+        return kind;
+    }
     let kept = match (old, &kind) {
         (Some(SurfaceOffset { body: a, faces: x, shown_pick, .. }), SurfaceOffset { body: b, faces: y, .. }) if a == b && x == y => Some(*shown_pick),
         (Some(SurfaceRuled { body: a, edges: x, shown_pick, .. }), SurfaceRuled { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
-        (Some(SurfaceUntrim { face: a, additional_faces: x, shown_pick, .. }), SurfaceUntrim { face: b, additional_faces: y, .. })
-            if a == b && x == y =>
-        {
-            Some(*shown_pick)
-        }
         (Some(Patch { body: a, edges: x, shown_pick, .. }), Patch { body: b, edges: y, .. }) if a == b && x == y => Some(*shown_pick),
         _ => None,
     };
     let shown = kept.unwrap_or_else(|| {
-        // Several faces of an Untrim (#34052): apart when any of their bodies is.
-        let bodies: Option<Vec<&str>> = match &kind {
-            SurfaceOffset { body, .. } | Patch { body, .. } => body.as_ref().map(|b| vec![&**b]),
-            SurfaceRuled { body, .. } => Some(vec![body]),
-            SurfaceUntrim { face, additional_faces, .. } => Some(std::iter::once(face).chain(additional_faces).map(|f| &*f.body).collect()),
+        apart(match &kind {
+            SurfaceOffset { body, .. } | Patch { body, .. } => body.as_deref(),
+            SurfaceRuled { body, .. } => Some(body.as_ref()),
             _ => None,
-        };
-        let Some(inverse) = solidcraft_doc::mat_inverse(&s.placed_document().component_transform(s.active_component)) else {
-            return false;
-        };
-        let frames = s.body_frames();
-        let apart = |m: &solidcraft_doc::Mat| !solidcraft_doc::is_identity(&solidcraft_doc::mat_mul(&inverse, m));
-        match bodies {
-            Some(bodies) => bodies.iter().any(|body| frames.iter().find(|(_, own, _)| own == body).is_some_and(|(_, _, m)| apart(m))),
-            None => frames.iter().any(|(_, _, m)| apart(m)),
-        }
+        })
     });
-    if let SurfaceOffset { shown_pick, .. } | SurfaceRuled { shown_pick, .. } | SurfaceUntrim { shown_pick, .. } | Patch { shown_pick, .. } =
-        &mut kind
-    {
+    if let SurfaceOffset { shown_pick, .. } | SurfaceRuled { shown_pick, .. } | Patch { shown_pick, .. } = &mut kind {
         *shown_pick = shown;
     }
     kind
@@ -9143,6 +9148,207 @@ mod tests {
             run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "surface.untrim", "params": params}));
             check(&s, "edited");
         }
+    }
+
+    /// Part `part` moved `by` along the world's x, the root active.
+    fn move_part_along_x(s: &mut Session, part: &str, by: f64) {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "occurrence.move", json!({"occurrence": format!("{part}:1"), "space": "world", "translate": [by, 0, 0]}));
+    }
+
+    /// `build` in a new part `part`, the root active after it.
+    fn untrim_part(s: &mut Session, part: &str, build: impl Fn(&mut Session)) {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": part, "grounded": false}));
+        build(s);
+        run(s, "component.activate", json!({"component": "root"}));
+    }
+
+    /// Sheet A in part PA (z = 0) and sheet B in part PB (z = 30), each 20 × 20 at x 0…20 with its
+    /// hole, PB then moved 100 along x; `active` active.
+    fn untrim_two_parts(active: &str) -> Session {
+        let mut s = Session::default();
+        untrim_part(&mut s, "PA", |s| untrim_sheet(s, "A", 0.0, true));
+        untrim_part(&mut s, "PB", |s| untrim_sheet(s, "B", 30.0, true));
+        move_part_along_x(&mut s, "PB", 100.0);
+        run(&mut s, "component.activate", json!({"component": active}));
+        s
+    }
+
+    /// The design of `s` saved and opened again, built from nothing.
+    fn untrim_reopened(s: &Session) -> Session {
+        Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    }
+
+    /// Where a copy starts along x ([`untrim_square_at`]).
+    type UntrimAt = std::result::Result<Option<f64>, String>;
+
+    /// Where the sheet `name` starts along x, being a whole 20 × 20 square at y 0…20 and height
+    /// `z`; `None` when there is no such body, and what it is when it is anything else.
+    fn untrim_square_at(s: &Session, name: &str, z: f64) -> UntrimAt {
+        let st = s.world_state().unwrap();
+        let Some(body) = st.body(name) else { return Ok(None) };
+        let m = solidcraft_kernel::measure(&body.body).unwrap();
+        let (low, high) = (m.bbox.min, m.bbox.max);
+        let off = [m.area - 400.0, high.x - low.x - 20.0, low.y, high.y - 20.0, low.z - z, high.z - z];
+        if off.iter().all(|d| d.abs() < 1e-6) { Ok(Some((low.x * 1e6).round() / 1e6)) } else { Err(format!("{} in {:?}", m.area, m.bbox)) }
+    }
+
+    /// Each face of an Untrim is picked in its own frame, as if it were the only one: copies of
+    /// sheet A, picked where it is modelled, and of sheet B, picked where its part is shown 100
+    /// further along x, in one feature. Their parts are then moved, and the copies are where an
+    /// Untrim of each face alone puts them, in either pick order, moved with the design open and
+    /// after a reopen. With the root active:
+    /// - A's copy was made where A is modelled and stays there, x 0…20, wherever PA goes;
+    /// - B's copy is made where B is shown: moved 1 further, at 101…121. Moved 100 further, B isn't
+    ///   where it was picked any more: that face alone is refused, so the feature is, and moving
+    ///   the part back brings both copies back.
+    ///
+    /// With PB active it is A that is picked where it is shown, from PB, and B where it is modelled:
+    /// A's copy follows A while its pick (x 4 of 0…20) still lies on it, B's follows PB.
+    /// Before, all the picks were looked for where the bodies are shown when one of them was, so
+    /// moving PA by 100 refused the feature, and moving it by 3 moved A's copy.
+    #[test]
+    fn untrim_copies_come_from_the_frame_each_face_was_picked_in() {
+        type Moves = &'static [(&'static str, f64)];
+        let cases: [(&str, Moves, Option<f64>, Option<f64>); 10] = [
+            ("root", &[], Some(0.0), Some(100.0)),
+            ("root", &[("PA", 100.0)], Some(0.0), Some(100.0)),
+            ("root", &[("PA", 3.0)], Some(0.0), Some(100.0)),
+            ("root", &[("PB", 1.0)], Some(0.0), Some(101.0)),
+            ("root", &[("PA", 100.0), ("PB", 1.0)], Some(0.0), Some(101.0)),
+            ("root", &[("PB", 100.0)], Some(0.0), None),
+            ("root", &[("PA", 100.0), ("PB", 100.0), ("PB", -100.0)], Some(0.0), Some(100.0)),
+            ("PB", &[("PA", 3.0)], Some(3.0), Some(100.0)),
+            ("PB", &[("PB", 3.0)], Some(0.0), Some(103.0)),
+            ("PB", &[("PB", 100.0)], None, Some(200.0)),
+        ];
+        let picks = [("A copy", json!({"body": "A", "point": [4, 2, 0]})), ("B copy", json!({"body": "B", "point": [104, 2, 30]}))];
+        let copies = |s: &Session| -> [UntrimAt; 2] { [untrim_square_at(s, "A copy", 0.0), untrim_square_at(s, "B copy", 30.0)] };
+        let mut wrong = Vec::new();
+        for (active, moves, a, b) in cases {
+            let mut alone = untrim_two_parts(active);
+            for (name, face) in &picks {
+                run(&mut alone, "surface.untrim", json!({"face": face, "body_name": name}));
+            }
+            let together: [UntrimAt; 2] = if a.is_some() && b.is_some() { [Ok(a), Ok(b)] } else { [Ok(None), Ok(None)] };
+            let mut made = vec![("each alone", alone, [Ok(a), Ok(b)])];
+            for (what, order) in [("A then B", [0, 1]), ("B then A", [1, 0])] {
+                let mut s = untrim_two_parts(active);
+                let (names, faces): (Vec<_>, Vec<_>) = order.iter().map(|&k| (picks[k].0, picks[k].1.clone())).unzip();
+                run(&mut s, "surface.untrim", json!({"faces": faces, "body_names": names}));
+                made.push((what, s, together.clone()));
+            }
+            for (what, mut s, want) in made {
+                for &(part, by) in moves {
+                    move_part_along_x(&mut s, part, by);
+                }
+                for (when, got) in [("moved", copies(&s)), ("reopened", copies(&untrim_reopened(&s)))] {
+                    if got != want {
+                        wrong.push(format!("{active} active, {moves:?}, {what}, {when}: {got:?}, not {want:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// In place, each sheet is untrimmed in its own part, so it goes wherever the part goes: both
+    /// parts moved 100 further after one Untrim of the two, A is whole at 100…120 and B at 200…220.
+    #[test]
+    fn untrim_in_place_goes_with_parts_moved_afterwards() {
+        for active in ["root", "PB"] {
+            let mut s = untrim_two_parts(active);
+            let faces = json!([{"body": "A", "point": [4, 2, 0]}, {"body": "B", "point": [104, 2, 30]}]);
+            run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true}));
+            for part in ["PA", "PB"] {
+                move_part_along_x(&mut s, part, 100.0);
+            }
+            for (when, s) in [("reopened", &untrim_reopened(&s)), ("moved", &s)] {
+                let at = (untrim_square_at(s, "A", 0.0), untrim_square_at(s, "B", 30.0));
+                assert_eq!(at, (Ok(Some(100.0)), Ok(Some(200.0))), "{active} active, {when}");
+            }
+        }
+    }
+
+    /// A sheet of two faces, x 0…20 and x 20…50 (each 20 wide in y with a Ø10 hole), its first one
+    /// picked at x = 2 where the sheet is modelled, beside a face of a sheet in a moved part. The
+    /// first sheet's part is then moved by -25: at x = 2 its second face is shown, -5…25. The copy
+    /// is still the first face, 20 · 20 = 400 at 0…20; before, it became the second, 30 · 20 =
+    /// 600, without a word.
+    #[test]
+    fn untrim_copies_the_face_picked_when_another_is_moved_to_its_place() {
+        let mut s = Session::default();
+        untrim_part(&mut s, "PA", |s| {
+            untrim_sheet(s, "A", 0.0, true);
+            run(s, "sketch.create", json!({"plane": "XY", "name": "SR"}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [50, 20]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": "SR", "body_name": "R"}));
+            run(s, "sketch.create", json!({"plane": "XY", "name": "HR"}));
+            run(s, "sketch.circle.center", json!({"center": [35, 10], "diameter": 10}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.trim", json!({"body": "R", "curves": {"sketch": "HR"}, "keep": [22, 2, 0]}));
+            run(s, "surface.stitch", json!({"bodies": ["A", "R"], "allow_open": true}));
+        });
+        untrim_part(&mut s, "PB", |s| untrim_sheet(s, "B", 30.0, true));
+        move_part_along_x(&mut s, "PB", 100.0);
+        let faces = json!([{"body": "A", "point": [2, 2, 0]}, {"body": "B", "point": [104, 2, 30]}]);
+        run(&mut s, "surface.untrim", json!({"faces": faces, "body_names": ["A copy", "B copy"]}));
+        move_part_along_x(&mut s, "PA", -25.0);
+        for (when, s) in [("moved", &s), ("reopened", &untrim_reopened(&s))] {
+            assert_eq!(untrim_square_at(s, "A copy", 0.0), Ok(Some(0.0)), "{when}");
+            assert_eq!(untrim_square_at(s, "B copy", 30.0), Ok(Some(100.0)), "{when}");
+        }
+    }
+
+    /// An edit that keeps a pick keeps the frame it was made in, whatever other faces it adds: A
+    /// untrimmed alone, its part moved by 100, then the same pick given again with a face of B, in
+    /// a moved part. A's copy stays at 0…20, as when its Untrim is edited alone; before, A was
+    /// looked for at 100…120 and the edit was refused. The design saves, for each face, whether it
+    /// is picked where its body is shown: B's, not A's.
+    #[test]
+    fn an_untrim_edited_to_more_faces_keeps_the_frame_of_the_first() {
+        let mut s = untrim_two_parts("root");
+        let a = json!({"body": "A", "point": [4, 2, 0]});
+        let made = run(&mut s, "surface.untrim", json!({"face": a, "body_name": "A copy"}));
+        move_part_along_x(&mut s, "PA", 100.0);
+        let faces = json!([a, {"body": "B", "point": [104, 2, 30]}]);
+        let params = json!({"faces": faces, "body_names": ["A copy", "B copy"]});
+        run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "surface.untrim", "params": params}));
+        for (when, s) in [("edited", &s), ("reopened", &untrim_reopened(&s))] {
+            assert_eq!(untrim_square_at(s, "A copy", 0.0), Ok(Some(0.0)), "{when}");
+            assert_eq!(untrim_square_at(s, "B copy", 30.0), Ok(Some(100.0)), "{when}");
+        }
+        let saved = serde_json::to_value(&s.doc.feature(made["feature"].as_u64().unwrap()).unwrap().kind).unwrap();
+        assert!(saved.get("shown_pick").is_none(), "{saved}");
+        assert_eq!(saved["additional_faces"][0]["shown_pick"], json!(true), "{saved}");
+    }
+
+    /// `untrim-parts-moved-after-0.72.0.sc`, written by the 0.72.0 release CLI: the sheets of
+    /// [`untrim_two_parts`], each untrimmed as a copy by an Untrim of its own from the root (A
+    /// picked where it is modelled, B where it is shown), then PA moved by 100 and PB by 1. The
+    /// copies open where 0.72.0 left them, A's at 0…20 and B's at 101…121, come out the same when
+    /// they are built again, and the two features save as they were.
+    #[test]
+    fn one_face_untrims_of_moved_parts_saved_by_0_72_0_come_out_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/untrim-parts-moved-after-0.72.0.sc");
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let copies = |s: &Session| (untrim_square_at(s, "A copy", 0.0), untrim_square_at(s, "B copy", 30.0));
+        let want = (Ok(Some(0.0)), Ok(Some(101.0)));
+        assert_eq!(copies(&opened), want, "as opened");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{said}");
+        assert_eq!(copies(&opened), want, "checked again");
+        assert_eq!(copies(&untrim_reopened(&opened)), want, "built from nothing");
+        let kinds: Vec<Value> =
+            ["Untrim1", "Untrim2"].iter().map(|name| serde_json::to_value(&opened.doc.find_feature(name).unwrap().kind).unwrap()).collect();
+        let saved = json!([
+            {"type": "surface_untrim", "face": {"body": "A", "point": [4.0, 2.0, 0.0]}},
+            {"type": "surface_untrim", "face": {"body": "B", "point": [104.0, 2.0, 30.0]}, "shown_pick": true},
+        ]);
+        assert_eq!(json!(kinds), saved);
     }
 
     /// Faces of different kinds of body in one Untrim, in place: sheet A's (z = 0, 400 − 25π) is

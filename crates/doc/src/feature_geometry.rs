@@ -156,6 +156,14 @@ impl FeatureKind {
         }
     }
 
+    /// The faces an Untrim restores, in pick order: its `face`, then its `additional_faces`. Empty
+    /// for every other kind.
+    pub fn untrim_faces(&self) -> Vec<crate::UntrimFace> {
+        let FeatureKind::SurfaceUntrim { face, additional_faces, shown_pick, .. } = self else { return Vec::new() };
+        let first = crate::UntrimFace { body: face.body.clone(), point: face.point, shown_pick: *shown_pick };
+        std::iter::once(first).chain(additional_faces.iter().cloned()).collect()
+    }
+
     /// Whether face point `slot` of a Shaft Spline, in the order the geometry walk gives its points, is a face
     /// the teeth start from (`shaft_start`, `bore_start`). Such a face only says which end of the round face the
     /// teeth start at, and the point saved for it says so as well.
