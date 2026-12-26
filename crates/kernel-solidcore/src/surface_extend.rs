@@ -2698,32 +2698,43 @@ fn not_as_before(body: &Body, out: &Body, alone: &BTreeMap<usize, Body>) -> Resu
 /// Whether a face of `alone`, back on its bounds in `out` (its faces the faces `was` of `body`),
 /// has an open edge lying on an edge two other faces of its part of the sheet share, where it had
 /// none before. That edge has its two faces, so the sewing left the third open on it: the face
-/// lies over one of them, or stands on their seam.
+/// lies over one of them, or stands on their seam. The sewing split each of the two edges where
+/// the other ends, so one lies on the other only where both end at the same points.
 fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<usize, Body>, tol: f64) -> Result<bool> {
     let (r, o) = (body.record(), out.record());
-    let (before, now) = (seams(r, Some), seams(o, |f| was.get(f).copied()));
     let open = |r: &brep::Brep, f: usize, name: &dyn Fn(usize) -> Option<usize>| -> Vec<usize> {
         let on_f = |e: &brep::Edge| matches!(e.uses.as_slice(), [u] if name(u.face as usize) == Some(f));
         r.edges.iter().enumerate().filter(|(_, e)| on_f(e)).map(|(i, _)| i).collect()
     };
+    let (before, now) = (seams(r, Some), seams(o, |f| was.get(f).copied()));
     for group in connected_faces(r) {
         for &f in group.iter().filter(|f| alone.contains_key(*f)) {
-            let sides = record_edges(o, &open(o, f, &|i| was.get(i).copied()))?;
-            for (pair, seam) in now.iter().filter(|(pair, _)| pair.0 != f && pair.1 != f && group.contains(&pair.0)) {
-                if !any_lies_on(out, seam, &sides, tol)? {
-                    continue;
-                }
-                let there = match before.get(pair) {
-                    Some(seam) => any_lies_on(body, seam, &record_edges(r, &open(r, f, &Some))?, tol)?,
-                    None => false,
-                };
-                if !there {
+            let others = |pairs: &BTreeMap<(usize, usize), Vec<usize>>| -> Vec<usize> {
+                pairs.iter().filter(|((a, b), _)| *a != f && *b != f && group.contains(a)).flat_map(|(_, edges)| edges.iter().copied()).collect()
+            };
+            let theirs = others(&now);
+            for side in record_edges(o, &open(o, f, &|i| was.get(i).copied()))? {
+                let near: Vec<usize> = theirs.iter().copied().filter(|e| o.edges.get(*e).is_some_and(|e| same_ends(o, side, e, tol))).collect();
+                if lies_on(out, &near, side, tol)? && !any_lies_on(body, &others(&before), &record_edges(r, &open(r, f, &Some))?, tol)? {
                     return Ok(true);
                 }
             }
         }
     }
     Ok(false)
+}
+
+/// Whether edges `a` and `b` of `r` end at the same points, either way round, within `tol` and
+/// their own tolerances.
+fn same_ends(r: &brep::Brep, a: &brep::Edge, b: &brep::Edge, tol: f64) -> bool {
+    let near = |v: u32, w: u32| match (r.vertices.get(v as usize), r.vertices.get(w as usize)) {
+        (Some(p), Some(q)) => {
+            Vec3::new(p.point[0], p.point[1], p.point[2]).dist(Vec3::new(q.point[0], q.point[1], q.point[2])) <= tol + a.tolerance.max(b.tolerance)
+        }
+        _ => false,
+    };
+    let ([p, q], [s, t]) = (a.vertices, b.vertices);
+    (near(p, s) && near(q, t)) || (near(p, t) && near(q, s))
 }
 
 /// The edges `of` of `r`.
