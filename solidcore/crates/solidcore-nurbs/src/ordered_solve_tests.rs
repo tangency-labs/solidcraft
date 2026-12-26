@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A symmetric positive definite band of `n` rows and half-bandwidth `bw`: entries from a
 /// fixed sequence, about a third of them zero (so the factor meets zero multipliers), the
