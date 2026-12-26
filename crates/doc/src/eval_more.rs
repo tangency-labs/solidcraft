@@ -2011,16 +2011,17 @@ fn fold_sheets(doc: &Document, st: &ModelState, kind: &FeatureKind, owner: u64, 
     if on.iter().any(|x| x.off < TOUCHES) {
         on.retain(|x| x.off < TOUCHES);
     }
-    let (FeatureKind::SheetFold { fixed: Some(p), .. } | FeatureKind::SheetJog { fixed: Some(p), .. }) = kind else { return on };
-    let holds = |x: &SheetFit| {
-        st.surface_sheets.get(x.at).is_some_and(|s| {
-            let comp = st.body(&s.body).map(|b| doc.model_body_component(b)).unwrap_or(owner);
-            let m = relative_transform(doc, owner, comp).unwrap_or(crate::IDENTITY);
-            s.touches(apply_point(&m, p.0), (s.thickness * 1e-3).max(1e-6))
-        })
-    };
-    if on.iter().any(holds) {
-        on.retain(holds);
+    if let FeatureKind::SheetFold { fixed: Some(p), .. } | FeatureKind::SheetJog { fixed: Some(p), .. } = kind {
+        let holds = |x: &SheetFit| {
+            st.surface_sheets.get(x.at).is_some_and(|s| {
+                let comp = st.body(&s.body).map(|b| doc.model_body_component(b)).unwrap_or(owner);
+                let m = relative_transform(doc, owner, comp).unwrap_or(crate::IDENTITY);
+                s.touches(apply_point(&m, p.0), (s.thickness * 1e-3).max(1e-6))
+            })
+        };
+        if on.iter().any(holds) {
+            on.retain(holds);
+        }
     }
     // Before whose the sheets are is asked: the component decides only between two that both do.
     if on.iter().any(|x| x.off == HOLDS_MOST) {
