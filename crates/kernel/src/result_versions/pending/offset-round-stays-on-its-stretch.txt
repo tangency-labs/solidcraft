@@ -1,1 +1,0 @@
-offset: a round that Offset Face or Draft takes off and puts back is put back only on the stretch of edge it was on, not also on another stretch between the same two faces that a notch or slot parts from it (#38796)

@@ -1,1 +1,0 @@
-blend: a face's derivatives are again the ones from before #35734, except on a sliver of its knots, where they stay the accurate ones (#40024)
