@@ -61,6 +61,11 @@ fn device_error(e: impl std::fmt::Display) -> JobError {
 }
 
 fn core_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError {
+    // Geometry packing can fail before creating any GPU resources.
+    // The failed reservation gives no estimate of the available memory.
+    if error.is::<std::collections::TryReserveError>() {
+        return JobError::new(ErrorCode::AllocationFailed, "Penumbra could not reserve host memory for render setup");
+    }
     let out_of_memory = matches!(error.downcast_ref::<wgpu::Error>(), Some(wgpu::Error::OutOfMemory { .. }))
         || matches!(error.downcast_ref::<solidcraft_viewport_gpu::GpuError>(), Some(solidcraft_viewport_gpu::GpuError::OutOfMemory));
     if out_of_memory {
@@ -2305,6 +2310,18 @@ mod tests {
         };
         ProductScene { meshes: vec![part], bounds: Aabb3::EMPTY }
     }
+    #[test]
+    fn captured_host_reservation_failure_preserves_the_memory_domain() {
+        // Capacity overflow is deterministic and never allocates.
+        let failure = Vec::<u8>::new().try_reserve_exact(usize::MAX).unwrap_err();
+        let job = core_setup_error(Box::new(failure));
+        assert_eq!(job.code, ErrorCode::AllocationFailed);
+        assert!(job.to_string().contains("host memory"));
+        assert!(!job.to_string().contains("GPU"));
+        let text = std::io::Error::other("could not reserve host memory");
+        assert_eq!(core_setup_error(Box::new(text)).code, ErrorCode::HostUnavailable);
+    }
+
     #[test]
     fn captured_gpu_allocation_failure_is_job_local() {
         let oom = wgpu::Error::OutOfMemory { source: std::io::Error::other("allocation refused").into() };
