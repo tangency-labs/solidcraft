@@ -4,8 +4,8 @@
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::cancel::{self, CancelToken};
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, foot_lines, gather, open_edges, open_slots, overhangs, runs_through,
-    sew, stitch, stitch_at_requested_tolerance, stitch_sharing_ends,
+    edges_on_shared_edges, foot_lines, gaps_ahead, gather, open_edges, open_slots, overhangs,
+    runs_through, sew, stitch, stitch_at_requested_tolerance, stitch_sharing_ends,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -228,7 +228,7 @@ fn feet_of(sheets: &[&Body]) -> (Vec<Vec<[f64; 2]>>, usize) {
             }
             points.push(at(to));
         }
-        if points.first().unwrap()[0] > points.last().unwrap()[0] {
+        if points.first() > points.last() {
             points.reverse();
         }
         points
@@ -237,14 +237,15 @@ fn feet_of(sheets: &[&Body]) -> (Vec<Vec<[f64; 2]>>, usize) {
 }
 
 /// What stands on the floor in a case: its name, each wall's foot and height over the floor, and the
-/// points of the line listed, if one is.
-type FootCase<'a> = (&'a str, &'a [([[f64; 2]; 2], f64)], Option<Vec<[f64; 2]>>);
+/// points of the lines listed.
+type FootCase<'a> = (&'a str, &'a [([[f64; 2]; 2], f64)], Vec<Vec<[f64; 2]>>);
 
-/// Walls on a floor 100 x 60 (#24356). One line is listed, on the floor: the foot of a wall from
+/// Walls on a floor 100 x 60 (#24356). The lines listed, all on the floor: the foot of a wall from
 /// x 20 to 80 at y 30; of a wall across the whole floor; of two walls on both sides of the floor
-/// over one line, once; of two walls round a corner, end to end; and of three that meet at
-/// (80, 30), the two that go on straight, 80 long against the third's 20. None is listed for a
-/// wall 1 above the floor, one along its side, one through it whose foot is 10 below, or no wall.
+/// over one line, once; of two walls round a corner, end to end; of three that meet at (80, 30),
+/// first the two that go on straight, 80 long, then the third's 20; and of two walls apart, the
+/// longer first. None is listed for a wall 1 above the floor, one along its side, one through it
+/// whose foot is 10 below, or no wall.
 #[test]
 fn the_foot_of_a_wall_inside_a_floor_is_listed_once() {
     all_fixes();
@@ -253,36 +254,152 @@ fn the_foot_of_a_wall_inside_a_floor_is_listed_once() {
     let side = [[80.0, 30.0], [80.0, 50.0]];
     let on = [[80.0, 30.0], [100.0, 30.0]];
     let full = [[0.0, 30.0], [100.0, 30.0]];
-    let cases: [FootCase; 9] = [
-        ("one", &[(main, 0.0)], Some(main.to_vec())),
-        ("across", &[(full, 0.0)], Some(full.to_vec())),
+    let short = [[20.0, 10.0], [50.0, 10.0]];
+    let cases: [FootCase; 10] = [
+        ("one", &[(main, 0.0)], vec![main.to_vec()]),
+        ("across", &[(full, 0.0)], vec![full.to_vec()]),
         (
             "both sides",
             &[(main, 0.0), (main, -30.0)],
-            Some(main.to_vec()),
+            vec![main.to_vec()],
         ),
         (
             "a corner",
             &[(main, 0.0), (side, 0.0)],
-            Some(vec![main[0], main[1], side[1]]),
+            vec![vec![main[0], main[1], side[1]]],
         ),
         (
             "three",
             &[(main, 0.0), (side, 0.0), (on, 0.0)],
-            Some(vec![main[0], main[1], on[1]]),
+            vec![vec![main[0], main[1], on[1]], side.to_vec()],
         ),
-        ("above", &[(main, 1.0)], None),
-        ("along a side", &[([[20.0, 0.0], [80.0, 0.0]], 0.0)], None),
-        ("through", &[(main, -10.0)], None),
-        ("none", &[], None),
+        (
+            "apart",
+            &[(short, 0.0), (main, 0.0)],
+            vec![main.to_vec(), short.to_vec()],
+        ),
+        ("above", &[(main, 1.0)], vec![]),
+        ("along a side", &[([[20.0, 0.0], [80.0, 0.0]], 0.0)], vec![]),
+        ("through", &[(main, -10.0)], vec![]),
+        ("none", &[], vec![]),
     ];
     for (what, walls, want) in cases {
         let walls: Vec<Body> = walls.iter().map(|&(ends, z)| upright(ends, z)).collect();
         let mut all = vec![&f];
         all.extend(&walls);
         let (lines, faces) = feet_of(&all);
-        assert_eq!(faces, usize::from(want.is_some()), "{what}");
-        assert_eq!(lines, want.into_iter().collect::<Vec<_>>(), "{what}");
+        assert_eq!(faces, usize::from(!want.is_empty()), "{what}");
+        assert_eq!(lines, want, "{what}");
+    }
+}
+
+/// A floor 1 wide under a wall 2000 long is found wherever along the wall it is: between any of the
+/// evenly spaced points of the wall's foot that are looked at too. A wall that ends 1 before the
+/// floor, or runs along its side, has no line on it.
+#[test]
+fn a_narrow_floor_under_a_long_wall_is_found() {
+    all_fixes();
+    let strip = |x: f64| {
+        sheet(&[
+            [x, 0., 0.],
+            [x + 1., 0., 0.],
+            [x + 1., 60., 0.],
+            [x, 60., 0.],
+        ])
+    };
+    let line = [[-1000.0, 30.0], [1000.0, 30.0]];
+    let wall = upright(line, 0.0);
+    for x in [-999.5, -500.0, 0.0, 30.0, 62.0, 998.0] {
+        assert_eq!(
+            feet_of(&[&strip(x), &wall]).0,
+            [line.to_vec()],
+            "floor at {x}"
+        );
+    }
+    let ends_before = upright([[-1000.0, 30.0], [29.0, 30.0]], 0.0);
+    let beside = upright([[30.0, -1000.0], [30.0, 1000.0]], 0.0);
+    for wall in [&ends_before, &beside] {
+        assert_eq!(feet_of(&[&strip(30.0), wall]).0.len(), 0);
+    }
+}
+
+/// The gaps ahead of a line on a floor, by the distance to their middles. A U of legs 40 wide with
+/// 20 between them, at y 40: from x 30 the gap 40 to 60 is 20 ahead, from x 50, in it, 5; the other
+/// way there is none, and at y 10, through the U's foot, none either way. A hole of 4 x 4 about
+/// (20, 40) comes before the U's own. The distance is measured square to the sweep, however the
+/// line or the sweep leans.
+#[test]
+fn the_gaps_a_line_meets_when_carried_on_are_listed_nearest_first() {
+    all_fixes();
+    let corners = [
+        [0., 0., 0.],
+        [100., 0., 0.],
+        [100., 60., 0.],
+        [60., 60., 0.],
+        [60., 20., 0.],
+        [40., 20., 0.],
+        [40., 60., 0.],
+        [0., 60., 0.],
+    ];
+    let closed = |corners: &[[f64; 3]]| -> Vec<Curve> {
+        let next = corners.iter().cycle().skip(1);
+        corners
+            .iter()
+            .zip(next)
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect()
+    };
+    let hole = [
+        [18., 38., 0.],
+        [22., 38., 0.],
+        [22., 42., 0.],
+        [18., 42., 0.],
+    ];
+    let u = planar_faces(&closed(&corners)).unwrap();
+    let mut with_hole = closed(&corners);
+    with_hole.extend(closed(&hole));
+    let holed = planar_faces(&with_hole).unwrap();
+    let ahead = |body: &Body, x: f64, y: f64, along: [f64; 3], dir: [f64; 3]| {
+        let (_, order) = body.to_record().unwrap();
+        assert_eq!(order.faces.len(), 1);
+        gaps_ahead(
+            body,
+            &order,
+            0,
+            [x, y, 0.0].into(),
+            along.into(),
+            dir.into(),
+        )
+        .unwrap()
+    };
+    let (right, left, up) = ([1., 0., 0.], [-1., 0., 0.], [0., 0., 1.]);
+    let close = |found: Vec<f64>, want: &[f64], what: &str| {
+        let near =
+            found.len() == want.len() && found.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(near, "{what}: {found:?} for {want:?}");
+    };
+    close(ahead(&u, 30., 40., right, up), &[20.], "before the gap");
+    close(ahead(&u, 50., 40., right, up), &[5.], "in the gap");
+    close(ahead(&u, 30., 40., left, up), &[], "away from it");
+    close(ahead(&u, 30., 10., right, up), &[], "through the foot");
+    close(
+        ahead(&u, 30., 40., [1., 0., 1.], [0., 0., -2.]),
+        &[20.],
+        "leaning",
+    );
+    close(ahead(&u, 30., 40., up, up), &[], "along the sweep");
+    close(ahead(&holed, 10., 40., right, up), &[10., 40.], "a hole");
+    let (_, order) = u.to_record().unwrap();
+    for (face, dir) in [(1, up), (0, [0.0; 3]), (0, [f64::NAN, 0., 1.])] {
+        let refused = gaps_ahead(
+            &u,
+            &order,
+            face,
+            [30., 40., 0.].into(),
+            right.into(),
+            dir.into(),
+        );
+        assert_eq!(refused.unwrap_err(), Error::Argument, "{face}, {dir:?}");
     }
 }
 

@@ -151,7 +151,7 @@ pub fn curves3d_tool(body: &Body, faces: &[usize], wires: Vec<Vec<PathSeg>>, alo
             })
         })?;
         let segs = reach_short_ends(body, faces, segs, v3(dir));
-        out.push(SweptCurve { segs: segs.iter().map(space_seg).collect(), along: v3(dir), span: None });
+        out.push(SweptCurve { segs: segs.iter().map(space_seg).collect(), along: v3(dir), span: None, run_on: [None; 2] });
     }
     Ok(SplitTool::Curves3d { wires: out })
 }
@@ -187,8 +187,45 @@ fn spanned_on_faces(body: &Body, faces: &[usize], tool: &SplitTool<'static>, ope
     Ok(changed.then_some(SplitTool::Curves3d { wires }))
 }
 
+/// The most gaps ahead of each end of a line that a cut along it is tried to stop in.
+const MAX_STOPS: usize = 8;
+
+/// `tool`, one open 3D curve lying on face `face` of `body`, with an end or both carried on only to
+/// the middle of a gap the face has ahead of it ([`solidcore_ops::stitch::gaps_ahead`]): a hole, or
+/// the space between two legs of a U. For a line whose cut, carried on past the whole face, does not
+/// do; nearest gaps first. Empty where there is no gap, and for any other tool.
+pub(crate) fn stopped_in_gaps(body: &Body, face: usize, tool: &SplitTool<'static>) -> Result<Vec<SplitTool<'static>>> {
+    const WHAT: &str = "gaps of a face";
+    let SplitTool::Curves3d { wires } = tool else { return Ok(Vec::new()) };
+    let [w] = wires.as_slice() else { return Ok(Vec::new()) };
+    let segs = path_segs(w)?;
+    let start = segs.first().and_then(|s| s.along(0.0)).map(|(p, t)| (p, -t));
+    let (Some(start), Some(end)) = (start, segs.last().and_then(|s| s.along(1.0))) else { return Ok(Vec::new()) };
+    if solidcore_ops::curve_sweep::closes(a3(start.0), a3(end.0)) {
+        return Ok(Vec::new());
+    }
+    let form = body.ops_body_result(WHAT, || invalid(format!("{WHAT}: a mesh body has none")))?;
+    let (ops, order) = &*form;
+    let stops = |(at, out): (Vec3, Vec3)| -> Result<Vec<Option<f64>>> {
+        let ahead = || solidcore_ops::stitch::gaps_ahead(ops, order, face, a3(at).into(), a3(out).into(), a3(w.along).into());
+        let gaps = unless_stopped(crate::watch::under_stop(ahead).map_err(|e| crate::body::ops_failure(WHAT, e)))?.unwrap_or_default();
+        Ok(gaps.into_iter().take(MAX_STOPS).map(Some).chain([None]).collect())
+    };
+    let (before, after) = (stops(start)?, stops(end)?);
+    let mut tried: Vec<(usize, [Option<f64>; 2])> = Vec::new();
+    for (i, b) in before.iter().enumerate() {
+        for (j, a) in after.iter().enumerate() {
+            if b.is_some() || a.is_some() {
+                tried.push((i + j, [*b, *a]));
+            }
+        }
+    }
+    tried.sort_by_key(|(gaps, _)| *gaps);
+    Ok(tried.into_iter().map(|(_, run_on)| SplitTool::Curves3d { wires: vec![SweptCurve { run_on, ..w.clone() }] }).collect())
+}
+
 /// What the kernel answered, `None` where it could not; work that stopped is passed on.
-fn unless_stopped<T>(answer: Result<T>) -> Result<Option<T>> {
+pub(crate) fn unless_stopped<T>(answer: Result<T>) -> Result<Option<T>> {
     match answer {
         Err(e @ KernelError::Stopped(_)) => Err(e),
         other => Ok(other.ok()),
@@ -389,8 +426,9 @@ fn wire_patches(w: &SweptCurve, reach: &Aabb3) -> Result<Vec<Patch>> {
         // part of its run): further for a tangent steep to the sweep.
         let far = cs::reach_past(lo, hi, a3(s0)).max(cs::reach_past(lo, hi, a3(s1)));
         let steep = || invalid("an end of the 3D split curve runs along the split direction");
-        let before = cs::run_on_across(a3(s0), a3(t0), dir, -far).map(v3).ok_or_else(steep)?;
-        let after = cs::run_on_across(a3(s1), a3(t1), dir, far).map(v3).ok_or_else(steep)?;
+        let [short_before, short_after] = w.run_on;
+        let before = cs::run_on_across(a3(s0), a3(t0), dir, -short_before.unwrap_or(far)).map(v3).ok_or_else(steep)?;
+        let after = cs::run_on_across(a3(s1), a3(t1), dir, short_after.unwrap_or(far)).map(v3).ok_or_else(steep)?;
         // An end line is lengthened; any other end gets a line added.
         match segs.first_mut() {
             Some(PathSeg::Line { a, .. }) => *a = before,

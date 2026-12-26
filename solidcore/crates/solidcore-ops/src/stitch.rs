@@ -3,9 +3,10 @@
 //! the edges one face uses ([`open_edges`]); the edges lying on one two other faces share, which
 //! an edge of at most two faces leaves apart ([`edges_on_shared_edges`]), or joined at that edge's
 //! ends ([`stitch_sharing_ends`]); the lines sheets stand on inside another's face
-//! ([`foot_lines`]); the narrow slots left open between the sheets sewn ([`open_slots`]); the edges
-//! that run on past the end of a joint ([`overhangs`]); and faces merged across the edges between
-//! them ([`merge_faces`], [`merge_faces_with`]).
+//! ([`foot_lines`]) and the gaps such a line meets when it is carried on ([`gaps_ahead`]); the
+//! narrow slots left open between the sheets sewn ([`open_slots`]); the edges that run on past the
+//! end of a joint ([`overhangs`]); and faces merged across the edges between them
+//! ([`merge_faces`], [`merge_faces_with`]).
 //!
 //! A stitch is `SmBrep::StitchFaces` at the caller's tolerance, once, then
 //! `SmBrep::OrientTrimmedSurfaces`: outward where the faces close into a solid, else only made to
@@ -61,7 +62,7 @@ use solidcore::topology::edgeuse::p3::has_very_long_edges;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
-use solidcore::Point3;
+use solidcore::{Point3, Vec3};
 
 use crate::body::{
     finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof, RayState,
@@ -594,7 +595,7 @@ pub struct FootLine {
 /// What [`foot_lines`] finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Feet {
-    /// At most one line for each face.
+    /// The lines, those of one face one after another, longest first.
     pub lines: Vec<FootLine>,
     /// Edges that look to stand inside a face and can't be proved to, record indices: no line is
     /// given for them.
@@ -602,8 +603,8 @@ pub struct Feet {
 }
 
 /// The lines along which free edges of `body` (`order` its record's) stand inside faces that do
-/// not use them, at most one for each face, the longest there: where a face has to be divided for
-/// the sheets to share an edge ([`solidcore::query::foot_lines::foot_lines`], which says what
+/// not use them, those of one face longest first: where a face has to be divided for the sheets to
+/// share an edge ([`solidcore::query::foot_lines::foot_lines`], which says what
 /// counts as one). Empty where no edge stands inside a face. `reach` is the distance the sheets
 /// are to be sewn at. The body is only read.
 ///
@@ -635,6 +636,40 @@ pub fn foot_lines(body: &Body, order: &Order, reach: f64) -> Result<Feet> {
             lines: lines.collect(),
             unproved: found.unproved.iter().filter_map(|&e| place(e)).collect(),
         }))
+    })?
+}
+
+/// How far ahead of `from` along `along`, square to `dir`, the middle of each gap of face `face` of
+/// `body` (`order` its record's) is, nearest first: a hole, or the space between two legs of a U,
+/// that a cut swept along `dir` and carried on from `from` would cross
+/// ([`solidcore::query::face_gaps::gaps_ahead`]). The body is only read.
+///
+/// # Errors
+/// [`Error::Argument`] for a `face` past the order's, a point or direction that is not finite, or a
+/// zero `dir`; the kernel's error.
+pub fn gaps_ahead(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    from: Point3,
+    along: Vec3,
+    dir: Vec3,
+) -> Result<Vec<f64>> {
+    let f = order::face(order, face)?;
+    let given = [from, along, dir];
+    let finite = given
+        .iter()
+        .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
+    if !finite || dir == Vec3::default() {
+        return Err(Error::Argument);
+    }
+    with_body_proof("stitch::gaps_ahead", body, |k, b, proof, kept| {
+        let before = RayState::of(b);
+        let gaps = solidcore::query::face_gaps::gaps_ahead(k, b, f, from, along, dir)?;
+        if RayState::of(b) == before {
+            *kept = proof;
+        }
+        Ok(Ok(gaps))
     })?
 }
 

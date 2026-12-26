@@ -2,6 +2,7 @@
 //! two others, and the same read back from a feature's stored text for the interface's translations.
 
 use cad_values::Vec3;
+use solidcraft_kernel::Undivided;
 
 const ONE: &str = " edge lies along an edge that two other faces already share, near ";
 const SEVERAL: &str = " edges each lie along an edge that two other faces already share, the first near ";
@@ -26,6 +27,27 @@ pub(crate) fn stitch_feet_left(count: usize, at: Vec3) -> String {
     let said = if count == 1 { "1 edge seems".to_string() } else { format!("{count} edges seem") };
     let near = if count == 1 { "near" } else { "the first near" };
     format!("{said} to stand on a face, {near} {}, but could not be shown to lie on it, so the face was not divided there", point(at))
+}
+
+/// A Stitch's sentence for `count` edges (one at least) that stand inside a face it can't divide along
+/// them, `at` a point on the first.
+pub(crate) fn stitch_faces_whole(count: usize, at: Vec3) -> String {
+    let at = point(at);
+    if count == 1 {
+        format!("1 edge stands inside a face, near {at}, that can't be divided along it: the face is left whole there and the edge is left open")
+    } else {
+        format!(
+            "{count} edges each stand inside a face, the first near {at}, that can't be divided along them: the faces are left whole there and the edges are left open"
+        )
+    }
+}
+
+/// A Stitch's sentence for faces it was asked to divide and divided none of.
+pub(crate) fn stitch_undivided(why: &Undivided) -> String {
+    match why {
+        Undivided::Solid => "No face was divided: one of the bodies is a solid, and only faces of surface bodies are divided for a stitch".into(),
+        Undivided::Failed(why) => format!("No face was divided: the surfaces could not be sewn along the divided faces ({why})"),
+    }
 }
 
 /// A point to a micrometre, never `-0.000`.
@@ -69,6 +91,19 @@ fn stitch<'a>(text: &'a str, said: &str) -> Option<SharedEdgeParts<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What could not be divided is counted, with a point, and why nothing was.
+    #[test]
+    fn faces_left_whole_are_counted() {
+        let at = Vec3::new(-1e-9, 30.0, 0.0);
+        assert_eq!(
+            stitch_faces_whole(1, at),
+            "1 edge stands inside a face, near (0.000, 30.000, 0.000), that can't be divided along it: the face is left whole there and the edge is left open"
+        );
+        assert!(stitch_faces_whole(2, at).starts_with("2 edges each stand inside a face, the first near (0.000, 30.000, 0.000), that"));
+        assert!(stitch_undivided(&Undivided::Solid).starts_with("No face was divided: one of the bodies is a solid"));
+        assert!(stitch_undivided(&Undivided::Failed("a reason".into())).ends_with("(a reason)"));
+    }
 
     /// The number of faces divided and of their pieces, one face or more.
     #[test]

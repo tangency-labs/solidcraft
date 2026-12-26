@@ -9,8 +9,10 @@
 //!
 //! - the whole of `e` lies on `f`'s surface continued: an edge that leaves the surface along its
 //!   way crosses the face or turns away from it, and stands on it nowhere;
-//! - some of its [`STATIONS`] points lie on `f` as it is trimmed, and on none of `f`'s own edges:
-//!   an edge along a side of `f`, or along a line `f` is already divided on, needs no new one;
+//! - some of the points of it that are looked at lie on `f` as it is trimmed, and on none of `f`'s
+//!   own edges: an edge along a side of `f`, or along a line `f` is already divided on, needs no
+//!   new one. The points are at [`STATIONS`] places along it, and in every part of it that `f`'s
+//!   edges cut it into ([`curve_contacts`]), so that however long it is no part of `f` is missed;
 //! - between the first and the last of the points on `f`, the edge is proved to lie on the surface
 //!   ([`curve_closed_face_gap_bound`]). One it can't be proved of is no line, and is named apart.
 //!
@@ -24,8 +26,8 @@
 //!
 //! Edges on one face that meet end to end are one line, so that a corner is not divided as two
 //! straight cuts through each other. Where more than two meet, the two that go on straightest are
-//! joined and the others end there. One line is given for each face, the longest: dividing the face
-//! along it can put the others on an edge already, so the caller asks again afterwards.
+//! joined and the others end there. A face's lines are given longest first: dividing the face along
+//! one can put the others on an edge already, so the caller divides it along one and asks again.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -34,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::curve::curve::CurveKind;
 use crate::error::query::QueryFailure;
 use crate::geom::extent3d::Extent3d;
+use crate::intersect::api_intersectors::curve_contacts;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -53,6 +56,10 @@ const OP: &str = "query::foot_lines";
 /// How many points of an edge are looked at: the middles of as many equal parts of its interval, so
 /// that none is an end, where other edges meet it.
 const STATIONS: u32 = 16;
+
+/// Where the parts of an edge between the edges of a face are looked at besides, as fractions of
+/// each part.
+const PARTS: [f64; 3] = [0.25, 0.5, 0.75];
 
 /// Two directions out of a point nearer each other than this cosine (0.8 degrees) are one line
 /// folded back on itself, not a corner.
@@ -81,7 +88,7 @@ pub struct FootLine {
 /// What [`foot_lines`] finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Feet {
-    /// At most one line for each face, in the faces' order.
+    /// The lines, in the faces' order, those of one face longest first.
     pub lines: Vec<FootLine>,
     /// Edges that look to stand inside a face and can't be proved to, each once.
     pub unproved: Vec<EdgeId>,
@@ -139,10 +146,10 @@ pub fn foot_lines(k: &mut Kernel, brep: &mut Brep, reach: f64) -> Result<Feet> {
             if e.faces.contains(&face) {
                 continue;
             }
-            let stands = stands_inside(k, brep, e, (face, sides), these, reach)?;
+            let (stands, there) = stands_inside(k, brep, e, (face, sides), these, reach)?;
             if stands != Stands::Not
                 && !lies_on_another(k, brep, e, &on)?
-                && leaves_the_face(k, brep, e, face, these, reach)?
+                && leaves_the_face(k, brep, e, face, &there)?
             {
                 if stands == Stands::Proved {
                     on.push(e);
@@ -151,9 +158,9 @@ pub fn foot_lines(k: &mut Kernel, brep: &mut Brep, reach: f64) -> Result<Feet> {
                 }
             }
         }
-        if let Some(edges) = longest_line(&on, reach) {
-            feet.lines.push(FootLine { face, edges });
-        }
+        let lines = lines_of(&on, reach).into_iter();
+        feet.lines
+            .extend(lines.map(|edges| FootLine { face, edges }));
     }
     Ok(feet)
 }
@@ -252,25 +259,23 @@ enum Stands {
 }
 
 /// Whether `e` stands inside `face`, whose edges are `sides` and whose distance from each of `e`'s
-/// stations is `row` (the module's rule).
+/// stations is `row` (the module's rule), with the points of `e` found on the face, in order.
 fn stands_inside(
-    k: &Kernel,
-    brep: &Brep,
+    k: &mut Kernel,
+    brep: &mut Brep,
     e: &Free,
     (face, sides): (FaceId, &[EdgeId]),
     row: &[Option<f64>],
     reach: f64,
-) -> Result<Stands> {
-    let on: Vec<(f64, Point3)> = e
+) -> Result<(Stands, Vec<(f64, Point3)>)> {
+    let nowhere = Ok((Stands::Not, Vec::new()));
+    let mut on: Vec<(f64, Point3)> = e
         .stations
         .iter()
         .zip(row)
         .filter(|(_, d)| d.is_some_and(|d| d <= reach))
         .map(|(s, _)| *s)
         .collect();
-    let (Some(first), Some(last)) = (on.first(), on.last()) else {
-        return Ok(Stands::Not);
-    };
     // Only the face's own edges whose box meets this edge's can have one of its points on them.
     let mut near = Vec::new();
     for &side in sides {
@@ -278,6 +283,19 @@ fn stands_inside(
             near.push(side);
         }
     }
+    if on.is_empty() && near.is_empty() {
+        return nowhere;
+    }
+    let points: Vec<Point3> = e.stations.iter().map(|s| s.1).collect();
+    let over = known(face_surface_heights(k, brep, face, &points))?.unwrap_or_default();
+    if over.is_empty() || !over.iter().all(|h| h.is_some_and(|h| h.height <= reach)) {
+        return nowhere;
+    }
+    on.extend(on_parts_between(k, brep, e, face, &near, reach)?);
+    on.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (Some(&first), Some(&last)) = (on.first(), on.last()) else {
+        return nowhere;
+    };
     let mut inside = false;
     for (_, p) in &on {
         if !on_an_edge(k, brep, &near, *p, e.tolerance)? {
@@ -286,12 +304,7 @@ fn stands_inside(
         }
     }
     if !inside {
-        return Ok(Stands::Not);
-    }
-    let points: Vec<Point3> = e.stations.iter().map(|s| s.1).collect();
-    let over = known(face_surface_heights(k, brep, face, &points))?.unwrap_or_default();
-    if over.is_empty() || !over.iter().all(|h| h.is_some_and(|h| h.height <= reach)) {
-        return Ok(Stands::Not);
+        return nowhere;
     }
     let whole = edge::interval(brep, e.id)?;
     // One point on the face has the stretch to its neighbours; more have the stretch between them.
@@ -302,37 +315,98 @@ fn stands_inside(
         [first.0 - half, first.0 + half]
     };
     let Some(curve) = edge::curve(brep, e.id)? else {
-        return Ok(Stands::Unproved);
+        return Ok((Stands::Unproved, on));
     };
     let Some(curve) = known(curve.bspline_part(k))?.flatten() else {
-        return Ok(Stands::Unproved);
+        return Ok((Stands::Unproved, on));
     };
     let proved = proved_along(k, brep, face, &curve, range, reach)?;
-    Ok(if proved {
+    let stands = if proved {
         Stands::Proved
     } else {
         Stands::Unproved
-    })
+    };
+    Ok((stands, on))
 }
 
-/// Whether `e`'s own face stands off `face` somewhere along the part of `e` that is on it: the
-/// two are more than [`ALONG`] apart in direction there. True too where neither normal is known.
+/// The points of `e` on `face` at [`PARTS`] of each part that the face's edges `sides` cut it into.
+/// None where an edge's meeting with it can't be told: the stations are then all there is.
+fn on_parts_between(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    e: &Free,
+    face: FaceId,
+    sides: &[EdgeId],
+    reach: f64,
+) -> Result<Vec<(f64, Point3)>> {
+    let Some(curve) = edge::curve(brep, e.id)?.cloned() else {
+        return Ok(Vec::new());
+    };
+    let interval = edge::interval(brep, e.id)?;
+    let mut cuts = vec![interval.min(), interval.max()];
+    for &side in sides {
+        k.check_cancelled(OP)?;
+        let Some(other) = edge::curve(brep, side)? else {
+            continue;
+        };
+        let along = edge::interval(brep, side)?;
+        let met = known(curve_contacts(
+            k,
+            &curve,
+            &interval,
+            other,
+            &along,
+            e.tolerance,
+        ))?;
+        if let Some(met) = met {
+            cuts.extend(met.points.iter().map(|p| p.0));
+            cuts.extend(met.stretches.iter().flatten().map(|p| p.0));
+        }
+    }
+    cuts.retain(|t| (interval.min()..=interval.max()).contains(t));
+    cuts.sort_by(f64::total_cmp);
+    let mut found = Vec::new();
+    for (from, to) in cuts.iter().zip(cuts.iter().skip(1)) {
+        for share in PARTS {
+            let t = from + share * (to - from);
+            if *from < t && t < *to {
+                found.push((t, curve.evaluate_point(k, t)?));
+            }
+        }
+    }
+    let points: Vec<Point3> = found.iter().map(|p| p.1).collect();
+    let id = BrepId::from_index(0);
+    let rows = known(faces_closest_distances_within(
+        k,
+        brep,
+        id,
+        &[face],
+        &points,
+        reach,
+    ))?;
+    let rows = rows.unwrap_or_default();
+    let on = found
+        .into_iter()
+        .zip(rows.iter().flatten())
+        .filter(|(_, d)| d.is_some_and(|d| d <= reach));
+    Ok(on.map(|(p, _)| p).collect())
+}
+
+/// Whether `e`'s own face stands off `face` somewhere along the part of `e` that is on it, looked at
+/// in its points `there`: the two are more than [`ALONG`] apart in direction there. True too where
+/// neither normal is known.
 fn leaves_the_face(
     k: &mut Kernel,
     brep: &mut Brep,
     e: &Free,
     face: FaceId,
-    row: &[Option<f64>],
-    reach: f64,
+    there: &[(f64, Point3)],
 ) -> Result<bool> {
     let Some(&own) = e.faces.first() else {
         return Ok(false);
     };
     let mut along = false;
-    for ((_, p), d) in e.stations.iter().zip(row) {
-        if d.is_none_or(|d| d > reach) {
-            continue;
-        }
+    for (_, p) in there {
         // The point is on both within the edge's tolerance; the parameters are the nearest ones.
         let n = known(normal_there(k, brep, face, *p, e.tolerance))?.flatten();
         let m = known(normal_there(k, brep, own, *p, e.tolerance))?.flatten();
@@ -461,11 +535,11 @@ fn lies_on_another(k: &Kernel, brep: &Brep, e: &Free, others: &[&Free]) -> Resul
 /// An end of the edge at a place in a list: false its start, true its end.
 type End = (usize, bool);
 
-/// The longest line of `on`'s edges end to end, the first of two as long.
-fn longest_line(on: &[&Free], reach: f64) -> Option<Vec<(EdgeId, bool)>> {
+/// The lines of `on`'s edges end to end, longest first, two as long in the edges' order.
+fn lines_of(on: &[&Free], reach: f64) -> Vec<Vec<(EdgeId, bool)>> {
     let joined = joined_ends(on, reach);
     let mut seen: BTreeSet<usize> = BTreeSet::new();
-    let mut best: Option<(f64, Vec<(EdgeId, bool)>)> = None;
+    let mut lines: Vec<(f64, Vec<(EdgeId, bool)>)> = Vec::new();
     for i in 0..on.len() {
         if seen.contains(&i) {
             continue;
@@ -490,11 +564,10 @@ fn longest_line(on: &[&Free], reach: f64) -> Option<Vec<(EdgeId, bool)>> {
             length += e.length;
             at = joined.get(&(j, !entered_at_end)).copied();
         }
-        if best.as_ref().is_none_or(|(most, _)| length > *most) {
-            best = Some((length, line));
-        }
+        lines.push((length, line));
     }
-    best.map(|(_, line)| line)
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lines.into_iter().map(|(_, line)| line).collect()
 }
 
 /// Which end of `on`'s edges goes on in which: at each point where ends meet, the two that go on

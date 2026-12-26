@@ -545,6 +545,10 @@ pub struct SweptCurve {
     /// lying on the faces cuts them there only, not where its sweep meets them again (the far
     /// side of a cylinder). `None`: the sheet runs on without end.
     pub span: Option<[f64; 2]>,
+    /// How far an open curve's sheet runs on past its start and past its end, measured square to
+    /// `along`: a cut meant for the part of a face the curve lies on stops in the gap beyond that
+    /// part. `None`: past the whole of what is cut.
+    pub run_on: [Option<f64>; 2],
 }
 
 impl<F> Clone for SplitTool<'_, F> {

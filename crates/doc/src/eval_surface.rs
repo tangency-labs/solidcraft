@@ -203,6 +203,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let transferred = mb.transferred || mb.component != f.component;
             let baked = transferred && doc.model_body_offset(&mb).is_some();
             let mut cut = kernel::FeetDivided::default();
+            let mut left = kernel::LeftOpen::default();
             let (sewn, distance) = {
                 let placed: Vec<Option<kernel::Body>> = idx
                     .iter()
@@ -216,6 +217,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let sewn = if *divide_faces {
                     let (sewn, divided) = kernel::stitch_dividing(&refs, tol, *stays_surface)?;
                     cut = divided;
+                    if !*allow_open && sewn.open_edge_count()? > 0 {
+                        let found = kernel::sewn_left_open(&sewn, &refs, kernel::stitch_distance(&refs, tol));
+                        left = unless_stopped(found.map_err(DocError::from))?.unwrap_or_default();
+                    }
                     sewn
                 } else if *stays_surface {
                     kernel::stitch_as_surface(&refs, tol, true)?
@@ -255,11 +260,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn, distance, *divide_faces, warning)?;
+                note_shared_edges(&sewn, distance, *divide_faces && cut.undivided.is_none(), warning)?;
                 let names: Vec<&str> = idx.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
-                if let (Some(gaps), Some(said)) = (gaps_left_open(&sewn, distance, &names)?, warning.as_mut()) {
-                    said.push(' ');
-                    said.push_str(&gaps);
+                let gaps = if *divide_faces { said_of_gaps(&left.slots, &names) } else { gaps_left_open(&sewn, distance, &names)? };
+                // Of a stitch that divides faces, the sheets that stand on a face and reach past its
+                // sides; a side that is only longer than the one it is sewn to is an ordinary rim.
+                left.runs_past.retain(|r| r.through == [false, true]);
+                for more in gaps.into_iter().chain(said_past(&left.runs_past, &names)) {
+                    if let Some(said) = warning.as_mut() {
+                        said.push(' ');
+                        said.push_str(&more);
+                    }
                 }
             }
             let mut out = ModelBody::new(name, sewn, creator);
@@ -3086,10 +3097,17 @@ fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], exte
 
 /// Says of each body whose faces a Stitch divided (`cut`, `name` giving a body's name) how many
 /// they were and are, whether the result is open or not and whatever the Stitch allows: the body
-/// has faces it did not have. And of the edges that seem to stand on a face it could not divide.
+/// has faces it did not have. And of the edges that stand, or seem to, on a face it could not divide,
+/// and why it divided none.
 pub(super) fn note_divided_faces(cut: &kernel::FeetDivided, name: impl Fn(usize) -> Option<String>, warning: &mut Option<String>) {
     if let Some(&at) = cut.left.first() {
         append_warning(warning, crate::stitch_text::stitch_feet_left(cut.left.len(), at));
+    }
+    if let Some(&at) = cut.whole.first() {
+        append_warning(warning, crate::stitch_text::stitch_faces_whole(cut.whole.len(), at));
+    }
+    if let Some(why) = &cut.undivided {
+        append_warning(warning, crate::stitch_text::stitch_undivided(why));
     }
     for c in &cut.faces {
         if let Some(name) = name(c.body) {
