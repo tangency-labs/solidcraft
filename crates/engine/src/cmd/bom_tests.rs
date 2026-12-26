@@ -2042,6 +2042,42 @@ fn a_body_that_measures_inside_out_has_no_mass() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An open mesh encloses nothing: its facets add up to a figure that changes with where it lies
+/// (here 667, -2,667 and 4,000 mm³), so it has no mass anywhere, as Measure and the mass
+/// properties say. The closed one beside it still weighs its 1,000 mm³.
+#[test]
+fn an_open_mesh_has_no_mass_wherever_it_lies() {
+    let dir = scratch("open-mesh");
+    // A 10 mm cube from (o, o, o), its facets wound outward; the last two are its top.
+    let cube = |name: &str, o: f64, facets: usize| {
+        let c = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]];
+        let t: [[usize; 3]; 12] =
+            [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [4, 5, 6], [4, 6, 7]];
+        let body: String = t
+            .iter()
+            .take(facets)
+            .map(|t| {
+                let v: String = t.iter().map(|&i| format!("vertex {} {} {}\n", c[i][0] + o, c[i][1] + o, c[i][2] + o)).collect();
+                format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+            })
+            .collect();
+        let path = dir.join(format!("{name}.stl"));
+        std::fs::write(&path, format!("solid cube\n{body}endsolid cube\n")).unwrap();
+        path
+    };
+    for o in [0.0, 100.0, -100.0] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Open", o, 10)}));
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Closed", o, 12)}));
+        let r = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert_eq!(weights(&r), [weight("Closed", "Default", Some(1.29)), weight("Open", "Default", None)], "at {o}: {r}");
+        assert_eq!(r["total_mass_g"], Value::Null, "at {o}: {r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["total"]["open_bodies_skipped"], 1, "at {o}: {m}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A full turn of Surface Revolve is a closed surface body, no solid until it is stitched: it
 /// adds no mass, as Measure and the mass properties say. Stitched, it weighs its 21,991 mm³.
 #[test]
