@@ -53,7 +53,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{locate_points_with_tolerances, point_along_line, LocateFailure, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
@@ -988,7 +988,8 @@ impl Witnesses {
     /// material or on its boundary. A vertex located in an operand's void at [`CLEAR_OF`] times
     /// the largest of its own tolerance and the two bodies', and at [`CLEAR_OF_SIDE`] of the longer
     /// operand's longest side, is a point the result holds and
-    /// that operand does not: the result keeps material outside it, and an intersection of the
+    /// that operand does not (the points around it too: [`void_around`]): the result keeps material
+    /// outside it, and an intersection of the
     /// operands was missed (a cube met by a box turned 6e-5 rad came back whole). `None` for a
     /// difference, whose witnesses stand for the void, and for operands that are not all solids.
     ///
@@ -1016,21 +1017,54 @@ impl Witnesses {
                 })
                 .collect();
             let located = locate_points_with_tolerances(k, &check.against, &points);
-            let clear = points.iter().zip(located).find(|(_, l)| {
-                matches!(
-                    l,
-                    Ok(Located::InRegion {
-                        material: Some(false),
-                        ..
-                    })
-                )
-            });
+            let clear = points
+                .iter()
+                .zip(located)
+                .find(|(&(at, reach), l)| in_void(l) && void_around(k, &check.against, at, reach));
             if let Some((&(at, _), _)) = clear {
                 return Ok(Some(at));
             }
         }
         Ok(None)
     }
+}
+
+/// Whether a point was located in a void region.
+fn in_void(l: &std::result::Result<Located, LocateFailure>) -> bool {
+    matches!(
+        l,
+        Ok(Located::InRegion {
+            material: Some(false),
+            ..
+        })
+    )
+}
+
+/// Half a step each way along the three axes ([`void_around`]).
+const HALF_STEPS: [[f64; 3]; 6] = [
+    [0.5, 0.0, 0.0],
+    [-0.5, 0.0, 0.0],
+    [0.0, 0.5, 0.0],
+    [0.0, -0.5, 0.0],
+    [0.0, 0.0, 0.5],
+    [0.0, 0.0, -0.5],
+];
+
+/// Not upstream (#38144): whether the points half of `reach` from `at`, both ways along each axis,
+/// lie in the void of `b` as well. No boundary of `b` is within `reach` of a point located there at
+/// that tolerance, so its whole ball lies in one region. One point can be read wrong: a ray from it
+/// may graze a cone's apex or an edge level with it, as from the rim of a ball's flat face in the
+/// cone that chamfers it to the middle, whose apex and widest circle lie in that face's plane. Its
+/// neighbours' rays pass those by.
+fn void_around(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> bool {
+    let near: Option<Vec<_>> = HALF_STEPS
+        .into_iter()
+        .map(|step| Some((point_along_line(at, step, reach)?, 0.0)))
+        .collect();
+    let Some(near) = near else { return false };
+    locate_points_with_tolerances(k, b, &near)
+        .iter()
+        .all(in_void)
 }
 
 /// How many zone tolerances from an operand a vertex of an intersection lies before it proves

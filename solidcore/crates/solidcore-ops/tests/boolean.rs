@@ -5947,6 +5947,56 @@ fn a_cube_met_by_a_slightly_turned_box_gives_their_overlap_or_is_refused() {
     }
 }
 
+/// #38192: a cylinder of radius R and height 6 met by the solid between the cone z = 6 - s r and the
+/// plane z = 7, out to radius 12. The cylinder's top rim is level with the cone's apex (0, 0, 6) and
+/// with the circle where the cutter's side meets its slope, and lies 1 inside the cutter. The overlap
+/// is what is above the cone in the cylinder: the integral of 2 pi r (s r) dr from 0 to R, which is
+/// 2 pi s R^3 / 3. A rim corner read as outside the cutter once refused such a cut.
+#[test]
+fn a_rim_level_with_a_cones_apex_is_in_the_cone() {
+    use solidcore::math::det::DetMath;
+    all_fixes();
+    let turned = |section: &[[f64; 2]], start: f64| {
+        let at = |[r, z]: [f64; 2]| [r * start.det_cos(), r * start.det_sin(), z];
+        let sides: Vec<Curve> = (0..section.len())
+            .map(|i| Curve::Line {
+                start: at(section[i]),
+                end: at(section[(i + 1) % section.len()]),
+            })
+            .collect();
+        let axis = [0.0, 0.0, 1.0];
+        revolve(&sides, [0.0; 3], axis, TAU, true).unwrap()
+    };
+    for (radius, slope) in [(8.0, 0.5), (8.0, 0.7), (3.0, 1.9)] {
+        for start in [0.0, 0.3, PI] {
+            let bar = || turned(&[[0.0, 0.0], [radius, 0.0], [radius, 6.0], [0.0, 6.0]], 0.0);
+            let deep = 6.0 - slope * 10.0;
+            let cone = || {
+                turned(
+                    &[
+                        [0.0, 6.0],
+                        [10.0, deep],
+                        [12.0, deep],
+                        [12.0, 6.0],
+                        [12.0, 7.0],
+                        [0.0, 7.0],
+                    ],
+                    start,
+                )
+            };
+            let want = 2.0 * PI * slope * radius * radius * radius / 3.0;
+            for (a, b) in [(bar(), cone()), (cone(), bar())] {
+                let both = boolean(a, b, BooleanOp::Intersect);
+                let got = both.unwrap().unwrap().volume(1e-10).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-6 * want,
+                    "{radius} {slope} {start}: {got}, want {want}"
+                );
+            }
+        }
+    }
+}
+
 /// #38227: four cylinders of radius 2 and length 20, their level axes turned half a degree from
 /// one to the next, their heights a few nanometres apart. Joining the fourth onto the other
 /// three gave the fourth alone. At height `z` each cylinder cuts a rectangle 20 long and

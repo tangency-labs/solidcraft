@@ -82,10 +82,8 @@ fn a_join_of_a_wedge_at_a_shared_corner_refused_by_0_69_0_builds_when_its_design
 /// intersected with a box `T` turned about 6e-5 rad (Combine1). 0.69.0 reported success and saved
 /// the whole cube; the two share only 0.0195786.
 ///
-/// Combine1 is refused now, which leaves `P` as it was before it: the whole cube, the same shape as
-/// the saved body. So no body came out differently, and the design opens with the cube as saved. The
-/// note says that Combine1 no longer builds and that `T`, which it had used up, is left out. Undo
-/// shows `T` again.
+/// Combine1 builds the overlap now. The design opens with the cube as it was saved, and the note
+/// says that `P` came out differently. Undo shows the overlap.
 #[test]
 fn a_whole_cube_saved_by_0_69_0_as_an_intersection_opens_as_saved_with_a_note() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/intersect-turned-box-0.69.0.sc");
@@ -95,12 +93,11 @@ fn a_whole_cube_saved_by_0_69_0_as_an_intersection_opens_as_saved_with_a_note() 
     holds(&mut s, "shown as saved", &saved);
     assert_eq!(refusal(&s, "Combine1"), None, "0.69.0 built it");
     let said = s.settle_recheck(true).join(" ");
-    assert!(refusal(&s, "Combine1").is_some(), "it is refused now");
-    assert!(said.contains("Combine1 built when this design was saved and no longer builds"), "{said}");
-    assert!(said.contains("T is left out") && !said.contains("came out differently"), "{said}");
+    assert_eq!(refusal(&s, "Combine1"), None, "it builds now");
+    assert!(said.contains("P came out differently"), "{said}");
     holds(&mut s, "kept as saved", &saved);
     run(&mut s, "edit.undo", json!({}));
-    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    names.sort();
-    assert_eq!(names, ["P", "T"], "both operands, as the refused step leaves them");
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    let (overlap, want) = (volume(&mut s), 0.019_578_598_9);
+    assert!((overlap - want).abs() <= 1e-5 * want, "rebuilt: {overlap}, want {want}");
 }
