@@ -658,6 +658,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   (`a_block_lofted_to_a_circle_shells_where_its_walls_turn_out_beside_a_corner`,
   `solidcore-ops/src/offset/tests.rs`). "Inside" is the body's side of the face, not the one its
   surface's normal gives: a loft's walls can stand reversed on their surfaces.
+  Where two of the corner's edges are smooth and share no face (an oval of tangent arcs, extruded
+  on one side of a rim and lofted on the other), three of the offsets fix no point: two of them are
+  tangent along the smooth edge's offset. In a shell's last try ("The rules for smooth walls"
+  below) each end is then where the offset of one smooth edge crosses the wall on the other side (`SmoothWalls`). The new edge lies
+  along the rim, between one wall's face on one side of it and the other's on the other; of the two
+  such pairs it is the one whose two ends stand in the order the rim's edges leave the corner
+  (`an_oval_over_its_cone_shells_closed`, `solidcore-ops/src/offset/tests.rs`).
 - **A wall whose loop crosses itself** (`offset_executive/crossing_loops.rs`,
   `resolve_crossing_loops`) is rebuilt before the merge, which does not cut a loop against
   itself. Where a blind hole breaks into a through hole, the inset of the blind floor can lie
@@ -1285,6 +1292,21 @@ refusal can build the shell without them
 `crates/engine/src/tests/robustness.rs`). Two faces measured apart at a corner
 (`OffsetFailure::LoopGapOpen`) are refused at once there, without the rules. A shell that builds
 without the rules therefore keeps its result. No other operation takes them.
+
+**The rules for smooth walls** (`Kernel::with_smooth_wall_rules`, `ShellRules::SmoothWalls`) are
+those and three more, for a body where two walls that each run on smoothly across an edge meet at a
+corner of four faces (`Body::smooth_walls_at_four_face_corner`). They are tried last, where the
+rules for a touching wall are refused too, so that every shell those build keeps its result.
+SolidCraft also tries them where two faces are measured apart at a corner, or SMLib's check refuses
+the result: on such a body the other rules can put the corner's points in the wrong place.
+
+- The corner opens by its smooth edges (§5.2, "A corner of four faces").
+- The two faces beside the corner's new edge draw it alike (`section_bridge`, `step_gaps.rs`): the
+  straight segment is taken only within the tolerance every gap has at least, not a wider one that
+  one face's edge brings, and a section is made as close as the edges.
+- An edge whose middle runs against the original's, though its ends come in the original's order,
+  takes its curve by its ends (`TrimmedEdge::turned`, `offset_geometry_creation.rs`): an open loft
+  wall carried on past its far side can fold back, and the inset rim's curve on it with it.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of

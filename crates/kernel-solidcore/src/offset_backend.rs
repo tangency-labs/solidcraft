@@ -422,8 +422,20 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // later picks, a body OK does not make.
     let attempt = |t: f64| {
         let first = by(t, ShellRules::Usual);
-        let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
-        if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
+        let Err(refusal) = &first else { return first };
+        if stands(&first) {
+            return first;
+        }
+        let curable = refusal.1.as_ref().is_some_and(rules_may_cure);
+        // Two walls that each run on smoothly across an edge meet at a corner (an oval extruded on one
+        // side of a rim and lofted on the other, #38943): the other rules look for the ends of the edge
+        // that opens there where three offsets meet, two of them tangent, and find a point off it or
+        // none. The refusal is then as often a corner measured open or a result the check refuses.
+        let misplaced =
+            refusal.1.as_ref().map_or_else(|| crate::validation::is_result_only_check_refusal(&refusal.0), |e| gap_left_open(e).is_some());
+        let touching = curable && tagged.curved_wall_at_four_face_corner().unwrap_or(false);
+        let smooth = (curable || misplaced) && tagged.smooth_walls_at_four_face_corner().unwrap_or(false);
+        if !touching && !smooth {
             return first;
         }
         if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
@@ -431,10 +443,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             return first;
         }
         let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
-        solidcore_ops::session::settling_by(first, || by(t, ShellRules::TouchingWalls), stands).map_err(|refusal| {
-            let (error, failure) = *refusal;
-            Box::new((crate::failure::remember(error, code), failure))
-        })
+        [(touching, ShellRules::TouchingWalls), (smooth, ShellRules::SmoothWalls)]
+            .into_iter()
+            .filter(|(tried, _)| *tried)
+            .fold(first, |first, (_, rules)| solidcore_ops::session::settling_by(first, || by(t, rules), stands))
+            .map_err(|refusal| {
+                let (error, failure) = *refusal;
+                Box::new((crate::failure::remember(error, code), failure))
+            })
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
@@ -502,7 +518,8 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
 
 /// A refusal of the shell's offset, which other rules for it can cure: not of its arguments or for
 /// want of room inside, found before any offset is made, and not for two faces measured apart at a
-/// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063).
+/// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063) unless two
+/// walls that each run on smoothly across an edge meet at a corner ([`ShellRules::SmoothWalls`]).
 fn rules_may_cure(e: &SmError) -> bool {
     !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. }) && gap_left_open(e).is_none()
 }

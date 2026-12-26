@@ -363,6 +363,9 @@ struct TrimmedEdge<O> {
     interval: Extent1d,
     /// The trim points run against the base edge use.
     inverted: bool,
+    /// (solidcraft#38943) The trim points come in the base edge use's order, but the curve's
+    /// middle, on a part of a surface that folded back on itself, runs against the edge's.
+    turned: bool,
     /// (not upstream) Neither end had a trim point but the drop of its vertex onto the
     /// curve: no neighbour's offset, tangent or not, reaches the curve at either end.
     unreached: bool,
@@ -6568,6 +6571,7 @@ impl OffsetGeometryCreation {
             return Ok(Some(TrimmedEdge {
                 interval: whole,
                 inverted: false,
+                turned: false,
                 unreached: false,
                 periodic_ends: Vec::new(),
                 periodic_corner: None,
@@ -6596,6 +6600,7 @@ impl OffsetGeometryCreation {
             return Ok(Some(TrimmedEdge {
                 interval: whole,
                 inverted: false,
+                turned: false,
                 unreached: false,
                 periodic_ends: Vec::new(),
                 periodic_corner: None,
@@ -7767,6 +7772,19 @@ impl OffsetGeometryCreation {
             && cuts == [true, true]
             && !brep.edge_is_closed(base_edge)?
             && Self::trim_points_inverted(k, brep, base_edgeuse, curve_3d, &trim_ivl, ends)?;
+        // (solidcraft#38943) the middles' tangents disagree with the trim points' order, but
+        // nothing crossed over the edge: an open wall's surface, carried on past its far side,
+        // folds back there, and the curve with it. The curve is still set by its ends.
+        let turned = k.smooth_wall_rules()
+            && !inverted
+            && executive.inset()
+            && !brep.edge_is_closed(base_edge)?
+            && !curve_of(brep, curve_3d)?.is_closed(
+                k,
+                &curve_of(brep, curve_3d)?.natural_interval(),
+                self.this_approx_tol_3d,
+            )?
+            && Self::trim_points_inverted(k, brep, base_edgeuse, curve_3d, &trim_ivl, ends)?;
 
         // (WR-463, #403): on a closed curve the two trim points bound two arcs and the
         // interval between them is only one of them. The edge takes the arc that runs where
@@ -7828,6 +7846,7 @@ impl OffsetGeometryCreation {
             Ok(Some(TrimmedEdge {
                 interval: trim_ivl,
                 inverted,
+                turned,
                 unreached: dropped == [true, true],
                 periodic_corner: if periodic_ends.is_empty() {
                     None
@@ -10292,6 +10311,7 @@ impl OffsetGeometryCreation {
         let mut min_curve: Option<(O, O, O)> = None;
         let mut trim_ivl = Extent1d::new();
         let mut inverted = false;
+        let mut turned = false;
         let mut unreached = false;
         let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
@@ -10447,6 +10467,7 @@ impl OffsetGeometryCreation {
             if let Some(TrimmedEdge {
                 interval: my_trim,
                 inverted: my_inverted,
+                turned: my_turned,
                 unreached: my_unreached,
                 periodic_ends: my_periodic_ends,
                 periodic_corner: my_periodic_corner,
@@ -10514,6 +10535,7 @@ impl OffsetGeometryCreation {
                         min_dist = dist;
                         trim_ivl = my_trim;
                         inverted = my_inverted;
+                        turned = my_turned;
                         unreached = my_unreached;
                         dropped_vertices = my_dropped_vertices;
                         periodic_ends = my_periodic_ends;
@@ -10522,6 +10544,7 @@ impl OffsetGeometryCreation {
                     // only 1 curve to check branch - use this curve
                     trim_ivl = my_trim;
                     inverted = my_inverted;
+                    turned = my_turned;
                     unreached = my_unreached;
                     dropped_vertices = my_dropped_vertices;
                     min_curve = Some((c3, uv1, uv2));
@@ -10573,6 +10596,7 @@ impl OffsetGeometryCreation {
             min_curve = Some(claim.curve);
             trim_ivl = claim.interval;
             inverted = claim.inverted;
+            turned = false;
             unreached = claim.unreached;
             dropped_vertices = claim.dropped_vertices;
             periodic_ends = claim.ends;
@@ -10623,12 +10647,13 @@ impl OffsetGeometryCreation {
         let copy_3d = curve_of(brep, curve_3d_found)?.copy(k)?;
         let copy_3d_h = store_curve(brep, copy_3d)?;
 
+        let by_ends = inverted || turned;
         // when appropriate - change the pOffsetEdgeuse geometry (not upstream: an offset
         // edge whose ends match is kept only when proved on both extended surfaces, see
         // `replace_edge_curves_in`; an inverted edge never keeps its curve, so it is not
         // checked)
         let keep = KeepOld::Decided(
-            !inverted && Self::keeps_old_edge(k, brep, offset_edgeuse, curve_3d_found, [&s1, &s2])?,
+            !by_ends && Self::keeps_old_edge(k, brep, offset_edgeuse, curve_3d_found, [&s1, &s2])?,
         );
         Self::replace_edge_curves_in(
             k,
@@ -10638,7 +10663,7 @@ impl OffsetGeometryCreation {
             Some(uv_curve1_found),
             Some(edgeuse),
             keep,
-            inverted,
+            by_ends,
             None,
         )?;
 
@@ -10646,8 +10671,7 @@ impl OffsetGeometryCreation {
         // GWC:BUG?? These two Edgeuses point to the same edge - these two calls should
         //           have the same 3DCurve. It's ok: At this point they do not (yet) point to the same edge.
         let keep = KeepOld::Decided(
-            !inverted
-                && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
+            !by_ends && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
         );
         Self::replace_edge_curves_in(
             k,
@@ -10657,7 +10681,7 @@ impl OffsetGeometryCreation {
             Some(uv_curve2_found),
             Some(other_edgeuse),
             keep,
-            inverted,
+            by_ends,
             None,
         )?;
         if inverted {

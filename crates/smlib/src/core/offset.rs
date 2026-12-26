@@ -158,6 +158,14 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
     ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
+/// Whether two walls that each run on smoothly across an edge meet at a corner of four faces of
+/// `body` ([`solidcore_ops::Body::smooth_walls_at_four_face_corner`]).
+pub(crate) fn smooth_walls_at_four_face_corner(body: &Body) -> Result<bool> {
+    const CALL: &str = "smooth_walls_at_four_face_corner";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.smooth_walls_at_four_face_corner())
+}
+
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {

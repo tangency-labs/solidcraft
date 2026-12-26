@@ -4936,6 +4936,73 @@ fn loft_wall_over_a_spline_takes_a_slanted_cut_however_the_spline_is_divided() {
     }
 }
 
+/// An oval of four tangent arcs about the origin: ends of radius `r` about (+-`a`, 0) and long sides
+/// of radius `side`; a circle of radius `r` where `a` is 0.
+fn arc_oval(a: f64, r: f64, side: f64) -> Loop2 {
+    if a == 0.0 {
+        return Loop2::circle_from(Vec2::ZERO, r, 0.6131);
+    }
+    let pi = std::f64::consts::PI;
+    let c = ((side - r).powi(2) - a * a).sqrt();
+    let half = c.atan2(a);
+    let arc = |x: f64, y: f64, radius: f64, start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x, y), radius, start, sweep };
+    Loop2 {
+        segs: vec![
+            arc(a, 0.0, r, -half, 2.0 * half),
+            arc(0.0, -c, side, half, pi - 2.0 * half),
+            arc(-a, 0.0, r, pi - half, 2.0 * half),
+            arc(0.0, c, side, pi + half, pi - 2.0 * half),
+        ],
+    }
+}
+
+/// #38943: an oval of tangent arcs, extruded up from a rim and lofted down to a smaller oval or a
+/// circle. At the rim's four corners two extruded walls, tangent to each other, meet two loft walls,
+/// tangent too, and the inset has an edge between two points there, each where a smooth edge's inset
+/// crosses the wall on the other side. The shells were refused, or built at one wall and not at the
+/// next, since each point was sought where three insets meet, two of them tangent.
+///
+/// The volumes are integrated over the height from the loft's own four walls, each point moved in
+/// along the wall's normal, and the rim's oval moved in: the hollow at a height is what is inside
+/// all of them. No offset of the kernel's is used. The smaller oval is the rim's scaled by half, so
+/// its walls are cones and the hollow has a closed form at each height.
+#[test]
+fn an_oval_extruded_on_one_side_and_lofted_on_the_other_shells_at_any_wall() {
+    // the rim and its height above, the lower section and its depth
+    let to_circle = ([20.0, 8.0, 64.0], 12.0, [0.0, 10.0, 0.0], 12.0);
+    let to_oval = ([27.5, 10.0, 90.0], 17.0, [13.75, 5.0, 45.0], 15.0);
+    let cases = [
+        // open at the loft's walls and its foot: at 4 the rim's curve folds back where the
+        // open wall is carried on past its other side
+        (to_circle, true, 1.0, 2_653.875),
+        (to_circle, true, 4.0, 10_180.487),
+        // closed
+        (to_circle, false, 3.5, 11_998.869),
+        (to_oval, false, 1.0, 7_259.932),
+    ];
+    for ((rim, up, foot, down), open, wall, volume) in cases {
+        let oval = |[a, r, side]: [f64; 3]| arc_oval(a, r, side);
+        let what = format!("{foot:?}, open {open}, wall {wall}");
+        let region = Region2 { outer: oval(rim), holes: vec![] };
+        let above = extrude(&Plane::XY, &[region], 0.0, up).unwrap().remove(0);
+        let sections = [(Plane::XY.offset(-down), oval(foot)), (Plane::XY, oval(rim))];
+        let joins = vec![false; sections.iter().map(|(_, l)| l.segs.len()).sum()];
+        let below = crate::loft_with_rails_joined(&sections, &joins, &[], crate::RailFit::Scale).unwrap();
+        let part = boolean(&above, &below, BoolOp::Union).unwrap().unwrap();
+        // a point beside each loft wall, half way down, and one on the foot
+        let half = |[a, r, side]: [f64; 3]| if a == 0.0 { r } else { side - ((side - r).powi(2) - a * a).sqrt() };
+        let (x, y) = ((rim[0] + rim[1] + foot[0] + foot[1]) / 2.0, (half(rim) + half(foot)) / 2.0);
+        let at = |x: f64, y: f64| Vec3::new(x, y, -down / 2.0);
+        let picks = [at(x, 0.0), at(-x, 0.0), at(0.0, y), at(0.0, -y), Vec3::new(0.5, 0.5, -down)];
+        let picks = if open { &picks[..] } else { &[] };
+        let (shelled, _) = validating(Validation::EachStep, || shell(&part, picks, wall));
+        let shelled = shelled.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(shelled.validity().is_empty(), "{what}: {:?}", shelled.validity());
+        let got = measure(&shelled).unwrap().volume;
+        assert!(rel(got, volume) < 5e-6, "{what}: {got} against {volume}");
+    }
+}
+
 /// Three sections, the first hood profile, the second, then the first again ([`HOOD_A`]): the
 /// middle one gains the vertex only the outer ones have, and that vertex pairs with theirs, so all
 /// three get the same 19 vertices and the outer two are cut alike.
