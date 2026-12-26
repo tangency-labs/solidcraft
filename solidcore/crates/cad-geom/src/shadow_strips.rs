@@ -28,7 +28,7 @@ use self::grid::{Grid, Rect};
 use self::seen::Seen;
 use self::strips::{Covered, covered};
 use self::walls::{footprint, is_wall, stuck};
-use crate::vec_geom::{EPS, Vec3Geom as _};
+use crate::vec_geom::{EPS, Vec3Geom as _, line_point_distance};
 
 /// The steps between two questions whether to stop.
 const ASK_EVERY: u32 = 4096;
@@ -721,6 +721,41 @@ pub fn outline_area(patch: &Patch) -> Option<f64> {
     (readable(&found) && found.total > 0.0).then_some(found.total)
 }
 
+/// How far the corners of a plane's or cylinder's outline lie off its surface: the least and
+/// the greatest, positive out of the material. `on` is a point of the plane; a cylinder has its
+/// own. [`outline_area`] can't tell an outline that lies beside its surface. `None` when there
+/// is no corner, or a number that can't be used.
+#[must_use]
+pub fn outline_offset(patch: &Patch, on: Vec3) -> Option<[f64; 2]> {
+    if !(patch.is_finite() && finite(on)) {
+        return None;
+    }
+    let corners = patch.rings.iter().flatten();
+    let reach = |off: &dyn Fn(Vec3) -> f64| {
+        corners.fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &p| {
+            let off = off(p);
+            [low.min(off), high.max(off)]
+        })
+    };
+    let [low, high] = match patch.shape {
+        Shape::Plane { normal } => {
+            let out = normal.normalized()?;
+            reach(&|p| (p - on).dot(out))
+        }
+        Shape::Cylinder {
+            origin,
+            axis,
+            radius,
+            outward,
+        } => {
+            axis.normalized()?;
+            reach(&|p| (line_point_distance(origin, axis, p) - radius) * outward)
+        }
+        Shape::Box => return None,
+    };
+    (low <= high).then_some([low, high])
+}
+
 /// Whether a cylinder's surface faces away from its axis (a boss) at `point`, where its normal
 /// out of the material is `normal`. `None` where that can't be told: the axis has no direction,
 /// the point lies on it, or the normal runs along the surface.
@@ -827,7 +862,7 @@ mod tests {
     use super::walls::tests::{circle, read, shelf, upright_wall, wall};
     use super::{
         Blocker, Cover, Halt, Judged, Part, Patch, Poll, Shade, Shaded, Shades, Shape, Tolerances,
-        View, faces_away, outline_area, shade, shade_on,
+        View, faces_away, outline_area, outline_offset, shade, shade_on,
     };
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
@@ -1062,6 +1097,55 @@ mod tests {
         assert_eq!(outline_area(&bare), None);
         let line = wall(&[(0.0, 1.0), (30.0, 1.0)]);
         assert_eq!(outline_area(&line), None);
+    }
+
+    #[test]
+    fn an_outline_beside_its_surface_is_told() {
+        // The wall x = 10, facing +x, its corners from 0.3 inside the plane to 0.1 outside.
+        let bowed = flat(
+            v(2.0, 0.0, 0.0),
+            &[v(10.0, 0.0, 0.0), v(9.7, 5.0, 0.0), v(10.1, 5.0, 8.0)],
+        );
+        let [low, high] = outline_offset(&bowed, v(10.0, 50.0, -7.0)).unwrap();
+        near(low, -0.3, 1e-12);
+        near(high, 0.1, 1e-12);
+        // All of it 0.05 inside a plane at x = 10.15.
+        let [low, high] = outline_offset(&bowed, v(10.15, 0.0, 0.0)).unwrap();
+        near(low, -0.45, 1e-12);
+        near(high, -0.05, 1e-12);
+
+        // A surface of radius 13 outlined at 12: 1 inside a boss, 1 out into a hole. The axis
+        // is named by any point of it.
+        for (outward, want) in [(1.0, -1.0), (-1.0, 1.0)] {
+            let rings = vec![circle(12.0, 0.0, SAG), circle(12.0, 30.0, SAG)];
+            let round = cylinder(v(0.0, 0.0, 77.0), v(0.0, 0.0, -3.0), 13.0, outward, rings);
+            let [low, high] = outline_offset(&round, v(5.0, 5.0, 5.0)).unwrap();
+            near(low, want, 1e-9);
+            near(high, want, 1e-9);
+        }
+
+        let with = |shape: Shape| {
+            outline_offset(
+                &Patch {
+                    shape,
+                    ..bowed.clone()
+                },
+                z(),
+            )
+        };
+        assert_eq!(with(Shape::Box), None);
+        assert_eq!(
+            with(Shape::Plane {
+                normal: v(0.0, 0.0, 0.0)
+            }),
+            None
+        );
+        assert_eq!(outline_offset(&bowed, v(f64::NAN, 0.0, 0.0)), None);
+        let bare = Patch {
+            rings: vec![Vec::new()],
+            ..bowed.clone()
+        };
+        assert_eq!(outline_offset(&bare, z()), None);
     }
 
     #[test]
