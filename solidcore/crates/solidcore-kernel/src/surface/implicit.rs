@@ -7925,7 +7925,7 @@ mod tests {
         // (as a body's record holds it, in radians, and as it is read again: these two conversions;
         // multiplied by pi and divided by 180 this angle would come back the same)
         let read_back = made.semi_angle_deg().to_radians().to_degrees();
-        assert!(made.semi_angle_deg().to_bits() != read_back.to_bits());
+        assert_ne!(made.semi_angle_deg().to_bits(), read_back.to_bits());
         let form = made.rev().base().copy();
         for angle in [made.semi_angle_deg(), read_back] {
             let support = AnalyticSupport::Cone {
