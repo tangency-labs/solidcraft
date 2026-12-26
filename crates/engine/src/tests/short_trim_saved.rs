@@ -199,11 +199,18 @@ fn a_turned_cone_cut_and_saved_by_0_72_0_opens_as_saved_and_takes_a_hole() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/turned-cone-cut-0.72.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    as_in_0_70_0(&mut s, "as saved", 1192.5377902890527, 19);
+    let as_saved = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!((m["body_count"].as_u64(), m["total"]["faces"].as_u64()), (Some(3), Some(19)), "{when}: {m}");
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, 1192.537790284569) < 1e-9, "{when}: {got}");
+    };
+    as_saved(&mut s, "as saved");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "{said}");
-    as_in_0_70_0(&mut s, "rebuilt", 1192.5377902890527, 19);
-    run(&mut s, "solid.cylinder", json!({"base": [10.5655, 0.3, -40], "radius": 0.35, "height": 80, "operation": "cut", "targets": ["S", "S (1)"]}));
+    as_saved(&mut s, "rebuilt");
+    run(&mut s, "solid.cylinder", json!({"base": [10.5655, 0.3, -40], "radius": 0.35, "height": 80, "operation": "cut", "targets": ["S"]}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert!(volume(&mut s) < 1192.5);
+    assert!(volume(&mut s) < 1192.0);
 }
