@@ -303,6 +303,9 @@ fn a_piece_nothing_names_keeps_its_name_through_a_rename_of_another_body() {
         for (old, new) in [("Body1", "Rail"), ("Body1 (1)", "Stopper"), ("Rail", "Bed")] {
             rename(&mut s, old, new, &format!("cut: {cut}"));
         }
+        // Also where a rename evaluates nothing, the pieces say which body they were split off.
+        let from: Vec<Option<String>> = s.model.state().bodies.iter().map(|b| b.split_from.clone()).collect();
+        assert_eq!(from.iter().flatten().collect::<Vec<_>>(), ["Bed", "Bed"], "cut: {cut}");
     }
 }
 
@@ -453,4 +456,36 @@ fn a_name_given_to_a_piece_is_never_replaced() {
     assert_eq!(s.doc.features[2].split_names, ["Lug"]);
     run(&mut s, "timeline.delete", json!({"feature": "Small"}));
     holds(&s, &named, "the other body deleted");
+}
+
+/// A sketch on the top of a post joined to a slab, and a pin on it. When the post gets thinner it touches
+/// the slab along a line alone and is a body of its own, `Body1 (1)`. The sketch, made on `Body1`,
+/// is on it there, whichever of the two is renamed.
+#[test]
+fn a_sketch_on_a_piece_stays_on_it_when_either_body_is_renamed() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "d", "expression": "60 mm"})),
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-50, -50], "p1": [50, 50]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 10})),
+        ("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"})),
+        ("sketch.create", json!({"plane": "Mid"})),
+        ("sketch.circle.center", json!({"center": [70, 0], "radius": "d/2"})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 30, "direction": "symmetric", "operation": "join"})),
+        ("sketch.create", json!({"plane": {"face": [70, 0, 20]}, "name": "Top"})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 2})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Top", "distance": 5, "operation": "new", "body_name": "Pin"})),
+        ("parameters.change", json!({"name": "d", "expression": "40 mm"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let names: Vec<String> = shown(&s).into_keys().collect();
+    assert_eq!(names, ["Body1", "Body1 (1)", "Pin"]);
+    for (old, new) in [("Body1", "Board"), ("Board", "Slab"), ("Body1 (1)", "Post"), ("Slab", "Body1"), ("Post", "Body1 (1)")] {
+        rename(&mut s, old, new, "sketch on the post");
+    }
 }
