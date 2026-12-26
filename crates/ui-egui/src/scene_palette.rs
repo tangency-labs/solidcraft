@@ -70,6 +70,8 @@ pub(crate) struct PaletteArena {
     triangle_edges: HashMap<String, PaletteIndex>,
     /// PBR finishes by slot (none past its end): the model and highlight scenes both draw them.
     materials: Vec<Material>,
+    /// Nonzero section masks of the model's stable slots, including mesh triangle edges.
+    pub clip_masks: Vec<(BodySlots, Option<PaletteIndex>, u8)>,
     /// The motion slot each entry names (none past its end), and how many slots bodies have taken.
     motions: Vec<u32>,
     motion_slots: u32,
@@ -335,6 +337,7 @@ impl PaletteArena {
         if !names.any(|n| self.bodies.contains_key(n)) {
             self.entries.clear();
             self.materials.clear();
+            self.clip_masks.clear();
             self.motions.clear();
             self.motion_slots = 0;
             self.bodies.clear();

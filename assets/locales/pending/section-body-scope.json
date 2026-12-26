@@ -1,0 +1,74 @@
+{
+  "en": {
+    "section.add_scope_hint": "Each plane cuts only the bodies chosen for it.",
+    "section.scope": "Cut",
+    "section.scope_all": "All bodies",
+    "section.scope_children": "Include children",
+    "section.scope_children_tip": "When you pick a component in the Browser, also pick the bodies in its subcomponents.",
+    "section.scope_exclude": "All except selected",
+    "section.scope_include": "Only selected"
+  },
+  "ar": {
+    "section.add_scope_hint": "يقطع كل مستوى الأجسام المحددة له فقط.",
+    "section.scope": "المقطع",
+    "section.scope_all": "كل الأجسام",
+    "section.scope_children": "تضمين المكونات الفرعية",
+    "section.scope_children_tip": "عند اختيار مكون في المتصفح، اختر أيضًا الأجسام في مكوناته الفرعية.",
+    "section.scope_exclude": "الكل عدا المحددة",
+    "section.scope_include": "المحددة فقط"
+  },
+  "de": {
+    "section.add_scope_hint": "Jede Ebene schneidet nur die für sie gewählten Körper.",
+    "section.scope": "Schneiden",
+    "section.scope_all": "Alle Körper",
+    "section.scope_children": "Unterkomponenten einbeziehen",
+    "section.scope_children_tip": "Bei der Auswahl einer Komponente im Browser auch die Körper ihrer Unterkomponenten auswählen.",
+    "section.scope_exclude": "Alle außer Auswahl",
+    "section.scope_include": "Nur Auswahl"
+  },
+  "he": {
+    "section.add_scope_hint": "כל מישור חותך רק את הגופים שנבחרו עבורו.",
+    "section.scope": "חיתוך",
+    "section.scope_all": "כל הגופים",
+    "section.scope_children": "כלול רכיבי משנה",
+    "section.scope_children_tip": "בעת בחירת רכיב בדפדפן, בחר גם את הגופים ברכיבי המשנה שלו.",
+    "section.scope_exclude": "כולם מלבד הנבחרים",
+    "section.scope_include": "הנבחרים בלבד"
+  },
+  "ja": {
+    "section.add_scope_hint": "各平面は、その平面で指定したボディだけを切断します。",
+    "section.scope": "切断対象",
+    "section.scope_all": "すべてのボディ",
+    "section.scope_children": "子コンポーネントを含める",
+    "section.scope_children_tip": "ブラウザでコンポーネントを選択するときに、子コンポーネントのボディも選択します。",
+    "section.scope_exclude": "選択したボディ以外",
+    "section.scope_include": "選択したボディのみ"
+  },
+  "ko": {
+    "section.add_scope_hint": "각 평면은 해당 평면에 지정한 바디만 절단합니다.",
+    "section.scope": "절단 대상",
+    "section.scope_all": "모든 바디",
+    "section.scope_children": "하위 구성요소 포함",
+    "section.scope_children_tip": "브라우저에서 구성요소를 선택할 때 하위 구성요소의 바디도 함께 선택합니다.",
+    "section.scope_exclude": "선택 항목 제외",
+    "section.scope_include": "선택 항목만"
+  },
+  "vi": {
+    "section.add_scope_hint": "Mỗi mặt phẳng chỉ cắt các thân được chọn cho nó.",
+    "section.scope": "Cắt",
+    "section.scope_all": "Tất cả các thân",
+    "section.scope_children": "Bao gồm thành phần con",
+    "section.scope_children_tip": "Khi chọn một thành phần trong trình duyệt, chọn cả các thân trong thành phần con của nó.",
+    "section.scope_exclude": "Trừ các thân đã chọn",
+    "section.scope_include": "Chỉ các thân đã chọn"
+  },
+  "zh": {
+    "section.add_scope_hint": "每个平面仅剖切为其指定的实体。",
+    "section.scope": "剖切",
+    "section.scope_all": "所有实体",
+    "section.scope_children": "包含子零部件",
+    "section.scope_children_tip": "在浏览器中选择零部件时，同时选择其子零部件中的实体。",
+    "section.scope_exclude": "排除所选实体",
+    "section.scope_include": "仅所选实体"
+  }
+}

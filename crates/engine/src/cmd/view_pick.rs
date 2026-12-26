@@ -135,6 +135,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
             // Under a Section Analysis the ray shows what the section keeps, as the viewport draws
             // it: a face it cuts away is passed over, and where the cut crosses the body its cut
             // face answers, as the app's pick answers it.
+            let cuts = crate::section_for_body(&s.section_scopes, &cuts, &b.name);
             let shown_hit = if cuts.is_empty() {
                 first
             } else {

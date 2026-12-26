@@ -74,10 +74,11 @@ fn clip_slack(p: vec3<f32>, c: vec4<f32>) -> f32 {
     return 1e-5 * (1.0 + abs(c.w) + length(p));
 }
 
-/// Whether the section hides `p`: it lies on the positive side of any plane.
-fn clipped(p: vec3<f32>) -> bool {
+/// Whether the section hides `p`: it lies on the positive side of a plane that cuts this body.
+fn clipped(p: vec3<f32>, skip: u32) -> bool {
     if (!sectioned()) { return false; }
     for (var k = 0u; k < 6u; k++) {
+        if ((skip & (1u << k)) != 0u) { continue; }
         let c = u.clip[k];
         if (length(c.xyz) > 0.5 && dot(c.xyz, p) > c.w + clip_slack(p, c)) { return true; }
     }
@@ -87,10 +88,19 @@ fn clipped(p: vec3<f32>) -> bool {
 fn sectioned() -> bool {
     return length(u.clip[0].xyz) > 0.5;
 }
+
+/// A back face of a body omitted from every active cut is an ordinary surface.
+fn body_sectioned(skip: u32) -> bool {
+    if (skip == 0u) { return sectioned(); }
+    for (var k = 0u; k < 6u; k++) {
+        if ((skip & (1u << k)) == 0u && length(u.clip[k].xyz) > 0.5) { return true; }
+    }
+    return false;
+}
 @group(0) @binding(0) var<uniform> u: U;
 // The scene's colours, 2048 entries to a row: an Rg32Uint texture rather than a storage buffer,
 // so the viewport draws on WebGL2 (which has no storage buffers) as well. Each entry is the
-// colour's bytes, then 1 + the section hatch of the body it colours (0: the cap's own).
+// colour's bytes, then a hatch byte, a 16-bit motion slot, and a byte for the planes to skip.
 @group(0) @binding(1) var pal: texture_2d<u32>;
 
 fn palette_entry(i: u32) -> vec2<u32> {
@@ -107,9 +117,9 @@ fn palette_entry(i: u32) -> vec2<u32> {
 /// a slot from `U.depth.w` up to `U.screen.z` has a motion to read, so a frame that moves
 /// nothing, and every body outside that range, reads nothing more than it did.
 fn motion_of(e: vec2<u32>) -> u32 {
-    let m = f32(e.y >> 8u);
+    let m = f32((e.y >> 8u) & 65535u);
     if (m >= u.screen.z || m < u.depth.w) { return 0u; }
-    return e.y >> 8u;
+    return (e.y >> 8u) & 65535u;
 }
 
 /// A placement's motion: the slot `s` its own word names, else the one its entry `e` names
@@ -155,10 +165,10 @@ fn material_at(i: u32) -> vec2<u32> {
     return vec2<u32>(i & 2047u, (i >> 11u) * 4u);
 }
 
-/// Palette entry `i`'s hatch word (`hatch`, under 256) with the entry's PBR finish packed above
-/// it: metallic in bits 8-15, roughness in 16-23, bit 24 set when the entry has one. An entry
-/// past the material texture has none (a load out of range is not defined).
-fn finish_h(i: u32, hatch: u32) -> u32 {
+/// The entry's hatch byte, metallic in bits 8-15, roughness in 16-23, bit 24 set for a finish,
+/// then the planes to skip. An entry past the material texture has no finish.
+fn finish_h(i: u32, flags: u32) -> u32 {
+    let hatch = (flags & 255u) | ((flags >> 24u) << 25u);
     let at = material_at(i);
     if (at.y + 3u >= textureDimensions(pbr_materials).y || textureLoad(pbr_materials, at, 0).w < 0.5) { return hatch; }
     let p = clamp(textureLoad(pbr_materials, at + vec2<u32>(0u, 1u), 0).xy, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -182,11 +192,6 @@ fn turn_of(i: u32) -> Turn {
 /// A palette entry's colour bytes as byte/255 (the old Unorm8x4 conversion, bit for bit).
 fn unpack_color(v: u32) -> vec4<f32> {
     return vec4<f32>(f32(v & 255u), f32((v >> 8u) & 255u), f32((v >> 16u) & 255u), f32((v >> 24u) & 255u)) / 255.0;
-}
-
-/// The colour at palette entry `i`.
-fn palette(i: u32) -> vec4<f32> {
-    return unpack_color(palette_entry(i).x);
 }
 
 /// A display colour as the target wants it: decoded to linear light for an sRGB target, whose
@@ -242,7 +247,7 @@ fn tri_vertex(local: vec3<f32>, n: vec3<f32>, c: u32) -> TOut {
     o.pos = face_pushed(u.vp * vec4<f32>(p, 1.0));
     o.n = turned_by(m, n);
     o.c = unpack_color(e.x);
-    o.h = finish_h(c, e.y & 255u);
+    o.h = finish_h(c, e.y);
     o.wp = p;
     let t = turn_of(c);
     o.turn_at = vec4<f32>(placed_by(m, t.at.xyz), t.at.w);
@@ -286,7 +291,7 @@ fn vs_tri_inst(
     o.pos = face_pushed(u.vp * vec4<f32>(wp, 1.0));
     o.n = turned_by(m, pn);
     o.c = placement_color(word, e);
-    o.h = finish_h(c, e.y & 255u);
+    o.h = finish_h(c, e.y);
     o.wp = wp;
     // shortcut: no turn axis (a copy's brushing picks a world axis), since the palette's axis is
     // in the first copy's frame; move it from the definition's frame if copies of turned metal
@@ -324,7 +329,7 @@ fn vs_tri_inst_flat(
     o.pos = face_pushed(u.vp * vec4<f32>(wp, 1.0));
     o.rp = wp - u.eye.xyz;
     o.c = placement_color(word, e);
-    o.h = finish_h(c, e.y & 255u);
+    o.h = finish_h(c, e.y);
     return o;
 }
 
@@ -364,8 +369,9 @@ fn fs_solid_whole_flat(i: FOut, @builtin(front_facing) front: bool) -> @location
 fn fs_solid_cut_flat(i: FOut, @builtin(front_facing) front: bool) -> CutOut {
     let t = flat_fragment(i, front);
     var o: CutOut;
-    o.depth = pushed(cap_depth(t.wp, t.pos.z));
-    if (!past_entry(kept_span(t.wp))) { discard; }
+    let span = kept_span(t.wp, t.h >> 25u);
+    o.depth = pushed(cap_depth(t.pos.z, span));
+    if (!past_entry(t.wp, span)) { discard; }
     o.c = vec4<f32>(0.0);
     return o;
 }
@@ -391,7 +397,7 @@ fn oit(c: vec4<f32>, z: f32) -> Oit {
 
 @fragment
 fn fs_oit(i: TOut) -> Oit {
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.h >> 25u)) { discard; }
     return oit(shade(i), i.pos.z);
 }
 
@@ -399,7 +405,7 @@ fn fs_oit(i: TOut) -> Oit {
 fn fs_oit_flat(i: FOut, @builtin(front_facing) front: bool) -> Oit {
     let t = flat_fragment(i, front);
     let o = oit(shade(t), t.pos.z);
-    if (clipped(t.wp)) { discard; }
+    if (clipped(t.wp, t.h >> 25u)) { discard; }
     return o;
 }
 
@@ -408,7 +414,7 @@ fn fs_oit_flat(i: FOut, @builtin(front_facing) front: bool) -> Oit {
 fn fs_tri_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
     let c = shade(t);
-    if (clipped(t.wp)) { discard; }
+    if (clipped(t.wp, t.h >> 25u)) { discard; }
     return c;
 }
 
@@ -461,8 +467,9 @@ struct CutOut {
 fn fs_solid_cut(i: TOut, @builtin(front_facing) front: bool) -> CutOut {
     var o: CutOut;
     // Derivatives (in `pushed`) first, before the discard.
-    o.depth = pushed(cap_depth(i.wp, i.pos.z));
-    if (!past_entry(kept_span(i.wp))) { discard; }
+    let span = kept_span(i.wp, i.h >> 25u);
+    o.depth = pushed(cap_depth(i.pos.z, span));
+    if (!past_entry(i.wp, span)) { discard; }
     o.c = vec4<f32>(0.0);
     return o;
 }
@@ -477,52 +484,100 @@ fn pushed(z: f32) -> f32 {
     return clamp(z - select(-push, push, reversed()), 0.0, 1.0);
 }
 
-fn view_ray(wp: vec3<f32>) -> vec3<f32> {
-    if (u.eye.w > 0.5) { return wp - u.eye.xyz; }
-    return -u.back.xyz;
+/// Only ranked cuts need a common origin for crossings on different walls. For an
+/// ordinary cut, measure from the wall itself so rounding the cap depth cannot hide
+/// its outline. In perspective the eye is then at t = -1.
+struct SectionRay {
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    ranked: bool,
+};
+
+fn view_ray(wp: vec3<f32>, ranked: bool) -> SectionRay {
+    if (!ranked) {
+        return SectionRay(wp, select(-u.back.xyz, wp - u.eye.xyz, u.eye.w > 0.5), false);
+    }
+    if (u.eye.w > 0.5) { return SectionRay(u.eye.xyz, normalize(wp - u.eye.xyz), true); }
+    let dir = -u.back.xyz;
+    return SectionRay(wp - dot(wp, dir) * dir, dir, true);
 }
 
-/// The stretch `lo < t < hi` of the view ray `wp + view_ray(wp) * t` the section keeps (inside
+/// Ordinary cuts use the wall's clipping allowance. Ranked cuts need the allowance
+/// at the crossing so both walls count it in the same pass where two planes meet.
+fn crossing(ray: SectionRay, c: vec4<f32>, dn: f32) -> f32 {
+    if (!ray.ranked) {
+        return (c.w + clip_slack(ray.origin, c) - dot(c.xyz, ray.origin)) / dn;
+    }
+    let t = (c.w - dot(c.xyz, ray.origin)) / dn;
+    return t + clip_slack(ray.origin + ray.dir * t, c) / dn;
+}
+
+/// The stretch `lo < t < hi` of the view ray `origin + dir * t` the section keeps (inside
 /// every plane), and the plane `k` it comes in through (6: none).
 struct Span {
+    ray: SectionRay,
     lo: f32,
     hi: f32,
     k: u32,
 };
 
-fn kept_span(wp: vec3<f32>) -> Span {
-    let dir = view_ray(wp);
-    var s = Span(-1e30, 1e30, 6u);
+fn ray_span(ray: SectionRay, skip: u32) -> Span {
+    var s = Span(ray, -1e30, 1e30, 6u);
     for (var k = 0u; k < 6u; k++) {
+        if ((skip & (1u << k)) != 0u) { continue; }
         let c = u.clip[k];
         if (length(c.xyz) < 0.5) { continue; }
-        // Kept: n·(wp + dir·t) <= d + slack, t·dn <= r.
-        let dn = dot(c.xyz, dir);
-        let r = c.w + clip_slack(wp, c) - dot(c.xyz, wp);
+        let dn = dot(c.xyz, ray.dir);
         if (abs(dn) < 1e-9) {
-            if (r < 0.0) { return Span(1e30, -1e30, 6u); }
-        } else if (dn > 0.0) {
-            s.hi = min(s.hi, r / dn);
-        } else if (r / dn > s.lo) {
-            s.lo = r / dn;
+            if (dot(c.xyz, ray.origin) > c.w + clip_slack(ray.origin, c)) { return Span(ray, 1e30, -1e30, 6u); }
+            continue;
+        }
+        let t = crossing(ray, c, dn);
+        if (dn > 0.0) {
+            s.hi = min(s.hi, t);
+        } else if (t > s.lo) {
+            s.lo = t;
             s.k = k;
         }
     }
     return s;
 }
 
-/// Whether the fragment lies past where its view ray comes into what the section keeps, that
-/// point in front of the eye: the surfaces that say whether the point is inside a body (the cap).
-fn past_entry(s: Span) -> bool {
+/// Zero for the common cut. Otherwise count crossings for just one entry plane per pass.
+/// Which plane is nearest can vary across the screen, so rank it on the view ray itself.
+@group(1) @binding(4) var<uniform> section_rank: u32;
+
+fn kept_span(wp: vec3<f32>, skip: u32) -> Span {
+    return ray_span(view_ray(wp, section_rank != 0u), skip);
+}
+
+fn past_wall_entry(s: Span) -> bool {
     return s.k < 6u && s.lo < 0.0 && s.lo < s.hi && (u.eye.w < 0.5 || s.lo > -1.0);
 }
 
-/// Depth of the cut on the view ray through `wp` (a far wall seen through the cut), never
-/// behind the wall itself (`z`): where the ray comes into what the section keeps.
-fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
-    let s = kept_span(wp);
-    if (!past_entry(s)) { return z; }
-    let c = u.vp * vec4<f32>(wp + view_ray(wp) * s.lo, 1.0);
+fn past_entry(wp: vec3<f32>, s: Span) -> bool {
+    let ray = s.ray;
+    if (!ray.ranked) { return past_wall_entry(s); }
+    if (!(s.k < 6u && s.lo < dot(wp - ray.origin, ray.dir) && s.lo < s.hi && (u.eye.w < 0.5 || s.lo > 0.0))) { return false; }
+    var rank = 1u;
+    for (var k = 0u; k < 6u; k++) {
+        if (k == s.k) { continue; }
+        let c = u.clip[k];
+        let dn = dot(c.xyz, ray.dir);
+        if (dn >= -1e-9) { continue; }
+        // Even a plane skipped by this body can cut another one in front of it. Equal
+        // depths use plane order, so only one entry plane contributes to each count.
+        let t = crossing(ray, c, dn);
+        if (t < s.lo || (t == s.lo && k < s.k)) { rank++; }
+    }
+    return rank == section_rank;
+}
+
+/// Depth where the view ray enters the cut, never behind the wall itself (`z`).
+fn cap_depth(z: f32, s: Span) -> f32 {
+    let ray = s.ray;
+    if (s.k >= 6u || (!ray.ranked && !past_wall_entry(s))) { return z; }
+    let c = u.vp * vec4<f32>(ray.origin + ray.dir * s.lo, 1.0);
     if (c.w <= 0.0) { return z; }
     if (reversed()) { return clamp(c.z / c.w, z, 1.0); }
     return clamp(c.z / c.w, 0.0, z);
@@ -532,10 +587,10 @@ fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
 /// 0), plain in the body's own colour.
-fn cap_color(i: TOut) -> vec4<f32> {
+fn cap_color(i: TOut, plane: u32) -> vec4<f32> {
     if (u.cap.a < 0.5) { return out_color(vec4<f32>(i.c.rgb, 1.0)); }
     var tint = u.cap.rgb;
-    var s = u.plane_hatch[min(kept_span(i.wp).k, 5u)].xy;
+    var s = u.plane_hatch[min(plane, 5u)].xy;
     if ((i.h & 255u) > 0u) {
         let k = (i.h & 255u) - 1u;
         tint = u.hatch[min(k >> 1u, 2u)].rgb;
@@ -551,13 +606,13 @@ fn cap_color(i: TOut) -> vec4<f32> {
 /// leaving whether that point (the cap) is inside a body. The colour is not written.
 @fragment
 fn fs_section_count(i: TOut) -> @location(0) vec4<f32> {
-    if (!past_entry(kept_span(i.wp))) { discard; }
+    if (!past_entry(i.wp, kept_span(i.wp, i.h >> 25u))) { discard; }
     return vec4<f32>(0.0);
 }
 
 @fragment
 fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
-    if (!past_entry(kept_span(i.rp + u.eye.xyz))) { discard; }
+    if (!past_entry(i.rp + u.eye.xyz, kept_span(i.rp + u.eye.xyz, i.h >> 25u))) { discard; }
     return vec4<f32>(0.0);
 }
 
@@ -567,15 +622,17 @@ fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
 /// wall.
 @fragment
 fn fs_section_fill(i: TOut) -> @location(0) vec4<f32> {
-    if (!past_entry(kept_span(i.wp))) { discard; }
-    return cap_color(i);
+    let span = kept_span(i.wp, i.h >> 25u);
+    if (!past_entry(i.wp, span)) { discard; }
+    return cap_color(i, span.k);
 }
 
 @fragment
 fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
-    if (!past_entry(kept_span(t.wp))) { discard; }
-    return cap_color(t);
+    let span = kept_span(t.wp, t.h >> 25u);
+    if (!past_entry(t.wp, span)) { discard; }
+    return cap_color(t, span.k);
 }
 
 fn solid(i: TOut, front: bool) -> vec4<f32> {
@@ -584,7 +641,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.h >> 25u)) { discard; }
     return solid_shaded(i, front, k, ndv, fw);
 }
 
@@ -601,7 +658,10 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
 
 /// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
 fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
-    if (!front && sectioned()) { return cap_color(i); }
+    if (!front && body_sectioned(i.h >> 25u)) {
+        // Open back faces are drawn outside the ranked passes.
+        return cap_color(i, ray_span(view_ray(i.wp, false), i.h >> 25u).k);
+    }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
@@ -651,7 +711,7 @@ fn fs_ao_depth(i: TOut, @builtin(front_facing) front: bool) -> AoDepth {
 // The virtual ground preserves the viewport background; only contact occlusion is blended.
 @fragment
 fn fs_ground_ao(i: TOut) -> @location(0) vec4<f32> {
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.h >> 25u)) { discard; }
     return vec4<f32>(0.0, 0.0, 0.0, 1.0 - occlusion(i));
 }
 
@@ -659,8 +719,8 @@ fn fs_ground_ao(i: TOut) -> @location(0) vec4<f32> {
 /// neither cast nor take occlusion (a cap's depth on a back face behind a kept face would be a
 /// wall in mid-air, darkening the faces beside the cut).
 fn opaque_depth(i: TOut, front: bool) -> AoDepth {
-    if (clipped(i.wp) || length(i.n) < 0.5) { discard; }
-    let takes = select(0.0, 1.0, front || !sectioned());
+    if (clipped(i.wp, i.h >> 25u) || length(i.n) < 0.5) { discard; }
+    let takes = select(0.0, 1.0, front || !body_sectioned(i.h >> 25u));
     return AoDepth(i.pos.z, bitcast<u32>(i.pos.z), vec4<f32>(normalize(i.n) * 0.5 + 0.5, takes));
 }
 
@@ -960,12 +1020,12 @@ fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f
 
 @fragment
 fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.h >> 25u)) { discard; }
     return shade(i);
 }
 
 fn hover_color(i: TOut) -> vec4<f32> {
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.h >> 25u)) { discard; }
     // An opaque body keeps its finish under the hover; a faded or see-through one stays plain.
     return lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99);
 }
@@ -985,7 +1045,7 @@ fn fs_hl_hover_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0)
 /// A whole selected body, lit over the model from its own plan triangles in the selection colour.
 @fragment
 fn fs_hl_selected(i: TOut) -> @location(0) vec4<f32> {
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.h >> 25u)) { discard; }
     // The selection colour stays flat and plain, so it reads the same on every finish.
     return lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
 }
@@ -1299,7 +1359,7 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// light and, by Lagarde's approximation, the specular (Filament). Khronos PBR Neutral, then
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
-    let pbr = (i.h >> 24u) != 0u;
+    let pbr = (i.h & (1u << 24u)) != 0u;
     // Metal reflects by its colour and scatters nothing, so a dark one would lose what little light
     // it has: the darker the colour, the more it is paint.
     let own = srgb_decode(base.rgb);
@@ -1387,7 +1447,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
     if (finish && finishes()) {
         // A face with a finish is shaded with it; a face without one keeps the plain shading
         // where only the faces with a finish are finished (a headless picture).
-        if (!only_finished() || (i.h >> 24u) != 0u) {
+        if (!only_finished() || (i.h & (1u << 24u)) != 0u) {
             return finished(i, n, visibility, base);
         }
     }
@@ -1410,6 +1470,7 @@ struct LOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) c: vec4<f32>,
     @location(1) wp: vec3<f32>,
+    @location(2) @interpolate(flat) skip: u32,
 };
 
 /// A normal from its 12-bit octahedral form (`octahedral6` in view.rs); 0 is unknown (zero).
@@ -1482,7 +1543,9 @@ fn vs_line_lit(@builtin(vertex_index) vi: u32, @location(0) local_a: vec3<f32>, 
     var w = bitcast<u32>(f32(eighths) / 8.0);
     if ((style & 128u) != 0u) { w = 0x80000000u | (eighths << 24u); }
     // Moved with the body whose line it is: the entry it was built with names the motion.
-    return line_vertex(vi % 6u, local_a, local_b, style >> 8u, w, motion_at(c));
+    var o = line_vertex(vi % 6u, local_a, local_b, style >> 8u, w, motion_at(c));
+    o.skip = palette_entry(c).y >> 24u;
+    return o;
 }
 
 /// A line from `local_a` to `local_b` in palette entry `c`, moved by motion `m` (0: none).
@@ -1542,7 +1605,9 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
     }
     var o: LOut;
     o.pos = face_pushed(vec4<f32>(base.xy + off / half * base.w, z, base.w));
-    let col = palette(c);
+    let entry = palette_entry(c);
+    let col = unpack_color(entry.x);
+    o.skip = entry.y >> 24u;
     o.c = vec4<f32>(col.rgb, col.a * (wa / wd));
     o.wp = select(pa, pb, t > 0.5);
     return o;
@@ -1550,7 +1615,7 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
 
 @fragment
 fn fs_line(i: LOut) -> @location(0) vec4<f32> {
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.skip)) { discard; }
     return out_color(i.c);
 }
 
@@ -1559,6 +1624,7 @@ struct IOut {
     @location(0) uv: vec2<f32>,
     @location(1) a: f32,
     @location(2) wp: vec3<f32>,
+    @location(3) @interpolate(flat) skip: u32,
 };
 
 @group(1) @binding(0) var img_t: texture_2d<f32>;
@@ -1569,7 +1635,8 @@ fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a:
     var o: IOut;
     // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
     // placed like its scene, as the face is (`placed_by`).
-    let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
+    let w = placed_by(placement_motion(s & 65535u, vec2<u32>(0u)), p);
+    o.skip = s >> 16u;
     o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
@@ -1580,7 +1647,7 @@ fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a:
 @fragment
 fn fs_img(i: IOut) -> @location(0) vec4<f32> {
     let c = textureSample(img_t, img_s, i.uv);
-    if (clipped(i.wp)) { discard; }
+    if (clipped(i.wp, i.skip)) { discard; }
     return out_color(vec4<f32>(c.rgb, c.a * i.a));
 }
 
@@ -1589,7 +1656,7 @@ fn fs_img(i: IOut) -> @location(0) vec4<f32> {
 /// leaves the rest of the pixel to the faces behind it, so it writes none.
 @fragment
 fn fs_line_depth(i: LOut) -> @location(0) vec4<f32> {
-    if (clipped(i.wp) || i.c.a < 0.999) { discard; }
+    if (clipped(i.wp, i.skip) || i.c.a < 0.999) { discard; }
     return vec4<f32>(0.0);
 }
 
@@ -1609,6 +1676,7 @@ struct InkOut {
     @location(3) @interpolate(flat) a: vec3<f32>,
     @location(4) @interpolate(flat) b: vec3<f32>,
     @location(5) @interpolate(flat) color: vec4<f32>,
+    @location(6) @interpolate(flat) skip: u32,
 };
 
 @vertex
@@ -1652,7 +1720,9 @@ fn vs_ink(@builtin(vertex_index) vi: u32, @location(0) a: vec3<f32>, @location(1
     out.depth = vec4<f32>(ca.z * iw.x, cb.z * iw.y, iw);
     out.a = pa;
     out.b = pb;
-    out.color = palette(c);
+    let entry = palette_entry(c);
+    out.color = unpack_color(entry.x);
+    out.skip = entry.y >> 24u;
     return out;
 }
 
@@ -1673,7 +1743,7 @@ fn ink_pixel(i: InkOut) -> InkPixel {
     let depth = mix(i.depth.x, i.depth.y, t);
     if (!(depth >= 0.0 && depth <= 1.0)) { discard; }
     let world_t = t * i.depth.w / mix(i.depth.z, i.depth.w, t);
-    if (clipped(mix(i.a, i.b, world_t))) { discard; }
+    if (clipped(mix(i.a, i.b, world_t), i.skip)) { discard; }
     let across = i.xy.y / draw_radius;
     var out: InkPixel;
     out.color = out_color(vec4<f32>(i.color.rgb * (1.0 - 0.20 * across * across), alpha));
@@ -1919,7 +1989,7 @@ fn cloud_palette(v: f32) -> vec3<f32> {
 
 @fragment
 fn fs_cloud(o: COut) -> @location(0) vec4<f32> {
-    var out = clipped(o.wp) || dot(o.at, o.at) > 1.0;
+    var out = clipped(o.wp, 0u) || dot(o.at, o.at) > 1.0;
     for (var k = 0u; k < 4u; k++) {
         out = out || (((o.has >> k) & 1u) != 0u && !cloud_keeps(cloud.filters[k], o.f[k]));
     }

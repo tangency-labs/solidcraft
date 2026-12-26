@@ -8068,14 +8068,34 @@ mod tests {
         use cad_values::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
+        let plane = solidcraft_doc::SavedSectionPlane {
+            id: 1,
+            origin: Vec3::new(0.0, 15.0, 0.0),
+            normal: Vec3::Y,
+            hidden: false,
+            slice: None,
+            scope: Default::default(),
+        };
         doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
+        let plain = crate::write_design(&doc).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&plain).unwrap()["saved_sections"].is_array());
+        assert_eq!(crate::read_design(&plain).unwrap().saved_sections, doc.saved_sections);
         doc.saved_sections.push(solidcraft_doc::SavedSection {
             name: "Hidden".into(),
-            planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
+            planes: vec![solidcraft_doc::SavedSectionPlane {
+                hidden: true,
+                scope: solidcraft_doc::saved_sections::SectionScope::Exclude(["Pin".into()].into()),
+                ..plane
+            }],
             hatch: false,
         });
-        let back = crate::read_design(&crate::write_design(&doc).unwrap()).unwrap();
+        // An older reader expects a list. It must leave the entire group alone, so
+        // it cannot drop a scope on rename or attach it to a new plane with the same id.
+        let scoped = crate::write_design(&doc).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&scoped).unwrap();
+        assert!(value["saved_sections"]["sections"].is_array());
+        assert!(serde_json::from_value::<Vec<serde_json::Value>>(value["saved_sections"].clone()).is_err());
+        let back = crate::read_design(&scoped).unwrap();
         assert_eq!(back.saved_sections, doc.saved_sections);
         assert_eq!(crate::read_design(&write_design_container(&doc).unwrap()).unwrap().saved_sections, doc.saved_sections);
         // A design written before sections could be saved opens with none.

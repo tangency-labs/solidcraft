@@ -830,23 +830,25 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
     // Per body, its colours' stable entries (by part), and the stable palette they make.
-    let mut own: Vec<HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex>> = Vec::new();
+    type FaceKey = ([u8; 4], Option<FinishKey>, u32, u8);
+    let mut own: Vec<HashMap<FaceKey, PaletteIndex>> = Vec::new();
     let mut stable: Vec<[u8; 4]> = Vec::new();
-    let mut hatches: Vec<(PaletteIndex, Hatch, u32)> = Vec::new();
+    let mut hatches: Vec<(PaletteIndex, Hatch, u32, u8)> = Vec::new();
     // The finishes the stable entries carry.
     let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
     if by_part {
-        for m in &scene.meshes {
+        for (mi, m) in scene.meshes.iter().enumerate() {
             let slot = slot_of(m.motion_slot);
+            let skip = scene.mesh_clip_skip.get(mi).copied().unwrap_or_default();
             let mut map = HashMap::new();
             for (rgba, finish) in slots(m) {
-                let key = (rgba, finish.map(finish_key), slot);
+                let key = (rgba, finish.map(finish_key), slot, skip);
                 if map.contains_key(&key) {
                     continue;
                 }
                 let i = PaletteIndex(u32::try_from(stable.len()).unwrap_or(0));
                 stable.push(rgba);
-                hatches.push((i, m.hatch, slot));
+                hatches.push((i, m.hatch, slot, skip));
                 if let Some(surface) = finish {
                     finishes.push((i, surface));
                 }
@@ -856,8 +858,9 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         }
     }
     let mut palette = Palette::with_stable(stable);
-    for (i, h, slot) in hatches {
+    for (i, h, slot, skip) in hatches {
         palette.set_hatch(i, h);
+        palette.set_clip_skip(i, skip);
         if slot != crate::view::UNMOVED_SLOT {
             palette.set_motion(i, slot);
         }
@@ -867,9 +870,10 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     }
     let mut sc = GpuScene::with_palette(palette);
     // The entries the colours with a finish take: the same colour and finish share one.
-    let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
+    let mut finished: HashMap<FaceKey, PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
         let slot = slot_of(m.motion_slot);
+        let skip = scene.mesh_clip_skip.get(mi).copied().unwrap_or_default();
         // Each face with a look of its own: its colour and its finish (a face without one takes
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
@@ -877,12 +881,11 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         for (ti, t) in mesh.triangles.iter().enumerate() {
             let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let rgba = palette_colour(m, colour);
-            let key = (rgba, finish.map(finish_key), slot);
+            let key = (rgba, finish.map(finish_key), slot, skip);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
                 Some(i) => *i,
                 None => match finish {
-                    None if slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
-                    None => sc.color(rgba),
+                    None => Arc::make_mut(&mut sc.palette).intern_scoped(rgba, slot, skip),
                     Some(surface) => match finished.get(&key) {
                         Some(i) => *i,
                         None => {
@@ -891,6 +894,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                             match i {
                                 Some(i) => {
                                     palette.set_material(i, Material::of(surface));
+                                    palette.set_clip_skip(i, skip);
                                     if slot != crate::view::UNMOVED_SLOT {
                                         palette.set_motion(i, slot);
                                     }
@@ -900,8 +904,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                                 // The palette is full: the face is drawn with the entry its
                                 // colour already has, as `intern` does, and no other entry's
                                 // finish is written.
-                                None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
-                                None => sc.color(rgba),
+                                None => palette.intern_scoped(rgba, slot, skip),
                             }
                         }
                     },
@@ -938,10 +941,11 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             sc.under_line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32);
         }
     }
-    for l in &scene.lines {
+    for (li, l) in scene.lines.iter().enumerate() {
         let slot = slot_of(l.motion_slot);
         let rgba = [l.color.0, l.color.1, l.color.2, alpha(l.alpha)];
-        let col = if slot != crate::view::UNMOVED_SLOT { Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot) } else { sc.color(rgba) };
+        let skip = scene.line_clip_skip.get(li).copied().unwrap_or_default();
+        let col = Arc::make_mut(&mut sc.palette).intern_scoped(rgba, slot, skip);
         for w in l.points.windows(2) {
             sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
         }
@@ -1092,6 +1096,93 @@ mod tests {
     fn color(scene: &GpuScene, bytes: &[u8]) -> Option<[u8; 4]> {
         let index = bytes.get(TRI_COLOR_AT..TRI_COLOR_AT + 4)?.try_into().ok().map(u32::from_le_bytes)?;
         scene.palette.get(crate::view::PaletteIndex(index))
+    }
+
+    /// Viewed obliquely, the far block is visible just beyond the nearer block's cut edge.
+    /// Keeping a nearer wall's depth instead of the pushed cap broke that edge into dashes.
+    #[test]
+    fn ordinary_section_keeps_the_cut_outline_continuous() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error @ GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("{error}"),
+        };
+        let block = |left, right| {
+            let mut mesh = Mesh::default();
+            for x in [left, right] {
+                for (y, z) in [(-8., 0.), (8., 0.), (8., 40.), (-8., 40.)] {
+                    mesh.positions.push(Vec3::new(x, y, z));
+                }
+            }
+            for [a, b, c, d] in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 4, 7, 3], [1, 2, 6, 5], [0, 1, 5, 4], [3, 7, 6, 2]] {
+                mesh.triangles.extend([[a, b, c], [a, c, d]]);
+            }
+            SceneMesh::solid(Arc::new(mesh), Rgb(110, 150, 200))
+        };
+        let near = block(-8., 8.);
+        // The engine nudges the outline to the kept side so it survives clipping.
+        let nudge = 1e-4 * (1.0 + Vec3::new(16., 16., 40.).len());
+        let edge = |z| Vec3::new(-8., -nudge, z);
+        let scene = Scene {
+            meshes: vec![near, block(-20., -10.)],
+            lines: vec![solidcraft_viewport::SceneLine {
+                points: vec![edge(0.), edge(40.)],
+                color: Rgb(255, 0, 0),
+                width: 1.6,
+                alpha: 1.0,
+                on_top: false,
+                motion_slot: 0,
+            }],
+            clip: vec![(Vec3::Y, 0.)],
+            radius: 46.,
+            supersample: Some(1),
+            ..Default::default()
+        };
+        let cam = Camera { target: Vec3::new(0., 0., 18.), yaw: -1.8, pitch: 0.5, distance: 110., ..Default::default() };
+        let pixels = capturer.rgba(&scene, &cam, 1200, 900).unwrap();
+        // Ignore the endpoints. Look for red ink in each row, allowing for antialiasing.
+        let at = |z| cam.to_screen(edge(z), 1200., 900., scene.radius).unwrap();
+        let (x, top, _) = at(39.);
+        let (_, bottom, _) = at(1.);
+        let rows = top.ceil() as usize..bottom.floor() as usize;
+        let x = x.floor() as usize;
+        let drawn = rows
+            .clone()
+            .filter(|&y| {
+                (x - 1..=x + 1).any(|col| {
+                    let i = (y * 1200 + col) * 4;
+                    pixels[i].saturating_sub(pixels[i + 2]) > 120
+                })
+            })
+            .count();
+        assert!(drawn * 100 > rows.len() * 95, "cut outline visible in {drawn} of {} rows", rows.len());
+    }
+
+    #[test]
+    fn scoped_sections_separate_identical_mesh_and_edge_colours() {
+        let color = Rgb(100, 110, 120);
+        let scene = Scene {
+            meshes: vec![SceneMesh::solid(sheet(), color), SceneMesh::solid(sheet(), color)],
+            lines: vec![solidcraft_viewport::SceneLine {
+                points: vec![Vec3::ZERO, Vec3::X],
+                color,
+                width: 1.0,
+                alpha: 1.0,
+                on_top: false,
+                motion_slot: 0,
+            }],
+            clip: vec![(Vec3::X, 0.0), (Vec3::Y, 0.0)],
+            mesh_clip_skip: vec![2, 1],
+            line_clip_skip: vec![3],
+            ..Default::default()
+        };
+        let gpu = scene_geometry(&scene);
+        let skip = |bytes: &[u8]| {
+            let index = u32::from_le_bytes(bytes[TRI_COLOR_AT..TRI_COLOR_AT + 4].try_into().unwrap());
+            gpu.palette.clip_skip(PaletteIndex(index))
+        };
+        assert_eq!(gpu.tris.as_chunks::<{ 3 * TRI_SIZE }>().0.iter().map(|tri| skip(tri)).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(skip(&gpu.lines), 3);
     }
 
     /// A body the design draws see-through goes into the scene's glass, at its own alpha, and

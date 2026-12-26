@@ -204,6 +204,21 @@
   }
  },
  {
+  "click": {
+   "handle": "dialog:Cut"
+  }
+ },
+ {
+  "click": {
+   "handle": "dialog:Cut:All except selected"
+  }
+ },
+ {
+  "click": {
+   "handle": "row:Component1:1"
+  }
+ },
+ {
   "key": "Enter"
  },
  {
@@ -241,7 +256,21 @@
  },
  {
   "expect": {
-   "section": true
+   "section": true,
+   "query": {
+    "command": "inspect.section.list",
+    "path": [
+     "sections",
+     0,
+     "planes",
+     0,
+     "scope",
+     "exclude"
+    ],
+    "value": [
+     "Body1"
+    ]
+   }
   }
  },
  {
