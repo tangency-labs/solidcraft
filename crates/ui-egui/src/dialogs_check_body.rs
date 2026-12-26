@@ -33,8 +33,8 @@ use crate::viewport::Proj;
 const COMMAND: &str = "inspect.check_body";
 /// The most rows listed; the line above the list says how many there are.
 const MAX_ROWS: usize = 200;
-/// A finding smaller than this share of its body is framed with that much of the body around it.
-const CONTEXT: f64 = 0.02;
+/// The least that is framed around a finding, as a share of its body.
+const CONTEXT: f64 = 0.01;
 
 /// The groups of the list, in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,17 +596,19 @@ fn actions(app: &mut SolveApp, host: &mut impl ToolBody, report: &Report) {
     }
 }
 
-/// A length for the list: with as many places as it takes to tell a very small one from nothing.
-fn small_length(app: &SolveApp, mm: f64) -> String {
+/// A length for the list, without its unit: with as many places as it takes to tell a very small
+/// one from nothing.
+fn small_number(app: &SolveApp, mm: f64) -> String {
     let units = &app.session.doc.units;
     let value = (mm * display_units::unit_scale(units).0).abs();
     let mut places = app.preferences.length_decimals;
-    let mut least = 10f64.det_powi(1 - i32::from(places));
+    // A hair less than 0.01 is 0.01 with rounding.
+    let mut least = 10f64.det_powi(1 - i32::from(places)) * (1.0 - 1e-6);
     while places < 6 && value > 0.0 && value < least {
         places += 1;
         least /= 10.0;
     }
-    display_units::format_length(mm, units, places)
+    display_units::length_number(mm, units, places)
 }
 
 fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
@@ -624,7 +626,9 @@ fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
         Some(place) => place,
         None => row.body.clone(),
     };
-    let length = |mm: Option<f64>| small_length(app, mm.unwrap_or_default());
+    let unit = display_units::unit_scale(&app.session.doc.units).1;
+    let number = |mm: Option<f64>| small_number(app, mm.unwrap_or_default());
+    let length = |mm: Option<f64>| format!("{} {unit}", number(mm));
     // The column is narrow: the whole sentence is the row's tooltip.
     let (value, help) = match found.kind {
         FindingKind::Invalid => (tr!("check_body.brief_invalid").to_owned(), format!("{}\n{}", tr!("check_body.found_invalid"), found.why)),
@@ -637,7 +641,8 @@ fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
         }
         FindingKind::NarrowFace => {
             let (width, long) = (length(found.width_mm), length(found.length_mm));
-            (format!("{width} × {long}"), tr!("check_body.found_narrow", width = &width, length = &long))
+            let brief = format!("{} × {long}", number(found.width_mm));
+            (brief, tr!("check_body.found_narrow", width = &width, length = &long))
         }
         FindingKind::LooseEdge => {
             let gap = length(found.gap_mm);
@@ -705,7 +710,10 @@ fn frame(app: &mut SolveApp, row: &Row) {
     if bounds.is_empty() {
         bounds = whole;
     } else {
-        let (middle, room) = (bounds.center(), whole.size() * (CONTEXT / 2.0));
+        // As much again on each side, so that it is seen where on the body it is.
+        let largest = |b: &Aabb3| b.size().x.max(b.size().y).max(b.size().z);
+        let room = largest(&bounds).min(largest(&whole) / 2.0).max(largest(&whole) * CONTEXT);
+        let (middle, room) = (bounds.center(), Vec3::new(room, room, room));
         bounds.add(middle - room);
         bounds.add(middle + room);
     }

@@ -87,6 +87,11 @@ fn a_click_on_a_row_shows_what_it_names() {
 
     let tiny = &report(&h).groups[Group::Tiny as usize];
     assert_eq!(tiny.len(), 8);
+    // 0.01 mm less a rounding error is still 0.010.
+    let mut brief: Vec<String> = tiny.iter().map(|r| shown_row(&h.app, r, false).value).collect();
+    brief.sort();
+    brief.dedup();
+    assert_eq!(brief, ["0.010 mm long", "0.010 × 5.00 mm"]);
     let narrow = tiny.iter().position(|r| r.found.as_ref().is_some_and(|f| f.kind == FindingKind::NarrowFace)).unwrap();
     let short = tiny.iter().position(|r| r.found.as_ref().is_some_and(|f| f.kind == FindingKind::ShortEdge)).unwrap();
     for row in [narrow, short] {
