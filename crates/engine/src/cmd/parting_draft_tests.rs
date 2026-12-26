@@ -1234,20 +1234,61 @@ fn a_full_round_the_draft_can_t_carry_is_listed_as_one_that_can_t_follow() {
     for method in ["shrink", "enlarge"] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new", "body_name": "Rib"}));
-        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Round"}));
-        run(&mut s, "solid.cylinder", json!({"base": [-9, 22, 28.838_700_477_890_015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Round"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [-9, 22, 28.838_700_477_890_015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"}),
+        );
         let before = measure(&mut s).0;
         let e = s
-            .execute(
-                "solid.parting_draft",
-                &json!({"plane": "XY", "angle": "5 deg", "method": method, "exclude": [[0, 22, 31.648_700_477_890_014]]}),
-            )
+            .execute("solid.parting_draft", &json!({"plane": "XY", "angle": "5 deg", "method": method, "exclude": [[0, 22, 31.648_700_477_890_014]]}))
             .expect_err("refused");
         let group = group_of(&e, RefusedWhy::TooLittle);
         assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("Round")), "{method}: {group:?}");
         let words = e.to_string();
         assert!(words.contains("can't follow the drafted walls yet") && !words.contains("SMLib"), "{method}: {words}");
         assert!((measure(&mut s).0 - before).abs() < 1e-9 * before, "{method}");
+    }
+}
+
+/// Two crossing ribs, each 8 thick, 44 long and 30 high with a full round r 4 across its top,
+/// crossing at the middle, parted on their bottom face, Shrink, at 1°. Each round is let through
+/// to follow the drafted walls; the kernel's draft with them fails, and its draft with them kept
+/// built the body, which Parting Draft listed with all 8 round faces as followed: 19,709.256 mm³,
+/// the rounds still r 4, their edges with the walls sharp (12-25). Now the kernel says no round
+/// followed, and they are listed as rounds that can't follow the drafted walls yet, nothing
+/// changed. A draft that does carry them (C34's build: 19,628.759, every round–wall edge
+/// tangent) is let through.
+#[test]
+fn a_full_round_the_kernel_kept_is_never_listed_as_followed() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new", "body_name": "Ribs"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Along"}));
+    run(&mut s, "solid.box", json!({"corner": [-22, 18, 0], "length": 44, "width": 8, "height": 30, "operation": "join"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-22, 22, 30], "radius": 4, "height": 44, "axis": [1, 0, 0], "operation": "join", "name": "Across"}),
+    );
+    let before = measure(&mut s).0;
+    match s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "1 deg", "method": "shrink"})) {
+        Ok(_) => {
+            let got = measure(&mut s).0;
+            assert!((got - 19_628.759).abs() < 1e-2, "built, so the rounds followed: {got} (19,709.256 has them kept)");
+        }
+        Err(e) => {
+            let group = group_of(&e, RefusedWhy::TooLittle);
+            let rounds = |f: &str| group.faces.iter().any(|g| g.feature.as_deref() == Some(f));
+            assert!(rounds("Along") && rounds("Across"), "{group:?}");
+            assert!(e.to_string().contains("can't follow the drafted walls yet"), "{e}");
+            assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+        }
     }
 }
 

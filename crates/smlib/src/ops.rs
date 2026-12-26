@@ -1052,23 +1052,34 @@ impl Brep {
     /// [`Brep::draft_faces`], with the full rounds between the drafted walls following them where
     /// `rounds`, or kept as they are, as a draft did before they followed: a Draft saved before
     /// then keeps its result.
-    pub fn draft_faces_rounds(
+    pub fn draft_faces_rounds(&self, faces: &[usize], drafting: ([f64; 3], [f64; 3], [f64; 3], f64), rounds: bool) -> Result<Brep> {
+        self.draft_faces_rounds_reporting(faces, drafting, rounds).map(|(r, _)| r)
+    }
+
+    /// [`Brep::draft_faces_rounds`], with the faces of the full rounds that followed the walls, by
+    /// their indices in this body's face order: none where no round followed or the rounds were
+    /// kept, so an application that expected a round to follow reads here whether it did.
+    pub fn draft_faces_rounds_reporting(
         &self,
         faces: &[usize],
         (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
         rounds: bool,
-    ) -> Result<Brep> {
+    ) -> Result<(Brep, Vec<usize>)> {
         if faces.is_empty() {
             return Err(Error::Argument);
         }
-        let r = core::offset::draft_faces(self.core(), faces, (neutral_origin, neutral_normal, pull, angle), rounds).map(Brep::made_core);
+        let made = core::offset::draft_faces_reporting(self.core(), faces, (neutral_origin, neutral_normal, pull, angle), rounds);
+        let (r, followed) = match made {
+            Ok((b, followed)) => (Ok(Brep::made_core(b)), followed),
+            Err(e) => (Err(e), Vec::new()),
+        };
         trace::made(
             "draft",
             &[self],
             &r,
             || json!({"faces": traced_face_indices(faces), "neutral_origin": neutral_origin, "neutral_normal": neutral_normal, "pull": pull, "angle": angle}),
         );
-        r
+        r.map(|r| (r, followed))
     }
 
     /// [`Brep::blend`] and its kin on solidcore (`core::blend::blend`).

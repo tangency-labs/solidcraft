@@ -885,6 +885,19 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 /// The full rounds between the drafted walls follow them unless `faces` says otherwise
 /// ([`Drafting`], [`draft_rounds`]).
 pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Drafting<'a>>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    draft_reporting(b, faces, neutral, pull, angle).map(|(r, _)| r)
+}
+
+/// [`draft`], with the faces of `b` (by record index) of the full rounds that followed the walls:
+/// none where no round followed, the rounds were kept, or the draft built with them kept after
+/// the draft with them following failed (`solidcore_ops::offset::draft_rounds_reporting`).
+pub(crate) fn draft_reporting<'a>(
+    b: &Body,
+    faces: impl Into<Drafting<'a>>,
+    neutral: &solidcore_record::Plane,
+    pull: Vec3,
+    angle: f64,
+) -> Result<(Body, Vec<usize>)> {
     let Drafting { faces, rounds } = faces.into();
     // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
     if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
@@ -996,6 +1009,24 @@ fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Resu
     Ok(PickedFaces { input, smlib })
 }
 
+/// The record face of `b` each SMLib face `faces` of `sb` lies on, where SMLib numbers its
+/// faces apart from `b`'s record ([`numbered_apart`] the other way): the record face its own
+/// inside point lies on; one it can't place is left out.
+fn record_faces_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    let probe = sb.try_clone().map_err(|e| failed(op, "copy for face points", e))?;
+    let inside = probe.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
+    let reach = exact_pick_reach(b);
+    let mut out = Vec::new();
+    for p in faces.iter().filter_map(|&f| inside.get(f)) {
+        if let Some(g) = b.face_within(Vec3::new(p[0], p[1], p[2]), reach)? {
+            if !out.contains(&g) {
+                out.push(g);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The SMLib face of each face `faces` of `b`, where SMLib numbers its faces apart from `b`'s
 /// record (an import that re-shared topology): the SMLib face whose own inside point lies on it
 /// ([`one_each`]).
@@ -1040,18 +1071,24 @@ fn draft_picked(
     neutral: &solidcore_record::Plane,
     (pull, normal, angle): (Vec3, Vec3, f64),
     rounds: bool,
-) -> Result<Body> {
+) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = DRAFT;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let o = neutral.origin;
-    let r = tagged
-        .draft_faces_rounds(&picked.smlib, ([o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle), rounds)
+    let (r, followed) = tagged
+        .draft_faces_rounds_reporting(&picked.smlib, ([o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle), rounds)
         .map_err(|e| {
             let face = refused_face(&e).and_then(|f| record_face(order.as_ref(), f, b.face_count()));
             on_face(refused(NAME, None, e), face)
         })?;
+    // (the rounds that followed, by SMLib's numbering of the copy, as the body's record faces)
+    let followed = match order.as_ref() {
+        Some(o) => followed.into_iter().filter_map(|f| record_face(Some(o), f, b.face_count())).collect(),
+        None if followed.is_empty() => Vec::new(),
+        None => record_faces_apart(NAME, b, sb, &followed)?,
+    };
     let (r, h) = finish_run(NAME, b, sb, order, r)?;
-    Ok(moved_faces(r, h, b, &picked.input))
+    Ok((moved_faces(r, h, b, &picked.input), followed))
 }
 
 /// The face SMLib's refusal names, by its index among the faces of the copy it was given.

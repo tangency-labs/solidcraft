@@ -177,6 +177,14 @@ pub fn draft_full_rounds(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: V
     refused("draft full rounds")
 }
 
+/// [`draft_faces`], with the faces of the full rounds that followed the drafted walls.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_faces_reporting(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<(Body, Vec<usize>)> {
+    refused("draft faces")
+}
+
 /// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
 /// `taper` (radians), sharp corners closed as `corner` says.
 ///

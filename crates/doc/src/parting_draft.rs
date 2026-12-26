@@ -1633,7 +1633,7 @@ pub(crate) fn evaluate(
         if walls.is_empty() {
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
-        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
+        let (drafted, followed) = kernel::draft_faces_reporting(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
             // Enlarge's walls running into each other: the face whose moved outline crossed,
             // where the kernel names one (of `cut`: the body's own face for a whole body, traced
             // back to it for a cut piece below).
@@ -1675,6 +1675,22 @@ pub(crate) fn evaluate(
                 (_, refused) => refused,
             }
         })?;
+        // Full rounds this side let through as following the walls ([`Done::Follows`]) that the
+        // kernel's draft kept as they were: its draft with them following failed, and the one
+        // with them kept built the body (or it found no round to carry). Listed as rounds that
+        // can't follow the drafted walls, as where its draft with them fails, never as followed.
+        let not_carried: Vec<(usize, Why)> = done
+            .iter()
+            .enumerate()
+            .filter(|&(k, d)| *d == Done::Follows && !followed.contains(&k))
+            .filter_map(|(k, _)| if whole { Some(k) } else { from_face(cut.body.history(), k, 0) })
+            .map(|k| (k, Why::TooLittle))
+            .collect::<BTreeMap<usize, Why>>()
+            .into_iter()
+            .collect();
+        if !not_carried.is_empty() {
+            return Err(refusal_error(doc, &mb, &not_carried, a, &mb_facts));
+        }
         Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
     };
     let input = mb.traced();

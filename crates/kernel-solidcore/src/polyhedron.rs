@@ -315,6 +315,19 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
     crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
 }
 
+/// [`draft_faces`], with the faces of `b` (by number in its face order) of the full rounds that
+/// followed the drafted walls: none where no round followed, or where the draft with them
+/// following failed and the one with them kept built the body. A caller that expected a round
+/// to follow reads here whether it did (Parting Draft).
+///
+/// # Errors
+/// Those of [`draft_faces`].
+pub fn draft_faces_reporting(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<(Body, Vec<usize>)> {
+    let _span = solidcraft_profile::span("kernel", "draft");
+    b.require_brep("draft")?;
+    crate::offset_backend::draft_reporting(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
+}
+
 /// What [`draft_faces`] of `faces` would do with the full rounds beside them, read without
 /// drafting: the faces of `b` (by number in its face order) of the rounds that follow the
 /// drafted walls, then those of the rounds a hole through their tip keeps as they are
