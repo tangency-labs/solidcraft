@@ -3729,6 +3729,14 @@ fn validate_body_rename(s: &Session, cmd: &str, old: &str, name: &str, live_has:
 /// renames (`A -> X`, `B -> A`) double-remapping a reference that typed/anchor remapping
 /// already rewrote.
 fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BTreeMap<String, String>, has_chain: bool) -> Result<()> {
+    // A consumed tool is absent from the live bodies, but Combine still needs its name on replay.
+    // Compare both sides after the simultaneous rename, including when a tool itself moves aside.
+    if let FeatureKind::Combine { target, tools, .. } = &f.kind {
+        let renamed = renames.get(&target.0).unwrap_or(&target.0);
+        if tools.iter().any(|tool| tool != target && renames.get(&tool.0).unwrap_or(&tool.0) == renamed) {
+            return Err(bad(cmd, format!("`{renamed}` would be both target and tool of Combine feature `{}`; choose a different body name", f.name)));
+        }
+    }
     // The bodies a join/cut/intersect may change (a primitive's `targets`) are kept beside
     // the feature's kind, not in it (#1108).
     for b in &mut f.participants {
@@ -6128,6 +6136,25 @@ mod tests {
             solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rename_body_cannot_turn_a_combine_tool_into_its_target() {
+        let mut s = Session::default();
+        for x in [0, 5] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join", "name": "JoinBoxes"}));
+        assert_eq!(names(&s), ["Body1"]);
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        for params in [json!({"body": "Body1", "name": "Body2"}), json!({"bodies": ["Body1"], "name": "Body2"})] {
+            let error = s.execute("body.rename", &params).unwrap_err().to_string();
+            assert!(error.contains("JoinBoxes") && error.contains("Body2"), "{error}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+            assert_eq!(names(&s), ["Body1"]);
+        }
+        run(&mut s, "body.rename", json!({"body": "Body1", "name": "Joined"}));
+        assert_eq!(names(&s), ["Joined"]);
     }
 
     /// A body takes the name of a body a Remove feature removed (#28147): the removed body moves
