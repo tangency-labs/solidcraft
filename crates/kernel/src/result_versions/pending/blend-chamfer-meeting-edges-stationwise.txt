@@ -1,0 +1,1 @@
+blend: a chamfer picked with an edge it meets at a corner, or with one further off than their bands reach, holds its setbacks at every station (#41144)
