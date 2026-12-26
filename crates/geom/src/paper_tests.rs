@@ -948,6 +948,63 @@ mod comparing {
         assert_eq!(found.uncompared, [Uncompared { new: None, ..left_out(Some("Hole1 fails"), None) }]);
     }
 
+    /// What neither sheet shows wasn't compared, though both miss it for one reason: it may still have
+    /// been edited. So with the centre marks a view leaves out on both; those it draws are compared.
+    #[test]
+    fn what_neither_sheet_could_draw_is_said() {
+        let (old, _) = example();
+        let lost = |object: u64, kind: ObjectKind| Known { missing: Some("its edge is gone".into()), ..of_view(object, kind) };
+        let drawn: Vec<Group> = old.iter().filter(|group| group.object != 10).cloned().collect();
+        let both = |known: Vec<Known>, new: &[Group]| differences_with((&drawn, known.clone()), (new, known), None);
+        let left_out = |kind: ObjectKind, object: u64| Uncompared {
+            kind,
+            old: Some(object),
+            new: Some(object),
+            view: Some(VIEW),
+            why: Why::Missing { older: Some("its edge is gone".into()), newer: Some("its edge is gone".into()) },
+        };
+        let found = both(vec![lost(10, ObjectKind::Dimension), of_view(11, ObjectKind::Dimension)], &drawn);
+        assert_eq!((told(&found), &found.uncompared[..]), (vec![], &[left_out(ObjectKind::Dimension, 10)][..]));
+        let marks = vec![lost(VIEW, ObjectKind::CentreMark), of_view(11, ObjectKind::Dimension)];
+        let found = both(marks.clone(), &drawn);
+        assert_eq!((told(&found), &found.uncompared[..]), (vec![], &[left_out(ObjectKind::CentreMark, VIEW)][..]));
+        let unmarked: Vec<Group> = drawn.iter().filter(|group| group.kind != ObjectKind::CentreMark).cloned().collect();
+        let found = both(marks, &unmarked);
+        assert_eq!((told(&found), &found.uncompared[..]), (vec!["Changed view marks -1 +0".into()], &[left_out(ObjectKind::CentreMark, VIEW)][..]));
+    }
+
+    /// An annotation one of two unrelated drawings couldn't draw may be the one the other has: it is
+    /// not compared, and that one neither came nor went. One that reads the same is taken first, and
+    /// one more than those missing did come.
+    #[test]
+    fn an_annotation_a_sheet_could_not_draw_may_be_the_one_the_other_has() {
+        let at = p(100.0, 100.0);
+        let sheet = |view: u64, of: Vec<Group>| [plate(view, at, 60.0, 3.0), of].concat();
+        let other = VIEW + 100;
+        let missing = |object: u64, kind, words: Option<&str>| Known {
+            words: words.map(Into::into),
+            missing: Some("its edge is gone".into()),
+            ..of_view(object, kind)
+        };
+        let shown = |object: u64, kind, words: Option<&str>| Known { words: words.map(Into::into), ..Known::new(object, kind, Some(other)) };
+        let dimension_there = sheet(other, vec![dimension(110, "60", p(130.0, 150.0))]);
+        let (bare, lost) = (sheet(VIEW, vec![]), missing(10, ObjectKind::Dimension, None));
+        let known_there = vec![shown(110, ObjectKind::Dimension, None)];
+        let found = differences_with((&bare, vec![lost.clone()]), (&dimension_there, known_there.clone()), None);
+        assert_eq!((told(&found), found.uncompared.len()), (vec![], 1), "{found:?}");
+        assert_eq!((found.uncompared[0].old, found.uncompared[0].new), (Some(10), Some(110)));
+        let found = differences_with((&dimension_there, known_there), (&bare, vec![lost]), None);
+        assert_eq!((told(&found), found.uncompared.len()), (vec![], 1), "{found:?}");
+        assert_eq!((found.uncompared[0].old, found.uncompared[0].new), (Some(110), Some(10)));
+        // Frames, whose words are known: the one in the view's middle says something else.
+        let frame = |object: u64, middle: Vec2| group(object, ObjectKind::FeatureFrame, vec![line(middle, middle + p(9.0, 0.0))]);
+        let frames = sheet(other, vec![frame(111, p(130.0, 120.0)), frame(112, p(180.0, 160.0))]);
+        let known = vec![shown(111, ObjectKind::FeatureFrame, Some("⌖ 0.2 A")), shown(112, ObjectKind::FeatureFrame, Some("⌖ 0.1 A"))];
+        let found = differences_with((&bare, vec![missing(12, ObjectKind::FeatureFrame, Some("⌖ 0.1 A"))]), (&frames, known), None);
+        assert_eq!(told(&found), ["Added feature_frame - > ⌖ 0.2 A"]);
+        assert_eq!((found.uncompared[0].old, found.uncompared[0].new), (Some(12), Some(112)));
+    }
+
     /// The example drawn again by hand in another file, so no id is the same.
     #[test]
     fn sheets_without_a_shared_history_pair_by_text_look_and_place() {
@@ -1008,6 +1065,34 @@ mod comparing {
         assert_eq!(told(&differences(&old, &new)), ["Changed title_block [A > B] [- > Steel]"]);
         assert_eq!(told(&differences(&new, &old)), ["Changed title_block [B > A] [Steel > -]"]);
         assert_eq!(told(&differences(&old, &old)), [""; 0]);
+    }
+
+    /// A text of a table that reads the same in another font, size or lean is one that differs, though
+    /// only a word of its line is. Two texts that changed places differ too, but not those that make
+    /// room for a new row.
+    #[test]
+    fn a_table_tells_a_text_that_is_lettered_otherwise_or_stands_elsewhere() {
+        let table = |items: Vec<Item>| [group(30, ObjectKind::TitleBlock, [vec![line(p(200.0, 20.0), p(280.0, 20.0))], items].concat())];
+        let lettered = |said: &str, middle: Vec2, how: fn(&mut TextRun)| {
+            let mut item = text(said, middle);
+            if let Item::Text(run) = &mut item {
+                how(run);
+            }
+            item
+        };
+        let plain: fn(&mut TextRun) = |_| {};
+        let title = |how| table(vec![lettered("Bracket", p(220.0, 30.0), how), text("A", p(260.0, 30.0))]);
+        let ways: [fn(&mut TextRun); 3] = [|run| run.font = [1; 32], |run| run.scale = 0.0035, |run| run.slant = 0.2];
+        for how in ways {
+            assert_eq!(told(&differences(&title(plain), &title(how))), ["Changed title_block [Bracket > Bracket]"]);
+            assert_eq!(told(&differences(&title(how), &title(how))), [""; 0]);
+            // "Steel S235" in two runs, the second of them lettered otherwise.
+            let two = |how| table(vec![text("Steel", p(225.0, 24.0)), lettered("S235", p(235.0, 24.0), how)]);
+            assert_eq!(told(&differences(&two(plain), &two(how))), ["Changed title_block [Steel S235 > Steel S235]"]);
+        }
+        let rows = |said: &[&str]| table(said.iter().zip(0..).map(|(said, k)| text(said, p(220.0, 60.0 - 6.0 * f64::from(k)))).collect());
+        assert_eq!(told(&differences(&rows(&["Bolt", "Nut"]), &rows(&["Nut", "Bolt"]))), ["Changed title_block [Bolt > Nut] [Nut > Bolt]"]);
+        assert_eq!(told(&differences(&rows(&["Bolt", "Nut"]), &rows(&["Pin", "Bolt", "Nut"]))), ["Changed title_block [- > Pin]"]);
     }
 
     #[test]

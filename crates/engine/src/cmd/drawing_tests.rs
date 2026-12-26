@@ -6116,6 +6116,32 @@ mod compare {
         assert!(why.starts_with("View 1 couldn't be drawn in the open drawing."), "{reply:#}");
     }
 
+    /// A view neither file can draw isn't compared either, so the sheets aren't said to be identical:
+    /// one that can't be drawn yet, and one whose exploded view is gone, which shows its placeholder.
+    #[test]
+    fn what_neither_file_can_draw_is_not_compared() {
+        use solidcraft_doc::drawing_view::Exploded;
+        let folder = Folder::new("compare-undrawn-twice");
+        let exploded_view_gone = |s: &mut Session, view: u64| {
+            let mut d = (*open_one(s)).clone();
+            let record = d.views.iter_mut().find(|record| record.id == view).unwrap();
+            std::sync::Arc::make_mut(record).settings.exploded = Some(Exploded::View(1));
+            s.doc_mut().put_drawing(std::sync::Arc::new(d));
+        };
+        let cases: [(fn(&mut Session, u64), &str); 2] =
+            [(not_drawable_yet, NOT_DRAWABLE_YET), (exploded_view_gone, "the exploded view it draws is no longer in the design")];
+        for (at, (undraw, reason)) in cases.into_iter().enumerate() {
+            let (mut s, view, _) = plate(&folder.path(&format!("{at}.sc")));
+            undraw(&mut s, ids::decode(view.as_str().unwrap()).unwrap());
+            run(&mut s, "file.save", json!({}));
+            let reply = compared(&mut s, json!({}));
+            assert_eq!((&reply["identical"], &reply["changes"]), (&json!(false), &json!([])), "{reply:#}");
+            let left = reply["not_compared"].as_array().unwrap();
+            assert_eq!((left.len(), &left[0]["kind"], &left[0]["view"]), (1, &json!("view"), &view), "{reply:#}");
+            assert!(left[0]["why"].as_str().unwrap().contains(reason), "{reply:#}");
+        }
+    }
+
     /// Sheets of two sizes say so and are laid on each other's lower left corner, so a note at one
     /// place on both hasn't moved.
     #[test]

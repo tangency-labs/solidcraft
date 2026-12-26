@@ -8,8 +8,8 @@
 //! 3. A view that moved as a whole is one move. Its lines are compared after the move is taken out
 //!    ([`best_aligned`]), and what is drawn for it and moved with it hasn't moved. How a line is cut
 //!    up is no change, and neither is the gap a centre line leaves for a text.
-//! 4. What one of the sheets couldn't draw is never a change: it is left out with its reason
-//!    ([`Uncompared`]), and so is all that is drawn for it.
+//! 4. What one of the sheets couldn't draw, or neither, is never a change: it is left out with its
+//!    reason ([`Uncompared`]), and so is all that is drawn for it.
 //!
 //! Lengths are millimetres on paper, as in the scene. The measuring is [`cad_geom::line_changes`]'.
 
@@ -19,6 +19,7 @@ use cad_geom::line_changes::{Baseline, DrawnLine, LineChanges, best_aligned, lin
 pub use cad_geom::line_changes::{TooDetailed, Work};
 use cad_values::{Loop2, Seg2, Vec2};
 
+use super::text::TextRun;
 use super::{Clip, Group, Item, ObjectKind, Picture};
 use crate::Aabb2;
 use crate::prelude::*;
@@ -53,9 +54,9 @@ pub struct Known {
     pub view: Option<u64>,
     /// What it says, when its marks don't spell it: a feature control frame's symbols are lines.
     pub words: Option<String>,
-    /// Why it isn't on the sheet as it should be: then it is never compared. Given for a view's own
-    /// centre marks, by the view's id, only those aren't. What both sheets miss for one reason is the
-    /// same on both, unless it is a view.
+    /// Why it isn't on the sheet as it should be: then it is never compared, not even with one the
+    /// other sheet misses for the same reason. Given for a view's own centre marks, by the view's id,
+    /// only the marks that are drawn are, when both sheets miss some for one reason.
     pub missing: Option<String>,
     /// Where it would stand.
     pub place: Option<Aabb2>,
@@ -117,7 +118,8 @@ pub struct Lines {
     pub restyled: usize,
 }
 
-/// One text of an object that holds several: what it was, what it is, and where.
+/// One text of an object that holds several: what it was, what it is, and where. Both are the same
+/// for one that is lettered otherwise, or stands a little off.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextChange {
     pub was: Option<String>,
@@ -184,9 +186,6 @@ pub fn compare(
         let left_out = |why| Uncompared { kind, old: a.map(|o| o.object), new: b.map(|o| o.object), view: b.or(a).and_then(|o| o.view), why };
         let (older, newer) = (missing(a), missing(b));
         if older.is_some() || newer.is_some() {
-            if older == newer && kind != ObjectKind::View {
-                continue;
-            }
             if kind == ObjectKind::View {
                 blank.0.extend(a.map(|o| o.object));
                 blank.1.extend(b.map(|o| o.object));
@@ -206,7 +205,7 @@ pub fn compare(
                 if a.pictures.len() == b.pictures.len() && met.pictures(by).is_none() {
                     out.uncompared.push(left_out(Why::Picture));
                 }
-                if a.marks_missing != b.marks_missing {
+                if a.marks_missing.is_some() || b.marks_missing.is_some() {
                     let why = Why::Missing { older: a.marks_missing.clone(), newer: b.marks_missing.clone() };
                     out.uncompared.push(Uncompared { kind: ObjectKind::CentreMark, view: Some(b.object), ..left_out(why) });
                 }
@@ -275,14 +274,42 @@ impl Styles {
     }
 }
 
-/// One line of text: what it says and where it stands.
+/// One line of text: what it says, where it stands and how it is lettered.
 #[derive(Clone, Debug, PartialEq)]
 struct Words {
     text: String,
     at: Baseline,
+    /// Its stretches in one font, size and lean, in order.
+    lettering: Vec<Lettering>,
+}
+
+/// So many characters in a row in one font, size and lean, blanks not counted.
+#[derive(Clone, Debug, PartialEq)]
+struct Lettering {
+    font: [u8; 32],
     /// Millimetres per font unit: its size.
     scale: f64,
-    font: [u8; 32],
+    slant: f64,
+    chars: usize,
+}
+
+impl Words {
+    fn new(run: &TextRun, at: Baseline) -> Words {
+        let mut words = Words { text: String::new(), at, lettering: Vec::new() };
+        words.push(&run.text, run);
+        words
+    }
+
+    /// Adds `text`, lettered as `run` is.
+    fn push(&mut self, text: &str, run: &TextRun) {
+        self.text.push_str(text);
+        let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+        match self.lettering.last_mut() {
+            Some(last) if (last.font, last.scale, last.slant) == (run.font, run.scale, run.slant) => last.chars += chars,
+            _ if chars == 0 => {}
+            _ => self.lettering.push(Lettering { font: run.font, scale: run.scale, slant: run.slant, chars }),
+        }
+    }
 }
 
 /// An object of a sheet with all its marks.
@@ -388,12 +415,12 @@ impl<'a> Object<'a> {
                 match goes_on {
                     Some((last, gap)) => {
                         if gap >= SPACE_MM && !last.text.ends_with(' ') && !run.text.starts_with(' ') {
-                            last.text.push(' ');
+                            last.push(" ", run);
                         }
-                        last.text.push_str(&run.text);
+                        last.push(&run.text, run);
                         last.at.end = at.end;
                     }
-                    None => self.texts.push(Words { text: run.text.clone(), at, scale: run.scale, font: run.font }),
+                    None => self.texts.push(Words::new(run, at)),
                 }
             }
             Item::Picture(picture) => {
@@ -567,11 +594,11 @@ impl Met<'_, '_> {
     }
 
     /// Whether a text that reads the same is set otherwise once it moved by `own` apart from its view:
-    /// its lines broken elsewhere, turned, in another size or font.
+    /// its lines broken elsewhere, turned, in another size, font or lean.
     fn relettered(&self, own: Vec2) -> bool {
         let by = own + self.with_view;
         let (a, b) = (&self.a.texts, &self.b.texts);
-        let alike = |(a, b): (&Words, &Words)| a.font == b.font && a.scale == b.scale && a.text == b.text && a.at.shifted(by).is_at(&b.at, self.tol);
+        let alike = |(a, b): (&Words, &Words)| a.lettering == b.lettering && a.text == b.text && a.at.shifted(by).is_at(&b.at, self.tol);
         a.len() != b.len() || !a.iter().zip(b).all(alike)
     }
 
@@ -587,8 +614,9 @@ impl Met<'_, '_> {
     }
 
     /// Puts the texts in it that differ once the older ones moved by `by` in `change`: one that reads
-    /// the same in the same place is the same, one near a text that is gone is that one changed, and
-    /// one that only stands elsewhere isn't listed as long as it is still there.
+    /// the same in another font or size, and one near a text that is gone, which is that one changed.
+    /// One that only stands elsewhere is listed when nothing else of the object differs: where a row
+    /// came or went, the others make room for it.
     fn set_texts(&self, change: &mut Change, by: Vec2, work: &mut Work) -> Result<(), TooDetailed> {
         let here = |words: &Words| words.at.middle();
         let old: Vec<Words> = self.a.texts.iter().map(|words| Words { at: words.at.shifted(by), ..words.clone() }).collect();
@@ -605,12 +633,24 @@ impl Met<'_, '_> {
         let mut texts: Vec<_> = by_text.into_values().collect();
         texts.sort();
         let points = |of: &[Words], which: &[usize]| which.iter().filter_map(|i| of.get(*i)).map(here).collect::<Vec<_>>();
+        let (mut twins, mut elsewhere): (Vec<(usize, usize)>, Vec<(usize, usize)>) = Default::default();
         for (from, to) in &texts {
             for (i, j) in nearest_anywhere(&points(&old, from), &points(new, to), work)? {
-                if let (Some(i), Some(j)) = (from.get(i), to.get(j)) {
-                    set_false(&mut gone, *i);
-                    set_false(&mut come, *j);
+                let (Some(&i), Some(&j)) = (from.get(i), to.get(j)) else { continue };
+                let (Some(a), Some(b)) = (old.get(i), new.get(j)) else { continue };
+                set(&mut gone, i, false);
+                set(&mut come, j, false);
+                if a.lettering != b.lettering {
+                    twins.push((i, j));
+                } else if !a.at.is_at(&b.at, self.tol) {
+                    elsewhere.push((i, j));
                 }
+            }
+        }
+        if change.lines.is_none() && twins.is_empty() && !gone.iter().chain(&come).any(|left| *left) {
+            for (i, j) in elsewhere {
+                set(&mut gone, i, true);
+                set(&mut come, j, true);
             }
         }
         let left = |flags: &[bool]| flags.iter().enumerate().filter_map(|(at, left)| left.then_some(at)).collect::<Vec<_>>();
@@ -618,15 +658,14 @@ impl Met<'_, '_> {
         // What stands where another text stood is that one changed, by the end that stayed.
         let starts = |of: &[Words], which: &[usize]| which.iter().filter_map(|i| of.get(*i)).map(|words| words.at.start).collect::<Vec<_>>();
         let ends = |of: &[Words], which: &[usize]| which.iter().filter_map(|i| of.get(*i)).map(|words| words.at.end).collect::<Vec<_>>();
-        let mut twins: Vec<(usize, usize)> = Vec::new();
         for (a, b) in [(points(&old, &from), points(new, &to)), (starts(&old, &from), starts(new, &to)), (ends(&old, &from), ends(new, &to))] {
             for (i, j) in nearest_pairs(&a, &b, SAME_CELL_MM, work)? {
                 if let (Some(i), Some(j)) = (from.get(i), to.get(j))
                     && gone.get(*i) == Some(&true)
                     && come.get(*j) == Some(&true)
                 {
-                    set_false(&mut gone, *i);
-                    set_false(&mut come, *j);
+                    set(&mut gone, *i, false);
+                    set(&mut come, *j, false);
                     twins.push((*i, *j));
                 }
             }
@@ -746,7 +785,8 @@ fn pair(old: &[Object<'_>], new: &[Object<'_>], tol: f64, work: &mut Work) -> Re
             // Those that look alike or read alike, the nearest first.
             let mut looks: HashMap<Look, (Vec<usize>, Vec<usize>)> = HashMap::new();
             for (which, objects, new) in [(&from, old, false), (&to, new, true)] {
-                for (at, object) in which.iter().filter_map(|at| Some((*at, objects.get(*at)?))).filter(|(_, o)| o.missing.is_none()) {
+                let known = |object: &Object<'_>| object.missing.is_none() || object.says().is_some();
+                for (at, object) in which.iter().filter_map(|at| Some((*at, objects.get(*at)?))).filter(|(_, o)| known(o)) {
                     let alike = looks.entry(object.look()).or_default();
                     if new { &mut alike.1 } else { &mut alike.0 }.push(at);
                 }
@@ -759,15 +799,16 @@ fn pair(old: &[Object<'_>], new: &[Object<'_>], tol: f64, work: &mut Work) -> Re
             if one_drawing {
                 continue;
             }
-            pairs.near(&from, &to, Some(if views { NEAR_VIEW_MM } else { NEAR_MM }), work)?;
-            // A view one of them couldn't draw may be any of those left over.
-            let missing = |which: &[usize], objects: &[Object<'_>]| {
-                which.iter().copied().filter(|at| objects.get(*at).is_some_and(|object| object.missing.is_some())).collect::<Vec<_>>()
+            let those = |which: &[usize], objects: &[Object<'_>], are: fn(&Object<'_>) -> bool| {
+                which.iter().copied().filter(|at| objects.get(*at).is_some_and(are)).collect::<Vec<_>>()
             };
-            if views {
-                pairs.near(&missing(&from, old), &to, None, work)?;
-                pairs.near(&from, &missing(&to, new), None, work)?;
-            }
+            let placed = |object: &Object<'_>| object.middle().is_some();
+            pairs.near(&those(&from, old, placed), &those(&to, new, placed), Some(if views { NEAR_VIEW_MM } else { NEAR_MM }), work)?;
+            // What one of them couldn't draw may be any of those left over: that one neither came nor
+            // went for certain.
+            let missing = |object: &Object<'_>| object.missing.is_some();
+            pairs.near(&those(&from, old, missing), &to, None, work)?;
+            pairs.near(&from, &those(&to, new, missing), None, work)?;
         }
     }
     let of_new = pairs.from.iter().enumerate().map(|(j, i)| (*i, Some(j)));
@@ -791,8 +832,8 @@ impl Object<'_> {
     }
 }
 
-/// Where the objects of one sheet stand, each counted from the middle of its view, and which of them
-/// are its views.
+/// Where the objects of one sheet stand, each counted from the middle of its view, in which one with
+/// no place of its own is taken to stand, and which of them are its views.
 struct Placed {
     places: Vec<Vec2>,
     views: HashMap<u64, usize>,
@@ -805,7 +846,7 @@ impl Placed {
             objects.iter().enumerate().filter(|(_, o)| o.kind == ObjectKind::View).map(|(at, o)| (o.object, at)).collect();
         let middle = |object: &Object<'_>| object.middle().unwrap_or(Vec2::ZERO);
         let view = |object: &Object<'_>| object.view.and_then(|view| objects.get(*views.get(&view)?)).map_or(Vec2::ZERO, middle);
-        let places = objects.iter().map(|object| middle(object) - view(object)).collect();
+        let places = objects.iter().map(|object| object.middle().map_or(Vec2::ZERO, |at| at - view(object))).collect();
         Placed { places, ids: objects.iter().map(|object| object.object).collect(), views }
     }
 }
@@ -853,9 +894,9 @@ impl Pairs {
     }
 }
 
-fn set_false(flags: &mut [bool], at: usize) {
+fn set(flags: &mut [bool], at: usize, to: bool) {
     if let Some(flag) = flags.get_mut(at) {
-        *flag = false;
+        *flag = to;
     }
 }
 

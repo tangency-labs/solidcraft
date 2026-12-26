@@ -4,9 +4,9 @@
 //! its own, so its file stays as it is and it never joins the open one, and nothing here makes an undo
 //! step.
 //!
-//! What one of the two can't draw is never a change: it is listed as not compared, with its reason
-//! ([`known`]). A design with features that don't rebuild draws its views without their bodies, so
-//! none of its views is compared unless the other design fails the same way.
+//! What one of the two can't draw, or neither, is never a change: it is listed as not compared, with
+//! its reason ([`known`]). A design with features that don't rebuild draws its views without their
+//! bodies, so none of its views is compared unless the other design fails the same way.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(COMPARE, "Compare Sheet
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CompareResult>)
-    .params("sheet?: the newer sheet, one of the open drawing, by id or name (default: its one sheet); with?: {path?: a design file or a .scdwg drawing file (default: the open design's own file, so its last saved state), drawing?: the drawing in it, by id or name (default: the open drawing as that file has it, else the one of its name, else its one drawing), sheet?: by id or name (default: the newer sheet as that drawing has it, else the one of its name, else its one sheet)}: the older sheet; tolerance_mm?: how far apart on paper two lines or texts still are in the same place (0.001 to 1, default 0.02) → {identical: nothing differs and all of both sheets was compared, counts: {changed, added, removed, moved}, changes: [{kind: as drawing.scene names its groups (view, dimension, note, title_block, …), state: changed|added|removed|moved, object: its id, view?, view_number?: its place among the sheet's views from 1, was?, is?: what it said and says, at_mm?: where to look for it, moved_mm?, moved_by_mm?, lines_removed?, lines_added?, lines_restyled?: whole lines, however they are cut into pieces (a circle is one), centre_marks_removed?, centre_marks_added?: a view's automatic ones, texts?: [{was?, is?, at_mm}], the texts of a table or title block that differ, texts_left_out?, picture_changed?}], each object once, at most 1000, changes_left_out?, not_compared: [{kind, object, view?, view_number?, why}], notes?: such as that the sheets have different sizes, older, newer: {path?, drawing, drawing_name, sheet, sheet_name, size_mm}}. What changed on a sheet since an older revision. Objects are paired by id, as two states of one drawing keep them; two drawings that share no id are paired by kind, then by equal text or look, then by place. What an object says is compared first, then where it stands, then its lines: a dimension with another value is changed, one that only stands elsewhere is moved, and one that went along with its view is neither. A view that moved as a whole is one move, and its lines are compared after it. A line cut into other pieces is no change. What one of the two sheets can't draw is in not_compared with its reason, never among the changes, and so is a shaded picture that isn't provably the same. Read-only: the older file is not opened, changed or added to the design, and there is no undo step. A deferred drawing is compared as it shows the model.")];
+    .params("sheet?: the newer sheet, one of the open drawing, by id or name (default: its one sheet); with?: {path?: a design file or a .scdwg drawing file (default: the open design's own file, so its last saved state), drawing?: the drawing in it, by id or name (default: the open drawing as that file has it, else the one of its name, else its one drawing), sheet?: by id or name (default: the newer sheet as that drawing has it, else the one of its name, else its one sheet)}: the older sheet; tolerance_mm?: how far apart on paper two lines or texts still are in the same place (0.001 to 1, default 0.02) → {identical: nothing differs and all of both sheets was compared, counts: {changed, added, removed, moved}, changes: [{kind: as drawing.scene names its groups (view, dimension, note, title_block, …), state: changed|added|removed|moved, object: its id, view?, view_number?: its place among the sheet's views from 1, was?, is?: what it said and says, at_mm?: where to look for it, moved_mm?, moved_by_mm?, lines_removed?, lines_added?, lines_restyled?: whole lines, however they are cut into pieces (a circle is one), centre_marks_removed?, centre_marks_added?: a view's automatic ones, texts?: [{was?, is?, at_mm}], the texts of a table or title block that differ (`was` like `is`: in another font or size, or a little off), texts_left_out?, picture_changed?}], each object once, at most 1000, changes_left_out?, not_compared: [{kind, object, view?, view_number?, why}], notes?: such as that the sheets have different sizes, older, newer: {path?, drawing, drawing_name, sheet, sheet_name, size_mm}}. What changed on a sheet since an older revision. Objects are paired by id, as two states of one drawing keep them; two drawings that share no id are paired by kind, then by equal text or look, then by place. What an object says is compared first, then where it stands, then its lines: a dimension with another value is changed, one that only stands elsewhere is moved, and one that went along with its view is neither. A view that moved as a whole is one move, and its lines are compared after it. A line cut into other pieces is no change. What one of the two sheets can't draw, or neither, is in not_compared with its reason, never among the changes, and so is a shaded picture that isn't provably the same. Read-only: the older file is not opened, changed or added to the design, and there is no undo step. A deferred drawing is compared as it shows the model.")];
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CompareParams = crate::schema::read(COMPARE, p)?;
@@ -282,7 +282,7 @@ fn sizes(old: &Side<'_>, new: &Side<'_>) -> Option<String> {
 fn known(side: &Side<'_>, other: &Side<'_>, failed: Option<String>) -> Vec<Known> {
     let Side { d, sheet, shown, .. } = *side;
     let mut out: Vec<Known> = Vec::new();
-    // A view that both sheets show with nothing on it, or with one reservation, is the same on both.
+    // A view both sheets show with one reservation is compared as they show it.
     let others: HashMap<u64, _> = other.shown.views.iter().map(|view| (view.view, view)).collect();
     for view in &shown.views {
         let reserved = view.why.clone().or(view.left_out.clone());
@@ -291,7 +291,6 @@ fn known(side: &Side<'_>, other: &Side<'_>, failed: Option<String>) -> Vec<Known
             Status::Drawn => {
                 failed.clone().or(reserved.clone().filter(|_| !same.is_some_and(|same| same.why.clone().or(same.left_out.clone()) == reserved)))
             }
-            Status::Placeholder(_) if same.is_some_and(|same| matches!(same.status, Status::Placeholder(_))) => None,
             Status::Placeholder(_) | Status::Failed(_) => view.status.reason(),
         };
         let place = shown.objects.iter().find(|object| object.kind == ObjectKind::View && object.object == view.view).map(|object| object.bounds_mm);

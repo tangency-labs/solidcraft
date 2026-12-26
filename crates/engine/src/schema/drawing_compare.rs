@@ -140,7 +140,8 @@ pub struct SheetChange {
     pub picture_changed: bool,
 }
 
-/// One text of an object that holds several: what it was, what it is, and where.
+/// One text of an object that holds several: what it was, what it is, and where. Both read the same
+/// when its font or its size is another, or when it stands a little off.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetTextChange {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -150,8 +151,8 @@ pub struct SheetTextChange {
     pub at_mm: [f64; 2],
 }
 
-/// An object that is not compared: one of the sheets couldn't draw it. It is never counted as a
-/// change, and neither is what is drawn for a view that isn't compared.
+/// An object that is not compared: one of the sheets couldn't draw it, or neither could. It is never
+/// counted as a change, and neither is what is drawn for a view that isn't compared.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NotCompared {
     #[schemars(with = "String")]
