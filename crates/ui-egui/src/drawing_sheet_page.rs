@@ -1326,7 +1326,7 @@ pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
     match status {
         Status::Drawn => {}
         Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),
-        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = why)),
+        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = &crate::i18n::tr_diagnostic(why))),
     }
     if out_of_date {
         words.push(tr!("ui.sheet_page.needs_update").to_owned());

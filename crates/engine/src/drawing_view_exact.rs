@@ -18,7 +18,7 @@
 
 use cad_geom::det::DetMath;
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cad_values::{Seg2, Vec2, Vec3};
@@ -31,7 +31,7 @@ use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, within};
 use super::{SectionEdges, ShownSet};
-use crate::mesh_lines::{self, Index, KeptMeshes, Placed, Scene, Stage};
+use crate::mesh_lines::{self, Index, KeptMeshes, Origin, Owner, Placed, Scene, Stage};
 
 /// The edges the view draws of a body, in its record's order, and which of them are tangent edges.
 pub(super) type Edges<'a> = dyn Fn(&Placed) -> (Vec<bool>, Vec<bool>) + Sync + 'a;
@@ -190,17 +190,41 @@ impl MeshesOf {
 }
 
 /// A mesh view is tied to one immutable model state. Its ordered bodies, sampling,
-/// orientation and all relative placements must match. Paper placement and the choice
-/// of which owners to draw take effect only after the merge.
+/// orientation and all relative placements must match, and so must the owners it draws:
+/// the lines of the others were not all worked out. Paper placement takes effect only
+/// after the merge.
 #[derive(PartialEq, Eq)]
 pub(super) struct ProjectionOf {
     meshes: MeshesOf,
     basis: [[u64; 3]; 3],
+    drawn: FromMesh,
+}
+
+/// The lines a view draws from the mesh.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FromMesh {
+    /// Per shown body, whether all of its lines are.
+    pub bodies: Vec<bool>,
+    /// The split edges of bodies otherwise drawn exact: shown body and edge ([`Exact::split`]).
+    pub split: BTreeSet<(usize, usize)>,
+}
+
+impl FromMesh {
+    /// Whether the line `owner` draws is one of them.
+    pub(super) fn takes(&self, owner: Owner) -> bool {
+        let body = owner.placement as usize;
+        self.bodies.get(body) == Some(&true) || matches!(owner.origin, Origin::Edge(edge) if self.split.contains(&(body, edge as usize)))
+    }
+
+    /// The heap it holds, about.
+    fn bytes(&self) -> usize {
+        self.bodies.capacity().saturating_add(self.split.len().saturating_mul(size_of::<(usize, usize)>()))
+    }
 }
 
 impl ProjectionOf {
-    pub(super) fn new(meshes: MeshesOf, basis: &cad_values::Plane) -> Self {
-        Self { meshes, basis: [basis.origin, basis.x, basis.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)) }
+    pub(super) fn new(meshes: MeshesOf, basis: &cad_values::Plane, drawn: FromMesh) -> Self {
+        Self { meshes, basis: [basis.origin, basis.x, basis.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits)), drawn }
     }
 }
 
@@ -223,7 +247,7 @@ impl Projection {
         let rows = tangent.capacity().saturating_mul(size_of::<Vec<bool>>());
         let bodies = std::mem::size_of_val(&*self.of.meshes.bodies).saturating_add(2 * size_of::<usize>());
         let sources = size_of::<Sources>() + 2 * size_of::<usize>();
-        tangent.iter().map(Vec::capacity).chain([rows, bodies, sources, self.intervals.bytes()]).fold(0, usize::saturating_add)
+        tangent.iter().map(Vec::capacity).chain([rows, bodies, sources, self.of.drawn.bytes(), self.intervals.bytes()]).fold(0, usize::saturating_add)
     }
 }
 

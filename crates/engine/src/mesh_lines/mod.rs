@@ -47,9 +47,12 @@ pub(crate) use scene::index_kept;
 pub(crate) enum Refused {
     #[error("cancelled")]
     Cancelled,
-    /// The occlusion work, or the segments it projects or the spans it covers, past their limits.
-    #[error("the lines take more work than the limit allows")]
-    Work,
+    /// The occlusion work of a view of `pieces` projected segments, past the `limit` it has for them.
+    #[error("comparing the view's {pieces} line pieces with the parts in front of them takes more than the limit of {limit} steps")]
+    Steps { pieces: usize, limit: usize },
+    /// The segments a view projects, all of them counted, past the `limit`.
+    #[error("the view has {pieces} line pieces, more than the limit of {limit}")]
+    Segments { pieces: usize, limit: usize },
     /// The lines cut into more pieces than `most`, `hidden` of them hidden when the limit was met.
     #[error("the lines are cut into more than {most} pieces, {hidden} of them hidden")]
     Pieces { most: usize, hidden: usize },

@@ -246,10 +246,7 @@ fn lines_with(
     }
     if !made.from_mesh.is_empty() || !split.is_empty() {
         // Whole bodies, and the split edges of bodies otherwise drawn exact.
-        let keep = |owner: Owner| {
-            let body = owner.placement as usize;
-            from_mesh.get(body) == Some(&true) || matches!(owner.origin, Origin::Edge(edge) if split.contains(&(body, edge as usize)))
-        };
+        let keep = exact::FromMesh { bodies: from_mesh, split };
         let meshed = meshed(&placed, shown, frame, request, model_chord_mm, &keep, prepared, cmd)?;
         out.extend(meshed.lines);
         covered += meshed.covered;
@@ -273,7 +270,7 @@ fn lines_with(
     Ok(Lines { lines: out, threads, covered, model_chord_mm, stats, made })
 }
 
-/// The lines the mesh projection draws whose owners `keep` takes, each tested against every shown
+/// The lines the mesh projection draws of the owners `keep` takes, each tested against every shown
 /// body's mesh, with what was covered and what it cost. `model_chord_mm` is the chord the meshes
 /// are asked for; they come from `prepared` when the view before asked for the same ones, and stay
 /// there for the next.
@@ -284,7 +281,7 @@ fn meshed(
     frame: &ViewFrame,
     request: &LineRequest,
     model_chord_mm: f64,
-    keep: &dyn Fn(Owner) -> bool,
+    keep: &exact::FromMesh,
     prepared: &mut PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
@@ -301,7 +298,7 @@ fn meshed(
         && shown.closed.is_none()
         && !has_reference
         && prepared.serves(&shown.state);
-    let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
+    let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis(), keep.clone()));
     let saved = key.as_ref().and_then(|key| prepared.projection(key));
     let (drawing, sources, prepare_ms) = if let Some(view) = saved {
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
@@ -339,8 +336,9 @@ fn meshed(
         }
         scene.reference_hides_model = reference_hides_model;
         let view = View::orthographic(&frame.basis());
+        let takes = |owner: Owner| keep.takes(owner);
         let (drawing, intervals) =
-            mesh_lines::drawing_from(&scene, &index, &[], &view, want_hidden, key.is_some()).map_err(|e| bad(cmd, refused(e)))?;
+            mesh_lines::drawing_from(&scene, &index, &[], &view, want_hidden, key.is_some(), Some(&takes)).map_err(|e| bad(cmd, refused(e)))?;
         let sources = Arc::new(exact::Sources {
             shared_meshes: scene.meshes.len(),
             triangles: scene.triangle_count(),
@@ -356,7 +354,7 @@ fn meshed(
     let mut by_owner: BTreeMap<Owner, Vec<(Vec2, Vec2, bool)>> = BTreeMap::new();
     let mut covered = 0;
     for line in &drawing.lines {
-        let Some(owner) = line.owner.filter(|o| keep(*o)) else { continue };
+        let Some(owner) = line.owner.filter(|o| keep.takes(*o)) else { continue };
         let reference = is_reference(owner);
         if line.hidden && !(if reference { reference_hidden } else { hidden }) {
             continue;
@@ -773,6 +771,8 @@ fn chain(stretches: &[(Vec2, Vec2, bool)], join: f64) -> Vec<(bool, Vec<Vec2>)> 
 }
 
 const SIMPLIFY_VIEW: &str = "show fewer parts in the view or use a simpler model";
+/// What to do when a view has too many lines to look at, visible or not.
+const LEAVE_OUT_UNSEEN: &str = "leave out parts that can't be seen from this side, or show fewer parts in the view";
 /// What to do when a view's hidden lines are most of its pieces.
 const WITHOUT_HIDDEN: &str = "set the view's visual style to visible edges only, or show fewer parts in the view";
 
@@ -781,12 +781,8 @@ fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "drawing the view was cancelled".into(),
         Refused::Pieces { most, hidden } if hidden > most / 2 => format!("{e}: {WITHOUT_HIDDEN}"),
-        Refused::Work
-        | Refused::Pieces { .. }
-        | Refused::MeshBuffers(_)
-        | Refused::MeshTriangles(_)
-        | Refused::ViewNodes(_)
-        | Refused::SketchPoints(_) => {
+        Refused::Steps { .. } | Refused::Segments { .. } => format!("{e}: {LEAVE_OUT_UNSEEN}"),
+        Refused::Pieces { .. } | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
         }
         Refused::EyePlane | Refused::Invalid(_) => e.to_string(),
@@ -802,13 +798,22 @@ mod tests {
     #[test]
     fn a_views_refused_lines_say_what_to_do_on_a_drawing() {
         for (error, reason) in [
-            (Refused::Work, "the lines take more work than the limit allows"),
             (Refused::MeshBuffers(512), "the mesh buffers exceed the 512 MiB limit"),
             (Refused::MeshTriangles(2_000_000), "the meshes contain more than 2000000 triangles before placement"),
             (Refused::ViewNodes(256), "the projected mesh index exceeds the 256 MiB limit"),
         ] {
             assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
         }
+        // The two limits on the hidden-line work are told apart, each with its count (#39491). The app
+        // translates these two sentences (`diagnostic.view_line_steps`, `diagnostic.view_line_pieces`).
+        assert_eq!(
+            refused(Refused::Steps { pieces: 20_000, limit: 200_000_000 }),
+            "comparing the view's 20000 line pieces with the parts in front of them takes more than the limit of 200000000 steps: leave out parts that can't be seen from this side, or show fewer parts in the view"
+        );
+        assert_eq!(
+            refused(Refused::Segments { pieces: 6_214_330, limit: 4_000_000 }),
+            "the view has 6214330 line pieces, more than the limit of 4000000: leave out parts that can't be seen from this side, or show fewer parts in the view"
+        );
         assert_eq!(refused(Refused::Cancelled), "drawing the view was cancelled");
         // Too many pieces, most of them hidden: drawing the view without them is what helps.
         assert_eq!(
@@ -1128,13 +1133,18 @@ mod tests {
         assert_eq!(within(p(10.0, 2.0), p(10.0, 8.0), &area), Some((p(10.0, 2.0), p(10.0, 8.0))));
     }
 
+    /// Every line of every shown body, from the mesh.
+    fn whole(shown: &ShownSet) -> exact::FromMesh {
+        exact::FromMesh { bodies: vec![true; shown.bodies.len()], split: BTreeSet::new() }
+    }
+
     /// `s`'s shown bodies drawn in the named `view` at 1:1, hidden lines too: from their exact curves
     /// as a view draws them, and every one from the mesh.
     fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
         let (set, frame, request) = asked(s, view, tangent_edges);
         let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
         let placed = mesh_lines::placed(s, &set.state, |_| true, "test").unwrap();
-        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
+        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &whole(&set), &mut PreparedBodies::default(), "test").unwrap();
         (exact, mesh)
     }
 
@@ -1163,7 +1173,7 @@ mod tests {
         assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
         assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
         let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
-        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
+        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &whole(&set), &mut PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.lines.len(), edges(&refused, None)), (mesh.lines.len(), edges(&mesh, None)));
     }
 
@@ -1216,13 +1226,13 @@ mod tests {
         let (_, front, _) = asked(&s, Front, false);
         let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
         let draw = |shown: &ShownSet, frame: &ViewFrame, ask: LineRequest, prepared: &mut PreparedBodies| {
-            meshed(&placed, shown, frame, &ask, ask.chord_mm, &|_| true, prepared, "test").unwrap()
+            meshed(&placed, shown, frame, &ask, ask.chord_mm, &whole(shown), prepared, "test").unwrap()
         };
         let mut prepared = PreparedBodies::default();
         draw(&set, &frame, request, &mut prepared);
         let mut moved = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
         moved[0].transform = solidcraft_doc::rigid(Vec3::new(10., 0., 0.), Vec3::ZERO, Vec3::Z, 0.);
-        let shifted = |cache: &mut PreparedBodies| meshed(&moved, &set, &frame, &request, CHORD_MM, &|_| true, cache, "test").unwrap();
+        let shifted = |cache: &mut PreparedBodies| meshed(&moved, &set, &frame, &request, CHORD_MM, &whole(&set), cache, "test").unwrap();
         let shifted_lines = shifted(&mut prepared);
         assert_eq!(shifted_lines.lines, shifted(&mut PreparedBodies::default()).lines);
         assert_ne!(shifted_lines.lines, draw(&set, &frame, request, &mut prepared).lines);
@@ -1251,6 +1261,34 @@ mod tests {
         prepared.carry(&next.state);
         draw(&next, &frame, visible, &mut prepared);
         assert!(prepared.holds_meshes());
+    }
+
+    /// The mesh lines a view keeps are those of the owners it draws (#39491): they serve it again with
+    /// its hidden lines switched off, and not a view that draws another body's lines, which gets all.
+    #[test]
+    fn mesh_intervals_of_one_body_do_not_serve_a_view_that_draws_another() {
+        use solidcraft_geom::drawing_view::NamedView::IsoFrontRight;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", serde_json::json!({"length": 10, "width": 10, "height": 90, "operation": "new", "body_name": "Post"}));
+        let (set, frame, request) = asked(&s, IsoFrontRight, false);
+        assert_eq!(set.bodies.len(), 2);
+        let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
+        let draw = |hidden, keep: &exact::FromMesh, prepared: &mut PreparedBodies| {
+            meshed(&placed, &set, &frame, &LineRequest { hidden, ..request }, CHORD_MM, keep, prepared, "test").unwrap()
+        };
+        let one = exact::FromMesh { bodies: vec![true, false], split: BTreeSet::new() };
+        let mut prepared = PreparedBodies::default();
+        draw(true, &one, &mut prepared);
+        prepared.rest();
+        let again = draw(false, &one, &mut prepared);
+        assert!(!prepared.holds_meshes());
+        assert_eq!(again.lines, draw(false, &one, &mut PreparedBodies::default()).lines);
+        assert!(again.lines.iter().all(|line| line.shown == 0));
+        let both = draw(true, &whole(&set), &mut prepared);
+        assert!(prepared.holds_meshes());
+        assert_eq!(both.lines, draw(true, &whole(&set), &mut PreparedBodies::default()).lines);
+        assert!(both.lines.iter().any(|line| line.shown == 1));
     }
 
     /// Views of one shown set share the bodies they prepare (#13218): the block's iso view, after its

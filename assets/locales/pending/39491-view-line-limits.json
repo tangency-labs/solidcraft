@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.view_line_pieces": "the view has {pieces} line pieces, more than the limit of {limit}: leave out parts that can't be seen from this side, or show fewer parts in the view",
+    "diagnostic.view_line_steps": "comparing the view's {pieces} line pieces with the parts in front of them takes more than the limit of {limit} steps: leave out parts that can't be seen from this side, or show fewer parts in the view"
+  },
+  "ar": {
+    "diagnostic.view_line_pieces": "يحتوي المسقط على {pieces} من قطع الخطوط، أي أكثر من الحد البالغ {limit}: استبعد الأجزاء التي لا تُرى من هذه الجهة، أو أظهر أجزاء أقل في المسقط",
+    "diagnostic.view_line_steps": "تتطلب مقارنة {pieces} من قطع الخطوط في المسقط بالأجزاء الواقعة أمامها أكثر من الحد البالغ {limit} خطوة: استبعد الأجزاء التي لا تُرى من هذه الجهة، أو أظهر أجزاء أقل في المسقط"
+  },
+  "de": {
+    "diagnostic.view_line_pieces": "Die Ansicht hat {pieces} Linienstücke, mehr als die erlaubten {limit}: Lassen Sie Teile weg, die von dieser Seite nicht zu sehen sind, oder zeigen Sie weniger Teile in der Ansicht",
+    "diagnostic.view_line_steps": "Der Vergleich der {pieces} Linienstücke der Ansicht mit den Teilen davor braucht mehr als die erlaubten {limit} Schritte: Lassen Sie Teile weg, die von dieser Seite nicht zu sehen sind, oder zeigen Sie weniger Teile in der Ansicht"
+  },
+  "he": {
+    "diagnostic.view_line_pieces": "במבט יש {pieces} מקטעי קו, יותר מהמגבלה של {limit}: יש להשמיט חלקים שאינם נראים מצד זה, או להציג פחות חלקים במבט",
+    "diagnostic.view_line_steps": "השוואת {pieces} מקטעי הקו של המבט לחלקים שלפניהם דורשת יותר מהמגבלה של {limit} צעדים: יש להשמיט חלקים שאינם נראים מצד זה, או להציג פחות חלקים במבט"
+  },
+  "ja": {
+    "diagnostic.view_line_pieces": "ビューの線分は{pieces}本あり、上限の{limit}本を超えています。この方向から見えない部品を除くか、ビューに表示する部品を減らしてください",
+    "diagnostic.view_line_steps": "ビューの線分{pieces}本を手前にある部品と比較する処理が、上限の{limit}ステップを超えます。この方向から見えない部品を除くか、ビューに表示する部品を減らしてください"
+  },
+  "ko": {
+    "diagnostic.view_line_pieces": "뷰의 선 조각이 {pieces}개로 한도인 {limit}개를 넘습니다. 이 방향에서 보이지 않는 부품을 빼거나 뷰에 표시하는 부품 수를 줄이세요",
+    "diagnostic.view_line_steps": "뷰의 선 조각 {pieces}개를 앞에 있는 부품과 비교하는 데 한도인 {limit}단계보다 많은 단계가 필요합니다. 이 방향에서 보이지 않는 부품을 빼거나 뷰에 표시하는 부품 수를 줄이세요"
+  },
+  "vi": {
+    "diagnostic.view_line_pieces": "Hình chiếu có {pieces} đoạn nét, nhiều hơn giới hạn {limit}: hãy bỏ bớt các chi tiết không nhìn thấy từ phía này hoặc hiển thị ít chi tiết hơn trong hình chiếu",
+    "diagnostic.view_line_steps": "So sánh {pieces} đoạn nét của hình chiếu với các chi tiết nằm phía trước cần nhiều hơn giới hạn {limit} bước: hãy bỏ bớt các chi tiết không nhìn thấy từ phía này hoặc hiển thị ít chi tiết hơn trong hình chiếu"
+  },
+  "zh": {
+    "diagnostic.view_line_pieces": "视图有 {pieces} 段线，超过上限 {limit}：请去掉从这一侧看不到的零件，或在视图中显示更少的零件",
+    "diagnostic.view_line_steps": "将视图的 {pieces} 段线与其前方的零件进行比较，所需步数超过上限 {limit}：请去掉从这一侧看不到的零件，或在视图中显示更少的零件"
+  }
+}
