@@ -875,3 +875,9 @@ fn holes_in_a_lip_on_a_long_plate(id: &str, blend: &serde_json::Value) {
 fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_round() {
     holes_in_a_lip_on_a_long_plate("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 10}));
 }
+
+/// #39580: nor the chamfer there.
+#[test]
+fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_chamfer() {
+    holes_in_a_lip_on_a_long_plate("solid.chamfer", &json!({"edges": [[2, 0, 0]], "distance": 7.27}));
+}
