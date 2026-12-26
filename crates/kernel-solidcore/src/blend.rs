@@ -2213,10 +2213,9 @@ const SAME_WAY: f64 = 0.866_025_403_784_438_6;
 /// cross it at a right angle.
 const TURNED: f64 = 0.5;
 
-/// The same for an edge turned further, taken only where it is the nearest and nothing there tells of
-/// an earlier blend: 80 degrees. Nearer to a right angle it can't be told from an edge that ends at
-/// the copied one's corner.
-const NEARLY_SQUARE: f64 = 0.173_648_177_666_930_35;
+/// How far along the copied edge, as a part of the way to its farther end, an edge turned further may
+/// lie. One that ends at the copied one's corner lies about the whole way off.
+const BEFORE_ITS_END: f64 = 0.75;
 
 /// How wide a chamfer may be beside the narrower of the two faces it joins ([`left_by_a_chamfer`]).
 /// The sides of an octagon are as wide as each other, and none of them is a chamfer.
@@ -2233,8 +2232,9 @@ const ALONG: f64 = 0.984_807_753_012_208;
 /// reach of a pick, and either:
 /// - lie beside the point and are turned from the copied edge by no more than [`TURNED`];
 /// - are nearer than any of those and turned further, about the normal of a face of theirs, as on a
-///   boss that stands turned. Past [`NEARLY_SQUARE`], or beside a blend that is there already
-///   ([`blended_beside`]), such an edge is not taken, and neither is the next one: `None`;
+///   boss that stands turned, or a whole rim. Out at the copied edge's end ([`BEFORE_ITS_END`]), or
+///   beside a blend that is there already ([`blended_beside`]), such an edge is not taken, and
+///   neither is the next one: `None`;
 /// - run the same way ([`SAME_WAY`]) and lie beside some of the copied edge, not wholly past its
 ///   end, where the next edge along one line begins.
 ///
@@ -2291,8 +2291,10 @@ fn turned_about_a_face(b: &EdgeBeside, s: &EdgeSought) -> bool {
 }
 
 /// Whether edge `e` is a side of a chamfer that took the edge sought away: another edge runs along the
-/// far side of one of its faces, the faces beyond the two meet at an angle nearer the copied edge's
-/// own than the faces of `e` do, and that face is narrower than both of them.
+/// far side of one of its faces, and the faces beyond the two meet at an angle nearer the copied
+/// edge's own than the faces of `e` do. Where `e` runs the way sought, the line where those two would
+/// meet is also nearer to the point than `e`: over the narrow top of a ridge it is far off. Where `e`
+/// is turned, the point may lie well beside the old edge, and that face is narrower than both instead.
 fn left_by_a_chamfer(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
     let turn = |[a, b]: [Vec3; 2]| solidcore_ops::measure::cosine_between(a.into(), b.into());
     let Some(want) = s.along.and_then(|a| a.normals).map(turn) else { return Ok(false) };
@@ -2316,6 +2318,14 @@ fn left_by_a_chamfer(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
                 continue;
             }
             let Some(foot) = crate::curvature_comb::edge_closest_point(body, other, s.at)? else { continue };
+            if within(&own, s, ALONG) {
+                let meeting =
+                    solidcore_ops::measure::distance_to_meeting_line(s.at.into(), (on.into(), normal.into()), (foot.into(), far_normal.into()));
+                if meeting.is_some_and(|d| d < own.across) {
+                    return Ok(true);
+                }
+                continue;
+            }
             let width = solidcore_ops::measure::distance_to_line(on.into(), own.direction.into(), foot.into());
             let narrower = width_from(body, beside, on, own.direction)?.min(width_from(body, beyond, foot, far.direction)?);
             if width < NARROWER * narrower {
@@ -2340,6 +2350,17 @@ fn width_from(body: &Body, face: usize, on: Vec3, direction: Vec3) -> Result<f64
         }
     }
     Ok(most)
+}
+
+/// Whether edge `e` lies out at the end of the copied edge, seen from the point sought. A closed edge
+/// ends nowhere.
+fn at_the_end(body: &Body, e: usize, b: &EdgeBeside, s: &EdgeSought) -> Result<bool> {
+    let Some((along, end)) = s.along.and_then(|a| Some((a.direction, a.to_end?))) else { return Ok(false) };
+    if b.to_end.is_none() {
+        return Ok(false);
+    }
+    let Some(foot) = crate::curvature_comb::edge_closest_point(body, e, s.at)? else { return Ok(true) };
+    Ok(solidcore_ops::measure::distance_along(s.at.into(), along.into(), foot.into()) >= BEFORE_ITS_END * end)
 }
 
 /// Whether something beside the point sought tells that the edge there is blended already, for an
@@ -2405,7 +2426,7 @@ fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSou
     }
     let nearest = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)).copied();
     if let Some((e, b)) = turned.filter(|(_, t)| nearest.is_none_or(|(_, n)| t.across + tie < n.across)) {
-        if !within(&b, s, NEARLY_SQUARE) || left_by_a_chamfer(body, e, s)? || blended_beside(body, &near.hidden, &fit, b.across, s)? {
+        if at_the_end(body, e, &b, s)? || left_by_a_chamfer(body, e, s)? || blended_beside(body, &near.hidden, &fit, b.across, s)? {
             return Ok(None);
         }
         return Ok(crate::curvature_comb::edge_middle(body, e)?.map(|middle| (e, middle)));

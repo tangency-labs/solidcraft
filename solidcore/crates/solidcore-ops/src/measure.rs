@@ -1040,6 +1040,25 @@ pub fn cosine_between(a: [f64; 3], b: [f64; 3]) -> f64 {
     solidcore::query::edge_turn::cosine_between(Vec3::from(a), Vec3::from(b))
 }
 
+/// How far `to` lies from `from` along the unit direction `dir`, either way
+/// (`query::edge_turn::distance_along`).
+#[must_use]
+pub fn distance_along(from: [f64; 3], dir: [f64; 3], to: [f64; 3]) -> f64 {
+    solidcore::query::edge_turn::distance_along(Vec3::from(from), Vec3::from(dir), Vec3::from(to))
+}
+
+/// How far point `p` lies from the line where two planes meet, each given by a point and a unit
+/// normal; `None` for parallel planes (`query::edge_turn::distance_to_meeting_line`).
+#[must_use]
+pub fn distance_to_meeting_line(
+    p: [f64; 3],
+    one: ([f64; 3], [f64; 3]),
+    two: ([f64; 3], [f64; 3]),
+) -> Option<f64> {
+    let plane = |(on, normal): ([f64; 3], [f64; 3])| (Vec3::from(on), Vec3::from(normal));
+    solidcore::query::edge_turn::distance_to_meeting_line(Vec3::from(p), plane(one), plane(two))
+}
+
 /// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
 /// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
 /// `turn_tol` (`query::edge_turn::coaxial_overlap`).

@@ -4486,6 +4486,78 @@ fn a_chamfer_patterned_to_a_corner_of_an_octagon_takes_it() {
     assert!((v - want).abs() < 1e-3, "{v} {want}");
 }
 
+/// #37045: the top of a ridge, 3.512 wide between sides that lean 45 degrees, is no chamfer. A chamfer
+/// of c = 0.62 patterned from a box lands 0.17 beside its edge and takes it. The plate, the box, and
+/// the ridge are 24000 + 3.512 × 16 × 4.968 + (13.448 + 3.512) / 2 × 4.968 × 16, and the chamfers take
+/// c² / 2 off the square corner and c² sin 135° / 2 off the ridge's, along 16: 24947.970.
+#[test]
+fn a_chamfer_patterned_to_the_top_of_a_ridge_takes_its_edge() {
+    let c = 0.62;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 10}));
+    run(&mut s, "solid.box", json!({"corner": [13.244, -8, 10], "length": 3.512, "width": 16, "height": 4.968, "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-21.559, 10], [-8.111, 10], [-13.079, 14.968], [-16.591, 14.968], [-21.559, 10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // the plane looks along -y
+    run(&mut s, "solid.extrude", json!({"distance": 16, "operation": "join"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[16.756, 0, 14.968]], "distance": c, "name": "Blend"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -30}));
+    let solid = 24000.0 + 3.512 * 16.0 * 4.968 + (13.448 + 3.512) / 2.0 * 4.968 * 16.0;
+    let want = solid - 16.0 * c * c / 2.0 * (1.0 + 0.5_f64.sqrt());
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
+}
+
+/// #37045: a round of r = 0.5 on a boss's side that curves inward, patterned to the same boss turned by
+/// a quarter turn, takes that side there too: at the point beside the copy it runs 82 degrees from the
+/// copied edge. Each boss is 6 × 10 × 4 less the segment of its arc, chord 10 and height 1.5, so
+/// R = (25 + 1.5²) / 3 and the segment is R² asin(5 / R) − 5 (R − 1.5). A round takes the integral over
+/// u from 0 to r of (r − √(r² − (r − u)²)) 2 (R + u) asin(5 / (R + u)) = 0.567255 off, up to the boss's
+/// flat ends. It leaves 36397.4435.
+#[test]
+fn a_round_patterned_to_a_boss_a_quarter_turn_round_takes_its_curved_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10}));
+    let bosses = [
+        ([[18.0, -5.0], [12.0, -5.0], [12.0, 5.0], [18.0, 5.0]], [16.5, 0.0]),
+        ([[-10.0, 3.0], [-10.0, -3.0], [-20.0, -3.0], [-20.0, 3.0]], [-15.0, 1.5]),
+    ];
+    for (corners, through) in bosses {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": corners}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": corners[3], "end": corners[0], "through": through}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 4, "operation": "join"}));
+    }
+    let radius = 27.25 / 3.0;
+    let segment = radius * radius * (5.0_f64 / radius).det_asin() - 5.0 * (radius - 1.5);
+    let solid = 36000.0 + 8.0 * (60.0 - segment);
+    let v = volume(&mut s);
+    assert!((v - solid).abs() < 1e-3, "the bosses: {v} {solid}");
+    run(&mut s, "solid.fillet", json!({"edges": [[16.5, 0, 14]], "radius": 0.5, "name": "Blend"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -30}));
+    let v = volume(&mut s);
+    assert!((v - 36397.4435).abs() < 1e-3, "{v}");
+}
+
+/// #37045: a round of r = 0.5 patterned from a box to a cylinder of radius R = 5 that stands 4 off its
+/// place takes the whole rim, the only edge there. A round takes (1 − π / 4) r² × 8 off the box and, by
+/// Pappus, 2π (r² (R − r / 2) − (π r² / 4)(R − r + 4r / 3π)) off the rim: 36504.082.
+#[test]
+fn a_round_patterned_to_a_cylinder_off_its_place_takes_the_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10}));
+    run(&mut s, "solid.box", json!({"corner": [12, -4, 10], "length": 6, "width": 8, "height": 4, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-12, 4, 10], "radius": 5, "height": 4, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[18, 0, 14]], "radius": 0.5, "name": "Blend"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -30}));
+    let rim = 2.0 * PI * (0.25 * 4.75 - PI / 16.0 * (4.5 + 2.0 / (3.0 * PI)));
+    let want = 36192.0 + 100.0 * PI - 2.0 * (1.0 - PI / 4.0) - rim;
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
+}
+
 /// #37045: the same mirror onto a corner still sharp rounds it.
 #[test]
 fn a_fillet_mirrored_onto_the_sharp_image_of_its_corner_rounds_it() {
