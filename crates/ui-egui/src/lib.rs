@@ -69,6 +69,7 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
+pub(crate) mod cut_face;
 pub mod deferred;
 pub mod delete;
 pub mod design_properties;
@@ -1367,6 +1368,8 @@ pub struct SolveApp {
     pub recovery_discard_all: bool,
     /// The selection's measurement in the view's corner (#7000).
     pub(crate) quick_measure: quick_measure::QuickMeasure,
+    /// Finding a section's cut faces for the picks and the highlight (#6620).
+    pub(crate) cut_faces: cut_face::Finder,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
@@ -1856,6 +1859,7 @@ impl SolveApp {
             reopen_guard_dir: None,
             recovery_discard_all: false,
             quick_measure: Default::default(),
+            cut_faces: Default::default(),
             mesh_units: None,
             revision_dialog: None,
             import_options: None,

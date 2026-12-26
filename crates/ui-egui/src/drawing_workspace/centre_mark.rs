@@ -39,7 +39,7 @@ pub(crate) fn on_sheet(
     if clicked {
         match edge_pick::pick_want(app, sheet, point, band, true, Want::Centre) {
             Ok(Some((view, edge))) if markable(app, view, &edge) => mark(app, view, &edge),
-            Ok(Some((view, edge))) => match rim_of_outline(app, view, &edge, point, band) {
+            Ok(Some((view, edge))) => match rim_of_outline(app, view, &edge, point) {
                 Some(rim) => mark(app, view, &rim),
                 None => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
             },
@@ -92,9 +92,9 @@ pub(super) fn markable(app: &SolveApp, view: u64, edge: &Picked) -> bool {
 
 /// Where the click landed on the outline of a round face (a fillet's torus) with no edge drawn under
 /// it: the face's round edge whose circle the outline traces there, picked as that edge (#33115).
-fn rim_of_outline(app: &SolveApp, view: u64, outline: &Picked, point: Vec2, band: f64) -> Option<Picked> {
+fn rim_of_outline(app: &SolveApp, view: u64, outline: &Picked, point: Vec2) -> Option<Picked> {
     let Of::Outline(face) = outline.of else { return None };
-    let index = solidcraft_engine::cmd::drawing_outline_rim(&app.session, view, &outline.body, face, &outline.path, point, band)?;
+    let index = solidcraft_engine::cmd::drawing_traced_edge(&app.session, view, &outline.body, face, &outline.path, &outline.stroke, point, true)?;
     Some(Picked { of: Of::Edge(index), ..outline.clone() })
 }
 

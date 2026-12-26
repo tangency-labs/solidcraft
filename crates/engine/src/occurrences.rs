@@ -764,7 +764,7 @@ impl Session {
         for sel in &mut self.selection {
             let name = match sel {
                 Sel::Body { name } => name,
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => body,
+                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } | Sel::CutFace { body, .. } => body,
                 _ => continue,
             };
             if let Some(new) = names.get(name.as_str()) {

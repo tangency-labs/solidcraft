@@ -2809,6 +2809,7 @@ mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
 mod join_cylinder_sliver_saved;
+mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
@@ -2847,6 +2848,7 @@ mod offset_flat_past_round_saved;
 mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
+mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2873,6 +2875,7 @@ mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
 mod round_just_past_a_wall;
+mod round_names_settled;
 mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
@@ -2913,6 +2916,7 @@ mod stitch_mirrored_nose_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
+mod surface_pick_on_seam_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
@@ -6319,6 +6323,197 @@ fn a_section_is_measured_from_the_exact_faces_and_shows_nothing() {
     }
     assert_eq!(s.section, shown, "the section on show stays");
     assert_eq!(s.undo.len(), undo + 1, "only hiding the cube is an undo step");
+}
+
+/// The block the cut face tests cut: 60 x 40 x 25 with a radius 8 hole along Z at (30, 20).
+fn holed_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 20, 0], "radius": 8, "height": 25, "operation": "cut", "targets": ["Block"]}));
+    s
+}
+
+/// The area and perimeter of one cut face, as the selection measures it.
+fn cut_face_size(s: &Session, sel: Value) -> (f64, f64) {
+    let r = s.measure_items(&[serde_json::from_value(sel).unwrap()]);
+    let item = &r["items"][0];
+    assert_eq!(item["type"], "face", "{r}");
+    (item["area_mm2"].as_f64().unwrap(), item["perimeter_mm"].as_f64().unwrap())
+}
+
+/// A cut face of the section on show is picked and measured as a flat face is (#6620). Cut at
+/// Y = 20, through the hole's axis, the block shows two faces of 22 x 25 = 550 mm², 94 mm round,
+/// 16 mm apart: what `inspect.section.measure` says of the same plane. The body is not changed.
+#[test]
+fn a_cut_face_is_picked_and_measured() {
+    let mut s = holed_block();
+    let doc = s.doc.clone();
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let cut = |x: f64, z: f64| json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [x, 20.0, z]});
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+    for x in [5.0, 55.0] {
+        run(&mut s, "select.set", json!({"items": [cut(x, 5.0)]}));
+        assert_eq!(s.selection.len(), 1);
+        let (area, round) = cut_face_size(&s, cut(x, 5.0));
+        near(area, 550.0);
+        near(round, 94.0);
+    }
+    let whole = run(&mut s, "inspect.section.measure", json!({"plane": "XZ", "at": 20}));
+    near(whole["area_mm2"].as_f64().unwrap(), 1100.0);
+
+    // Two picks on one cut face are that face; the two faces are as far apart as the hole is wide.
+    let sel = |v: Value| serde_json::from_value::<Sel>(v).unwrap();
+    assert!(s.same_cut_face(&sel(cut(5.0, 5.0)), &sel(cut(15.0, 20.0))) && !s.same_cut_face(&sel(cut(5.0, 5.0)), &sel(cut(55.0, 5.0))));
+    let r = s.measure_items(&[sel(cut(5.0, 5.0)), sel(cut(55.0, 5.0))]);
+    near(r["distance_mm"].as_f64().unwrap_or_else(|| panic!("{r}")), 16.0);
+
+    // Look At faces it from the side the section cut away.
+    run(&mut s, "select.set", json!({"items": [cut(5.0, 5.0)]}));
+    run(&mut s, "view.normal_to", json!({}));
+    let back = s.camera.expect("a camera").back();
+    assert!(back.dist(Vec3::Y) < 2e-6, "{back:?}");
+
+    // It is no face of the body: deleting it is refused with the reason, and nothing changed.
+    let e = s.execute("selection.delete", &json!({"items": s.selection})).unwrap_err().to_string();
+    assert!(e.contains("belongs to the Section Analysis"), "{e}");
+    assert!(Arc::ptr_eq(&doc, &s.doc));
+}
+
+/// A cancelled request that asks for a cut face, an agent's say, leaves no error in its place
+/// (#6620): the next one to ask gets the face.
+#[test]
+fn a_cancelled_request_leaves_the_cut_face_to_be_found() {
+    let mut s = holed_block();
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let sel: Sel = serde_json::from_value(json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 5]})).unwrap();
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let mut copy = s.scratch();
+    copy.cut_as(&s);
+    let _ = stop.within(|| copy.cut_face(&sel));
+    let face = s.cut_face(&sel).expect("the cut face");
+    assert!(face.sheet_ready().is_some());
+}
+
+/// Another plane of the section takes its side off a cut face, and a slice has two (#6620). The
+/// face at Y = 20 cut again at X = 10 is 10 x 25 = 250 mm², 70 mm round. The walls of a 10 mm
+/// slice about Y = 20 cut the hole 5 mm off its axis, where it is 2 x sqrt(64 - 25) wide.
+#[test]
+fn a_cut_face_ends_at_the_sections_other_planes() {
+    let mut s = holed_block();
+    let near = |(area, round): (f64, f64), a: f64, r: f64| assert!((area - a).abs() < 1e-6 && (round - r).abs() < 1e-6, "{area}, {round}");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 10, "add": true}));
+    let on_y = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5.0, 20.0, 5.0]});
+    near(cut_face_size(&s, on_y.clone()), 250.0, 70.0);
+    // The cut at X = 10 misses the hole and keeps what lies below Y = 20.
+    let on_x = json!({"type": "cut_face", "body": "Block", "plane": 2, "point": [10, 5, 5]});
+    near(cut_face_size(&s, on_x), 500.0, 90.0);
+    // What the second plane hides is no place to pick, and neither is a point off the plane, above
+    // the body on it, a plane that is not there, or a body that is not. What was picked stays.
+    run(&mut s, "select.set", json!({"items": [on_y]}));
+    let wrong = [("Block", 1, [50, 20, 5]), ("Block", 1, [5, 19, 5]), ("Block", 1, [5, 20, 40]), ("Block", 7, [5, 20, 5]), ("Nobody", 1, [5, 20, 5])];
+    for (body, plane, point) in wrong {
+        let wrong = json!({"items": [{"type": "cut_face", "body": body, "plane": plane, "point": point}]});
+        assert!(s.execute("select.set", &wrong).is_err(), "{wrong}");
+        assert_eq!(json!(s.selection), json!([on_y]), "{wrong}");
+    }
+    // Two places on one cut face are one item, in a command and added by another.
+    let again = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [8, 20, 15]});
+    run(&mut s, "select.set", json!({"items": [on_y, again]}));
+    run(&mut s, "select.set", json!({"items": [again], "add": true}));
+    assert_eq!(json!(s.selection), json!([on_y]));
+
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20, "slice": 10}));
+    let width = 30.0 - 39f64.sqrt();
+    for y in [15, 25] {
+        let wall = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5, y, 5]});
+        near(cut_face_size(&s, wall), width * 25.0, 2.0 * (width + 25.0));
+    }
+}
+
+/// A cut is drawn from the display mesh, so a click may land a little outside a curved border: how
+/// far is measured on the border's exact curve (#6620). A radius 500 cylinder cut at 45 degrees
+/// shows an ellipse of semi-axes 500 x sqrt(2) and 500. A point `d` outside it along the ellipse's
+/// own normal is `d` from it, all the way round.
+#[test]
+fn a_cut_face_is_picked_beside_its_curved_border_by_the_exact_distance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 500, "height": 3000, "body_name": "Rod"}));
+    run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 1500], "normal": [1, 0, 1]}}));
+    // As the pick allows: half a per cent of the body's size.
+    let beside = s.world_state().unwrap().body("Rod").unwrap().body.size() * 0.005 + 1e-3;
+    let (a, b) = (500.0 * 2f64.sqrt(), 500.0);
+    let (along, across) = (Vec3::new(1.0, 0.0, -1.0) / 2f64.sqrt(), Vec3::Y);
+    let picked = |t: f64, d: f64| {
+        let (sin, cos) = t.det_sin_cos();
+        let out = (along * (b * cos) + across * (a * sin)).normalized().unwrap();
+        let point = Vec3::new(0.0, 0.0, 1500.0) + along * (a * cos) + across * (b * sin) + out * d;
+        s.cut_face(&Sel::CutFace { body: "Rod".into(), plane: 1, point }).is_ok()
+    };
+    for i in 0..40 {
+        let t = 0.0123 + f64::from(i) * std::f64::consts::TAU / 40.0;
+        assert!(picked(t, beside - 0.002), "beside the border at {t}");
+        assert!(!picked(t, beside + 0.002), "too far from the border at {t}");
+    }
+}
+
+/// A picked cut face goes with its cut (#6620): hiding, moving or removing its plane, or cutting
+/// it away with another, drops it from the selection. Renaming its body keeps it, another plane
+/// that leaves it be too, and it is not kept in a named selection.
+#[test]
+fn a_picked_cut_face_goes_with_its_section() {
+    let mut s = holed_block();
+    let pick = |s: &mut Session| {
+        run(s, "inspect.section", json!({"clear": true}));
+        run(s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+        run(s, "select.set", json!({"items": [{"type": "cut_face", "body": "Block", "plane": 1, "point": [55, 20, 5]}]}));
+        assert_eq!(s.selection.len(), 1);
+    };
+    for gone in [
+        json!({"hide": 1}),
+        json!({"remove": 1}),
+        json!({"clear": true}),
+        json!({"plane": "XZ", "at": 21, "replace": 1}),
+        json!({"plane": "YZ", "at": 10, "add": true}),
+    ] {
+        pick(&mut s);
+        run(&mut s, "inspect.section", gone.clone());
+        assert!(s.selection.is_empty(), "{gone}: {:?}", s.selection);
+    }
+    // A refused command puts the section back, and the pick stays.
+    pick(&mut s);
+    assert!(s.execute("inspect.section", &json!({"hide": 1, "save": "Cut"})).is_err());
+    assert_eq!((s.section.len(), s.selection.len()), (1, 1));
+    // A command computed on a copy, which has no section, leaves it picked as well.
+    let mut copy = s.scratch();
+    run(&mut copy, "parameters.add", json!({"name": "gap", "expression": "4 mm"}));
+    assert!(copy.section.is_empty() && copy.selection == s.selection, "{:?}", copy.selection);
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 12, "add": true}));
+    assert_eq!(s.selection.len(), 1, "a plane that leaves the picked place keeps it");
+    let e = s.execute("named_selection.save", &json!({"name": "Cut"})).unwrap_err().to_string();
+    assert!(e.contains("not saved with the design"), "{e}");
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Plate"}));
+    assert!(matches!(&s.selection[..], [Sel::CutFace { body, .. }] if body == "Plate"), "{:?}", s.selection);
+}
+
+/// A cut face described for the chat stands for the cut of that plane alone (#6620): it is gone
+/// once another plane, through the same point, has the plane's place, and while it is hidden.
+#[test]
+fn a_described_cut_face_stands_for_its_own_plane() {
+    use crate::selection_context::{NameCache, describe, is_gone};
+    let mut s = holed_block();
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let sel: Sel = serde_json::from_value(json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [55, 20, 5]})).unwrap();
+    let entry = describe(&mut s, std::slice::from_ref(&sel)).items[0].clone();
+    let gone = |s: &Session| is_gone(s, &entry, &mut NameCache::new());
+    assert!(!gone(&s) && s.cut_face(&sel).is_ok() && !gone(&s));
+    run(&mut s, "inspect.section", json!({"hide": 1}));
+    assert!(gone(&s), "hidden");
+    run(&mut s, "inspect.section", json!({"show": 1}));
+    assert!(!gone(&s), "shown again");
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 55, "replace": 1}));
+    assert!(gone(&s) && s.cut_face(&sel).is_ok(), "another plane's cut is at the point");
 }
 
 /// A mesh body has no exact faces: `inspect.section.measure` names it as unmeasured rather than
@@ -15467,6 +15662,37 @@ fn join_with_targets_leaves_other_touched_bodies_alone() {
     // A gains the half of the tool outside it.
     let a = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!(rel(a, 1032.0) < 1e-6, "A: {a}");
+}
+
+/// A join with several targets merges one target into another only on proved contact: rings
+/// that touch neither target nor each other go to the first target, and an undecided contact
+/// between two of them does not bridge the targets (#35653).
+#[test]
+fn join_with_targets_merges_targets_only_where_its_pieces_touch_both() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    // Rings round Z at r 20..25 (on B's side), r 40..45 and r 60..62 (touching nothing).
+    for pts in [[[20, 0], [25, 0], [25, -10], [20, -10]], [[40, 0], [45, 0], [45, -10], [40, -10]], [[60, 0], [62, 0], [62, -5], [60, -5]]] {
+        run(&mut s, "sketch.line", json!({"points": pts, "closed": true, "infer": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "S", "axis": {"type": "world", "axis": "Z"}, "operation": "join", "targets": ["A", "B"],
+               "profiles": [{"point": [22, -5]}, {"point": [42, -5]}, {"point": [61, -2]}]}),
+    );
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["A", "B"], "no ring touches both A and B");
+    // B: the cylinder r 20 and its ring r 20..25, both 10 high.
+    let b = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(b, PI * 25.0 * 25.0 * 10.0) < 1e-6, "B: {b}");
+    // A: the box and the two loose rings, r 40..45 x 10 and r 60..62 x 5.
+    let a = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = 1000.0 + PI * ((45.0 * 45.0 - 40.0 * 40.0) * 10.0 + (62.0 * 62.0 - 60.0 * 60.0) * 5.0);
+    assert!(rel(a, expected) < 1e-6, "A: {a} vs {expected}");
 }
 
 /// Deleting a sketch takes its extrude with it; a later combine that names the extrude's body must
