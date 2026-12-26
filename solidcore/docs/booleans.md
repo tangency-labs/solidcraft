@@ -155,8 +155,10 @@ left inside the face, removed like any other, and the seam is completed on the k
 (`complete_merged_face_seam`, `topology/face/p1.rs`). A closed circular rim the removed edge
 ended on is first turned about its axis until it starts on the kept seam
 (`seat_rim_vertex_on_seam`, `boolean/merge/p1.rs`), so the completed seam ends on the seam and not
-on a vertex a hair beside it. The edge's UV trims do not tell the two
-apart: within the tolerance of a seam they are made on it. Two cylinders of one radius, stacked
+on a vertex a hair beside it. That is done only where the rim runs exactly once round, its vertex
+has no other edge, and the vertex moves by at most half its tolerance; any other rim stays as it
+is. The edge's UV trims do not tell the two apart: within the tolerance of a seam they are made on
+it. Two cylinders of one radius, stacked
 with their axes 1e-7 apart, are one cylinder so; the upper one's seam edge was kept 1e-7 beside the
 merged wall's seam, and the seam test refused the union
 (`stacked_cylinders_whose_seams_are_a_hair_apart_join_into_one_cylinder`,
