@@ -8323,6 +8323,97 @@ fn curvature_rounds_over_mixed_wedges_each_take_their_own_balls_area() {
     assert!((ab - ba).abs() < 1e-7, "{ab} {ba}");
 }
 
+/// Half a disc of radius 10 extruded 10, the upright edge where its flat face (y = 0) meets
+/// its cylinder rounded curvature-continuously (a 90 degree convex wedge). A G2 section's
+/// height over the flat face next to its foot took a `t^3` term from the cylinder's jets,
+/// `N . (c0 - c1 + c2 - F)` (`gn_cross_term_free`): about -1.5 r^2 / R with the second
+/// jet's normal part alone, so the section dipped through the flat face (3.4e-5 deep at
+/// r 1.4) and from r 1.6 on the round was refused as a piece of the blend on the body's
+/// boundary. The cylinder's jets are now taken at the parameter scale that makes it 0, the
+/// same curve at the cylinder's foot. Both feet's heights are then of the fourth order
+/// (twice as far, 16 times as high): over the flat face, and inside the cylinder. r 2 to 4
+/// build.
+#[test]
+fn a_curvature_round_beside_a_cylinder_stays_off_the_flat_face() {
+    all_fixes();
+    for r in [1.4, 2.0, 3.0, 4.0] {
+        let profile = vec![
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: 0.0,
+                end: PI,
+            },
+            Curve::Line {
+                start: [-10.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+        ];
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let seam = edge_at(&b, [10.0, 0.0, 5.0]);
+        blend(&b, Blend::Curvature, &[seam], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let (k, brep) = kernel_copy(&b);
+        let mut rounds = 0;
+        for &f in brep.face_list() {
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+                continue;
+            };
+            rounds += 1;
+            let d = pb.net().natural_uv_domain();
+            let (lo, hi) = (d.min(), d.max());
+            for along in [0.25, 0.5, 0.75] {
+                let at = |c: f64| {
+                    let uv = Point2::new(lo.x + along * (hi.x - lo.x), lo.y + c * (hi.y - lo.y));
+                    let st = pb.definition_parameters(uv);
+                    pb.evaluate_definition(&k, st.x, st.y, 0, 0).unwrap()[0][0]
+                };
+                // the end on the flat face, and t from each foot
+                let flat_at_one = at(1.0).y.abs() < 1e-9;
+                assert!(flat_at_one || at(0.0).y.abs() < 1e-9, "r {r}");
+                let from_flat = |t: f64| if flat_at_one { at(1.0 - t) } else { at(t) };
+                let from_cylinder = |t: f64| if flat_at_one { at(t) } else { at(1.0 - t) };
+                // the height over the flat face, and inside the cylinder
+                let over_flat = |t: f64| from_flat(t).y;
+                let inside_cylinder = |t: f64| {
+                    let p = from_cylinder(t);
+                    10.0 - p.x.hypot(p.y)
+                };
+                let heights: [(&str, &dyn Fn(f64) -> f64); 2] =
+                    [("flat", &over_flat), ("cylinder", &inside_cylinder)];
+                for (face, height) in heights {
+                    let mut last: Option<f64> = None;
+                    for t in [1e-3, 2e-3, 4e-3, 8e-3, 1.6e-2] {
+                        let h = height(t);
+                        assert!(h > 0.0, "r {r} at {along}: {face} {h:e} at t {t}");
+                        if let Some(before) = last {
+                            let ratio = h / before;
+                            assert!(
+                                (14.0..18.0).contains(&ratio),
+                                "r {r} at {along}, {face} t {t}: {ratio}"
+                            );
+                        }
+                        last = Some(h);
+                    }
+                }
+            }
+        }
+        assert_eq!(rounds, 1, "r {r}");
+    }
+}
+
 /// #3145: a chamfer too large for its faces is refused with the distance that builds, which the
 /// kernel reads through the chamfer's definition (its offsets linear in its sizes at the edge's
 /// wedge), and that distance builds. A 2 thick wall, both its top edges chamfered 1.5 at

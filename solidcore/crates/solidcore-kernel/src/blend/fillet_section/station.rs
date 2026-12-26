@@ -2051,9 +2051,23 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
 /// parametrization's. The jet of order k >= n is that normal part, `N (N . C_k)`, so the
 /// section is as continuous as the face's n-th partials. `f` holds C on entry, the jets on
 /// return; `n` the faces' unit normals at the feet.
-pub fn gn_top_jets<T: GnScalar>(top: usize, tr: Trunc, n: &[VSer<T>; 2], f: &mut [VSer<T>; 2]) {
+///
+/// Not the fork's: for a G2 section (`top` 2) each face's jets are then taken at the
+/// parameter scale that leaves the other face j with no `t^3` term along `N_j` from them
+/// ([`gn_cross_term_free`]), where the normal part alone left one that dips the section
+/// through face j beside a curved face i.
+///
+/// # Errors
+/// [`gn_cross_term_free`]'s, only for an enclosure that straddles its fall-back to the
+/// unscaled jets; the floating-point jets never fail here.
+pub fn gn_top_jets<T: GnScalar>(
+    top: usize,
+    tr: Trunc,
+    n: &[VSer<T>; 2],
+    f: &mut [VSer<T>; 2],
+) -> Result<()> {
     if top < 1 || top > tr.e() {
-        return;
+        return Ok(());
     }
     let sigma = Trunc::new(tr.s(), 0).unwrap_or(tr);
     let zero_s = T::of(0.0);
@@ -2087,6 +2101,218 @@ pub fn gn_top_jets<T: GnScalar>(top: usize, tr: Trunc, n: &[VSer<T>; 2], f: &mut
             }
         }
     }
+    if top == 2 {
+        gn_cross_term_free(tr, n, f)?;
+    }
+    Ok(())
+}
+
+/// The G2 section's jets, each face's reparametrized so that the other face sees no `t^3`
+/// term from them (not the fork's). The section is `P = sum_k (c_0k g_0k + c_1k g_1k) / W`
+/// ([`super::form::gn_form_t`], n = 2), with `g_00 + g_10 = W`, so its height over face j's
+/// tangent plane at the foot `F_j = c_j0` is `N_j . (P - F_j)`. Face i's terms enter it at
+/// the order `t^(n+1)` of `g_ik`, `t^3 (1 - w)^n (-1)^k`, over `W(0) = (1 - w)^n`: the
+/// height's `t^3` term from face i is `h_i = N_j . (c_i0 - c_i1 + c_i2 - F_j)`. With the
+/// face curve's whole second coefficient the sum is the curve's quadratic run back to the
+/// edge (`tau = 0`), which lies on face j, so `h_i` is a third-order remainder. The normal
+/// part alone ([`gn_top_jets`]) drops the tangent acceleration of a foot that runs round a
+/// curved face: beside a cylinder of radius R, `h_i` is about -1.1 to -1.5 r^2 / R, and the
+/// section dips through face j (half a cylinder of radius 10, its upright edge rounded 1.6:
+/// 7e-5 deep, refused as a piece of the blend on the body's boundary).
+///
+/// Face i's jets are taken at `lambda_i eps` instead of eps: `c_ik` times `lambda_i^k`. That
+/// is the polynomial `sum_k c_ik u^k` of face i's end at `u = lambda_i ...`, the same curve
+/// near its foot, so the section's contact with face i, its G2 and the order of its height
+/// there are face i's as before (that height's `t^3` term is `lambda_i^3` times what it was,
+/// which is 0 on a circle). `lambda_i` is the root nearest 1 of
+/// `c - lambda b + lambda^2 a = 0`, `c = N_j . (c_i0 - F_j)`, `b = N_j . c_i1`,
+/// `a = N_j . c_i2`: `h_i` is 0, and face j's own terms decide its height's `t^3` term (0 on
+/// a plane). Only where the section dips through face j, `h_i` on the other side of face
+/// j from face i's foot, is it rescaled: every other section is main's (`lambda` 1), and
+/// as `h_i` tends to 0 the root nearest 1 tends to 1, so the two meet where `h_i` changes
+/// sign. Between planes `lambda` is 1 and nothing moves. Both roots are taken without
+/// cancellation, from `q = b + sign(b) sqrt(b^2 - 4 a c)`: `2 c / q`, and `q / (2 a)` where
+/// `a` is not 0 (their product is `c / a`); the one nearest 1 is chosen by the constant
+/// terms (in sigma).
+///
+/// Where `N_j . c_i1` is 0 or the quadratic has no real root, face i keeps its jets as
+/// [`gn_top_jets`] left them (`lambda_i` 1, main's section), so no section that built
+/// before stops here.
+///
+/// # Errors
+/// `SectionDegenerate` only for an enclosure that leaves the choice open over its box: its
+/// `h_i c`, `N_j . c_i1` or `b^2 - 4 a c` not kept off 0 (some points scale and some do not), or the
+/// two roots' distances from 1 not kept apart. That box is left unproved, and its parts are
+/// tried.
+fn gn_cross_term_free<T: GnScalar>(
+    tr: Trunc,
+    n: &[VSer<T>; 2],
+    f: &mut [VSer<T>; 2],
+) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Sign {
+        Positive,
+        Negative,
+        Zero,
+        Unknown,
+    }
+    let sigma = Trunc::new(tr.s(), 0).unwrap_or(tr);
+    let zero_s = T::of(0.0);
+    let zero = V3 {
+        x: zero_s,
+        y: zero_s,
+        z: zero_s,
+    };
+    let one = Ser::constant(T::of(1.0));
+    // eps-order k of a series, as a series in sigma
+    let order = |v: &VSer<T>, k: usize| {
+        let mut out = VSer::constant(zero);
+        for (dst, src) in out.a.iter_mut().zip(&v.a) {
+            for i in 0..=tr.s() {
+                dst.set(i, 0, src.at(i, k));
+            }
+        }
+        out
+    };
+    let vanishes = || {
+        SolidError::blend(
+            "blend::fillet_section::station::gn_cross_term_free",
+            BlendFailure::SectionDegenerate(SectionDegeneracy::VectorVanishes),
+        )
+    };
+    // 1 / x in sigma, by the recurrence y_m = -(sum_1^m x_k y_(m-k)) / x_0
+    let recip = |x: &Ser<T>| -> Result<Ser<T>> {
+        let x0 = x.at(0, 0);
+        if !(x0.is_positive() || (zero_s - x0).is_positive()) {
+            return Err(vanishes());
+        }
+        let mut y = Ser::constant(T::of(1.0) / x0);
+        for m in 1..=tr.s() {
+            let mut acc = zero_s;
+            for kk in 1..=m {
+                acc = acc + x.at(kk, 0) * y.at(m - kk, 0);
+            }
+            y.set(m, 0, (zero_s - acc) / x0);
+        }
+        Ok(y)
+    };
+    // sqrt(x) in sigma for x_0 > 0, by y_m = (x_m - sum_1^(m-1) y_k y_(m-k)) / (2 y_0)
+    let root = |x: &Ser<T>| -> Result<Ser<T>> {
+        let x0 = x.at(0, 0);
+        if !x0.is_positive() {
+            return Err(vanishes());
+        }
+        let y0 = x0.sqrt();
+        let mut y = Ser::constant(y0);
+        for m in 1..=tr.s() {
+            let mut acc = x.at(m, 0);
+            for kk in 1..m {
+                acc = acc - y.at(kk, 0) * y.at(m - kk, 0);
+            }
+            y.set(m, 0, acc / (T::of(2.0) * y0));
+        }
+        Ok(y)
+    };
+    // the sign of a series' constant; Unknown where an enclosure straddles 0
+    let sign = |x: T| {
+        if x.is_positive() {
+            Sign::Positive
+        } else if (zero_s - x).is_positive() {
+            Sign::Negative
+        } else if x == zero_s {
+            Sign::Zero
+        } else {
+            Sign::Unknown
+        }
+    };
+    let mut scales = Vec::with_capacity(2);
+    for i in 0..2 {
+        let j = 1 - i;
+        let (Some(fi), Some(fj), Some(nj)) = (f.get(i), f.get(j), n.get(j)) else {
+            continue;
+        };
+        let nj = order(nj, 0);
+        let c = nj.dot(&order(fi, 0).sub(&order(fj, 0), sigma), sigma);
+        let b = nj.dot(&order(fi, 1), sigma);
+        let a = nj.dot(&order(fi, 2), sigma);
+        // the root nearest 1: 2 c / (b + sign(b) sqrt(b^2 - 4 a c)), without cancellation
+        let disc = b
+            .mul(&b, sigma)
+            .sub(&a.mul(&c, sigma).scale(T::of(4.0), sigma), sigma);
+        // only a section that dips through face j moves: its t^3 term there, h = c - b + a
+        // (the quadratic at lambda = 1), on the other side of face j from face i's foot
+        // (c); elsewhere main's jets, lambda_i = 1. lambda tends to 1 as h tends to 0, so
+        // the sections on either side of where h changes sign meet
+        let (c0, b0, a0) = (c.at(0, 0), b.at(0, 0), a.at(0, 0));
+        match sign((c0 - b0 + a0) * c0) {
+            Sign::Positive | Sign::Zero => continue,
+            Sign::Unknown => return Err(vanishes()),
+            Sign::Negative => {}
+        }
+        // no real root, or b = 0 (sign(b) undefined): main's jets, lambda_i = 1
+        let b_sign = sign(b.at(0, 0));
+        let disc_sign = sign(disc.at(0, 0));
+        match (disc_sign, b_sign) {
+            (Sign::Negative | Sign::Zero, _) | (Sign::Positive, Sign::Zero) => continue,
+            (Sign::Unknown, _) | (_, Sign::Unknown) => return Err(vanishes()),
+            _ => {}
+        }
+        let r = root(&disc)?;
+        let q = if b_sign == Sign::Positive {
+            b.add(&r, sigma)
+        } else {
+            b.sub(&r, sigma)
+        };
+        // the root nearest 1, by the constants: 2c/q, or q/(2a) (absent where a is 0)
+        let two = T::of(2.0);
+        let one_s = T::of(1.0);
+        let (a0, q0) = (a.at(0, 0), q.at(0, 0));
+        let small0 = two * c.at(0, 0) / q0;
+        let ds2 = (small0 - one_s) * (small0 - one_s);
+        // |q/(2a)| - 1 past |2c/q - 1|: (q/2)^2 > (1 + |2c/q - 1|)^2 a^2, a's sign aside
+        let reach = one_s + ds2.sqrt();
+        let half_q = q0 / two;
+        let small_nearer =
+            sign(a0) == Sign::Zero || (half_q * half_q - reach * reach * a0 * a0).is_positive();
+        let big = if small_nearer {
+            false
+        } else {
+            if sign(a0) == Sign::Unknown {
+                return Err(vanishes());
+            }
+            let big0 = half_q / a0;
+            let d = ds2 - (big0 - one_s) * (big0 - one_s);
+            match sign(d) {
+                Sign::Positive => true,
+                Sign::Negative | Sign::Zero => false,
+                Sign::Unknown => return Err(vanishes()),
+            }
+        };
+        let lambda = if big {
+            q.mul(&recip(&a.scale(two, sigma))?, sigma)
+        } else {
+            c.scale(two, sigma).mul(&recip(&q)?, sigma)
+        };
+        scales.push((i, lambda));
+    }
+    for (i, lambda) in scales {
+        let Some(fi) = f.get_mut(i) else { continue };
+        let mut power = one.clone();
+        for k in 1..=tr.e() {
+            power = power.mul(&lambda, sigma);
+            for fc in &mut fi.a {
+                let mut col = Ser::constant(zero_s);
+                for si in 0..=tr.s() {
+                    col.set(si, 0, fc.at(si, k));
+                }
+                let scaled = col.mul(&power, sigma);
+                for si in 0..=tr.s() {
+                    fc.set(si, k, scaled.at(si, 0));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// First-order dual number `c0 + c1 eps` (`Trunc(0, 1)` on the stack, zero heap
@@ -3199,7 +3425,7 @@ fn solve_station_body(
         (f, v, n)
     };
     let curves = StationCurves { c: f, n };
-    gn_top_jets(opts.top, tr, &n, &mut f);
+    gn_top_jets(opts.top, tr, &n, &mut f)?;
     let zero = V3 {
         x: 0.0,
         y: 0.0,
@@ -5097,10 +5323,10 @@ mod tests {
             inc.evaluate_final(&sx, tr, need_top).unwrap();
             let (mut got_f, got_v, got_n) = inc.into_fv(tr, need_top);
             if let Some(nrm) = got_n {
-                gn_top_jets(n, tr, &nrm, &mut got_f);
+                gn_top_jets(n, tr, &nrm, &mut got_f).unwrap();
             }
             let (_, mut want_f, want_v, want_n) = gn_evaluate_vn(&sys, &sx, tr).unwrap();
-            gn_top_jets(n, tr, &want_n, &mut want_f);
+            gn_top_jets(n, tr, &want_n, &mut want_f).unwrap();
             assert_eq!(got_f, want_f);
             assert_eq!(got_v, want_v);
         }
@@ -5157,5 +5383,140 @@ mod tests {
         let b = NurbsMemo::of(&k, &pb).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(*a, Nurbs::of(&pb).unwrap());
+    }
+
+    /// Feet jets with eps-orders 0..=2 (sigma order 0) from three vectors each.
+    fn cross_term_jets<T: GnScalar>(c: [[[f64; 3]; 3]; 2]) -> [VSer<T>; 2] {
+        c.map(|face| {
+            let zero = T::of(0.0);
+            let mut v = VSer::constant(V3 {
+                x: zero,
+                y: zero,
+                z: zero,
+            });
+            for (k, ck) in face.iter().enumerate() {
+                for (axis, x) in ck.iter().enumerate() {
+                    if let Some(comp) = v.a.get_mut(axis) {
+                        comp.set(0, k, T::of(*x));
+                    }
+                }
+            }
+            v
+        })
+    }
+
+    /// Where `b^2 < 4 a c` or `b = N_j . c_i1` is 0, a face's G2 jets stay main's (lambda 1)
+    /// instead of failing, for floating-point jets and for enclosures that keep the sign;
+    /// an enclosure that straddles the fall-back is left unproved.
+    #[test]
+    fn gn_cross_term_free_falls_back_to_unscaled_jets() {
+        let tr = Trunc::new(0, 2).unwrap();
+        // face 0 the plane z = 0, face 1 the plane x = 0
+        let nrm = [
+            [[0.0, 0.0, 1.0], [0.0; 3], [0.0; 3]],
+            [[1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]],
+        ];
+        let n64 = cross_term_jets::<f64>(nrm);
+        let nivl = cross_term_jets::<Ivl>(nrm);
+        // face 0: c = N_1.(c00 - c10) = 1, b = N_1.c01 = -1, a = N_1.c02 = 1: b^2 - 4ac = -3;
+        // face 1 likewise over face 0: c = 1, b = -1, a = 1
+        let no_root = [
+            [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.5, 0.0]],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 0.3, 1.0]],
+        ];
+        let mut f = cross_term_jets::<f64>(no_root);
+        let want = f;
+        gn_cross_term_free(tr, &n64, &mut f).unwrap();
+        assert_eq!(f, want);
+        let mut fi = cross_term_jets::<Ivl>(no_root);
+        let want_i = fi.clone();
+        gn_cross_term_free(tr, &nivl, &mut fi).unwrap();
+        assert_eq!(fi, want_i);
+
+        // face 1 with b = N_0.c11 = 0 (its first jet along face 0's plane), a = -2: it dips
+        // (h = c - b + a = -1), b^2 - 4ac = 8
+        let b_zero = [
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, -2.0]],
+        ];
+        let mut f = cross_term_jets::<f64>(b_zero);
+        let want = f;
+        gn_cross_term_free(tr, &n64, &mut f).unwrap();
+        assert_eq!(f, want);
+
+        // the same with b over a box that straddles 0: some points scale, some do not
+        let mut straddle = cross_term_jets::<Ivl>(b_zero);
+        if let Some(fz) = straddle.get_mut(1).and_then(|v| v.a.get_mut(2)) {
+            fz.set(0, 1, Ivl::new(-1e-3, 1e-3));
+        }
+        assert!(gn_cross_term_free(tr, &nivl, &mut straddle).is_err());
+
+        // where the root exists it scales: face 1 with c = N_0.(c10 - c00) = 1,
+        // b = N_0.c11 = 2, a = 0: c - lambda b = 0, lambda = 1/2, so c11's z goes 2 -> 1
+        let mut scaled = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [0.0, 0.0, 0.0]],
+        ]);
+        gn_cross_term_free(tr, &n64, &mut scaled).unwrap();
+        let z1 = scaled.get(1).and_then(|v| v.a.get(2)).map(|s| s.at(0, 1));
+        assert_eq!(z1, Some(1.0));
+
+        // the root nearest 1, not the one of least size: face 1 with c = 1, b = 3, a = 2,
+        // the roots 1/2 and 1; lambda is 1 and its jets stay as they were (both kinds)
+        let both = [
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 3.0], [0.0, 0.0, 2.0]],
+        ];
+        let mut f = cross_term_jets::<f64>(both);
+        let want = f;
+        gn_cross_term_free(tr, &n64, &mut f).unwrap();
+        assert_eq!(f, want);
+        let mut fi = cross_term_jets::<Ivl>(both);
+        gn_cross_term_free(tr, &nivl, &mut fi).unwrap();
+        for (k, want) in [(1, 3.0), (2, 2.0)] {
+            let got = fi.get(1).and_then(|v| v.a.get(2)).map(|s| s.at(0, k));
+            assert!(
+                got.is_some_and(|g| g.lo <= want && want <= g.hi),
+                "{k}: {got:?}"
+            );
+        }
+        // c = 1, b = 5/2, a = 1: the roots 1/2 and 2, the nearer 1/2 is the smaller,
+        // so c11's z goes 5/2 -> 5/4
+        let mut near_small = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 2.5], [0.0, 0.0, 1.0]],
+        ]);
+        gn_cross_term_free(tr, &n64, &mut near_small).unwrap();
+        let z1 = near_small
+            .get(1)
+            .and_then(|v| v.a.get(2))
+            .map(|s| s.at(0, 1));
+        assert_eq!(z1, Some(1.25));
+        // c = 1, b = 31/5, a = 5 (h = -1/5): the roots about 0.19 and 1.049, the nearer the
+        // larger, which the scaled c11 shows
+        let mut near_big = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 6.2], [0.0, 0.0, 5.0]],
+        ]);
+        gn_cross_term_free(tr, &n64, &mut near_big).unwrap();
+        let lambda = near_big
+            .get(1)
+            .and_then(|v| v.a.get(2))
+            .map_or(0.0, |s| s.at(0, 1) / 6.2);
+        assert!((lambda - 1.049_42).abs() < 1e-4, "{lambda}");
+        assert!(
+            (1.0 - 6.2 * lambda + 5.0 * lambda * lambda).abs() < 1e-12,
+            "{lambda}"
+        );
+
+        // a section that does not dip (h = c - b + a >= 0 on face i's side) keeps main's
+        // jets though the quadratic has roots: c = 1, b = 4, a = 7/2, h = 1/2, b^2 - 4ac = 2
+        let mut no_dip = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 4.0], [0.0, 0.0, 3.5]],
+        ]);
+        let want = no_dip;
+        gn_cross_term_free(tr, &n64, &mut no_dip).unwrap();
+        assert_eq!(no_dip, want);
     }
 }

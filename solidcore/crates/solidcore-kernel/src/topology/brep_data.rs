@@ -84,7 +84,7 @@ use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::{BSPLINE_CURVE_TYPE, COMPOSITE_CURVE_TYPE};
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{Result, SolidError};
 use crate::geom::attribute::{AttributeHandle, AttributeStore, ObjectKey};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -94,6 +94,7 @@ use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+use crate::surface::procedural_blend::BlendNet;
 use crate::surface::surface::p2::{B_SPLINE_SURFACE_TYPE, OFFSET_SURFACE_TYPE};
 use crate::surface::surface::Surface;
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
@@ -1981,19 +1982,20 @@ pub fn read_surface_from_db(
     };
 
     // not upstream (§7 invariant 8): a blend by its definition read from a record is an
-    // operand only once its net is proved within its bound of its definition again; a
-    // record whose net is not is refused (a cancel, or a spent certificate budget, passes
-    // through as it is)
-    if let Some(blend) = surface.procedural_blend() {
-        blend.recertify(k).map_err(|e| {
-            if e.is_cancelled() || e.is_not_certified() {
-                return e;
-            }
-            Failure::new(OP_SURFACE, TopologyFailure::BlendRecordNotProved)
-                .caused_by(e)
-                .into_error()
-        })?;
-    }
+    // operand only once its net is proved within its bound of its definition again. A
+    // record whose net is not (one built before its definition's sections changed, or one
+    // whose definition does not hold) is read as its net alone, the B-spline surface it
+    // saved, and no definition is claimed for it: the body opens as it was saved (a
+    // cancel, or a spent certificate budget, passes through as it is)
+    let surface = match surface.procedural_blend().map(|blend| blend.recertify(k)) {
+        Some(Err(e)) if e.is_cancelled() || e.is_not_certified() => return Err(e),
+        Some(Err(_)) => match surface.procedural_blend().map(|blend| blend.net()) {
+            Some(BlendNet::Approx(net)) => Surface::from(net.clone()),
+            Some(BlendNet::Exact(net)) => net.clone(),
+            None => surface,
+        },
+        _ => surface,
+    };
 
     // for current versions - read attributes
     if version > 30 && persist_attribs {
