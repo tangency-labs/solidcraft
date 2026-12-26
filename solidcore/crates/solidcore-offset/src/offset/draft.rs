@@ -1207,10 +1207,13 @@ pub struct FollowedRound {
 }
 
 /// Whether the faces `moved` of a drafted body `b` end where each round in `rounds` meets its
-/// walls ([`FollowedRound`]), within the round's length along its axis: no vertex of a plane
-/// among them on a wall's drafted plane lies past the line where the wall touches the new
-/// cylinder, toward the round's tip, and no vertex of any other face among them on the new
-/// cylinder lies past that line of the wall nearer it, down the wall. With `tol` the larger of
+/// walls ([`FollowedRound`]), within the round's length along its axis: no vertex of theirs on a
+/// wall's drafted plane lies past the line where the wall touches the new cylinder, toward the
+/// round's tip, and none on the new cylinder lies past that line of the wall nearer it, down the
+/// wall. Each vertex is judged by where it lies, whatever its faces' surfaces are: the move can
+/// leave a drafted wall stored as a surface that isn't a plane, though it lies on the drafted
+/// plane (bherbruck's turned ribs of 12-26, whose lugs a rule by surface kind let through, the
+/// lug's corners being off the cylinder). With `tol` the larger of
 /// the vertex's own tolerance and the round's, a vertex counts as on the plane or the cylinder
 /// within ten times `tol`, and as past a line by more than the larger of that and
 /// `sqrt(2 r' tol)`: where the wall meets the cylinder they touch, so a vertex on both within
@@ -1229,13 +1232,8 @@ pub fn walls_end_on_their_rounds(
     moved: &[FaceId],
     rounds: &[FollowedRound],
 ) -> Result<bool> {
-    use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p4::vertices;
     for &f in moved {
-        let on_plane = matches!(
-            b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of),
-            Some(AnalyticSupport::Plane { .. })
-        );
         for v in vertices(b, f, None, false, None)? {
             let p = b.vertex(v)?.point;
             let own = crate::topology::vertex::tolerance(b, v)?;
@@ -1252,15 +1250,12 @@ pub fn walls_end_on_their_rounds(
                 // across the axis, from it
                 let q = to - round.axis * t;
                 let past = |(m, w): (Vec3, Vec3)| (q - m * round.radius).dot(w);
-                if on_plane {
-                    for wall in round.walls {
-                        if (q.dot(wall.0) - round.radius).abs() <= margin
-                            && past(wall) < -along_wall
-                        {
-                            return Ok(false);
-                        }
+                for wall in round.walls {
+                    if (q.dot(wall.0) - round.radius).abs() <= margin && past(wall) < -along_wall {
+                        return Ok(false);
                     }
-                } else if (q.length() - round.radius).abs() <= margin {
+                }
+                if (q.length() - round.radius).abs() <= margin {
                     let [a, c] = round.walls;
                     let near = |(m, _): (Vec3, Vec3)| (q - m * round.radius).length();
                     let wall = if near(a) <= near(c) { a } else { c };
