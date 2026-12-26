@@ -32,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<MaterialReply>)
         .params(
-        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
+        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
     ),
     CommandSpec::new("material.edit", "Edit Physical Material", crate::checked!("material.edit", edit))
         .icon("material")
@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<MaterialReply>)
         .params(
-        "material: a material defined in this design; name? (bodies and configuration cells follow); density_g_cm3?; appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look",
+        "material: a material defined in this design; name? (bodies and configuration cells follow); density_g_cm3?; appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look; opacity? or pbr? alone change it (a PBR look made translucent needs pbr: null; a material without a look needs color)",
     ),
     CommandSpec::new("material.inspect", "Inspect Physical Material", crate::checked!("material.inspect", inspect))
         .icon("material")
@@ -65,12 +65,22 @@ fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
 
-/// A new material name: 1–128 characters, not a built-in material's or another design
+/// The most bytes a material name has: what a material library carries (`library.export`,
+/// `library.apply`).
+pub(super) const NAME_BYTES: usize = 128;
+
+/// `name` cut at a character to at most `max` bytes, without the space the cut may leave at its end.
+pub(super) fn cut_name(name: &str, max: usize) -> &str {
+    name.get(..name.floor_char_boundary(max)).unwrap_or(name).trim_end()
+}
+
+/// A new material name: 1–128 bytes, no control characters, not a built-in material's or another design
 /// material's (`except`: the one being renamed).
-fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
+pub(super) fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 128 {
-        return Err(bad(cmd, "`name` must have 1–128 characters"));
+    // What `library.export` and `library.apply` carry: no control characters, `NAME_BYTES` bytes.
+    if name.is_empty() || name.len() > NAME_BYTES || name.chars().any(char::is_control) {
+        return Err(bad(cmd, "`name` must have 1–128 bytes and no control characters"));
     }
     if MATERIALS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {
         return Err(bad(cmd, format!("`{name}` is a built-in material (material.list)")));
@@ -82,6 +92,14 @@ fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<
     Ok(name.to_string())
 }
 
+/// Room for one more design material: a design defines at most [`MAX_USER_MATERIALS`].
+pub(super) fn room(s: &Session, cmd: &str) -> Result<()> {
+    if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
+        return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
+    }
+    Ok(())
+}
+
 fn density(cmd: &str, p: &Value) -> Result<f64> {
     p.get("density_g_cm3")
         .and_then(Value::as_f64)
@@ -89,27 +107,38 @@ fn density(cmd: &str, p: &Value) -> Result<f64> {
         .ok_or_else(|| bad(cmd, "`density_g_cm3` must be a number above 0 and at most 1000"))
 }
 
-/// The look `appearance` / `color` / `opacity` give: `None` when none is given, `Some(None)`
-/// to clear it (`color: null`).
-fn look(cmd: &str, p: &Value, material: &str) -> Result<Option<Option<Look>>> {
-    if p.get("pbr").is_some() && str_(p, "appearance").is_none() && p.get("color").is_none_or(Value::is_null) {
-        return Err(bad(cmd, "`pbr` requires an appearance or color"));
-    }
+/// The look `appearance` / `color` / `opacity` / `pbr` give: `None` when none is given,
+/// `Some(None)` to clear it (`color: null`). `opacity` or `pbr` without `appearance` or `color`
+/// changes `current`, the material's look (`None` for a new material); a material without a look
+/// is refused with the fix, as the colour its bodies show depends on the theme.
+fn look(cmd: &str, p: &Value, material: &str, current: Option<&Look>) -> Result<Option<Option<Look>>> {
     let opacity = match p.get("opacity") {
         Some(o) => Some(o.as_f64().filter(|x| x.is_finite() && (0.0..=1.0).contains(x)).ok_or_else(|| bad(cmd, "`opacity` must be 0…1"))?),
         None => None,
     };
+    let pbr = p.get("pbr").is_some();
     let mut l = match (str_(p, "appearance"), p.get("color")) {
         (Some(_), Some(c)) if !c.is_null() => return Err(bad(cmd, "give `appearance` or `color`, not both")),
         (Some(n), _) => library(n).ok_or_else(|| bad(cmd, format!("no appearance `{n}` in the library (appearance.library)")))?,
+        (None, Some(Value::Null)) if pbr => return Err(bad(cmd, "`pbr` requires an appearance or color")),
         (None, Some(Value::Null)) => return Ok(Some(None)),
         (None, Some(c)) => {
             let mut l = Look::custom(color_param(c).ok_or_else(|| bad(cmd, "`color` must be \"#rrggbb\" or [r, g, b] with values 0–255"))?, 1.0);
             l.name = material.to_string();
             l
         }
-        (None, None) if opacity.is_some() => return Err(bad(cmd, "`opacity` needs `appearance` or `color`")),
-        (None, None) => return Ok(None),
+        (None, None) if opacity.is_none() && !pbr => return Ok(None),
+        (None, None) => {
+            let key = if opacity.is_some() { "opacity" } else { "pbr" };
+            let l = current.cloned().ok_or_else(|| {
+                bad(cmd, format!("`{key}` alone changes the current look, and `{material}` has none yet: give `color` too, e.g. color: \"#b0bac6\""))
+            })?;
+            // As with `appearance` or `color`, a translucent look has scalar shading only.
+            if !pbr && l.pbr.is_some() && opacity.is_some_and(|o| o != 1.0) {
+                return Err(bad(cmd, format!("`{material}`'s look has an opaque PBR response: give `pbr: null` too for a translucent look")));
+            }
+            l
+        }
     };
     if let Some(o) = opacity {
         l.opacity = o;
@@ -225,11 +254,14 @@ fn existing(s: &Session, cmd: &str, p: &Value) -> Result<usize> {
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.create";
     let name = new_name(s, cmd, str_(p, "name").ok_or_else(|| bad(cmd, "`name` is required"))?, None)?;
-    if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
-        return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
-    }
-    let material =
-        UserMaterial { density: density(cmd, p)?, appearance: look(cmd, p, &name)?.flatten(), name, physical_card: physical_card(cmd, p)?.flatten() };
+    room(s, cmd)?;
+    let material = UserMaterial {
+        density: density(cmd, p)?,
+        origin: None,
+        appearance: look(cmd, p, &name, None)?.flatten(),
+        name,
+        physical_card: physical_card(cmd, p)?.flatten(),
+    };
     let out = reply(cmd, material_reply(cmd, &material)?)?;
     s.doc_mut().user_materials.push(material);
     Ok(out)
@@ -291,18 +323,20 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => old.name.clone(),
     };
     let density = if p.get("density_g_cm3").is_some() { density(cmd, p)? } else { old.density };
-    let appearance = match look(cmd, p, &name)? {
+    // A colour named after the material keeps following its name.
+    let current = old.appearance.clone().map(|mut l| {
+        if l.name == old.name {
+            l.name = name.clone();
+        }
+        l
+    });
+    let appearance = match look(cmd, p, &name, current.as_ref())? {
         Some(l) => l,
-        // A colour named after the material keeps following its name.
-        None => old.appearance.clone().map(|mut l| {
-            if l.name == old.name {
-                l.name = name.clone();
-            }
-            l
-        }),
+        None => current,
     };
     let physical_card = physical_card(cmd, p)?.unwrap_or(old.physical_card);
-    let material = UserMaterial { name: name.clone(), density, appearance, physical_card };
+    // An edited copy keeps its library receipt: `library.entry.status` then says it changed here.
+    let material = UserMaterial { name: name.clone(), density, appearance, physical_card, origin: old.origin };
     let mut out = material_reply(cmd, &material)?;
     if let Some(m) = s.doc_mut().user_materials.get_mut(i) {
         *m = material;

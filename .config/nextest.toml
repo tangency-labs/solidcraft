@@ -1,7 +1,7 @@
 # cargo-nextest settings for CI (`cargo xtask test` does not use nextest).
 # CI builds the tests once and runs them in one job on a 32 vCPU runner (.github/workflows/ci.yml),
-# except the GPU path tests (gpu-path below), which run in four shards of their own.
-# Those shards also cover the progressive UI render when they run; otherwise it stays in the native job.
+# except the GPU path tests (gpu-path below, the progressive UI render among them), which run in four
+# shards of their own, only nightly and by hand (Run workflow).
 
 [profile.ci]
 # Two lists of tests that pull requests skip (the default filter below):
@@ -28,6 +28,7 @@ not (
     | (package(solidcraft-kernel-solidcore) & test(=tests::boolean_identity_on_tangent_primitives))
     | (package(solidcraft-kernel-solidcore) & test(=tspline::tests::hostile_tsplines_never_panic))
     | (package(solidcraft-kernel-solidcore) & binary(boolean_props))
+    | (package(solidcraft-kernel-solidcore) & binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
     | (package(solidcraft-engine) & binary(atomic_commands))
     | (package(solidcraft-ui-egui) & binary(scenarios) & test(=acceptance_sensor_enclosure))
     | (package(solidcraft-engine) & (
@@ -64,7 +65,6 @@ not (
         | test(=step_in::tests::a_coil_spring_wire_with_its_surface_a_little_off_its_edges_imports_in_bounded_work)
         | test(=step_in::tests::a_coil_spring_wire_bounded_by_two_closed_edges_and_no_seam_imports_closed)
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
-        | (binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
@@ -111,7 +111,6 @@ not (
         | test(=step_in::tests::a_coil_spring_wire_with_its_surface_a_little_off_its_edges_imports_in_bounded_work)
         | test(=step_in::tests::a_coil_spring_wire_bounded_by_two_closed_edges_and_no_seam_imports_closed)
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
-        | (binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
@@ -153,6 +152,12 @@ priority = 100
 filter = "package(solidcraft-ui-egui) & binary(icon_audit) & test(=requested_menu_icons_have_artwork_and_match_manifest)"
 threads-required = 12
 
+# These four were one test, the slowest of all: Delete Face of both rounds of a mitred elbow takes
+# 1 to 3 minutes in each. They start before the ones below, so that nothing waits for them.
+[[profile.ci.overrides]]
+filter = "package(solidcraft-kernel-solidcore) & test(/^tests::a_(revolved_)?mitred_elbows_halves_are_blended_by_/)"
+priority = 100
+
 # The slowest tests start first, so a shard does not end with one of them running alone on a
 # core while the others sit idle. Medians from the CI test timings (the junit artifacts), slowest
 # first; a test over ~100 s belongs here (the medians of 24 full runs added the last ones, #14362).
@@ -172,7 +177,19 @@ filter = """
     | test(=cmd::joints::tests::motion_sweep::find_limits_sees_arms_meet_behind_pins_already_in_each_other)
     | test(=thread_tests::a_multi_start_thread_takes_the_volume_of_one_start)
     | test(=thread_tests::a_thread_reaches_a_flat_shoulder_at_every_angle_and_leaves_it_whole)
+    | test(=cmd::surface::tests::surface_fillet_sections_turn_corners_and_run_round_closed_seams)
+    | test(=cmd::component::occurrence_tests::move_until_contact_stops_a_ring_on_its_edge)
+    | test(=cmd::joints::tests::motion_sweep::a_half_hub_turning_in_its_bore_is_still_measured)
+    | test(=tests::blend_fit::leaning_slot_round_reports_its_curvature_limit_through_commands)
+    | test(=cmd::features_more::tests::a_copied_ribs_draft_narrows_the_way_the_rib_does)
+    | test(=cmd::sketch_import::tests::a_drawing_only_readable_thinned_is_read_thinned)
 ))
+| (package(solidcraft-doc) & (
+    test(=eval::cost_tests::a_drive_that_moves_a_twin_screw_beside_a_thread_matches_a_fresh_evaluation_at_every_pose)
+    | test(=eval::cost_tests::a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_change)
+    | test(=eval::cost_tests::a_thread_named_beside_a_twin_screw_in_another_part_matches_a_fresh_evaluation_on_several_cores)
+))
+| (package(solidcraft-geom) & test(=mesh_distance::tests::the_nearest_pair_is_the_first_met_at_the_least_distance))
 | (package(solidcraft-engine) & (binary(atomic_commands) | binary(step_export_regressions)))
 | (package(solidcraft-kernel-solidcore) & (
     test(=curveblend::tests::rolling_ball_turns_about_a_rounded_corner_of_its_radius)
@@ -187,7 +204,9 @@ filter = """
     | test(=corner_g2::tests::a_box_with_every_edge_rounded_has_eight_g2_corners)
     | test(=corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box)
     | test(=blend_corner::tests::issue1557_connected_rounds_keep_their_radii)
+    | test(=blend::tests::an_open_hole_s_rim_rounds_after_step_whatever_its_longer_arc_sweeps)
 ))
+| (package(solidcraft-cli) & binary(naming_corpus) & test(=t4812_builds_side_by_side_place_alike_to_the_bit))
 | (package(solidcraft-cli) & binary(naming_corpus) & test(=corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone))
 | (package(solidcraft-ui-egui) & (
     test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host)

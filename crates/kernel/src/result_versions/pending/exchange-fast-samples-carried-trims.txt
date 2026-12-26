@@ -1,1 +1,0 @@
-exchange: with Certify geometry off, a boolean's carried trims and a stitch's raised trims are taken on twice their sampled gap where that is within the tolerance, instead of an interval proof (a trim seen past half the tolerance is still proved)

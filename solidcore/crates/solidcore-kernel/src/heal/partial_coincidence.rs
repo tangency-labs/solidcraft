@@ -7,7 +7,7 @@
 //! grows, or a planar loop crossing or missing-seam regression is introduced, the candidate edit
 //! is rolled back cleanly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
@@ -41,7 +41,7 @@ use crate::topology::face::p3 as face3;
 use crate::topology::loopuse as lu1;
 use crate::topology::{
     owner_identity_of, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, LoopEdge, LoopId,
-    LoopuseId, LoopuseStart, NamingScheme, VertexId,
+    LoopuseId, LoopuseStart, NamingScheme, VertexId, WriteStamps,
 };
 
 use super::coincident_edges;
@@ -210,6 +210,16 @@ fn face_has_missing_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> bool {
 /// Runs `op` inside a standing snapshot of `b`, verifying `validate_pointers`, zero tolerance
 /// growth, local check non-regression, and no newly introduced loop crossing or missing-seam
 /// sector on `watch_faces`. Rolls `b` back cleanly when `op` returns `Ok(false)` or a check fails.
+///
+/// The checks of `b` as it was (the local check, loop crossings and missing seams of
+/// `watch_faces`) are made only for an edit that `op` keeps and that passes the pointer and
+/// tolerance checks (not upstream, #32995): most candidates are refused by `op` itself, and the
+/// local check of `b` before each one was most of the heal's time on a body with many of them.
+/// For a kept edit, `b` is put back as it was to make them, and the edit put back again after.
+/// What those checks write to `b` (a missing UV trim they make, an edge tolerance they raise)
+/// is therefore kept only when the edit is refused: a kept edit is the body `op` left, where
+/// the checks made before `op` used to leave their trims and raises under it (an `exchange`
+/// result change).
 fn try_with_rollback<F>(
     k: &mut Kernel,
     b: &mut Brep,
@@ -225,58 +235,67 @@ where
     tol_snap.extra_max_edge_tol = extra_edge_tol_cap;
     tol_snap.extra_max_vertex_tol = extra_vertex_tol_cap;
 
-    let before_edges = face_incident_edges(b, watch_faces)?;
-    let before_local = local_check(k, b, watch_faces, &before_edges)?;
-
-    let mut before_state = Vec::new();
-    for &f in watch_faces {
-        if b.face(f).is_ok() {
-            let crosses = loop_crosses_itself(k, b, f).unwrap_or(true);
-            let missing_seam = face_has_missing_seam(k, b, f);
-            before_state.push((f, crosses, missing_seam));
+    let point = b.undo_point()?;
+    k.work_counters.add_heal_candidate_snapshot();
+    // The edit, the pointer check and the tolerance gate: `Ok(false)` for a refusal.
+    let tried = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
+        match op(k, b) {
+            Ok(true) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => return Ok(false),
         }
-    }
-
-    let backup = b.snapshot()?;
-    let applied = match op(k, b) {
-        Ok(true) => true,
-        Err(e) if e.is_cancelled() => {
-            b.restore(backup);
-            return Err(e);
+        let naming = match b.naming() {
+            NamingScheme::Unknown => NamingScheme::Arena,
+            other => other,
+        };
+        let recorded = b.shared_geometry_owner_keys();
+        let key_fn = |e: EntityRef| owner_identity_of(naming, recorded.get(&e).copied(), e);
+        match validate_pointers(k, b, None, 0, false, &key_fn) {
+            Ok(PointerCheck::Passed) => {}
+            // A stop while the pointers are read is the caller's stop, not a failed check.
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => return Ok(false),
         }
-        Ok(false) | Err(_) => {
-            b.restore(backup);
-            return Ok(false);
-        }
+        tol_snap.verify_no_growth(b)
+    }));
+    // `b` as it was, for the checks that compare with it: the edit is set aside, the body put
+    // back to make them, then set aside again so a refusal below can still put it back.
+    let edited = match &tried {
+        Ok(Ok(true)) => b.snapshot().ok(),
+        _ => None,
     };
-
-    if !applied {
-        b.restore(backup);
+    let copied = b.settle(point, false);
+    k.work_counters.add_heal_undo_records(copied);
+    if !tried.unwrap_or_else(|panic| resume_unwind(panic))? {
         return Ok(false);
     }
-
-    let naming = match b.naming() {
-        NamingScheme::Unknown => NamingScheme::Arena,
-        other => other,
+    let Some(edited) = edited else {
+        return Ok(false);
     };
-    let recorded = b.geometry_owner_keys().clone();
-    let key_fn = |e: EntityRef| owner_identity_of(naming, recorded.get(&e).copied(), e);
-    match validate_pointers(k, b, None, 0, false, &key_fn) {
-        Ok(PointerCheck::Passed) => {}
-        // A stop while the pointers are read is the caller's stop, not a failed check.
-        Err(e) if e.is_cancelled() => {
-            b.restore(backup);
-            return Err(e);
+    k.work_counters.add_heal_candidate_check();
+    let before = (|| -> Result<_> {
+        let before_edges = face_incident_edges(b, watch_faces)?;
+        let before_local = local_check(k, b, watch_faces, &before_edges)?;
+        let mut before_state = Vec::new();
+        for &f in watch_faces {
+            if b.face(f).is_ok() {
+                let crosses = loop_crosses_itself(k, b, f).unwrap_or(true);
+                let missing_seam = face_has_missing_seam(k, b, f);
+                before_state.push((f, crosses, missing_seam));
+            }
         }
-        Ok(_) | Err(_) => {
-            b.restore(backup);
-            return Ok(false);
-        }
-    }
+        Ok((before_edges, before_local, before_state))
+    })();
+    // (an error here is the one the checks before `op` returned, with `b` as it came in)
+    let (before_edges, before_local, before_state) = before?;
+    // The checks may have made a missing UV trim on `b` and raised an edge's tolerance. A
+    // raise past the caps refuses the edit, as it did when they ran before it, and `b` stays
+    // as the checks left it. A kept edit is put back below as `op` left it, without them.
     if !tol_snap.verify_no_growth(b)? {
-        b.restore(backup);
         return Ok(false);
     }
+    let backup = b.snapshot()?;
+    b.restore(edited);
 
     for (f, before_crosses, before_seam) in before_state {
         if b.face(f).is_ok() {
@@ -310,6 +329,12 @@ where
             return Ok(false);
         }
     }
+    // The checks above may have made the edit's missing UV trims, raising an edge's
+    // tolerance after the gate before them.
+    if !tol_snap.verify_no_growth(b)? {
+        b.restore(backup);
+        return Ok(false);
+    }
     Ok(true)
 }
 
@@ -329,7 +354,7 @@ fn try_with_rollback_env<F>(
 where
     F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
 {
-    let saved_records = env.records.clone();
+    let records = env.records.undo_point();
     let saved_attributes = env.attributes.clone();
     // Observers hear of the candidate only once it is kept: a refused one is rolled back, and
     // a destruction already sent would name an edge the rollback restores.
@@ -350,8 +375,9 @@ where
     if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
         context.close_candidate(scope, keep);
     }
+    let copied = env.records.settle_undo(records, keep);
+    k.work_counters.add_heal_undo_records(copied);
     if !keep {
-        *env.records = saved_records;
         *env.attributes = saved_attributes;
     }
     match outcome {
@@ -740,6 +766,8 @@ fn line_in_spline_basis(line_curve: &Curve, target_basis: &Curve) -> Result<Opti
 /// Computes an outward-rounded upper bound on the bidirectional curve distance between `(c1, r1)`
 /// and `(c2, r2)`, falling back to a certified monotone piecewise correspondence when the two
 /// curves differ only in parameterization speed and a uniform correspondence exceeds `tol`.
+/// `None` when no bound is found, or when the curves are proved farther than `tol` apart
+/// ([`bounds::proved_apart`]); a bound over `tol` says only that they were not proved within it.
 fn bounded_curve_distance_within(
     k: &Kernel,
     c1: &Curve,
@@ -760,6 +788,14 @@ fn bounded_curve_distance_within(
             } else if let Some((elev, e_err)) = line_in_spline_basis(&sc2, &sc1)? {
                 sc2 = elev;
                 err2 += e_err;
+            }
+            // Most pairs tried are the two sides of a real, thin face: one point of one side
+            // farther than `tol` from the whole other side refuses them, where the bounds below
+            // take thousands of cells to find how far apart they are, which no caller reads.
+            if let Ok(true) = bounds::proved_apart(&sc1, [0.0, 1.0], &sc2, [0.0, 1.0], tol) {
+                // The proof polls nothing itself: a stop must not read as a refused pair.
+                k.check_cancelled(OP)?;
+                return Ok(None);
             }
             if let Ok(d) = bounds::curves(&sc1, [0.0, 1.0], &sc2, [0.0, 1.0]) {
                 if d.is_finite() {
@@ -2059,22 +2095,79 @@ fn has_edge_between(b: &Brep, va: VertexId, vb: VertexId) -> Result<bool> {
     Ok(false)
 }
 
-/// Moves `survivor` vertex to `new_point`, re-ends every incident neighbour edge in `neighbours`
-/// onto `new_point` (except `skip_edges`), merges `drop_vertex` (if `Some`) onto `survivor`, and
-/// updates curves & trims after verifying all re-ended curves are certified within tolerance.
-fn certify_and_reend_vertex_group(
+/// The re-ends [`plan_reend_vertex_group`] refused on `b` as it is, by their arguments (not
+/// upstream, #32995). It only reads `b`, so while `b` is unwritten (its
+/// [`Brep::write_stamps`] unchanged) the same arguments are refused again: a pinched pair is a
+/// candidate from the loop of each face its edges bound, with the same vertices and targets
+/// from both. A write to `b` forgets every refusal.
+#[derive(Default)]
+struct RefusedReends {
+    stamps: Option<WriteStamps>,
+    refused: HashSet<ReendKey>,
+}
+
+/// [`plan_reend_vertex_group`]'s arguments: `v_keep`, `v_drop`, the target's bits, the edges
+/// skipped (sorted: the plan reads them as a set).
+type ReendKey = (VertexId, Option<VertexId>, [u64; 3], Vec<EdgeId>);
+
+impl RefusedReends {
+    fn key(v_keep: VertexId, v_drop: Option<VertexId>, p: Point3, skip: &[EdgeId]) -> ReendKey {
+        let mut skip = skip.to_vec();
+        skip.sort_unstable();
+        (
+            v_keep,
+            v_drop,
+            [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()],
+            skip,
+        )
+    }
+
+    /// Forgets every refusal when `b` was written since they were noted.
+    fn on(&mut self, b: &Brep) {
+        let now = b.write_stamps();
+        if self.stamps.as_ref() != Some(&now) {
+            self.refused.clear();
+            self.stamps = Some(now);
+        }
+    }
+
+    fn was_refused(&mut self, b: &Brep, key: &ReendKey) -> bool {
+        self.on(b);
+        self.refused.contains(key)
+    }
+
+    fn note_refused(&mut self, b: &Brep, key: ReendKey) {
+        self.on(b);
+        self.refused.insert(key);
+    }
+}
+
+/// A vertex group's re-end, certified ([`plan_reend_vertex_group`]): the vertex moved and
+/// merged, and each neighbour edge's new curve with its faces' gaps.
+struct ReendPlan {
+    v_keep: VertexId,
+    v_drop: Option<VertexId>,
+    new_point: Point3,
+    edges: Vec<(EdgeId, Curve, FaceGaps)>,
+}
+
+/// The certification of a vertex group's re-end, which only reads `b`: `v_keep` moved to
+/// `new_point`, every edge at `v_keep` or `v_drop` (but `skip_edges`) re-ended onto it and
+/// `v_drop` (if `Some`) merged into `v_keep`. The plan to apply ([`apply_reend_plan`]), or
+/// `None` when a re-ended curve cannot be certified within tolerance. A candidate
+/// refused here needs no snapshot of `b` to roll back (not upstream, #32995).
+fn plan_reend_vertex_group(
     k: &Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
+    b: &Brep,
     v_keep: VertexId,
     v_drop: Option<VertexId>,
     new_point: Point3,
     skip_edges: &[EdgeId],
-) -> Result<bool> {
+) -> Result<Option<ReendPlan>> {
     let keep_pt = vertex::point(b, v_keep)?;
     let keep_tol = vertex::tolerance(b, v_keep)?;
     if !bounds::points(new_point, keep_pt).is_ok_and(|d| within(d, GAP_SHARE * keep_tol)) {
-        return Ok(false);
+        return Ok(None);
     }
     let keep_unmoved = new_point == keep_pt;
     let mut edges_to_update: Vec<EdgeId> = Vec::new();
@@ -2099,11 +2192,11 @@ fn certify_and_reend_vertex_group(
     for &n in &edges_to_update {
         let (s, t) = edge::start_end_vertices(b, n)?;
         if s == t || (is_target_v(s) && is_target_v(t)) {
-            return Ok(false);
+            return Ok(None);
         }
         let at_start = is_target_v(s);
         let Some(c) = re_ended_any(k, b, n, at_start, new_point)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let range = c.natural_interval();
         let (end_t, far_t, far_v) = if at_start {
@@ -2113,33 +2206,55 @@ fn certify_and_reend_vertex_group(
         };
         let near = match bounds::point_at_curve(new_point, &c, end_t) {
             Ok(d) if within(d, GAP_SHARE * keep_tol) => d,
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         let Some(fv) = far_v else {
-            return Ok(false);
+            return Ok(None);
         };
         let fv_tol = vertex::tolerance(b, fv)?;
         if !bounds::point_at_curve(vertex::point(b, fv)?, &c, far_t)
             .is_ok_and(|d| within(d, fv_tol))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let n_tol = edge::tolerance(b, n)?;
         let n_faces = edge::faces(b, n, None)?;
         let Some(gaps) =
             face_gaps_for_curve(k, b, &n_faces, &c, [range.min(), range.max()], n_tol)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         for &(_, g) in &gaps {
             let off = crate::geom::certified::next_up(g + near);
             if !within(off, GAP_SHARE * keep_tol) {
-                return Ok(false);
+                return Ok(None);
             }
         }
         plans.push((n, c, gaps));
     }
 
+    Ok(Some(ReendPlan {
+        v_keep,
+        v_drop,
+        new_point,
+        edges: plans,
+    }))
+}
+
+/// The edit of a vertex group's re-end: applies `plan`, made by [`plan_reend_vertex_group`] on
+/// `b` as it is.
+fn apply_reend_plan(
+    k: &Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    plan: ReendPlan,
+) -> Result<()> {
+    let ReendPlan {
+        v_keep,
+        v_drop,
+        new_point,
+        edges: plans,
+    } = plan;
     b.vertex_mut(v_keep)?.point = new_point;
     if let Some(vd) = v_drop {
         merge_vertex_into(b, env, v_keep, vd)?;
@@ -2152,7 +2267,7 @@ fn certify_and_reend_vertex_group(
         b.edge_mut(n)?.interval = nat;
         remake_trims_certified(k, b, n, &gaps)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 fn eu_vertex(b: &Brep, eu: EdgeuseId) -> Result<Option<VertexId>> {
@@ -2164,6 +2279,7 @@ fn eu_vertex(b: &Brep, eu: EdgeuseId) -> Result<Option<VertexId>> {
 
 /// Attempts to merge two close opposite vertices `v_a != v_b` of consecutive edges `(eu_a, eu_b)`
 /// meeting at `v_shared`, then immediately folds the resulting equal-endpoint hairpin.
+#[allow(clippy::too_many_arguments)]
 fn try_vertex_close_merge_and_fold(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2172,6 +2288,7 @@ fn try_vertex_close_merge_and_fold(
     loop_id: LoopId,
     eu_a: EdgeuseId,
     eu_b: EdgeuseId,
+    refused: &mut RefusedReends,
 ) -> Result<Option<(f64, bool)>> {
     let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
         return Ok(None);
@@ -2224,19 +2341,26 @@ fn try_vertex_close_merge_and_fold(
     }
 
     for target_p in [p_mid, p_keep, p_drop] {
+        // Certified first, on `b` as it is: a target refused here (most are) costs no rollback
+        // snapshot or check of `b` (#32995). An error refuses it, as one inside the guard did.
+        // One refused on `b` as it is, from the other face's loop, is refused again unasked.
+        let key = RefusedReends::key(v_keep, Some(v_drop), target_p, &[e_a, e_b]);
+        if refused.was_refused(b, &key) {
+            continue;
+        }
+        let plan = match plan_reend_vertex_group(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b])
+        {
+            Ok(Some(plan)) => plan,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) => {
+                refused.note_refused(b, key);
+                continue;
+            }
+            Err(_) => continue,
+        };
         let mut bound_out = 0.0_f64;
         let ok = try_with_rollback_env(k, b, env, 0.0, 0.0, &watch, |k, b, env| {
-            if !certify_and_reend_vertex_group(
-                k,
-                b,
-                env,
-                v_keep,
-                Some(v_drop),
-                target_p,
-                &[e_a, e_b],
-            )? {
-                return Ok(false);
-            }
+            apply_reend_plan(k, b, env, plan)?;
             let Some(folded_bound) =
                 try_fold_equal_pair(k, b, env, face, loop_id, eu_a, eu_b, true)?
             else {
@@ -2332,16 +2456,36 @@ fn try_split_hairpin(
             if (snap_to.is_some() && !snap) || (snap_to.is_none() && tried_as_found) {
                 continue;
             }
+            // Certified first, on `b` as it is, as the pinched-vertex merge does: as found, the
+            // split's certification only reads `b`; snapped, the re-end of `v_mid`'s edges does,
+            // and the split is certified on the re-ended edges inside the guard. A candidate
+            // refused here costs no rollback snapshot (#32995). An error refuses it, as one
+            // inside the guard did.
+            let (reend, mut split) = match snap_to {
+                Some(p) => match plan_reend_vertex_group(k, b, v_mid, None, p, &[]) {
+                    Ok(Some(plan)) => (Some(plan), None),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(None) | Err(_) => continue,
+                },
+                None => match coincident_edges::certify_split_hairpin(k, b, face, &sides) {
+                    Ok(Some(plan)) => (None, Some(plan)),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(None) | Err(_) => continue,
+                },
+            };
             let mut bound_out = 0.0_f64;
             let mut collapsed_bound_out: Option<f64> = None;
             let ok = try_with_rollback_env(k, b, env, long_tol, max_v_tol, &watch, |k, b, env| {
-                if let Some(p) = snap_to {
-                    if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
-                        return Ok(false);
-                    }
+                if let Some(plan) = reend {
+                    apply_reend_plan(k, b, env, plan)?;
                 }
-                let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
-                else {
+                // Snapped, the split is certified on the re-ended edges.
+                let plan = if let Some(plan) = split.take() {
+                    Some(plan)
+                } else {
+                    coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+                };
+                let Some(plan) = plan else {
                     return Ok(false);
                 };
                 let Ok(d) = coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
@@ -2403,6 +2547,7 @@ fn fold_hairpins_round(
     healed: &mut Healed,
 ) -> Result<bool> {
     let mut any = false;
+    let mut refused = RefusedReends::default();
     let faces = p1::faces(b, None)?;
     for f in faces {
         k.check_cancelled(OP)?;
@@ -2477,9 +2622,16 @@ fn fold_hairpins_round(
                     }
 
                     // 2. Pinched vertex-close merge + fold.
-                    if let Some((d, skipped)) =
-                        try_vertex_close_merge_and_fold(k, b, env, f, loop_id, eu_a, eu_b)?
-                    {
+                    if let Some((d, skipped)) = try_vertex_close_merge_and_fold(
+                        k,
+                        b,
+                        env,
+                        f,
+                        loop_id,
+                        eu_a,
+                        eu_b,
+                        &mut refused,
+                    )? {
                         healed.partial_folded_hairpins += 1;
                         if skipped {
                             healed.collapsed_sliver_vertices += 1;
@@ -3079,6 +3231,86 @@ mod tests {
         );
     }
 
+    /// A short arc of radius 5 and its chord, the two sides of a thin flat face (#36322), and
+    /// the arc's rise over the chord, `5 (1 - cos h)` for the half angle `h`: their largest gap.
+    /// `tan(h / 2)` is 1/100, so `cos h` is 9999/10001 and `sin h` is 200/10001.
+    fn arc_and_chord() -> (Curve, Curve, f64) {
+        let (cos, sin) = (9999.0 / 10001.0, 200.0 / 10001.0);
+        let (x, y) = (5.0 * cos, 5.0 * sin);
+        // The arc's rational Bezier form: the middle control point where the end tangents
+        // meet, at 5 / cos h, weighted by cos h (stored multiplied by it).
+        let cpts = [(x, -y, 1.0), (5.0, 0.0, cos), (x, y, 1.0)]
+            .map(|(x, y, w)| CPoint { x, y, z: 0.0, w })
+            .to_vec();
+        let nurb = Nurbs::new(cpts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).expect("arc nurb");
+        let arc = Curve::from(BSplineCurve::from_nurb(nurb, 3, true));
+        let (start, end) = (Point3::new(x, -y, 0.0), Point3::new(x, y, 0.0));
+        let chord = Curve::from(Line::create_line_segment(3, start, end, None).expect("chord"));
+        (arc, chord, 10.0 / 10001.0)
+    }
+
+    /// An arc and its chord are proved farther apart than any tolerance under the arc's rise,
+    /// in either order and direction, and never than one over it.
+    #[test]
+    fn two_curves_are_proved_apart_only_under_their_true_gap() {
+        let (arc, chord, rise) = arc_and_chord();
+        let iv = chord.natural_interval();
+        for along in [[iv.min(), iv.max()], [iv.max(), iv.min()]] {
+            for (share, apart) in [(0.01, true), (0.9, true), (1.001, false), (10.0, false)] {
+                let tol = share * rise;
+                let ab =
+                    super::bounds::proved_apart(&arc, [0.0, 1.0], &chord, along, tol).expect("ok");
+                let ba =
+                    super::bounds::proved_apart(&chord, along, &arc, [0.0, 1.0], tol).expect("ok");
+                assert_eq!((ab, ba), (apart, apart), "{share} of the rise, {along:?}");
+            }
+            let nan = super::bounds::proved_apart(&arc, [0.0, 1.0], &chord, along, f64::NAN);
+            assert!(!nan.expect("ok"), "nothing is proved against a NaN");
+        }
+    }
+
+    /// The two sides of a thin face whose gap is over the tolerance are refused by the proof
+    /// that they lie apart, with no bound of how far (#36322: finding that bound for every such
+    /// face of a body was nearly the whole repair). Within the tolerance they are still bounded.
+    #[test]
+    fn the_sides_of_a_thin_face_wider_than_the_tolerance_get_no_bound() {
+        let k = Kernel::default();
+        let (arc, chord, rise) = arc_and_chord();
+        let iv = chord.natural_interval();
+        let distance = |tol: f64| {
+            let along = [iv.min(), iv.max()];
+            bounded_curve_distance_within(&k, &arc, [0.0, 1.0], &chord, along, tol).expect("ok")
+        };
+        assert_eq!(distance(1e-5), None);
+        let bound = distance(2.0 * rise).expect("a bound within the tolerance");
+        assert!(
+            (rise * (1.0 - 1e-9)..=2.0 * rise).contains(&bound),
+            "{bound} against a rise of {rise}"
+        );
+    }
+
+    /// A repair stopped while the two sides of a thin face are proved apart says that it was
+    /// stopped, not that the face was refused.
+    #[test]
+    fn a_stop_while_two_sides_are_proved_apart_is_not_a_refusal() {
+        let (arc, chord, _) = arc_and_chord();
+        let iv = chord.natural_interval();
+        let token = crate::kernel::CancelToken::new();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token.clone());
+        let distance = |k: &Kernel| {
+            let along = [iv.min(), iv.max()];
+            bounded_curve_distance_within(k, &arc, [0.0, 1.0], &chord, along, 1e-5)
+        };
+        assert_eq!(distance(&k).expect("ok"), None);
+        token.cancel();
+        let stopped = distance(&k);
+        assert!(
+            matches!(stopped, Err(crate::SolidError::Cancelled { .. })),
+            "{stopped:?}"
+        );
+    }
+
     #[test]
     fn midline_curve_pins_endpoints_and_halves_separation() {
         let k = Kernel::default();
@@ -3606,5 +3838,275 @@ mod tests {
             .evaluate_point(&k, 0.5 * (m_ivl.min() + m_ivl.max()))
             .expect("eval");
         assert!((m_mid.y - 1.5e-3).abs() < 1e-6, "m_mid={m_mid:?}");
+    }
+
+    /// A pin 1e-3 by 1e-3 across and 10 long, whose four top corners have a tolerance of 2e-3:
+    /// every two corners across a top diagonal are within tolerance of each other, so each two
+    /// edges in a row round the top are a pinched-vertex candidate. Merging the corners moves
+    /// the edges that meet them 5e-4 off their faces, past half their own tolerance, so the
+    /// candidate's certification refuses each of its three targets. Returns the pin and its top.
+    fn pin_with_wide_top_corners(
+        k: &mut Kernel,
+    ) -> (crate::topology::Brep, crate::topology::FaceId) {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::{brep::p1, vertex};
+
+        let mut b = create_box(k, Point3::ZERO, 1e-3, 1e-3, 10.0).unwrap();
+        for v in b.vertex_list().to_vec() {
+            if vertex::point(&b, v).unwrap().z > 5.0 {
+                b.vertex_mut(v).unwrap().tolerance = 2e-3;
+            }
+        }
+        let top = p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                crate::topology::face::p4::vertices(&b, f, None, false, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&v| vertex::point(&b, v).unwrap().z > 5.0)
+            })
+            .unwrap();
+        (b, top)
+    }
+
+    /// A pinched-vertex candidate that its certification refuses costs no copy of the body
+    /// (#32995): with one copy of the whole body per target, the heal of a body with many such
+    /// candidates grew with the candidates times the body's size.
+    #[test]
+    fn a_pinched_vertex_candidate_refused_by_its_certification_copies_no_body() {
+        use crate::geom::attribute::AttributeStore;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::object::ObjectRef;
+        use crate::topology::edge::NotifyEnv;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::face::p2 as face2;
+        use crate::topology::loopuse as lu1;
+        use crate::topology::topology::NotifyRecords;
+        use crate::topology::{edge, vertex, vertexuse};
+
+        let mut k = Kernel::default();
+        let (mut b, top) = pin_with_wide_top_corners(&mut k);
+        let edges_before = b.edge_list().len();
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let key_of = |_: crate::error::EntityRef| ObjectRef {
+            type_code: edge::TYPE,
+            key: ObjectKey(7),
+        };
+        let mut env = NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        let loops = face2::loops(&b, top, false, None).unwrap();
+        let (lu0, Some(_)) = lu1::loop_loopuses(&b, loops[0]).unwrap() else {
+            panic!("the top's loop has its two uses");
+        };
+        let eus = lu1::edgeuses(&b, lu0, None, None).unwrap();
+        assert_eq!(eus.len(), 4);
+        k.work_counters.reset();
+        for i in 0..eus.len() {
+            let (eu_a, eu_b) = (eus[i], eus[(i + 1) % eus.len()]);
+            // a candidate: the corners across the top's diagonal, within tolerance, no edge between
+            let start = |eu| vertexuse::vertex(&b, eu1::vertexuse(&b, eu).unwrap().unwrap());
+            let va = start(eu_a).unwrap().unwrap();
+            let vb = start(eus[(i + 2) % eus.len()]).unwrap().unwrap();
+            let gap = super::bounds::points(
+                vertex::point(&b, va).unwrap(),
+                vertex::point(&b, vb).unwrap(),
+            )
+            .unwrap();
+            assert!(gap < 2e-3 && !super::has_edge_between(&b, va, vb).unwrap());
+            let folded = super::try_vertex_close_merge_and_fold(
+                &mut k,
+                &mut b,
+                &mut env,
+                top,
+                loops[0],
+                eu_a,
+                eu_b,
+                &mut super::RefusedReends::default(),
+            )
+            .unwrap();
+            assert!(folded.is_none(), "pair {i} was healed: {folded:?}");
+        }
+        assert_eq!(k.work_counters.heal_candidate_snapshots(), 0);
+        assert_eq!(k.work_counters.heal_candidate_checks(), 0);
+        assert_eq!(b.edge_list().len(), edges_before);
+        assert!(b
+            .edge_list()
+            .iter()
+            .all(|&e| edge::tolerance(&b, e).unwrap() < 1e-3));
+    }
+
+    /// The checks of the body as it was before a candidate edit are made only for an edit that
+    /// its rollback guard keeps up to them (#32995): one refused by the edit itself costs
+    /// none, one kept costs them once, and both leave the body as they should.
+    #[test]
+    fn a_refused_candidate_edit_checks_nothing_of_the_body_before_it() {
+        let mut k = Kernel::default();
+        let (mut b, top) = pin_with_wide_top_corners(&mut k);
+        let faces = crate::topology::brep::p1::faces(&b, None).unwrap();
+        let moved = b.vertex_list()[0];
+        let at = crate::topology::vertex::point(&b, moved).unwrap();
+        k.work_counters.reset();
+        let kept = super::try_with_rollback(&mut k, &mut b, 0.0, 0.0, &faces, |_, b| {
+            b.vertex_mut(moved)?.point = Point3::new(at.x + 1.0, at.y, at.z);
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!kept);
+        assert_eq!(crate::topology::vertex::point(&b, moved).unwrap(), at);
+        assert_eq!(k.work_counters.heal_candidate_snapshots(), 1);
+        assert_eq!(k.work_counters.heal_candidate_checks(), 0);
+
+        let kept =
+            super::try_with_rollback(&mut k, &mut b, 0.0, 0.0, &[top], |_, _| Ok(true)).unwrap();
+        assert!(kept, "an edit that changes nothing is kept");
+        assert_eq!(k.work_counters.heal_candidate_checks(), 1);
+    }
+
+    /// A notifying environment over fresh records, for a candidate edit made in a test.
+    fn with_env<R>(f: impl FnOnce(&mut crate::topology::edge::NotifyEnv<'_>) -> R) -> R {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::object::ObjectRef;
+        use crate::topology::topology::NotifyRecords;
+
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let key_of = |_: crate::error::EntityRef| ObjectRef {
+            type_code: crate::topology::edge::TYPE,
+            key: ObjectKey(7),
+        };
+        let mut env = crate::topology::edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        f(&mut env)
+    }
+
+    /// The edge uses in order round the first loop of `face`, from its first use.
+    fn loop_edgeuses(
+        b: &crate::topology::Brep,
+        face: crate::topology::FaceId,
+    ) -> (crate::topology::LoopId, Vec<crate::topology::EdgeuseId>) {
+        use crate::topology::face::p2 as face2;
+        use crate::topology::loopuse as lu1;
+
+        let loops = face2::loops(b, face, false, None).unwrap();
+        let (lu0, _) = lu1::loop_loopuses(b, loops[0]).unwrap();
+        (loops[0], lu1::edgeuses(b, lu0, None, None).unwrap())
+    }
+
+    /// A pinched pair refused on the body as it is is refused again unasked from the loop of
+    /// the other face its edges bound, with the same vertices and targets, until the body is
+    /// written (#32995): half the certifications of a heal of a ring of such pairs repeated one.
+    #[test]
+    fn a_refused_pinched_pair_is_not_certified_again_until_the_body_changes() {
+        use crate::topology::vertex;
+
+        let mut k = Kernel::default();
+        let (mut b, top) = pin_with_wide_top_corners(&mut k);
+        let (loop_id, eus) = loop_edgeuses(&b, top);
+        let mut refused = super::RefusedReends::default();
+        with_env(|env| {
+            let folded = super::try_vertex_close_merge_and_fold(
+                &mut k,
+                &mut b,
+                env,
+                top,
+                loop_id,
+                eus[0],
+                eus[1],
+                &mut refused,
+            )
+            .unwrap();
+            assert!(folded.is_none(), "{folded:?}");
+        });
+        // Its three targets, each refused by its certification, are remembered.
+        assert_eq!(refused.refused.len(), 3);
+        let noted: Vec<super::ReendKey> = refused.refused.iter().cloned().collect();
+        for key in &noted {
+            assert!(refused.was_refused(&b, key));
+            // the edges skipped are a set: the other order is the same re-end
+            let (v_keep, v_drop, p, skip) = key.clone();
+            let mut other = skip.clone();
+            other.reverse();
+            let p = Point3::new(
+                f64::from_bits(p[0]),
+                f64::from_bits(p[1]),
+                f64::from_bits(p[2]),
+            );
+            assert!(refused.was_refused(&b, &super::RefusedReends::key(v_keep, v_drop, p, &other)));
+        }
+        // Any write to the body forgets them, even one that changes nothing.
+        let v = b.vertex_list()[0];
+        let tol = vertex::tolerance(&b, v).unwrap();
+        b.vertex_mut(v).unwrap().tolerance = tol;
+        assert!(noted.iter().all(|key| !refused.was_refused(&b, key)));
+        assert!(refused.refused.is_empty());
+    }
+
+    /// A split hairpin that its certification refuses costs no copy of the body (#32995), as a
+    /// refused pinched pair costs none. A triangular prism 10 long whose triangle's apex stands
+    /// 1e-3 over its long side, with the apex's tolerance 2e-3: at each of the triangle's sharp
+    /// corners, its long side and the short side to the apex are a split-hairpin candidate,
+    /// refused by its certification. Before, each candidate took a copy of the whole body.
+    #[test]
+    fn a_split_hairpin_refused_by_its_certification_copies_no_body() {
+        use crate::primitive::api_primitives::create_wedge;
+        use crate::topology::{brep::p1, edge, vertex};
+
+        let mut k = Kernel::default();
+        let mut b = create_wedge(
+            &mut k,
+            Point3::ZERO,
+            [10.0, 1e-3, 10.0],
+            [4.0, 4.0],
+            [0.0, 10.0],
+        )
+        .unwrap();
+        for v in b.vertex_list().to_vec() {
+            if vertex::point(&b, v).unwrap().y > 5e-4 {
+                b.vertex_mut(v).unwrap().tolerance = 2e-3;
+            }
+        }
+        let edges_before = b.edge_list().len();
+        let triangles: Vec<_> = p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| loop_edgeuses(&b, f).1.len() == 3)
+            .collect();
+        assert_eq!(triangles.len(), 2);
+        k.work_counters.reset();
+        let mut candidates = 0;
+        for f in triangles {
+            let (loop_id, eus) = loop_edgeuses(&b, f);
+            for i in 0..eus.len() {
+                let (eu_a, eu_b) = (eus[i], eus[(i + 1) % eus.len()]);
+                candidates +=
+                    super::coincident_edges::split_hairpin_sides(&b, f, loop_id, eu_a, eu_b)
+                        .unwrap()
+                        .len();
+                let split = with_env(|env| {
+                    super::try_split_hairpin(&mut k, &mut b, env, f, loop_id, eu_a, eu_b).unwrap()
+                });
+                assert!(
+                    split.is_none(),
+                    "face {f:?}, pair {i} was healed: {split:?}"
+                );
+            }
+        }
+        assert!(candidates > 0);
+        assert_eq!(k.work_counters.heal_candidate_snapshots(), 0);
+        assert_eq!(b.edge_list().len(), edges_before);
+        assert!(b
+            .edge_list()
+            .iter()
+            .all(|&e| edge::tolerance(&b, e).unwrap() < 1e-3));
     }
 }

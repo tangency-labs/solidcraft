@@ -36,6 +36,8 @@
 //! - No executive state; no global state; no input-driven recursion; cancellation is polled
 //!   in refinement and branch loops.
 
+use std::collections::BTreeSet;
+
 use solidcore_kernel::curve::curve::p1::GlobalPointSolveOptions;
 use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::ellipse::{Ellipse, EllipseOptions};
@@ -68,7 +70,7 @@ use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::brep::p3::with_nurb;
 use solidcore_kernel::topology::edge;
 use solidcore_kernel::topology::edgeuse::{p1 as eu1, p2 as eu2, p3 as eu3};
-use solidcore_kernel::topology::{vertexuse, Brep, EdgeuseId, VertexId};
+use solidcore_kernel::topology::{face, loopuse, vertexuse, Brep, EdgeuseId, VertexId};
 
 use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
@@ -239,6 +241,94 @@ fn proof_surface_at_displacement(
     Ok(None)
 }
 
+/// Whether the two faces of an edge (its uses `eu_a`, `eu_b`) turn sharply across it: the
+/// kernel's tangent-sector test fails at `tangency_tol_rad`, or their normals part by more than
+/// it at any of five stations along the edge, each compared at one edge parameter. The fast
+/// reject of [`classify_edge_pair`], which proves the edges this passes tangent or not; the
+/// joined sheet offset (tangency-labs/solidcraft#32027) sends a sheet with one such edge to the
+/// construction.
+///
+/// # Errors
+///
+/// Propagates kernel cancellation, missing edge topology and binormal errors.
+pub fn edge_turns_sharply(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    tangency_tol_rad: f64,
+) -> Result<bool> {
+    let e_id = eu1::edge(brep, eu_a)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
+    let orig_ivl = edge::interval(brep, e_id)?;
+    let tol_deg = tangency_tol_rad.abs() * 180.0 / PI;
+    if !eu2::is_tangent_sector(k, brep, eu_a, tol_deg, false, true)? {
+        return Ok(true);
+    }
+    let cos_thresh = det::cos(tangency_tol_rad.abs());
+    let binorm_opts = eu3::BinormalOptions::default();
+    for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        k.check_cancelled(OP)?;
+        // Evaluate BOTH edgeuses at the same edge curve parameter so they are compared at the
+        // same physical point along the shared edge.
+        let param = orig_ivl.evaluate(frac);
+        let eval_a = eu3::evaluate_binormal(k, brep, eu_a, param, false, &binorm_opts)?;
+        let eval_b = eu3::evaluate_binormal(k, brep, eu_b, param, false, &binorm_opts)?;
+        let na = eval_a.face_normal.unitize()?;
+        let nb = eval_b.face_normal.unitize()?;
+        if na.dot(nb) < cos_thresh {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether any edge between two faces of `brep` turns sharply ([`edge_turns_sharply`]), each
+/// edge's two uses paired as Stage S2 pairs them: a use in a face's outer faceuse with its
+/// radial use, taken in the other face's outer faceuse. A sheet with no such edge offsets face
+/// by face exactly; one with an edge here goes to the construction (#32027).
+///
+/// # Errors
+///
+/// Propagates kernel cancellation, missing topology and binormal errors.
+pub fn brep_turns_sharply(k: &Kernel, brep: &mut Brep, tangency_tol_rad: f64) -> Result<bool> {
+    let mut seen = BTreeSet::new();
+    for f in brep.face_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let Some(fu) = face::p2::outer_faceuse(brep, f)?.or(brep.face(f)?.faceuse) else {
+            continue;
+        };
+        for lu in brep.faceuse(fu)?.loopuses.clone() {
+            if !loopuse::is_edge_loopuse(brep, lu)? {
+                continue;
+            }
+            for eu_a in eu1::loopuse_edgeuses(brep, lu)? {
+                let (Some(e), Some(eu_b)) = (eu1::edge(brep, eu_a)?, eu1::radial(brep, eu_a)?)
+                else {
+                    continue;
+                };
+                // A lamina edge has no other face; each edge between two faces once.
+                let Some(fb) = eu1::face(brep, eu_b)? else {
+                    continue;
+                };
+                if fb == f || !seen.insert(e) {
+                    continue;
+                }
+                let fu_b = face::p2::outer_faceuse(brep, fb)?.or(brep.face(fb)?.faceuse);
+                let eu_b = if eu1::faceuse(brep, eu_b)? == fu_b {
+                    eu_b
+                } else {
+                    eu1::mate(brep, eu_b)?.unwrap_or(eu_b)
+                };
+                if edge_turns_sharply(k, brep, eu_a, eu_b, tangency_tol_rad)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Classifies a manifold edge between `eu_a` (on `sheet_a`) and `eu_b` (on `sheet_b`).
 ///
 /// Uses `edge::interval` to map stations into the edge's real parameter range, checks
@@ -267,7 +357,6 @@ pub fn classify_edge_pair(
 
     let e_id = eu1::edge(brep, eu_a)?
         .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
-    let orig_ivl = edge::interval(brep, e_id)?;
     let orig_curve = brep
         .edge(e_id)?
         .curve
@@ -275,25 +364,8 @@ pub fn classify_edge_pair(
         .ok_or_else(|| failed(OffsetFailure::EdgeHasNoCurve { edge: Some(e_id) }))?;
 
     // 1. Fast reject via solidcore's own tangent-sector test + mapped-parameter normal check.
-    let tol_deg = options.tangency_tol_rad.abs() * 180.0 / PI;
-    if !eu2::is_tangent_sector(k, brep, eu_a, tol_deg, false, true)? {
+    if edge_turns_sharply(k, brep, eu_a, eu_b, options.tangency_tol_rad)? {
         return Ok(MitreKind::Sharp);
-    }
-
-    let cos_thresh = det::cos(options.tangency_tol_rad.abs());
-    let binorm_opts = eu3::BinormalOptions::default();
-    for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
-        k.check_cancelled(OP)?;
-        // Evaluate BOTH edgeuses at the same edge curve parameter so they are compared at the
-        // same physical point along the shared edge.
-        let param = orig_ivl.evaluate(frac);
-        let eval_a = eu3::evaluate_binormal(k, brep, eu_a, param, false, &binorm_opts)?;
-        let eval_b = eu3::evaluate_binormal(k, brep, eu_b, param, false, &binorm_opts)?;
-        let na = eval_a.face_normal.unitize()?;
-        let nb = eval_b.face_normal.unitize()?;
-        if na.dot(nb) < cos_thresh {
-            return Ok(MitreKind::Sharp);
-        }
     }
 
     let equal_disp = (sheet_a.displacement - sheet_b.displacement).abs() <= tol;
@@ -1912,7 +1984,8 @@ fn reanchor_closed_curve(
 /// # Errors
 ///
 /// Propagates [`closest_param_on_curve`], `Curve::trim`, and reversal errors (never silently
-/// returns an untrimmed curve on error).
+/// returns an untrimmed curve on error); [`OffsetFailure::Defect`] for a span that collapses,
+/// or a seam-crossing arc that collapses.
 pub fn trim_curve_between_points(
     k: &Kernel,
     curve: &Curve,
@@ -2058,6 +2131,29 @@ pub(crate) fn curve_to_bspline_rail(
     }
 }
 
+/// The defect of a step wall one of whose rails has collapsed to a point beside an open one
+/// (its ends and its quarter points all within the seam test of its start).
+pub const STEP_WALL_RAIL_COLLAPSED: &str =
+    "a step-wall rail collapsed to a point beside an open one";
+
+/// Whether `rail` over `ivl`, starting at `start`, stays within `within` of its start at its
+/// quarter points and end: a rail of no length, where a closed rail goes round and comes back.
+fn rail_collapsed(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: Extent1d,
+    start: Point3,
+    within: f64,
+) -> Result<bool> {
+    for step in 1..=4 {
+        let t = ivl.min() + 0.25 * f64::from(step) * ivl.length();
+        if rail.evaluate_point(k, t)?.distance(start) > within {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Unified ruled step-wall surface between `rail_from` and `rail_to`, used identically for
 /// tangent open-face steps (D1/D2) and thicken lamina edges (§1.2, §4).
 ///
@@ -2089,9 +2185,20 @@ pub fn build_step_wall_surface(
     let from_closed = from_p0.distance(from_p1) <= seam_tol;
     let to_closed = to_p0.distance(to_p1) <= seam_tol;
     if from_closed != to_closed {
-        return Err(failed(OffsetFailure::Defect {
-            why: "step-wall rails must either both be closed or both be open",
-        }));
+        // A rail whose ends meet only because it is shorter than `seam_tol` is not closed: it
+        // has collapsed (a free edge's offset on a face closing to nothing at its mitres), and
+        // is said so, not as a closed rail beside an open one.
+        let (rail, ivl, start) = if from_closed {
+            (rail_from, ivl_from, from_p0)
+        } else {
+            (rail_to, ivl_to, to_p0)
+        };
+        let why = if rail_collapsed(k, rail, ivl, start, seam_tol)? {
+            STEP_WALL_RAIL_COLLAPSED
+        } else {
+            "step-wall rails must either both be closed or both be open"
+        };
+        return Err(failed(OffsetFailure::Defect { why }));
     }
     let (aligned_to, aligned_ivl_to) = if from_closed {
         let (t2_start, p2_start, _) = closest_param_on_curve(k, rail_to, ivl_to, from_p0, tol)?;
@@ -2291,8 +2398,17 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<(Point3, f64)>>> {
 /// rail collapsed onto an apex has none) and which the kernel's face caches would otherwise
 /// subdivide. Its frame is the first point, the direction to the point furthest from it and the
 /// square direction towards the point furthest off that line; its domain is the points' box in
-/// that frame widened by `tol`, so it covers every trim; it carries its NURB (the bilinear net
-/// over the domain).
+/// that frame widened by a quarter of the net's extent, so it covers every trim with room for
+/// the closedness check; it carries its NURB (the bilinear net over the domain).
+///
+/// The room is what lets [`curve_on_surfaces`] prove an edge that runs along the box's border
+/// (one side of a corner step's triangle always does): the check encloses each piece of the edge
+/// in a box along the world's axes and counts how far that box reaches past the domain. With only
+/// `tol` of room, an edge askew to those axes had to be cut into pieces about `tol` long, more
+/// than the check may examine, and the corner was refused
+/// (`a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner` in solidcore-ops). No
+/// two of the points are further apart than twice the extent and the check starts from sixteenths
+/// of an edge, so a straight edge's boxes reach at most an eighth of the extent past it.
 ///
 /// # Errors
 ///
@@ -2343,7 +2459,8 @@ fn plane_of_ruled_net(net: &[(Point3, f64)], tol: f64) -> Result<Option<(Surface
         let (u, v) = (d.dot(x), d.dot(y));
         (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
     }
-    let domain = Extent2d::from_bounds(u0 - tol, v0 - tol, u1 + tol, v1 + tol);
+    let room = tol + 0.25 * len;
+    let domain = Extent2d::from_bounds(u0 - room, v0 - room, u1 + room, v1 + room);
     let mut plane = Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &domain);
     plane.make_nurb()?;
     Ok(Some((Surface::from(plane), bound)))
@@ -2594,4 +2711,51 @@ pub fn edgeuse_vertices(brep: &Brep, eu: EdgeuseId) -> Result<(VertexId, VertexI
     let vu1 = eu1::vertexuse(brep, mate)?.ok_or_else(missing_v)?;
     let v1 = vertexuse::vertex(brep, vu1)?.ok_or_else(missing_v)?;
     Ok((v0, v1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed square, 10 a side, as a degree-1 B-spline over `[0, 1]` with a span per side
+    /// (40 units of curve per unit of parameter), its seam at the corner `(0, 0)`. The points
+    /// at parameters `5e-7` and `1 - 5e-7` are `(2e-5, 0)` and `(0, 2e-5)`: `2.8e-5` apart,
+    /// more than `tol = 1e-5`, so distinct. The arc between them across the seam is the
+    /// shorter (`1e-6` of parameter against `1 - 1e-6`), two pieces each `2e-5` long and each
+    /// `5e-7` of parameter, under the cutoff `1e-6 (1 + 1) = 2e-6`. So the trim is that arc:
+    /// it starts at `(2e-5, 0)`, ends at `(0, 2e-5)` and its middle is the seam corner, never
+    /// the whole loop (whose middle is the far corner `(10, 10)`).
+    #[test]
+    fn a_short_arc_across_a_closed_splines_seam_is_not_the_whole_loop() {
+        let k = Kernel::default();
+        let corner = |x: f64, y: f64| CPoint::new(x, y, 0.0, 1.0);
+        let pw = [
+            corner(0.0, 0.0),
+            corner(10.0, 0.0),
+            corner(10.0, 10.0),
+            corner(0.0, 10.0),
+            corner(0.0, 0.0),
+        ];
+        let knots = [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let square = Curve::from(BSplineCurve::from_data(3, 4, 6, 1, &pw, &knots).unwrap());
+        let ivl = square.natural_interval();
+        let tol = 1e-5;
+        let p_start = Point3::new(2e-5, 0.0, 0.0);
+        let p_end = Point3::new(0.0, 2e-5, 0.0);
+        let (arc, arc_ivl) =
+            trim_curve_between_points(&k, &square, ivl, p_start, p_end, None, tol).unwrap();
+        let start = arc.evaluate_point(&k, arc_ivl.min()).unwrap();
+        let end = arc.evaluate_point(&k, arc_ivl.max()).unwrap();
+        assert!(start.distance(p_start) <= tol, "start {start:?}");
+        assert!(end.distance(p_end) <= tol, "end {end:?}");
+        // every point of the arc lies within its two ends' `2e-5` of the seam corner
+        for i in 0..=8 {
+            let t = arc_ivl.min() + arc_ivl.length() * f64::from(i) / 8.0;
+            let p = arc.evaluate_point(&k, t).unwrap();
+            assert!(
+                p.distance(Point3::new(0.0, 0.0, 0.0)) <= 2e-5 + tol,
+                "at {t}: {p:?}"
+            );
+        }
+    }
 }

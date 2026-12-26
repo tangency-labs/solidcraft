@@ -65,6 +65,7 @@ fn schemas_and_the_key_check_agree() {
             "distance",
             "distance2",
             "flip",
+            "free_ends",
             "instances",
             "param",
             "param2",
@@ -188,7 +189,7 @@ fn strict_keeps_todays_errors() {
         ("sketch.offset", json!({"curves": null, "distance": 1})),
         ("sketch.offset", json!({"curves": 5, "distance": 1})),
         ("sketch.offset", json!({"curves": [5], "distance": 1})),
-        ("sketch.offset", json!({"curves": many(501, json!("l1")), "distance": 1})),
+        ("sketch.offset", json!({"curves": many(2001, json!("l1")), "distance": 1})),
         ("sketch.offset", json!({"curves": ["l1"]})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": true})),
         ("sketch.offset", json!({"curves": ["l1"], "distance": ""})),
@@ -234,6 +235,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.scale", json!({"entities": ["l1"], "factor": 0})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": "2"})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": 1e6})),
+        ("sketch.scale", json!({"entities": ["l1"], "factor": 1e12})),
+        ("sketch.scale", json!({"entities": ["l1"], "factor": 1e-12})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": 2, "base": true})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": 2, "base": [1]})),
         ("sketch.scale", json!({"factor": 2})),
@@ -313,7 +316,7 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": [[0, 1]]})), none);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": [[0, 1]], "at": 5})), none);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "at": [0, 1]})), none);
-    assert_eq!(warnings("sketch.break", json!({"curve": "l1", "at": 5})), ["`at` must be a point [x, y]"]);
+    assert_eq!(warnings("sketch.break", json!({"curve": "l1", "at": 5})), ["`at` must be a point [x, y] of numbers (each below 1e9 in size)"]);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": null, "at": [0, 1]})), ["`points` must be a list of points"]);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": [5]})), ["`points` must contain [x, y] points"]);
     // Extend: the two-curve form when `curves` is there.
@@ -328,7 +331,10 @@ fn the_types_read_each_key_as_the_handler_does() {
         warnings("sketch.extend", json!({"curves": ["l1", "l2"], "at": [0, 1]})),
         ["with `curves`, `at` is one point per curve: [[x,y],[x,y]]"]
     );
-    assert_eq!(warnings("sketch.extend", json!({"curve": "l1", "at": [[0, 1], [1, 2]]})), ["`at` must be a point [x, y]"]);
+    assert_eq!(
+        warnings("sketch.extend", json!({"curve": "l1", "at": [[0, 1], [1, 2]]})),
+        ["`at` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     // Fillet and chamfers: `points` when it is a list; otherwise `point`, or `a` and `b` when
     // `point` is not text.
     assert_eq!(warnings("sketch.fillet", json!({"radius": 2, "point": "l1.end"})), none);
@@ -374,6 +380,8 @@ fn the_types_read_each_key_as_the_handler_does() {
     // A `side` that is not a point is read as left out, as the handler does.
     assert_eq!(offset(json!({"side": "left"})), none);
     assert_eq!(offset(json!({"flip": 1})), ["`flip` must be true or false"]);
+    assert_eq!(offset(json!({"free_ends": true})), none);
+    assert_eq!(offset(json!({"free_ends": "yes"})), ["`free_ends` must be true or false"]);
     assert_eq!(offset(json!({"direction": "down"})), ["unknown direction `down` (one_side, symmetric)"]);
     assert_eq!(
         offset(json!({"direction": "FLIP"})),
@@ -395,9 +403,20 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 2, "angle": -90, "center": "p1", "translate": [1, 2]})), none);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "center": [1, 2]})), none);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 0})), ["`factor` must be a positive number"]);
-    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 1e6})), ["`factor` must be a positive number"]);
+    assert_eq!(
+        warnings("sketch.transform", json!({"entities": ["l1"], "factor": 1e6})),
+        ["`factor` must be between 1e-9 and 1e6 (more than 1e-9, less than 1e6)"]
+    );
+    assert_eq!(
+        warnings("sketch.transform", json!({"entities": ["l1"], "scale_x": 1e-12})),
+        ["`scale_x` must be between 1e-9 and 1e6 (more than 1e-9, less than 1e6)"]
+    );
+    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "scale_y": -1})), ["`scale_y` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "angle": "90"})), ["`angle` must be a number (degrees)"]);
-    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a move [x, y]"]);
+    assert_eq!(
+        warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})),
+        ["`translate` must be a move [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "center": 7})), ["`center` must be [x, y] or a point id"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "sketch": false})), ["`sketch` must be an id or a name"]);
     // Mirror: a curve id, an axis, or an origin axis as an object.
@@ -502,6 +521,8 @@ fn the_schemas_take_what_the_handlers_read() {
         input_schema_for::<OffsetParams>(),
         &[
             (json!({"curves": ["l1"], "distance": 2}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": true}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": "yes"}), false),
             (json!({"curves": "l1", "distance": "w / 2", "direction": "symmetric", "instances": 3, "side": [1, 2]}), true),
             (json!({"curves": ["l1"]}), false),
             (json!({"distance": 2}), false),

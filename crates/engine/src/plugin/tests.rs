@@ -222,6 +222,31 @@ fn edit_form_accepts_approximate_pick_coordinates_without_substituting_indices()
 }
 
 #[test]
+fn edit_form_takes_vertex_picks_on_a_body_that_exists() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":20,"width":10,"height":5,"body_name":"Plate"})).unwrap();
+    let schema = json!({"type":"object","properties":{
+        "corners":{"type":"array","items":{"type":"object"},"x-solidcraft-selection":{"version":1,"accept":["vertex"]}},
+        "faces":{"type":"array","items":{"type":"object"},"x-solidcraft-selection":{"version":1,"accept":["face"]}}
+    }});
+    // A corner and a snap point off the body (a hole's centre is not on it): both name the body.
+    let corners = json!([{"type":"vertex","body":"Plate","point":[0,0,0]},{"type":"vertex","body":"Plate","point":[10,5,2.5]}]);
+    let before = s.doc.clone();
+    assert!(form_errors(&s, &schema, &json!({"corners": corners})).is_empty(), "points clicked on the body are taken in order");
+    let gone = json!([{"type":"vertex","body":"Gone","point":[0,0,0]}]);
+    assert!(matches!(form_errors(&s, &schema, &json!({"corners": gone})).get("corners"), Some(crate::schema::plugin::FormFieldError::MissingPick)));
+    // A point on no body (the origin, a sketch line's middle) is its world point alone.
+    let loose = json!([{"type":"vertex","body":"","point":[0,0,0]},{"type":"vertex","body":"","point":[5,0,0]}]);
+    assert!(form_errors(&s, &schema, &json!({"corners": loose})).is_empty(), "points on no body are taken");
+    let wrong_kind = json!([{"type":"vertex","body":"Plate","point":[0,0,0]}]);
+    assert!(
+        matches!(form_errors(&s, &schema, &json!({"faces": wrong_kind})).get("faces"), Some(crate::schema::plugin::FormFieldError::MissingPick)),
+        "a face field does not take a vertex"
+    );
+    assert_eq!(s.doc, before, "validation does not change the design");
+}
+
+#[test]
 fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
     let mut host = SolidCraftHost {
         user_data: None,
@@ -499,6 +524,42 @@ fn layout_file_matches_inline_for_install_and_package_reads() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `plugin.json` and its layout files saved with a byte order mark install and load. What the user
+/// approves still covers the files as they are, layout files included.
+#[test]
+fn a_package_saved_with_a_byte_order_mark_loads_and_keeps_its_approval_rules() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-bom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    let marked = |bytes: Vec<u8>| [b"\xEF\xBB\xBF".to_vec(), bytes].concat();
+    let mut m = panel_manifest();
+    let layout = marked(serde_json::to_vec(&m["runtime"]["ui"]["panels"][0]["layout"]).unwrap());
+    m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
+    let text = marked(serde_json::to_vec(&m).unwrap());
+    std::fs::write(dir.join("plugin.json"), &text).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
+    std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
+    let package = read_package(&dir.to_string_lossy()).unwrap();
+    assert_eq!(package.requested_limits.as_ref(), Some(&m["runtime"]["limits"]));
+    let session = Session::default();
+    assert_eq!(messages::format_limits(&session, &dir.to_string_lossy()), package.requested_limits);
+    let zip = solidcraft_io::safe_zip::write(&[
+        ("plugin.json", text.as_slice()),
+        ("plugin.wasm", b"\0asm"),
+        ("layouts/operations.json", layout.as_slice()),
+    ])
+    .unwrap();
+    let unpacked = install::unpack(&zip).unwrap();
+    assert_eq!((unpacked.manifest.id.as_str(), &unpacked.approval), ("sample", &package.approval));
+    let published = install::with_repository(unpacked, "maker/sample").unwrap();
+    assert_eq!(published.manifest.updates.unwrap().github, "maker/sample");
+    let changed = json!({"root":0,"nodes":[{"widget":{"text":"Changed"}}]});
+    std::fs::write(dir.join("layouts/operations.json"), changed.to_string()).unwrap();
+    assert_ne!(package.approval, read_package(&dir.to_string_lossy()).unwrap().approval);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths() {
     let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-refusals-{}", std::process::id()));
@@ -718,6 +779,23 @@ fn host_geometry_stays_nested_in_assemble_mode() {
 /// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
 fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
+}
+
+/// A `sketch.edit` for a sketch that is not there first closes the open sketch, as it does from a
+/// script, then fails. The plugin's run goes on and keeps that exit (#25682).
+#[test]
+fn a_failed_sketch_edit_keeps_the_exit_of_the_sketch_it_closed() {
+    let mut session = Session::default();
+    session.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+    let base = session.active_sketch.unwrap();
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    let refused = host.run_command("sketch.edit", &json!({"sketch": "Nope"}));
+    assert!(matches!(&refused, Err(HostError::CommandFailed { .. })), "{refused:?}");
+    assert_eq!(host.transaction.as_ref().unwrap().active_sketch, None, "the sketch stays closed");
+    assert_eq!(host.sketch_exits, vec![Some(base)]);
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.active_sketch, None);
 }
 
 /// A run whose only change is which component is active or which drawing is open keeps it.
@@ -1043,6 +1121,27 @@ fn panel_actions_resolve_only_the_declared_entry_and_binding() {
 }
 
 #[test]
+fn named_calls_refuse_a_key_outside_the_call_envelope() {
+    let mut session = Session::default();
+    session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
+    // An entry's parameter written beside `approval` never reached the plugin: it ran on defaults.
+    let refused = session.execute("sample.make", &json!({"approval":"reviewed","width":5})).unwrap_err().to_string();
+    assert!(refused.contains("`width`") && refused.contains("`params`"), "{refused}");
+    // Nor do plugin.run's other keys: `preview` here would have run the entry for real.
+    for key in ["param", "preview", "path", "entry", "named"] {
+        let mut call = json!({"approval":"reviewed","params":{}});
+        call[key] = json!(true);
+        let refused = resolve_call(&session, "sample.make", &call).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{key}`")), "{refused}");
+    }
+    let design = json!({"document_id":"d","revision":"r"});
+    let call = json!({"approval":"reviewed","params":{"width":5},"ui_event":null,"expected_design":design});
+    let call = resolve_call(&session, "sample.make", &call).unwrap().unwrap();
+    assert_eq!(call["params"], json!({"width":5}));
+    assert_eq!(call["expected_design"], design);
+}
+
+#[test]
 fn panel_named_calls_keep_the_explicit_event_envelope_separate_from_entry_params() {
     let mut session = Session::default();
     session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
@@ -1132,7 +1231,9 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("parameters.change", None),
         ("file.save", Some("file")),
         ("file.export_step", Some("file")),
-        ("sketch.insert_dxf", Some("file")),
+        ("sketch.insert_dxf", None),
+        ("sketch.insert_svg", None),
+        ("sketch.insert_airfoil", None),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
         ("library.places.add", Some("app")),
@@ -1157,6 +1258,70 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
     assert!(refused.contains("needs \"file\" in runtime.permissions.command_groups"), "{refused}");
     m["runtime"]["permissions"] = json!({"command_groups":["file"]});
     assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+}
+
+/// #34836: `sketch.insert_*` with inline `text` and no file `path` is an in-memory operation and
+/// needs no `file` permission; passing a `path` still requires `file`.
+#[test]
+fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><line x1="0" y1="0" x2="10" y2="0"/></svg>"#;
+    let airfoil = "Six\n1 0.002\n0.5 0.06\n0.1 0.04\n0 0\n0.1 -0.03\n0.5 -0.04\n1 -0.002\n";
+
+    for cmd in ["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"] {
+        assert_eq!(command_group(cmd), None, "{cmd}");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data"})), None, "{cmd} inline text");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": null})), None, "{cmd} null path");
+        assert_eq!(command_group_for(cmd, &json!({"path": "a.dxf"})), Some("file"), "{cmd} path");
+        assert_eq!(command_group_for(cmd, &json!({"text": "data", "path": "a.dxf"})), Some("file"), "{cmd} text+path");
+        assert_eq!(command_group_for(cmd, &json!({})), Some("file"), "{cmd} missing text");
+    }
+
+    let mut m = manifest();
+    m["runtime"]["commands"] = json!(["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+
+    let mut session = Session::default();
+    let sketch = session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let mut host = SolidCraftHost {
+        input_folders: Vec::new(),
+        session,
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.begin_transaction().unwrap();
+    host.run_command("sketch.insert_dxf", &json!({"text": dxf, "sketch": sketch})).unwrap();
+    host.run_command("sketch.insert_svg", &json!({"text": svg, "sketch": sketch})).unwrap();
+    #[cfg(feature = "solidcore")]
+    host.run_command("sketch.insert_airfoil", &json!({"text": airfoil, "chord": 50, "sketch": sketch})).unwrap();
+    #[cfg(not(feature = "solidcore"))]
+    assert!(
+        !matches!(
+            host.run_command("sketch.insert_airfoil", &json!({"text": airfoil, "chord": 50, "sketch": sketch})),
+            Err(HostError::PermissionDenied { .. })
+        ),
+        "inline airfoil text should not be blocked by permission check"
+    );
+    for (cmd, params) in [
+        ("sketch.insert_dxf", json!({"path": "a.dxf", "sketch": sketch})),
+        ("sketch.insert_dxf", json!({"text": dxf, "path": "a.dxf", "sketch": sketch})),
+        ("sketch.insert_svg", json!({"path": "a.svg", "sketch": sketch})),
+        ("sketch.insert_airfoil", json!({"path": "a.dat", "chord": 50, "sketch": sketch})),
+    ] {
+        let err = host.run_command(cmd, &params).unwrap_err();
+        assert!(matches!(&err, HostError::PermissionDenied { permission } if permission.contains("`file`")), "{cmd}: {err}");
+    }
+    host.commit_transaction().unwrap();
 }
 
 #[test]
@@ -1268,7 +1433,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(inserted.is_ok(), "read-only insert should work: {inserted:?}");
     let output = read.join("forbidden.sc");
     let write = host.run_command("file.save_as", &json!({"path":output}));
-    assert!(matches!(&write, Err(HostError::CommandFailed { .. })), "the same grant cannot save files: {write:?}");
+    assert!(matches!(&write, Err(HostError::PermissionDenied { .. })), "the same grant cannot save files: {write:?}");
     assert!(!output.exists(), "no file was written under a read-only grant");
     let output = read.join("forbidden.stl");
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
@@ -1324,7 +1489,7 @@ fn read_only_grant_refuses_step_split_to_files() {
     ] {
         let refused = host.run_command("file.insert_step", &split);
         assert!(
-            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains(&format!("needs write access to {input_shown}"))),
             "{split}: {refused:?}"
         );
     }
@@ -1388,12 +1553,123 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
                 "{path}: {refused:?}"
             );
         }
     }
     assert!(!input.join("copy.step").exists() && !root.join("copy.step").exists());
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #33495: drawing template, image, logo, export and print commands accept `grant:<name>/<path>`
+/// inside granted folders under the `file` group, with read-only grants serving readers and
+/// read-write grants required for writes, while `drawing.create` with no file template still
+/// works without the `file` group.
+#[test]
+fn drawing_file_commands_use_granted_folders_with_read_and_write_scopes() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-drawing-grants-{}", std::process::id()));
+    let (outbox, shop) = (root.join("outbox"), root.join("shop"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&shop).unwrap();
+    let svg = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">"#,
+        r#"<rect x="10" y="10" width="190" height="277" fill="none" stroke="black"/></svg>"#,
+    );
+    std::fs::write(shop.join("titleblock.svg"), svg).unwrap();
+    std::fs::write(shop.join("logo.png"), crate::drawing_pictures::tests::red_blue()).unwrap();
+
+    // Without the `file` group, `drawing.create` with no file template still succeeds, while
+    // passing a template file is refused.
+    let mut no_file = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    no_file.begin_transaction().unwrap();
+    s_box(&mut no_file);
+    let no_file_created = no_file.run_command("drawing.create", &json!({})).unwrap();
+    let no_file_sheet = no_file_created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let inline_svg = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg"})).unwrap();
+    assert!(inline_svg.get("svg").and_then(Value::as_str).is_some(), "inline SVG export works without `file`: {inline_svg}");
+    let denied_export = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg", "path": "grant:outbox/no.svg"}));
+    assert!(matches!(&denied_export, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_export:?}");
+    no_file.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    let clear_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": null}));
+    assert!(!matches!(&clear_logo, Err(HostError::PermissionDenied { .. })), "clearing a logo needs no `file`: {clear_logo:?}");
+    let denied_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"}));
+    assert!(matches!(&denied_logo, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_logo:?}");
+    let denied = no_file.run_command("drawing.create", &json!({"template": "grant:shop/custom.scdwgt"}));
+    assert!(matches!(&denied, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied:?}");
+    no_file.rollback_transaction().unwrap();
+
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), shop.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "shop".into(), folder: shop.clone(), read: true, write: false },
+    ];
+    host.begin_transaction().unwrap();
+    s_box(&mut host);
+
+    // Import SVG from read-only `shop` into writable `outbox` (and refuse writing back to `shop`).
+    let ro_write = host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:shop/bad.scdwg"}));
+    assert!(ro_write.is_err() && !shop.join("bad.scdwg").exists(), "read-only folder must not accept writes: {ro_write:?}");
+    let imported =
+        host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:outbox/imported.scdwg"})).unwrap();
+    let imported_path = std::path::PathBuf::from(imported["path"].as_str().unwrap());
+    assert!(imported_path.is_file());
+    let imported_name = imported_path.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::copy(&imported_path, shop.join(&imported_name)).unwrap();
+
+    // Start a drawing from the imported template in read-only `shop`, then save a template to `outbox`.
+    let created = host.run_command("drawing.create", &json!({"template": format!("grant:shop/{imported_name}")})).unwrap();
+    let sheet = created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let saved = host.run_command("drawing.template.save", &json!({"path": "grant:outbox/saved.scdwgt"})).unwrap();
+    assert!(outbox.join("saved.scdwgt").is_file(), "{saved}");
+    assert!(host.run_command("drawing.template.save", &json!({"path": "grant:shop/denied.scdwgt"})).is_err());
+
+    // Apply a template, place an image and a title-block logo from read-only `shop`.
+    host.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    host.run_command("drawing.image.add", &json!({"sheet": sheet, "file": "grant:shop/logo.png", "rect_mm": [10, 10, 40, 30]})).unwrap();
+    host.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"})).unwrap();
+    std::fs::copy(outbox.join("saved.scdwgt"), shop.join("saved.scdwgt")).unwrap();
+    host.run_command("drawing.template.apply", &json!({"template": "grant:shop/saved.scdwgt"})).unwrap();
+
+    // Export and print into writable `outbox`, refusing writes into read-only `shop`.
+    host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:outbox/sheet.svg"})).unwrap();
+    assert!(outbox.join("sheet.svg").is_file());
+    host.run_command("drawing.print", &json!({"path": "grant:outbox/sheet.pdf"})).unwrap();
+    assert!(outbox.join("sheet.pdf").is_file());
+    assert!(host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:shop/no.svg"})).is_err());
+    assert!(host.run_command("drawing.print", &json!({"path": "grant:shop/no.pdf"})).is_err());
+
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1444,7 +1720,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     assert_eq!(relinked["path"], json!(lib.join("other.sc").to_string_lossy()), "{relinked}");
 
     let outside = host.run_command("component.relink", &json!({"component":"Part","path":root.join("outside.sc")}));
-    assert!(matches!(&outside, Err(HostError::CommandFailed { .. })), "a design outside the folders is refused: {outside:?}");
+    assert!(matches!(&outside, Err(HostError::PermissionDenied { .. })), "a design outside the folders is refused: {outside:?}");
     let links = host.run_command("component.links", &json!({})).unwrap();
     assert_eq!(links["links"][0]["file"], json!(lib.join("other.sc").to_string_lossy()), "the refused relink changed nothing: {links}");
 
@@ -1569,7 +1845,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
     save(&mut host, &granted.join("a.sc")).unwrap();
     assert!(granted.join("a.sc").is_file());
     let outside = save(&mut host, &root.join("outside.sc")).unwrap_err();
-    assert!(matches!(outside, HostError::CommandFailed { .. }), "{outside}");
+    assert!(matches!(outside, HostError::PermissionDenied { .. }), "{outside}");
     assert!(!root.join("outside.sc").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -1698,6 +1974,33 @@ fn guest_deadline_messages_preserve_the_exact_millisecond_budget() {
         assert!(text.contains(&format!("all {budget} ms of guest time")), "{text}");
         assert_eq!(text.contains("Preferences › Plugins › Max plugin guest time (ms)"), allowed < 5000, "{text}");
         assert!(!text.contains("It asks for"), "{text}");
+    }
+}
+
+/// #39250: a plugin stopped at the most memory any plugin can have is told so. Its own request is
+/// left out, as an importer gets the most whatever it asks for, and so is the advice to raise a
+/// limit. One MiB below, the ordinary advice stands.
+#[test]
+fn a_stop_at_the_most_memory_there_is_asks_for_no_higher_limit() {
+    let most = craft_plugin::MAX_MEMORY_MIB as u64;
+    for requested in [None, Some(2048), Some(most)] {
+        let text = |allowed: u64| {
+            PluginFailure {
+                requested_limits: requested.map(|mib| json!({"memory_mib": mib})),
+                fixed_budget: false,
+                messages: Vec::new(),
+                plugin: "Sample".into(),
+                file: Some("part.f3d".into()),
+                exporting: false,
+                error: HostError::Exhausted { limit: "memory_mib".into(), allowed },
+            }
+            .text()
+        };
+        let stopped = text(most);
+        assert!(stopped.contains("4,096 MiB of memory, the most any plugin can have") && stopped.contains("smaller file"), "{stopped}");
+        assert!(["2,048", "runtime.limits", "Preferences", "approve"].iter().all(|part| !stopped.contains(part)), "{stopped}");
+        let below = text(most - 1);
+        assert!(below.contains("runtime.limits") || below.contains("Preferences"), "{below}");
     }
 }
 
@@ -1842,6 +2145,35 @@ mod native {
             s.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":approve})).unwrap()["folder"].as_str().unwrap().into()
         }
     }
+    /// A call that names an entry the plugin lacks is told which entries it has; it was told only
+    /// "unknown entry", naming neither the entry it gave nor the right ones.
+    #[test]
+    fn a_mistyped_entry_names_the_entries_the_plugin_has() {
+        let fixture = Fixture::new("call $box");
+        let mut s = Session::new(solidcraft_doc::Document::new("P"));
+        s.plugin_state.plugins_dir = Some(fixture.0.join("installed"));
+        let approval = s.execute("plugin.inspect", &json!({"path": fixture.path()})).unwrap()["approval"].clone();
+        let run = |s: &mut Session, entry: &str| {
+            s.execute("plugin.run", &json!({"path": fixture.path(), "approval": approval, "entry": entry, "params": {}}))
+        };
+        let message = run(&mut s, "mak").unwrap_err().to_string();
+        assert!(message.contains("Sample") && message.contains("no entry `mak`; the plugin has make"), "{message}");
+        // With a form guard the same refusal is still a bad parameter of `plugin.run`, as it was.
+        let (document_id, revision) = (s.document_id.clone(), s.design_revision());
+        let guarded = s.execute(
+            "plugin.run",
+            &json!({"path": fixture.path(), "approval": approval, "entry": "mak", "params": {},
+                "form_guard": {"document_id": document_id, "revision": revision}}),
+        );
+        assert!(
+            matches!(&guarded, Err(EngineError::BadParams { cmd, msg }) if cmd == "plugin.run" && msg.contains("no entry `mak`; the plugin has make")),
+            "{guarded:?}"
+        );
+        let message = run(&mut s, &"x".repeat(5000)).unwrap_err().to_string();
+        assert!(message.contains("no entry `xxxx") && message.len() < 400, "an entry name is cut: {}", message.len());
+        assert!(run(&mut s, "make").is_ok(), "the right name still runs");
+    }
+
     #[test]
     fn limit_messages_preserve_explicit_requests_and_omit_missing_requests() {
         let fixture = Fixture::new("(loop $forever br $forever)");
@@ -1986,6 +2318,95 @@ mod native {
         assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
     }
 
+    /// What a failed command is for the plugin that ran it (#25682): only its own error is
+    /// `command_failed`, which the plugin gets back; the others end the run.
+    #[test]
+    fn a_failed_commands_error_keeps_the_hosts_refusals() {
+        let denied = HostError::PermissionDenied { permission: "storage of plugin other".into() };
+        let error = |e: EngineError, refused_path: bool| command_error("storage.get", e, refused_path);
+        assert_eq!(error(EngineError::Plugin(denied.clone()), false), denied, "a typed host refusal stays");
+        assert!(matches!(error(EngineError::Refused { cmd: "solid.box".into(), reason: "no".into() }, false), HostError::PermissionDenied { .. }));
+        assert_eq!(error(EngineError::Cancelled("solid.box".into()), false), HostError::Cancelled);
+        assert!(matches!(error(EngineError::Other("outside".into()), true), HostError::PermissionDenied { .. }), "a refused path");
+        let own = error(EngineError::BadParams { cmd: "model.faces".into(), msg: "no body `Nope`".into() }, false);
+        assert!(matches!(own, HostError::CommandFailed { .. }), "{own:?}");
+        let nested = HostError::CommandFailed { command: "model.faces".into(), reason: "no body".into() };
+        assert!(matches!(error(EngineError::Plugin(nested), false), HostError::CommandFailed { .. }));
+    }
+
+    /// A command that refuses its own input comes back to the plugin as an error, and the run
+    /// goes on and commits (#25682): a read (`model.faces` for a body that is not there) and an
+    /// edit that is undone (a shell too thick for its box), each followed by the plugin's box.
+    #[test]
+    fn a_plugin_run_goes_on_after_a_command_refuses_its_input() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!(["solid.box", "solid.shell", "model.faces"]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let shell = r#"{"body":"S","faces":[[20,15,10]],"thickness":20,"name":"Sh"}"#;
+        for (command, args) in [("model.faces", r#"{"body":"Nope"}"#), ("solid.shell", shell)] {
+            let refused = format!("i32.const 2048 i32.const {} i32.const 2560 i32.const {} i32.const 0 call $run", command.len(), args.len());
+            let segments = format!("(data (i32.const 2048) \"{command}\") (data (i32.const 2560) \"{}\")", args.replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {refused}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "S"})).unwrap();
+            let run = f.run(&mut s).unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert_eq!(s.doc.features.len(), 2, "{command}: the box S and the plugin's box: {run}");
+            assert!(s.doc.find_feature("Sh").is_none(), "{command}: the refused shell left nothing behind");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
+    }
+
+    /// A plugin granted `plugin` runs an installed plugin by name (`plugin.run` with `named`).
+    /// When that run is refused a permission (a folder it was not granted, a write from a read
+    /// entry), the refusal ends the calling plugin's run too, even though the caller handles the
+    /// error and goes on to make its box (#25682).
+    #[test]
+    fn a_named_run_refused_a_permission_ends_the_run_of_the_plugin_that_called_it() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let mut inner = manifest();
+        inner["id"] = json!("inner");
+        inner["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        let mut read_entry = inner.clone();
+        read_entry["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        let folder = json!({"folders":[{"name":"project","path":f.0,"read":true,"write":true}]});
+        for (inner, approve, refusal) in [(inner, json!({}), "files.write:project"), (read_entry, folder, "write-file")] {
+            let mut outer = manifest();
+            outer["runtime"]["commands"] = json!(["solid.box", "plugin.run"]);
+            outer["runtime"]["permissions"] = json!({"command_groups":["plugin"]});
+            std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
+            f.install(&mut s, json!({}));
+            let package = f.0.join("inner.zip");
+            let bytes =
+                solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&inner).unwrap()), ("plugin.wasm", &file_component(true))]);
+            std::fs::write(&package, bytes.unwrap()).unwrap();
+            s.execute("plugin.install", &json!({"path":package,"replace":true,"approve":approve})).unwrap();
+            let installed = s.plugin_state.packages["inner"].clone();
+            let approval = read_package(&installed).unwrap().approval;
+            // The caller ignores what its plugin.run returns and makes its box.
+            let args = json!({"path":installed,"approval":approval,"entry":"make","named":true}).to_string();
+            let call = format!("i32.const 2048 i32.const 10 i32.const 2560 i32.const {} i32.const 0 call $run", args.len());
+            let segments =
+                format!("(data (i32.const 2048) \"plugin.run\") (data (i32.const 2560) \"{}\")", args.replace('\\', r"\5c").replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {call}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            f.install(&mut s, json!({"command_groups":["plugin"]}));
+            let error = f.run(&mut s).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains(refusal)),
+                "{refusal}: {error}"
+            );
+            assert!(s.doc.features.is_empty(), "{refusal}: the caller's box was not kept");
+            assert!(!f.0.join("secret.txt").exists(), "{refusal}");
+        }
+    }
+
     #[test]
     fn plugin_selection_reaches_the_session_without_a_design_edit() {
         let f = Fixture::new("call $box");
@@ -2017,6 +2438,50 @@ mod native {
         assert!(s.selection.is_empty());
         assert_eq!(s.design_token(), token);
         assert_eq!(s.undo.len(), history);
+    }
+
+    #[test]
+    fn plugin_surface_analysis_stays_on_after_the_run() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["inspect.draft"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Forward the entry's JSON argument to inspect.draft and return the command's reply.
+        let source = component_template()
+            .replace("solid.box", "inspect.draft")
+            .replace("      call $box\n      call $box\n", "      i32.const 512 i32.const 13 local.get 2 local.get 3 i32.const 0 call $run\n");
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4,"body_name":"Block"})).unwrap();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        assert!(s.analysis.is_none());
+        s.execute("plugin.run", &json!({"path":f.path(),"approval":approval,"entry":"make","params":{"pull":[0,0,1],"angle":0.5}})).unwrap();
+        assert!(matches!(s.analysis, Some(crate::SurfaceAnalysis::Draft { angle, .. }) if angle == 0.5), "{:?}", s.analysis);
+        assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
+    }
+
+    /// The same for a run that also changes the design, which is accepted on another path.
+    #[test]
+    fn plugin_surface_analysis_stays_on_after_a_run_that_adds_a_body() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["solid.box", "inspect.draft"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Make the box, then forward the entry's JSON argument to inspect.draft.
+        let source = component_template().replace("\"file.export\"", "\"inspect.draft\"").replace(
+            "      call $box\n      call $box\n",
+            "      call $box\n      i32.const 2048 i32.const 13 local.get 2 local.get 3 i32.const 0 call $run\n",
+        );
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+
+        let mut s = Session::default();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        s.execute("plugin.run", &json!({"path":f.path(),"approval":approval,"entry":"make","params":{"pull":[0,0,1],"angle":0.5}})).unwrap();
+        assert_eq!(s.doc.features.len(), 1, "the plugin's box is there");
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert!(matches!(s.analysis, Some(crate::SurfaceAnalysis::Draft { angle, .. }) if angle == 0.5), "{:?}", s.analysis);
+        assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
     }
 
     /// A 0.41 plugin runs as before, alone and with a background shader added.
@@ -4260,6 +4725,63 @@ mod native {
         assert_eq!((s.document_id.as_str(), s.path.as_deref(), s.doc.features.len()), (id_before.as_str(), Some(file.as_str()), 1));
     }
 
+    /// #34836: a plugin calling `sketch.insert_dxf` with inline `text` needs no `file` permission;
+    /// calling it with `path` is refused unless `file` is requested and granted.
+    #[test]
+    fn plugin_can_insert_inline_dxf_without_file_permission_but_not_from_path() {
+        let dxf = r#"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n"#;
+        let command = "sketch.insert_dxf";
+        let build_plugin = |f: &Fixture, args_json: &str| {
+            let call =
+                format!("      i32.const 2048 i32.const {} i32.const 3072 i32.const {} i32.const 0 call $run\n", command.len(), args_json.len());
+            let escaped = args_json.replace('\\', "\\5c").replace('"', "\\22");
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &call)
+                .replace("\"file.export\"", &format!("\"{command}\")\n    (data (i32.const 3072) \"{escaped}\""));
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut m = manifest();
+            m["runtime"]["commands"] = json!([command]);
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        };
+
+        // Inline text without `file` permission succeeds on an existing sketch.
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let inline_args = format!(r#"{{"text":"{dxf}","sketch":{sketch}}}"#);
+        build_plugin(&f, &inline_args);
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["sketch"], json!(sketch), "{reply}");
+        assert_eq!(reply["result"]["curves"], json!(1), "{reply}");
+
+        // Live preview (`dry_run`) clears `grants.command_groups`; inline text still succeeds even
+        // when the manifest requests `file` for normal runs.
+        let mut preview_manifest = manifest();
+        preview_manifest["runtime"]["commands"] = json!([command]);
+        preview_manifest["runtime"]["permissions"] = json!({"command_groups": ["file"]});
+        std::fs::write(f.0.join("sample/plugin.json"), preview_manifest.to_string()).unwrap();
+        let mut preview = s.scratch();
+        preview.plugin_state.preview = true;
+        preview.plugin_state.grants.insert(
+            "sample".into(),
+            Grants { package_hash: Some(read_package(&f.path()).unwrap().approval), command_groups: BTreeSet::new(), ..Default::default() },
+        );
+        let preview_reply = f.run(&mut preview).unwrap();
+        assert_eq!(preview_reply["result"]["sketch"], json!(sketch), "{preview_reply}");
+        assert_eq!(preview_reply["result"]["curves"], json!(1), "{preview_reply}");
+
+        // Reading from `path` (alone or combined with `text`) without `file` permission is refused.
+        for args in [format!(r#"{{"path":"part.dxf","sketch":{sketch}}}"#), format!(r#"{{"text":"{dxf}","path":"part.dxf","sketch":{sketch}}}"#)] {
+            let f_path = Fixture::new("call $box");
+            build_plugin(&f_path, &args);
+            let error = f_path.run(&mut s).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("`file`")),
+                "{args}: {error}"
+            );
+        }
+    }
+
     /// `plugin.check` finds what Install and a call would refuse, with a fix for each, and runs
     /// no plugin code: the fixture's component would trap if it ran.
     #[test]
@@ -4795,6 +5317,42 @@ mod native {
         assert_eq!(s.undo.len(), 1);
     }
 
+    /// #35773: an undo puts back an older id counter, and the next edit raises it before it runs
+    /// (#28014). That is no change of the design: a form opened after the undo runs at once. One
+    /// opened before a real edit is reviewed once, and runs with the revision the review gave.
+    #[test]
+    fn a_form_opened_after_an_undo_runs_and_an_older_one_is_reviewed_once() {
+        let f = Fixture::new("call $box");
+        let approval = Session::default().execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let call = |s: &Session, revision: u64| json!({"path":f.path(),"approval":approval,"entry":"make","form_guard":{"document_id":s.document_id,"revision":revision}});
+        let plane = |s: &mut Session, offset: u32| s.execute("construct.plane.offset", &json!({"base":"XY","offset":offset})).unwrap();
+        let mut s = Session::default();
+        plane(&mut s, 10);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.next_id < s.issued_ids, "the undo left the id counter behind");
+        let revision = s.design_revision();
+        s.execute("construct.plane.offset", &json!({"base":"No such plane","offset":10})).unwrap_err();
+        assert_eq!(s.design_revision(), revision, "a refused edit keeps the revision");
+        let args = call(&s, revision);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "nothing changed since the form opened: {reply}");
+        assert_ne!(s.design_revision(), revision, "the run's own edit is a new revision");
+
+        let mut s = Session::default();
+        let opened = s.design_revision();
+        plane(&mut s, 10);
+        plane(&mut s, 20);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let args = call(&s, opened);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert_eq!(reply["form_validation"]["changed"], true, "a real edit is reviewed: {reply}");
+        let checked = reply["form_validation"]["revision"].as_u64().unwrap();
+        assert_eq!(checked, s.design_revision(), "the review names the revision the design still has");
+        let args = call(&s, checked);
+        let reply = s.execute("plugin.run", &args).unwrap();
+        assert!(reply.get("form_validation").is_none(), "reviewed once: {reply}");
+    }
+
     #[test]
     fn edit_form_apply_replaces_storage_once_and_stale_inputs_are_revalidated() {
         let f = Fixture::new("call $box");
@@ -5319,6 +5877,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "document.inspect",
         "timeline.inspect",
         "inspect.classify_points",
+        "inspect.distance_to_body",
         "inspect.measure",
         "sketch.inspect",
         "sketch.solve",
@@ -5335,6 +5894,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "motion.list",
         "note.list",
         "parameters.list",
+        // Reading the selection changes nothing (#34835).
+        "selection.get",
     ] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Read, "{command}");
     }
@@ -5348,6 +5909,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     assert_eq!(queried["results"][0]["class"], "inside");
     assert_eq!(queried["results"][1]["class"], "on");
     assert_eq!(queried["results"][1]["normal"], json!([-1., 0., 0.]));
+    let distances = host.run_command("inspect.distance_to_body", &json!({"body":"Block", "points":[[0.5,1,1]]})).unwrap();
+    assert_eq!(distances["results"][0]["distance_mm"], -0.5);
     host.commit_transaction().unwrap();
     assert_eq!(host.session.doc, before);
     // A test-only command: its id goes through a variable so the icon audit, which reads command ids
@@ -5656,6 +6219,38 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Two links of one file through two importers: each is read again by its own importer. What
+    /// the other one gave is not taken for it, even where it is what this link holds now.
+    #[test]
+    fn update_links_reads_a_changed_file_again_through_each_links_own_importer() {
+        let (mut s, root) = installed("two-importers", &[("smp", &["smp"], true), ("alt", &["smp"], true)]);
+        // The second importer reads another file beside the one it is given.
+        let (package, version) = API.split_once('@').unwrap();
+        let other = include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+        assert!(other.contains("\"part.bin\""));
+        std::fs::write(root.join("plugins/alt/importer.wasm"), wat::parse_str(other.replace("\"part.bin\"", "\"more.bin\"")).unwrap()).unwrap();
+        for plugin in ["smp", "alt"] {
+            let package = read_package(&root.join("plugins").join(plugin).to_string_lossy()).unwrap();
+            let grants = Grants { package_hash: Some(package.approval.clone()), input_folder: true, ..Default::default() };
+            s.plugin_state.grants.insert(plugin.into(), grants);
+        }
+        let file = put(&root, "bracket.smp", b"S1");
+        put(&root, "part.bin", &sized_design(10.0));
+        put(&root, "more.bin", &sized_design(20.0));
+        let first = s.execute("component.insert_design", &json!({"path": file, "format": "smp.convert", "name": "First"})).unwrap();
+        let second = s.execute("component.insert_design", &json!({"path": file, "format": "alt.convert", "name": "Second"})).unwrap();
+        assert!(first["component"] != second["component"]);
+        assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The new file gives the first link what the second one holds, and the second what the first held.
+        put(&root, "bracket.smp", b"S2");
+        put(&root, "part.bin", &sized_design(20.0));
+        put(&root, "more.bin", &sized_design(10.0));
+        let updated = s.execute("component.update_links", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!(["First", "Second"]), "{updated}");
+        assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A design's file bytes whose fillet `Round` fails once `broken` suppresses the cut it rounds;
     /// `Block` and `Extra` (its height `extra`) survive.
     fn filleted_design(extra: f64, broken: bool) -> Vec<u8> {
@@ -5849,6 +6444,78 @@ mod importers {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// #32000: selecting an importer's file again allows Update Links to read
+    /// that file in this session, even if the insertion only adds a placement.
+    #[test]
+    fn reusing_an_importer_link_remembers_only_the_selected_file() {
+        let (mut s, root) = installed("reuse-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let sibling = s.execute(insert, &json!({"path": other})).unwrap()["component"].as_u64().unwrap();
+        // As after reopening the design, neither file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        assert!(s.execute(insert, &json!({"path": file, "reuse": true, "parent": comp})).is_err());
+        assert!(s.plugin_state.linked_files.is_empty(), "a refused placement grants nothing");
+        let alternate = root.join("files/Bracket.smp");
+        for path in [std::path::Path::new(&file), alternate.as_path()] {
+            if !path.exists() {
+                continue; // Only case-insensitive file systems accept both spellings.
+            }
+            s.plugin_state.linked_files.clear();
+            let reused = s.execute(insert, &json!({"path": path, "reuse": true})).unwrap();
+            assert_eq!(reused["component"], comp, "{reused}");
+            assert_eq!(s.plugin_state.linked_files.len(), 1);
+            s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        }
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        let refused = s.execute("component.update_links", &json!({"component": sibling})).unwrap_err().to_string();
+        assert!(refused.contains("outside the design's folder"), "{refused}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An Insert Design refused once it has run (a virtual component holds nothing, which is
+    /// checked after the command) leaves Update Links no permission for the file it named, whether
+    /// it reused a link or read the file for a new one; what was allowed before stays allowed.
+    #[test]
+    fn an_insert_refused_after_it_ran_allows_update_links_nothing() {
+        let (mut s, root) = installed("refused-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        s.execute("component.create", &json!({"name": "Tape", "virtual": true})).unwrap();
+        // As after reopening the design, no file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        let design = s.doc.to_json();
+        let mut granted = Vec::new();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            let why = s.execute(insert, &refused).unwrap_err().to_string();
+            assert!(why.contains("virtual component"), "{refused}: {why}");
+            assert_eq!(s.doc.to_json(), design, "{refused}");
+            granted.push(std::mem::take(&mut s.plugin_state.linked_files).len());
+        }
+        assert_eq!(granted, [0, 0], "files allowed by the refused reuse and by the refused new link");
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            s.execute(insert, &refused).unwrap_err();
+            let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+            assert!(again.contains("outside the design's folder"), "{refused}: {again}");
+        }
+        // A file selected by an insert that went through stays allowed when a later one is refused.
+        s.execute(insert, &json!({"path": file, "reuse": true})).unwrap();
+        let allowed = s.plugin_state.linked_files.clone();
+        assert_eq!(allowed.len(), 1);
+        s.execute(insert, &json!({"path": other, "parent": "Tape"})).unwrap_err();
+        assert_eq!(s.plugin_state.linked_files, allowed);
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A design that came from elsewhere may name any file: an importer's link outside the design's
     /// folder is not read, not even hashed, and no plugin runs, until its folder is allowed.
     #[test]
@@ -5878,6 +6545,48 @@ mod importers {
         assert_eq!(s.execute("component.links", &json!({})).unwrap()["links"][0]["changed"], true);
         s.execute("component.update_links", &json!({"component": comp})).unwrap();
         assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A nested importer link inside a linked subassembly follows the same consent rule, judged
+    /// against the open design's folder rather than the subassembly's: outside the open design's
+    /// folder and not yet allowed, Update Links does not hash it or warn about it; once its
+    /// folder is allowed, Update Links reports that the subassembly holds older bodies of it.
+    #[test]
+    fn a_nested_importers_file_outside_the_open_designs_folder_waits_for_its_folder_to_be_allowed() {
+        let (mut sub, root) = installed("consent-nested", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        sub.execute("component.insert_design", &json!({"path": file})).unwrap();
+        let sub_dir = root.join("sub");
+        let host_dir = root.join("host");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let sub_path = sub_dir.join("sub.sc");
+        sub.execute("file.save", &json!({"path": sub_path})).unwrap();
+
+        let mut host = Session { path: Some(host_dir.join("host.sc").to_string_lossy().into_owned()), ..Session::default() };
+        host.execute("component.insert_design", &json!({"path": sub_path})).unwrap();
+        // As a design opened later: this session did not name the nested importer file.
+        host.plugin_state.linked_files.clear();
+        // Modify the nested importer file after the subassembly was saved.
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+
+        let refused = host.execute("component.update_links", &json!({})).unwrap();
+        let warnings: Vec<&str> = refused["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(
+            !warnings.iter().any(|w| w.contains("holds older bodies")),
+            "unconsented nested importer link must not be hashed or warned about: {refused}"
+        );
+
+        // Once the open design allows the importer's folder, Update Links detects the stale file.
+        host.plugin_state.link_folders.push(root.join("files"));
+        let allowed = host.execute("component.update_links", &json!({})).unwrap();
+        let warnings: Vec<&str> = allowed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(
+            warnings.iter().any(|w| w.contains("holds older bodies") && w.contains("bracket.smp")),
+            "allowed nested importer link must be reported stale: {allowed}"
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6450,6 +7159,31 @@ mod importers {
         }
     }
 
+    /// The files beside an import leave out the names every other file access of a plugin does.
+    #[test]
+    fn an_import_reads_no_hidden_folder_beside_its_file() {
+        let (package, version) = API.split_once('@').unwrap();
+        for (part, read) in [("parts/part.bin", true), (".private/part.bin", false), ("AppData/part.bin", !cfg!(windows))] {
+            let (mut s, root) = installed("hidden-beside", &[("smp", &["smp"], true)]);
+            let source = include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+            let length = "i32.const 2048\n        i32.const 8\n";
+            assert!(source.contains(length) && source.contains("\"part.bin\""), "the fixture's path");
+            let source =
+                source.replace(length, &format!("i32.const 2048\n        i32.const {}\n", part.len())).replace("\"part.bin\"", &format!("{part:?}"));
+            std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let approval = read_package(&root.join("plugins/smp").to_string_lossy()).unwrap().approval;
+            s.plugin_state.grants.insert("smp".into(), Grants { package_hash: Some(approval), input_folder: true, ..Default::default() });
+            std::fs::create_dir_all(root.join("files").join(part).parent().unwrap()).unwrap();
+            put(&root, part, &design());
+            let reply = s.execute("doc.open", &json!({"path": put(&root, "assembly.smp", b"S")}));
+            match read {
+                true => assert_eq!(reply.unwrap()["bodies"], 1, "{part}"),
+                false => assert!(reply.unwrap_err().to_string().contains("is not a plain path inside the folder"), "{part}"),
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// A session that keeps its grants in the store of `plugins`, as the command line's do.
     fn stored_session(plugins: &Path) -> Session {
         let mut s = Session::default();
@@ -6983,6 +7717,41 @@ mod install_zip {
         let path = package.to_string_lossy();
         let message = crate::plugin::install::oversized(&path, limit as u64 + 1);
         assert_eq!(message, format!("{path} is too large for a plugin package: 81 MiB, where a package may be at most 80 MiB"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A package folder that can't be read is named in the error, with the file: the operating
+    /// system's words alone ("No such file or directory") named neither the plugin nor the file.
+    #[test]
+    fn a_package_that_cannot_be_read_is_named_in_the_error() {
+        let (mut s, root) = session("unreadable");
+        let missing = root.join("plugins/ghost").to_string_lossy().into_owned();
+        for (command, params) in
+            [("plugin.inspect", json!({"path": missing})), ("plugin.run", json!({"path": missing, "approval": "x", "entry": "make", "params": {}}))]
+        {
+            let message = s.execute(command, &params).unwrap_err().to_string();
+            assert!(message.contains("could not read") && message.contains("ghost") && message.contains("plugin.json"), "{command}: {message}");
+        }
+        let big = root.join("plugins/big");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::write(big.join("plugin.json"), vec![b' '; MAX_MANIFEST_BYTES + 1]).unwrap();
+        let message = s.execute("plugin.inspect", &json!({"path": big.to_string_lossy()})).unwrap_err().to_string();
+        assert!(message.contains("big") && message.contains("plugin.json") && message.contains("too large"), "{message}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Removing a plugin that is not installed, or giving what is not a plugin id, names the id and
+    /// says what an id is; both said "invalid ..." with no id, or the operating system's words.
+    #[test]
+    fn removing_what_is_not_installed_names_the_id() {
+        let (mut s, root) = session("remove-unknown");
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        let message = s.execute("plugin.remove", &json!({"id": "ghost"})).unwrap_err().to_string();
+        assert!(message.contains("no plugin `ghost` is installed"), "{message}");
+        let message = s.execute("plugin.remove", &json!({"id": "Sample"})).unwrap_err().to_string();
+        assert!(message.contains("`Sample` is not a plugin id") && message.contains("lowercase"), "{message}");
+        let message = s.execute("plugin.remove", &json!({"id": "x".repeat(5000) + "!"})).unwrap_err().to_string();
+        assert!(message.contains("is not a plugin id") && message.len() < 400, "an id is cut: {}", message.len());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -8999,4 +9768,20 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert_eq!((run["plugin"].clone(), run["action"].clone()), (json!("arcade"), json!("play")), "the app carries out the checked request");
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
+}
+
+/// A live screen follows its body through a rename: the screen is still set, on the renamed body,
+/// and a body later given the old name is not drawn on in its place.
+#[test]
+fn a_plugin_screen_follows_its_body_through_a_rename() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[0,0,0],"body_name":"Cabinet"})).unwrap();
+    s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet","point":[20, 0, 15]})).unwrap();
+    s.execute("body.rename", &json!({"body":"Cabinet","name":"Case"})).unwrap();
+    let screen = s.execute("plugin.screens", &json!({})).unwrap()["screens"][0].clone();
+    assert_eq!((screen["body"].clone(), screen["status"].clone()), (json!("Case"), json!("set")), "{screen}");
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[100,0,0],"body_name":"Cabinet"})).unwrap();
+    let world = s.world_state().unwrap();
+    let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    assert_eq!(on.body.name, "Case");
 }

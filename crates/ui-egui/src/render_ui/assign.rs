@@ -376,6 +376,7 @@ pub(crate) fn preview_scene(scene: &mut ProductScene, preview: Option<&Preview>)
     };
     let color = crate::dialogs_appearance::parse_color(&preview.look["color"]).ok_or("invalid preview look")?;
     let look = Look {
+        origin: None,
         name: preview.look["name"].as_str().unwrap_or("").into(),
         color,
         opacity: preview.look["opacity"].as_f64().unwrap_or(1.0),
@@ -456,22 +457,27 @@ pub(crate) fn assigned(app: &mut SolveApp, result: &Value) {
     }
 }
 
+/// The most favourites the Render library keeps, of every kind.
+const MAX_FAVORITES: usize = 256;
 fn favorite_key(look: &Value) -> (String, String) {
     ("appearances".into(), super::library::appearance_id(look))
 }
 fn is_favorite(app: &SolveApp, look: &Value) -> bool {
     app.preferences.render_library_favorites.contains(&favorite_key(look))
 }
-pub(crate) fn favorite_applied(app: &mut SolveApp, reply: &Value) {
+/// Keep or take away the star of `reply`'s look (`look`, `favorite`). Refused when the list is full.
+pub(crate) fn keep_favorite(prefs: &mut crate::prefs::Prefs, reply: &Value) -> Result<(), String> {
     let key = favorite_key(&reply["look"]);
-    if reply["favorite"] == true {
-        if app.preferences.render_library_favorites.len() < 256 {
-            app.preferences.render_library_favorites.insert(key);
-        }
+    let favorites = &mut prefs.render_library_favorites;
+    if reply["favorite"] != true {
+        favorites.remove(&key);
+    } else if favorites.len() < MAX_FAVORITES || favorites.contains(&key) {
+        favorites.insert(key);
     } else {
-        app.preferences.render_library_favorites.remove(&key);
+        let locale = solidcraft_ui_text::Locale::for_language(&prefs.language);
+        return Err(tr!(locale, "render.library_favorites_full", limit = &MAX_FAVORITES.to_string()));
     }
-    super::library::invalidate(app);
+    Ok(())
 }
 
 fn selection_name(app: &SolveApp, sel: &Sel) -> String {
@@ -525,7 +531,7 @@ pub(crate) fn selection_bar(app: &mut SolveApp, ui: &mut egui::Ui, free: egui::R
         .map(|(index, (icon, label))| ui_kit::StageAction {
             icon: Some(icon),
             label,
-            enabled: index != 2 || favorite || app.preferences.render_library_favorites.len() < 256,
+            enabled: index != 2 || favorite || app.preferences.render_library_favorites.len() < MAX_FAVORITES,
             primary: index == 2 && favorite,
             reason: None,
         })

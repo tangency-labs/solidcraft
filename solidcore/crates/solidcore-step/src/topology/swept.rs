@@ -39,12 +39,17 @@ const MAX_PIECES: usize = 64;
 const AXIS_SAMPLES: usize = 128;
 
 /// Points of a face's boundary (its edges sampled) and of its seam edges (used twice), and each
-/// of its edge loops walked in order (each use sampled the way the loop runs it).
+/// of its edge loops walked in order (each use sampled the way the loop runs it), and each
+/// boundary edge's curve with its parameter range on it.
 #[derive(Default)]
 pub(crate) struct Extent {
     pub points: Vec<Vec3>,
     pub seam: Vec<Vec3>,
     pub walks: Vec<Vec<Vec3>>,
+    /// Each boundary edge's curve and its parameter range: its support bounds the face's heights
+    /// between samples — an edge's height peak can fall between its nine points, and a cone read
+    /// as its cylinder or plane must stay within `tol` over the whole boundary.
+    pub curves: Vec<(BCurve, [f64; 2])>,
 }
 
 fn p3(v: Vec3) -> P3 {
@@ -712,11 +717,14 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
 /// A face's surface as a schema surface, and whether the record's natural normal is opposite
 /// STEP's surface normal (an extruded circle or revolved circle read as a cylinder or torus,
 /// whose natural normals point away from their axes); `ext` bounds swept surfaces' profiles,
-/// and a cone that stays within `tol` (the file's distance uncertainty) of its limit plane
-/// over `ext` is read as that plane.
-pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64) -> R<(BSurface, bool)> {
+/// and a cone that stays within `tol` (the file's distance uncertainty) of its limit plane, or
+/// of its cylinder, over `ext` is read as that — the cylinder reading only when
+/// `cone_simplification` is set: a file read from STEP sets it, a record read back does not
+/// (#33823).
+pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64, cone_simplification: bool) -> R<(BSurface, bool)> {
     let mut reversed = false;
-    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true)?;
+    // The face's own surface: nothing composes on top of it, so a cone may simplify here.
+    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true, false, cone_simplification)?;
     Ok((s, reversed))
 }
 
@@ -727,7 +735,7 @@ pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64) -> R<(BSurface, b
 /// surface it makes). The sweep's and revolution's own normals are STEP's (∂profile × the
 /// vector; ∂angle × ∂profile), the cone's the record cone's: `true` where the record's natural
 /// normal is opposite.
-pub(crate) fn map_neutral(s: &SweptSurface, ext: &Extent, tol: f64) -> R<(BSurface, bool)> {
+pub(crate) fn map_neutral(s: &SweptSurface, ext: &Extent, tol: f64, cone_simplification: bool) -> R<(BSurface, bool)> {
     let surface = match s {
         SweptSurface::LinearSweep { profile, direction } => {
             let d = v3(*direction);
@@ -746,7 +754,7 @@ pub(crate) fn map_neutral(s: &SweptSurface, ext: &Extent, tol: f64) -> R<(BSurfa
         }
         SweptSurface::Cone { frame, radius, half_angle } => Surface::Cone { position: placement(frame)?, radius: *radius, semi_angle: *half_angle },
     };
-    map_surface(&surface, ext, tol)
+    map_surface(&surface, ext, tol, cone_simplification)
 }
 
 /// The placement of a record frame: x its x axis, z its x × y.
@@ -787,7 +795,7 @@ const CIRCLE_SAMPLES: usize = 64;
 /// wherever the spline lies) plus the rounding of deciding it. The angle it sweeps is read at
 /// [`CIRCLE_SAMPLES`] + 1 samples a fraction of a turn apart. A non-finite sample, point or
 /// weight refuses.
-pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
+pub(crate) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
     let weights = b.weights.as_ref()?;
     let (t0, t1) = b.domain()?;
     let at = |s: f64| b.point(t0 + (t1 - t0) * s).map(v3);
@@ -949,7 +957,68 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
     }
 }
 
-fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &mut bool, recognise_bspline: bool) -> R<BSurface> {
+/// A half circle turned about the axis both its ends lie on, as the sphere it is, for a face whose
+/// bounds stay clear of the sphere's poles, and whether the sphere's natural normal, outward, is
+/// opposite STEP's (∂angle × ∂profile). A face like that has no seam of its own: openings beside
+/// the axis are all that bounds it, and what they leave of a sphere is known
+/// ([`crate::assembly::Assembly::complete_outsides`]), where the profile's meridians from pole to
+/// pole had nothing to start from and the face came in as the inside of its openings.
+///
+/// `None` for anything else, which is read as the revolution it is: a face that reaches a pole (its
+/// seam runs from one to the other), a whole circle, which covers the ball twice, once each way
+/// round, and a profile trimmed against its circle's direction.
+pub(super) fn turned_ball(s: &Surface, ext: &Extent, tol: f64) -> Option<(BSurface, bool)> {
+    let Surface::Revolution { profile, axis } = s else { return None };
+    let Curve::Trimmed { basis, sense: true, .. } = &**profile else { return None };
+    let Curve::Circle { position, radius } = &**basis else { return None };
+    let (lo, hi) = trimmed_range(profile)?;
+    if (hi - lo - PI).abs() > 1e-6 {
+        return None;
+    }
+    let (o, k) = (v3(axis.origin), v3(axis.direction).normalized()?);
+    let centre = v3(position.origin);
+    let ends = [v3(basis.point(lo)?), v3(basis.point(hi)?)];
+    // On the axis to a billionth of the ball, and to the rounding of coordinates as large as the
+    // ones subtracted: where along the axis its point was written does not matter otherwise. With
+    // that rounding, which the distance measured can be short by, never more than half of `tol`:
+    // half a turn on, the profile is off the ball by twice as much as its ends are off the axis.
+    // Numbers too coarse to show that leave the revolution as it is.
+    let rounding = 16.0 * f64::EPSILON * (o.len() + centre.len() + radius);
+    let on_axis = |p: Vec3| {
+        let d = p - o;
+        let off = (d - k * d.dot(k)).len();
+        off <= 1e-9 * radius + rounding && off + rounding <= 0.5 * tol
+    };
+    if !(on_axis(centre) && ends.iter().all(|p| on_axis(*p))) {
+        return None;
+    }
+    if ext.points.iter().any(|p| ends.iter().any(|pole| p.dist(*pole) <= tol)) {
+        return None;
+    }
+    // From the centre to the profile's middle, square to the axis.
+    let middle = v3(basis.point(0.5 * (lo + hi))?) - centre;
+    let x = (middle - k * middle.dot(k)).normalized()?;
+    let step_normal = k.cross(x).cross(v3(position.axis).cross(x));
+    let frame = Frame { origin: position.origin, x_axis: p3(x), y_axis: p3(k.cross(x)) };
+    Some((BSurface::Sphere { frame, radius: *radius }, step_normal.dot(x) < 0.0))
+}
+
+/// `composed` says the mapped surface is an OFFSET_SURFACE's basis, composed on top of it: a
+/// cone basis is not simplified to its cylinder here, for the composed surface — not the basis —
+/// is what must stay within `tol` of its cylinder, and the Offset branch tests the composed cone.
+/// `cone_simplification` says the reading simplifies a cone within `tol` of its cylinder to that
+/// cylinder at all: a file read from STEP does, a record read back keeps its stored surface
+/// (#33823).
+fn map_surface_in(
+    s: &Surface,
+    ext: &Extent,
+    tol: f64,
+    depth: usize,
+    reversed: &mut bool,
+    recognise_bspline: bool,
+    composed: bool,
+    cone_simplification: bool,
+) -> R<BSurface> {
     if depth > MAX_NESTING {
         return Err("surfaces nested too deeply".into());
     }
@@ -963,10 +1032,22 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
             if let Some(plane) = flat_cone(position, *radius, *semi_angle, ext, tol, reversed) {
                 return Ok(plane);
             }
-            if !(*radius >= 0.0) || !(semi_angle.abs() > 1e-12 && semi_angle.abs() < FRAC_PI_2) {
+            // A cone an offset composes on is not simplified here: the offset shifts the cone's
+            // reference radius by d / cos a, so the composed surface — not this cone — is what
+            // must stay within tol of its cylinder. The Offset branch tests the composed cone.
+            if !composed
+                && cone_simplification
+                && let Some(cyl) = round_cone(position, *radius, *semi_angle, ext, tol, reversed)
+            {
+                return Ok(cyl);
+            }
+            if !(*radius >= 0.0) || semi_angle.abs() >= FRAC_PI_2 {
                 return Err(unsupported(format!("a cone of radius {radius} and semi-angle {semi_angle}")));
             }
-            BSurface::Cone { frame: frame(position), radius_at_origin: *radius, half_angle: *semi_angle }
+            // Not under an offset: near the apex the offset's boundary can lie past the basis's
+            // apex, and does not say which nappe the basis is meant on.
+            let position = if composed { *position } else { on_boundary_nappe(position, *radius, *semi_angle, ext) };
+            BSurface::Cone { frame: frame(&position), radius_at_origin: *radius, half_angle: *semi_angle }
         }
         Surface::Sphere { position, radius } => BSurface::Sphere { frame: frame(position), radius: *radius },
         Surface::Torus { position, major_radius, minor_radius } => {
@@ -988,7 +1069,7 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
             }
         }
         Surface::RectangularTrimmed { basis, u_sense, v_sense, .. } => {
-            let b = map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline)?;
+            let b = map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline, composed, cone_simplification)?;
             *reversed ^= *u_sense != *v_sense;
             b
         }
@@ -998,15 +1079,30 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
             // Along STEP's normal: the record's, or its opposite. If a rational B-spline basis
             // recognised as `PlacedRevolution` is offset by a non-zero distance, fall back to
             // offsetting the original B-spline so previously-supported offsets are never refused.
+            // The basis is mapped composed: whatever it simplifies to, this offset composes on it.
             let mut rev = *reversed;
-            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline)?;
+            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline, true, cone_simplification)?;
             let d = if rev { -*distance } else { *distance };
             if recognise_bspline && d != 0.0 && matches!(b, BSurface::PlacedRevolution { .. }) {
-                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false)?;
+                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false, true, cone_simplification)?;
                 offset(raw, if *reversed { -*distance } else { *distance }, tol)?
             } else {
                 *reversed = rev;
-                offset(b, d, tol)?
+                let moved = offset(b, d, tol)?;
+                // The composed surface is what must stay within tol of its cylinder, not the
+                // basis: the offset shifted a cone's reference radius by d / cos a, which the
+                // basis cone's taper over the face cannot see. An offset that is itself an
+                // offset's basis is not simplified here either — an offset above it composes on
+                // the result, so only the fully composed geometry is ever tested.
+                if !composed
+                    && cone_simplification
+                    && let BSurface::Cone { frame, radius_at_origin, half_angle } = &moved
+                    && let Ok(pos) = placement(frame)
+                    && let Some(cyl) = round_cone(&pos, *radius_at_origin, *half_angle, ext, tol, reversed)
+                {
+                    return Ok(cyl);
+                }
+                moved
             }
         }
     })
@@ -1016,10 +1112,10 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
 /// that plane: the plane through the placement's origin across its axis, the cone's limit as
 /// its angle opens to 90°. The cone's height above it is `(rho - radius) cot a` at parameter
 /// radius `rho`, monotone in `rho` away from the apex: over the face it stays within the
-/// heights of the boundary points and, should the face hold the axis, the apex's
-/// (`radius cot a`). `None` unless that deviation is within `tol`. STEP's normal there is
-/// `-rho tan a` along the axis, so the record's (the axis) is opposite STEP's where
-/// `rho tan a > 0`.
+/// heights of the boundary — each boundary curve's support bounding them between its samples —
+/// and, should the face hold the axis, the apex's (`radius cot a`). `None` unless that deviation
+/// is within `tol`. STEP's normal there is `-rho tan a` along the axis, so the record's (the
+/// axis) is opposite STEP's where `rho tan a > 0`.
 fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
     let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
     let cot = det::cos(semi_angle) / det::sin(semi_angle);
@@ -1034,6 +1130,9 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
             widest = Some((r, h));
         }
     }
+    for (c, interval) in &ext.curves {
+        deviation = deviation.max(support_bound(c, *interval, &o, &k, 0));
+    }
     let (_, h) = widest?;
     if !(deviation <= tol) {
         return None;
@@ -1041,6 +1140,154 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
     // The parameter radius at the widest boundary point (it keeps one sign off the apex).
     *reversed ^= (radius + h * det::tan(semi_angle)) * det::tan(semi_angle) > 0.0;
     Some(BSurface::Plane { origin: position.origin, u_axis: position.ref_direction, v_axis: position.y() })
+}
+
+/// A cone written as the cylinder it is within the file's tolerance (a semi-angle a rounding
+/// error from zero, as a writer that rounds an axis-aligned face does) as that cylinder: the
+/// cylinder of the same frame and radius. The cone's radius at height `v` over the origin is
+/// `radius + v tan a`, so its radial deviation from that cylinder is `|v tan a|`. Over a face
+/// that lies clear of the cone's apex — a band of two or more loops, or one loop that does not
+/// wind round the axis — that deviation is largest at the boundary heights, which each boundary
+/// curve's support bounds between its samples. A face of one loop whose bound winds round the
+/// axis is a cap running to the apex, where the deviation is `radius` however small the angle,
+/// so such a cap is kept as the cone it is (its pole seam needs the apex, which a cylinder has
+/// none of). `None` unless the deviation is within `tol`. STEP's normal there is `radius + v tan a`
+/// along the radial, the cylinder's along the same radial, so the record's is opposite STEP's
+/// where `radius + v tan a < 0`. Only the reading of a file simplifies: a record read back keeps
+/// the cone it is stored as (#33823).
+fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
+    let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
+    let tan = det::tan(semi_angle);
+    // A loop winding round the axis bounds a cap whose region reaches the apex, however the
+    // file writes it (a bare circle, or a circle with its seam out to the apex and back); there
+    // the deviation is the radius, so the cap is kept as the cone it is. A loop that does not
+    // wind round the axis lies clear of the apex, its region within the boundary heights, and is
+    // tested like a band. (#33823)
+    if let [walk] = ext.walks.as_slice() {
+        let mut turn = 0.0;
+        let mut prev: Option<Vec3> = None;
+        for p in walk {
+            let d = *p - o;
+            let w = d - k * d.dot(k);
+            if let Some(q) = prev {
+                turn += det::atan2(q.cross(w).dot(k), q.dot(w));
+            }
+            prev = Some(w);
+        }
+        if turn.abs() >= PI {
+            return None;
+        }
+    }
+    let mut deviation: f64 = 0.0;
+    let mut widest: Option<(f64, f64)> = None;
+    for p in &ext.points {
+        let d = *p - o;
+        let h = d.dot(k);
+        deviation = deviation.max((h * tan).abs());
+        let r = (d - k * h).len();
+        if widest.is_none_or(|(w, _)| r > w) {
+            widest = Some((r, h));
+        }
+    }
+    for (c, interval) in &ext.curves {
+        deviation = deviation.max(support_bound(c, *interval, &o, &k, 0) * tan.abs());
+    }
+    let (_, h) = widest?;
+    if !(deviation <= tol) {
+        return None;
+    }
+    *reversed ^= (radius + h * tan) < 0.0;
+    Some(BSurface::Cylinder { frame: frame(position), radius })
+}
+
+/// The placement of a cone with its face's boundary on the nappe the record's cone is read on.
+/// STEP's cone is both nappes (ISO 10303-42: its radius `radius + v tan a` is negative past the
+/// apex, `v` unbounded), the record's the one where that radius is positive: a boundary on the
+/// other nappe projects onto the apex, so the face had no box and was left out (#35860). A cone
+/// is its own point reflection through its apex, so there the placement is that reflection: the
+/// origin `2 radius cot a` back along the axis, the axis and reference direction reversed, the
+/// radius and semi-angle as they are. STEP's normal, `(radius + v tan a)(e - k tan a)` with `e`
+/// the parameter's radial, points off the axis and to the same side along it on either
+/// statement, so the face's sense stands. The nappe is the one its widest boundary point is on
+/// (the parameter radius keeps one sign off the apex); a placement on it already is unchanged.
+fn on_boundary_nappe(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent) -> Placement {
+    let as_is = *position;
+    let (o, Some(k)) = (v3(position.origin), v3(position.axis).normalized()) else { return as_is };
+    let tan = det::tan(semi_angle);
+    let mut widest: Option<(f64, f64)> = None;
+    for p in &ext.points {
+        let d = *p - o;
+        let h = d.dot(k);
+        let r = (d - k * h).len();
+        if widest.is_none_or(|(w, _)| r > w) {
+            widest = Some((r, h));
+        }
+    }
+    let reflected = o - k * (2.0 * radius / tan);
+    if !widest.is_some_and(|(_, h)| radius + h * tan < 0.0) || !p3(reflected).iter().all(|c| c.is_finite()) {
+        return as_is;
+    }
+    Placement { origin: p3(reflected), axis: position.axis.map(|x| -x), ref_direction: position.ref_direction.map(|x| -x) }
+}
+
+/// How deeply an intersection curve's leaders are followed for a height bound before the bound
+/// is unbounded: a leader is a polyline or a spline, so one level is what producers write, and
+/// the rest is defence against a file nesting them.
+const LEADER_DEPTH: usize = 8;
+
+/// A bound on `|(p − o)·k|` for every point `p` of the record curve `c`: each kind's support in
+/// the direction `k`, which bounds an edge's heights between samples — nine points per edge miss
+/// a curve's height peak, and a cone read as its cylinder or plane must stay within tolerance
+/// over the whole boundary. A line is exact at its interval's two ends; a circle's or ellipse's
+/// is its centre's height plus its in-plane spread about `k`, an arc's within it; a polyline's or
+/// spline's is its control points', the curve lying in their convex hull; a rational spline's
+/// needs every weight positive; an intersection curve's is its leader's plus its tolerance,
+/// nested to [`LEADER_DEPTH`]. An edge's parameter range only narrows a curve, so the whole
+/// curve bounds the edge. Past that depth, or on a radius or weight that is not physical, the
+/// bound is `f64::MAX`: the cone is kept rather than simplified, the safe side — and `f64::MAX`
+/// times a zero taper is zero, not NaN, so a zero-angle cone still reads as the cylinder it is.
+fn support_bound(c: &BCurve, interval: [f64; 2], o: &Vec3, k: &Vec3, depth: usize) -> f64 {
+    let at = |p: Vec3| -> f64 { (p - *o).dot(*k).abs() };
+    match c {
+        BCurve::Line { start, end } => {
+            let (s, e) = (v3(*start), v3(*end));
+            let [lo, hi] = interval;
+            at(s + (e - s) * lo).max(at(s + (e - s) * hi))
+        }
+        BCurve::Circle { frame, radius } => {
+            if !radius.is_finite() || *radius < 0.0 {
+                return f64::MAX;
+            }
+            let (x, y) = (v3(frame.x_axis), v3(frame.y_axis));
+            let (xk, yk) = (x.dot(*k), y.dot(*k));
+            at(v3(frame.origin)) + *radius * det::sqrt(xk * xk + yk * yk)
+        }
+        BCurve::Ellipse { frame, radii } => {
+            let [r0, r1] = *radii;
+            let (x, y) = (v3(frame.x_axis), v3(frame.y_axis));
+            let (xk, yk) = (r0 * x.dot(*k), r1 * y.dot(*k));
+            at(v3(frame.origin)) + det::sqrt(xk * xk + yk * yk)
+        }
+        BCurve::Polyline { points } | BCurve::Spline { points, .. } => points.iter().map(|p| at(v3(*p))).fold(0.0, f64::max),
+        BCurve::RationalSpline { homogeneous, .. } => {
+            let mut bound: f64 = 0.0;
+            for row in homogeneous {
+                let &[xw, yw, zw, w] = row;
+                if !(w > 0.0) || !w.is_finite() {
+                    return f64::MAX;
+                }
+                bound = bound.max(at(v3([xw / w, yw / w, zw / w])));
+            }
+            bound
+        }
+        BCurve::SurfaceIntersection { leader, tolerance, .. } => {
+            if depth >= LEADER_DEPTH || !tolerance.is_finite() || *tolerance < 0.0 {
+                f64::MAX
+            } else {
+                support_bound(leader, interval, o, k, depth + 1) + tolerance
+            }
+        }
+    }
 }
 
 /// The STEP parameters of `ps` and `pe` on a hyperbola or parabola.

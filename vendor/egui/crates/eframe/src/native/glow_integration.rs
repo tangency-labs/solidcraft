@@ -36,7 +36,9 @@ use log::warn;
 
 use super::{
     epi_integration, event_loop_context,
-    winit_integration::{EventResult, PassMode, UserEvent, WinitApp, create_egui_context},
+    winit_integration::{
+        EventResult, PassMode, UserEvent, WinitApp, create_egui_context, shows_views_below,
+    },
 };
 use crate::epaint::textures::TexturesDelta;
 use crate::{
@@ -78,6 +80,9 @@ struct GlowWinitRunning<'app> {
 
     /// Any not yet applied deltas for this app.
     pending_deltas: TexturesDelta,
+
+    /// Set once we warned that a view below egui's surface can't show through it.
+    warned_about_opaque_surface: bool,
 }
 
 impl Drop for GlowWinitRunning<'_> {
@@ -426,6 +431,7 @@ impl<'app> GlowWinitApp<'app> {
                 window: Some(Arc::clone(&window)),
                 raw_display_handle: window.display_handle().map(|h| h.as_raw()),
                 raw_window_handle: window.window_handle().map(|h| h.as_raw()),
+                embedded_views: integration.frame.embedded_views().clone(),
             };
             profiling::scope!("app_creator");
             app_creator(&cc).map_err(crate::Error::AppCreation)?
@@ -461,6 +467,7 @@ impl<'app> GlowWinitApp<'app> {
             glutin,
             painter,
             pending_deltas: Default::default(),
+            warned_about_opaque_surface: false,
         }))
     }
 }
@@ -563,7 +570,7 @@ impl WinitApp for GlowWinitApp<'_> {
         _: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) -> crate::Result<EventResult> {
-        if let winit::event::DeviceEvent::MouseMotion { delta } = &event
+        if let winit::event::DeviceEvent::MouseMotion { delta } = event
             && let Some(running) = &mut self.running
         {
             // `MouseMotion` is not associated with any window, so we deliver it to
@@ -575,18 +582,12 @@ impl WinitApp for GlowWinitApp<'_> {
             let viewports = &mut glutin.viewports;
             if let Some(window_id) = focused_viewport
                 .and_then(|id| viewports.get_mut(&id))
-                .and_then(|viewport| viewport.on_mouse_motion(*delta))
+                .and_then(|viewport| viewport.on_mouse_motion(delta))
                 .or_else(|| {
                     viewports
                         .values_mut()
-                        .find_map(|viewport| viewport.on_mouse_motion(*delta))
+                        .find_map(|viewport| viewport.on_mouse_motion(delta))
                 })
-                && super::winit_integration::repaint_for_device_event(
-                    running.app.as_mut(),
-                    &event,
-                    true,
-                    glutin.viewport_from_window.get(&window_id).copied(),
-                )
             {
                 return Ok(EventResult::RepaintNext(window_id));
             }
@@ -827,6 +828,7 @@ impl GlowWinitRunning<'_> {
             glutin,
             painter,
             pending_deltas,
+            warned_about_opaque_surface,
             ..
         } = self;
 
@@ -855,6 +857,17 @@ impl GlowWinitRunning<'_> {
         let Some(viewport) = viewports.get_mut(&viewport_id) else {
             return Ok(EventResult::Wait);
         };
+
+        // Unlike with wgpu, the GL surface can't be made transparent after it was created.
+        if !*warned_about_opaque_surface
+            && viewport.builder.transparent != Some(true)
+            && shows_views_below(&platform_output)
+        {
+            *warned_about_opaque_surface = true;
+            log::warn!(
+                "An embedded view below egui's surface is shown, but the glow renderer can't make the surface transparent. Create the window with `ViewportBuilder::with_transparent(true)`, or use the wgpu renderer."
+            );
+        }
 
         viewport.info.events.clear(); // they should have been processed
         let window = viewport.window.clone().unwrap();
@@ -1114,14 +1127,7 @@ impl GlowWinitRunning<'_> {
             log::trace!("Ignoring event: no viewport_id");
         }
 
-        let repaint = super::winit_integration::repaint_for_event(
-            self.app.as_mut(),
-            event,
-            event_response.repaint,
-            viewport_id,
-        );
-
-        if repaint {
+        if event_response.repaint {
             if repaint_asap {
                 EventResult::RepaintNow(window_id)
             } else {

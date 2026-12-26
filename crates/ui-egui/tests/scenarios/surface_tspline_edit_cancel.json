@@ -1,0 +1,19 @@
+[
+  {"note": "T-spline Surface (#446): Edit Feature opens the net editor on the sheet. A click picks the middle control point, the triad's Z arrow lifts it, and Esc puts the flat sheet back."},
+  {"call": "engine.execute", "params": {"command": "surface.tspline", "params": {"size": [120, 120], "spans": [4, 4], "centred": false, "name": "Sheet"}}},
+  {"call": "ui.view", "params": {"view": "iso"}},
+  {"frames": 10},
+  {"call": "ui.editFeature", "params": {"feature": "Sheet"}},
+  {"frames": 5},
+  {"expect": {"dialog": "TsplineEdit", "shown_handles": ["tspline:point:24", "tspline:square:0"], "errors": 0}},
+  {"click": {"handle": "tspline:point:24"}},
+  {"frames": 5},
+  {"expect": {"shown_handles": ["move_z"]}},
+  {"drag": [{"handle": "move_z"}, {"world": [60, 60, 40]}], "steps": 10},
+  {"frames": 5},
+  {"expect": {"dialog": "TsplineEdit", "errors": 0}},
+  {"key": "Escape"},
+  {"frames": 5},
+  {"expect": {"dialog": null, "errors": 0, "area": [14400, 1e-9]}},
+  {"expect": {"query": {"command": "surface.tspline.net", "params": {"feature": "Sheet"}, "path": ["points", 24], "value": [60.0, 60.0, 0.0]}}}
+]

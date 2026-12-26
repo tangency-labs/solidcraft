@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.form.prototype.interpolate": "Interpolate Form",
+    "forms.interpolate.deviation": "Largest remaining deviation: {deviation} mm",
+    "forms.interpolate.held": "Frozen points left out: {count}. They stay where they are.",
+    "forms.interpolate.help": "Interpolate moves the control points until the surface passes through where they are now: the surface comes out to its control cage. Control points that are not selected stay where they are. Frozen points stay too, and with symmetry on, the partners of the selected points move alike.",
+    "forms.interpolate.interpolate": "Interpolate",
+    "forms.interpolate.moved": "Control points moved: {moved}, the farthest by {distance} mm. Before, the surface was up to {before} mm off.",
+    "forms.interpolate.result": "Points the surface now passes through: {points}"
+  },
+  "ar": {
+    "cmd.form.prototype.interpolate": "استيفاء الشكل الحر",
+    "forms.interpolate.deviation": "أكبر انحراف متبقٍّ: {deviation} mm",
+    "forms.interpolate.held": "النقاط المجمّدة المستثناة: {count}. تبقى في مكانها.",
+    "forms.interpolate.help": "يحرّك الاستيفاء نقاط التحكم حتى يمرّ السطح بمواضعها الحالية: يخرج السطح إلى قفص التحكم. نقاط التحكم غير المحددة تبقى في مكانها. النقاط المجمّدة تبقى أيضًا، وعند تفعيل التناظر تتحرك النقاط المقترنة بالنقاط المحددة بالطريقة نفسها.",
+    "forms.interpolate.interpolate": "استيفاء",
+    "forms.interpolate.moved": "نقاط التحكم التي تحرّكت: {moved}، وأبعدها تحرّك {distance} mm. قبل ذلك كان السطح يبعد حتى {before} mm.",
+    "forms.interpolate.result": "النقاط التي يمرّ بها السطح الآن: {points}"
+  },
+  "de": {
+    "cmd.form.prototype.interpolate": "Form interpolieren",
+    "forms.interpolate.deviation": "Größte verbleibende Abweichung: {deviation} mm",
+    "forms.interpolate.held": "Ausgelassene eingefrorene Punkte: {count}. Sie bleiben stehen.",
+    "forms.interpolate.help": "Interpolieren bewegt die Kontrollpunkte, bis die Fläche durch ihre jetzigen Positionen verläuft: Die Fläche kommt bis an ihren Kontrollkäfig heraus. Nicht gewählte Kontrollpunkte bleiben stehen. Eingefrorene Punkte bleiben ebenfalls stehen, und bei eingeschalteter Symmetrie bewegen sich die Partner der gewählten Punkte genauso.",
+    "forms.interpolate.interpolate": "Interpolieren",
+    "forms.interpolate.moved": "Bewegte Kontrollpunkte: {moved}, der weiteste um {distance} mm. Vorher lag die Fläche bis zu {before} mm daneben.",
+    "forms.interpolate.result": "Punkte, durch die die Fläche jetzt verläuft: {points}"
+  },
+  "he": {
+    "cmd.form.prototype.interpolate": "אינטרפולציה של צורה חופשית",
+    "forms.interpolate.deviation": "הסטייה הגדולה ביותר שנותרה: {deviation} mm",
+    "forms.interpolate.held": "נקודות מוקפאות שלא נכללו: {count}. הן נשארות במקומן.",
+    "forms.interpolate.help": "אינטרפולציה מזיזה את נקודות הבקרה עד שהמשטח עובר במקומות שבהם הן נמצאות כעת: המשטח יוצא אל כלוב הבקרה שלו. נקודות בקרה שלא נבחרו נשארות במקומן. גם נקודות מוקפאות נשארות במקומן, וכשהסימטריה פעילה, הנקודות המוצמדות לנקודות שנבחרו זזות באותו אופן.",
+    "forms.interpolate.interpolate": "אינטרפולציה",
+    "forms.interpolate.moved": "נקודות בקרה שזזו: {moved}, הרחוקה ביותר ב־{distance} mm. לפני כן המשטח היה רחוק עד {before} mm.",
+    "forms.interpolate.result": "נקודות שהמשטח עובר דרכן כעת: {points}"
+  },
+  "ja": {
+    "cmd.form.prototype.interpolate": "フォームを補間",
+    "forms.interpolate.deviation": "残りの最大偏差: {deviation} mm",
+    "forms.interpolate.held": "対象外の固定した点: {count}。これらは動きません。",
+    "forms.interpolate.help": "補間は、サーフェスが制御点の現在の位置を通るようになるまで制御点を動かします。サーフェスは制御ケージのところまで広がります。選択していない制御点は動きません。固定した点も動かず、対称がオンのときは、選択した点と対になる点も同じように動きます。",
+    "forms.interpolate.interpolate": "補間",
+    "forms.interpolate.moved": "移動した制御点: {moved}（最大 {distance} mm）。移動前、サーフェスは最大 {before} mm 離れていました。",
+    "forms.interpolate.result": "サーフェスが通るようになった点: {points}"
+  },
+  "ko": {
+    "cmd.form.prototype.interpolate": "자유형 형상 보간",
+    "forms.interpolate.deviation": "남은 최대 편차: {deviation} mm",
+    "forms.interpolate.held": "제외된 고정한 점: {count}. 이 점들은 그대로 있습니다.",
+    "forms.interpolate.help": "보간은 곡면이 제어점의 현재 위치를 지나도록 제어점을 옮깁니다. 곡면이 제어 케이지까지 나옵니다. 선택하지 않은 제어점은 그대로 있습니다. 고정한 점도 그대로 있으며, 대칭이 켜져 있으면 선택한 점과 짝인 점도 똑같이 움직입니다.",
+    "forms.interpolate.interpolate": "보간",
+    "forms.interpolate.moved": "이동한 제어점: {moved}, 최대 {distance} mm. 이전에는 곡면이 최대 {before} mm 떨어져 있었습니다.",
+    "forms.interpolate.result": "이제 곡면이 지나는 점: {points}"
+  },
+  "vi": {
+    "cmd.form.prototype.interpolate": "Nội suy hình",
+    "forms.interpolate.deviation": "Độ lệch lớn nhất còn lại: {deviation} mm",
+    "forms.interpolate.held": "Điểm đã cố định được bỏ qua: {count}. Chúng giữ nguyên vị trí.",
+    "forms.interpolate.help": "Nội suy di chuyển các điểm điều khiển cho đến khi bề mặt đi qua vị trí hiện tại của chúng: bề mặt nở ra đến lưới điều khiển. Các điểm điều khiển không được chọn giữ nguyên vị trí. Điểm đã cố định cũng giữ nguyên, và khi bật đối xứng, các điểm ghép cặp với điểm đã chọn di chuyển theo cùng cách.",
+    "forms.interpolate.interpolate": "Nội suy",
+    "forms.interpolate.moved": "Số điểm điều khiển đã di chuyển: {moved}, xa nhất {distance} mm. Trước đó bề mặt lệch tối đa {before} mm.",
+    "forms.interpolate.result": "Số điểm mà bề mặt hiện đi qua: {points}"
+  },
+  "zh": {
+    "cmd.form.prototype.interpolate": "插值造型",
+    "forms.interpolate.deviation": "剩余最大偏差：{deviation} mm",
+    "forms.interpolate.held": "未处理的冻结点数：{count}。它们保持原位。",
+    "forms.interpolate.help": "“插值”移动控制点，直到曲面通过它们当前的位置：曲面向外贴到控制笼。未选中的控制点保持不动。冻结的点也保持不动；开启对称时，与所选点配对的点以同样方式移动。",
+    "forms.interpolate.interpolate": "插值",
+    "forms.interpolate.moved": "已移动的控制点数：{moved}，最远 {distance} mm。此前曲面最多偏离 {before} mm。",
+    "forms.interpolate.result": "曲面现在通过的点数：{points}"
+  }
+}

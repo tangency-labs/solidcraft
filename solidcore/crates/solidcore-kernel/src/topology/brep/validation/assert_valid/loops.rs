@@ -109,11 +109,17 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
             let edges2 = edges_of(b, &edgeuses2)?;
 
             // look for an edge used just once in the loop
-            let mut count: BTreeMap<Option<crate::topology::EdgeId>, usize> = BTreeMap::new();
-            for &e in &edges1 {
-                *count.entry(e).or_default() += 1;
-            }
-            let single = edges1.iter().position(|e| count.get(e) == Some(&1));
+            let single = if n1 <= 16 {
+                edges1
+                    .iter()
+                    .position(|e| edges1.iter().filter(|&x| x == e).count() == 1)
+            } else {
+                let mut count: BTreeMap<Option<crate::topology::EdgeId>, usize> = BTreeMap::new();
+                for &e in &edges1 {
+                    *count.entry(e).or_default() += 1;
+                }
+                edges1.iter().position(|e| count.get(e) == Some(&1))
+            };
             let has_single_use_edge = single.is_some();
             let idx1 = single.unwrap_or(n1);
             let edge1 = edges1
@@ -127,14 +133,16 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
                 .position(|&e| e == edge1)
                 .unwrap_or(edges2.len());
 
-            // every primary loopuse edge is an edge of the mate
-            let loop_edges2: BTreeSet<Option<crate::topology::EdgeId>> =
-                tlu::edges(b, lu2, None)?.into_iter().collect();
-            let remaining = tlu::edges(b, lu1, None)?
-                .into_iter()
-                .filter(|e| !loop_edges2.contains(e))
-                .count();
-            rtn &= cx.rep.this_bool(b, C, this, 4, !need || remaining == 0)?;
+            // every primary loopuse edge is an edge of the mate (reuse `edges1`/`edges2`
+            // already gathered from `edgeuses1`/`edgeuses2`)
+            let all_in_mate = if n1 <= 16 && edges2.len() <= 16 {
+                edges1.iter().all(|e| edges2.contains(e))
+            } else {
+                let loop_edges2: BTreeSet<Option<crate::topology::EdgeId>> =
+                    edges2.iter().copied().collect();
+                edges1.iter().all(|e| loop_edges2.contains(e))
+            };
+            rtn &= cx.rep.this_bool(b, C, this, 4, !need || all_in_mate)?;
 
             if n1 > 1 {
                 let off = (idx1 + idx2) % n1;
