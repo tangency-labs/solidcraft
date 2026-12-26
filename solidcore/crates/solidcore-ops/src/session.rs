@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, Kernel,
-    KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, KeptShort,
+    Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -273,8 +273,11 @@ pub fn second_try() -> bool {
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
 /// points near poles as before, putting back the thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
-    let poles = CONTACTS.with(|c| c.borrow().poles().clone());
-    with_readings(readings.with_poles(poles), f)
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let readings = readings
+        .with_poles(own.poles().clone())
+        .with_kept_short(own.kept_short().clone());
+    with_readings(readings, f)
 }
 
 /// Runs `f` with this thread's calls reading points near a surface's poles by `poles`, and
@@ -591,6 +594,9 @@ impl BallReading {
 /// returned, and without one the first of all, with its failure's words and code for
 /// [`take_failure_detail`] and [`take_failure_code`].
 ///
+/// Where an attempt kept no face short of a pole ([`KeptShort`]), the same with faces that may
+/// reach a pole does the same work to the same answer: it is not run (tangency-labs/solidcraft#40550).
+///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     struct Restore(BallReading);
@@ -599,16 +605,38 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
             BALLS.with(|b| b.set(self.0));
         }
     }
-    let first = attempt();
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    // the attempt's answer, and whether it kept a face short of a pole
+    let mut watched = || {
+        let kept_short = KeptShort::default();
+        let answer = with_readings(
+            own.clone().with_kept_short(kept_short.clone()),
+            &mut attempt,
+        );
+        if kept_short.any() {
+            // (an attempt this one is part of kept it too)
+            own.kept_short().note();
+        }
+        (answer, kept_short.any())
+    };
+    let (first, short) = watched();
     if ball_reading() != BallReading::USUAL || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
+    // by the latitude, the usual one first: whether the attempt with it kept a face short
+    let mut kept = [short, true];
     for reading in BallReading::OTHERS {
-        let answer = {
+        let [usual, from_axis] = &mut kept;
+        let kept = if reading.from_axis { from_axis } else { usual };
+        if reading.poles_in && !*kept {
+            continue;
+        }
+        let (answer, short) = {
             let _restore = Restore(BALLS.with(|b| b.replace(reading)));
-            attempt()
+            watched()
         };
+        *kept = short;
         if stands(&answer) {
             return answer;
         }
@@ -652,9 +680,10 @@ pub(crate) fn ball_reading() -> BallReading {
 /// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// An answer that does not stand is also tried with the vertices beside a seam left on their edges
-/// where one was moved off an edge whose tolerance covers the seam
-/// ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its face.
+/// An answer that does not stand is also tried with the vertices beside a seam merged as without it
+/// where one was moved off an edge whose tolerance covers the seam, or by more than a tenth of that
+/// tolerance ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its
+/// face, and two bodies' walls can run a hair apart.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
 /// vertex was moved so.
