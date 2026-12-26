@@ -196,7 +196,7 @@ fn whole_face(surface: solidcore::surface::surface::Surface) -> Body {
     super::run("sheet", |k| {
         let mut b = new_brep(k, solidcore::geom::tol::USE_DEFAULT, solidcore::geom::tol::USE_DEFAULT)?;
         let domain = surface.natural_uv_domain_with_nurb(k)?;
-        super::sweep::build_faces(&mut b, |b, fenv| create_face_from_surface(k, b, Some(surface), &domain, fenv))?;
+        solidcore::sweep::segments::build_faces(&mut b, |b, fenv| create_face_from_surface(k, b, Some(surface), &domain, fenv))?;
         b.refresh_cached_topology();
         Ok(b)
     })

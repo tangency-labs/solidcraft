@@ -31,8 +31,9 @@ use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
     join_profile_arcs, loft, loft_row_params, loft_sheet, loft_to_point, loft_to_point_tangent,
     loft_to_point_through, planar_faces, project_curves, project_curves_past_face,
-    project_curves_with_turns, revolve, screw_sweep, sweep_placed, sweep_stations, Affine,
-    CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
+    project_curves_with_turns, revolve, screw_sweep, sweep_along_open_path, sweep_placed,
+    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
+    SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
@@ -2152,6 +2153,163 @@ fn the_route_taken_is_reported() {
         route(&spline, SweepFrame::Translate),
         SweepRoute::Curve(SweepFrame::Translate)
     );
+}
+
+/// The path of a line and a quarter arc of radius 10 about z, tangent where they meet.
+fn line_then_arc() -> Vec<Curve> {
+    vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, 10.0, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ]
+}
+
+/// Two lines along x that turn by 5e-7 where they meet, the second ending 5e-6 off the first's
+/// line, are one line to the zone tolerance: a 2 x 2 square sweeps one wall a side between two
+/// caps, ends where the path ends, by its motion and by the body's corners, and has the volume of
+/// its sections square to x, `4 * 20`. In both frames.
+#[test]
+fn a_path_of_nearly_collinear_lines_is_one_line_to_its_end() {
+    rig_fixes();
+    let path = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [20.0, 5e-6, 0.0]),
+    ];
+    let square = across(0.0, 1.0, 2.0);
+    for frame in [SweepFrame::Follow, SweepFrame::Translate] {
+        let (b, placed, route) = sweep_placed(&square, &path, frame, true).unwrap();
+        assert_eq!(route, SweepRoute::Line, "{frame:?}");
+        assert_eq!(faces(&b), 6, "{frame:?}");
+        let end = placed[2].t;
+        let off = [end[0] - 20.0, end[1] - 5e-6, end[2]];
+        assert!(off.iter().all(|x| x.abs() < 1e-12), "{frame:?}: {end:?}");
+        let v = b.volume(1e-8).unwrap();
+        assert!(rel(v, 80.0) < 1e-9, "{frame:?}: {v}");
+        let (record, _) = b.to_record().unwrap();
+        for (y, z) in [(-1.0, 0.0), (1.0, 0.0), (1.0, 2.0), (-1.0, 2.0)] {
+            let there = |p: &[f64; 3]| {
+                let off = [p[0] - 20.0, p[1] - y - 5e-6, p[2] - z];
+                off.iter().all(|x| x.abs() < 1e-9)
+            };
+            assert!(
+                record.vertices.iter().any(|v| there(&v.point)),
+                "{frame:?} {y} {z}: {:?}",
+                record.vertices
+            );
+        }
+    }
+}
+
+/// [`sweep_along_open_path`] is `sweep_placed`'s own exact sweep along a line, an arc, and a line
+/// into an arc: the same bytes and placements. It gives none for a path `sweep_placed` sweeps
+/// another way: a corner, a spline, a closed loop, an arc or a line into an arc the section only
+/// moves along, lines that run back along themselves, and a path left undecided (`sweep_placed`
+/// refuses that one). An up direction that is not finite is refused.
+#[test]
+fn the_exact_open_sweep_is_the_one_sweep_placed_takes() {
+    rig_fixes();
+    let open = |path: &[Curve], frame| {
+        sweep_along_open_path(&rod(), path, frame, true, Contract::Proved).unwrap()
+    };
+    let straight = vec![line([0.0; 3], [10.0, 0.0, 0.0])];
+    let bent = line_then_arc();
+    let quarter = vec![Curve::Arc {
+        center: [0.0, 10.0, 0.0],
+        axis: Z,
+        reference: [0.0, -1.0, 0.0],
+        radius: 10.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    }];
+    for (path, frame) in [
+        (&straight, SweepFrame::Follow),
+        (&straight, SweepFrame::Translate),
+        (&quarter, SweepFrame::Follow),
+        (&bent, SweepFrame::Follow),
+    ] {
+        let (b, placed) = open(path, frame).unwrap();
+        let (whole, motions, _) = sweep_placed(&rod(), path, frame, true).unwrap();
+        assert_eq!(b.to_smb(false).unwrap(), whole.to_smb(false).unwrap());
+        assert_eq!(placed, motions);
+    }
+    let corner = vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+    ];
+    let spline = vec![Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [5.0, 0.0, 0.0, 1.0],
+            [10.0, 3.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    }];
+    // two lines exactly the path gap (1e-9) apart
+    let undecided = vec![
+        line([0.0; 3], [5.0, 0.0, 0.0]),
+        line([5.0, 1e-9, 0.0], [10.0, 1e-9, 0.0]),
+    ];
+    // back along itself
+    let back = vec![
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+    ];
+    for (path, frame) in [
+        (&corner, SweepFrame::Follow),
+        (&back, SweepFrame::Follow),
+        (&back, SweepFrame::Translate),
+        (&spline, SweepFrame::Follow),
+        (&rounded_rectangle(20.0, 10.0, 2.0), SweepFrame::Follow),
+        (&quarter, SweepFrame::Translate),
+        (&bent, SweepFrame::Translate),
+        (&undecided, SweepFrame::Follow),
+    ] {
+        assert!(open(path, frame).is_none(), "{frame:?} {path:?}");
+    }
+    let nan = SweepFrame::Upright([0.0, f64::NAN, 1.0]);
+    assert_eq!(
+        sweep_along_open_path(&rod(), &straight, nan, true, Contract::Proved).err(),
+        Some(Error::Argument)
+    );
+}
+
+/// A section reaching past the centre of an open path's arc makes no solid, but an open one is
+/// swept as a sheet. The line from z = 0 to 2 at y = 2, along 10 of line and a quarter arc of
+/// radius 1.5 about (10, 1.5): a plane 10 long, and, half a unit past the centre, a quarter of a
+/// cylinder of radius 0.5, `2 (10 + 0.5 pi / 2)` of area. The 4 x 2 rectangle round the path is
+/// refused as a solid, with its reach of 2.
+#[test]
+fn a_sheet_past_the_centre_of_an_arc_is_swept_where_a_solid_is_refused() {
+    rig_fixes();
+    let path = [
+        line([0.0; 3], [10.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [10.0, 1.5, 0.0],
+            axis: Z,
+            reference: [0.0, -1.0, 0.0],
+            radius: 1.5,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ];
+    let upright = [line([0.0, 2.0, 0.0], [0.0, 2.0, 2.0])];
+    let (b, placed, route) = sweep_placed(&upright, &path, SweepFrame::Follow, false).unwrap();
+    assert_eq!(route, SweepRoute::Segments);
+    assert_eq!(faces(&b), 2);
+    let area = b.area(1e-8).unwrap();
+    assert!(rel(area, 20.0 + 0.5 * PI) < 1e-9, "{area}");
+    let end = placed[2].t;
+    let off = [end[0] - 11.5, end[1] - 1.5, end[2]];
+    assert!(off.iter().all(|x| x.abs() < 1e-12), "{end:?}");
+    let got = sweep_placed(&across(0.0, 2.0, 2.0), &path, SweepFrame::Follow, true);
+    past_corner(&got, 1, 2.0, 1.5);
 }
 
 #[test]

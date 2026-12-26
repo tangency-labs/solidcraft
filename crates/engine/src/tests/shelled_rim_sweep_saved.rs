@@ -39,3 +39,35 @@ fn a_sweep_along_a_shelled_rim_that_0_69_0_bowed_inward_comes_out_whole() {
     let ring = 4.0 * ((52.0 * 40.0 - corners * 25.0) - (49.6 * 37.6 - corners * 3.8 * 3.8));
     holds(&mut s, "rebuilt", ring, 36);
 }
+
+/// #15031: `sweep-lines-hardly-bent-0.72.0.sc`, saved by SolidCraft 0.72.0, is a 10 x 10 square
+/// swept along two lines of 500 from the origin, the second to (1000, 0.0005), 1e-6 of a radian
+/// off the first. The sweep ran straight on along the first line, one wall a side, and ended at
+/// y = -5 to 5, beside the path's end.
+///
+/// By hand the end is the square about (1000, 0.0005): y up to 5.0005, two walls a side and two
+/// caps, 10 faces, 20 edges (three squares and eight lengths) and 12 corners in the kernel's body
+/// (the counts shown take the two halves of the top, in one plane, for one face, and the
+/// bottom's). Every section square to x is the square: 100 x 1000 mm3. The design opens as saved, and Undo shows the
+/// sweep that ends with its path.
+#[test]
+fn a_sweep_along_hardly_bent_lines_that_0_72_0_ended_beside_its_path_ends_on_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-lines-hardly-bent-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, when: &str, top: f64, counts: [u64; 3]| {
+        let m = run(s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        assert_eq!(["faces", "edges", "vertices"].map(|k| b["kernel"][k].as_u64().unwrap()), counts, "{when}: {b}");
+        let y = b["bbox"]["max"][1].as_f64().unwrap();
+        assert!((y - top).abs() < 1e-7, "{when}: up to y = {y}, not {top}");
+        assert!(rel(b["volume_mm3"].as_f64().unwrap(), 100_000.0) < 1e-9, "{when}: {b}");
+    };
+    holds(&mut s, "shown as saved", 5.0, [6, 12, 8]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    holds(&mut s, "kept as saved", 5.0, [6, 12, 8]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", 5.0005, [10, 20, 12]);
+}
