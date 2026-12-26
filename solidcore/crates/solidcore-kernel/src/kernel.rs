@@ -764,8 +764,8 @@ pub struct Caches {
     /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
     /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
     /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
-    /// is of the B-reps this kernel is working on.
-    pub(crate) face_outline_memo: RefCell<crate::query::face::outline_memo::FaceOutlineMemo>,
+    /// is of the B-reps this kernel is working on. Typed by that layer, as [`Self::layer_memo`].
+    pub(crate) face_outline_memo: RefCell<Option<Box<dyn std::any::Any + Send>>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.

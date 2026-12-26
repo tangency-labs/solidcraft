@@ -18,6 +18,7 @@
 //!
 //! Gated on [`Kernel::memoize_curve_caches`]; it never changes a result, only speed.
 
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
@@ -108,13 +109,14 @@ pub(crate) struct FaceOutlineMemo {
     breps: VecDeque<OfBrep>,
 }
 
-impl std::fmt::Debug for FaceOutlineMemo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FaceOutlineMemo({} breps)", self.breps.len())
-    }
-}
-
 impl FaceOutlineMemo {
+    /// The memo in the kernel's `slot`, whose type the kernel's layer cannot name; made empty
+    /// where the kernel holds none yet.
+    fn of(slot: &mut Option<Box<dyn Any + Send>>) -> Option<&mut Self> {
+        slot.get_or_insert_with(|| Box::new(Self::default()))
+            .downcast_mut()
+    }
+
     /// The faces noted of `b` as it is: none after a write to its boundary.
     fn faces(&mut self, b: &Brep) -> Option<&mut HashMap<FaceId, (Option<FaceuseId>, Kept)>> {
         let at = self.breps.iter().position(|kept| kept.stamps.is_of(b));
@@ -149,8 +151,8 @@ pub(crate) fn outline(k: &Kernel, b: &Brep, f: FaceId) -> Option<Arc<FaceOutline
     }
     let faceuse = b.face(f).ok()?.faceuse;
     {
-        let mut memo = k.caches.face_outline_memo.try_borrow_mut().ok()?;
-        let faces = memo.faces(b)?;
+        let mut slot = k.caches.face_outline_memo.try_borrow_mut().ok()?;
+        let faces = FaceOutlineMemo::of(&mut slot)?.faces(b)?;
         match faces.get(&f) {
             Some((fu, kept)) if *fu == faceuse => match kept {
                 Kept::Outline(outline) => return Some(Arc::clone(outline)),
@@ -168,9 +170,11 @@ pub(crate) fn outline(k: &Kernel, b: &Brep, f: FaceId) -> Option<Arc<FaceOutline
         .filter(|edges| edges.len() >= LEAST_EDGES)
         .and_then(|edges| FaceOutline::new(k, b, f, edges))
         .map(Arc::new);
-    let mut memo = k.caches.face_outline_memo.try_borrow_mut().ok()?;
+    let mut slot = k.caches.face_outline_memo.try_borrow_mut().ok()?;
     let kept = outline.clone().map_or(Kept::Plain, Kept::Outline);
-    memo.faces(b)?.insert(f, (faceuse, kept));
+    FaceOutlineMemo::of(&mut slot)?
+        .faces(b)?
+        .insert(f, (faceuse, kept));
     outline
 }
 
