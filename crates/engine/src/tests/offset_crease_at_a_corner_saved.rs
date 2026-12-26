@@ -273,6 +273,29 @@ impl Half {
     }
 }
 
+/// A folded slab: walls y = 0 (x < 20) and y = `m` (x - 20) in front, y = 30 behind, x from 0 to 40,
+/// between the halves `down` and `up`, which meet at x = 20.
+fn folded(m: f64, up: [Half; 2], down: [Half; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plan"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [40, 20.0 * m], [40, 30], [0, 30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plan", "distance": 400, "direction": "symmetric", "operation": "new", "body_name": "Block"}));
+    seen_from_the_front(&mut s, "Side");
+    for [left, right] in [up, down] {
+        left.draw(&mut s, -6.0, 20.0);
+        right.draw(&mut s, 20.0, 46.0);
+    }
+    for (x, k) in [(-6.0, 0), (46.0, 1)] {
+        run(&mut s, "sketch.line", json!({"points": [[x, down[k].at(x)], [x, up[k].at(x)]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let slab = json!({"sketch": "Side", "profiles": "all", "distance": 300, "direction": "symmetric", "operation": "new", "body_name": "Slab"});
+    run(&mut s, "solid.extrude", slab);
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Slab"], "operation": "intersect", "keep_tools": false}));
+    s
+}
+
 /// Folds with round faces beside them still stay: walls y = 0 (x < 20) and y = `m` (x - 20) in front,
 /// y = 30 behind, x from 0 to 40, and a top and a bottom folded at x = 20 with a round face on one
 /// side of the fold or on both. Either wall moves, out and in, past the fold and back from it. The
@@ -287,31 +310,10 @@ fn a_wall_beside_a_fold_with_a_round_side_moves_and_the_fold_stays() {
         (-0.431, [Half(37.03, -0.769, 0.0), Half(37.03, 0.965, 0.0)], [Half(0.0, 0.248, 0.0), Half(0.0, -0.651, -3251.5)], &[0.2966]),
         (-0.5, [Half(30.0, -0.4, -200.0), Half(30.0, 0.1, 0.0)], [Half(0.0, 0.0, 0.0), Half(0.0, 0.0, 0.0)], &[0.7]),
         (-0.5, [Half(30.0, 0.1, 0.0), Half(30.0, 0.5, 250.0)], [Half(0.0, 0.2, 0.0), Half(0.0, -0.1, 300.0)], &[0.7]),
-        (
-            -0.623,
-            [Half(39.39, -0.27, 1214.3), Half(39.39, -0.078, 489.4)],
-            [Half(0.0, -0.071, -90.6), Half(0.0, -0.286, 2039.7)],
-            &[0.1],
-        ),
+        (-0.623, [Half(39.39, -0.27, 1214.3), Half(39.39, -0.078, 489.4)], [Half(0.0, -0.071, -90.6), Half(0.0, -0.286, 2039.7)], &[0.1]),
     ];
     for (i, (m, up, down, sizes)) in parts.into_iter().enumerate() {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plan"}));
-        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [40, 20.0 * m], [40, 30], [0, 30]], "closed": true}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"sketch": "Plan", "distance": 400, "direction": "symmetric", "operation": "new", "body_name": "Block"}));
-        seen_from_the_front(&mut s, "Side");
-        for [left, right] in [up, down] {
-            left.draw(&mut s, -6.0, 20.0);
-            right.draw(&mut s, 20.0, 46.0);
-        }
-        for (x, k) in [(-6.0, 0), (46.0, 1)] {
-            run(&mut s, "sketch.line", json!({"points": [[x, down[k].at(x)], [x, up[k].at(x)]]}));
-        }
-        run(&mut s, "sketch.finish", json!({}));
-        let slab = json!({"sketch": "Side", "profiles": "all", "distance": 300, "direction": "symmetric", "operation": "new", "body_name": "Slab"});
-        run(&mut s, "solid.extrude", slab);
-        run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Slab"], "operation": "intersect", "keep_tools": false}));
+        let s = folded(m, up, down);
         let side = |x: f64| usize::from(x > 20.0);
         let height = |x: f64| up[side(x)].at(x) - down[side(x)].at(x);
         let middle = |x: f64| (up[side(x)].at(x) + down[side(x)].at(x)) / 2.0;
@@ -332,4 +334,65 @@ fn a_wall_beside_a_fold_with_a_round_side_moves_and_the_fold_stays() {
             }
         }
     }
+}
+
+/// A moved wall's edge along a round face ends where the face beyond the corner cuts it, not on the
+/// fold of the round faces past that: a wall that was refused moves, and a drafted one is refused
+/// or right, where it kept a stray corner on the fold (0.017 mm³ too large). Half of a top raised
+/// until it runs into the other half beyond the fold still builds.
+#[test]
+fn an_edge_beside_a_round_fold_ends_at_the_face_that_cuts_it() {
+    let (m, d) = (-0.425, -1.2734);
+    let up = [Half(37.84, 0.195, -3862.6), Half(37.84, -0.212, 912.8)];
+    let down = [Half(0.0, 0.258, 819.3), Half(0.0, -0.01, -363.1)];
+    let mut s = folded(m, up, down);
+    let middle = (up[1].at(30.0) + down[1].at(30.0)) / 2.0;
+    run(&mut s, "solid.offset_face", json!({"faces": [[30.0, 10.0 * m, middle]], "distance": d}));
+    let wall = |x: f64| m * (x - 20.0) - d * (1.0 + m * m).sqrt();
+    let corner = 20.0 + d * (1.0 + m * m).sqrt() / m;
+    let section = |x: f64| {
+        let half = usize::from(x > 20.0);
+        (30.0 - f64::min(0.0, wall(x))) * (up[half].at(x) - down[half].at(x))
+    };
+    let want = integral(0.0, 20.0, section) + integral(20.0, corner, section) + integral(corner, 40.0, section);
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-7, "wall: {got}, not {want}");
+
+    let m = -0.265;
+    let up = [Half(42.35, 0.126, 1170.4), Half(42.35, 0.239, 0.0)];
+    let down = [Half(0.0, -0.197, -516.7), Half(0.0, 0.255, -1292.7)];
+    let mut s = folded(m, up, down);
+    let (level, slope) = (17.54, 4.71_f64.to_radians().det_tan());
+    let pick = [10.0, 0.0, (up[0].at(10.0) + down[0].at(10.0)) / 2.0];
+    let draft = json!({"faces": [pick], "neutral": {"origin": [0, 0, level], "normal": [0, 0, 1]}, "angle": -4.71});
+    if s.execute("solid.draft", &draft).is_ok() {
+        // the front is the nearer of the drafted wall and the other one, y = `w`, which cross at `z`
+        let section = |x: f64| {
+            let half = usize::from(x > 20.0);
+            let (lo, hi, w) = (down[half].at(x), up[half].at(x), m * (x - 20.0));
+            let z = (level - w / slope).clamp(lo, hi);
+            let drafted = slope * (level * (hi - z) - (hi * hi - z * z) / 2.0);
+            30.0 * (hi - lo) - w * (z - lo) - drafted
+        };
+        let want: f64 = (0..40).map(|x| integral(f64::from(x), f64::from(x + 1), section)).sum();
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 2e-3, "Draft: {got}, not {want}");
+    }
+
+    let (m, d) = (-0.349, 2.6017);
+    let up = [Half(27.7, 0.093, 0.0), Half(27.7, -0.163, 849.6)];
+    let down = [Half(0.0, 0.083, -1254.7), Half(0.0, -0.053, -3388.6)];
+    let mut s = folded(m, up, down);
+    run(&mut s, "solid.offset_face", json!({"faces": [[10.0, 15.0, up[0].at(10.0)]], "distance": d}));
+    let raised = |x: f64| up[0].at(x) + d * (1.0_f64 + 0.093 * 0.093).sqrt();
+    let (mut a, mut b) = (0.0, 20.0);
+    for _ in 0..60 {
+        let c = (a + b) / 2.0;
+        if raised(c) < up[1].at(c) { a = c } else { b = c }
+    }
+    let want = integral(0.0, a, |x| 30.0 * (raised(x) - down[0].at(x)))
+        + integral(a, 20.0, |x| 30.0 * (up[1].at(x) - down[0].at(x)))
+        + integral(20.0, 40.0, |x| (30.0 - m * (x - 20.0)) * (up[1].at(x) - down[1].at(x)));
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-7, "top: {got}, not {want}");
 }
