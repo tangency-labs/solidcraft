@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/trim-past-the-base-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: three Trims of two flat sheets each, one of which reaches past the other: a wall over a floor of 100 x 60 mm, a sheet beside a lower one, and a wall over a disc of radius 25 mm, saved with SolidCraft 0.73.0 (#37039) | MIT OR Apache-2.0 |
