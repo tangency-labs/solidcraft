@@ -303,6 +303,19 @@ pub enum WireConstraintKind {
         b_reversed: bool,
         value: f64,
     },
+    /// The distance between the infinite lines through two lines, at least one of them drawn in 3D.
+    /// `parallel`, as they were when it was made or as a Parallel holds them: how far `b`'s start is
+    /// from `a`'s line. Else the shortest distance between the two, on the side `b` was on
+    /// (`reversed`).
+    LinesDistance {
+        a: String,
+        b: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parallel: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reversed: bool,
+        value: f64,
+    },
     /// The radius of a drawn 3D arc.
     Radius { arc: String, value: f64 },
     /// The diameter of a drawn 3D arc.
@@ -394,7 +407,7 @@ impl WireConstraintKind {
             WireConstraintKind::Fix { p, .. } => vec![p.clone()],
             WireConstraintKind::AlongAxis { line, .. } => ends(line).to_vec(),
             WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => vec![a.clone(), b.clone()],
-            WireConstraintKind::Angle { a, b, .. } => ends(a).into_iter().chain(ends(b)).collect(),
+            WireConstraintKind::Angle { a, b, .. } | WireConstraintKind::LinesDistance { a, b, .. } => ends(a).into_iter().chain(ends(b)).collect(),
             WireConstraintKind::Radius { arc, .. } | WireConstraintKind::Diameter { arc, .. } | WireConstraintKind::ArcLength { arc, .. } => {
                 (0..3).map(|index| WirePoint { wire: arc.clone(), index }).collect()
             }
@@ -428,7 +441,7 @@ impl WireConstraintKind {
             WireConstraintKind::Fix { p, .. } => vec![&p.wire],
             WireConstraintKind::AlongAxis { line, .. } => vec![line],
             WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => vec![&a.wire, &b.wire],
-            WireConstraintKind::Angle { a, b, .. } => vec![a, b],
+            WireConstraintKind::Angle { a, b, .. } | WireConstraintKind::LinesDistance { a, b, .. } => vec![a, b],
             WireConstraintKind::Radius { arc, .. } | WireConstraintKind::Diameter { arc, .. } | WireConstraintKind::ArcLength { arc, .. } => {
                 vec![arc]
             }
@@ -494,6 +507,7 @@ impl WireConstraintKind {
             WireConstraintKind::Distance { value, .. }
             | WireConstraintKind::AxisDistance { value, .. }
             | WireConstraintKind::Angle { value, .. }
+            | WireConstraintKind::LinesDistance { value, .. }
             | WireConstraintKind::Radius { value, .. }
             | WireConstraintKind::Diameter { value, .. }
             | WireConstraintKind::ArcLength { value, .. }
@@ -509,6 +523,7 @@ impl WireConstraintKind {
             WireConstraintKind::Distance { value, .. }
             | WireConstraintKind::AxisDistance { value, .. }
             | WireConstraintKind::Angle { value, .. }
+            | WireConstraintKind::LinesDistance { value, .. }
             | WireConstraintKind::Radius { value, .. }
             | WireConstraintKind::Diameter { value, .. }
             | WireConstraintKind::ArcLength { value, .. }
@@ -555,6 +570,9 @@ impl WireConstraintKind {
             WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
                 u.cross(v).len().det_atan2(u.dot(v))
+            }
+            WireConstraintKind::LinesDistance { parallel, reversed, .. } => {
+                constraint::lines_distance::<f64>([p(0), p(1), p(2), p(3)].map(dual::of), *parallel, *reversed)
             }
             WireConstraintKind::Radius { .. } | WireConstraintKind::Diameter { .. } | WireConstraintKind::ArcLength { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -606,6 +624,9 @@ impl WireConstraintKind {
             WireConstraintKind::AxisDistance { axis, reversed, value, .. } => {
                 let d = constraint::plane_distance(p(1), p(0), dual::of(axis.unit()));
                 out.push(if *reversed { -d } else { d } - T::num(*value));
+            }
+            WireConstraintKind::LinesDistance { parallel, reversed, value, .. } => {
+                out.push(constraint::lines_distance([p(0), p(1), p(2), p(3)], *parallel, *reversed) - T::num(*value));
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, value, .. } => {
                 // Weighed by the lines' size (a constant of the step, so shrinking a line gains
@@ -756,6 +777,7 @@ impl WireConstraintKind {
             (Distance { a, b, .. }, Distance { a: c, b: d, .. }) => pair(a, b, c, d),
             (AxisDistance { a, b, axis, .. }, AxisDistance { a: c, b: d, axis: e, .. }) => axis == e && pair(a, b, c, d),
             (Angle { a, b, .. }, Angle { a: c, b: d, .. }) => (a == c && b == d) || (a == d && b == c),
+            (LinesDistance { a, b, .. }, LinesDistance { a: c, b: d, .. }) => (a == c && b == d) || (a == d && b == c),
             // A radius and a diameter give the same size.
             (Radius { arc, .. } | Diameter { arc, .. }, Radius { arc: other, .. } | Diameter { arc: other, .. })
             | (ArcLength { arc, .. }, ArcLength { arc: other, .. }) => arc == other,
@@ -1294,8 +1316,34 @@ impl Sketch {
         if !driven {
             self.release_blends_held_by(&kind);
         }
+        let on_lines = matches!(kind, WireConstraintKind::Parallel { .. } | WireConstraintKind::LinesDistance { .. });
         self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven, driven_param: None });
+        if on_lines {
+            self.measure_parallel_lines_as_such();
+        }
         Ok(id)
+    }
+
+    /// A distance between two lines that a Parallel holds is measured as between parallel lines,
+    /// whichever of the two was added first: the solve then never sees a direction square to both,
+    /// which parallel lines do not have.
+    fn measure_parallel_lines_as_such(&mut self) {
+        let held: Vec<(String, String)> = self
+            .wire_constraints
+            .iter()
+            .filter_map(|c| match &c.kind {
+                WireConstraintKind::Parallel { a, b } => Some((a.clone(), b.clone())),
+                _ => None,
+            })
+            .collect();
+        for c in &mut self.wire_constraints {
+            if let WireConstraintKind::LinesDistance { a, b, parallel, reversed, .. } = &mut c.kind
+                && !*parallel
+                && held.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a))
+            {
+                (*parallel, *reversed) = (true, false);
+            }
+        }
     }
 
     /// An Angle between two drawn 3D lines, value unset: lines that meet at an end (or are
@@ -1498,6 +1546,22 @@ impl Sketch {
         })
     }
 
+    /// The distance between two lines, at least one of them drawn in 3D; the other may be an
+    /// included straight model edge or a 2D line.
+    pub fn lines_distance_kind(&self, a: &str, b: &str) -> Option<WireConstraintKind> {
+        if !(self.is_line_operand(a) && self.is_line_operand(b)) || !(self.is_drawn_line(a) || self.is_drawn_line(b)) {
+            return None;
+        }
+        let ids = Ids::of(self);
+        let ends = |id: &str| match self.curve_operand(&ids, id)?.as_slice() {
+            [p, q] => Some([p.at(), q.at()].map(dual::of::<f64>)),
+            _ => None,
+        };
+        let ([a0, a1], [b0, b1]) = (ends(a)?, ends(b)?);
+        let parallel = constraint::are_parallel([a0, a1, b0, b1]);
+        Some(WireConstraintKind::LinesDistance { a: a.to_string(), b: b.to_string(), parallel, reversed: false, value: 0.0 })
+    }
+
     /// What a 3D dimension measures now.
     pub fn measure_wire_dimension(&self, k: &WireConstraintKind) -> Option<f64> {
         k.measure_at(&self.operand_positions(&Ids::of(self), k)?)
@@ -1513,6 +1577,7 @@ impl Sketch {
                 let (o, n) = plane.frame()?;
                 constraint::plane_distance(p(0)?, dual::of(o), dual::of(n)) < -1e-9
             }
+            WireConstraintKind::LinesDistance { parallel, .. } => constraint::lines_distance([p(0)?, p(1)?, p(2)?, p(3)?], *parallel, false) < -1e-9,
             WireConstraintKind::PlaneAngle { plane, .. } => constraint::plane_reversed(p(0)?, p(1)?, dual::of(plane.frame()?.1)),
             _ => false,
         })
@@ -2481,6 +2546,9 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         }
         WireConstraintKind::Angle { a, b, .. } if a == b || !line(a) || !line(b) => {
             return bad("an angle needs two different drawn 3D lines".into());
+        }
+        WireConstraintKind::LinesDistance { a, b, .. } if a == b || !line(a) || !line(b) => {
+            return bad("a distance between lines needs two different lines, at least one of them drawn in 3D".into());
         }
         WireConstraintKind::Radius { arc, .. } | WireConstraintKind::Diameter { arc, .. } | WireConstraintKind::ArcLength { arc, .. }
             if !drawn(arc).is_some_and(|w| w.arc.is_some()) =>

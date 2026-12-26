@@ -3494,6 +3494,26 @@ fn equal_3d_follows_a_2d_circle_and_a_model_edge() {
 }
 
 #[test]
+fn two_3d_lines_are_dimensioned_by_how_far_apart_they_are() {
+    let mut s = Session::default();
+    sketch_3d_on_xy(&mut s);
+    let draw = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    let a = draw(&mut s, json!([[0, 0, 0], [40, 0, 0]]));
+    let b = draw(&mut s, json!([[20, -30, 9], [20, 30, 9]]));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": a}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [a, b], "type": "distance", "value": 15}));
+    assert_eq!((d["type"].as_str(), d["measured"].as_f64()), (Some("distance"), Some(15.0)), "{d}");
+    near(fit(&s, &b, 0), Vec3::new(20.0, -30.0, 15.0));
+    // Lines that cross can be set apart.
+    let c = draw(&mut s, json!([[5, -5, 0], [5, 5, 0]]));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [a, c], "type": "distance", "value": 12}));
+    assert_eq!(d["measured"].as_f64(), Some(12.0), "{d}");
+    // Left to itself, two lines still give their angle.
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [a, b], "driven": true}));
+    assert_eq!(d["type"].as_str(), Some("angle"), "{d}");
+}
+
+#[test]
 fn tangent_3d_to_2d_curves_model_edges_and_planar_faces() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "d", "expression": "20 mm"}));

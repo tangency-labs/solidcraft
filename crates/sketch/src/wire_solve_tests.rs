@@ -1117,6 +1117,69 @@ fn equal_takes_included_model_edges_and_2d_curves() {
 }
 
 #[test]
+fn two_lines_are_dimensioned_apart_whether_parallel_or_skew() {
+    use cad_values::Vec2;
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    fix_all(&mut sk, &format!("{a}.start"));
+    fix_all(&mut sk, &format!("{a}.end"));
+    // Parallel, drawn the other way round and past the end; and one that passes over it.
+    let b = line(&mut sk, v(30.0, 6.0, 8.0), v(20.0, 6.0, 8.0));
+    let c = line(&mut sk, v(5.0, -20.0, -7.0), v(8.0, 20.0, -7.0));
+    for (other, now, value) in [(&b, 10.0, 4.0), (&c, 7.0, 3.0)] {
+        let mut k = sk.lines_distance_kind(&a, other).unwrap();
+        let side = sk.wire_dimension_reversed(&k).unwrap();
+        if let WireConstraintKind::LinesDistance { reversed, .. } = &mut k {
+            *reversed = side;
+        }
+        assert!((sk.measure_wire_dimension(&k).unwrap() - now).abs() < 1e-9, "{k:?}");
+        k.set_value(value);
+        sk.add_wire_dimension(k.clone(), None, false).unwrap();
+        assert!(sk.add_wire_dimension(k.clone(), None, false).is_err(), "a second one");
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{rep:?}");
+        assert!((sk.measure_wire_dimension(&k).unwrap() - value).abs() < 1e-7);
+    }
+    // Two free lines have 12 freedoms; each dimension takes one.
+    assert_eq!(sk.solve_wires(None).dof, 10);
+    let start = at(&sk, &format!("{b}.start"));
+    assert!((start.dist(v(start.x, 0.0, 0.0)) - 4.0).abs() < 1e-7 && at(&sk, &format!("{c}.start")).z < 0.0, "it stays on its side");
+    // A 2D line may be one of the two; two of them, or a line and itself, may not.
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    let flat = [20.0, 30.0].map(|y| {
+        let l = sk.add_line(Vec2::new(0.0, y), Vec2::new(12.0, y), None, None, None).unwrap();
+        sk.curves[l].id.clone()
+    });
+    let k = sk.lines_distance_kind(&flat[0], &a).unwrap();
+    assert!((sk.measure_wire_dimension(&k).unwrap() - 500.0_f64.sqrt()).abs() < 1e-9);
+    assert!(sk.lines_distance_kind(&flat[0], &flat[1]).is_none());
+    let k = sk.lines_distance_kind(&a, &a).unwrap();
+    assert!(sk.add_wire_dimension(k, None, false).is_err());
+}
+
+#[test]
+fn skew_lines_made_parallel_are_as_far_apart_as_parallel_lines() {
+    for driven in [false, true] {
+        let mut sk = Sketch::new();
+        let a = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+        fix_all(&mut sk, &format!("{a}.start"));
+        fix_all(&mut sk, &format!("{a}.end"));
+        let b = line(&mut sk, v(0.0, 3.0, 4.0), v(9.0, 5.0, 3.0));
+        let mut k = sk.lines_distance_kind(&a, &b).unwrap();
+        k.set_value(6.0);
+        let d = sk.add_wire_dimension(k, None, driven).unwrap();
+        sk.add_wire_constraint(WireConstraintKind::Parallel { a: b.clone(), b: a.clone() }).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{rep:?}");
+        let start = at(&sk, &format!("{b}.start"));
+        let apart = start.dist(v(start.x, 0.0, 0.0));
+        let kept = sk.wire_constraints.iter().find(|c| c.id == d).unwrap();
+        assert!((kept.kind.value().unwrap() - apart).abs() < 1e-7 && apart > 1.0, "{driven}: {:?} {apart}", kept.kind);
+        assert!(driven || (apart - 6.0).abs() < 1e-7);
+    }
+}
+
+#[test]
 fn a_drawn_point_is_held_on_a_model_plane_once_it_is_resolved() {
     let mut sk = Sketch::new();
     let q = sk.add_drawn_wire_in(&[v(10.0, 0.0, 10.0)], WireSpace::Component).unwrap();

@@ -1339,6 +1339,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
                 WireConstraintKind::AxisDistance { a, b, axis, reversed: false, value: 0.0 }
             }
             (_, Some((a, b)), None) if matches!(ty.as_str(), "auto" | "distance" | "length") => WireConstraintKind::Distance { a, b, value: 0.0 },
+            ([a, b], None, None) if ty == "distance" && sk.lines_distance_kind(a, b).is_some() => {
+                sk.lines_distance_kind(a, b).ok_or_else(|| bad(cmd, "a distance between lines needs two straight lines"))?
+            }
             ([a, b], None, None) if matches!(ty.as_str(), "auto" | "angle") && sk.is_drawn_line(a) && sk.is_drawn_line(b) => {
                 sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two drawn 3D lines"))?
             }
@@ -1350,7 +1353,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             _ => {
                 return Err(bad(
                     cmd,
-                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
+                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle; with type distance how far apart they are, one of them then also a model edge or a 2D line), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
                 ));
             }
         }
@@ -1360,6 +1363,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     let side = sk.wire_dimension_reversed(&kind).ok_or_else(|| bad(cmd, "that cannot be measured"))?;
     match &mut kind {
         WireConstraintKind::AxisDistance { reversed, .. }
+        | WireConstraintKind::LinesDistance { reversed, .. }
         | WireConstraintKind::PlaneDistance { reversed, .. }
         | WireConstraintKind::PlaneAngle { reversed, .. } => *reversed = side,
         _ => {}
