@@ -237,7 +237,9 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
             } else {
                 let (p, q) = line_line(ca, na, la, dir);
                 let d = p.dist(q);
-                let min = (full_a && across && d >= ra).then(|| round_a.towards(p, q));
+                // The edge ends: only a point of it counts.
+                let on_edge = q.dist(la) + q.dist(lb) <= la.dist(lb) + 1e-9;
+                let min = (full_a && across && d >= ra && on_edge).then(|| round_a.towards(p, q));
                 Centre { distance: d, from: p, to: q, min, max: None }
             }
         }
@@ -459,6 +461,10 @@ mod tests {
         assert!((c.distance - 15.0).abs() < 1e-12);
         assert!((c.min.unwrap().distance() - 12.5).abs() < 1e-12);
         assert!(c.from.dist(Vec3::new(10.0, 15.0, 10.0)) < 1e-12 && c.to.dist(Vec3::new(10.0, 0.0, 10.0)) < 1e-12);
+        // An edge that ends before the point nearest the axis is left to its own points.
+        let short = Shape::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(9.9, 0.0, 10.0) };
+        let c = centre(&cyl, &short).unwrap();
+        assert!((c.distance - 15.0).abs() < 1e-12 && c.min.is_none());
     }
 
     #[test]

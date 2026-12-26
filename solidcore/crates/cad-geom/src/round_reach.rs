@@ -122,11 +122,15 @@ impl Round {
         [way, way * -1.0].map(|way| Reach::new(self.point(way, 0.0), p).met())
     }
 
-    /// The point of this round thing nearest `to`, a point outside it, level with `on_axis` on its
-    /// axis: the nearest point of a line square to the axis, say, and the axis's nearest to it.
+    /// The point of this round thing nearest `to`, a point outside it, where `on_axis` is the point
+    /// of its axis level with `to`: the nearest point of a line square to the axis, say, and the
+    /// axis's nearest to it. Past an end of a cylinder it is a point of that end's circle.
     #[must_use]
     pub fn towards(&self, on_axis: Vec3, to: Vec3) -> Reach {
-        let level = (on_axis - self.center).dot(self.axis);
+        let level = (on_axis - self.center)
+            .dot(self.axis)
+            .max(self.lo)
+            .min(self.hi);
         Reach::new(self.point(to - on_axis, level), to)
     }
 
@@ -212,7 +216,7 @@ fn one_way(v: Vec3) -> Vec3 {
 ///
 /// Circles about one axis have no line through their centres and are as near all the way round:
 /// one direction is taken for both points. Of the two crossings one is taken. Either choice is the
-/// same whichever thing comes first, so exchanging the two exchanges the points.
+/// same whichever thing comes first, so exchanging two different things exchanges the points.
 #[must_use]
 pub fn between_rounds(a: Round, b: Round) -> [Reach; 2] {
     let a = if one_way(a.axis) == a.axis {
@@ -229,7 +233,15 @@ pub fn between_rounds(a: Round, b: Round) -> [Reach; 2] {
     let apart = b.center - a.center;
     let along = apart.dot(a.axis);
     let across = apart - a.axis * along;
-    let first = if ra == rb { along > 0.0 } else { ra < rb };
+    // Whether `a` comes first by a rule that doesn't ask which was given first: the smaller does,
+    // else the lower one along the axis, else the one with the other in the `one_way` direction.
+    let first = if ra != rb {
+        ra < rb
+    } else if along.abs() > EPS {
+        along > 0.0
+    } else {
+        one_way(across) == across
+    };
     let (d, way) = if let Some(way) = across.normalized() {
         (across.len(), way)
     } else {
@@ -385,6 +397,9 @@ mod tests {
         assert!(at(far.from, [-3.0, 0.0, 0.0]) && at(far.to, [55.0, 0.0, 30.0]));
         let [near, _] = checked(a, wall(50.0, Vec3::Z, 20.0, 30.0, 5.0));
         assert!(at(near.from, [3.0, 0.0, 10.0]) && at(near.to, [45.0, 0.0, 20.0]));
+        // Two of one size, side by side: across from the top of the one to the floor of the other.
+        let [_, far] = checked(a, wall(50.0, Vec3::Z, 0.0, 10.0, 3.0));
+        assert!((far.distance() - det::hypot(56.0, 10.0)).abs() < 1e-12);
     }
 
     /// A circle of radius 3 from (7, 24, 0), 25 off its centre: 22 and 28; from 60 above that
@@ -460,11 +475,21 @@ mod tests {
         }
     }
 
-    /// From a line whose nearest point to the axis is (0, 13, 4), 13 off it: 10 off the wall.
+    /// A cylinder of radius 3 from 0 to 10 high, and lines that pass 13 from its axis: 10 off the
+    /// wall at a height of 4, and √(10² + 0.3²) from the top's circle at 10.3.
     #[test]
-    fn a_round_thing_reaches_towards_a_point_level_with_its_axis() {
-        let c = circle([0.0; 3], 3.0);
-        let reach = c.towards(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 13.0, 4.0));
-        assert!(at(reach.from, [0.0, 3.0, 4.0]) && at(reach.to, [0.0, 13.0, 4.0]));
+    fn a_cylinder_reaches_to_a_line_beside_it_or_past_its_end() {
+        let c = Round {
+            center: Vec3::new(0.0, 0.0, 5.0),
+            axis: Vec3::Z,
+            radius: 3.0,
+            lo: -5.0,
+            hi: 5.0,
+        };
+        for (height, level) in [(4.0, 4.0), (10.3, 10.0), (-0.3, 0.0)] {
+            let reach = c.towards(Vec3::new(0.0, 0.0, height), Vec3::new(0.0, 13.0, height));
+            assert!(at(reach.from, [0.0, 3.0, level]), "{reach:?}");
+            assert!(at(reach.to, [0.0, 13.0, height]), "{reach:?}");
+        }
     }
 }
