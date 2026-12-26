@@ -20,7 +20,26 @@ pub fn spline_circle(
     t0: f64,
     t1: f64,
 ) -> Option<(Vec3, Vec3, Vec3, f64)> {
-    const CIRCLE_SAMPLES: usize = 64;
+    let curve = trimmed(knots, homogeneous, t0, t1)?;
+    let eval = CurveEval::new(&curve).ok()?;
+    circle_through(&curve, t0, t1, |t| eval.point(t))
+}
+
+/// [`spline_circle`] with the spline's points from `at`, the caller's own evaluation of the same
+/// spline at a parameter. The circle goes through three of them, so its last digits are those of
+/// the caller's points; that the spline lies on it is proved on the control points either way.
+pub fn spline_circle_through(
+    knots: &[f64],
+    homogeneous: &[[f64; 4]],
+    t0: f64,
+    t1: f64,
+    at: impl Fn(f64) -> Option<Vec3>,
+) -> Option<(Vec3, Vec3, Vec3, f64)> {
+    circle_through(&trimmed(knots, homogeneous, t0, t1)?, t0, t1, at)
+}
+
+/// The spline from `t0` to `t1`, as a curve with finite points and positive weights.
+fn trimmed(knots: &[f64], homogeneous: &[[f64; 4]], t0: f64, t1: f64) -> Option<Curve> {
     if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
         return None;
     }
@@ -29,18 +48,23 @@ pub fn spline_circle(
         return None;
     }
     let (knots, homogeneous) = super::pcurve::segment(degree, knots, homogeneous, t0, t1).ok()?;
-    if !homogeneous
+    homogeneous
         .iter()
         .all(|h| h.iter().all(|v| v.is_finite()) && h.last().is_some_and(|w| *w > 0.0))
-    {
+        .then_some(Curve::RationalSpline { knots, homogeneous })
+}
+
+fn circle_through(
+    curve: &Curve,
+    t0: f64,
+    t1: f64,
+    at: impl Fn(f64) -> Option<Vec3>,
+) -> Option<(Vec3, Vec3, Vec3, f64)> {
+    const CIRCLE_SAMPLES: usize = 64;
+    let Curve::RationalSpline { homogeneous, .. } = curve else {
         return None;
-    }
-    let curve = Curve::RationalSpline {
-        knots,
-        homogeneous: homogeneous.clone(),
     };
-    let eval = CurveEval::new(&curve).ok()?;
-    let at = |s: f64| eval.point(t0 + (t1 - t0) * s);
+    let at = |s: f64| at(t0 + (t1 - t0) * s);
     let samples: Vec<Vec3> = (0..=CIRCLE_SAMPLES)
         .map(|k| at(k as f64 / CIRCLE_SAMPLES as f64))
         .collect::<Option<_>>()?;
@@ -91,8 +115,8 @@ pub fn spline_circle(
         };
     }
     if !on_circle(
-        &curve,
-        &homogeneous,
+        curve,
+        homogeneous,
         centre,
         axis,
         radius,

@@ -783,7 +783,8 @@ fn step_profile(c: &BCurve) -> R<Option<Curve>> {
     }))
 }
 
-/// A circular spline, certified by the shared kernel recogniser.
+/// A circular spline, certified by the shared kernel recogniser, through points of the file's own
+/// spline.
 pub(crate) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
     let weights = b.weights.as_ref()?;
     if weights.len() != b.points.len() {
@@ -798,7 +799,8 @@ pub(crate) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
     // spline over its domain clamped there, exactly (tangency-labs/solidcore#3401).
     let (knots, homogeneous) = crate::assembly::clamped(b.degree, knots, homogeneous).ok()?;
     let (t0, t1) = b.domain()?;
-    let (a, centre, axis, swept) = solidcore::eval::circle::spline_circle(&knots, &homogeneous, t0, t1)?;
+    let (a, centre, axis, swept) =
+        solidcore::eval::circle::spline_circle_through(&knots, &homogeneous, t0, t1, |t| b.point(t).map(|p| v3(p).into()))?;
     let (a, centre, axis): (Vec3, Vec3, Vec3) = (a.into(), centre.into(), axis.into());
     let x = (a - centre).normalized()?;
     Some((Curve::Circle { position: Placement { origin: p3(centre), axis: p3(axis), ref_direction: p3(x) }, radius: (a - centre).len() }, swept))
