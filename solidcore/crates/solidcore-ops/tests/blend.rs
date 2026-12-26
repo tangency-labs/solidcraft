@@ -38637,6 +38637,68 @@ mod round_into_wall {
         chamfer_stops_at_the_walls(&b, [-9.9, 0.0, 10.0], 4.0, want, 9);
     }
 
+    /// #41106: a wall as long as the plate whose front, one smooth curve, stands 3 behind the
+    /// plate's edge but for a narrow bay that leaves the reach of the chamfer of 4 and comes back
+    /// within a hundredth of the curve. The wall is not along the whole edge, so the chamfer stops
+    /// at it: it takes the whole prism of legs 4 less what of the wall carried down lies in it.
+    /// Eleven faces: the wall's eight with the plate, the chamfer, and the front carried down on
+    /// either side of the bay, which the plate's top still meets.
+    #[test]
+    fn a_chamfer_before_a_wall_with_a_narrow_bay_stops_at_the_wall() {
+        use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+        all_fixes();
+        let points = [-10.0, -5.0, 0.1, 0.4, 0.7, 1.0, 1.3, 1.6, 1.9, 5.0, 10.0];
+        let front = Curve::Nurbs {
+            degree: 3,
+            points: points
+                .map(|x| [x, if x == 1.0 { 9.0 } else { 3.0 }, 6.0, 1.0])
+                .to_vec(),
+            knots: [
+                0.0, 0.0, 0.0, 0.0, 0.506, 0.514, 0.522, 0.53, 0.538, 0.546, 0.554, 1.0, 1.0, 1.0,
+                1.0,
+            ]
+            .to_vec(),
+        };
+        let mut outline = vec![front];
+        let corners = [[10.0, 3.0], [10.0, 40.0], [-10.0, 40.0], [-10.0, 3.0]];
+        for (a, b) in corners.iter().zip(corners.iter().skip(1)) {
+            outline.push(Curve::Line {
+                start: [a[0], a[1], 6.0],
+                end: [b[0], b[1], 6.0],
+            });
+        }
+        // the wall from 4 under the plate's top
+        let wall = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            12.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        );
+        let wall = wall.unwrap();
+        let plate = make_box([-10.0, 0.0, 0.0], [20.0, 40.0, 10.0]).unwrap();
+        let b = boolean(plate, wall.copy().unwrap(), BooleanOp::Union);
+        let b = b.unwrap().unwrap();
+        let legs = [[0.0, 6.0], [4.0, 10.0], [0.0, 10.0], [0.0, 6.0]].map(|[y, z]| [-10.0, y, z]);
+        let legs: Vec<Curve> = legs
+            .iter()
+            .zip(legs.iter().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let taken = extrude(
+            &legs,
+            [1.0, 0.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        );
+        let under = boolean(wall, taken.unwrap(), BooleanOp::Intersect);
+        let want = volume(&b) - 20.0 * 8.0 + volume(&under.unwrap().unwrap());
+        chamfer_stops_at_the_walls(&b, [-9.9, 0.0, 10.0], 4.0, want, 11);
+    }
+
     /// A wall as long as the plate, 2 behind its edge, is a low step seen from its side: a chamfer
     /// of 4 not asked to keep the step's foot is cut on past it, as [`solidcore_ops::blend`]'s
     /// `EdgeOverflow::RollPast` says, and takes the whole triangle of legs 4 (#36390).

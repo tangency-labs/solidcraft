@@ -104,7 +104,10 @@ use crate::blend::fill_past_rim::{exact_implicit_of, exact_ruling, Ruling, SQUAR
 use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::past_opening::join_run_on;
+use crate::blend::rim_run_out::{coaxial, Circle};
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -1777,6 +1780,77 @@ fn ends_at_a_wall(b: &mut Brep, f: FaceId, picked: &[EdgeId], feet: &[EdgeId]) -
     Ok(false)
 }
 
+/// How finely a wall's foot is followed ([`within_setback`]), in the chamfer's setback.
+const FOLLOWED: f64 = 0.01;
+
+/// The pieces of the foot `g` that lie within `setback` of the edge `q`, each by the parameters on
+/// `q` nearest its two ends.
+///
+/// The distance to `q` changes by no more than the way along the foot. So on a piece `way` long
+/// with its ends `d` and `e` from `q`, no point is farther than `(d + e + way) / 2`: where that is
+/// within the setback the whole piece is. Any other piece is halved, down to [`FOLLOWED`] of the setback, and is within it there where
+/// both ends are: such a piece leaves the setback by at most half of that. The way is bounded by
+/// the curve's own data ([`Curve::speed_bound`]); for a kind of curve without such a bound it is
+/// taken as twice the chord.
+///
+/// Two kinds of piece need no halving. One with both ends past the setback covers nothing at its
+/// ends, and is left out whole. And between two lines the distance is convex, between two circles
+/// about one axis the same all along, so there a piece is within the setback where its ends are.
+fn within_setback(
+    k: &Kernel,
+    b: &Brep,
+    g: EdgeId,
+    q: EdgeId,
+    setback: f64,
+) -> Result<Vec<(f64, f64)>> {
+    let interval = b.edge(g)?.interval;
+    let missing = || invalid("a wall's foot or a picked edge without a curve");
+    let foot = edge::curve(b, g)?.ok_or_else(missing)?;
+    let picked = edge::curve(b, q)?.ok_or_else(missing)?;
+    let line = |c: &Curve| matches!(c.kind(), CurveKind::Line(_));
+    let lines = line(foot) && line(picked);
+    let rings = match (Circle::of(foot), Circle::of(picked)) {
+        (Some(c), Some(rim)) => coaxial(&c, &rim, FOLLOWED * FOLLOWED * setback),
+        _ => false,
+    };
+    // on rings the nearest points run on with the foot, but for a jump over an open edge's gap
+    let half = 0.5 * b.edge(q)?.interval.length();
+    let sample = |s: f64| -> Result<(f64, Point3, f64, f64)> {
+        let p = edge_point(k, b, g, s)?;
+        let near = edge_closest_point(k, b, q, p)?;
+        Ok((s, p, near.closest.distance, near.parameter))
+    };
+    let mut pieces = Vec::new();
+    let mut last = sample(0.0)?;
+    for i in 1..=SAMPLES {
+        // the pieces still to look at, the first of them on top
+        let mut ahead = vec![sample(f64::from(i) / f64::from(SAMPLES))?];
+        while let Some(&next) = ahead.last() {
+            let ((s, p, d, t), (r, z, e, u)) = (last, next);
+            let (starts, ends) = (d <= setback, e <= setback);
+            let span = Extent1d::from_min_max(interval.evaluate(s), interval.evaluate(r));
+            let way = foot
+                .speed_bound(&span)
+                .map_or_else(|| 2.0 * (z - p).length(), |v| v * span.length());
+            let settled = !(starts || ends)
+                || (starts && ends && (lines || (rings && (u - t).abs() < half)))
+                || 0.5 * (d + e + way) <= setback
+                || way <= FOLLOWED * setback;
+            let middle = 0.5 * (s + r);
+            if settled || !(s < middle && middle < r) {
+                if starts && ends {
+                    pieces.push((t, u));
+                }
+                last = next;
+                ahead.pop();
+            } else {
+                ahead.push(sample(middle)?);
+            }
+        }
+    }
+    Ok(pieces)
+}
+
 /// Whether walls with their feet among `feet` stand within `setback` of an edge of `picked` on
 /// face `f` along the whole of that edge, so that the face is narrower than its chamfer from end
 /// to end.
@@ -1792,27 +1866,20 @@ fn walled_along(
         if !edge::faces(b, q, None)?.contains(&f) {
             continue;
         }
-        // the parts of the edge the feet run along, by its own parameter: from one sample to the
-        // next, round a closed edge the short way
+        // the parts of the edge the feet run along, by its own parameter, round a closed edge the
+        // short way
         let whole = b.edge(q)?.interval;
         let (start, end) = (whole.min(), whole.max());
         let round = edge::is_closed(b, q)?;
         let mut along: Vec<(f64, f64)> = Vec::new();
         for &g in feet {
-            let mut last: Option<f64> = None;
-            for i in 0..=SAMPLES {
-                let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
-                let near = edge_closest_point(k, b, q, p)?;
-                let at = (near.closest.distance <= setback).then_some(near.parameter);
-                if let (Some(t), Some(u)) = (last, at) {
-                    let (from, to) = (t.min(u), t.max(u));
-                    if round && to - from > 0.5 * (end - start) {
-                        along.extend([(start, from), (to, end)]);
-                    } else {
-                        along.push((from, to));
-                    }
+            for (t, u) in within_setback(k, b, g, q, setback)? {
+                let (from, to) = (t.min(u), t.max(u));
+                if round && to - from > 0.5 * (end - start) {
+                    along.extend([(start, from), (to, end)]);
+                } else {
+                    along.push((from, to));
                 }
-                last = at;
             }
         }
         along.sort_by(|a, b| a.0.total_cmp(&b.0));
