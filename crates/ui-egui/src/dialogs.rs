@@ -6815,6 +6815,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
 /// A pick box a control shows, worked out before the dialog's own rows borrow the dialog.
 struct PickSlot {
     at: PickAt,
+    /// The field a control reveals. Events still go to the original input in `at`.
+    label: &'static str,
     id: String,
     tip: Option<&'static str>,
     text: PickText,
@@ -6834,7 +6836,7 @@ struct PickSlot {
 impl PickSlot {
     fn pick(&self) -> solidcraft_ui_intent::form::GeometryPick<'_> {
         solidcraft_ui_intent::form::GeometryPick {
-            label: self.at.1,
+            label: self.label,
             prompt: &self.text.prompt,
             help: &self.text.help,
             active: self.active,
@@ -6918,6 +6920,7 @@ impl PickSlots {
         let skip = d.pattern_skip_active();
         let mut slots = Vec::new();
         for (i, inp) in d.inputs.iter().enumerate().filter(|(_, inp)| inp.follows_control && !matches!(d.kind, Kind::Text(_))) {
+            let Some(label) = targets::pick_label(d, inp.label) else { continue };
             let shown = inp.multi && d.listed == Some(i) && !inp.items.is_empty();
             let listing = shown.then(|| pick_list::Listing::get(d, s, i, inp));
             let rows = listing.as_ref().map_or(0, |l| l.len());
@@ -6930,6 +6933,7 @@ impl PickSlots {
             let turns: Vec<Option<f64>> = listed.iter().map(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item)).collect();
             slots.push(PickSlot {
                 at: (i, inp.label),
+                label,
                 id: format!("pick_{}", inp.label),
                 tip: inp.tip,
                 text: pick_text(d, s, names, i, inp, None, unresolved_axis),
@@ -6950,7 +6954,7 @@ impl PickSlots {
     }
 
     fn take(&mut self, label: &str) -> Option<PickSlot> {
-        let at = self.slots.iter().position(|slot| slot.at.1 == label)?;
+        let at = self.slots.iter().position(|slot| slot.label == label)?;
         Some(self.slots.swap_remove(at))
     }
 
@@ -7001,7 +7005,7 @@ impl PickSlots {
     /// active pick, so the next click in the view goes to one the user can see. Then do what the
     /// boxes were asked for.
     pub(crate) fn finish(mut self, d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
-        let unplaced: Vec<&'static str> = self.slots.iter().map(|slot| slot.at.1).filter(|label| !self.hidden.contains(label)).collect();
+        let unplaced: Vec<&'static str> = self.slots.iter().filter(|slot| !self.hidden.contains(&slot.at.1)).map(|slot| slot.label).collect();
         crate::scenario::publish_count("dialog:unplaced_picks", unplaced.len() as f64);
         for label in unplaced {
             if let Some(slot) = self.take(label) {
@@ -7017,7 +7021,12 @@ impl PickSlots {
         let repaint = !self.events.drawn.is_empty() && apply_pick_events(d, s, self.events);
         // A box that existed but did not show (a closed section, a mode without it) is no place
         // for the next pick. One a control added this frame shows from the next frame.
-        let hidden = |inp: &SelInput| inp.follows_control && self.labels.contains(&inp.label) && !self.shown.contains(&inp.label);
+        // An automatic Target Bodies mode has no pick box. It cannot take a click, and
+        // omitting it from the form must not keep scheduling another frame.
+        let hidden = |inp: &SelInput| {
+            inp.follows_control
+                && (targets::pick_label(d, inp.label).is_none() || (self.labels.contains(&inp.label) && !self.shown.contains(&inp.label)))
+        };
         if d.inputs.get(d.active).is_some_and(hidden) {
             let visible = |inp: &&SelInput| !hidden(inp);
             d.active = d
@@ -7027,7 +7036,8 @@ impl PickSlots {
                 .or_else(|| d.inputs.iter().position(|inp| visible(&inp)))
                 .unwrap_or(0);
         }
-        let added = d.inputs.iter().any(|inp| inp.follows_control && !self.labels.contains(&inp.label));
+        let added =
+            d.inputs.iter().any(|inp| inp.follows_control && !self.labels.contains(&inp.label) && targets::pick_label(d, inp.label).is_some());
         if repaint || added {
             host.request_repaint();
         }
@@ -8765,7 +8775,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Target Bodies as they stand for the operation before it is chosen, so the check below runs
     // the inputs OK sends: a box the window's first pass adds after it would change the check's
     // inputs on its next pass (a first frame run again, #32529), setting that check aside.
-    targets::sync(&app.session, &mut d);
+    targets::sync(&app.session, &mut d, app.preferences.extrude_visible_targets);
     crate::op_auto::update(app, &mut d);
     // A check running beside the window, or waiting for its inputs to stand still, is taken in
     // (and started) on a later frame.
@@ -8774,7 +8784,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // After the operation is chosen: Target Bodies come and go with it in the same frame, so the
     // rows below (OK among them) don't move a frame later, under a click aimed at them.
-    targets::sync(&app.session, &mut d);
+    targets::sync(&app.session, &mut d, app.preferences.extrude_visible_targets);
     d.sync_thread(&app.session);
     d.sync_material(&app.session);
     update_measure(app, &mut d);
@@ -11644,6 +11654,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         return Ok(vec![("timeline.delete".into(), json!({ "feature": id }))]);
     }
     let mut normalized = d.clone();
+    targets::prepare_extrude(app, &mut normalized)?;
     // The Name row (#18668): left blank it is the default name when making a feature and the name
     // it has when editing one; an edit that gives another name renames it after the rebuild.
     let rename = feature_dialog_rename(app, &mut normalized)?;
@@ -12185,8 +12196,6 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if object_on(&d.inputs, FROM_OBJECT) {
                 common["from"] = object_point(&d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
-            // Join, Cut and Intersect use the bodies picked in Target Bodies. None picked: every body the
-            // extrusion touches, with no default stored at OK (the box says so).
             // Target Bodies are sent as the box says ([`dialog_commands`]), not as edited.
             let extrude_targets = targets::input(d);
             let with = |extra: Value| -> Value {

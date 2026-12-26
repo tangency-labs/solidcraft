@@ -155,17 +155,33 @@ Finish Form offers New Component too, in the Form panel's Operation list. Form S
 because it replaces a face of its source body, and neither does a Form with Unweld or Weld objects
 still to finish.
 
-**Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
-Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
-those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
-on (or whose face it uses) as soon as you pick it. A Cut or Intersect starts at All, so a cut
-sketched on one body's face still goes through every body it meets. A profile on no body, and
-the other features, leave it empty. Until you pick or remove a body there, the box follows your
-other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
-body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
-intersects every body, removing any the feature misses, each time the model rebuilds, even hidden
-bodies. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
-or All when it stored none. Emboss has no Target Bodies: with some bodies hidden, it names the
+In a new Extrude **Cut** or **Join**, open **Target Bodies** under **Operation**.
+A Cut or a Join from a free sketch starts at **All**. A Join from a face or a sketch
+on a visible body starts with that body selected. **To Object** adds the bodies the
+extrusion runs to. Those picks follow the profile and extent until you change them.
+
+- **All** includes hidden bodies. A Join joins every body it touches or intersects and a
+  Cut cuts every body it intersects, each time the model rebuilds. Choose **All** to
+  clear the automatic picks for a Join from a face.
+- **Visible Bodies Only** excludes bodies hidden directly or by a component or folder.
+  A Join from a visible face still starts with its host. When cutting faces in different
+  parts, each cut stays in its own part. If a part has no visible target, show one to
+  continue. Showing a hidden body after OK leaves the result unchanged.
+- **Select Bodies** opens the body picker for this feature. When you choose this mode,
+  pick at least one body. Clearing your selection leaves the picker open.
+
+SolidCraft remembers the last choice between **All** and **Visible Bodies Only** for
+new extrusions. Editing an existing feature shows its stored targets or **All** if it
+stored none.
+
+In Revolve, Sweep, Loft, Coil, Pipe, Thicken, Box, Cylinder, Sphere, Torus and Cone,
+**Target Bodies** shows the bodies a Join, Cut or Intersect will use. A Join in Revolve,
+Sweep or Loft starts with the body the profile is sketched on (or whose face it uses).
+The box follows your other choices until you pick or remove a body. Clear it with **×**
+to choose **All**. An Intersect at **All**, including in Extrude, intersects every body
+and removes any the feature misses, even hidden bodies.
+
+Emboss has no Target Bodies: with some bodies hidden, it names the
 shown ones as its targets, so a hidden body is never embossed, and showing it again later changes
 nothing.
 

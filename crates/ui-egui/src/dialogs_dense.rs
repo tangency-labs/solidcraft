@@ -1272,6 +1272,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
             }
+            super::targets::extrude_row(app, d, host);
+            let Kind::Extrude { operation, auto_op, .. } = &mut d.kind else { return enter };
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
             super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);

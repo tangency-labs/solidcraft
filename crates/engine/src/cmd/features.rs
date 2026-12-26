@@ -2528,12 +2528,13 @@ fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_bod
         return Ok(None);
     }
     let Some(body) = face_body_reached(s, sketch)?.or(face_body) else { return Ok(None) };
-    let st = s.model.state();
-    let Some(component) = st.body(&body).map(|b| s.doc.model_body_component(b)) else { return Ok(None) };
-    if component == s.active_component || !s.doc.component_within(component, s.active_component) {
-        return Ok(None);
-    }
-    Ok(Some(solidcraft_doc::part_scope_participants(component)))
+    Ok(cut_part(s, &body).map(solidcraft_doc::part_scope_participants))
+}
+
+/// A sketch on a nested part cuts within that part, even when the root has bodies of its own.
+fn cut_part(s: &Session, body: &str) -> Option<u64> {
+    let component = s.doc.model_body_component(s.model.state().body(body)?);
+    (component != s.active_component && s.doc.component_within(component, s.active_component)).then_some(component)
 }
 
 /// The curve ids of one `profiles` entry: `[ids]`, `{curves: [...]}` or the outer loop of
@@ -2865,6 +2866,35 @@ pub fn shown_scope_for(s: &Session, operation: Operation) -> Option<Vec<String>>
         return None;
     }
     Some(shown_targets(s, scope, operation))
+}
+
+impl Session {
+    /// One visible subset per Extrude Cut command, in host order. None keeps the usual
+    /// dynamic scopes when every eligible body is shown. A hostless sketch uses the
+    /// active component, or the assembly when that component has no bodies of its own.
+    pub fn shown_extrude_cut_targets(&self, hosts: &[Option<&str>]) -> Option<Vec<Vec<String>>> {
+        let st = self.model.state();
+        if st.bodies.iter().all(|b| self.body_visible(&b.name)) {
+            return None;
+        }
+        let mut hidden = false;
+        let mut scopes = std::collections::BTreeMap::new();
+        let parts: Vec<_> = hosts.iter().map(|host| host.and_then(|body| cut_part(self, body))).collect();
+        for &part in &parts {
+            scopes.entry(part).or_insert_with(|| {
+                let scope = if let Some(id) = part {
+                    st.bodies.iter().filter(|b| !b.envelope && self.doc.model_body_component(b) == id).collect()
+                } else if self.cut_takes_every_body(&st) {
+                    st.bodies.iter().filter(|b| !b.envelope).collect()
+                } else {
+                    active_scope(self, &st)
+                };
+                hidden |= scope.iter().any(|b| !self.body_visible(&b.name));
+                shown_targets(self, scope, Operation::Cut)
+            });
+        }
+        hidden.then(|| parts.iter().filter_map(|part| scopes.get(part).cloned()).collect())
+    }
 }
 
 fn shown_targets(s: &Session, mut bodies: Vec<&solidcraft_doc::ModelBody>, operation: Operation) -> Vec<String> {

@@ -9951,12 +9951,12 @@ fn feature_body_selection_cell_grid_and_target_bodies_sync() {
             *operation = crate::op_auto::CUT;
             *auto_op = false;
         }
-        crate::dialogs::targets::sync(s, d);
+        crate::dialogs::targets::sync(s, d, app.preferences.extrude_visible_targets);
         let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Target Bodies input");
         assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE);
         d.inputs[t_idx].items = vec![Sel::Feature { id: pat_id }];
         // Sync multiple times (including after a profile/key change) and confirm the feature stays.
-        crate::dialogs::targets::sync(s, d);
+        crate::dialogs::targets::sync(s, d, app.preferences.extrude_visible_targets);
         assert_eq!(d.inputs[t_idx].items, vec![Sel::Feature { id: pat_id }]);
         assert!(crate::dialogs::targets::picked_by_hand(&d.inputs, &d.auto_targets));
     }
@@ -9974,7 +9974,7 @@ fn feature_body_selection_cell_grid_and_target_bodies_sync() {
         if let crate::dialogs::Kind::Primitive { operation, .. } = &mut d.kind {
             *operation = crate::op_auto::CUT;
         }
-        crate::dialogs::targets::sync(s, d);
+        crate::dialogs::targets::sync(s, d, app.preferences.extrude_visible_targets);
         let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Coil Target Bodies");
         assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE, "Coil accepts target_features");
     }
@@ -10011,11 +10011,11 @@ fn feature_body_selection_primitives_and_hole_dialogs() {
                 }
             }
         }
-        crate::dialogs::targets::sync(s, d);
+        crate::dialogs::targets::sync(s, d, app.preferences.extrude_visible_targets);
         let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Box Target Bodies");
         assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE);
         d.inputs[t_idx].items = vec![Sel::Feature { id: pat_id }];
-        crate::dialogs::targets::sync(s, d);
+        crate::dialogs::targets::sync(s, d, app.preferences.extrude_visible_targets);
         assert_eq!(d.inputs[t_idx].items, vec![Sel::Feature { id: pat_id }], "feature-only pick must survive sync");
         d.inputs[t_idx].items.push(Sel::Body { name: "Extra".into() });
     }

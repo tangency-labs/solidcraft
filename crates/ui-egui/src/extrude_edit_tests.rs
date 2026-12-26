@@ -2155,8 +2155,15 @@ fn overlapping_boxes_and_a_cut_profile() -> (Harness, u64) {
 /// A To Object cut through overlapping bodies can leave the unpicked body intact (#17323).
 #[test]
 fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
-    for (through_all, picked, hidden_left) in [(false, false, false), (false, true, false), (true, true, false), (false, false, true)] {
+    for (through_all, picked, hidden_left, visible_only) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, false, true, true),
+    ] {
         let (mut h, sketch) = overlapping_boxes_and_a_cut_profile();
+        h.app.preferences.extrude_visible_targets = visible_only;
         if hidden_left {
             h.app.session.visibility.hidden_bodies.push("Left".into());
         }
@@ -2175,8 +2182,8 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
             }
         }
         h.frames(2);
-        // The profile is on no body's face: the box is All, hidden Left or not.
-        assert_eq!(target_bodies(&h), Some(vec![]), "Cut shows Target Bodies");
+        let expected = if hidden_left && visible_only { vec!["Right".to_owned()] } else { vec![] };
+        assert_eq!(target_bodies(&h), Some(expected), "Cut shows Target Bodies");
         if picked {
             let d = h.app.dialog.as_mut().unwrap();
             d.active = d.inputs.iter().position(|i| i.label == "Target Bodies").unwrap();
@@ -2186,12 +2193,12 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
         let undo = h.app.session.undo.len();
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
-        // All cuts a hidden body too: Left is left alone only when Right alone is picked.
-        let left_volume = if picked { 8000.0 } else { 7400.0 };
+        let right_only = picked || (hidden_left && visible_only);
+        let left_volume = if right_only { 8000.0 } else { 7400.0 };
         assert!((volume(&h, "Left") - left_volume).abs() < 1e-6);
         assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);
         let FeatureKind::Extrude { targets, extent, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
-        assert_eq!(targets.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), if picked { vec!["Right"] } else { vec![] });
+        assert_eq!(targets.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), if right_only { vec!["Right"] } else { vec![] });
         assert_eq!(extent.to.as_ref().map(|p| p.0), (!through_all).then_some(cad_values::Vec3::new(35.0, 10.0, 0.0)));
         assert_eq!(extent.through_all, through_all);
         assert_eq!(h.app.session.undo.len(), undo + 1);
@@ -2272,6 +2279,20 @@ fn editing_a_cut_scoped_to_a_part_shows_all_and_keeps_the_part() {
     };
     h.app.run("sketch.rectangle.two_point", json!({"p0": at(2.0, 2.0), "p1": at(28.0, 28.0)})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
+    // A new Cut excludes the hidden A2 without picking up R from the active root.
+    h.app.preferences.extrude_visible_targets = true;
+    h.app.run("browser.visibility", json!({"items":["A2"],"visible":false})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    let crate::dialogs::Kind::Extrude { operation, auto_op, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("extrude") };
+    *operation = crate::op_auto::CUT;
+    *auto_op = false;
+    h.frames(3);
+    assert_eq!(target_bodies(&h), Some(vec!["A1".into()]));
+    h.app.run("browser.visibility", json!({"items":["A2"],"visible":true})).unwrap();
+    h.frames(3);
+    assert_eq!(target_bodies(&h), Some(vec![]), "All within the part");
+    h.app.dialog = None;
     h.app.run("solid.extrude", json!({"sketch":"Across","operation":"cut","distance":-4,"all_bodies_touched":true,"name":"Depth"})).unwrap();
     let stored = |h: &Harness| h.app.session.doc.find_feature("Depth").unwrap().participants.clone();
     assert_eq!(stored(&h), solidcraft_engine::doc::part_scope_participants(part));

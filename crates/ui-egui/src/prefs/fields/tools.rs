@@ -33,6 +33,8 @@ macro_rules! tools_preferences {
             /// With `extrude_view_isometric`: when Extrude closes (OK or Cancel) the view goes back to
             /// where it was before it turned (#9176). Off (the default): it stays isometric.
             extrude_view_return: bool = false, PAGE_TOOLS => check_id_help("prefs.extrude_view_return", "prefs.extrude_view_return_tip");
+            /// The last automatic Target Bodies choice for new Extrude cuts and joins.
+            extrude_visible_targets: bool = false, PAGE_TOOLS;
             /// A new Solid Fillet opens at the radius the tool ships with, 2 mm, shown in the design's
             /// unit ("0.07874 in" in an inch design): a radius is bound by the faces beside its edges, and
             /// the number read in the design's unit ("2 in" = 50.8 mm) never fits the part (#12418). On: it

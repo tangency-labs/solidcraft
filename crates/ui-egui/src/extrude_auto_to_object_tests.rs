@@ -700,11 +700,9 @@ fn a_target_taken_out_by_hand_stays_out() {
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "every body it touches joins, the To body among them");
 }
 
-/// Hidden bodies get no rule of their own in Target Bodies: the profile's body fills the box
-/// whatever else is hidden, a profile on no body leaves it All, and All cuts a hidden body too,
-/// storing no bodies, so showing it again changes nothing.
+/// A face Join keeps its host. Choosing All in a new Cut includes hidden bodies.
 #[test]
-fn hidden_bodies_get_no_rule_of_their_own_in_target_bodies() {
+fn choosing_all_explicitly_cuts_hidden_bodies_too() {
     let mut h = join_to_scene();
     h.app.dialog = None;
     h.app.run("browser.visibility", json!({"items": ["Target"], "visible": false})).unwrap();
@@ -720,6 +718,10 @@ fn hidden_bodies_get_no_rule_of_their_own_in_target_bodies() {
     h.frames(2);
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: floor, index: 0 }];
     set_operation(&mut h, 2);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+    choose_targets(&mut h, "Visible Bodies Only");
+    assert_eq!(target_bodies(dialog(&h)), ["Base"]);
+    choose_targets(&mut h, "All");
     assert!(target_bodies(dialog(&h)).is_empty());
     assert_eq!(targets_chip(&h), Some("All"));
     let mut params = extrude_params(&h);
@@ -734,6 +736,212 @@ fn hidden_bodies_get_no_rule_of_their_own_in_target_bodies() {
     check_volumes(&h, &[("Base", 12_000.0), ("Target", 24_000.0)]);
     h.app.run("browser.visibility", json!({"items": ["Target"], "visible": true})).unwrap();
     check_volumes(&h, &[("Base", 12_000.0), ("Target", 24_000.0)]);
+}
+
+/// The same tool crosses both boxes. Hide the upper box with its component's eye or
+/// its group's eye. Showing it after OK and rebuilding must leave its 1,600 mm³ intact.
+#[test]
+fn extrude_leaves_bodies_hidden_by_a_component_or_group_alone() {
+    for parts in [false, true] {
+        for op in [crate::op_auto::CUT, crate::op_auto::JOIN] {
+            let mut h = Harness::new();
+            h.app.preferences.extrude_visible_targets = true;
+            let mut eye = json!({});
+            for (name, z) in [("A", 0), ("B", 8)] {
+                if parts {
+                    let part = h.app.run("component.create", json!({"name":format!("Part{name}")})).unwrap();
+                    eye = json!({"paths":[[part["occurrence"]]]});
+                }
+                h.app.run("solid.box", json!({"corner":[0,0,z],"length":20,"width":20,"height":4,"body_name":name})).unwrap();
+                if parts {
+                    h.app.run("component.activate", json!({"component":0})).unwrap();
+                }
+            }
+            if !parts {
+                let group = h.app.run("browser.group", json!({"folder":"bodies","name":"Upper","items":["B"]})).unwrap()["group"].as_u64().unwrap();
+                eye = json!({"tree_folders":[format!("c0/g{group}")]});
+            }
+            eye["visible"] = json!(false);
+            h.app.run("browser.visibility", eye.clone()).unwrap();
+            assert!(!h.app.session.body_visible("B"));
+            let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":-1})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[8,8],"p1":[12,12]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+            h.app.start("solid.extrude");
+            h.frames(2);
+            let Kind::Extrude { direction, distance, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("extrude") };
+            *direction = 0;
+            *distance = "14 mm".into();
+            set_operation(&mut h, op);
+            assert_eq!(target_bodies(dialog(&h)), ["A"]);
+            assert_eq!(extrude_params(&h)["targets"], json!(["A"]));
+            h.step(&json!({"widget":"OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+            // A 4 × 4 square removes 4 mm of material or adds the 10 mm outside A.
+            let a = if op == crate::op_auto::CUT { 1536.0 } else { 1760.0 };
+            check_volumes(&h, &[("A", a), ("B", 1600.0)]);
+            eye["visible"] = json!(true);
+            h.app.run("browser.visibility", eye).unwrap();
+            h.app.run("timeline.compute_all", json!({})).unwrap();
+            assert!(h.app.session.body_visible("B"));
+            check_volumes(&h, &[("A", a), ("B", 1600.0)]);
+        }
+    }
+}
+
+#[test]
+fn extrude_with_every_body_hidden_waits_for_a_visible_target() {
+    let mut h = join_to_scene();
+    h.app.preferences.extrude_visible_targets = true;
+    for op in [crate::op_auto::CUT, crate::op_auto::JOIN] {
+        h.app.run("browser.visibility", json!({"items":["Base","Target"],"visible":false})).unwrap();
+        set_operation(&mut h, op);
+        assert_ne!(targets_chip(&h), Some("All"));
+        assert!(apply_commands(&h.app, dialog(&h)).is_err());
+        h.app.run("browser.visibility", json!({"items":["Base"],"visible":true})).unwrap();
+        h.frames(3);
+        assert_eq!(target_bodies(dialog(&h)), ["Base"]);
+        assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    }
+}
+
+/// Each face makes a separate Cut. Only P has a hidden sibling. Neither the order of
+/// the picks nor showing that sibling after OK may change which plate each cut affects.
+#[test]
+fn extrude_cut_keeps_each_face_in_its_own_part() {
+    for reverse in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.extrude_visible_targets = true;
+        for (name, x) in [("P", 0), ("Q", 20)] {
+            h.app.run("component.create", json!({"name":format!("Part{name}")})).unwrap();
+            h.app.run("solid.box", json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":name})).unwrap();
+            if name == "P" {
+                h.app.run("solid.box", json!({"corner":[2,2,6],"length":6,"width":6,"height":3,"operation":"new","body_name":"Hidden"})).unwrap();
+            }
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+        }
+        h.app.run("browser.visibility", json!({"items":["Hidden"],"visible":false})).unwrap();
+        let mut faces: Vec<_> = [5.0, 25.0].into_iter().map(|x| face_sel(&h.app.session, Vec3::new(x, 5.0, 10.0)).unwrap()).collect();
+        if reverse {
+            faces.reverse();
+        }
+        h.app.start("solid.extrude");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = faces;
+        let Kind::Extrude { direction, distance, smart, .. } = &mut d.kind else { panic!("extrude") };
+        // As with Reverse Direction, keep the first face pick from pointing the cut outwards.
+        smart.manual_dir = true;
+        *direction = 1;
+        *distance = "4 mm".into();
+        set_operation(&mut h, crate::op_auto::CUT);
+        let cmds = apply_commands(&h.app, dialog(&h)).unwrap();
+        assert_eq!(cmds.len(), 2);
+        let order = if reverse { ["Q", "P"] } else { ["P", "Q"] };
+        assert_eq!(target_bodies(dialog(&h)), order);
+        for ((cmd, params), name) in cmds.iter().zip(order) {
+            assert_eq!(cmd, "solid.extrude");
+            assert_eq!(params["direction"], "negative");
+            assert_eq!(params["face_body"], name);
+            assert_eq!(params["targets"], json!([name]));
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        h.app.run("browser.visibility", json!({"items":["Hidden"],"visible":true})).unwrap();
+        h.app.run("timeline.compute_all", json!({})).unwrap();
+        check_volumes(&h, &[("P", 600.0), ("Q", 600.0), ("Hidden", 108.0)]);
+    }
+}
+
+fn choose_targets(h: &mut Harness, mode: &str) {
+    h.step(&json!({"click":{"handle":"dialog:Target Bodies"}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:Target Bodies:{mode}")}})).unwrap();
+    h.frames(3);
+}
+
+#[test]
+fn extrude_target_dropdown_defaults_to_all_and_remembers_visible() {
+    let mut h = join_to_scene();
+    assert!(!h.app.preferences.extrude_visible_targets);
+    h.app.run("browser.visibility", json!({"items":["Target"],"visible":false})).unwrap();
+    set_operation(&mut h, crate::op_auto::CUT);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+    choose_targets(&mut h, "Visible Bodies Only");
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    let saved = serde_json::to_value(&h.app.preferences).unwrap();
+    h.app.preferences = serde_json::from_value(saved).unwrap();
+    h.app.dialog = None;
+    let sketch = floor_sketch(&mut h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    set_operation(&mut h, crate::op_auto::JOIN);
+    assert!(h.app.preferences.extrude_visible_targets);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    choose_targets(&mut h, "All");
+    assert!(!h.app.preferences.extrude_visible_targets);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+}
+
+#[test]
+fn extrude_face_join_defaults_to_host_until_all_is_chosen() {
+    let mut h = join_to_scene();
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    choose_targets(&mut h, "All");
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+    h.app.dialog = None;
+    let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    set_operation(&mut h, crate::op_auto::JOIN);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+}
+
+/// The hidden-body notice in #28521 reads the completed preview. Switching scopes
+/// must update that same set of replaced bodies before OK.
+#[test]
+fn extrude_join_preview_follows_the_target_dropdown() {
+    let mut h = join_to_scene();
+    h.app.dialog = None;
+    h.app.run("browser.visibility", json!({"items":["Target"],"visible":false})).unwrap();
+    let sketch = floor_sketch(&mut h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    let Kind::Extrude { distance, direction, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("extrude") };
+    *distance = "70 mm".into();
+    *direction = 0;
+    set_operation(&mut h, crate::op_auto::JOIN);
+    for mode in [None, Some("Visible Bodies Only"), Some("All")] {
+        if let Some(choice) = mode {
+            choose_targets(&mut h, choice);
+        }
+        h.settle();
+        h.frames_after_preview(3);
+        assert_eq!(h.app.preview.answer(), Some(Ok(())), "{mode:?}");
+        let replaced = h.app.preview.effective_replaced();
+        assert!(replaced.iter().any(|b| b == "Base"), "{mode:?}: {replaced:?}");
+        assert_eq!(replaced.iter().any(|b| b == "Target"), mode != Some("Visible Bodies Only"), "{mode:?}: {replaced:?}");
+        let note = crate::dialogs::targets::hidden_joined_note(&h.app, crate::op_auto::JOIN);
+        assert_eq!(note.is_some(), mode != Some("Visible Bodies Only"), "{mode:?}: {note:?}");
+    }
+}
+
+#[test]
+fn extrude_select_bodies_never_falls_back_to_all_when_empty() {
+    let mut h = join_to_scene();
+    set_operation(&mut h, crate::op_auto::CUT);
+    choose_targets(&mut h, "Select Bodies");
+    assert!(apply_commands(&h.app, dialog(&h)).is_err());
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[d.active].label, "Target Bodies");
+    d.pick(&h.app.session, Sel::Body { name: "Base".into() });
+    h.frames(3);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    h.step(&json!({"click":{"handle":"dialog:clear:Bodies"}})).unwrap();
+    h.frames(3);
+    assert!(apply_commands(&h.app, dialog(&h)).is_err());
+    assert!(!h.app.preferences.extrude_visible_targets);
+    choose_targets(&mut h, "All");
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
 }
 
 /// An extrude made with no targets while a body was hidden keeps the shown bodies as its
