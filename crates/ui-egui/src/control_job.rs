@@ -5161,6 +5161,31 @@ mod tests {
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
     }
 
+    /// Kept measurements (#39287) a batch lists are measured on the copy that answers it ahead, not
+    /// by the window's run of the batch, and the answer is the one the window gives.
+    #[test]
+    fn a_batch_lists_the_kept_measurements_from_the_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 20, "width": 10, "height": 5})).unwrap();
+        let items = json!([{"type": "face", "body": "Block", "at": [0, 5, 2]}, {"type": "face", "body": "Block", "at": [20, 5, 2]}]);
+        h.app.run("measurement.add", json!({"value": "distance", "items": items})).unwrap();
+        h.app.run("timeline.edit", json!({"feature": h.app.session.doc.features[0].id, "set": {"length": "25"}})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = json!({"commands": [{"command": "measurement.list", "params": {}}]});
+        assert!(steady("measurement.list", &json!({})) && answered_ahead("measurement.list", &json!({})));
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its reading is in");
+        assert_eq!(beside["result"]["completed"], 1, "{beside}");
+        let here = h.app.run("measurement.list", json!({})).unwrap();
+        assert_eq!(here["measurements"][0]["mm"], 25.0, "{here}");
+        assert_eq!(untimed(&beside["result"]["results"][0]["measurements"]), untimed(&here["measurements"]), "{beside}");
+    }
+
     #[test]
     fn uncoloured_compare_runs_ahead_in_a_batch_while_coloured_compare_stays_on_window() {
         let two_boxes = || {

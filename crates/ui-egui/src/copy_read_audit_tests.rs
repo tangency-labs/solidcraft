@@ -189,6 +189,8 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"})),
         ("solid.move", json!({"bodies": ["A"], "translate": [0, 0, 0], "copy": true})),
         ("solid.box", json!({"length": 10, "width": 8, "height": 0.5, "corner": [10, 10, 9.5], "operation": "cut", "targets": ["A (2)"]})),
+        ("measurement.add", json!({"value": "area", "items": [{"type": "face", "body": "A (2)", "at": [5, 5, 10]}]})),
+        ("measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "A (2)"}]})),
     ] {
         h.app.run(id, params).unwrap();
     }
@@ -200,6 +202,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
+        ("measurement.list", json!({})),
     ];
     for (id, params) in readings {
         let here = h.app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));

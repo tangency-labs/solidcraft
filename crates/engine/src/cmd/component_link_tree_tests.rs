@@ -2068,7 +2068,7 @@ fn a_kept_measurement_follows_a_part_its_design_moves_into_another_component() {
         let world = s.world_state().unwrap();
         for x in [105.0, 205.0] {
             let min = solidcraft_kernel::api::record::Vec3::new(x, 5.0, 5.0);
-            let pin = world.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.dist(min) < 1e-6).unwrap().name.clone();
+            let pin = world.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.distance(min) < 1e-6).unwrap().name.clone();
             let items = json!([{"type": "face", "body": "Block", "at": [-40, 7, 7]}, {"type": "face", "body": pin, "at": [x, 8, 7]}]);
             run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
         }
