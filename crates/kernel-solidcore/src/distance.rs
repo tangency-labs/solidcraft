@@ -13,14 +13,19 @@
 //! Two features a small gap apart and curved apart (a rod beside a rod, or along a plate) hardly
 //! turn the points towards each other in a round, so the rounds run out first. Where both features
 //! are known in closed form, such a pair is also measured from the [`Core`] of one (a cylinder's
-//! axis), where the gap is no longer small. Every pair kept is of two points on the bodies, so a
-//! pair found this way can only bring the answer closer to the minimum.
+//! axis), where the gap is no longer small, and by a search along an edge (a pin's rim in a
+//! countersink) or along a face's axis ([`along_spine`]). Every pair kept is of two points on the
+//! bodies, so a pair found this way can only bring the answer closer to the minimum. The answer is
+//! exact where no two features tried may come nearer: not where the rounds between two ran out while
+//! the gap was closing towards less, and nothing else found where those come nearest.
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use cad_geom::facing::{Core, same_way_round};
+use cad_geom::UnitVec3;
+use cad_geom::facing::{Core, Spine, same_way_round};
+use cad_geom::least::{dips, left_to_fall};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -62,6 +67,10 @@ const MAX_ROUNDS: usize = 400;
 const CORE_ROUNDS: usize = 32;
 /// How far behind a plane its [`Core`] lies, in sizes of the larger body.
 const PLANE_CORE_SIZES: f64 = 1e3;
+/// Places along an edge or a [`Spine`] the distance to the other feature is read at, to find each dip.
+const SPINE_SAMPLES: u32 = 32;
+/// Gaps that differ by less than this, in sizes of the larger body, are one gap.
+const SAME_GAP: f64 = 1e-9;
 
 /// Column-major 4x4 affine point transform.
 fn apply_point(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
@@ -191,7 +200,8 @@ impl<'a> DistanceShape<'a> {
 
     /// The point of edge `i` nearest `p`, with the edge's direction there: the nearest of evenly
     /// spaced points along it (or the last call's), narrowed between its neighbours by golden
-    /// section on the record curve's own points.
+    /// section on the record curve's own points. On a closed edge a neighbour may lie past the seam,
+    /// at the other end of its parameters.
     fn edge_nearest(&self, i: usize, p: Vec3, hint: &mut Hint) -> Option<(Vec3, Vec3)> {
         let (c, [t0, t1]) = self.edge_eval(i)?;
         let (t0, t1) = (*t0, *t1);
@@ -202,17 +212,24 @@ impl<'a> DistanceShape<'a> {
             Some(t) if dist(t).is_finite() => t,
             _ => (0..=n).map(|k| t0 + step * f64::from(k)).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?,
         };
-        let (mut lo, mut hi) = ((start - step).max(t0), (start + step).min(t1));
         let golden = 0.5 * (5f64.sqrt() - 1.0);
-        for _ in 0..80 {
-            let (x, y) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
-            if dist(x) <= dist(y) {
-                hi = y;
-            } else {
-                lo = x;
+        let narrowed = |mut lo: f64, mut hi: f64| {
+            for _ in 0..80 {
+                let (x, y) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
+                if dist(x) <= dist(y) {
+                    hi = y;
+                } else {
+                    lo = x;
+                }
             }
-        }
-        let t = [0.5 * (lo + hi), t0, t1].into_iter().min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?;
+            0.5 * (lo + hi)
+        };
+        let (lo, hi) = (start - step, start + step);
+        // The neighbour the search would miss, past the seam of a closed edge.
+        let past_seam = if lo < t0 { Some(t1 - step) } else { (hi > t1).then_some(t0) };
+        let closed = || c.point(t0).zip(c.point(t1)).is_some_and(|(a, b)| a.dist(b) <= 1e-9 * self.body.size().max(1.0));
+        let past_seam = past_seam.filter(|_| closed()).map(|lo| narrowed(lo, lo + step));
+        let t = [narrowed(lo.max(t0), hi.min(t1)), t0, t1].into_iter().chain(past_seam).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?;
         hint.t = Some(t);
         let q = c.point(t)?;
         let h = (t1 - t0) * 1e-6;
@@ -268,30 +285,43 @@ struct Pair {
     distance: f64,
     on_a: Vec3,
     on_b: Vec3,
+    /// Whether the features come no nearer round here: `false` where a search ran out on the way.
+    least: bool,
 }
 
 impl Pair {
-    fn new(on_a: Vec3, on_b: Vec3) -> Option<Pair> {
+    fn new(on_a: Vec3, on_b: Vec3, least: bool) -> Option<Pair> {
         let distance = on_a.dist(on_b);
-        distance.is_finite().then_some(Pair { distance, on_a, on_b })
+        distance.is_finite().then_some(Pair { distance, on_a, on_b, least })
     }
 
     /// The same points with the bodies' places exchanged.
     fn swapped(self) -> Pair {
-        Pair { distance: self.distance, on_a: self.on_b, on_b: self.on_a }
+        Pair { on_a: self.on_b, on_b: self.on_a, ..self }
     }
 }
 
-/// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`:
-/// the pair, and whether it came to rest before the rounds ran out.
-fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<(Pair, bool)> {
+/// Two features' nearest points as the rounds leave them.
+#[derive(Clone, Copy)]
+struct Settled {
+    pair: Pair,
+    /// Whether the points came to rest before the rounds ran out.
+    rested: bool,
+    /// What the gap was closing towards, going by the rounds: its own where it came to rest or
+    /// closed no more, and where it wasn't slowing down, less by its last quarter's fall.
+    towards: f64,
+}
+
+/// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`.
+fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<Settled> {
     let (mut ha, mut hb) = (Hint::default(), Hint::default());
     let size = a.body.size().max(b.body.size()).max(1.0);
     let scale = size.max(pb.len());
     let mut q = b.project(fb, pb, &mut hb)?;
     let mut p = a.project(fa, q, &mut ha)?;
     let mut moved = f64::INFINITY;
-    for _ in 0..MAX_ROUNDS {
+    let mut gaps = [f64::INFINITY; 3];
+    for round in 1..=MAX_ROUNDS {
         let q2 = b.project(fb, p, &mut hb)?;
         let p2 = a.project(fa, q2, &mut ha)?;
         moved = p2.dist(p).max(q2.dist(q));
@@ -300,9 +330,18 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
         if moved <= 1e-12 * scale {
             break;
         }
+        // Halfway, after three quarters of the rounds and after the last.
+        if round * 2 >= MAX_ROUNDS && round % (MAX_ROUNDS / 4) == 0 {
+            gaps = [gaps[1], gaps[2], p.dist(q)];
+        }
     }
     // Far from the origin `scale` stops the rounds at a step that is not yet small for the bodies.
-    Some((Pair::new(p, q)?, moved <= 1e-12 * size))
+    let rested = moved <= 1e-12 * size;
+    // A step no larger than the coordinates' rounding is none.
+    let still = rested || moved <= 64.0 * f64::EPSILON * scale;
+    let left = if still { 0.0 } else { left_to_fall(gaps, 1e-12 * size).unwrap_or((gaps[1] - gaps[2]).max(0.0)) };
+    let pair = Pair::new(p, q, still)?;
+    Some(Settled { pair, rested, towards: pair.distance - left })
 }
 
 /// Whether feature `f` of `s` is known in closed form: an analytic surface, or a line, a circle or
@@ -322,7 +361,8 @@ fn closed_form(s: &DistanceShape, f: Feature) -> bool {
 /// The pairs of points on features `fa` of `a` and `fb` of `b` found from the features' cores, for
 /// a pair `slow` whose rounds ran out: none unless both are known in [`closed_form`]. Where one
 /// lies on the other side of the faces from `slow`, the faces cross between the two, and the
-/// crossing is given too.
+/// crossing is given too. With them come those along an edge, or along a face's axis where no core
+/// gave the least ([`along_spine`]).
 fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, slow: Pair) -> Vec<Pair> {
     if !closed_form(a, fa) || !closed_form(b, fb) {
         return Vec::new();
@@ -332,7 +372,75 @@ fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feat
         out.extend(crossing(a, fa, b, fb, slow, pair));
         out.push(pair);
     }
+    if matches!((fa, fb), (Feature::Face(_), Feature::Face(_))) && out.iter().any(|pair| pair.least) {
+        return out;
+    }
+    out.extend(along_spine(a, fa, b, fb));
     out
+}
+
+/// Where one of the features comes nearest the other along an edge, or along the axis or the ring of
+/// a turned face ([`Spine`]), a pair for each such place: none where neither is either.
+///
+/// The gap is there a function of one parameter, so each dip of it is closed in on from both sides
+/// ([`dips`]). The rounds have no such hold: a rim of radius `r` that stands `o` to one side in a
+/// countersink turns by about `o / r` of what is left each round, and the point of the countersink
+/// nearest the rim's centre, its [`Core`], may be far from both.
+fn along_spine(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature) -> Vec<Pair> {
+    let of_b = || nearest_along((b, fb), (a, fa)).into_iter().map(Pair::swapped).collect::<Vec<_>>();
+    // An edge first: it is all on its body, where a face's nearest point may lie past its boundary.
+    if matches!((fa, fb), (Feature::Face(_), Feature::Edge(_))) {
+        return of_b();
+    }
+    let along = nearest_along((a, fa), (b, fb));
+    if along.is_empty() { of_b() } else { along }
+}
+
+/// The balls face `i` of `s` is the outside of, as far along its axis as the face goes.
+fn spine_of(s: &DistanceShape, i: usize) -> Option<Spine> {
+    let surface = s.surface(i)?;
+    let heights = |from: Vec3, axis: UnitVec3| {
+        let of_face = s.mesh.triangles.iter().zip(&s.mesh.tri_face).filter(|(_, face)| **face as usize == i);
+        let corners = of_face.flat_map(|(corners, _)| corners).filter_map(|&c| s.mesh.positions.get(c as usize));
+        let (lo, hi) = corners.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
+            let p = s.mesh_transform.map_or(p, |m| apply_point(&m, p));
+            let h = (p - from).dot(axis.vec());
+            (lo.min(h), hi.max(h))
+        });
+        (lo < hi).then_some([lo, hi])
+    };
+    match surface {
+        FaceSurface::Cylinder { origin, axis, radius } => Some(Spine::of_cylinder(origin, axis, radius, heights(origin, axis)?)),
+        FaceSurface::Cone { apex, axis, half_angle } => Some(Spine::of_cone(apex, axis, half_angle, heights(apex, axis)?)),
+        FaceSurface::Torus { center, axis, major, minor } if major > 0.0 => Some(Spine::Ring { center, axis, radius: major, ball: minor }),
+        FaceSurface::Plane { .. } | FaceSurface::Sphere { .. } | FaceSurface::Torus { .. } => None,
+    }
+}
+
+/// The pairs on features `fa` of `a` and `fb` of `b` where `fa` comes nearest `fb`, going along it
+/// if it is an edge, or else along its [`Spine`]. None where it has neither, or where `fb` reaches
+/// into one of the spine's balls: they overlap, or `fa` is the hollow side of its surface.
+fn nearest_along((a, fa): (&DistanceShape, Feature), (b, fb): (&DistanceShape, Feature)) -> Vec<Pair> {
+    let dips_of = |ball: &dyn Fn(f64) -> Option<(Vec3, f64)>, range: [f64; 2]| {
+        let gap = |t: f64| {
+            let (center, radius) = ball(t)?;
+            Some(b.project(fb, center, &mut Hint::default())?.dist(center) - radius)
+        };
+        let dips = dips(&gap, range, SPINE_SAMPLES);
+        let inside = -1e-12 * a.body.size().max(b.body.size()).max(1.0);
+        if dips.iter().any(|&(_, gap)| gap < inside) {
+            return Vec::new();
+        }
+        let pair = |t: f64| {
+            let q = b.project(fb, ball(t)?.0, &mut Hint::default())?;
+            Pair::new(a.project(fa, q, &mut Hint::default())?, q, true)
+        };
+        dips.into_iter().filter_map(|(t, _)| pair(t)).collect()
+    };
+    match fa {
+        Feature::Edge(i) => a.edge_eval(i).map_or_else(Vec::new, |(curve, range)| dips_of(&|t| curve.point(t).map(|p| (p, 0.0)), *range)),
+        Feature::Face(i) => spine_of(a, i).map_or_else(Vec::new, |spine| dips_of(&|t| spine.ball(t), spine.range())),
+    }
 }
 
 /// The pairs whose point on feature `fa` of `a` is the one nearest a core of feature `fb` of `b`,
@@ -346,15 +454,20 @@ fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Featur
     let from = |core: Core| {
         let mut hint = Hint::default();
         let mut p = a.project(fa, core.nearest(start)?, &mut hint)?;
+        let mut moved = f64::INFINITY;
         for _ in 0..CORE_ROUNDS {
             let next = a.project(fa, core.nearest(p)?, &mut hint)?;
-            let moved = next.dist(p);
+            moved = next.dist(p);
             p = next;
             if moved <= 1e-10 * size {
                 break;
             }
         }
-        Pair::new(p, b.project(fb, p, &mut Hint::default())?)
+        let q = b.project(fb, p, &mut Hint::default())?;
+        // The point nearest a core need not be the one nearest the feature (a countersink's, from the
+        // centre of a rim in it): it is where the one nearest the feature's point is the same.
+        let stays = a.project(fa, q, &mut hint)?.dist(p) <= SAME_GAP * size;
+        Pair::new(p, q, moved <= 1e-10 * size && stays)
     };
     cores_of(b, fb, size).into_iter().flatten().filter_map(from).collect()
 }
@@ -372,7 +485,7 @@ fn crossing(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, outs
     for _ in 0..64 {
         let p = a.project(fa, (lo + hi) * 0.5, &mut ha)?;
         let q = b.project(fb, p, &mut hb)?;
-        let pair = Pair::new(p, q)?;
+        let pair = Pair::new(p, q, true)?;
         if pair.distance < best.distance {
             best = pair;
         }
@@ -430,35 +543,48 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
     let mut seeds: Vec<((u32, u32), MeshClosest)> = seeds.into_iter().collect();
     seeds.sort_by(|x, y| x.1.distance.total_cmp(&y.1.distance).then(x.0.cmp(&y.0)));
     seeds.truncate(MAX_FACE_PAIRS);
-    let contact_tol = 1e-12 * a.body.size().max(b.body.size()).max(1.0);
+    let size = a.body.size().max(b.body.size()).max(1.0);
+    let (contact_tol, same_gap) = (1e-12 * size, SAME_GAP * size);
+    let tolerance = a.body.tolerance().max(b.body.tolerance());
     let best = guard("body distance", || {
         let mut best: Option<BodyDistance> = None;
         let mut tried = std::collections::HashSet::new();
-        'search: for ((fa, fb), c) in &seeds {
+        // The least that two features whose nearest points weren't found may still come to.
+        let mut nearest_open = f64::INFINITY;
+        for ((fa, fb), c) in &seeds {
             for xa in a.features(*fa, c.a) {
                 for xb in b.features(*fb, c.b) {
                     if !tried.insert((xa, xb)) {
                         continue;
                     }
-                    let Some((settled, rested)) = settle(a, xa, b, xb, c.b) else { continue };
+                    let Some(Settled { pair: settled, rested, towards }) = settle(a, xa, b, xb, c.b) else { continue };
                     let holds = |s: &DistanceShape, f: Feature, x: Vec3| match f {
                         Feature::Face(i) => s.on_face(i as u32, x),
                         Feature::Edge(_) => Ok(true),
                     };
                     let more = if rested || search == Search::RoundsOnly { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled) };
-                    for Pair { distance, on_a, on_b } in std::iter::once(settled).chain(more) {
+                    // The least of the two features is known where the rounds gave it, or another search
+                    // gave one as near.
+                    let known = settled.least || more.iter().any(|pair| pair.least && pair.distance <= settled.distance + same_gap);
+                    if !known && holds(a, xa, settled.on_a)? && holds(b, xb, settled.on_b)? {
+                        // Nothing says how near two features in closed form come where no search found
+                        // it. A spline is a fit, and is where it is to the bodies' tolerance.
+                        let closed = closed_form(a, xa) && closed_form(b, xb);
+                        nearest_open = nearest_open.min(if closed { 0.0 } else { towards + tolerance });
+                    }
+                    for Pair { distance, on_a, on_b, .. } in std::iter::once(settled).chain(more) {
                         // Whether a point is on its face is the dear part: asked only of a nearer pair.
                         if best.is_none_or(|bd| distance < bd.distance) && holds(a, xa, on_a)? && holds(b, xb, on_b)? {
                             best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true });
                             if distance <= contact_tol {
-                                break 'search;
+                                return Ok(best);
                             }
                         }
                     }
                 }
             }
         }
-        Ok(best)
+        Ok(best.map(|bd| BodyDistance { exact: bd.distance <= nearest_open, ..bd }))
     })?;
     // The exact minimum lies within the chords of the mesh's; an answer outside that went astray.
     let chords = a.chord + b.chord + 1e-9 * a.body.size().max(b.body.size()).max(1.0);
