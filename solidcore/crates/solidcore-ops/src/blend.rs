@@ -5597,7 +5597,7 @@ fn blend_routes(
             split,
         };
         match crate::attempts::run_opt("ops.blend.step_ends", || {
-            step_ends_on_original(body, asked, kind, options)
+            step_ends_on_original(body, asked, kind, options, StepsAt::RunOn)
         }) {
             Ok(Some(made)) => return Ok(made),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -6761,6 +6761,54 @@ fn blend_routes(
                     Err(e)
                 }
                 Ok(None) | Err(_) => Err(refused),
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#39063) blends on edges opposite each other at
+        // a vertex of four edges, the side edges between them of the other convexity (a spout's
+        // upright edges with the funnel's sloping edges below): where the rounds do not cross in
+        // a mitre there, each is the End its edge has alone, built on the part as it was
+        // ([`step_ends_on_original`]). After the corner's own construction and every route
+        // above, so whatever one of them builds keeps its result
+        Err(refused)
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && edges.len() > 1
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && !matches!(
+                    refused,
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::Argument
+                        | Error::EdgeNotBlendable { .. }
+                ) =>
+        {
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            match crate::attempts::run_opt("ops.blend.opposite_ends", || {
+                step_ends_on_original(body, asked, kind, options, StepsAt::Opposite)
+            }) {
+                Ok(Some(made)) => return Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
             }
         }
         other => other,
@@ -14167,6 +14215,17 @@ fn fillet_variable_once(
     })
 }
 
+/// The corners [`step_ends_on_original`] plans its Ends at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepsAt {
+    /// Edges that run on into each other past a face between them
+    /// ([`solidcore::blend::blend_corner::step_ends::plan`]).
+    RunOn,
+    /// Edges opposite each other at a vertex of four edges, which share no face
+    /// ([`solidcore::blend::blend_corner::step_ends::plan_opposite`]).
+    Opposite,
+}
+
 /// Build the step's independent Ends on the original supports. Combining their solids
 /// trims the ribs on the separating face as well as the face itself. Nothing is committed
 /// to the input body until every End and the final boolean have passed their contracts.
@@ -14175,6 +14234,7 @@ fn step_ends_on_original(
     asked: Asked<'_>,
     kind: Blend,
     options: BlendOptions,
+    at: StepsAt,
 ) -> Result<Option<Blended>> {
     // one snapshot, and how often `body` had been opened to change when it was taken: the
     // plan, every End and the result's contract read only it, the picks through `order`
@@ -14195,6 +14255,9 @@ fn step_ends_on_original(
             .map(|&i| b.edge_list().get(i).copied())
             .collect();
         match picked {
+            Some(picked) if at == StepsAt::Opposite => {
+                solidcore::blend::blend_corner::step_ends::plan_opposite(k, b, &picked)
+            }
             Some(picked) => solidcore::blend::blend_corner::step_ends::plan(
                 k,
                 b,

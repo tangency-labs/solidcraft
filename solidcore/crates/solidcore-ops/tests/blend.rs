@@ -28867,6 +28867,188 @@ fn rounds_running_on_into_each_other_past_a_pocket_floor_build_independent_ends(
     assert_eq!(volume(&body), before);
 }
 
+/// A funnel with a square spout: a ruled loft from the rectangle of half sides `half` at z = 0
+/// to the square of half side 12 at z = 32, and the square's prism on to z = 48.
+fn funnel_with_a_spout(half: [f64; 2]) -> Body {
+    let section = |x: f64, y: f64, z: f64| -> Vec<Curve> {
+        let p = [[x, y, z], [-x, y, z], [-x, -y, z], [x, -y, z]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+    let sections = [section(half[0], half[1], 0.0), section(12.0, 12.0, 32.0)];
+    let funnel = solidcore_ops::sweep::loft(&sections, 1, true).unwrap();
+    let spout = make_box([-12.0, -12.0, 32.0], [24.0, 24.0, 16.0]).unwrap();
+    solidcore_ops::boolean::boolean(funnel, spout, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// The four edges of [`funnel_with_a_spout`] through (`x`, `y`, `z`) and its mirror images.
+fn four_edges(body: &Body, [x, y, z]: [f64; 3]) -> Vec<usize> {
+    [[x, y, z], [-x, y, z], [-x, -y, z], [x, -y, z]]
+        .iter()
+        .map(|&p| edge_at(body, p))
+        .collect()
+}
+
+/// The middle of the spout's upright edge.
+const UPRIGHT: [f64; 3] = [12.0, 12.0, 40.0];
+
+/// The spout's four upright edges, then the four sloping edges of the funnel of half side 20.
+fn spout_and_funnel_edges(body: &Body) -> Vec<usize> {
+    let mut edges = four_edges(body, UPRIGHT);
+    edges.extend(four_edges(body, [16.0, 16.0, 16.0]));
+    edges
+}
+
+/// What a blend `r` takes off one corner of [`funnel_with_a_spout`] of half side 20: its upright
+/// edge's and its sloping edge's, each a prism of the blend's section, whose volume is the
+/// section's area times the prism's length at the section's centroid. For the turn `phi` between
+/// the edge's faces, a round's section is what the kite between the edge and the ball's contacts
+/// (area r^2 tan(phi/2)) has over the ball's sector (r^2 phi/2), and a chamfer's the triangle
+/// r^2 sin(phi)/2; `d` is the centroid's distance from the edge.
+///
+/// The upright edge's prism runs from the spout's end z = 48 down to the funnel's wall carried
+/// on, z = 32 + 4 (12 - x). With phi = 90 degrees its centroid is d / sqrt 2 inside each wall,
+/// so its length is 16 - 4 d / sqrt 2.
+///
+/// The sloping edge runs along (8, 8, -32), of length sqrt 1152, between walls of normals
+/// (32, 0, 8) and (0, 32, 8): cos phi = 64 / 1088, and the centroid is d (2, 2, 1) / 3 inside
+/// the edge. Its prism runs from the spout's wall carried on, y = 12, to z = 0: of the edge's
+/// length, (32 - d/3) / 32 less (2 d / 3) / 8, or 1 - 3 d / 32.
+///
+/// The spout's walls part the two prisms, so they add. On either side of each corner the two
+/// walls lean alike, so it does not matter which of them a blend ends on.
+fn off_one_spout_corner(kind: Blend, r: f64) -> f64 {
+    let section = |phi: f64| {
+        let h = phi / 2.0;
+        if kind == Blend::Chamfer {
+            return (r * r * phi.sin() / 2.0, 2.0 / 3.0 * r * h.sin());
+        }
+        let (kite, sector) = (h.tan(), h);
+        let area = kite - sector;
+        let from_centre =
+            (kite * (h.cos() + 1.0 / h.cos()) / 3.0 - sector * 2.0 * h.sin() / (3.0 * h)) / area;
+        (r * r * area, r * (1.0 / h.cos() - from_centre))
+    };
+    let (upright, d) = section(PI / 2.0);
+    let upright = upright * (16.0 - 4.0 * d / 2.0_f64.sqrt());
+    let (sloping, d) = section((64.0_f64 / 1088.0).acos());
+    upright + sloping * 1152.0_f64.sqrt() * (1.0 - 3.0 * d / 32.0)
+}
+
+/// SolidCraft #39063: a spout's upright edges and the sloping edges of the funnel below them in
+/// one blend. Each two meet across a vertex of four edges, the two rim edges between them
+/// concave. Their corner failed ("Unable to Process Rollover", or a chamfer refused as too large
+/// at any size), though the uprights and then the sloping edges built. Each blend ends as it
+/// does alone, so the eight take off four times one corner's closed form, in either order of the
+/// picks.
+#[test]
+fn a_spout_s_upright_edges_and_the_funnel_s_sloping_edges_blend_together() {
+    all_fixes();
+    let part = funnel_with_a_spout([20.0, 20.0]);
+    let edges = spout_and_funnel_edges(&part);
+    let reversed: Vec<usize> = edges.iter().rev().copied().collect();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for r in [1.0, 3.0] {
+            for picked in [&edges, &reversed] {
+                let b = part.copy().unwrap();
+                let made = blend(&b, kind, picked, &[r], &[], Corners::Filled).unwrap();
+                assert_eq!(made.dropped, [false; 8]);
+                assert!(!made.made.is_empty());
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                let removed = volume(&part) - volume(&b);
+                let expected = 4.0 * off_one_spout_corner(kind, r);
+                assert!(
+                    (removed - expected).abs() < 1e-5,
+                    "{kind:?} {r}: {removed} != {expected}"
+                );
+                assert_no_crossed_planar_face_loops(&b);
+            }
+        }
+    }
+}
+
+/// The same funnel and spout as a cavity in a block: the blends are concave and the rim edges
+/// between them convex, and each blend adds what it takes off the part itself.
+#[test]
+fn a_spout_shaped_cavity_s_edges_blend_together() {
+    all_fixes();
+    let cavity = solidcore_ops::boolean::boolean(
+        make_box([-30.0, -30.0, -10.0], [60.0, 60.0, 70.0]).unwrap(),
+        funnel_with_a_spout([20.0, 20.0]),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let edges = spout_and_funnel_edges(&cavity);
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let b = cavity.copy().unwrap();
+        blend(&b, kind, &edges, &[3.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let added = volume(&b) - volume(&cavity);
+        let expected = 4.0 * off_one_spout_corner(kind, 3.0);
+        assert!(
+            (added - expected).abs() < 1e-5,
+            "{kind:?}: {added} != {expected}"
+        );
+    }
+}
+
+/// SolidCraft #39063 as reported: an 80 x 60 funnel, rounded 3 on all eight edges at once, is the
+/// part its uprights and then its sloping edges give in two blends.
+#[test]
+fn a_funnel_and_its_spout_round_at_once_as_in_two_blends() {
+    all_fixes();
+    let sloping = [26.0, 21.0, 16.0];
+    let round = |b: &Body, edges: &[usize]| {
+        blend(b, Blend::Round, edges, &[3.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    };
+    let once = funnel_with_a_spout([40.0, 30.0]);
+    let mut edges = four_edges(&once, UPRIGHT);
+    edges.extend(four_edges(&once, sloping));
+    round(&once, &edges);
+    let twice = funnel_with_a_spout([40.0, 30.0]);
+    round(&twice, &four_edges(&twice, UPRIGHT));
+    round(&twice, &four_edges(&twice, sloping));
+    assert!((volume(&once) - volume(&twice)).abs() < 1e-5);
+}
+
+/// The spout and the funnel are parted only where both rim edges between them are sharp beyond
+/// the blends' tangency tolerance of 10 degrees. The funnel of half sides (a, b) leans
+/// atan((a - 12) / 32) from the spout's wall on one side and atan((b - 12) / 32) on the other:
+/// 14.0 degrees at 20, 3.6 at 14. Where the edges run on nearly in line each round alone ends
+/// square to its edge at the vertex, and the two flat ends stand at the angle between the edges:
+/// parted, a web of the sharp corner would stay between them. For half side 14 and a round of 3
+/// it is (3 + 0) 2 / 32 = 0.19 high at a contact, down from the vertex.
+#[test]
+fn a_funnel_nearly_in_line_with_its_spout_is_not_parted_from_it() {
+    use solidcore::blend::blend_corner::step_ends::plan_opposite;
+    all_fixes();
+    let groups = |half: [f64; 2]| {
+        let part = funnel_with_a_spout(half);
+        let mut edges = four_edges(&part, UPRIGHT);
+        let sloping = [(half[0] + 12.0) / 2.0, (half[1] + 12.0) / 2.0, 16.0];
+        edges.extend(four_edges(&part, sloping));
+        let (k, mut b) = kernel_copy(&part);
+        let picked: Vec<EdgeId> = edges.iter().map(|&i| b.edge_list()[i]).collect();
+        let plan = plan_opposite(&k, &mut b, &picked).unwrap();
+        plan.map(|p| p.groups)
+    };
+    assert_eq!(
+        groups([20.0, 20.0]),
+        Some(vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]])
+    );
+    for half in [[14.0, 14.0], [14.0, 20.0], [20.0, 14.0]] {
+        assert_eq!(groups(half), None, "{half:?}");
+    }
+}
+
 /// A half cylinder (x >= 0, radius 10, height 4) whose upper 1.5 keeps only
 /// x + y >= 10. At (0, 10, 2.5) the two upright edges run on with the cylinder
 /// as common support and a planar floor between their different planar walls.

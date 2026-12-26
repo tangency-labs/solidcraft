@@ -881,6 +881,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   material and their results are intersected; concave Ends add material and their results
   are united. The exact boolean trims both ribs and the intervening face, including where
   the ribs cross on that face. This construction also serves equal-distance chamfers.
+  Two rounded edges opposite each other at the vertex share no face (a spout's upright edge and
+  the sloping edge of the funnel below it). Where both side edges are of the other convexity,
+  sharp beyond the solvers' tangency tolerance (10 degrees), and the rounds do not cross in a
+  mitre, each round is again an End of its own, on a face of the other edge, planned and combined
+  the same way (`step_ends::plan_opposite`), once the corner's own construction has refused. With a
+  side edge within that tolerance the refusal stands: two rounds nearly in line each end square at
+  the vertex, and combined they would leave a web between their flat ends.
   Mixed-convexity selections and selections in which other joint corners reconnect both
   sides of a step retain their existing joint construction or refusal.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance

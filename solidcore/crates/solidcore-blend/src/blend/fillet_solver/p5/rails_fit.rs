@@ -194,6 +194,28 @@ pub fn is_concave_edge(k: &Kernel, target: &mut Brep, edge_id: EdgeId) -> Result
     }
 }
 
+/// Whether the body's material wedge at `edge` spans less than a half turn (a cliff's rim):
+/// [`is_concave_edge`]'s test asked of the same edge use's mate, on the void side, where the
+/// wedge is the turn's rest. A tangent edge is neither concave nor convex.
+///
+/// # Errors
+///
+/// Those of [`is_concave_edge`]; [`SolverFailure::EdgeBoundsNoMaterial`] too for a material
+/// edge use without a mate.
+pub fn is_convex_edge(k: &Kernel, target: &mut Brep, edge_id: EdgeId) -> Result<bool> {
+    let mate = match material_use(target, edge_id)? {
+        Some(use_) => eu::mate(target, use_)?,
+        None => None,
+    };
+    match mate {
+        Some(use_) => eu2::is_convex_radial_sector(k, target, use_, 10, false, 0.0),
+        None => Err(SolidError::blend_solver(
+            OP,
+            SolverFailure::EdgeBoundsNoMaterial { edge: edge_id },
+        )),
+    }
+}
+
 /// The material-side radial-sector test at an actual crossing, rather than the
 /// whole-edge samples: a spline seam can change convexity along its length.
 fn is_concave_edge_at(
