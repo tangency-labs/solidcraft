@@ -5219,6 +5219,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
         "join-copies-follow-split-targets-excluding-earlier-pieces".hash(&mut h);
     }
+    if let Some(places) = copy_places::kept_apart(doc, vals, f) {
+        ("copy places", places).hash(&mut h);
+    }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
@@ -6585,6 +6588,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plate_face_history,
         sheet_walls,
         closed_surface_models,
+        copy_places,
         kind,
     } = a;
     let (
@@ -6628,6 +6632,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
+        && *copy_places == b.copy_places
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -6658,13 +6663,15 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // Strip provenance for every kind, including imports and sketches, without changing
     // document serialization or the full Feature equality used by history and script replay.
     let definition;
-    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() {
+    // The grids its copies had count only where they number a copy otherwise (`kept_apart`).
+    let f = if f.requested_body_names.is_empty() && f.requested_kept_names.is_empty() && f.copy_places.is_empty() {
         f
     } else {
         definition = {
             let mut feature = f.clone();
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
+            feature.copy_places.clear();
             feature
         };
         &definition
@@ -28782,6 +28789,13 @@ impl PatternKind {
         Ok(row.count)
     }
 
+    /// Whether Direction 2 is set by its total length and left out while that length is missing. The
+    /// copies are one row then, though exclusions address them by [`Self::rectangular_columns`], its
+    /// quantity.
+    fn leaves_out_direction_2(&self) -> bool {
+        matches!(self, Self::Rectangular { distance2: crate::PatternDistance::CountTotal, extent2: None, reference2: None, .. })
+    }
+
     pub fn skips(&self) -> &[PatternAddress] {
         match self {
             Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::Path { skip, .. } => skip,
@@ -30965,7 +30979,11 @@ fn pattern_step(owner: FeatureId, ordinal: usize, columns: usize) -> PatternStep
 struct PatternSlot {
     transform: Option<Mat>,
     number: usize,
+    /// The steps exclusions address it by.
     steps: Vec<PatternStep>,
+    /// Its place in the grids as they are laid out, which it is numbered by ([`CopyNumbers`]): its
+    /// steps, but in one column where Direction 2 is left out.
+    place: Vec<PatternStep>,
 }
 
 fn warn_inactive_pattern_skips(doc: &Document, st: &ModelState, f: &Feature, warning: &mut Option<String>) -> Result<()> {
@@ -31061,6 +31079,7 @@ fn pattern_slots(
     include_skipped: bool,
 ) -> Result<Vec<PatternSlot>> {
     let columns = pattern.map_or(Ok(1), |p| p.rectangular_columns(vals))?;
+    let laid_out = if pattern.is_some_and(PatternKind::leaves_out_direction_2) { 1 } else { columns };
     let excluded: std::collections::BTreeSet<_> = pattern.filter(|_| !include_skipped).into_iter().flat_map(skipped_instances).cloned().collect();
     Ok(mats
         .iter()
@@ -31069,36 +31088,40 @@ fn pattern_slots(
             let step = pattern_step(owner, k + 1, columns);
             let address = PatternAddress::Steps(vec![PatternStep(FeatureId::DANGLING, step.1, step.2)]);
             let enabled = !excluded.contains(&address);
-            PatternSlot { transform: enabled.then_some(transform), number: k + 2, steps: vec![step] }
+            let place = vec![pattern_step(owner, k + 1, laid_out)];
+            PatternSlot { transform: enabled.then_some(transform), number: k + 2, steps: vec![step], place }
         })
         .collect())
 }
 
+/// The sources of a pattern or mirror of features, and the pattern's layout. `None` for any other
+/// feature, and for a pattern or mirror of bodies (its copies are bodies, which a pattern or mirror
+/// of features can't take).
+fn copied_sources<'a>(doc: &Document, src: &'a Feature) -> Option<(&'a [FeatureId], Option<&'a PatternKind>)> {
+    match &src.kind {
+        FeatureKind::Pattern { features, pattern, bodies, components, .. }
+            if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(src.id) =>
+        {
+            Some((features, Some(pattern)))
+        }
+        FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => Some((features, None)),
+        _ => None,
+    }
+}
+
 /// What a pattern or mirror of features copies, when it is the source of another one (#395): its
-/// own sources, and the transforms of its copies. `None` for any other feature, and for a pattern
-/// or mirror of bodies (its copies are bodies, which a pattern or mirror of features can't take).
+/// own sources, and the transforms of its copies.
 fn copied_features<'a>(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     src: &'a Feature,
 ) -> Result<Option<(&'a [FeatureId], Vec<PatternSlot>, &'a [PatternMember])>> {
-    match &src.kind {
-        FeatureKind::Pattern { features, pattern, bodies, components, .. }
-            if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(src.id) =>
-        {
-            let (mats, looped) = looped_copies(doc, vals, st, src)?;
-            let kept = looped.as_ref().map_or(pattern, |(kept, _)| kept);
-            let slots = pattern_slots(vals, &mats, Some(kept), FeatureId(src.id), false)?;
-            Ok(Some((features, slots, skipped_members(pattern))))
-        }
-        FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
-            let mats = own_copies(doc, vals, st, src)?;
-            let slots = pattern_slots(vals, &mats, None, FeatureId(src.id), false)?;
-            Ok(Some((features, slots, &[])))
-        }
-        _ => Ok(None),
-    }
+    let Some((features, pattern)) = copied_sources(doc, src) else { return Ok(None) };
+    let (mats, looped) = looped_copies(doc, vals, st, src)?;
+    let kept = looped.as_ref().map_or(pattern, |(kept, _)| Some(kept));
+    let slots = pattern_slots(vals, &mats, kept, FeatureId(src.id), false)?;
+    Ok(Some((features, slots, pattern.map_or(&[], skipped_members))))
 }
 
 /// Resolve the ordered identity domain of a new plural Thread using only input-state metadata.
@@ -31601,8 +31624,10 @@ fn copy_plan<'a>(
                         inner_mats.iter().map(move |inner| {
                             let mut steps = m.steps.clone();
                             steps.extend_from_slice(&inner.steps);
+                            let mut place = m.place.clone();
+                            place.extend_from_slice(&inner.place);
                             let transform = m.transform.as_ref().zip(inner.transform.as_ref()).map(|(a, b)| crate::mat_mul(&carry(*a), b));
-                            PatternSlot { transform, number: m.number, steps }
+                            PatternSlot { transform, number: m.number, steps, place }
                         })
                     })
                     .collect()
@@ -31636,6 +31661,10 @@ fn copy_plan<'a>(
     let slots = pattern_slots(vals, mats, pattern, FeatureId::DANGLING, include_skipped)?;
     let mut remaining = max_choices;
     walk(doc, vals, st, own, features, &slots, &mut scopes, 0, &mut out, &mut remaining, copier, copier)?;
+    #[cfg(test)]
+    copy_places::assert_counted_alike(doc, vals, features, pattern, &out);
+    let kept = copier.and_then(|i| doc.features.get(i)).map_or(&[][..], |f| f.copy_places.as_slice());
+    CopyNumbers::of(doc, vals, kept, features, pattern)?.renumber(&mut out);
     Ok(out)
 }
 
@@ -31883,7 +31912,8 @@ fn mirror_copy(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, 
 
 /// The transforms of a pattern's or mirror's copies in their instance order (instance `k + 1`
 /// is the `k`-th): `mats`, then those of the copies made through patterns and mirrors among
-/// `features` ([`copy_plan`]). Naming finds a copy's faces through them.
+/// `features` ([`copy_plan`]). Naming finds a copy's faces through them. A number whose place has no
+/// copy now ([`Feature::copy_places`]) gets a matrix without an inverse, so no face is found.
 fn copy_instances(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -31892,17 +31922,20 @@ fn copy_instances(
     features: &[FeatureId],
     mats: &[Mat],
 ) -> Result<Vec<Mat>> {
-    let plan = copy_plan(doc, vals, st, f.component, features, mats, None, true, None, doc.feature_index(f.id))?;
-    let len = plan.iter().flat_map(|(_, copies, _)| copies.iter().map(|p| p.instance)).max().unwrap_or(0).max(mats.len());
-    let mut all = vec![crate::IDENTITY; len];
-    for (slot, m) in all.iter_mut().zip(mats) {
-        *slot = *m;
-    }
-    for (_, copies, _) in &plan {
-        for p in copies {
-            if let Some(slot) = p.instance.checked_sub(1).and_then(|i| all.get_mut(i)) {
-                *slot = p.transform;
-            }
+    let pattern = match &f.kind {
+        FeatureKind::Pattern { pattern, .. } => Some(pattern),
+        _ => None,
+    };
+    let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, true, None, doc.feature_index(f.id))?;
+    let numbers = CopyNumbers::of(doc, vals, &f.copy_places, features, pattern)?;
+    let own = pattern_slots(vals, mats, pattern, FeatureId::DANGLING, true)?;
+    let own = own.iter().zip(mats).enumerate().map(|(k, (slot, m))| (numbers.number(&slot.place, k + 1), *m));
+    let placed: Vec<(usize, Mat)> = own.chain(plan.iter().flat_map(|(_, copies, _)| copies).map(|p| (p.instance, p.transform))).collect();
+    let none = if numbers.are_through_the_grids() { crate::IDENTITY } else { [[0.0; 4]; 4] };
+    let mut all = vec![none; placed.iter().map(|(number, _)| *number).max().unwrap_or(0)];
+    for (number, m) in placed {
+        if let Some(slot) = number.checked_sub(1).and_then(|i| all.get_mut(i)) {
+            *slot = m;
         }
     }
     Ok(all)
@@ -32445,6 +32478,10 @@ fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> 
     hit.ok_or_else(|| DocError::Invalid(format!("no copied body contains the face at {at}")))
 }
 
+#[path = "eval_copy_places.rs"]
+mod copy_places;
+use copy_places::CopyNumbers;
+pub use copy_places::copy_places_to_keep;
 #[path = "eval_pattern_faces.rs"]
 mod pattern_faces;
 #[path = "eval_pattern_markers.rs"]
@@ -39943,6 +39980,7 @@ fn eval_feature_kind(
                     replay(doc, vals, f, st, features, &mats, Some(pattern), history, warning, sources)?;
                 }
                 warn_unlisted_pattern_sources(doc, f, features, warning);
+                copy_places::warn_names_not_kept(doc, vals, f, warning);
                 return if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) };
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
@@ -39959,6 +39997,7 @@ fn eval_feature_kind(
             if bodies.is_empty() {
                 replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
                 warn_unlisted_pattern_sources(doc, f, features, warning);
+                copy_places::warn_names_not_kept(doc, vals, f, warning);
                 return Ok(());
             }
             let mut output = 0;

@@ -4,11 +4,14 @@
 //! [`Session::settle_pattern_names`] compares the pieces a command left with those before it and
 //! lets each keep its name ([`solidcraft_doc::pattern_with_names_followed`]). Every command ends
 //! there, so it doesn't matter which one made the change.
+//!
+//! The copies' own numbers, which name their faces and edges, are kept there too
+//! ([`Session::keep_copy_places`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, ModelState, PatternPieces};
+use solidcraft_doc::{Document, Model, ModelState, PatternPieces};
 
 use crate::Session;
 
@@ -100,7 +103,11 @@ impl Session {
     /// After a command: let the pieces of every joined Pattern it changed keep their names, and with
     /// them the later steps on them.
     pub(crate) fn settle_pattern_names(&mut self) {
-        if self.noted_patterns.is_empty() || !self.patterns_are_built() {
+        if !self.patterns_are_built() {
+            return;
+        }
+        self.keep_copy_places();
+        if self.noted_patterns.is_empty() {
             return;
         }
         // In timeline order: a Pattern can copy a piece of an earlier one.
@@ -112,4 +119,40 @@ impl Session {
         }
         self.note_pattern_pieces();
     }
+
+    /// Store where each Pattern and Mirror of features lays out its copies now, so that every copy
+    /// keeps its number, and with it the names of its faces and edges, when a count changes later
+    /// (#39109, `Feature::copy_places`).
+    pub(crate) fn keep_copy_places(&mut self) {
+        let places = places_to_keep(&self.doc, &self.model);
+        if !places.is_empty() {
+            let keep = self.model.pinned_prefix(&self.doc, &[]);
+            self.forget_document_caches();
+            store_places(&mut self.doc, &mut self.model, places, keep);
+        }
+    }
+}
+
+/// The grids each Pattern and Mirror of features has to keep now, by its id.
+type CopyPlaces = Vec<(u64, Vec<Vec<solidcraft_doc::CopyLevel>>)>;
+
+/// The places [`Session::keep_copy_places`] has to store: none while the model isn't that of
+/// `doc`, or only shows it.
+pub(crate) fn places_to_keep(doc: &Document, model: &Model) -> CopyPlaces {
+    if model.is_stale() || model.has_unkept() || model.is_shown_only() {
+        return Vec::new();
+    }
+    solidcraft_doc::copy_places_to_keep(doc, model)
+}
+
+/// Store `places` in `doc`. The copies have these numbers already, so no fingerprint changes and
+/// nothing is evaluated.
+pub(crate) fn store_places(doc: &mut Arc<Document>, model: &mut Model, places: CopyPlaces, keep: usize) {
+    let changed = Arc::make_mut(doc);
+    for (id, places) in places {
+        if let Some(f) = changed.feature_mut(id) {
+            f.copy_places = places;
+        }
+    }
+    model.refingerprint_shared(doc, keep);
 }

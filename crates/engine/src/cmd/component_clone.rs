@@ -1400,6 +1400,7 @@ fn build_to(
         }
     }
     let source_roots = source.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect();
+    let left_out = scratch.doc_mut().ids_for_left_out_sources(&feats, !origin.other_design)?;
     // From a design with other units, lengths typed without a unit keep that design's unit.
     let other_units = (origin.other_design && source.units != scratch.doc.units).then(|| (source.units.clone(), source.param_values().0));
     let empty_frozen_faces = BTreeMap::new();
@@ -1472,6 +1473,8 @@ fn build_to(
         };
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
+        // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
+        f.copy_places = old.copy_places_with(&features, &left_out);
         // The copy's kept material takes the names the copied features after it use (#29393).
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();

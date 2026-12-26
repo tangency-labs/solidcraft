@@ -11666,6 +11666,432 @@ fn body_patterns_without_templates_keep_legacy_names() {
     assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), names);
 }
 
+/// A plate with a 4 mm deep round pocket at (15, 15), and the parameters `along` and `across` for
+/// the counts of a pattern.
+fn plate_with_a_pocket(along: u32, across: u32) -> Session {
+    let mut s = Session::default();
+    for (name, count) in [("along", along), ("across", across)] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": count.to_string(), "unit": ""}));
+    }
+    run(&mut s, "solid.box", json!({"length": 240, "width": 240, "height": 10, "corner": [0, 0, 0], "name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [15, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Pocket"}));
+    s
+}
+
+/// [`plate_with_a_pocket`] with the pocket repeated 40 mm apart along X and 20 mm apart along Y.
+fn grid_of_pockets(along: u32, across: u32) -> Session {
+    let mut s = plate_with_a_pocket(along, across);
+    let grid = json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": "along", "spacing1": 40, "dir2": [0, 1, 0], "count2": "across", "spacing2": 20, "name": "Grid"});
+    run(&mut s, "solid.pattern.rectangular", grid);
+    s
+}
+
+fn set_count(s: &mut Session, name: &str, count: u32) {
+    run(s, "parameters.change", json!({"name": name, "expression": count.to_string()}));
+}
+
+/// A chamfer on the rim of the pocket at (`x`, `y`).
+fn chamfer_pocket(s: &mut Session, name: &str, [x, y]: [f64; 2]) {
+    run(s, "solid.chamfer", json!({"edges": [[x + 5.0, y, 10]], "distance": 1, "name": name}));
+}
+
+/// Where the faces feature `name` made lie in the plate's plane, rounded to 0.1 mm.
+fn faces_made_by(s: &mut Session, name: &str) -> Vec<[f64; 2]> {
+    let id = s.doc.features.iter().find(|f| f.name == name).map(|f| f.id).unwrap_or_else(|| panic!("no feature {name}"));
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let at = |f: &Value, axis: usize| (f["centroid"][axis].as_f64().unwrap() * 10.0).round() / 10.0;
+    let mut made: Vec<[f64; 2]> = Vec::new();
+    for body in bodies {
+        let faces = run(s, "model.faces", json!({"body": body}));
+        let own = faces["faces"].as_array().unwrap().iter().filter(|f| f["name"].as_str().unwrap().starts_with(&format!("F{id}:")));
+        made.extend(own.map(|f| [at(f, 0), at(f, 1)]));
+    }
+    made.dedup();
+    made
+}
+
+fn feature_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.clone()).collect()
+}
+
+/// #39109: a chamfer on each copy of a 2 by 2 grid stays on its copy whichever count changes, and
+/// after Undo, Redo and a reopen. The copies were numbered through the grid, so a higher second
+/// count gave the numbers of the later rows to other copies.
+#[test]
+fn chamfers_on_grid_copies_stay_when_either_count_changes() {
+    let mut s = grid_of_pockets(2, 2);
+    let picked = [("A", [15.0, 35.0]), ("B", [55.0, 15.0]), ("C", [55.0, 35.0])];
+    for (name, at) in picked {
+        chamfer_pocket(&mut s, name, at);
+    }
+    let check = |s: &mut Session, when: &str| {
+        assert_eq!(feature_errors(s), [""; 0], "{when}");
+        for (name, at) in picked {
+            assert_eq!(faces_made_by(s, name), [at], "{name}, {when}");
+        }
+    };
+    check(&mut s, "as made");
+    for (name, count) in [("across", 3), ("along", 3), ("across", 5), ("across", 2), ("along", 4), ("across", 3), ("along", 2), ("across", 2)] {
+        set_count(&mut s, name, count);
+        check(&mut s, &format!("{name} = {count}"));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&mut reopened, &format!("{name} = {count}, reopened"));
+        run(&mut s, "edit.undo", json!({}));
+        check(&mut s, &format!("{name} = {count}, undone"));
+        run(&mut s, "edit.redo", json!({}));
+        check(&mut s, &format!("{name} = {count}, redone"));
+    }
+}
+
+/// #39109: a sketch on the floor of a grid's copy, the boss made from the floor's outline, and a
+/// datum on the copy's wall above it stay on that copy when the second count grows.
+#[test]
+fn a_sketch_and_a_datum_on_a_grid_copy_stay_when_the_second_count_grows() {
+    let mut s = grid_of_pockets(2, 2);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [55, 15, 6]}, "name": "Floor"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Floor", "profiles": [0], "distance": 2, "operation": "join", "name": "Boss"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].clone();
+    let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 15, 9]}, "at": [70, 5]}))["id"].clone();
+    let wall = |s: &mut Session| {
+        let found = run(s, "annotation.datum.inspect", json!({"datum": datum}));
+        assert_eq!(found["status"], "ok", "{found}");
+        found["references"][0]["name"].as_str().map(str::to_owned).unwrap_or_else(|| panic!("no face name: {found}"))
+    };
+    let place_of = |s: &mut Session, name: &str| {
+        let faces = run(s, "model.faces", json!({"body": "Body1"}));
+        let face = faces["faces"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no face {name}")).clone();
+        [face["centroid"][0].as_f64().unwrap().round(), face["centroid"][1].as_f64().unwrap().round()]
+    };
+    for count in [2, 3, 4, 2] {
+        set_count(&mut s, "across", count);
+        assert_eq!(feature_errors(&s), [""; 0], "{count} across");
+        assert_eq!(faces_made_by(&mut s, "Boss"), [[55.0, 15.0]], "{count} across");
+        let name = wall(&mut s);
+        assert_eq!(place_of(&mut s, &name), [55.0, 15.0], "the datum's face {name}, {count} across");
+    }
+}
+
+/// #39109: a chamfer whose copy goes away with a lower count is reported lost. It never moves to
+/// another copy, and is back on its own once the count is.
+#[test]
+fn a_chamfer_on_a_grid_copy_that_goes_away_is_lost_and_comes_back_with_it() {
+    let mut s = grid_of_pockets(2, 2);
+    chamfer_pocket(&mut s, "Rim", [55.0, 35.0]);
+    let id = s.doc.features.iter().find(|f| f.name == "Rim").unwrap().id;
+    for count in ["across", "along"] {
+        set_count(&mut s, count, 1);
+        let error = s.model.result(id).unwrap().error.clone();
+        assert!(error.is_some_and(|e| e.contains("no longer exists")), "{count} = 1: {:?}", s.model.result(id).unwrap().error);
+        assert_eq!(faces_made_by(&mut s, "Rim"), [[0.0; 2]; 0], "{count} = 1");
+        // The other count makes as many copies again: none of them is the chamfer's.
+        let other = if count == "across" { "along" } else { "across" };
+        set_count(&mut s, other, 4);
+        assert_eq!(faces_made_by(&mut s, "Rim"), [[0.0; 2]; 0], "{count} = 1, {other} = 4");
+        set_count(&mut s, count, 2);
+        assert_eq!(feature_errors(&s), [""; 0], "{count} = 2");
+        assert_eq!(faces_made_by(&mut s, "Rim"), [[55.0, 35.0]], "{count} = 2, {other} = 4");
+        set_count(&mut s, other, 2);
+        assert_eq!(faces_made_by(&mut s, "Rim"), [[55.0, 35.0]], "{count} = 2, {other} = 2");
+    }
+}
+
+/// #39109: a row given a second direction, by its count or by an edit, keeps its copies' names.
+#[test]
+fn a_chamfer_on_a_row_stays_when_the_row_gets_a_second_direction() {
+    let mut s = grid_of_pockets(3, 1);
+    chamfer_pocket(&mut s, "Rim", [55.0, 15.0]);
+    for count in [2, 3, 1] {
+        set_count(&mut s, "across", count);
+        assert_eq!(feature_errors(&s), [""; 0], "{count} across");
+        assert_eq!(faces_made_by(&mut s, "Rim"), [[55.0, 15.0]], "{count} across");
+    }
+    let mut s = plate_with_a_pocket(3, 2);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": "along", "spacing1": 40, "name": "Grid"}));
+    chamfer_pocket(&mut s, "Rim", [55.0, 15.0]);
+    let second = json!({"pattern.dir2": [0, 1, 0], "pattern.count2": "across", "pattern.spacing2": "20"});
+    run(&mut s, "timeline.edit", json!({"feature": "Grid", "set": second}));
+    assert_eq!(feature_errors(&s), [""; 0]);
+    assert_eq!(faces_made_by(&mut s, "Rim"), [[55.0, 15.0]]);
+}
+
+/// [`plate_with_a_pocket`] with the pocket repeated along X (`Row`), and both along Y (`Rows`).
+fn rows_of_a_row(s: &mut Session) {
+    let row = json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": "along", "spacing1": 40, "name": "Row"});
+    run(s, "solid.pattern.rectangular", row);
+    let rows = json!({"features": ["Pocket", "Row"], "dir1": [0, 1, 0], "count1": "across", "spacing1": 20, "name": "Rows"});
+    run(s, "solid.pattern.rectangular", rows);
+}
+
+/// #39109: copies of a pattern's own copies, by a second pattern or a mirror, keep their names
+/// when either pattern's count changes.
+#[test]
+fn chamfers_on_copies_of_a_pattern_stay_when_a_count_changes() {
+    let twin = |s: &mut Session, features: Value| {
+        run(s, "solid.mirror", json!({"features": features, "plane": {"origin": [120, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
+    };
+    let mut rows = plate_with_a_pocket(2, 2);
+    rows_of_a_row(&mut rows);
+    let mut grid = grid_of_pockets(2, 2);
+    twin(&mut grid, json!(["Pocket", "Grid"]));
+    let mut all = plate_with_a_pocket(2, 2);
+    rows_of_a_row(&mut all);
+    twin(&mut all, json!(["Pocket", "Row", "Rows"]));
+    let mirrored = [[225.0, 35.0], [185.0, 15.0], [185.0, 35.0]];
+    for (case, s, places) in
+        [("rows", &mut rows, &[[15.0, 35.0], [55.0, 35.0]][..]), ("grid", &mut grid, &mirrored[..]), ("all", &mut all, &mirrored[..])]
+    {
+        for (name, at) in ["A", "B", "C"].into_iter().zip(places) {
+            chamfer_pocket(s, name, *at);
+        }
+        for (name, count) in [("across", 3), ("along", 3), ("across", 4), ("along", 2), ("across", 2)] {
+            set_count(s, name, count);
+            assert_eq!(feature_errors(s), [""; 0], "{case}, {name} = {count}");
+            for (rim, at) in ["A", "B", "C"].into_iter().zip(places) {
+                assert_eq!(faces_made_by(s, rim), [*at], "{case}, {rim}, {name} = {count}");
+            }
+        }
+    }
+}
+
+/// #39109: a bar copied with its patterned pockets, whose cut names the bar, has every pocket on each
+/// bar when more bars are made later. The second copy of the bar kept a number its pockets did not
+/// look for, so they cut the original bar again. The same with the row made by a pattern of a pattern.
+#[test]
+fn a_copied_part_keeps_its_nested_pockets_when_the_count_grows() {
+    let rect = "solid.pattern.rectangular";
+    let row = |features: Value, count: u32, spacing: u32, name: &str| {
+        (rect, json!({"features": features, "dir1": [1, 0, 0], "count1": count, "spacing1": spacing, "name": name}))
+    };
+    for (case, rows, part) in [
+        ("row", vec![row(json!(["Pocket"]), 4, 10, "Row")], json!(["Base", "Pocket", "Row"])),
+        (
+            "row of a pair",
+            vec![row(json!(["Pocket"]), 2, 20, "Pair"), row(json!(["Pocket", "Pair"]), 2, 10, "Row")],
+            json!(["Base", "Pocket", "Pair", "Row"]),
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "bars", "expression": "2", "unit": ""}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "name": "Base", "body_name": "A"}));
+        let pocket = json!({"length": 2, "width": 4, "height": 4, "corner": [4, 3, 6], "operation": "cut", "targets": ["A"], "name": "Pocket"});
+        run(&mut s, "solid.box", pocket);
+        for (command, params) in rows {
+            run(&mut s, command, params);
+        }
+        run(&mut s, rect, json!({"features": part, "dir1": [0, 1, 0], "count1": "bars", "spacing1": 30, "name": "Whole"}));
+        for count in [2, 3, 4, 2] {
+            set_count(&mut s, "bars", count);
+            assert_eq!(feature_errors(&s), [""; 0], "{case}, {count} bars");
+            // Each bar is 40 x 10 x 10 mm less four pockets of 2 x 4 x 4 mm: 6 faces, and 5 for each pocket.
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let bars = measured["bodies"].as_array().unwrap();
+            assert_eq!(bars.len(), count as usize, "{case}, {count} bars");
+            for bar in bars {
+                let (volume, faces) = (bar["volume_mm3"].as_f64().unwrap(), bar["faces"].as_u64().unwrap());
+                assert!(rel(volume, 4000.0 - 4.0 * 32.0) < 1e-9 && faces == 26, "{case}, {count} bars: {volume} mm³, {faces} faces");
+            }
+        }
+    }
+}
+
+/// #39109: a second direction by its total length is left out while that length is missing. The row's
+/// copies keep their names when the quantity it doesn't use yet changes, and when the length is given.
+/// An exclusion saved in that state stays on its copy: it is addressed by that quantity.
+#[test]
+fn a_chamfer_on_a_row_stays_when_the_count_of_a_left_out_direction_changes() {
+    // Pockets at x = 15, 55, 95 and 135.
+    let row = json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": "along", "spacing1": 40,
+        "dir2": [0, 1, 0], "distance2": "count_total", "count2": "across", "name": "Row"});
+    let mut s = plate_with_a_pocket(4, 2);
+    run(&mut s, "solid.pattern.rectangular", row.clone());
+    chamfer_pocket(&mut s, "Rim", [95.0, 15.0]);
+    let check = |s: &mut Session, when: &str| {
+        assert_eq!(feature_errors(s), [""; 0], "{when}");
+        assert_eq!(faces_made_by(s, "Rim"), [[95.0, 15.0]], "{when}");
+    };
+    for count in [2, 3, 2] {
+        set_count(&mut s, "across", count);
+        check(&mut s, &format!("across = {count}"));
+    }
+    // 30 mm less the pocket's 10 mm: a second row at y = 35.
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.extent2": "30"}}));
+    check(&mut s, "with its total length");
+
+    // Two to a row, the last copy is at (1, 1). The plate keeps three pockets of 100π mm³.
+    let mut s = plate_with_a_pocket(4, 2);
+    let mut without_last = row;
+    without_last["skip"] = json!([[[0, 1, 1]]]);
+    run(&mut s, "solid.pattern.rectangular", without_last);
+    chamfer_pocket(&mut s, "Rim", [95.0, 15.0]);
+    check(&mut s, "without the last copy");
+    run(&mut s, "timeline.suppress", json!({"feature": "Rim", "suppressed": true}));
+    assert!(rel(volume(&mut s), 576_000.0 - 300.0 * PI) < 1e-6);
+}
+
+/// #39109: a pattern round a closed path leaves out the copy that would lie on the original (#36547).
+/// Its place still counts, so a chamfer on a copy of the pattern's copies stays when the outer count
+/// changes. The square is 60 mm wide, and the pocket is in the middle of a side: its copies are at
+/// (75, 45), (45, 75) and (15, 45), and the outer pattern's 75 mm further along X.
+#[test]
+fn a_chamfer_on_a_copy_of_a_closed_path_pattern_stays_when_a_count_changes() {
+    let mut s = plate_with_a_pocket(2, 2);
+    run(&mut s, "solid.cylinder", json!({"base": [45, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Seed"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    for (id, a, b) in [("l1", [15, 15], [75, 15]), ("l2", [75, 15], [75, 75]), ("l3", [75, 75], [15, 75]), ("l4", [15, 75], [15, 15])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "connect": false, "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let round =
+        json!({"features": ["Seed"], "path_sketch": "Square", "path": ["l1", "l2", "l3", "l4"], "count": 5, "distance": 240, "name": "Round"});
+    let reply = run(&mut s, "solid.pattern.path", round);
+    assert!(reply["warning"].as_str().is_some_and(|note| note.contains("it was left out")), "{reply}");
+    let rounds = json!({"features": ["Seed", "Round"], "dir1": [1, 0, 0], "count1": "across", "spacing1": 75, "name": "Rounds"});
+    run(&mut s, "solid.pattern.rectangular", rounds);
+    chamfer_pocket(&mut s, "Rim", [90.0, 45.0]);
+    for count in [2, 3, 2] {
+        set_count(&mut s, "across", count);
+        assert_eq!(feature_errors(&s), [""; 0], "across = {count}");
+        assert_eq!(faces_made_by(&mut s, "Rim"), [[90.0, 45.0]], "across = {count}");
+    }
+}
+
+/// #39109: a To Object pattern whose only source is suppressed makes no copies, so a mirror of it
+/// saves no places for them. With places saved for them, the mirrored row's copies got other numbers
+/// at the next change of a count, and the chamfer on one lost its edge.
+#[test]
+fn a_chamfer_on_a_mirrored_copy_stays_when_another_mirrored_pattern_has_no_source() {
+    let mut s = plate_with_a_pocket(2, 2);
+    run(&mut s, "solid.cylinder", json!({"base": [15, 215, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Off"}));
+    // Copies at x = 55 and 95: the last one is 145 mm from the edge at x = 240.
+    let to_object =
+        json!({"features": ["Off"], "dir1": [1, 0, 0], "count1": 3, "reference1": {"edge": [240, 120, 10]}, "offset1": 145, "name": "ToEdge"});
+    run(&mut s, "solid.pattern.rectangular", to_object);
+    // Before the mirror is made, or it saves the places of the two copies while they are there.
+    run(&mut s, "timeline.suppress", json!({"feature": "Off", "suppressed": true}));
+    let row = json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": "along", "spacing1": 40, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row);
+    let twin = json!({"features": ["Pocket", "ToEdge", "Row"], "plane": {"origin": [120, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"});
+    run(&mut s, "solid.mirror", twin);
+    chamfer_pocket(&mut s, "Rim", [185.0, 15.0]);
+    let check = |s: &mut Session, when: &str| {
+        assert_eq!(feature_errors(s), [""; 0], "{when}");
+        assert_eq!(faces_made_by(s, "Rim"), [[185.0, 15.0]], "{when}");
+    };
+    check(&mut s, "as made");
+    for suppressed in [true, false] {
+        run(&mut s, "timeline.suppress", json!({"feature": "Off", "suppressed": suppressed}));
+        for count in [3, 2] {
+            set_count(&mut s, "along", count);
+            check(&mut s, &format!("along = {count}, source suppressed: {suppressed}"));
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check(&mut reopened, &format!("along = {count}, source suppressed: {suppressed}, reopened"));
+        }
+    }
+}
+
+/// #39109: a copied component and pasted features number their copies as the originals do, so the
+/// chamfer on one copy is on that copy there too, after counts changed and when they change again.
+#[test]
+fn chamfers_on_copies_of_pasted_patterns_stay_when_a_count_changes() {
+    let mut s = Session::default();
+    for name in ["along", "across"] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "2", "unit": ""}));
+    }
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 240, "width": 240, "height": 10, "corner": [0, 0, 0], "name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [15, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Pocket"}));
+    rows_of_a_row(&mut s);
+    chamfer_pocket(&mut s, "Rim", [55.0, 35.0]);
+    set_count(&mut s, "along", 3);
+    set_count(&mut s, "across", 3);
+    run(&mut s, "timeline.copy", json!({"features": ["Plate", "Pocket", "Row", "Rows", "Rim"]}));
+    run(&mut s, "timeline.paste", json!({"translate": [0, 0, 50]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.paste_new", json!({"component": "Part"}));
+    let rims: Vec<String> = s.doc.features.iter().filter(|f| f.name.starts_with("Rim")).map(|f| f.name.clone()).collect();
+    assert_eq!(rims.len(), 4, "the original, the pasted one and both in the copied component: {rims:?}");
+    for (name, count) in [("across", 3), ("along", 4), ("across", 2), ("along", 2)] {
+        set_count(&mut s, name, count);
+        assert_eq!(feature_errors(&s), [""; 0], "{name} = {count}");
+        for rim in &rims {
+            assert_eq!(faces_made_by(&mut s, rim), [[55.0, 35.0]], "{rim}, {name} = {count}");
+        }
+    }
+}
+
+/// #39109: a component copied into another design brings the places its patterns had through a
+/// deleted pattern, but no pattern made there later takes them over. The deleted pattern's id became
+/// the next free one there, so the first new pattern got its copies' numbers, and the suppressed
+/// chamfer came back on one of them.
+#[test]
+fn a_new_pattern_beside_a_copied_one_gets_no_numbers_of_a_deleted_pattern() {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "along", "expression": "2", "unit": ""}));
+    run(&mut source, "parameters.add", json!({"name": "across", "expression": "2", "unit": ""}));
+    let part = run(&mut source, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut source, "component.activate", json!({"component": "Part"}));
+    run(&mut source, "solid.box", json!({"length": 240, "width": 240, "height": 10, "corner": [0, 0, 0], "name": "Plate"}));
+    run(&mut source, "solid.cylinder", json!({"base": [15, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Pocket"}));
+    rows_of_a_row(&mut source);
+    chamfer_pocket(&mut source, "Rim", [55.0, 35.0]);
+    run(&mut source, "timeline.suppress", json!({"feature": "Rim", "suppressed": true}));
+    run(&mut source, "timeline.edit", json!({"feature": "Rows", "set": {"features": ["Pocket"]}}));
+    run(&mut source, "timeline.delete", json!({"feature": "Row"}));
+
+    let placed = source.doc.occurrence_of(part).unwrap().id;
+    let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![placed]]).unwrap();
+    let mut s = Session { foreign_copy: Some(Arc::new(copy)), ..Session::default() };
+    run(&mut s, "component.paste_from_design", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let rows = s.doc.features.iter().position(|f| f.name == "Rows").unwrap();
+    let kept: Vec<u64> = s.doc.features[rows].copy_places.iter().flatten().map(|level| level.0.0).filter(|id| *id != 0).collect();
+    assert!(!kept.is_empty(), "the places through the deleted pattern come along");
+    assert!(kept.iter().all(|id| *id < s.doc.next_model_id() && s.doc.feature(*id).is_none()), "{kept:?}");
+
+    // A new pattern before `Rows`, with its copy at x = 95 instead of 55, and `Rows` repeats it too.
+    run(&mut s, "timeline.rollback", json!({"position": rows}));
+    let wide = json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 80, "name": "Wide"});
+    run(&mut s, "solid.pattern.rectangular", wide);
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Rows", "set": {"features": ["Pocket", "Wide"]}}));
+    chamfer_pocket(&mut s, "New rim", [95.0, 35.0]);
+    for count in [3, 2] {
+        set_count(&mut s, "across", count);
+        assert_eq!(feature_errors(&s), [""; 0], "across = {count}");
+        assert_eq!(faces_made_by(&mut s, "New rim"), [[95.0, 35.0]], "across = {count}");
+    }
+    // The copy the old chamfer was on is gone.
+    run(&mut s, "timeline.suppress", json!({"feature": "Rim", "suppressed": false}));
+    assert_eq!(feature_errors(&s).len(), 1);
+    assert_eq!(faces_made_by(&mut s, "Rim"), [[0.0; 2]; 0]);
+    assert_eq!(faces_made_by(&mut s, "New rim"), [[95.0, 35.0]]);
+}
+
+/// `grid-count-raised-0.71.0.sc` was saved by the SolidCraft 0.71.0 release CLI from
+/// [`grid_of_pockets`] (2 by 2) and a chamfer picked on the copy at (55, 15), after `across`
+/// went from 2 to 3: that build moved the chamfer to the copy at (15, 55), and saved it there
+/// (#39109). Opened now it is where it was saved, no change to save, and stays there from then on.
+#[test]
+fn a_chamfer_on_a_grid_copy_saved_by_0_71_0_stays_where_it_was_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/grid-count-raised-0.71.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), [""; 0]);
+    assert!(!s.is_dirty(), "opening is no change");
+    assert_eq!(faces_made_by(&mut s, "Rim"), [[15.0, 55.0]], "as saved");
+    for (name, count) in [("across", 5), ("along", 3), ("across", 3), ("along", 2)] {
+        set_count(&mut s, name, count);
+        assert_eq!(feature_errors(&s), [""; 0], "{name} = {count}");
+        assert_eq!(faces_made_by(&mut s, "Rim"), [[15.0, 55.0]], "{name} = {count}");
+    }
+    // Without the third row the copy is gone, and so is the chamfer.
+    set_count(&mut s, "across", 2);
+    assert_eq!(feature_errors(&s).len(), 1);
+    assert_eq!(faces_made_by(&mut s, "Rim"), [[0.0; 2]; 0]);
+}
+
 /// The pattern repeats the full cut, including the tapered bore, helical groove, and any lead-in.
 fn check_modelled_tapered_hole_patterns(circular: bool, lead_in: bool) {
     use crate::Vec3;
@@ -12410,6 +12836,16 @@ fn rectangular_pattern_reference_distributes_seven_holes_and_follows_the_edge() 
         }}),
     );
     check(&reopened, 230.0, 16.0, Some(3));
+
+    // An older design has no stored grids. A referenced pattern with no live seed
+    // must not reserve numbers before the first actual copy is made.
+    let mut doc = (*s.doc).clone();
+    let pattern = doc.features.last_mut().unwrap();
+    pattern.copy_places.clear();
+    let id = pattern.id;
+    doc.features.iter_mut().find(|f| f.name == "Seed hole").unwrap().suppressed = true;
+    let suppressed = Session::new(doc);
+    assert!(suppressed.doc.feature(id).unwrap().copy_places.is_empty());
 }
 
 #[test]

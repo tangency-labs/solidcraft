@@ -4780,6 +4780,44 @@ mod tests {
         let volume = solidcraft_kernel::measure(body).unwrap().volume;
         assert!((volume - 41402.495).abs() < 0.01, "{volume}");
     }
+
+    /// #39109: a pattern keeps the places it had through a pattern deleted since. The deleted one's
+    /// id was the smallest free one, which Weld took for its check of the references to the Form it
+    /// uses up, so it refused over a pattern that has nothing to do with that Form.
+    #[test]
+    fn weld_leaves_the_places_a_pattern_had_through_a_deleted_one() {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "name": "Plate"})),
+            ("solid.cylinder", json!({"base": [15, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Pocket"})),
+            ("solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "Row"})),
+            ("solid.pattern.rectangular", json!({"features": ["Pocket", "Row"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "name": "Rows"})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let [row, rows] = ["Row", "Rows"].map(|name| s.doc.features.iter().find(|f| f.name == name).unwrap().id);
+        s.execute("timeline.edit", &json!({"feature": "Rows", "set": {"features": ["Pocket"]}})).unwrap();
+        s.execute("timeline.delete", &json!({"feature": "Row"})).unwrap();
+        assert_eq!((1..).find(|id| s.doc.feature(*id).is_none()), Some(row));
+        let places = s.doc.feature(rows).unwrap().copy_places.clone();
+        assert!(places.iter().flatten().any(|level| level.0.0 == row), "{places:?}");
+
+        s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        let edges = seam(&s.forms_prototype.as_ref().unwrap().cage);
+        s.execute("form.prototype.unweld", &json!({"edges":edges})).unwrap();
+        let finished = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        let first = finished["feature"].as_u64().unwrap();
+        let second = finished["parts"][0].as_u64().unwrap();
+        s.execute("form.edit", &json!({"feature":first})).unwrap();
+        let a = opening(&s.forms_prototype.as_ref().unwrap().cage);
+        let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(second).unwrap().kind else { panic!("expected donor Form") };
+        let b = opening(&definition.cage);
+        s.execute("form.prototype.weld", &json!({"other":{"kind":"feature","feature":second},"first_edge":a,"second_edge":b})).unwrap();
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        assert!(s.doc.feature(first).is_some() && s.doc.feature(second).is_none());
+        assert_eq!(s.doc.feature(rows).unwrap().copy_places, places);
+        assert!(s.model.result(rows).unwrap().error.is_none());
+    }
     #[test]
     fn weld_refuses_to_merge_distinct_body_pattern_inputs() {
         let mut s = Session::default();

@@ -1081,6 +1081,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
         .chain(s.doc.body_components.keys().cloned())
         .chain(s.doc.body_offsets.keys().cloned())
         .collect();
+    let left_out = s.doc_mut().ids_for_left_out_sources(&source.features, false)?;
     let mut made = Vec::new();
     for f in &source.features {
         let mut kind = f.kind.clone();
@@ -1135,6 +1136,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
             nf.suppressed = f.suppressed;
             nf.edge_refs = edge_refs;
             nf.edge_names = edge_names;
+            nf.copy_places = f.copy_places_with(&sketches, &left_out);
         }
         let new_name = s.doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);
