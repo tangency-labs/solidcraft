@@ -1795,7 +1795,7 @@ pub fn along_path_sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Vec
     }
 }
 
-/// The edges of edge `i`'s tangent chain ([`kernel::tangent_chain_edges`], the walk Fillet's
+/// The edges of edge `i`'s tangent chain ([`kernel::tangent_chain_edges_with_open`], the walk Fillet's
 /// Tangent chain takes) in walking order, each with whether it runs against its own direction:
 /// from the far end of the chain behind `i`, through `i` the way it runs, to the far end ahead.
 /// A closed chain (`true` with it) starts where `i` starts. `None` when the chain is `i` alone
@@ -1804,7 +1804,7 @@ pub fn along_path_sketch_chain(st: &ModelState, sketch: u64, curve: &str) -> Vec
 fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bool)>> {
     let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t: 0.5 }, e);
     let mid = kernel::datum::point_along_edge(&b.body, i, 0.5).map_err(refused)?.0;
-    let members = kernel::tangent_chain_edges(&b.body, &[mid])?;
+    let members = kernel::tangent_chain_edges_with_open(&b.body, &[mid])?;
     let topology = b.body.topology();
     if members.len() < 2
         || !members.contains(&i)

@@ -436,7 +436,61 @@ mod tests {
         20.0 * (4.0 * ((1.0 - cos) / 2.0).sqrt() - 4.0)
     }
 
-    /// Fillet, the G2 round and Chamfer of 2 on the line of three and of four walls, 800 mm² each,
+    /// What a Fillet of 2 on both walls adds there: the circle that touches each 2 from the line, its
+    /// radius 2 tan(angle / 2), over a turn of pi less the angle, where each wall loses 2.
+    fn two_distances_add(cos: f64) -> f64 {
+        20.0 * (2.0 * ((1.0 - cos) / (1.0 + cos)).sqrt() * (std::f64::consts::PI - cos.det_acos()) - 4.0)
+    }
+
+    /// The edges of `b` with an end at `p` or running through it halfway, each with the number of
+    /// faces it joins, in the body's order.
+    fn through(b: &Body, p: Vec3) -> Vec<(usize, usize)> {
+        let r = b.record();
+        let end = |v: u32| point(&r.vertices[v as usize]);
+        let on = |[a, z]: [u32; 2]| end(a).dist(p) < 1e-9 || end(z).dist(p) < 1e-9 || ((end(a) + end(z)) * 0.5).dist(p) < 1e-9;
+        (0..).zip(&r.edges).filter(|(_, e)| on(e.vertices)).map(|(i, e)| (i, e.uses.len())).collect()
+    }
+
+    /// A blend takes the edge two walls share where another wall's open edge lies on it, or ends at
+    /// the point picked with it. Everything else that picks an edge takes the first of them in the
+    /// body: a bead, a T-spline's side, a path along edges, and Unstitch, which says that an open edge
+    /// is open already.
+    #[test]
+    fn only_a_blend_passes_over_an_open_edge() {
+        let (foot, line) = (Vec3::new(40.0, 0.0, 0.0), on_the_line());
+        let row = |order: [usize; 3]| {
+            let walls = [wall((0.0, 0.0), TIPS[0]), wall((0.0, 0.0), TIPS[1]), wall((40.0, 0.0), (40.0, 30.0))];
+            stitch(&order.map(|k| &walls[k]), 0.0).unwrap()
+        };
+        let mut bodies: Vec<(Body, Vec3)> = vec![(row([2, 0, 1]), foot), (row([0, 1, 2]), foot)];
+        for picked in [[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]] {
+            let star = star(&picked);
+            // Half as long as the wall it starts from the tip of, and square to it.
+            let (x, y) = TIPS[picked[0]];
+            let tail = wall((x, y), (x - 0.5 * y, y + 0.5 * x));
+            bodies.extend([(stitch(&[&star, &tail], 0.0).unwrap(), line), (stitch(&[&tail, &star], 0.0).unwrap(), line), (star, line)]);
+        }
+        let mut open_first = 0;
+        for (k, (body, at)) in bodies.iter().enumerate() {
+            let on = through(body, *at);
+            let (first, faces) = on[0];
+            let shared: Vec<usize> = on.iter().filter(|(_, faces)| *faces == 2).map(|(e, _)| *e).collect();
+            assert!(on.len() > 1 && !shared.is_empty(), "body {k}: {on:?}");
+            assert_eq!(crate::blend_edges(body, &[*at]).unwrap(), shared[..1], "body {k}: {on:?}");
+            assert_eq!(crate::tangent_chain_edges(body, &[*at]).unwrap()[0], shared[0], "body {k}: {on:?}");
+            assert_eq!(crate::picked_edges(body, &[*at]).unwrap(), [first], "body {k}: {on:?}");
+            assert_eq!(crate::tangent_chain_edges_with_open(body, &[*at]).unwrap()[0], first, "body {k}: {on:?}");
+            assert_eq!(crate::bead::edge_near(body, [at.x, at.y, at.z]).unwrap(), Some(first), "body {k}: {on:?}");
+            if faces == 1 {
+                open_first += 1;
+                let said = crate::surfaces::unstitch_edges(body, &[*at]).unwrap_err().to_string();
+                assert!(said.contains("it is open already"), "body {k}: {said}");
+            }
+        }
+        assert!(open_first > 1 && open_first < bodies.len(), "{open_first} of {} have an open edge first", bodies.len());
+    }
+
+    /// Fillet, the G2 round, the Fillet of two distances and Chamfer of 2 on the line of three and of four walls, 800 mm² each,
     /// whichever wall comes first in the body: as stitched, turned over, stitched again and with one
     /// wall made 5 longer (100 mm² more). Two walls that share the edge there take the round, and the
     /// others, which now touch neither, keep the line's two ends: a face and four vertices more, in
@@ -464,6 +518,7 @@ mod tests {
                 for (op, out, adds) in [
                     ("fillet", crate::fillet(&body, &[on_the_line()], 2.0), round_adds as fn(f64) -> f64),
                     ("chamfer", crate::chamfer(&body, &[on_the_line()], 2.0), chamfer_adds),
+                    ("two distances", crate::fillet_two_distances(&body, &[on_the_line()], [2.0, 2.0], false), two_distances_add),
                 ] {
                     let out = out.unwrap_or_else(|e| panic!("{}: {e}", what(op)));
                     let got = measure(&out).unwrap().area;

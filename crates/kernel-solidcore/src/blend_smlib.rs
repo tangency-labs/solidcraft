@@ -185,8 +185,16 @@ pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
 /// The edges `picks` select, in the body's edge order, as a blend resolves them, and per edge
 /// whether a pick passes it over (a seam or a smooth join: never a blend's edge), for a caller
 /// that selects edges to blend ([`crate::tangent_chain`]).
-pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
+pub(crate) fn blended_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
     let picked = imp::resolve(body, picks)?;
+    Ok((picked.edges, picked.hidden))
+}
+
+/// The edges `picks` select for a caller that blends nothing (a weld's bead, a sheet attached to an
+/// edge): as [`blended_edges`], but an open edge of a sheet is an edge like any other to it. Of an
+/// open edge and one two faces share that are as near, it takes the first in the body's order.
+pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
+    let picked = imp::resolve_with_open(body, picks)?;
     Ok((picked.edges, picked.hidden))
 }
 
@@ -204,7 +212,7 @@ pub(crate) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<EdgesNear>>
     imp::edges_near(body, points)
 }
 
-/// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
+/// The edges `picks` select, as [`blended_edges`], and the point halfway along each, on its curve:
 /// the point a blend picks it by.
 pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
     let picked = imp::resolve(body, picks)?;
@@ -261,6 +269,17 @@ mod imp {
     /// to a sharp edge two faces share takes the shared one: where three sheets meet at a line,
     /// the third's own edge lies on the one the other two share.
     pub(super) fn resolve(body: &Body, picks: &[Vec3]) -> Result<Picked> {
+        edges_at_picks(body, picks, false)
+    }
+
+    /// [`resolve`] for a caller that takes an open edge as it takes any other
+    /// ([`super::picked_edges`]).
+    pub(super) fn resolve_with_open(body: &Body, picks: &[Vec3]) -> Result<Picked> {
+        edges_at_picks(body, picks, true)
+    }
+
+    /// [`resolve`], or with `open`, [`resolve_with_open`].
+    fn edges_at_picks(body: &Body, picks: &[Vec3], open: bool) -> Result<Picked> {
         if picks.iter().any(|p| !p.is_finite()) {
             return Err(KernelError::Invalid("edge picks must be finite points".into()));
         }
@@ -319,7 +338,7 @@ mod imp {
                 (Some((d, _)), Some(e)) if e.0 <= d + tie => Some(e),
                 (a, _) => a,
             };
-            let chosen = chosen.map(|(d, i)| if uses(i) == 1 { shared(d + tie).unwrap_or((d, i)) } else { (d, i) });
+            let chosen = chosen.map(|(d, i)| if !open && uses(i) == 1 { shared(d + tie).unwrap_or((d, i)) } else { (d, i) });
             let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
                 return Err(KernelError::Invalid(format!("{} at ({:.3}, {:.3}, {:.3})", super::NO_EDGE_NEAR, p.x, p.y, p.z)));
             };
@@ -886,7 +905,10 @@ mod imp {
             return Ok(done);
         }
         let tol = pick_tolerance(body);
-        run(body, "two-distance fillet", &picked.edges, |b, _| b.fillet_two_distances(&picked.points, tol, distances, flip))
+        run(body, "two-distance fillet", &picked.edges, |b, edge_ids| match edge_ids {
+            Some(edge_ids) => b.fillet_two_distances_edges(edge_ids, distances, flip),
+            None => b.fillet_two_distances(&picked.points, tol, distances, flip),
+        })
     }
 
     pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {

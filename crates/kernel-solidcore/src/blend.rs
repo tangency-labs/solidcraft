@@ -833,7 +833,7 @@ fn carried_on_round(
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
-    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
+    let Ok((picked, _)) = crate::blend_smlib::blended_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
     let e = *e;
     let Some(form) = body.ops_body() else { return Ok(None) };
@@ -947,7 +947,7 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
     if picks.len() < 2 {
         return Ok(None);
     }
-    let Ok((mut picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
+    let Ok((mut picked, _)) = crate::blend_smlib::blended_edges(body, picks) else { return Ok(None) };
     // several picks along one edge are that edge once
     picked.sort_unstable();
     picked.dedup();
@@ -1176,7 +1176,7 @@ fn filled_past_rim_failure((what, why, _): FailedStep) -> KernelError {
 /// [`filled_past_rim`]'s steps: where it applies, the kernel's recipe
 /// ([`solidcore_ops::fill_past_rim`]) on this body's operations.
 fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
+    let Ok((picked, _)) = crate::blend_smlib::blended_edges(body, picks) else { return Ok(None) };
     if picked.is_empty() {
         return Ok(None);
     }
@@ -1339,7 +1339,7 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     let checked = || crate::checks::fillet_g2_corners(radius);
     body.require_brep("fillet")?;
     checked()?;
-    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
+    let (picked, _) = crate::blend_smlib::blended_edges(body, edges)?;
     let rec = body.record();
     let picked: BTreeSet<usize> = picked.into_iter().collect();
     // Each vertex's edges (a closed edge's one vertex once).
@@ -1572,7 +1572,7 @@ fn read_contact(body: &Body, edges: &[Vec3], rounded: &Body) -> Result<Option<Co
     use crate::history::FaceOrigin;
     let (was, now) = (Faces::of(body)?, Faces::of(rounded)?);
     let Some(history) = rounded.history().filter(|h| h.faces.len() == now.rec.faces.len()) else { return Ok(None) };
-    let picked: BTreeSet<usize> = crate::blend_smlib::picked_edges(body, edges)?.0.into_iter().collect();
+    let picked: BTreeSet<usize> = crate::blend_smlib::blended_edges(body, edges)?.0.into_iter().collect();
     // Per face of the result, the edges it is the round of; `None` for a face of the body.
     let rounds: Vec<Option<BTreeSet<usize>>> = history
         .faces
@@ -1694,7 +1694,7 @@ fn only_size(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch
 /// About where the largest equal chamfer of these edges lies, where solidcore works it out from
 /// their faces ([`solidcore_ops::chamfer_size_estimate`]).
 fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
-    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    let (mut picked, _) = crate::blend_smlib::blended_edges(body, edges).ok()?;
     // several picks along one edge are that edge once
     picked.sort_unstable();
     picked.dedup();
@@ -1958,7 +1958,7 @@ pub fn blend_edge_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
 fn interacting_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
     // Read from the body's topology: no record made of a body another kernel holds.
     let topology = body.topology();
-    let (picked, _) = crate::blend_smlib::picked_edges(body, pts).ok()?;
+    let (picked, _) = crate::blend_smlib::blended_edges(body, pts).ok()?;
     // What each point's edge touches: its faces and its ends.
     let mut groups: Vec<(BTreeSet<u32>, BTreeSet<u32>, Vec<usize>)> = Vec::new();
     for (i, idx) in picked.into_iter().enumerate() {
@@ -2155,7 +2155,7 @@ fn ties_by_surface(
 /// normal does not single out keeps up (down) without `normals`.
 fn first_directions(body: &Body, edges: &[Vec3], first: FirstFace, normals: bool) -> Option<Vec<Vec3>> {
     let up = looking(first);
-    let (picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    let (picked, _) = crate::blend_smlib::blended_edges(body, edges).ok()?;
     if picked.len() != edges.len() {
         return None;
     }
@@ -2239,7 +2239,7 @@ pub fn sewn_seam_changing_chamfer_side(sewn: &Body, seams: &[Vec<Vec3>], first: 
     }
     let untold = || KernelError::Invalid("the chamfer's reference surface could not be told along a seam across several faces".into());
     let picks: Vec<Vec3> = seams.concat();
-    let (picked, _) = crate::blend_smlib::picked_edges(sewn, &picks).map_err(|_| untold())?;
+    let (picked, _) = crate::blend_smlib::blended_edges(sewn, &picks).map_err(|_| untold())?;
     if picked.len() != picks.len() {
         return Err(untold());
     }
@@ -2456,7 +2456,7 @@ fn second_face_first(l0: f64, l1: f64) -> Option<bool> {
 /// face out ([`face_singled_out`]).
 fn first_face_normal(body: &Body, pick: Vec3, first: impl Into<FirstFace>) -> Option<Vec3> {
     let first = first.into();
-    let (picked, _) = crate::blend_smlib::picked_edges(body, &[pick]).ok()?;
+    let (picked, _) = crate::blend_smlib::blended_edges(body, &[pick]).ok()?;
     let [e] = picked.as_slice() else { return None };
     let form = body.ops_body()?;
     let (ops, order) = &*form;
@@ -2497,6 +2497,13 @@ fn face_singled_out(ops: &solidcore_ops::Body, order: &solidcore_ops::Order, e: 
 /// of its mesh's edges): the nearest, and at a vertex where a seam or a smooth join meets a sharp
 /// edge (a cylinder's seam at its rim), the sharp edge. Picks that find no edge are refused.
 pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
+    crate::blend_smlib::blended_edges(body, picks).map(|(edges, _)| edges)
+}
+
+/// The edge each pick takes for anything but a blend (a sheet attached to an edge, say): as
+/// [`blend_edges`], but where an open edge of a sheet, which no blend can take, lies on an edge two
+/// faces share, or ends at the point with it, the first of them in the body's order.
+pub fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     crate::blend_smlib::picked_edges(body, picks).map(|(edges, _)| edges)
 }
 
@@ -2764,7 +2771,7 @@ fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSou
 /// solidcore's exact test leaves undecided is smooth where the blend would refuse it as smooth
 /// ([`solidcore_ops::tangent::blend_finds_smooth_ordered`]).
 pub fn smooth_picks(body: &Body, picks: &[Vec3]) -> Result<Vec<bool>> {
-    let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
+    let (edges, _) = crate::blend_smlib::blended_edges(body, picks)?;
     edges_within(body, &edges, TANGENT)?.into_iter().zip(&edges).map(|(proved, &e)| proved.map_or_else(|| blend_finds_smooth(body, e), Ok)).collect()
 }
 
@@ -2838,7 +2845,7 @@ pub(crate) fn offset_round_edges(body: &Body, moved: &[usize], grown: bool) -> R
 /// as near to each, and on a copy rounding takes either (#16934). The middle is on the edge's own
 /// curve, at the middle of its parameter interval. Picks that find no edge are refused.
 pub fn blend_edge_middles(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
-    let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
+    let (edges, _) = crate::blend_smlib::blended_edges(body, picks)?;
     edges
         .into_iter()
         .map(|e| crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a picked edge".into())))
@@ -2850,6 +2857,12 @@ pub fn blend_edge_middles(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// For a caller that shows the chain: it needs no point looked up on a tessellated edge.
 pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     picked_chain(body, picks).map(|(chain, _)| chain)
+}
+
+/// [`tangent_chain_edges`] for a path that runs along edges and blends none: each pick takes its
+/// edge as [`picked_edges`] does, an open edge of a sheet as any other.
+pub fn tangent_chain_edges_with_open(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
+    chain_from(body, picks, crate::blend_smlib::picked_edges).map(|(chain, _)| chain)
 }
 
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
@@ -2904,10 +2917,15 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
 /// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
 /// once), and how many of those the picks took.
 fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
+    chain_from(body, picks, crate::blend_smlib::blended_edges)
+}
+
+/// [`picked_chain`] from the edges that `take` finds at the picks, with the edges it passes over.
+fn chain_from(body: &Body, picks: &[Vec3], take: impl Fn(&Body, &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)>) -> Result<(Vec<usize>, usize)> {
     if picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
     }
-    let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
+    let (seeds, hidden) = take(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();
     for e in seeds {
         if !picked.contains(&e) {
@@ -3593,7 +3611,7 @@ mod tests {
             let (rounded, gone) = fillet_removing(&body, &[pick], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("r {r}: {e}"));
             assert!(gone.is_empty());
             // its history is a fillet's, over the body alone: a face made in place of the edge
-            let (picked, _) = crate::blend_smlib::picked_edges(&body, &[pick]).unwrap();
+            let (picked, _) = crate::blend_smlib::blended_edges(&body, &[pick]).unwrap();
             let h = rounded.history().expect("a history");
             assert_eq!(h.operands, 1);
             assert!(h.faces.iter().any(|f| f.origins == [crate::history::FaceOrigin::Edge { operand: 0, edge: picked[0] }]), "r {r}");
@@ -4357,7 +4375,7 @@ mod tests {
 
     /// How many faces of `out` were made in place of the edge `pick` takes on `body`.
     fn faces_from_edge(out: &Body, body: &Body, pick: Vec3) -> usize {
-        let (picked, _) = crate::blend_smlib::picked_edges(body, &[pick]).unwrap();
+        let (picked, _) = crate::blend_smlib::blended_edges(body, &[pick]).unwrap();
         let from = [crate::history::FaceOrigin::Edge { operand: 0, edge: picked[0] }];
         out.history().expect("a history").faces.iter().filter(|f| f.origins == from).count()
     }
@@ -6140,7 +6158,7 @@ mod tests {
         let round = (1.0 - pi / 4.0) + (2f64.sqrt() - 1.0 - pi / 8.0);
         let bevel = 0.5 + 2f64.sqrt() / 4.0;
         for (picks, turns) in [([below, above], [vec![0], vec![1]]), ([above, below], [vec![1], vec![0]])] {
-            let (edges, _) = crate::blend_smlib::picked_edges(&body, &picks).unwrap();
+            let (edges, _) = crate::blend_smlib::blended_edges(&body, &picks).unwrap();
             assert_eq!(run_on_groups(&body, &edges).unwrap(), Some(turns.to_vec()));
             for size in [1.0, 2.0, 3.0] {
                 for (what, built, section) in [("round", fillet(&body, &picks, size), round), ("chamfer", chamfer(&body, &picks, size), bevel)] {
@@ -6152,7 +6170,7 @@ mod tests {
             }
         }
         // one edge alone is no such pair
-        let (edges, _) = crate::blend_smlib::picked_edges(&body, &[below]).unwrap();
+        let (edges, _) = crate::blend_smlib::blended_edges(&body, &[below]).unwrap();
         assert_eq!(run_on_groups(&body, &edges).unwrap(), None);
     }
 
@@ -6176,7 +6194,7 @@ mod tests {
         for (name, body, picks, expected) in cases {
             let (chain, _) = picked_chain(body, &picks).unwrap();
             let rec = Faces::of(body).unwrap();
-            let (seeds, hidden) = crate::blend_smlib::picked_edges(body, &picks).unwrap();
+            let (seeds, hidden) = crate::blend_smlib::blended_edges(body, &picks).unwrap();
             let mut unique: Vec<usize> = Vec::new();
             for e in seeds {
                 if !unique.contains(&e) {

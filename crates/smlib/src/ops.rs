@@ -932,6 +932,17 @@ impl Brep {
         r
     }
 
+    /// [`Brep::fillet_two_distances`] taking edge indices directly in SMLib's edge order instead
+    /// of picking by 3D proximity.
+    pub fn fillet_two_distances_edges(&self, edges: &[usize], distances: [f64; 2], flip: bool) -> Result<Brep> {
+        if edges.is_empty() || edges.len() > MAX_POINTS {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::fillet_two_distances_edges(self.core(), edges, distances, flip).map(Brep::made_core);
+        trace::made("fillet_two_distances", &[self], &r, || json!({"edges": traced_edge_indices(edges), "distances": distances, "flip": flip}));
+        r
+    }
+
     /// Hollowed to a wall of `thickness` (negative: inside the original surface, positive:
     /// outside), open at the faces nearest to `open_faces` (each within `tolerance`); none gives
     /// a closed hollow body. An inward wall that leaves no room inside is

@@ -226,6 +226,7 @@ const ANSWERING: &[&str] = &[
     "chamfer_sides_firsts_edges",
     "chamfer_end",
     "fillet_two_distances",
+    "fillet_two_distances_edges",
     "shell",
     "shell_faces",
     "shell_faces_with_walls",
@@ -435,6 +436,7 @@ fn every_entry_point_answers() {
     says("chamfer_sides_firsts_edges", a.chamfer_sides_firsts_edges(&[0], 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
     says("chamfer_end", a.chamfer_end(p(5.0, 5.0, 10.0), p(0.0, 0.0, 1.0), 2.0, 1.0, 1.0, false, f64::INFINITY));
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
+    says("fillet_two_distances_edges", a.fillet_two_distances_edges(&[0], [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
     says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));

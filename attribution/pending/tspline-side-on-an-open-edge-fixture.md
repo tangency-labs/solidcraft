@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/tspline-side-on-an-open-edge-0.73.0.sc` | SolidCraft contributors | made for the test, not from anyone's model: four extruded walls stitched along one line and a T-spline sheet attached to an edge there, saved by the SolidCraft 0.73.0 release CLI | MIT OR Apache-2.0 |

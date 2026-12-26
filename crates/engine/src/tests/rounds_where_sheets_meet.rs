@@ -1,3 +1,5 @@
+use solidcraft_doc::FeatureKind;
+
 use super::*;
 
 /// Three walls from the line at (0, 0), 40 long each: where each starts and ends.
@@ -122,6 +124,20 @@ fn design(s: &mut Session) {
     run(s, "solid.fillet", json!({"body": "Beside", "edges": [[440, 0, 10]], "radius": 2}));
 }
 
+/// Every Fillet and Chamfer still names its edge as it was saved: the name of the edge its pick
+/// takes on the body before it is the one it keeps, and that edge joins two faces.
+fn named(s: &Session, what: &str) {
+    let mut blends = 0;
+    for f in &s.doc.features {
+        let (FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. }) = &f.kind else { continue };
+        let names = solidcraft_doc::edge_names_for(&s.model.state_before(f.id), body, &solidcraft_doc::plain(edges));
+        assert_eq!(names, f.edge_names, "{what}, {}", f.name);
+        assert!(names.len() == 1 && names[0].contains('|'), "{what}, {}: {names:?}", f.name);
+        blends += 1;
+    }
+    assert_eq!(blends, 3, "{what}");
+}
+
 /// SolidCraft 0.73.0 saved `rounds-where-sheets-meet-0.73.0.sc` from [`design`]. Its Surface Extend
 /// and Reverse Normal let the third wall go, so it rounded all three. Every one still builds: the
 /// two rounded on the line are as they were (the round takes its two walls off the line's ends all
@@ -136,6 +152,7 @@ fn rounds_where_sheets_meet_saved_by_0_73_0_still_build() {
         holds(s, "Cut", (2, 4, 12), 2500.0 + chamfer_adds(), what);
         holds(s, "Beside", beside, 2920.0 + 20.0 * std::f64::consts::PI, what);
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+        named(s, what);
     };
     let (saved, now) = ((2, 5, 14), (1, 5, 12));
     let mut fresh = Session::default();
