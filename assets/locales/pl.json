@@ -3326,7 +3326,7 @@
   "prefs.browser_hover_shows_origin": "Pokazuj element Początku układu pod wskaźnikiem w Przeglądarce",
   "prefs.browser_hover_shows_origin_help": "Najechanie na płaszczyznę, oś lub punkt Początku układu w Przeglądarce pokazuje go w widoku, także gdy jest ukryty. Wyłączone: podświetla się tylko już widoczna płaszczyzna początku układu.",
   "prefs.browser_reveal_on_hover": "Pokazuj po najechaniu",
-  "prefs.browser_scroll_wheel": "Kółko myszy w przeglądarce",
+  "prefs.browser_scroll_wheel": "Kółko myszy",
   "prefs.browser_scroll_wheel.always_pan": "Zawsze przesuwa",
   "prefs.browser_scroll_wheel.always_zoom": "Zawsze powiększa",
   "prefs.browser_scroll_wheel.automatic": "Automatycznie",
