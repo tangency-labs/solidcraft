@@ -7302,13 +7302,19 @@ fn turns_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature) -> 
     let FeatureKind::FrameMember { .. } = &f.kind else { return None };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut any = false;
-    for (line, e) in frame_member::turn_steps(doc, crate::FeatureId(f.id)) {
+    for step in frame_member::turn_steps(doc, crate::FeatureId(f.id)) {
         any = true;
-        line.hash(&mut h);
-        e.hash(&mut h);
-        for n in expr::references(e) {
-            // Its unit too: `30` and `30 rad` are the same number.
-            vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang)).hash(&mut h);
+        step.line.hash(&mut h);
+        // A step that moves nothing keeps the key it had before steps could.
+        for (k, e) in [Some(step.angle), step.across, step.up].into_iter().enumerate().filter_map(|(k, e)| Some((k, e?))) {
+            if k > 0 {
+                k.hash(&mut h);
+            }
+            e.hash(&mut h);
+            for n in expr::references(e) {
+                // Its unit too: `30` and `30 rad` are the same number.
+                vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang, v.mass)).hash(&mut h);
+            }
         }
     }
     any.then(|| h.finish())

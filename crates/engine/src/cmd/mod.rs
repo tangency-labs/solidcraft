@@ -267,6 +267,7 @@ pub use file::use_import_cache_dir;
 pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
+pub use frame_rotate_member::{lines_to_touch, member_touching};
 pub use gears::gear_diameters;
 #[doc(hidden)]
 pub use inspect::color_param;
