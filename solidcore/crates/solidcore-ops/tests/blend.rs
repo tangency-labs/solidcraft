@@ -16120,9 +16120,10 @@ fn a_round_on_a_revolved_end_cap_that_closes_to_a_cusp_builds() {
     assert!((0.0360..=0.0381).contains(&added), "{added}");
 }
 
-/// Issue #36044: on a shelled, revolved ring sector, rounding the inside edge along the
-/// revolve's start wall must succeed just like the mirror-image inside edge along the
-/// end wall across wall thicknesses, blend radii, and sweep angles.
+/// Issue #36044: on a shelled, revolved ring sector, the inside edge along the end wall rounds
+/// across wall thicknesses, blend radii and sweep angles. The mirror-image edge along the
+/// revolve's start wall rounds to the same volume or is refused with the ring left as it was:
+/// #40985, which built all of them, is taken out again because it lost cuts on lofts.
 #[test]
 fn issue_36044_shelled_revolved_quarter_ring_inside_start_wall_edge() {
     use solidcore_ops::sweep::revolve;
@@ -16167,6 +16168,7 @@ fn issue_36044_shelled_revolved_quarter_ring_inside_start_wall_edge() {
         Body::from_record(&rec, true).unwrap().0
     };
 
+    let mut refused = Vec::new();
     for (wall, radius, angle, want_vol) in [
         (1.0, 0.2, PI / 2.0, Some(346.94)),
         (1.0, 0.5, PI / 2.0, Some(347.30)),
@@ -16208,33 +16210,51 @@ fn issue_36044_shelled_revolved_quarter_ring_inside_start_wall_edge() {
 
         let start_wall = make_shelled(wall, angle);
         let start_edge = edge_at(&start_wall, start_pick);
-        blend(
+        let sharp = volume(&start_wall);
+        let rounded = blend(
             &start_wall,
             Blend::Round,
             &[start_edge],
             &[radius],
             &[],
             Corners::Filled,
-        )
-        .unwrap();
+        );
         assert!(start_wall.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(start_wall.solid_count().unwrap(), 1);
         let start_vol = volume(&start_wall);
+        let want = if rounded.is_ok() { end_vol } else { sharp };
         assert!(
-            (start_vol - end_vol).abs() < 1e-4,
-            "wall={wall} r={radius} angle={angle:.3}: start-wall volume={start_vol:.6} vs end-wall volume={end_vol:.6}"
+            (start_vol - want).abs() < 1e-4,
+            "wall={wall} r={radius} angle={angle:.3}: start-wall volume={start_vol:.6} vs {want:.6}"
         );
+        if rounded.is_err() {
+            refused.push((wall, radius, angle.to_degrees().round()));
+        }
     }
+    // all but the ring turned the other way
+    assert_eq!(
+        refused,
+        [
+            (1.0, 0.2, 90.0),
+            (1.0, 0.5, 90.0),
+            (1.0, 0.9, 90.0),
+            (0.5, 0.5, 90.0),
+            (2.0, 0.5, 90.0),
+            (1.0, 0.5, 45.0),
+            (1.0, 0.5, 180.0),
+        ]
+    );
 }
 
-/// Issue #38770: the inside edge along the start wall rounds on rings whose section curves touch
-/// the wall's side: the trace met them there twice, a hair apart, and ended at the first. Each
-/// ring is its own mirror image, so the matching edge along the end wall gives the volume.
+/// Issue #38770: rings whose section curves touch the side of the start wall. The inside edge along
+/// the end wall rounds. Each ring is its own mirror image, so the edge along the start wall gives
+/// the same volume or is refused with the ring left as it was (#40985 taken out, as above).
 #[test]
 fn issue_38770_shelled_ring_start_wall_edges_that_touch_the_side() {
     use solidcore_ops::sweep::revolve;
     all_fixes();
 
+    let mut refused = 0;
     // the section's inner and outer radius and height, the wall, the round and the angle
     for (section, wall, radius, angle, want) in [
         ([30.0, 50.0, 10.0], 1.0, 1.0, PI / 2.0, None),
@@ -16260,49 +16280,60 @@ fn issue_38770_shelled_ring_start_wall_edges_that_touch_the_side() {
         let (sin, cos) = angle.sin_cos();
         let start_pick = [mid, wall, -wall];
         let end_pick = [mid * cos + wall * sin, mid * sin - wall * cos, -wall];
-        let [start, end] = [start_pick, end_pick].map(|pick| {
-            let corners = [
-                [inner, 0.0, 0.0],
-                [outer, 0.0, 0.0],
-                [outer, 0.0, -height],
-                [inner, 0.0, -height],
-            ];
-            let profile: Vec<Curve> = (0..4)
-                .map(|i| Curve::Line {
-                    start: corners[i],
-                    end: corners[(i + 1) % 4],
-                })
-                .collect();
-            let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
-            let (rec, _) = body.to_record().unwrap();
-            let (body, order) = Body::from_record(&rec, true).unwrap();
-            let (sin, cos) = (0.5 * angle).sin_cos();
-            let bottom = body
-                .face_at(&order, [mid * cos, mid * sin, -height], 1e-6)
-                .unwrap()
-                .unwrap();
-            solidcore_ops::shell(&body, &order, &[bottom], -wall).unwrap();
-            let (rec, _) = body.to_record().unwrap();
-            let body = Body::from_record(&rec, true).unwrap().0;
-            let edge = edge_at(&body, pick);
-            blend(
-                &body,
-                Blend::Round,
-                &[edge],
-                &[radius],
-                &[],
-                Corners::Filled,
-            )
-            .unwrap_or_else(|e| panic!("{section:?} at {pick:?}: {e:?}"));
-            assert!(body.check(CheckLevel::All).unwrap().is_valid());
-            assert_eq!(body.solid_count().unwrap(), 1);
-            volume(&body)
-        });
-        assert!((start - end).abs() < 1e-4, "{section:?}: {start} {end}");
+        let [(start, start_sharp, start_built), (end, _, end_built)] =
+            [start_pick, end_pick].map(|pick| {
+                let corners = [
+                    [inner, 0.0, 0.0],
+                    [outer, 0.0, 0.0],
+                    [outer, 0.0, -height],
+                    [inner, 0.0, -height],
+                ];
+                let profile: Vec<Curve> = (0..4)
+                    .map(|i| Curve::Line {
+                        start: corners[i],
+                        end: corners[(i + 1) % 4],
+                    })
+                    .collect();
+                let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+                let (rec, _) = body.to_record().unwrap();
+                let (body, order) = Body::from_record(&rec, true).unwrap();
+                let (sin, cos) = (0.5 * angle).sin_cos();
+                let bottom = body
+                    .face_at(&order, [mid * cos, mid * sin, -height], 1e-6)
+                    .unwrap()
+                    .unwrap();
+                solidcore_ops::shell(&body, &order, &[bottom], -wall).unwrap();
+                let (rec, _) = body.to_record().unwrap();
+                let body = Body::from_record(&rec, true).unwrap().0;
+                let edge = edge_at(&body, pick);
+                let sharp = volume(&body);
+                let built = blend(
+                    &body,
+                    Blend::Round,
+                    &[edge],
+                    &[radius],
+                    &[],
+                    Corners::Filled,
+                )
+                .is_ok();
+                assert!(body.check(CheckLevel::All).unwrap().is_valid());
+                assert_eq!(body.solid_count().unwrap(), 1);
+                (volume(&body), sharp, built)
+            });
+        assert!(end_built, "{section:?}: the end wall");
+        let start_want = if start_built { end } else { start_sharp };
+        assert!(
+            (start - start_want).abs() < 1e-4,
+            "{section:?}: {start} {start_want}"
+        );
+        if !start_built {
+            refused += 1;
+        }
         if let Some(want) = want {
             assert!((end - want).abs() < 0.001, "{section:?}: {end} {want}");
         }
     }
+    assert_eq!(refused, 4, "each start wall is refused for now");
 }
 
 /// A round of radius `r` in the corner `c` of a meridian section (x, rho), between the
