@@ -413,6 +413,12 @@ impl Body {
         refused("the centres of the faces' meshes")
     }
 
+    /// Where the centres of [`Body::mesh_face_centres`] can lie; none (counted) in the stub build.
+    #[must_use]
+    pub fn mesh_face_centre_balls(&self, _faces: &[usize], _tol: f64) -> Option<Vec<(Vec3, f64)>> {
+        unanswered("Body::mesh_face_centre_balls", None)
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
