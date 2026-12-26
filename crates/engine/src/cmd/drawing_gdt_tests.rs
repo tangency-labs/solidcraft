@@ -2469,8 +2469,8 @@ fn a_diameter_on_a_cylinder_leaning_out_of_the_plane_has_the_cylinders_own_axis(
 }
 
 /// #36558: a size is what it measures on the model. A hole dimensioned on two planes is one feature, by
-/// either rim, as a diameter or a radius, or across its wall about its centre line, so a tolerance on
-/// the one size can't name the datum on the other. Nor on a height between the same two faces, from
+/// either rim, as a diameter or a radius, on a section, or across its wall about its centre line, so a
+/// tolerance on the one size can't name the datum on the other. Nor on a height between the same two faces, from
 /// either end. Alike isn't the same: two holes of one size on one axis are two, and so are one hole on
 /// two placements of its part, and two heights that share only the bottom.
 #[test]
@@ -2531,6 +2531,51 @@ fn a_feature_dimensioned_on_two_planes_is_its_own_datum_and_two_alike_are_not() 
         let on = if by_its_wall { json!({"face": [46, 35, 15]}) } else { diameter };
         assert_eq!(broken(&mut s, datum, (plane, on)), None, "two holes on one axis, by its wall: {by_its_wall}");
     }
+
+    // A diameter on the section of the whole body, which has the names of the faces it cuts: the front plane
+    // cuts the hole that goes 25 deep from the front, and not the one from the back.
+    let section = |s: &mut Session, body: &str| {
+        let plane = run(s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        // A section can be asked for only while a sketch is edited, which an annotation plane never is.
+        run(s, "sketch.create", json!({"plane": "XZ"}));
+        run(s, "sketch.intersect", json!({"sketch": plane, "refs": [{"body": body}]}));
+        run(s, "sketch.finish", json!({}));
+        plane
+    };
+    for (view, y, wanted) in [("front", -20, &itself), ("back", 20, &None)] {
+        for section_is_datum in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -20, 0], "length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+            for (y, way, height) in [(-21, 1, 26), (21, -1, 6)] {
+                let bore = json!({"radius": 6, "height": height, "base": [40, y, 15], "axis": [0, way, 0], "operation": "cut", "targets": ["Box"]});
+                run(&mut s, "solid.cylinder", bore);
+            }
+            let plane = section(&mut s, "Box");
+            let curves = &s.doc.annotations.planes[0].sketch.curves;
+            let circle = curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. }));
+            let circle = circle.unwrap_or_else(|| panic!("{curves:?}")).id.clone();
+            run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [circle], "type": "diameter", "text_at": [60, 45]}));
+            let cut = (plane, last(&s, plane));
+            let at_rim = size(&mut s, view, rim(y), "diameter");
+            let (datum, on) = if section_is_datum { (cut, at_rim) } else { (at_rim, cut) };
+            assert_eq!(&broken(&mut s, datum, on), wanted, "a section and the {view} rim, the section is the datum: {section_is_datum}");
+        }
+    }
+    // A pin along Z, chamfered on top, cut along its axis: across it about that line, from where its wall
+    // meets the chamfer, and its rim at the bottom.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [120, 0, 0], "axis": "Z", "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[130, 0, 30]], "distance": 2, "body": "Pin"}));
+    let plane = section(&mut s, "Pin");
+    let points = &s.doc.annotations.planes[0].sketch.points;
+    let corner = points.iter().find(|p| p.link.is_some() && p.pos.dist(Vec2::new(110.0, 28.0)) < 1e-6);
+    let corner = corner.unwrap_or_else(|| panic!("{points:?}")).id.clone();
+    let line = run(&mut s, "sketch.line", json!({"sketch": plane, "points": [[120, -5], [120, 35]], "construction": true}));
+    let across = json!([corner, line["curves"][0]]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": across, "type": "diameter", "text_at": [150, 40]}));
+    let datum = (plane, last(&s, plane));
+    let on = size(&mut s, "bottom", json!([{"edge": [130, 0, 0], "body": "Pin"}]), "diameter");
+    assert_eq!(broken(&mut s, datum, on), itself, "one pin, cut along its axis");
 
     // A pin along Z, its axis at x 120: across its wall about that line on the front, and its rim on top.
     let mut s = model_fixture();

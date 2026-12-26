@@ -1031,7 +1031,7 @@ fn link_references(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch:
 }
 
 /// Whether `link` is the section of a whole body, whose curves are named by the faces they lie on.
-fn is_section(link: &solidcraft_sketch::Link) -> bool {
+pub(super) fn is_section(link: &solidcraft_sketch::Link) -> bool {
     use solidcraft_sketch::{LinkKind, LinkSource};
     link.kind == LinkKind::Intersect && matches!(link.source, LinkSource::Body { .. })
 }
@@ -1066,7 +1066,7 @@ fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch:
 /// What curve `curve` of `sketch` was taken from, by the name `link` has for it: the edge, when `link`
 /// projects a whole face and the curve is one of its outline, or the face, when it is the section of a
 /// body and the curve lies on that.
-fn curve_reference(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, curve: usize) -> Option<ReferenceResult> {
+pub(super) fn curve_reference(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, curve: usize) -> Option<ReferenceResult> {
     use solidcraft_sketch::{LinkKind, LinkSource};
     let (kind, body) = match &link.source {
         LinkSource::Face { body, .. } if link.kind == LinkKind::Project => ("edge", body),
