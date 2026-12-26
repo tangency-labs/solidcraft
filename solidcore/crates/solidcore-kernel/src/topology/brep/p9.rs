@@ -604,13 +604,14 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
     Ok(Some(true))
 }
 
-/// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as most of
-/// up to [`CLEAR_RAYS`] rays that meet `b` at a clear angle ([`meets_clearly`]) read it. They aim
-/// at points spread evenly over those of `edges` at `parameters`. One alone does not decide: a few
-/// clear rays are read wrong too, at an edge whose faces meet almost flat, and their targets lie
-/// side by side. `None` where no region has more than half of the clear rays. They are fired at a
-/// copy: a ray fire may add UV trim curves, and what is built from `b` later would come out
-/// differently for having been asked.
+/// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as nearly
+/// all of up to [`CLEAR_RAYS`] rays that meet `b` at a clear angle ([`meets_clearly`]) read it.
+/// They aim at points spread evenly over those of `edges` at `parameters`. One alone does not
+/// decide: a few clear rays are read wrong too, at an edge whose faces meet almost flat, and their
+/// targets lie side by side. `None` where no region has more than three quarters of the clear
+/// rays: where the walls of a body cross they disagree (6 to 3 on a loft that pinches through
+/// itself), and most of them prove nothing. They are fired at a copy: a ray fire may add UV trim
+/// curves, and what is built from `b` later would come out differently for having been asked.
 ///
 /// # Errors
 ///
@@ -659,7 +660,7 @@ fn region_by_clear_rays(
     }
     Ok(votes
         .into_iter()
-        .find(|&(_, count)| 2 * count > clear)
+        .find(|&(_, count)| 4 * count > 3 * clear)
         .map(|(region, _)| region))
 }
 
