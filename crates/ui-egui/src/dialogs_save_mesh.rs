@@ -37,7 +37,9 @@ use solidcraft_engine::slicers::{self, Slicer};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
-use crate::selection::{BODIES, PLANAR_FACES, SelInput};
+#[cfg(test)]
+use crate::selection::BODIES;
+use crate::selection::{PLANAR_FACES, SelInput};
 use solidcraft_engine::Sel;
 
 /// The formats, as shown and as `file.save_mesh` names them.
@@ -367,7 +369,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         app: AppMode { on: apps_on, ..AppMode::default() },
         threads,
     });
-    let mut inputs = vec![SelInput::new("Bodies", BODIES, true)];
+    let mut inputs = vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)];
     // The design's only body is the one to export (#13098); with more, nothing says which.
     let only = body_picks(app, false);
     if app.preferences.export_selects_only_body
@@ -557,7 +559,11 @@ pub(crate) fn body_picks(app: &SolveApp, visible: bool) -> Vec<Sel> {
 /// sent. A face picked into it becomes the print face of its body, in place of the one it had; a
 /// face taken out of it clears its body's. When the bodies change, it shows their print faces.
 fn sync_print_face(app: &mut SolveApp, k: &mut SaveMesh, inputs: &mut [SelInput]) {
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let Some(input) = inputs.get_mut(1) else { return };
     match k.shown.take() {
         Some((shown_bodies, shown)) if shown_bodies == bodies && shown != input.items => {
@@ -938,6 +944,21 @@ fn add_custom(app: &mut SolveApp, path: &str) -> Result<(), String> {
 /// What the Save (or Send) button asks `file.save_mesh` or `file.send_to_slicer` to do; Save is
 /// without the file name.
 pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::selection::items(inputs, 0).body_names();
+    commands_for_names(k, names)
+}
+
+/// [`commands`] resolving any upstream feature picks in `inputs[0]` against the active design.
+pub fn commands_in(app: &SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
+    commands_for_names(k, names)
+}
+
+fn commands_for_names(k: &SaveMesh, names: Vec<String>) -> Result<Vec<(String, Value)>, String> {
     let format = FORMATS.get(k.format).map_or("stl", |f| f.1);
     let mut p = json!({ "format": format });
     // Standard is the command's own default, so it is left out. Sending has no quality row.
@@ -948,7 +969,6 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
     if let Some((_, flat)) = FLAT_FACES.get(k.flat_faces).filter(|_| k.flat_faces > 0 && !k.open) {
         p["flat_faces"] = json!(flat);
     }
-    let names = crate::selection::items(inputs, 0).body_names();
     // A copy of the design file takes the whole design, so it needs no bodies.
     let design_copy = k.app.on && k.app.format == "sc";
     if names.is_empty() && !design_copy {
@@ -1012,7 +1032,8 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
 
 /// Save and Send need at least one body.
 pub fn ready(inputs: &[SelInput]) -> bool {
-    !crate::selection::items(inputs, 0).body_names().is_empty()
+    let items = crate::selection::items(inputs, 0);
+    !items.body_names().is_empty() || !crate::dialogs::sel_feature_ids(items).is_empty()
 }
 
 /// [`ready`] for the dialog as it is: a copy of the design file sent to an app needs no body.
@@ -1084,7 +1105,7 @@ pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
 /// Save: ask for a file name and write the file. Send: write it to the slicer folder and start the
 /// slicer with it, with no file dialog.
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
-    let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
+    let (_, params) = commands_in(app, k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     // A design without cosmetic threads showed no choice, so the last one made stays.
     if k.threads.cosmetic > 0 {
         // Kept as a Send's other choices are: Cancel in an open Preferences does not take it back.
@@ -1109,7 +1130,11 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
         return Ok(());
     }
     let (format, ext) = FORMATS.get(k.format).map_or(("stl", "stl"), |f| (f.1, f.2));
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let default_name = crate::export_name::default_for_bodies(app, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {

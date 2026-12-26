@@ -620,14 +620,17 @@ crate::dialog_descriptor::dialog_descriptors! {
                 slice: bool,
                 thickness: String,
             },
-            /// Measure one or two picked items (vertices, edges, faces), or the spacing of several
-            /// round ones: the result of the last measurement and the items it was for.
+            /// Measure one or two picked items (vertices, edges, faces), the spacing of several round
+            /// ones or the area inside several edges: the result of the last measurement and the items it was for.
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
                 /// a row or round a bolt circle (#10170). Off, a third pick starts over.
                 spacing: bool,
+                /// Picks add up past two, to measure the area inside the edges of a closed loop
+                /// (#37717). One of this and `spacing` is on at a time.
+                enclosed: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
                 /// The design `result` measured ([`measured_design`]).
@@ -1930,9 +1933,10 @@ impl Dialog {
                 },
                 crate::dialogs_thread::inputs(),
             ),
-            "material.assign" => {
-                Dialog::new(Kind::Material { index: usize::MAX, editor: Default::default() }, vec![SelInput::new("Bodies", BODIES, true)])
-            }
+            "material.assign" => Dialog::new(
+                Kind::Material { index: usize::MAX, editor: Default::default() },
+                vec![SelInput::new("Bodies", selection::BODY_OR_FEATURE, true)],
+            ),
             "inspect.section" => Dialog::new(
                 Kind::Section {
                     placement: Default::default(),
@@ -1949,7 +1953,16 @@ impl Dialog {
                 vec![section::input()],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: false,
+                    spacing: false,
+                    enclosed: false,
+                    result: None,
+                    of: Vec::new(),
+                    at: None,
+                    show: None,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES
@@ -2531,7 +2544,7 @@ impl Dialog {
 
     fn sync_material(&mut self, s: &Session) {
         let Kind::Material { index, editor } = &mut self.kind else { return };
-        let bodies = self.inputs.first().map(|input| input.items.body_names()).unwrap_or_default();
+        let bodies = self.inputs.first().map(|input| resolve_sel_body_names(&s.doc, &s.model.state(), &input.items)).unwrap_or_default();
         editor.sync_selection(&s.doc, &bodies, index);
     }
 
@@ -3894,8 +3907,10 @@ impl Dialog {
         }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
-        // the panel's spacing option on, picks add up instead, as far as one measurement takes.
-        let most = if matches!(self.kind, Kind::Measure { spacing: true, .. }) { MEASURE_SPACING_ITEMS } else { 2 };
+        // the panel's spacing or area option on, picks add up instead, as far as one measurement
+        // takes.
+        let most =
+            if matches!(self.kind, Kind::Measure { spacing: true, .. } | Kind::Measure { enclosed: true, .. }) { MEASURE_SEVERAL_ITEMS } else { 2 };
         if matches!(self.kind, Kind::Measure { .. }) && inp.items.len() > most {
             let keep = inp.items.split_off(inp.items.len() - 1);
             inp.items = keep;
@@ -4318,7 +4333,7 @@ impl Dialog {
     /// chain holds it. In Frame Member's path only row `row`'s entries go: a line, or a pair's two points.
     pub(crate) fn remove_listed(&mut self, s: &Session, i: usize, row: usize, item: &Sel) {
         if matches!(self.kind, Kind::Section { .. }) {
-            section::remove(self, row);
+            section::remove(s, self, row);
             return;
         }
         let shell_chain = i == 0 && self.shell_faces(s).is_some();
@@ -8230,8 +8245,8 @@ fn fill_cells_between(
     out
 }
 
-/// The most picks Measure keeps with its spacing option on: what `inspect.measure` takes.
-const MEASURE_SPACING_ITEMS: usize = 64;
+/// The most picks Measure keeps with its spacing or area option on: what `inspect.measure` takes.
+const MEASURE_SEVERAL_ITEMS: usize = 64;
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
 /// or an agent), as the quick readout does: the panel never shows the design as it was.
@@ -11258,6 +11273,14 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         }
         None => {}
     }
+    if let Some(&(saved, id)) = app.session.section_sources.get(&plane.id)
+        && let Some(p) = app.session.saved_section_plane(saved, id)
+        && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
+    {
+        section::follow::restore(d, saved, p);
+    } else {
+        section::follow::detach(d);
+    }
     // A slice opens as one, with its thickness.
     if let Some(&t) = app.session.section_slices.get(&plane.id) {
         set_section_slice(d, t);
@@ -11481,7 +11504,15 @@ fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraf
 
 /// The saved section a plane of the section is (one of its planes is that cut), if any.
 pub(crate) fn saved_section_of(app: &SolveApp, c: &solidcraft_engine::SectionPlane) -> Option<String> {
-    app.session.doc.saved_sections.iter().find(|x| x.planes.iter().any(|p| !p.hidden && same_plane(app, c, p))).map(|x| x.name.clone())
+    if let Some(&(id, _)) = app.session.section_sources.get(&c.id) {
+        return app.session.doc.saved_sections.iter().find(|x| x.id == id).map(|x| x.name.clone());
+    }
+    app.session
+        .doc
+        .saved_sections
+        .iter()
+        .find(|x| x.planes.iter().any(|p| p.attachment.is_none() && !p.hidden && same_plane(app, c, p)))
+        .map(|x| x.name.clone())
 }
 
 /// The planes of the section a saved section is, on show or hidden.
@@ -11491,7 +11522,10 @@ pub(crate) fn saved_section_planes(app: &SolveApp, name: &str) -> Vec<solidcraft
         .section
         .iter()
         .chain(&app.session.section_hidden)
-        .filter(|c| saved.planes.iter().any(|p| !p.hidden && same_plane(app, c, p)))
+        .filter(|c| match app.session.section_sources.get(&c.id) {
+            Some(&(id, _)) => id == saved.id,
+            None => saved.planes.iter().any(|p| p.attachment.is_none() && !p.hidden && same_plane(app, c, p)),
+        })
         .copied()
         .collect()
 }
@@ -11517,12 +11551,14 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         }
         return;
     }
-    let Some(saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    let Some(mut saved) = app.session.doc.saved_sections.iter().find(|x| x.name == name).cloned() else { return };
+    saved.planes = app.session.shown_section_planes(saved.planes);
     let Some(p) = saved.planes.iter().find(|p| !p.hidden).or(saved.planes.first()) else { return };
     app.start_section_edit();
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
         section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
+        section::follow::restore(&mut d, saved.id, p);
         if let Some(t) = p.slice {
             set_section_slice(&mut d, t);
         }
@@ -13279,8 +13315,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 return Err(tr!("material.editor.save_or_discard").to_string());
             }
             need(0, "bodies")?;
+            let bodies = resolve_sel_body_names(&s.doc, &s.model.state(), sels(d, 0));
+            if bodies.is_empty() {
+                return Err("select bodies first".into());
+            }
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
-            ("material.assign", json!({"bodies": sels(d, 0).body_names(), "material": name}))
+            ("material.assign", json!({"bodies": bodies, "material": name}))
         }
         Kind::Section { offset, flip, hatch, edit, slice, thickness, .. } => {
             if !d.extra.contains_key("plane") {
@@ -13300,6 +13340,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // An emptied field is zero; the command refuses an empty text.
             let length = |text: &str| crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
             let mut p = json!({"plane": plane, "offset": length(offset), "flip": flip, "hatch": hatch, "save": name});
+            if !preview {
+                section::follow::params(app, d, cut, &mut p)?;
+            }
             if *slice {
                 p["slice"] = json!(length(thickness));
                 p["flip"] = json!(false);
@@ -13737,7 +13780,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
         Kind::SketchModify(k) => return crate::sketch_modify_ui::commands(app, k, &d.inputs, &d.extra),
-        Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands(k, &d.inputs),
+        Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands_in(app, k, &d.inputs),
         Kind::UrdfExport(_)
         | Kind::SdfExport(_)
         | Kind::StepExport { .. }
@@ -13793,6 +13836,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         let fillet = matches!(d.kind, Kind::Fillet { chamfer: false, .. });
         let coil_profile = cmd == "solid.coil" && m.contains_key("sketch");
         for (k, v) in &d.extra {
+            // Section Analysis has already read its frame, pivot and saved name above.
+            // A fixed cut (including a preview or a detach) has no support-local pivot.
+            if cmd == "inspect.section" {
+                continue;
+            }
             // The ordinary Align snap choices stay in the form while both sides are frames.
             if matches!(k.as_str(), "from_snap" | "to_snap") && crate::dialogs_align::frames::enabled(d) {
                 continue;

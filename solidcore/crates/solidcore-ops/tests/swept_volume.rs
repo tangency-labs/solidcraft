@@ -4663,3 +4663,141 @@ fn a_drawn_rounded_box_turned() {
         }
     }
 }
+
+/// #38274: a box turned by half a turn about an axis a few degrees off its edges. The last piece
+/// the sweep joins is a sliver of 0.35 mm3, and the curve of one of its faces with a face of the
+/// other pieces is 2e-5 to 6e-5 long: it cuts off a corner of the sliver, beside an edge the
+/// pieces share. A vertex at its end cut a triangle of that size off the sliver, and the union
+/// was refused. The volumes agree to 0.02 % with a count over cylinder coordinates round the
+/// axis, where each circle's part inside the box is lengthened by half a turn.
+#[test]
+fn a_box_turned_by_half_a_turn_joins_the_sliver_whose_corner_lies_in_a_face_plane() {
+    let boxes = [
+        (
+            [7.9772860078488605, -10.692781160759148, -11.79055427376358],
+            [4.319364670429072, 5.9396698143448114, 2.91911034448251],
+            [0.1296495497927248, -1.3142785, -0.1125132436832234],
+            1352.741721,
+            [16, 34, 20],
+        ),
+        (
+            [7.976998839767618, -10.693085717548145, -11.789626696707124],
+            [4.319429198145056, 5.939907917042596, 2.920025219408128],
+            [0.12962458370053803, -1.3142785, -0.11251069568569388],
+            1352.905192,
+            [16, 34, 20],
+        ),
+        (
+            [7.975587103827454, -10.693642988592703, -11.789266770698626],
+            [4.31982522155376, 5.939895385493677, 2.9209446775934116],
+            [0.12956391604575518, -1.3142785, -0.11261672026357747],
+            1352.970582,
+            [16, 34, 20],
+        ),
+        (
+            [7.975697471671475, -10.693551962000196, -11.789139593933967],
+            [4.319355052435791, 5.940500253941841, 2.920326339403811],
+            [0.12952675957394985, -1.3142785, -0.11260088609658184],
+            1352.916453,
+            [16, 35, 21],
+        ),
+    ];
+    for ([x, y, z], [a, b, c], axis, volume, counts) in boxes {
+        let tool = extrude(
+            &polygon(&[[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]]),
+            [0.0, 0.0, 1.0],
+            c,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let turn = Motion::Turn {
+            point: [0.0; 3],
+            axis,
+            angle: PI,
+        };
+        let swept = swept_volume(&tool, &turn).unwrap();
+        let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "box at {x}: {}", report.text);
+        assert_eq!(swept.solid_count().unwrap(), 1);
+        assert_eq!(swept.counts().unwrap(), counts, "box at {x}");
+        let v = swept.volume(1e-10).unwrap();
+        assert!((v - volume).abs() < 1e-4, "box at {x}: {v}, not {volume}");
+    }
+}
+
+/// #38274: boxes turned about an axis a few degrees off their edges, where the length of a face
+/// pair's curve beside a corner says the wrong thing about its end. The first two build only where
+/// the end of a curve of 2e-5 to 3e-5 is a crossing with its own vertex, the last two only where
+/// that of a curve of 1.2e-4 to 1.4e-4 is none, so the sweep reads such ends the other way after
+/// the union is refused. The volumes agree to 0.02 % with the count described at
+/// [`a_box_turned_by_half_a_turn_joins_the_sliver_whose_corner_lies_in_a_face_plane`].
+#[test]
+fn a_turned_box_whose_union_is_refused_reads_the_ends_beside_corners_the_other_way() {
+    let boxes = [
+        (
+            [3.311838297253132, -12.35530302741806, 6.8733658566908495],
+            [1.8161898063310031, 7.424160759307721, 5.6060842638053145],
+            [
+                0.8310119474513105,
+                -0.07130677097539367,
+                0.07827697532496292,
+            ],
+            PI / 2.0,
+            406.502561,
+            17,
+        ),
+        (
+            [-5.496745236984811, -9.59693906766131, 12.716587837179045],
+            [6.635758345352271, 4.492916592825564, 7.293387989624941],
+            [
+                -0.12920811308421987,
+                -0.13668792375959976,
+                0.7479364531123172,
+            ],
+            PI,
+            924.548381,
+            22,
+        ),
+        (
+            [11.664340337315874, 11.932426227345584, -7.440989470651144],
+            [4.733535798879665, 6.190561846352033, 3.378933142785738],
+            [0.17517823413940392, 0.1767205261156573, -1.4538757486036458],
+            PI * 179.999 / 180.0,
+            1703.615427,
+            16,
+        ),
+        (
+            [6.822861206550179, -13.115879228362664, -11.068684368407315],
+            [2.0295223846810027, 5.345374876942807, 7.909144073538013],
+            [-1.3559626949119337, 0.11080026825290878, 0.0692453058583205],
+            PI,
+            772.339862,
+            17,
+        ),
+    ];
+    for ([x, y, z], [a, b, c], axis, angle, volume, faces) in boxes {
+        let tool = extrude(
+            &polygon(&[[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]]),
+            [0.0, 0.0, 1.0],
+            c,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let turn = Motion::Turn {
+            point: [0.0; 3],
+            axis,
+            angle,
+        };
+        let swept = swept_volume(&tool, &turn).unwrap_or_else(|e| panic!("box at {x}: {e:?}"));
+        let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "box at {x}: {}", report.text);
+        assert_eq!(swept.solid_count().unwrap(), 1);
+        let v = swept.volume(1e-10).unwrap();
+        assert!((v - volume).abs() < 1e-3, "box at {x}: {v}, not {volume}");
+        assert_eq!(swept.counts().unwrap()[0], faces, "box at {x}");
+    }
+}
