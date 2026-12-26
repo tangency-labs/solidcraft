@@ -202,11 +202,10 @@ pub enum Asm {
         clearance: String,
         /// Compute's check under way (its reply lands here).
         check: Option<Check>,
-        /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
-        pick: usize,
-        reason: String,
+        /// The listed pair selected to decide on (#32248, #39281), and why, as typed.
+        decide: crate::dialogs_clash::Decide,
         /// The design the result is for: a result for a design since changed (undo, a script)
-        /// is dropped, so its Mark intended and Unmark never act on pairs it no longer lists.
+        /// is dropped, so its Accept and Unmark never act on pairs it no longer lists.
         design: std::sync::Weak<solidcraft_engine::doc::Document>,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
@@ -239,6 +238,8 @@ pub struct Check {
     design: std::sync::Weak<solidcraft_engine::doc::Document>,
     of: Vec<Sel>,
     started: f64,
+    /// The clearance it checks with (mm).
+    clearance: f64,
 }
 
 /// The snap under the cursor, remembered for the selection it was found for.
@@ -640,10 +641,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 overlaps: Vec::new(),
                 of: Vec::new(),
-                clearance: "0".into(),
+                clearance: crate::dialogs_clash::first_clearance(&s.doc),
                 check: None,
-                pick: 0,
-                reason: String::new(),
+                decide: Default::default(),
                 design: std::sync::Weak::new(),
             },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
@@ -2549,7 +2549,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
+        Asm::Interference { result, overlaps, of, clearance, check, decide, design } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2562,6 +2562,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     Ok(Some((r, o))) => {
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
                             (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
+                            decide.clearance = c.clearance;
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
@@ -2597,7 +2598,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             if check.is_none()
                 && let Some(r) = result.as_ref()
             {
-                interference_rows(app, host, r);
+                let pairs = crate::dialogs_clash::pairs(r, crate::dialogs_clash::kept(app));
+                interference_rows(app, host, r, &pairs, decide);
+                // Decide on the selected pair, or save the check (#39281).
+                let ran = r["error"].is_null() && decide.show(app, host, &pairs, of.is_empty());
                 if let Some(text) = interference_csv(r) {
                     let mut copy = false;
                     host.show([Field::action("interference_copy", tr!("dialog.interference_copy_csv"), true, &mut copy)]);
@@ -2606,8 +2610,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         app.set_status(tr!("dialog.interference_csv_copied"), false);
                     }
                 }
-                // Mark a listed pair intended, or unmark one (#32248); the check runs again.
-                if intended_controls(app, host, r, pick, reason) {
+                // The design is another one now: the check runs again.
+                if ran {
                     (*result, *overlaps) = (None, Vec::new());
                     *check = Some(interference(app, &picked, clearance));
                     host.request_frame_after(std::time::Duration::ZERO);
@@ -2677,7 +2681,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
 /// Socket Reach's check for the picked edge, off the window thread as Interference's.
 fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &str, flip: bool) -> Check {
     let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
-    let check = Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked, started: crate::now_ms() };
+    let design = std::sync::Arc::downgrade(&app.session.doc);
+    let check = Check { reply: Default::default(), design, of: picked, started: crate::now_ms(), clearance: 0.0 };
     let edge = inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
         Sel::Edge { point, .. } => Some(*point),
         _ => None,
@@ -2947,13 +2952,19 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
 /// thread, on a kernel thread, when the app runs commands there: a slow pair froze the window
 /// until the app was closed (#11483). Else at once.
 fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
-    let check =
-        Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked.to_vec(), started: crate::now_ms() };
-    let names: Vec<String> = picked.body_names();
     let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
-    let reply = match crate::prefs::parse_length_mm(clearance, scale) {
-        Some(v) if v >= 0.0 => {
-            let mut p = json!({ "clearance": v, "nearest": 1 });
+    let clearance = crate::prefs::parse_length_mm(clearance, scale).filter(|v| *v >= 0.0);
+    let check = Check {
+        reply: Default::default(),
+        design: std::sync::Arc::downgrade(&app.session.doc),
+        of: picked.to_vec(),
+        started: crate::now_ms(),
+        clearance: clearance.unwrap_or(0.0),
+    };
+    let names: Vec<String> = picked.body_names();
+    let reply = match clearance {
+        Some(v) => {
+            let mut p = json!({ "clearance": v, "nearest": 1, "review": true });
             if !names.is_empty() {
                 p["bodies"] = json!(names);
             }
@@ -2995,13 +3006,15 @@ fn check_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::Mo
     }
 }
 
-/// The volume each pair in an `inspect.clearance` reply's `overlaps` shares, meshed in world
-/// placement. Each pair runs on a kernel worker with the kernel's stack, whatever thread asks
-/// (the window thread's is 1 MiB on Windows).
+/// The volume each pair in an `inspect.clearance` reply's `overlaps` shares, and each accepted pair
+/// that is another clash now (#39281), meshed in world placement. Each pair runs on a kernel worker
+/// with the kernel's stack, whatever thread asks (the window thread's is 1 MiB on Windows).
 fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mesh> {
     use solidcraft_engine::kernel;
+    let rows = |key: &str| r[key].as_array().into_iter().flatten();
+    let changed = rows("intended").filter(|hit| hit["review"]["state"] == "changed" && hit["volume_mm3"].is_number());
     let pairs: Vec<_> =
-        r["overlaps"].as_array().into_iter().flatten().filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
+        rows("overlaps").chain(changed).filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
     kernel::map_with_local_pools(&pairs, usize::MAX, |&(a, b)| {
         // SMLib's check of the shared part runs here, as the interference check that found it ran it.
         let Some(o) = kernel::validating(kernel::Validation::EachStep, || kernel::boolean(&a.body, &b.body, kernel::BoolOp::Intersect)).0? else {
@@ -3046,118 +3059,15 @@ fn interference_csv(r: &Value) -> Option<String> {
     (rows > 0).then_some(out)
 }
 
-/// The most pairs the Pair choice offers: a check of many close bodies can list a great many,
-/// and the choice is read every frame.
-const MAX_PAIR_CHOICES: usize = 200;
-
-/// What a listed pair is to the Pair choice.
-enum Listed {
-    /// A clash or a near miss: it can be marked intended.
-    Clash,
-    /// Intended, with why, the saved contact's sides to unmark it by (`None`: declared for this
-    /// session only, which is not saved and has nothing to unmark), and whether the session
-    /// declares it too (it then stays intended after Unmark until the session ends).
-    Intended { reason: String, saved: Option<(Value, Value)>, session: bool },
-}
-
-/// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
-/// `near`) or unmarked (`intended`), each once, in the reply's order: at most
-/// [`MAX_PAIR_CHOICES`] clashes and as many intended pairs, so a check with a great many
-/// clashes still offers every intended pair it can to unmark.
-fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
-    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-    // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
-    let side = |v: &Value| v.get("body").or_else(|| v.get("occurrence")).or_else(|| v.get("gone_body")).cloned();
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut pairs = Vec::new();
-    for keys in [&["overlaps", "near"][..], &["intended"][..]] {
-        let mut taken = 0;
-        for hit in keys.iter().flat_map(|key| r[*key].as_array().into_iter().flatten().map(move |hit| (*key, hit))) {
-            if taken >= MAX_PAIR_CHOICES {
-                break;
-            }
-            let (key, hit) = hit;
-            let (a, b) = (text(hit, "a"), text(hit, "b"));
-            if !seen.insert((a.clone(), b.clone())) {
-                continue;
-            }
-            let listed = if key == "intended" {
-                let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
-                Listed::Intended { reason: text(hit, "reason"), saved, session: hit["session"].as_bool().unwrap_or(false) }
-            } else {
-                Listed::Clash
-            };
-            pairs.push((a, b, listed));
-            taken += 1;
-        }
-    }
-    pairs
-}
-
-/// The controls that mark a listed pair intended, with why, or unmark a saved one, through
-/// `assembly.intended_contact.add` and `.remove` (one undo step each). True when one ran.
-fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pick: &mut usize, reason: &mut String) -> bool {
-    let pairs = listed_pairs(r);
-    let Some(last) = pairs.len().checked_sub(1) else { return false };
-    let labels: Vec<String> = pairs.iter().map(|(a, b, _)| format!("{a} · {b}")).collect();
-    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
-    *pick = (*pick).min(last);
-    let label = tr!("dialog.intended_pair");
-    host.show([Field::choice("intended_pair", label, pick, &options)]);
-    let Some((a, b, listed)) = pairs.get(*pick) else { return false };
-    let mut clicked = false;
-    let (command, params) = match listed {
-        Listed::Intended { reason: why, saved, session } => {
-            host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
-            let Some((sa, sb)) = saved else {
-                // Declared for this session by `inspect.interference`: nothing saved to unmark.
-                host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
-                return false;
-            };
-            if *session {
-                // Saved, and declared for this session too: Unmark removes the saved contact only.
-                host.show([Field::hint("intended_session_too", tr!("dialog.intended_session_too"))]);
-            }
-            // A saved side that is an occurrence means every body under it: Unmark removes the
-            // whole contact, so say which, before it is pressed.
-            if sa.is_u64() || sb.is_u64() {
-                let name = |v: &Value| match v.as_u64() {
-                    Some(id) => app.session.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone()),
-                    None => v.as_str().unwrap_or_default().to_string(),
-                };
-                let contact = format!("{} · {}", name(sa), name(sb));
-                host.show([Field::hint("intended_unmark_scope", &tr!("dialog.intended_unmark_scope", contact = &contact))]);
-            }
-            host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
-            ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
-        }
-        Listed::Clash => {
-            let (field, hint) = (tr!("dialog.intended_reason"), tr!("dialog.intended_reason_hint"));
-            host.show([Field::text("intended_reason", field, reason, hint)]);
-            let ready = !reason.trim().is_empty();
-            host.show([Field::action("intended_mark", tr!("dialog.intended_mark"), ready, &mut clicked)]);
-            ("assembly.intended_contact.add", json!({ "a": a, "b": b, "reason": reason.trim() }))
-        }
-    };
-    if !clicked {
-        return false;
-    }
-    match app.run(command, params) {
-        Ok(_) => {
-            if matches!(listed, Listed::Clash) {
-                app.set_status(tr!("dialog.intended_marked", pair = &format!("{a} · {b}")), false);
-                reason.clear();
-            }
-            true
-        }
-        Err(e) => {
-            app.set_status(e.to_string(), true);
-            false
-        }
-    }
-}
-
-fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
+/// What Compute found. A row picks its pair's place in `pairs` ([`crate::dialogs_clash::pairs`]).
+fn interference_rows(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    r: &Value,
+    pairs: &[crate::dialogs_clash::Pair<'_>],
+    decide: &mut crate::dialogs_clash::Decide,
+) {
+    use crate::dialogs_clash;
     use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         host.show([Field::error_status("interference_error", e)]);
@@ -3166,21 +3076,34 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
     let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
-    if hits.is_empty() && unchecked.is_empty() {
+    // A design that keeps decisions has its pairs grouped by what became of them (#39281).
+    let kept = dialogs_clash::kept(app);
+    if kept {
+        dialogs_clash::compared_with(app, host, r);
+    }
+    if hits.is_empty() && unchecked.is_empty() && !pairs.iter().any(|p| p.changed()) {
         host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
     }
-    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && intended.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty())
-    {
+    if unchecked.is_empty() && pairs.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty()) {
         return;
     }
-    let mut groups = Vec::new();
+    let mut groups = if kept { dialogs_clash::groups(app, pairs) } else { Vec::new() };
     for (key, heading, metric, field, power, severity) in [
         ("near", "Too close", "Distance", "distance_mm", 1, ResultSeverity::Warning),
         ("nearest", "Nearest", "Distance", "distance_mm", 1, ResultSeverity::Normal),
         ("overlaps", "Interferes", "Volume", "volume_mm3", 3, ResultSeverity::Error),
         ("unchecked", "dialog.could_not_be_checked", "", "", 0, ResultSeverity::Warning),
     ] {
-        let pairs: Vec<_> = if key == "nearest" {
+        if kept && key != "nearest" {
+            continue;
+        }
+        // Where the list's first pair is in `pairs`; the others only say something.
+        let first = match key {
+            "overlaps" => Some(0),
+            "near" => Some(hits.len()),
+            _ => None,
+        };
+        let listed: Vec<_> = if key == "nearest" {
             r[key]
                 .as_object()
                 .into_iter()
@@ -3193,7 +3116,7 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         } else {
             list(key).iter().map(|h| (format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")), h)).collect()
         };
-        if pairs.is_empty() {
+        if listed.is_empty() {
             continue;
         }
         let heading = if metric.is_empty() {
@@ -3201,44 +3124,51 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         } else {
             format!("{} · {}", solidcraft_ui_text::tr_label(heading), solidcraft_ui_text::tr_label(metric))
         };
-        let rows = pairs
+        let rows = listed
             .into_iter()
-            .map(|(label, hit)| {
+            .enumerate()
+            .map(|(i, (label, hit))| {
                 let value = if power == 0 {
                     tr!("dialog.could_not_be_checked").to_owned()
                 } else {
                     crate::prefs::show_mm(app, hit[field].as_f64().unwrap_or(0.0), power)
                 };
                 let help = hit["reason"].as_str().unwrap_or(&value).to_owned();
-                ResultRow { label, value, help }
+                ResultRow { label, value, help, pick: first.map(|first| first + i), ..Default::default() }
             })
             .collect();
-        groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows });
+        groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows, ..Default::default() });
     }
-    // Declared intended: listed with why, apart from the clashes (#32248).
-    if !intended.is_empty() {
+    // Declared intended, for the session: listed with why, apart from the clashes (#32248).
+    if !kept && !intended.is_empty() {
         let rows = intended
             .iter()
-            .map(|h| {
+            .enumerate()
+            .map(|(i, h)| {
                 let reason = h["reason"].as_str().unwrap_or_default().to_owned();
                 ResultRow {
                     label: format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")),
                     value: reason.clone(),
                     help: reason,
+                    pick: Some(hits.len() + near.len() + i),
+                    ..Default::default()
                 }
             })
             .collect();
-        groups.push(ResultGroup {
-            key: "intended".to_owned(),
-            label: tr!("dialog.intended_heading").to_owned(),
-            severity: ResultSeverity::Normal,
-            rows,
-        });
+        groups.push(ResultGroup { key: "intended".to_owned(), label: tr!("dialog.intended_heading").to_owned(), rows, ..Default::default() });
     }
+    let mut picked = decide.picked(pairs);
+    let before = picked;
+    let columns = [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")];
     host.show([Field::control(
         "interference_results",
-        Control::Results { id: "interference_results", columns: [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")], groups },
+        Control::Results { id: "interference_results", columns, groups, picked: Some(&mut picked), reveal: Some(&mut decide.reveal) },
     )]);
+    if picked != before
+        && let Some(pair) = picked.and_then(|i| pairs.get(i))
+    {
+        decide.pick(pair);
+    }
 }
 
 // ---- commands ----

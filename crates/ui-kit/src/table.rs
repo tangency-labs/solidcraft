@@ -200,6 +200,8 @@ pub struct Table<'a> {
     view_width: f32,
     selection: Option<SelectionPaint>,
     previous_row: Option<(egui::Rect, bool)>,
+    /// The next row belongs to the one above it.
+    noted: bool,
     has_groups: bool,
     group_has_rows: bool,
     cell_selection: Option<CellSelectionState<'a>>,
@@ -271,6 +273,7 @@ fn table_sized<'a, R>(
                         view_width: viewport.width(),
                         selection: None,
                         previous_row: None,
+                        noted: false,
                         has_groups: false,
                         group_has_rows: false,
                         cell_selection: None,
@@ -828,6 +831,16 @@ impl<'a> Table<'a> {
         self.row_visible(ui, key, selected, true, add)
     }
 
+    /// A line that belongs to the row above it, such as a remark across its columns
+    /// ([`TableRow::span`]): no rule is drawn between the two, and selected together they are one
+    /// block. Give it the row's `selected`, and act on a click on either.
+    pub fn note(&mut self, ui: &mut Ui, key: &str, selected: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
+        self.noted = true;
+        let response = self.row_visible(ui, key, selected, false, add);
+        self.noted = false;
+        response
+    }
+
     /// Keep off-screen rows' space without building their cells. Force active drafts to stay live.
     pub fn row_visible(&mut self, ui: &mut Ui, key: &str, selected: bool, force: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
         let response = self.row_content(ui, key, selected, force, add);
@@ -894,6 +907,7 @@ impl<'a> Table<'a> {
         if let Some((_, was_selected)) = self.previous_row
             && adjacent
             && !(selected && was_selected)
+            && !self.noted
         {
             self.rule(ui, rect);
         }
@@ -1021,14 +1035,32 @@ impl TableRow<'_> {
         self.cell_with_info(egui::UiStackInfo::default(), add)
     }
 
+    /// Place one cell across this column and every one after it, such as a note under a row.
+    pub fn span<R>(&mut self, add: impl FnOnce(&mut Ui) -> R) -> R {
+        self.cells_with_info(usize::MAX, egui::UiStackInfo::default(), add)
+    }
+
     pub(super) fn cell_with_info<R>(&mut self, info: egui::UiStackInfo, add: impl FnOnce(&mut Ui) -> R) -> R {
-        let width = self.widths.get(self.column).copied().unwrap_or(0.0);
+        self.cells_with_info(1, info, add)
+    }
+
+    /// One cell across the next `count` columns, or those there are.
+    fn cells_with_info<R>(&mut self, count: usize, info: egui::UiStackInfo, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let gap = Tokens::get().space_8;
+        let spanned = self.widths.len().saturating_sub(self.column).min(count);
+        let width = self.widths.iter().skip(self.column).take(spanned).sum::<f32>() + gap * spanned.saturating_sub(1) as f32;
         let label = self.columns.get(self.column).map_or("", |c| c.label);
         let at = egui::Rect::from_min_size(egui::pos2(self.left, self.rect.top()), vec2(width, self.rect.height()));
-        let placed = self.placed.get(self.column).copied().unwrap_or(PlacedCell { rect: at, clip_left: None, clip_right: None });
+        let mut placed = self.placed.get(self.column).copied().unwrap_or(PlacedCell { rect: at, clip_left: None, clip_right: None });
+        if spanned > 1
+            && let Some(last) = self.placed.get(self.column + spanned - 1)
+        {
+            placed.rect.max.x = placed.rect.max.x.max(last.rect.max.x);
+            placed.clip_right = last.clip_right;
+        }
         solidcraft_ui_registry::publish_rect(&format!("{}:cell:{label}", self.id), placed.rect);
-        self.column += 1;
-        self.left += width + Tokens::get().space_8;
+        self.column += spanned.max(1);
+        self.left += width + gap;
         let mut stack = info.with_tag_value(super::layout::LABEL, label.to_owned());
         if self.selectable {
             stack = stack.with_tag(CELL_SELECTION);

@@ -302,10 +302,58 @@ impl Rigid3 {
         }
     }
 
+    /// How far a point moved as seen from something that may have moved itself: the point went
+    /// from `was` to `is` while what it is seen from went from this frame to `now`. Zero when both
+    /// made the same move.
+    #[must_use]
+    pub fn seen_apart(&self, was: Vec3, now: &Rigid3, is: Vec3) -> f64 {
+        self.inverse().point(was).distance(now.inverse().point(is))
+    }
+
     /// The angle of the turn from this motion's to `other`'s, in radians.
     #[must_use]
     pub fn angle_to(&self, other: &Rigid3) -> f64 {
         let trace = self.x.dot(other.x) + self.y.dot(other.y) + self.z.dot(other.z);
         det::acos(((trace - 1.0) / 2.0).clamp(-1.0, 1.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(origin: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Rigid3 {
+        Rigid3::frame(origin.into(), x.into(), y.into()).unwrap()
+    }
+
+    /// A point is seen where it stands from what it is seen from: a move of that alone, or of the
+    /// point alone, shows in full, and a move both make does not show.
+    #[test]
+    fn a_point_moves_only_against_what_it_is_seen_from() {
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let plate = frame([30.0, 20.0, 5.0], x, y);
+        let (was, is) = (Vec3::new(55.0, 35.0, 7.5), Vec3::new(50.0, 35.0, 7.5));
+        // The point alone, 5 along x; then the frame alone, 3-4-0 the other way.
+        assert_eq!(plate.seen_apart(was, &plate, is), 5.0);
+        assert_eq!(
+            plate.seen_apart(was, &frame([33.0, 24.0, 5.0], x, y), was),
+            5.0
+        );
+        // Both by the same shift, and both by the same quarter turn about z: nothing to see.
+        let together = Vec3::new(65.0, 35.0, 7.5);
+        assert_eq!(
+            plate.seen_apart(was, &frame([40.0, 20.0, 5.0], x, y), together),
+            0.0
+        );
+        let turned = frame([-20.0, 30.0, 5.0], y, [-1.0, 0.0, 0.0]);
+        assert_eq!(
+            plate.seen_apart(was, &turned, Vec3::new(-35.0, 55.0, 7.5)),
+            0.0
+        );
+        // The frame turned on the spot by a quarter: the point 25 along x and 15 along y of it is
+        // now 15 along x and -25 along y, √(10² + 40²) from where it was.
+        let spun = frame([30.0, 20.0, 5.0], y, [-1.0, 0.0, 0.0]);
+        let apart = plate.seen_apart(was, &spun, was);
+        assert!((apart - 1700.0_f64.sqrt()).abs() < 1e-12, "{apart}");
     }
 }

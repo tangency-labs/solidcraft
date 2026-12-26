@@ -1397,7 +1397,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                         .map(|h| {
                             let label = format!("{} · {}", name_of(&h["a"]), name_of(&h["b"]));
                             let value = crate::prefs::show_mm(app, h["depth_mm"].as_f64().unwrap_or(0.0), 1);
-                            ResultRow { label, help: value.clone(), value }
+                            ResultRow { label, help: value.clone(), value, ..Default::default() }
                         })
                         .collect();
                     Field::control(
@@ -1410,7 +1410,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                                 label: solidcraft_ui_text::tr_label("Collisions").to_owned(),
                                 severity: ResultSeverity::Error,
                                 rows,
+                                ..Default::default()
                             }],
+                            picked: None,
+                            reveal: None,
                         },
                     )
                 };

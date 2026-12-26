@@ -45,6 +45,9 @@ assemble.finish                   Assemble mode: no geometry, tested in crates/e
 assembly.bom                      a bill of materials report
 assembly.bom.item.set             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
+assembly.clash_review.list        saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.save_check  saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.set         saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
 assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs

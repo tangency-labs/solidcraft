@@ -718,19 +718,30 @@ pub struct SymbolOption {
 }
 
 /// A grouped two-column result table with explanations for individual values.
+#[derive(Default)]
 pub struct ResultGroup {
     pub key: String,
     pub label: String,
     pub severity: ResultSeverity,
     pub rows: Vec<ResultRow>,
+    /// Closed until it is opened: rows that need no attention.
+    pub folded: bool,
 }
+#[derive(Default)]
 pub struct ResultRow {
     pub label: String,
     pub value: String,
     pub help: String,
+    /// What the two cells do not say, on a line of its own under them.
+    pub note: Option<String>,
+    /// The severity of this row, where it is not its group's.
+    pub severity: Option<ResultSeverity>,
+    /// What a click on the row picks ([`Control::Results`]); `None`: the row can't be picked.
+    pub pick: Option<usize>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResultSeverity {
+    #[default]
     Normal,
     Warning,
     Error,
@@ -796,6 +807,10 @@ pub enum Control<'a> {
         id: &'a str,
         columns: [&'a str; 2],
         groups: Vec<ResultGroup>,
+        /// The row picked, by its [`ResultRow::pick`]; `None`: a list to read only.
+        picked: Option<&'a mut Option<usize>>,
+        /// Whether to scroll to the picked row, as one picked for the user; off once it is seen.
+        reveal: Option<&'a mut bool>,
     },
     FocusedExpression {
         id: &'a str,
