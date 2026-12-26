@@ -2124,6 +2124,12 @@ fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
     }
 }
 
+/// Whether `s` is a ball or a cylinder, a surface with an outside.
+fn is_ball_or_cylinder(s: &Surface) -> bool {
+    matches!(AnalyticSupport::of(s), Some(AnalyticSupport::Sphere { .. }))
+        || cylinder_axis(s).is_some()
+}
+
 /// Whether a cylinder's normal at `uv` points away from its axis (the placement's z
 /// axis through its origin). On a cylinder this is the same at every point: the
 /// normal is radial, so its product with the radial offset is about the radius.
@@ -2249,7 +2255,12 @@ fn local_operation_on(
                 ),
                 _ => (None, None),
             };
-            let opposed = if how.rigid && !how.turned_over {
+            let opposed = if how.rigid && !how.turned_over && is_ball_or_cylinder(old) {
+                // (not upstream, solidcraft#39008) moved as a whole, a ball's or a cylinder's
+                // outside stays its outside. Turned by a right angle, its normals at the same
+                // parameters are square to each other, and rounding would choose
+                false
+            } else if how.rigid && !how.turned_over {
                 // (not upstream, solidcraft#39008) the face's own surface moved as a whole and
                 // tilted by less than a right angle faces the way it did, as its normals at the
                 // same parameters tell. Nearest the old middle does not: a ball or a ring moved
@@ -4985,7 +4996,7 @@ pub struct MovedSupport {
     /// two tells nothing (`OffsetExecutive::set_turned_over`, solidcraft#39008).
     pub turned_over: bool,
     /// The support of a ball or a cylinder moved by the whole motion, where `surface` leaves out
-    /// a turn onto itself of less than a right angle: the same points with the poles and the seam
+    /// a turn onto itself of no more than a right angle: the same points with the poles and the seam
     /// elsewhere. [`local_operation_moved`] takes it where `surface` is refused.
     pub as_asked: Option<Surface>,
 }
@@ -5165,15 +5176,12 @@ pub fn transformed_face_surface(
     }
     // (solidcraft#39008) a tilt of a shallow ball top about its apex shifts the ball's centre far
     // sideways, and shifted only, its pole leaves the top, where the turn as asked holds it: the
-    // extended offset keeps a pole and a seam where the face has them. So a cylinder's seam. From a
-    // right angle on, a direction on the face and the same one turned tell nothing of each other,
-    // and the wrong side of the ball was taken without a message
-    let ball = matches!(
-        AnalyticSupport::of(own),
-        Some(AnalyticSupport::Sphere { .. })
-    );
+    // extended offset keeps a pole and a seam where the face has them. So a cylinder's seam. Past
+    // a right angle (90 degrees in radians is a hair less than one) a direction on the face and the
+    // same one turned tell nothing of each other, and the wrong side of the ball was taken without
+    // a message
     let turned_onto_itself = left.is_some() && det::cos(angle) > 0.0;
-    let as_asked = if turned_onto_itself && (ball || cylinder_axis(own).is_some()) {
+    let as_asked = if turned_onto_itself && is_ball_or_cylinder(own) {
         let mut asked = own.copy(k)?;
         asked.transform(k, &motion.placement, None)?;
         Some(asked)
