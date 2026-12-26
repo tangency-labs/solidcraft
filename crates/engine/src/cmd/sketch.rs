@@ -423,7 +423,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -7039,7 +7039,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         && ids.iter().all(|wire| sk.wire_index(wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.ink_diameter.is_some()))
     {
         super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
-        return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), released_patterns: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     // The last piece cut from a projected edge takes the edge's hidden source with it (#8979),
     // and the link stays for its other edges, as when Trim takes a whole projected edge.
@@ -7075,7 +7078,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let mut patterns = Vec::new();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let mut curves = Vec::new();
         let mut points = Vec::new();
         let mut cons = Vec::new();
@@ -7217,7 +7222,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, param_warnings: Vec::new() })
+    let released_patterns =
+        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 
 fn reflect_across_line(p: Vec2, a: Vec2, b: Vec2) -> Option<Vec2> {
