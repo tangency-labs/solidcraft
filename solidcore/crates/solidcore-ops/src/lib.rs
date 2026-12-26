@@ -238,6 +238,7 @@ pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
 pub use blend::with_bores_unread;
 pub use blend::with_estimated_sizes;
+pub use blend::with_features_kept;
 pub use blend::with_searched_sizes;
 pub use blend::with_voids_kept;
 pub use blend::BandFeatureKind;
