@@ -1,1 +1,0 @@
-boolean: a torus whose seam is the equator a cylinder touches from inside joins, cuts and intersects it instead of failing (#30928)
