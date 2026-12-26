@@ -299,6 +299,17 @@ pub fn turns_about(
     })
 }
 
+/// Whether the curve through `points` (in order, on the record surface `surface`) runs down it as
+/// the line that closes a turned or an extruded face does: straight, or in one half plane from the
+/// line the surface is turned about, within `tol` (the kernel's
+/// [`solidcore::eval::surface::runs_down`]). `false` for a surface the kernel does not take.
+#[must_use]
+pub fn runs_down(surface: &Surface, points: &[[f64; 3]], tol: f64) -> bool {
+    let points: Vec<Vec3> = points.iter().map(|p| vec(*p)).collect();
+    solidcore_convert::surface(surface)
+        .is_ok_and(|surface| solidcore::eval::surface::runs_down(&surface, &points, tol))
+}
+
 /// The section of a face on `surface` by the plane through `plane_point` square to
 /// `plane_normal`, when the plane holds the surface's axis within `tol` (the model's
 /// tolerance) wherever it passes `extent` (a box around the face, [`holds_axis`]); `cuts` are where the face's boundary crosses the

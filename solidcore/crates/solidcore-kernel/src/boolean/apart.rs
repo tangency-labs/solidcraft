@@ -35,6 +35,7 @@
 //!
 //! Deviations: not upstream.
 
+use crate::boolean::api_brep::{glue_self_touching_edges, Cracks};
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
@@ -76,8 +77,8 @@ pub enum Apart {
 /// gives [`Apart::NotProved`].
 pub fn union_if_apart(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Apart> {
     k.check_cancelled(OP)?;
-    crate::boolean::api_brep::glue_self_touching_edges(k, &mut a)?;
-    crate::boolean::api_brep::glue_self_touching_edges(k, &mut b)?;
+    glue_self_touching_edges(k, &mut a, Cracks::Left)?;
+    glue_self_touching_edges(k, &mut b, Cracks::Left)?;
     if !proved_apart(k, &a, &b)? {
         return Ok(Apart::NotProved(Box::new(a), Box::new(b)));
     }
@@ -253,6 +254,133 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
     Ok(Some(boxes))
 }
 
+/// A box round each of `groups` (faces of `b`), for finding the groups that may touch, and
+/// whether two groups touch at a face of each. Two groups whose boxes are disjoint lie farther
+/// apart than `b`'s intersection tolerance. `None` for a group with a face that has no such box
+/// ([`proved_face_box`]): it may touch any other. To find faces that touch, such a face counts with
+/// the box of its vertices.
+///
+/// Two faces touch where they are on one plane, facing each other, or on one cone, sphere or
+/// torus, and their boxes have more than a line in common. Faces on other surfaces are not
+/// compared.
+///
+/// # Errors
+/// A cancellation; those of comparing two faces.
+pub fn group_boxes(
+    k: &Kernel,
+    b: &Brep,
+    groups: &[Vec<FaceId>],
+) -> Result<(Vec<Option<Extent3d>>, bool)> {
+    let margin = brep_xsect_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut scratch = None;
+    let mut boxes = Vec::new();
+    // the faces with a box each, by group
+    let mut boxed: Vec<Vec<(FaceId, Extent3d)>> = Vec::new();
+    for faces in groups {
+        let mut held = Extent3d::new();
+        let mut own = Vec::new();
+        let mut proved = true;
+        for &f in faces {
+            k.check_cancelled(OP)?;
+            if let Some(x) = proved_face_box(k, b, f, &mut scratch)? {
+                held = held.union(&x);
+                own.push((f, x));
+                continue;
+            }
+            proved = false;
+            for x in vertex_boxes(b, &[vec![f]])?.unwrap_or_default() {
+                own.push((f, x));
+            }
+        }
+        held.expand_absolute(margin);
+        boxes.push((proved && !own.is_empty() && !held.has_negative_volume()).then_some(held));
+        boxed.push(own);
+    }
+    let near = |i: usize, j: usize| {
+        boxes_meet(
+            boxes.get(i).and_then(Option::as_ref),
+            boxes.get(j).and_then(Option::as_ref),
+        )
+    };
+    for (i, ours) in boxed.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        for (j, theirs) in boxed.iter().enumerate().skip(i + 1) {
+            if !near(i, j) {
+                continue;
+            }
+            for (f, at) in ours {
+                for (g, beside) in theirs {
+                    if more_than_a_line(at, beside, margin) && faces_touch(k, b, *f, *g)? {
+                        return Ok((boxes, true));
+                    }
+                }
+            }
+        }
+    }
+    Ok((boxes, false))
+}
+
+/// Whether two groups may touch by their boxes of [`group_boxes`]: one without a box may.
+#[must_use]
+pub fn boxes_meet(a: Option<&Extent3d>, b: Option<&Extent3d>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => !a.are_disjoint(b, 0.0),
+        _ => true,
+    }
+}
+
+/// How far two volumes of one body, measured in two ways, may differ, relative to the larger.
+const SAME_VOLUME: f64 = 1e-5;
+
+/// Whether two volumes of one body, measured in two ways, are the same.
+#[must_use]
+pub fn same_volume(a: f64, b: f64) -> bool {
+    (a - b).abs() <= SAME_VOLUME * a.abs().max(b.abs())
+}
+
+/// The volume two solids of volumes `a` and `b` have in common where their union holds `union`,
+/// and whether that is all of the smaller. A union that dropped the smaller whole looks the same.
+#[must_use]
+pub fn in_common(a: f64, b: f64, union: f64) -> (f64, bool) {
+    let common = a + b - union;
+    (common, common >= a.min(b) * (1.0 - SAME_VOLUME))
+}
+
+/// Whether two boxes come within `margin` of each other and have more in common than that along
+/// two axes.
+fn more_than_a_line(a: &Extent3d, b: &Extent3d, margin: f64) -> bool {
+    let (p, q) = (a.min(), a.max());
+    let (r, s) = (b.min(), b.max());
+    let common = [
+        q.x.min(s.x) - p.x.max(r.x),
+        q.y.min(s.y) - p.y.max(r.y),
+        q.z.min(s.z) - p.z.max(r.z),
+    ];
+    // the boxes are grown by the faces' tolerances
+    common.iter().all(|&c| c > -margin) && common.iter().filter(|&&c| c > 10.0 * margin).count() > 1
+}
+
+/// Whether `f` and `g` lie on one plane and face each other, or lie on one curved analytic
+/// surface.
+fn faces_touch(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
+    use crate::boolean::merge::coincident_edges::{
+        faces_back_to_back_coincident, same_analytic_faces_coincide,
+    };
+    use crate::surface::surface::SurfaceKind;
+    let flat = matches!(
+        b.face(f)?
+            .surface
+            .as_ref()
+            .map(crate::surface::surface::Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    );
+    if flat {
+        faces_back_to_back_coincident(k, b, f, g)
+    } else {
+        same_analytic_faces_coincide(k, b, f, b, g)
+    }
+}
+
 /// Certified union bounding box of closed manifold solid `b` (all solid shells' certified
 /// [`proved_face_box`]es united and expanded by `b`'s intersection tolerance), after gluing
 /// self-touching edge copies as a boolean union does. Returns `None` when `b` is not a closed
@@ -263,7 +391,7 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
 /// other, satisfying [`proved_apart`]'s geometric separation proof.
 pub(crate) fn certified_union_box(k: &mut Kernel, b: &mut Brep) -> Result<Option<Extent3d>> {
     k.check_cancelled(OP)?;
-    crate::boolean::api_brep::glue_self_touching_edges(k, b)?;
+    glue_self_touching_edges(k, b, Cracks::Left)?;
     if probe(crate::topology::brep::p2::is_manifold_solid(b))? != Some(true) {
         return Ok(None);
     }
