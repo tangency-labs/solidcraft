@@ -21,6 +21,7 @@ appearance.assign
 appearance.chain
 appearance.copy
 appearance.favorite
+appearance.identification_color
 appearance.library
 appearance.list
 appearance.paint
@@ -429,6 +430,7 @@ form.prototype.insert_edge
 form.prototype.insert_loop
 form.prototype.insert_points
 form.prototype.inspect
+form.prototype.interpolate
 form.prototype.isolate
 form.prototype.make_circular
 form.prototype.make_symmetric
@@ -976,6 +978,8 @@ sketch.slot.center_point
 sketch.slot.center_to_center
 sketch.slot.overall
 sketch.snap
+sketch.snap.next
+sketch.snap.previous
 sketch.solve
 sketch.spline.control_knots
 sketch.spline.control_point

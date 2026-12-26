@@ -215,7 +215,7 @@ fn check_owners(root: &Path, entries: &BTreeSet<&str>) -> Result<(), String> {
 }
 
 const LEGACY_COMMANDS: &str = "xtask/viewport-legacy.txt";
-const LEGACY_SEED: &str = "297cde72f322ef623077c4b9adbb18516063896df3a1f859f19585e2901d057c";
+const LEGACY_SEED: &str = "e204b3c814ad7b9075078be393b88e651d18bdcd3d61ccfbd2621f4713f20848";
 
 /// Tools that were already in review when definitions became required. They may land without one,
 /// so work that was finished first doesn't wait for this check. A tool proposed later needs its

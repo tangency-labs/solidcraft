@@ -50,11 +50,12 @@ use solidcore::topology::brep::p5::{
 };
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
+use solidcore::topology::edgeuse::p3::has_very_long_edges;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
+use crate::body::{finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof};
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
@@ -78,7 +79,7 @@ type Out<T> = std::result::Result<T, Error>;
 // The body is consumed: its B-rep is taken out under the kernel's lock.
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, true, false)
+    stitch_with(body, tolerance, Sewing::default())
 }
 
 /// Sew a body with the requested tolerance as a hard pairing distance.
@@ -86,7 +87,11 @@ pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
 /// # Errors
 /// Those of [`stitch`].
 pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, true, true)
+    let how = Sewing {
+        requested: true,
+        ..Sewing::default()
+    };
+    stitch_with(body, tolerance, how)
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
@@ -97,13 +102,54 @@ pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body
 /// Those of [`stitch`].
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch_uncovered(body: Body, tolerance: f64) -> Result<(Body, bool)> {
-    stitch_with(body, tolerance, false, false)
+    let how = Sewing {
+        cover: false,
+        ..Sewing::default()
+    };
+    stitch_with(body, tolerance, how)
 }
 
-/// [`stitch`], raising the body's tolerance over its widest item when `cover`.
-/// Explicit Sew (`requested`) uses the gap limit rather than entity uncertainty in both passes.
+/// [`stitch`] of the faces a file's import read. In a part that [`has_very_long_edges`], the trims
+/// of the long ones are held to their edges by a sampled distance, not a proved one
+/// ([`Kernel::with_long_trims_sampled`]), and the sewn body gets the trims it lacks in the same
+/// way, which its record would otherwise prove one by one. Any other body is sewn as [`stitch`]
+/// sews it.
+///
+/// # Errors
+/// Those of [`stitch`].
 #[allow(clippy::needless_pass_by_value)]
-fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Result<(Body, bool)> {
+pub fn stitch_imported(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    let how = Sewing {
+        imported: true,
+        ..Sewing::default()
+    };
+    stitch_with(body, tolerance, how)
+}
+
+/// How [`stitch_with`] sews.
+#[derive(Clone, Copy)]
+struct Sewing {
+    /// The body's tolerance is raised over its widest item.
+    cover: bool,
+    /// Explicit Sew: the gap limit rather than entity uncertainty in both passes.
+    requested: bool,
+    /// The faces are a file's ([`stitch_imported`]), with very long edges among theirs.
+    imported: bool,
+}
+
+impl Default for Sewing {
+    fn default() -> Self {
+        Self {
+            cover: true,
+            requested: false,
+            imported: false,
+        }
+    }
+}
+
+/// [`stitch`] as `how` says.
+#[allow(clippy::needless_pass_by_value)]
+fn stitch_with(body: Body, tolerance: f64, how: Sewing) -> Result<(Body, bool)> {
     if !positive(tolerance) {
         return Err(Error::Argument);
     }
@@ -113,40 +159,67 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Resu
         ));
     }
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
-        let mut b = std::mem::replace(&mut *body.lock(), Brep::new());
-        let outcome = if requested {
-            stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
+        if how.imported && has_very_long_edges(&body.lock())? {
+            k.with_long_trims_sampled(|k| sewn(k, &body, tolerance, how))
         } else {
-            stitch_faces(k, &mut b, tolerance, None, false)
-        };
-        let mut lamina = match outcome {
-            Ok(o) => o.lamina_edges,
-            Err(e) => return Ok(Err(status(e))),
-        };
-        if lamina != 0 {
-            b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
-                Ok(b) => b,
-                Err(e) => return Ok(Err(e)),
+            let how = Sewing {
+                imported: false,
+                ..how
             };
-        } else if let Err(e) = fill_closed_shell(k, &mut b) {
-            return Ok(Err(status(e)));
+            sewn(k, &body, tolerance, how)
         }
-        let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
-            let mut marks = Marks::default();
-            orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
-        });
-        if let Err(e) = oriented {
-            return Ok(Err(status(e)));
-        }
-        if cover {
-            if let Err(e) = cover_widest_tolerance(k, &mut b) {
-                return Ok(Err(status(e)));
-            }
-        }
-        b.refresh_cached_topology();
-        let closed = lamina == 0 && is_manifold_solid(&b)?;
-        Ok(Ok((Body::new(b), closed)))
     })?
+}
+
+/// [`stitch_with`]'s work on `body`'s B-rep, which it takes; the outer error is the kernel's, the
+/// inner one the stitch's refusal.
+fn sewn(
+    k: &mut Kernel,
+    body: &Body,
+    tolerance: f64,
+    how: Sewing,
+) -> solidcore::Result<Out<(Body, bool)>> {
+    let mut b = std::mem::replace(&mut *body.lock(), Brep::new());
+    let Sewing {
+        cover,
+        requested,
+        imported,
+    } = how;
+    let outcome = if requested {
+        stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
+    } else {
+        stitch_faces(k, &mut b, tolerance, None, false)
+    };
+    let mut lamina = match outcome {
+        Ok(o) => o.lamina_edges,
+        Err(e) => return Ok(Err(status(e))),
+    };
+    if lamina != 0 {
+        b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+    } else if let Err(e) = fill_closed_shell(k, &mut b) {
+        return Ok(Err(status(e)));
+    }
+    let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
+        let mut marks = Marks::default();
+        orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
+    });
+    if let Err(e) = oriented {
+        return Ok(Err(status(e)));
+    }
+    if imported {
+        give_missing_trims(k, &mut b)?;
+    }
+    if cover {
+        if let Err(e) = cover_widest_tolerance(k, &mut b) {
+            return Ok(Err(status(e)));
+        }
+    }
+    b.refresh_cached_topology();
+    let closed = lamina == 0 && is_manifold_solid(&b)?;
+    Ok(Ok((Body::new(b), closed)))
 }
 
 /// Copies of `bodies` put in one body, unsewn: the first copied, the others merged into it
