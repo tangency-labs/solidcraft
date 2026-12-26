@@ -5113,7 +5113,9 @@ pub fn transformed_face_surface(
     }
     let uv = b.face(face)?.uv_domain.evaluate(0.5, 0.5);
     let (left, turned_over) = motion_of_support(k, own, uv, motion)?;
-    // (a turn of the support onto itself, to the transform's resolution)
+    // (a turn of the support onto itself, to the transform's resolution. A push below that
+    // resolution beside such a turn is left out with it: the face stays within `EFF_ZERO` of where it
+    // was sent, and what is left holds the turn's rounding too, so the push can't be told from it)
     if left.is_some_and(|left| left.is_identity(EFF_ZERO)) {
         return Ok(None);
     }

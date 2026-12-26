@@ -248,6 +248,8 @@ fn line_roots(q: &Implicit, base: Vec3, value: &dyn Fn(f64) -> Option<f64>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::Kernel;
+    use crate::offset::offset_executive::reach::quadric::{meet, Section};
 
     /// The wall of solidcraft#39008: its side `x = 8`, whose line crosses the cylinder of radius
     /// 9 about z that has moved up `up`, from the old corner at height `c = sqrt(17)`. Up `up`
@@ -284,6 +286,30 @@ mod tests {
             let [_, y, _] = near(!sense);
             assert!((y - (up - 2.0 * c)).abs() < 1e-9, "{up}: {y}");
         }
+    }
+
+    /// Two planes meet a third in one point. Asked for the sense in which they do not cross there,
+    /// the meeting is none: the point was given as the bound, though it is not the one looked for.
+    #[test]
+    fn a_crossing_of_the_other_sense_only_is_no_meeting() {
+        let k = Kernel::default();
+        let plane = |normal: Vec3, at: f64| Implicit::Plane {
+            origin: normal * at,
+            normal,
+        };
+        let (a, b) = (plane(Vec3::X, 8.0), plane(Vec3::Y, 5.0));
+        let found = |turn: Option<bool>| {
+            let stays = [true, false];
+            let sense = turn.map(|turn| Sense { turn, stays });
+            let corner = Vec3::new(8.0, 0.0, 0.0);
+            let section = Section::corner(corner, Vec3::ZERO, Vec3::Z).turning(sense);
+            meet(&k, &a, &b, section, section, Ivl::from(0.0)).unwrap()
+        };
+        for turn in [None, Some(true)] {
+            let distance = found(turn).unwrap().distance;
+            assert!((distance.lo - 5.0).abs() < 1e-9 && (distance.hi - 5.0).abs() < 1e-9);
+        }
+        assert!(found(Some(false)).is_none());
     }
 
     fn plane_z() -> Implicit {

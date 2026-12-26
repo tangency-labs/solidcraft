@@ -1068,6 +1068,8 @@ pub(super) fn meet(
         if !crosses(nearest)? {
             let of = |v: Dv| Vec3::new(v.x.v.mid(), v.y.v.mid(), v.z.v.mid());
             let plane = (of(mid.normal), mid.height.v.mid());
+            // (where it is not found either, no meeting is proved: the other one is no bound)
+            nearest = None;
             if let Some(start) = crossing_near(of(mid.point), plane, [a, b], turn) {
                 let found = newton(start, &at, &inverse_of_columns3)?;
                 if crosses(found)? {
