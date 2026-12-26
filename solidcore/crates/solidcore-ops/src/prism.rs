@@ -17,6 +17,9 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use cad_geom::aabb2::Aabb2;
+use cad_geom::half_spaces::{kept_in_plane, Kept};
+use cad_geom::profile::Region2Geom as _;
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
 use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
@@ -573,6 +576,7 @@ fn sheet_of_working(
     tol: f64,
     origins: Option<&[sheet::RegionWithData<usize>]>,
     history: &mut BoundaryHistory,
+    span: &mut sheet::AreaSpan,
 ) -> solidcore::Result<std::result::Result<WorkingSheet, Error>> {
     let tracked = origins.is_some();
     let mut all_loops = Vec::with_capacity(regions.len());
@@ -594,7 +598,12 @@ fn sheet_of_working(
                 .map(|h| h.segs.iter().map(|_| None).collect())
                 .collect(),
         };
-        all_loops.push(sheet::region_loops_with_data(region, &outer, &holes, tol)?);
+        let mut loops = sheet::region_loops_with_data(region, &outer, &holes, tol)?;
+        for lp in loops.material.iter_mut().chain(&mut loops.holes) {
+            sheet::close_short_steps(lp, Tolerances::default().zone_tol_3d);
+        }
+        span.add(&loops)?;
+        all_loops.push(loops);
     }
     let mut sheets = Vec::new();
     let rest: Vec<usize> = match apart_regions_working(k, &all_loops, tracked, history) {
@@ -643,7 +652,9 @@ fn sheet_of(
     regions: &[kp::Region2],
     tol: f64,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
-    Ok(sheet_of_working(k, regions, tol, None, &mut BoundaryHistory::untracked())?.map(|s| s.body))
+    let mut history = BoundaryHistory::untracked();
+    let mut span = sheet::AreaSpan::default();
+    Ok(sheet_of_working(k, regions, tol, None, &mut history, &mut span)?.map(|s| s.body))
 }
 
 /// The profile check's refusal as the call's, at the zone tolerance of the session's kernel,
@@ -664,8 +675,8 @@ fn checked<'a>(
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance out of range; [`Error::Profile`] for a profile the kernel
-/// refuses; [`Error::Unsupported`] for a sheet the kernel cannot read back exactly; the kernel's
-/// error.
+/// refuses; [`Error::Unsupported`] for a sheet the kernel cannot read back exactly, or a result
+/// whose area no boolean of these regions can have; the kernel's error.
 pub fn planar_regions_boolean(
     a: &[Region2],
     b: &[Region2],
@@ -799,15 +810,20 @@ fn planar_regions_boolean_impl(
         BoundaryHistory::untracked()
     };
     let out = run("planar_regions_boolean", |k| {
-        let sa = match sheet_of_working(k, &ka, tolerance, oa.as_deref(), &mut history)? {
+        let (mut la, mut lb) = (sheet::AreaSpan::default(), sheet::AreaSpan::default());
+        let lost = Error::Unsupported("a planar boolean that lost a face or kept one whole");
+        let sa = match sheet_of_working(k, &ka, tolerance, oa.as_deref(), &mut history, &mut la)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
-        let sb = match sheet_of_working(k, &kb, tolerance, ob.as_deref(), &mut history)? {
+        let sb = match sheet_of_working(k, &kb, tolerance, ob.as_deref(), &mut history, &mut lb)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
         let Some(r) = combine_working(k, sa, sb, op, &mut history)? else {
+            if !sheet::AreaSpan::allows(&la, &lb, op2(op), 0.0) {
+                return Ok(Out(Err(lost)));
+            }
             return Ok(Out(Ok((Vec::new(), None))));
         };
         // Carry only actual edge IDs through loop splits and ordering. Expand
@@ -819,6 +835,14 @@ fn planar_regions_boolean_impl(
             tolerance,
             |edge, whole| (edge, whole),
         )?;
+        let area = read
+            .regions
+            .iter()
+            .map(|r| Ok(r.region.signed_area()?.value))
+            .sum::<solidcore::Result<f64>>()?;
+        if !sheet::AreaSpan::allows(&la, &lb, op2(op), area) {
+            return Ok(Out(Err(lost)));
+        }
         Ok(Out(Ok((read.regions, r.sources))))
     })?;
     let (regions, sources) = out.0?;
@@ -1819,6 +1843,37 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
             .map(convert::record_region2)
             .collect::<Vec<_>>())
     })
+}
+
+/// [`plane_section_regions`], kept to what every one of `half_spaces` keeps. Each is a point of its
+/// own plane and that plane's normal, which points away from what is kept. A strip no deeper than
+/// `tolerance` is neither cut off nor kept, so a half-space whose plane is `plane` keeps the whole
+/// section. The boundary of a region stays the section's own, cut where a half-space ends it.
+///
+/// # Errors
+/// Those of [`plane_section_regions`] and of [`planar_regions_boolean`]; [`Error::Argument`] also
+/// for a half-space whose point is not finite or whose normal has no direction.
+pub fn plane_section_regions_within(
+    body: &Body,
+    plane: &Plane,
+    half_spaces: &[(Vec3, Vec3)],
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let regions = plane_section_regions(body, plane, tolerance)?;
+    let reach = regions
+        .iter()
+        .fold(Aabb2::EMPTY, |all, r| all.union(&r.bounds()));
+    match kept_in_plane(plane, &reach, half_spaces, tolerance).ok_or(Error::Argument)? {
+        Kept::All => Ok(regions),
+        Kept::Nothing => Ok(Vec::new()),
+        Kept::Within(outer) => {
+            let kept = Region2 {
+                outer,
+                holes: Vec::new(),
+            };
+            planar_regions_boolean(&regions, &[kept], BooleanOp::Intersect, tolerance)
+        }
+    }
 }
 
 /// One region of a body's section, measured ([`section_measure`]): each value with the bound the
