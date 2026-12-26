@@ -496,6 +496,45 @@ fn a_loop_of_parts_of_curves_says_so() {
     assert!(framed.holes_whole.iter().all(|w| !w), "{:?}", framed.holes_whole);
 }
 
+/// Two circles of radius 10 whose centres are 8 apart, in one plane off the sketch's, bound a lens
+/// and two crescents by the same curves: all three are listed (#39730). The lens is
+/// 2·10²·acos(0.4) − 4·√(4·10² − 8²) mm², a crescent the disc without it. The lens, the one listed
+/// before, keeps its place ahead of the square in a later plane; the crescents come after both.
+#[test]
+fn two_circles_that_cross_in_a_plane_bound_three_regions() {
+    let at = |x: f64, y: f64, z: f64| Vec3 { x, y, z };
+    let (lens, crescent) = (158.534_685_026_188_24, 155.624_580_332_791_08);
+    let mut sk = Sketch::new();
+    sk.view.three_d = true;
+    for x in [0.0, 8.0] {
+        sk.add_drawn_arc_in(&[at(x + 10.0, 0.0, 20.0), at(x, 10.0, 20.0), at(x - 10.0, 0.0, 20.0)], WireSpace::Component).unwrap();
+        sk.add_drawn_arc_in(&[at(x - 10.0, 0.0, 20.0), at(x, -10.0, 20.0), at(x + 10.0, 0.0, 20.0)], WireSpace::Component).unwrap();
+    }
+    for [a, b] in square_sides(10.0) {
+        sk.add_drawn_wire_in(&[at(a[0], a[1], 30.0), at(b[0], b[1], 30.0)], WireSpace::Component).unwrap();
+    }
+    let ps = find_planar_3d_profiles(&sk, Plane::XY);
+    let found: Vec<(f64, Vec3)> = ps.iter().map(|p| (p.area, p.centroid)).collect();
+    assert_eq!(found.len(), 4, "{found:?}");
+    for ((area, _), want) in found.iter().zip([lens, 400.0, crescent, crescent]) {
+        assert!((area - want).abs() < 1e-6, "{found:?}");
+    }
+    // The figure is its own mirror image in x = 4: the lens there, a crescent on either side.
+    assert!((found[0].1.x - 4.0).abs() < 1e-6, "{found:?}");
+    assert!((found[2].1.x + found[3].1.x - 8.0).abs() < 1e-6 && (found[2].1.x - 4.0).abs() > 1.0, "{found:?}");
+    assert!([0, 2, 3].iter().all(|&k| (found[k].1.z - 20.0).abs() < 1e-6 && !ps[k].outer_whole), "{found:?}");
+}
+
+/// Both lobes of a figure eight of two splines are listed, one on each side of the crossing at
+/// x = 4 (#39730).
+#[test]
+fn both_lobes_of_two_splines_that_cross_are_listed() {
+    let ps = find_planar_3d_profiles(&drawn_flat(&EIGHT.each_ref().map(|s| &s[..])), Plane::XY);
+    let found: Vec<(f64, f64)> = ps.iter().map(|p| (p.centroid.x, p.area)).collect();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found.iter().filter(|(x, _)| *x < 4.0).count(), 1, "{found:?}");
+}
+
 /// #36574: a saved Patch keeps its loops by number, so exact arcs must not move their loop ahead
 /// of the loops drawn before it.
 #[test]

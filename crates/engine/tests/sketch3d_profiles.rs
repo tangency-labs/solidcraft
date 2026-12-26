@@ -297,14 +297,22 @@ fn refuses_parts_of_curves(curves: &[&[[f64; 2]]], pick: impl Fn(&mut Session, &
     assert_eq!(s.doc.to_json(), saved, "nothing changed");
 }
 
-/// Two splines that share both ends and cross between them: the sketch's one flat loop is a lobe
-/// of the figure eight, from x = −20 to the crossing at x = 4. The two whole curves close too, as
-/// the whole figure, which is no section: refused where the section names only the sketch.
+/// Two splines that share both ends and cross between them: the sketch's two flat loops are the
+/// lobes of the figure eight, on either side of the crossing at x = 4 (#39730). The two whole curves
+/// close too, as the whole figure, which is no section: each lobe is refused, and a section that
+/// names only the sketch asks which.
 #[test]
 fn a_solid_loft_refuses_a_lobe_of_two_curves_that_cross() {
     let up = [[-20.0, 0.0], [-8.0, 8.0], [4.0, 0.0], [8.0, -4.0], [12.0, 0.0]];
     let down = up.map(|[x, y]: [f64; 2]| [x, -y]);
-    refuses_parts_of_curves(&[&up, &down], |_, name| json!({ "sketch": name }), "flat 3D loop of Lo through w1, w2");
+    for lobe in [0, 1] {
+        refuses_parts_of_curves(&[&up, &down], |_, name| json!({ "sketch": name, "profiles_3d": [lobe] }), "flat 3D loop of Lo through w1, w2");
+    }
+    let mut s = crate::session();
+    flat_sketch(&mut s, "Lo", 0.0, &[&up, &down]);
+    flat_sketch(&mut s, "Hi", 30.0, &[&up, &down]);
+    let e = s.execute("solid.loft", &json!({ "sections": [{ "sketch": "Lo" }, { "sketch": "Hi" }], "operation": "new" })).unwrap_err().to_string();
+    assert!(e.contains("2 flat 3D loops: pick one"), "{e}");
 }
 
 /// One closed spline that crosses itself: its lobe is refused, not lofted as the whole curve.
@@ -598,6 +606,108 @@ fn a_patch_stays_on_its_3d_loop_when_another_is_deleted() {
     delete(&mut s, &wires[0]);
     let (area, _) = patched(&mut s);
     assert!((area - 400.0).abs() < 1e-9, "picked anew: {area}");
+}
+
+/// Each region that two crossing 3D circles bound takes a patch, and the patch keeps its region when
+/// a loop listed before it is deleted, when the circles move apart, and when a hole is drawn in a
+/// crescent and deleted again (#39730): the list is by size, so each of these moves the regions in it.
+#[test]
+fn patches_on_two_crossing_3d_circles_keep_their_regions() {
+    // Radius 10, centres 8 apart: 200·acos(0.4) − 4·√336, and the disc without it.
+    let (lens, crescent) = (158.534_685_026_188_24, 155.624_580_332_791_08);
+    let mut s = crate::session();
+    loops_sketch(&mut s, "A", &[&square_at(30.0, 0.0)], &[([0.0, 0.0, 20.0], 10.0), ([8.0, 0.0, 20.0], 10.0)]);
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let found: Vec<(f64, f64)> =
+        si["profiles_3d"].as_array().unwrap().iter().map(|p| (p["area_mm2"].as_f64().unwrap(), p["centroid"][0].as_f64().unwrap())).collect();
+    assert_eq!(found.len(), 4, "{si}");
+    near(found[1].0, 400.0, "the square stays the second loop");
+    let (left, right) = if found[2].1 < found[3].1 { (2, 3) } else { (3, 2) };
+    for (name, index) in [("Left", left), ("Lens", 0), ("Right", right)] {
+        run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [index], "body_name": name }));
+    }
+    // The areas of the three, once each is seen to reach as far left and right as its region does
+    // with the circles `apart`: a crescent to the far side of its own circle, the lens to the near
+    // sides of both.
+    let areas = |s: &mut Session, apart: f64, when: &str| {
+        [("Left", Some(-10.0), None), ("Lens", Some(apart - 10.0), Some(10.0)), ("Right", None, Some(apart + 10.0))].map(|(name, from, to)| {
+            let m = run(s, "inspect.measure", json!({ "bodies": [name] }));
+            let body = &m["bodies"][0];
+            for (end, want) in [("min", from), ("max", to)] {
+                let at = body["bbox"][end][0].as_f64().unwrap_or_else(|| panic!("{when}, {name}: {m}"));
+                assert!(want.is_none_or(|want: f64| (at - want).abs() < 1e-6), "{when}, {name}: {end} {at}, not {want:?}");
+            }
+            body["area_mm2"].as_f64().unwrap()
+        })
+    };
+    let as_drawn = |got: [f64; 3], when: &str| {
+        for (got, want) in got.into_iter().zip([crescent, lens, crescent]) {
+            near(got, want, when);
+        }
+    };
+    as_drawn(areas(&mut s, 8.0, "made"), "made");
+    delete(&mut s, &json!(["w1", "w2", "w3", "w4"]));
+    as_drawn(areas(&mut s, 8.0, "the square deleted"), "the square deleted");
+
+    let mut apart = 8.0;
+    for to in [9.0, 11.7, 8.0] {
+        run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+        run(&mut s, "sketch.move", json!({ "entities": ["w7", "w8"], "spatial": { "translate": [to - apart, 0, 0] } }));
+        run(&mut s, "sketch.finish", json!({}));
+        apart = to;
+        areas(&mut s, apart, &format!("{to} apart"));
+    }
+
+    for (x, holed) in [(-6.0, 0), (14.0, 2)] {
+        run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+        let hole: Vec<Value> = [1.0, -1.0]
+            .iter()
+            .map(|y| {
+                let ends = [[x + y, 0.0, 20.0], [x, *y, 20.0], [x - y, 0.0, 20.0]];
+                run(&mut s, "sketch.arc3d", json!({ "start": ends[0], "through": ends[1], "end": ends[2] }))["created"]["wires"][0].clone()
+            })
+            .collect();
+        run(&mut s, "sketch.finish", json!({}));
+        let mut got = areas(&mut s, 8.0, "a hole drawn");
+        got[holed] += std::f64::consts::PI;
+        as_drawn(got, "a hole drawn");
+        delete(&mut s, &json!(hole));
+        as_drawn(areas(&mut s, 8.0, "the hole deleted"), "the hole deleted");
+    }
+}
+
+/// The circles of #39730 as its steps make them, a circle moved off the sketch's plane and a copy of
+/// it 8 mm along: a patch on each region stays there when the figure is stood up and turned over.
+#[test]
+fn patches_on_two_moved_circles_keep_their_regions_when_turned() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({ "plane": "XY", "name": "A" }));
+    run(&mut s, "sketch.circle.center", json!({ "center": [0, 0], "radius": 10 }));
+    run(&mut s, "sketch.move", json!({ "entities": ["c1"], "spatial": { "translate": [0, 0, 20] } }));
+    run(&mut s, "sketch.move", json!({ "entities": ["c1"], "copy": true, "spatial": { "translate": [8, 0, 0] } }));
+    run(&mut s, "sketch.finish", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let mut found: Vec<(f64, usize)> =
+        si["profiles_3d"].as_array().unwrap().iter().enumerate().map(|(k, p)| (p["centroid"][0].as_f64().unwrap(), k)).collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(found.len(), 3, "{si}");
+    for ((_, index), name) in found.iter().zip(["Left", "Lens", "Right"]) {
+        run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [index], "body_name": name }));
+    }
+    for turned in [0, 90, 180] {
+        if turned > 0 {
+            run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+            run(&mut s, "sketch.move", json!({ "entities": ["c1", "w1"], "spatial": { "rotation": [90, 0, 0], "center": [0, 0, 20] } }));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        // Along X, which it is turned about: a crescent reaches the far side of its own circle, the
+        // lens the near sides of both. The circles are traced from points, so to 0.01 mm.
+        for (name, end, want) in [("Left", "min", -10.0), ("Lens", "min", -2.0), ("Lens", "max", 10.0), ("Right", "max", 18.0)] {
+            let m = run(&mut s, "inspect.measure", json!({ "bodies": [name] }));
+            let at = m["bodies"][0]["bbox"][end][0].as_f64().unwrap_or_else(|| panic!("{turned}, {name}: {m}"));
+            assert!((at - want).abs() < 0.01, "{turned}, {name}: {end} {at}, not {want}");
+        }
+    }
 }
 
 /// A patch whose own loop is deleted says so, and does not take the loop that is left (#36913).
