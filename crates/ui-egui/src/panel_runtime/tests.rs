@@ -12006,6 +12006,30 @@ fn home_visibility_transition_discards_shown_candidate_and_unmounts_without_stop
 }
 
 #[test]
+fn home_releases_the_status_bar_hit_area_before_the_next_paint() {
+    for host in [crate::UiHost::Desktop, crate::UiHost::Touch] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_ui_host(host);
+        h.app.home.open = false;
+        h.app.preferences.status_bar = true;
+        h.settle();
+        let bar = crate::scenario::rect_of("status:bar").unwrap();
+        assert!(crate::shell::covered(&h.app, bar.center()));
+
+        // The control channel can open and close Home between two workspace paints.
+        set_home_without_paint(&mut h, true);
+        assert!(h.app.preferences.status_bar);
+        assert!(!crate::shell::covered(&h.app, bar.center()), "{host:?}: the hidden bar still intercepts input");
+        assert!(h.app.shell.status_bar.is_none());
+
+        set_home_without_paint(&mut h, false);
+        h.frame();
+        assert_eq!(h.app.shell.status_bar, Some(bar));
+        assert!(crate::shell::covered(&h.app, bar.center()));
+    }
+}
+
+#[test]
 fn home_open_close_between_paint_and_finish_discards_real_deferred_widget_intent() {
     let (mut h, probe, _) = boundary_app();
     let key = app_editor_key(&h.app);
