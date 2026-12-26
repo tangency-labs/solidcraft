@@ -3757,6 +3757,55 @@ fn a_pocket_a_tolerance_short_of_a_turned_blocks_side_leaves_one_solid() {
     }
 }
 
+/// #27209: two pockets in a turned block's top that both stop 0.00002 mm short of the same side.
+/// The first left its thin wall, and the second was refused ("Face has partially Coincident
+/// Edges") in a design that does not certify its geometry, the default: turned, the side and the
+/// pockets' walls lean by a rounding, and the wall between them was not told apart. The block
+/// less both pockets, by their own areas and heights, whichever is cut first.
+#[test]
+fn two_pockets_a_tolerance_short_of_a_turned_blocks_side_are_both_cut() {
+    use crate::validation::{Validation, check_kept, validating};
+    let block =
+        [[18.98, 16.81], [56.816649891342124, 38.654999999999994], [43.74164989134213, 61.301564308963066], [5.905000000000003, 39.45656430896307]];
+    let pockets = [
+        [
+            [25.281786569065126, 38.060985483924036],
+            [31.51621684836892, 41.66043548392404],
+            [26.06772684836892, 51.09749698845499],
+            [19.833296569065126, 47.49804698845499],
+        ],
+        [
+            [34.54314883967629, 43.40803548392404],
+            [40.77757911898009, 47.007485483924036],
+            [35.32908911898009, 56.44454698845499],
+            [29.094658839676292, 52.845096988455],
+        ],
+    ];
+    let area = |p: [[f64; 2]; 4]| p.iter().zip(p.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0;
+    let prism = |p: [[f64; 2]; 4], start: f64, height: f64| {
+        let region = Region2 { outer: Loop2::polygon(&p.map(|[x, y]| Vec2::new(x, y))), holes: vec![] };
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, start), ..Plane::XY };
+        extrude(&plane, &[region], 0.0, height).unwrap().pop().unwrap()
+    };
+    let (floor, depth, top) = (8.165, 11.485, 19.65);
+    let want = area(block) * top - pockets.map(area).iter().sum::<f64>() * depth;
+    for order in [[0, 1], [1, 0]] {
+        for mode in [Validation::EachStep, Validation::EachFeature] {
+            let mut part = prism(block, 0.0, top);
+            for (i, faces) in order.into_iter().zip([11, 16]) {
+                let tool = prism(pockets[i], floor, depth);
+                let (cut, _) = crate::with_rigor(crate::rigor::Rigor::Fast, || validating(mode, || boolean(&part, &tool, BoolOp::Cut)));
+                part = cut.unwrap().unwrap();
+                check_kept(&part).unwrap();
+                assert_eq!((part.material_region_count(), part.face_count()), (1, faces), "{mode:?} {order:?}");
+            }
+            // (a wall is 7.2 long, 11.485 high and 0.00002 thick: 0.0017)
+            let got = part.volume_at(1e-9).unwrap();
+            assert!((got - want).abs() <= 1e-7, "{mode:?} {order:?}: {got} is not {want}");
+        }
+    }
+}
+
 #[test]
 fn fillet_two_edges_meeting_at_a_corner() {
     // Two top edges of a box meeting at a corner (the vertical edge there stays sharp): the
@@ -7345,6 +7394,47 @@ fn a_torus_cut_a_hair_below_its_top_keeps_the_rest() {
     let want = 2.0 * PI * PI * a * b * b - PI * a * b * b * x_less_sin;
     let volume = measure(&cut).unwrap().volume;
     assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
+}
+
+/// #32094: a block and its copy lifted to overlap it by 0.00002, turned and moved together. The
+/// turn rounds the normals, so the slab's two faces are not parallel to the last digit; they
+/// were taken for one face, and the slab was lost, or the boolean refused. The slab is the
+/// block's face times the overlap, and the cut, the join and the two sides of a split at the
+/// same height follow from it.
+#[test]
+fn turned_blocks_overlapping_by_a_hair_keep_the_slab() {
+    let overlap = 2e-5;
+    let far = Vec3::new(100000.0, -200000.0, 50000.0);
+    let axis = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
+    for scale in [0.01, 1.0, 1000.0] {
+        for by in [Vec3::ZERO, far] {
+            let d = Vec3::new(60.0, 40.0, 25.0) * scale;
+            let lift = Vec3::new(0.0, 0.0, d.z - overlap);
+            let put = |b: Body| transform(&b, by, Vec3::ZERO, axis, 0.7).unwrap();
+            let a = put(box_solid(Vec3::ZERO, d).unwrap());
+            let b = put(box_solid(lift, lift + d).unwrap());
+            let (block, slab) = (d.x * d.y * d.z, d.x * d.y * overlap);
+            let built = |b: Option<Body>, want: f64, what: &str| {
+                let b = b.unwrap_or_else(|| panic!("{what} at scale {scale}, moved by {by:?}: nothing left"));
+                assert!(b.validity().is_empty(), "{what} at scale {scale}, moved by {by:?}: {:?}", b.validity());
+                let volume = measure(&b).unwrap().volume;
+                // Coordinates to 2.1e5 are held to 2.9e-11, which moves a face by a few 1e-6 of
+                // the overlap. Measured against the slab for every body, so that a block with
+                // the slab still on it, or without it where it belongs, doesn't pass.
+                assert!((volume - want).abs() < 1e-4 * slab, "{what} at scale {scale}, moved by {by:?}: {volume} vs {want}");
+            };
+            for (op, want) in [(BoolOp::Intersect, slab), (BoolOp::Cut, block - slab), (BoolOp::Union, 2.0 * block - slab)] {
+                let got = boolean(&a, &b, op).unwrap_or_else(|e| panic!("{op:?} at scale {scale}, moved by {by:?}: {e}"));
+                built(got, want, &format!("{op:?}"));
+            }
+            let turned = |v: Vec3| v * 0.7f64.det_cos() + axis.cross(v) * 0.7f64.det_sin() + axis * (axis.dot(v) * (1.0 - 0.7f64.det_cos()));
+            let plane = Plane::from_normal(turned(lift) + by, turned(Vec3::Z)).unwrap();
+            for (side, want) in [(true, slab), (false, block - slab)] {
+                let got = half_space(&a, &plane, side).unwrap_or_else(|e| panic!("split at scale {scale}, moved by {by:?}: {e}"));
+                built(got.0, want, "a side of the split");
+            }
+        }
+    }
 }
 
 /// (#34750) A torus 8.0005/8, its hole 0.0005 across, less a coaxial cylinder of radius 0.00052:

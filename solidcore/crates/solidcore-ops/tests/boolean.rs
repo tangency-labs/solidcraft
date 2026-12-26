@@ -230,13 +230,15 @@ fn a_turned_pocket_a_tolerance_short_of_a_blocks_side_keeps_the_wall() {
 }
 
 /// Two blocks with a pocket cut into the top whose corner stops the tolerance, 0.00002, short of
-/// the block's side, the pocket's wall there turned from the side by a millionth of the block's
-/// depth over its length (tangency-labs/solidcraft#27209). Not parallel to the side, the wall is
-/// not told apart from it by a tighter tolerance; its corner splits the block's top edge and the
-/// full check refuses the body. The cut runs once more with that edge left whole, and is right:
-/// the block less the pocket. They are cut as a design that does not certify its geometry is, the
-/// app's default. A cut whose first answer stands (a stopped cut's does) and one that splits no
-/// edge so run once, and so do the same blocks with the wall parallel to the side, built at once.
+/// the block's side, the pocket's wall there turned from the side by a few millionths of a radian
+/// (tangency-labs/solidcraft#27209). Turned by 2.6 or 4.3, the wall is not told apart from the side by
+/// a tighter tolerance, as over the block's box the two planes could meet; its corner splits the
+/// block's top edge and the full check refuses the body. The cut runs once more with that edge left
+/// whole, and is right: the block less the pocket. Turned by 1 or 2 in a short block, the planes
+/// stay apart, the tolerance is tightened, and one run builds it (#32094). They are cut as a design
+/// that does not certify its geometry is, the app's default. A cut whose first answer stands (a
+/// stopped cut's does) and one that splits no edge so run once, and so do the same blocks with the
+/// wall parallel to the side, built at once.
 #[test]
 fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
     all_fixes();
@@ -260,34 +262,41 @@ fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
         read.check(CheckLevel::All).unwrap().is_valid()
     };
     let runs = std::cell::Cell::new(0);
-    // the pocket from x0 to x1 and from y0 to the wall, at `far` at x0 and `near` at x1
-    for ([bx, by, top], [x0, x1, y0], [far, near], floor) in [
+    // the pocket from x0 to x1 and from y0 to the wall, at `far` at x0 and `near` at x1, or at
+    // `nearer` there with the block starting at `left`, not at 0
+    for ([bx, by, top], [x0, x1, y0], [far, near], (left, nearer), floor) in [
         (
             [4.5, 6.0, 2.8],
             [0.45, 3.375, 1.8],
             [5.99998, 5.999974],
+            (0.0, 5.999972395),
             1.12,
         ),
         (
             [0.6, 0.4, 0.25],
             [0.06, 0.45, 0.12],
             [0.39998, 0.3999796],
+            (-4.0, 0.399978323),
             0.1,
         ),
     ] {
-        let block = [[0.0, 0.0], [bx, 0.0], [bx, by], [0.0, by]];
-        let cut = |[far, near]: [f64; 2]| {
+        let cut = |bx0: f64, [far, near]: [f64; 2]| {
+            let block = [[bx0, 0.0], [bx, 0.0], [bx, by], [bx0, by]];
             runs.set(runs.get() + 1);
             session::certifying(false, || {
                 let pocket = made([[x0, y0], [x1, y0], [x1, near], [x0, far]], floor, top);
                 boolean(made(block, 0.0, top), pocket, BooleanOp::Subtract)
             })
         };
-        let whole = bx * by * top;
-        for (wall, times) in [([far, near], 2), ([far, far], 1)] {
+        for (bx0, wall, times) in [
+            (left, [far, nearer], 2),
+            (0.0, [far, near], 1),
+            (0.0, [far, far], 1),
+        ] {
+            let whole = (bx - bx0) * by * top;
             runs.set(0);
             let body = session::settling_splits(
-                || cut(wall),
+                || cut(bx0, wall),
                 |r| matches!(r, Ok(Some(body)) if valid(body)),
                 |_| true,
             )
@@ -303,15 +312,15 @@ fn a_cut_refused_after_a_split_at_the_tolerance_runs_again_without_the_split() {
 
         // the first answer kept where it stands
         runs.set(0);
-        session::settling_splits(|| cut([far, near]), |_| true, |_| true)
+        session::settling_splits(|| cut(left, [far, nearer]), |_| true, |_| true)
             .unwrap()
             .unwrap();
-        assert_eq!(runs.get(), 1, "wall {far} {near}");
+        assert_eq!(runs.get(), 1, "wall {far} {nearer}");
 
         // the pocket half as long: nothing near the side, so nothing to do another way
         runs.set(0);
         let half = (y0 + near) / 2.0;
-        session::settling_splits(|| cut([half, half]), |_| false, |_| true)
+        session::settling_splits(|| cut(left, [half, half]), |_| false, |_| true)
             .unwrap()
             .unwrap();
         assert_eq!(runs.get(), 1, "wall {half}");

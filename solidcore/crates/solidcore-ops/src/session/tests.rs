@@ -1400,11 +1400,13 @@ fn a_second_try_does_not_leave_the_crossings_out() {
 /// without the split. Held against the dip alone the operation is refused, and with the splits
 /// alone the wrong body is kept.
 ///
-/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the crossing
-/// and its dip are noted by the test, the pocket having no curved side, and the full check tells
-/// the wrong body. The block has 4.5 · 6 · 2.8 = 75.6. The pocket is 3.375 - 0.45 = 2.925 long,
-/// (5.99998 + 5.999974) / 2 - 1.8 = 4.199977 wide on average and 2.8 - 1.12 = 1.68 deep:
-/// 20.638686978. That leaves 54.961313022.
+/// The cut is a real one, of a pocket whose wall stops 0.00002 short of a block's side; the
+/// crossing and its dip are noted by the test, the pocket having no curved side, and the full check
+/// tells the wrong body. The wall is turned by 2.6 millionths of a radian, so that over the block's
+/// box its plane could meet the side's: by 2, the tolerance would be tightened to tell the two
+/// apart, and the first cut would be right (#32094). The block has 4.5 · 6 · 2.8 = 75.6. The pocket
+/// is 3.375 - 0.45 = 2.925 long, (5.99998 + 5.999972395) / 2 - 1.8 = 4.1999761975 wide on average
+/// and 2.8 - 1.12 = 1.68 deep: 20.638683035. That leaves 54.961316965.
 #[test]
 fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split() {
     use crate::boolean::boolean;
@@ -1450,7 +1452,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
         });
         certifying(false, || {
             let block = made([[0.0, 0.0], [4.5, 0.0], [4.5, 6.0], [0.0, 6.0]], 0.0, 2.8);
-            let wall = [[3.375, 5.999974], [0.45, 5.99998]];
+            let wall = [[3.375, 5.999972395], [0.45, 5.99998]];
             let pocket = made([[0.45, 1.8], [3.375, 1.8], wall[0], wall[1]], 1.12, 2.8);
             boolean(block, pocket, BooleanOp::Subtract)
         })
@@ -1466,7 +1468,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert_eq!(runs.take(), [false, false, true]);
     assert!(valid(&body));
     let got = body.volume(1e-8).unwrap();
-    assert!((got - 54.961_313_022).abs() < 1e-10, "{got}");
+    assert!((got - 54.961_316_965_485).abs() < 1e-10, "{got}");
 
     let held = settling_contacts_held(cut, Result::is_ok, wrong);
     assert!(matches!(held, Err(Error::Empty)));
