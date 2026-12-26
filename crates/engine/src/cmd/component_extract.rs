@@ -3643,6 +3643,7 @@ mod tests {
             issues: Vec::new(),
             single_root: true,
             split_edges: 0,
+            stated: None,
             checks,
         }));
         assert!(s.settle_import_checks(), "the heal is taken");

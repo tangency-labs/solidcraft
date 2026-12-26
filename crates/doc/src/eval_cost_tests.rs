@@ -7727,8 +7727,7 @@ fn an_imports_healed_parts_replace_its_bodies_once_its_checks_end() {
         vec![kernel::HealedBody { index: 0, body: healed, face_origin, face_source: face_source.clone() }],
     );
     let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-    r.import_report =
-        Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks: checks.clone() }));
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, single_root: false, checks: checks.clone(), ..Default::default() }));
 
     assert!(model.settle_import_checks(), "a heal changes the import");
     assert!(model.settle_import_checks(), "until an evaluation brings it in, it is still owed");
@@ -7747,7 +7746,7 @@ fn an_imports_healed_parts_replace_its_bodies_once_its_checks_end() {
 
     // The same heal settled again: nothing to do.
     let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, single_root: false, checks, ..Default::default() }));
     assert!(!model.settle_import_checks());
     model.evaluate(&doc);
     assert_eq!(model.last_recomputed, 0);
@@ -7789,8 +7788,7 @@ fn an_imports_healed_parts_come_from_the_read_it_made() {
             vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
         );
         let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-        r.import_report =
-            Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+        r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, single_root: false, checks, ..Default::default() }));
         assert!(model.settle_import_checks(), "the heal is owed");
         assert!(model.holds_import_read(import), "held for the evaluation that brings the heal in");
         model.evaluate(&doc);
@@ -7839,8 +7837,7 @@ fn a_heal_the_next_read_finds_again_is_told_once() {
     };
     let ended = |model: &mut Model, checks: kernel::ImportChecks| {
         let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-        r.import_report =
-            Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+        r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, single_root: false, checks, ..Default::default() }));
     };
     ended(&mut model, run());
     assert!(model.settle_import_checks());
@@ -7868,7 +7865,7 @@ fn a_save_while_an_import_is_checked_keeps_no_model_and_does_not_wait() {
     let import = doc.features[0].id;
     let (checks, end) = kernel::ImportChecks::running_for_tests();
     let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, single_root: false, checks, ..Default::default() }));
     assert!(model.checking_imports());
     // (were it to wait, this would never return: nothing else ends the check)
     assert!(model.saved_if_checked(&doc).is_none(), "no model while the check runs");
@@ -8096,7 +8093,7 @@ fn a_heal_that_ends_after_the_preference_turned_off_leaves_no_healed_note() {
         vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
     );
     let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, single_root: false, checks, ..Default::default() }));
 
     assert!(model.settle_import_checks_under(false), "an evaluation is owed: the import is read again");
     assert!(!model.has_import_heals(), "the heal is not taken");
@@ -8114,6 +8111,59 @@ fn a_heal_that_ends_after_the_preference_turned_off_leaves_no_healed_note() {
 /// bodies are accepted without re-importing, later edits after the import reuse it, saving again
 /// keeps the cache, and turning off the heal preference or re-evaluating the import itself drops
 /// the digest cleanly.
+#[test]
+fn a_saved_import_report_keeps_what_came_of_the_files_check_values() {
+    let doc = placed_imports(1);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::StatedDiffers,
+        item: None,
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "part 'Plate': the file states another volume".into(),
+    };
+    let row = kernel::StatedCheck {
+        scope: kernel::StatedScope::Part,
+        path: vec!["Plate".into()],
+        quantity: kernel::StatedQuantity::Volume,
+        name: String::new(),
+        stated: Some(kernel::StatedValue::Number(1100.0)),
+        measured: Some(kernel::StatedValue::Number(1000.0)),
+        deviation: Some(100.0),
+        limit: Some(1.1),
+        status: kernel::StatedStatus::Differs,
+        reason: None,
+        count: 1,
+    };
+    let unread = kernel::StatedCheck {
+        quantity: kernel::StatedQuantity::Centre,
+        stated: None,
+        measured: None,
+        deviation: None,
+        limit: None,
+        status: kernel::StatedStatus::NotChecked,
+        reason: Some(kernel::StatedReason::UnitNotRead),
+        count: 3,
+        ..row.clone()
+    };
+    let stated = kernel::StatedChecks { rows: vec![row, unread], not_stated: 1, ..Default::default() };
+    let report = kernel::ImportReport { parts: 2, solids: 2, issues: vec![issue], stated: Some(stated), ..Default::default() };
+    model.results.iter_mut().find(|r| r.id == import).unwrap().import_report = Some(Arc::new(report.clone()));
+
+    let mut saved = model.saved_if_checked(&doc).expect("the import has no check left to run");
+    let opened = |saved: &SavedModel| Model::adopt(&doc, saved).expect("the saved model opens").result(import).unwrap().import_report.clone();
+    assert_eq!(opened(&saved).as_deref(), Some(&report));
+
+    // A report saved before the values were kept says that none were looked at.
+    let record = saved.records["features"][0]["import_report"].as_object_mut().unwrap();
+    assert!(record.remove("stated").is_some());
+    assert_eq!(opened(&saved).as_deref(), Some(&kernel::ImportReport { stated: None, ..report }));
+}
+
 #[test]
 fn a_healed_import_keeps_its_model_cache_across_save_and_open() {
     let _on = kernel::heal_preference_for_tests(true);
@@ -8141,7 +8191,7 @@ fn a_healed_import_keeps_its_model_cache_across_save_and_open() {
         vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
     );
     let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
-    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+    r.import_report = Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, single_root: false, checks, ..Default::default() }));
 
     // Before settling the new heal, saving reports why it skips the cache.
     assert!(model.cache_skip_reason(&doc).is_some_and(|r| r.contains("healed after evaluation")), "{:?}", model.cache_skip_reason(&doc));

@@ -110,6 +110,11 @@ pub enum IssueKind {
     /// The same of an assembly file ([`ImportIssue::part`]) whose parts are files of their own: the
     /// places it puts them in were taken as millimetres, and their sizes do not depend on it.
     PositionUnitAssumed,
+    /// A value the file states for a part (its volume, its area, …) differs from the bodies that came
+    /// in: [`ImportReport::stated`] has both.
+    StatedDiffers,
+    /// Values the file states were not checked against the bodies that came in.
+    StatedNotChecked,
     /// The file as a whole: its assembly structure, its limits, its entity ids.
     File,
 }
@@ -137,6 +142,177 @@ pub struct ImportIssue {
     pub times: usize,
     /// The warning as the import's `warnings` word it.
     pub detail: String,
+}
+
+/// What a value a file states to check an import with is stated for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatedScope {
+    /// A part.
+    Part,
+    /// An assembly: the parts it places, as a whole.
+    Assembly,
+    /// One placement of a part or an assembly.
+    Placement,
+    /// Some of a part's geometry, such as one solid or face.
+    Geometry,
+    /// The file does not say, or it is none of these.
+    Unknown,
+}
+
+/// What a stated value is a value of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatedQuantity {
+    /// The solids' volume (mm³).
+    Volume,
+    /// The solids' surface area, every shell's (mm²).
+    SurfaceArea,
+    /// The area of the solids' outer shells (mm²).
+    OuterSurfaceArea,
+    /// The surface bodies' area (mm²).
+    SheetArea,
+    /// The solids' centre (mm).
+    Centre,
+    /// The surface bodies' centre (mm).
+    SheetCentre,
+    /// An assembly's number of children.
+    ChildCount,
+    /// The centre of an assembly's children, each taken as the same small cube.
+    NotionalCentre,
+    /// Anything else: [`StatedCheck::name`] is the file's name for it.
+    Other,
+}
+
+/// What came of a stated value. None of these says that a part's shape is the file's: different
+/// shapes can have the same volume, area and centre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatedStatus {
+    /// What came in measures the same, within the limit.
+    Matches,
+    /// What came in measures otherwise.
+    Differs,
+    /// Nothing was compared: [`StatedCheck::reason`] says why.
+    NotChecked,
+}
+
+/// Why a stated value was not checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatedReason {
+    /// It has no unit, or one whose size can't be read.
+    UnitNotRead,
+    /// It has no value, or one that is no number of its kind.
+    ValueNotRead,
+    /// The file does not say which part it is for.
+    NoPart,
+    /// Values of its kind are not checked yet.
+    KindNotSupported,
+    /// Values for an assembly, a placement or some of a part's geometry are not checked yet.
+    ScopeNotSupported,
+    /// The part, or one of its bodies, was not imported.
+    PartNotImported,
+    /// No body it could be a value of came in for the part, or the file hides them all.
+    NoBody,
+    /// A solid of the part came in as an open body.
+    BodyOpen,
+    /// A body of the part is a mesh.
+    MeshBody,
+    /// A solid of the part has inner shells, and the outer area alone is not measured.
+    InnerShells,
+    /// A body of the part could not be measured.
+    NotMeasured,
+    /// The file states more values than are read.
+    TooMany,
+}
+
+/// A stated or measured value, in mm, mm² or mm³.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StatedValue {
+    Number(f64),
+    Point([f64; 3]),
+}
+
+/// One value a file states to check an import with, and what came of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatedCheck {
+    pub scope: StatedScope,
+    /// The product names from the root to what it is stated for, at the first place the file puts it
+    /// (empty: the file names none, or the paths of all entries would take too much memory).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+    pub quantity: StatedQuantity,
+    /// The file's own name for a value of another kind (empty: a kind of [`StatedQuantity`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The file's value (`None`: it can't be read, or is of a kind that isn't).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated: Option<StatedValue>,
+    /// The same of the bodies that came in (`None`: not checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<StatedValue>,
+    /// How far the two are apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<f64>,
+    /// The most they may be apart to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    pub status: StatedStatus,
+    /// With [`StatedStatus::NotChecked`]: why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<StatedReason>,
+    /// How many of the file's values this is: those without a value to compare are one entry for
+    /// each part, kind and reason.
+    pub count: usize,
+}
+
+/// The values a file states to check an import with (its validation properties), compared with the
+/// bodies that came in.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatedChecks {
+    /// An entry for each value with a figure, and for those without one an entry for each part, kind
+    /// and reason ([`StatedCheck::count`]): no value is left out, whatever came of it.
+    pub rows: Vec<StatedCheck>,
+    /// The parts and assemblies the file states no value for: nothing about them was checked.
+    pub not_stated: usize,
+    /// How far a value may be from what came in and still match, as a fraction of the file's value,
+    /// or of the part's size for a centre. Not saved: only a fresh read has it.
+    #[serde(skip)]
+    pub limit: f64,
+    /// How many parts the file has, and how many it states a volume, an area or a centre for. Not
+    /// saved either.
+    #[serde(skip)]
+    pub parts: StatedParts,
+}
+
+/// The parts of a file, and how many of them it states each value for, whatever came of it. A part
+/// is a product with solids or surfaces of its own, counted once however often the file places it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatedParts {
+    /// Every part.
+    pub all: usize,
+    /// Those with a solid: the parts that can have a volume.
+    pub with_solids: usize,
+    /// The parts with a solid that have a value for their volume.
+    pub volume: usize,
+    /// The parts that have a value for their area, the solids' or the surface bodies'.
+    pub area: usize,
+    /// The parts that have a value for their centre, the solids' or the surface bodies'.
+    pub centre: usize,
+    /// Bodies the file lists outside every product: it can state no value for them.
+    pub loose_bodies: usize,
+    /// Bodies, at each place the file puts them, that did not come in: they could not be read, or
+    /// the file lists them and does not hold them. An annotation drawn as triangles is none.
+    pub missing_bodies: usize,
+}
+
+impl StatedChecks {
+    /// How many of the file's values ended as `status`.
+    pub fn count(&self, status: StatedStatus) -> usize {
+        self.rows.iter().filter(|r| r.status == status).fold(0, |n, r| n.saturating_add(r.count))
+    }
 }
 
 /// Which of an import's two background stages is under way.
@@ -200,6 +376,10 @@ pub struct ImportReport<C> {
     /// uses keep it and every further use has a copy of its own, so the model is one open body.
     #[serde(default)]
     pub split_edges: usize,
+    /// What came of the values the file states for its parts (`None`: a reader that does not check
+    /// them, a read of one body, or a report saved before they were kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated: Option<StatedChecks>,
     /// The kernel's check of the parts, which may still be running after the import: what it
     /// finds follows `issues` ([`Self::current`]). Not saved: a saved report holds what the
     /// checks found in `issues` ([`Self::settled`]).
@@ -238,6 +418,7 @@ impl<C: ImportCheckRun> ImportReport<C> {
             issues,
             single_root: self.single_root,
             split_edges: self.split_edges,
+            stated: self.stated.clone(),
             checks: C::default(),
         }
     }

@@ -845,6 +845,25 @@ pub(crate) fn step_text_import_feature(bytes: &[u8], file: &str, names: StepName
     restated_import_feature(step_text(bytes), Vec::new(), bytes, file, names, body_index)
 }
 
+/// Whether `bytes` are a STEP file by their first characters, by the rules the reader reads with:
+/// a byte order mark, white space and comments may stand before its first keyword, and the last two
+/// after it.
+pub fn is_step(bytes: &[u8]) -> bool {
+    solidcraft_kernel::api::record::step::p21::is_exchange(bytes)
+}
+
+/// A STEP file read to check the file itself (`file.check_step`): afresh, never an earlier read
+/// that is still in memory or kept on disk, and without SMLib's check of its parts, which says
+/// what can be modelled on them and heals them.
+///
+/// # Errors
+/// [`IoError::Kernel`] when the file can't be read, anything else when it is over the size limit.
+pub fn read_step_to_check(bytes: &[u8]) -> Result<solidcraft_kernel::StepImport> {
+    let text = step_text(bytes);
+    design::check_step_importable(&text)?;
+    Ok(solidcraft_kernel::step_import_unchecked(&text)?)
+}
+
 /// An Import feature that keeps `text`: a STEP file's own, or the STEP that `file` (`bytes`) was
 /// restated as, with the `restated` warnings of that.
 pub(crate) fn restated_import_feature(

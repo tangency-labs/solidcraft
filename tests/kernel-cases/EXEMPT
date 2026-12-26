@@ -288,6 +288,7 @@ explode.delete                    exploded views: display offsets
 explode.list                      exploded views: display offsets
 expr.evaluate                     expression evaluation
 file.apps                         a listing of user-added apps: tested in crates/engine/src/apps.rs
+file.check_step                   reads a STEP file and reports on it: tested in crates/engine/src/schema/check_step_tests.rs
 file.copy                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.export_mjcf                 writes a MuJoCo model and its STL meshes: tested in crates/engine/src/cmd/mjcf_tests.rs
 file.export_sdf                  writes a robot model folder from the meshes: tested in crates/io/src/sdf.rs and crates/engine/src/tests.rs

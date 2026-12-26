@@ -2157,6 +2157,10 @@ pub struct OpenedFile {
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
+    /// A STEP file read by SolidCraft's own reader: the values it states to check an import with (a
+    /// part's volume, surface area, centre, …), compared with the bodies that came in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<super::insert_step::FileChecks>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.

@@ -13,6 +13,7 @@ pub mod p21;
 mod parallel;
 mod pmi;
 pub mod records;
+mod stated;
 mod store;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -127,6 +128,17 @@ struct Noted {
     item: Option<u64>,
     faces: usize,
     times: usize,
+}
+
+/// What a shape lists that may be a body and gives none ([`Reader::note_lost`]).
+#[derive(Clone, Copy, Default)]
+struct LostItems {
+    /// Entries that lead to nothing that can be read, and the first of them that names an item.
+    missing: usize,
+    first_missing: Option<u64>,
+    /// Solids and surface models of a kind that is not read, and the first of them.
+    unread: usize,
+    first_unread: Option<(u64, &'static str)>,
 }
 
 /// A solid the walk found, converted later.
@@ -459,13 +471,25 @@ struct Reader {
     solid_items: usize,
     /// The watch cancelled the import: the walk stops and the import fails.
     cancelled: bool,
-    /// The figures the file states for its parts (its geometric validation properties), checked
-    /// against the bodies read ([`Reader::check_stated`]).
-    stated: Vec<solidcore_step::validation::Stated>,
+    /// The values the file states to check an import with (its validation properties), checked
+    /// against the bodies read ([`Reader::check_stated`]); `None` when they are not to be.
+    stated: Option<solidcore_step::validation::Values>,
+    /// Where the file's values are checked: each product the walk read, with the product it stands
+    /// below at the first place it read it (`None`: a root).
+    places: HashMap<u64, Option<u64>>,
     /// Where the file states figures: each product the walk read, at each place it read it, with
     /// its definition, whether it places products of its own, its world placement and its solids
     /// (planned-solid indices).
     read_parts: Vec<(u64, bool, M4, Vec<usize>)>,
+    /// The parts the file's values are counted against: each product the walk read with bodies of
+    /// its own, and whether one of them is a solid. One that has lost all it lists ([`Self::lost`])
+    /// counts as a solid.
+    shaped: HashMap<u64, bool>,
+    /// What the shapes the walk read list that may be a body and gave none, at each place: an item
+    /// the file does not hold, or a solid of a kind that is not read.
+    lost: usize,
+    /// The same for each shape once, however often the walk comes to it.
+    lost_items: HashMap<u64, LostItems>,
     /// The walk stopped at [`MAX_BODIES`]: some solids were left out without a trace in the tree.
     bodies_cut: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities as closed surface bodies (`true`)
@@ -526,8 +550,12 @@ impl Reader {
             watch: None,
             solid_items: 0,
             cancelled: false,
-            stated: Vec::new(),
+            stated: None,
+            places: HashMap::new(),
             read_parts: Vec::new(),
+            shaped: HashMap::new(),
+            lost: 0,
+            lost_items: HashMap::new(),
             bodies_cut: false,
             closed_surface_models: true,
         }
@@ -749,16 +777,21 @@ impl Reader {
                 continue;
             }
             let Some(representation) = property_reps.get(&property).copied() else { continue };
+            // The values to check an import with are not text: they are read by
+            // `solidcore_step::validation`, whose rows say what came of each.
+            let validation = name.to_ascii_lowercase().ends_with("validation property");
             let Some(value) = self.property_value(representation) else {
-                if !name.eq_ignore_ascii_case("geometric validation property") {
+                if !validation {
                     let shown = if name.is_empty() { description } else { name };
                     self.warn(format!("property `{shown}` has no text value; skipped"));
                 }
                 continue;
             };
             let Some(pd) = self.product_definition_of(definition, &pds) else {
-                let shown = if name.is_empty() { description } else { name };
-                self.warn(format!("property `{shown}` names no product; skipped"));
+                if !validation {
+                    let shown = if name.is_empty() { description } else { name };
+                    self.warn(format!("property `{shown}` names no product; skipped"));
+                }
                 continue;
             };
             self.pd_properties.entry(pd).or_default().push((name, value));
@@ -1290,6 +1323,57 @@ impl Reader {
                 _ => {}
             }
         }
+        self.note_lost(rep, product);
+    }
+
+    /// Counts what shape `rep` of `product` lists that may be a body and gives none, and says so:
+    /// one warning for all that is missing and one for all of a kind that is not read, however
+    /// many there are.
+    fn note_lost(&mut self, rep: u64, product: &str) {
+        let found = match self.lost_items.get(&rep) {
+            Some(found) => *found,
+            None => {
+                let found = self.lost_items_of(rep);
+                self.lost_items.insert(rep, found);
+                found
+            }
+        };
+        self.lost = self.lost.saturating_add(found.missing).saturating_add(found.unread);
+        if found.missing > 0 {
+            let what = match self.reps.contains_key(&rep) {
+                true => format!("{} item(s) it lists are missing or can't be read", found.missing),
+                false => "it is missing or can't be read".into(),
+            };
+            let text = format!("product '{product}', shape #{rep}: not imported: {what}, so a body may be missing");
+            self.note(IssueKind::NotImported, Some(found.first_missing.unwrap_or(rep)), 0, text);
+        }
+        if let Some((item, kind)) = found.first_unread {
+            let more = if found.unread > 1 { format!(" (and {} more of shape #{rep})", found.unread - 1) } else { String::new() };
+            let text = format!("{}: not imported: a body given as {kind} can't be read yet{more}", self.label(item));
+            self.note(IssueKind::NotImported, Some(item), 0, text);
+        }
+    }
+
+    fn lost_items_of(&self, rep: u64) -> LostItems {
+        let mut found = LostItems::default();
+        let e = self.ex.get(rep);
+        let Some((items, _)) = self.reps.get(&rep) else {
+            // What is linked to a shape can be no shape itself, such as a drawing's model.
+            found.missing = usize::from(e.is_none_or(|e| representation_params(e).is_some()));
+            return found;
+        };
+        found.missing = e.map_or(0, solidcore_step::topology::unread_entries);
+        for &item in items {
+            let e = self.ex.get(item);
+            if e.is_none_or(|e| e.name() == "MAPPED_ITEM" && self.mapped_item(item).is_none()) {
+                found.missing += 1;
+                found.first_missing.get_or_insert(item);
+            } else if let Some(kind) = e.and_then(solidcore_step::topology::unread_item) {
+                found.unread += 1;
+                found.first_unread.get_or_insert((item, kind));
+            }
+        }
+        found
     }
 
     /// Bodies made, and planned ones still to convert (the most a failure can leave out).
@@ -1576,7 +1660,7 @@ impl Reader {
                 detail: detail.clone(),
             })
             .collect();
-        ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, checks: ImportChecks::default() }
+        ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, stated: None, checks: ImportChecks::default() }
     }
 
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices and the STEP
@@ -1785,83 +1869,6 @@ impl Reader {
         }
     }
 
-    /// The figures the file states for its parts (its geometric validation properties) checked
-    /// against the bodies read, each part at the first place the walk read it: a warning about
-    /// the file for each part that measures otherwise, or whose figures could not be checked
-    /// ([`solidcore_step::validation::check`]). Bodies the file hides are not counted. Only the
-    /// bodies a figure covers are measured, each taken back into its part's coordinates by the
-    /// inverse of the place's world placement (so a placement that scales is undone too). A
-    /// file cut short at [`MAX_BODIES`] is not checked: its parts may be missing bodies unsaid.
-    fn check_stated(&mut self) {
-        use solidcore_step::validation::{Measured, Part, PartItem, check, covered};
-        if self.stated.is_empty() {
-            return;
-        }
-        if self.bodies_cut {
-            self.warn("the volume, area and centre the file states for its parts were not checked: not all of its bodies were read");
-            return;
-        }
-        let mut worlds: HashMap<u64, M4> = HashMap::new();
-        let parts: Vec<Part> = self
-            .read_parts
-            .iter()
-            .map(|(pd, assembly, world, planned)| {
-                worlds.entry(*pd).or_insert(*world);
-                let (bodies, items, left_out) = self.remap(planned);
-                let shown = bodies
-                    .iter()
-                    .zip(items)
-                    .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
-                    .map(|(b, item)| PartItem { item, body: Some(*b) });
-                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item));
-                let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
-                Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
-            })
-            .collect();
-        // Each covered body in its part's coordinates (its part's first place is the one checked).
-        let mut world_of: HashMap<usize, M4> = HashMap::new();
-        for part in &parts {
-            let Some(world) = worlds.get(&part.definition) else { continue };
-            for k in part.items.iter().filter_map(|i| i.body) {
-                world_of.entry(k).or_insert(*world);
-            }
-        }
-        let wanted = covered(&self.stated, &parts);
-        let back: Vec<(usize, Option<Body>)> = wanted
-            .iter()
-            .filter_map(|k| Some((*k, self.bodies.get(*k)?)))
-            .map(|(k, b)| {
-                let world = world_of.get(&k).copied().unwrap_or(IDENTITY);
-                let own = if world == IDENTITY { Some(b.body.clone()) } else { crate::transform_matrix(&b.body, placement_inverse(&world)).ok() };
-                (k, own)
-            })
-            .collect();
-        let shown: Vec<(usize, &Body)> = back.iter().filter_map(|(k, b)| Some((*k, b.as_ref()?))).collect();
-        let masses = crate::measure_mass_many(&shown.iter().map(|(_, b)| *b).collect::<Vec<_>>());
-        let measured: BTreeMap<usize, Measured> = shown
-            .iter()
-            .zip(masses)
-            .filter_map(|((k, b), m)| {
-                let m = m.ok()?;
-                let closed = self.bodies.get(*k).is_some_and(|i| i.closed);
-                Some((
-                    *k,
-                    Measured {
-                        volume: m.volume,
-                        area: m.area,
-                        shells: b.shell_count(),
-                        centroid: [m.centroid.x, m.centroid.y, m.centroid.z],
-                        closed,
-                    },
-                ))
-            })
-            .collect();
-        let notes = check(&self.ex, &self.stated, &parts, &measured);
-        for note in notes {
-            self.warn(note);
-        }
-    }
-
     /// Placement of a child occurrence in its parent.
     fn occurrence_matrix(&mut self, nauo: u64, child_reps: &[u64]) -> M4 {
         let Some(&rel) = self.placements.get(&nauo) else { return IDENTITY };
@@ -1981,6 +1988,9 @@ impl Reader {
             return node;
         }
         node.metadata = self.product_metadata(pd);
+        if self.stated.is_some() {
+            self.places.entry(pd).or_insert_with(|| stack.last().copied());
+        }
         stack.push(pd);
         let mut path = path.to_vec();
         path.push(name.clone());
@@ -1990,12 +2000,23 @@ impl Reader {
         self.node_items.clear();
         self.node_placed.clear();
         self.walk_owner = Some(pd);
+        let lost = self.lost;
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
         self.walk_owner = None;
+        if self.stated.is_some() && !self.shaped.contains_key(&pd) {
+            let items = || bodies.iter().filter_map(|i| self.ex.get(self.plan.get(*i)?.item)).filter(|e| !tessellated::is_no_body(e));
+            if items().next().is_some() {
+                let solid = items().any(solidcore_step::validation::is_solid);
+                self.shaped.insert(pd, solid);
+            } else if self.lost > lost && !self.places_parts(pd) {
+                // Nothing says what the missing body was, so nor that it was no solid.
+                self.shaped.insert(pd, true);
+            }
+        }
         let children = self.children.get(&pd).cloned().unwrap_or_default();
-        if !self.stated.is_empty() {
+        if self.stated.as_ref().is_some_and(|values| !values.stated.is_empty()) {
             self.read_parts.push((pd, !children.is_empty(), world, bodies.clone()));
         }
         node.bodies = bodies;
@@ -2655,7 +2676,7 @@ impl LiveReading {
         // The figures the file states for its parts are about whole parts: a read of one body
         // occurrence does not check them.
         if body_index.is_none() {
-            rd.stated = solidcore_step::validation::read(&ex);
+            rd.stated = Some(solidcore_step::validation::read(&ex));
         }
         rd.read_materials();
         // Roots: product definitions that are nobody's component.
@@ -2836,7 +2857,7 @@ impl LiveReading {
         for n in &mut tree {
             rd.remap_node(n);
         }
-        rd.check_stated();
+        let stated = rd.check_stated();
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());
         let ex = rd.ex.clone();
@@ -2855,6 +2876,7 @@ impl LiveReading {
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
+        report.stated = stated;
         let jobs = std::mem::take(&mut rd.check_jobs);
         // A check the caller's token stopped stops the import, as a stopped read does.
         if self.single && rd.check_outcomes.iter().any(|o| matches!(o, checks::Outcome::Stopped)) {

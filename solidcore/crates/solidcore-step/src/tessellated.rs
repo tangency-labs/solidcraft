@@ -54,6 +54,12 @@ pub fn is_faced(e: &Entity) -> bool {
     matches!(e.name(), "TESSELLATED_SOLID" | "TESSELLATED_SHELL")
 }
 
+/// Whether a tessellated item is something else than a body's faces, so that a part is whole
+/// without it: a drawn annotation, or a set of curves or points.
+pub fn is_no_body(e: &Entity) -> bool {
+    is_item(e) && e.records.iter().all(|r| !matches!(r.name.as_str(), "TESSELLATED_SOLID" | "TESSELLATED_SHELL") && !r.name.ends_with("SURFACE_SET"))
+}
+
 /// Those of `tessellated` (solids and shells) that only show an exact body the file gives too:
 /// they, or every one of their faces, are linked to B-rep of the `listed` representation items.
 /// Each with those bodies and their shells, any of which may be the item a body is read as: where

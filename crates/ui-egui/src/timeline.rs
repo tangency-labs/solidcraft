@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::{
     FeatureKind, FeatureResult, PlaneRef, SketchId,
     construct::{AxisDef, PointDef},
-    kernel::{ImportReport, IssueKind},
+    kernel::{ImportReport, IssueKind, StatedStatus},
 };
 
 use solidcraft_engine::schema::edit::PlaybackAction;
@@ -1444,6 +1444,10 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
             file += 1;
             continue;
         }
+        // Counted by the values below: one warning can be about many of them.
+        if matches!(issue.kind, IssueKind::StatedDiffers | IssueKind::StatedNotChecked) {
+            continue;
+        }
         parts.entry(issue.kind).or_default().insert(issue.item);
         *faces.entry(issue.kind).or_default() += issue.faces;
     }
@@ -1470,6 +1474,7 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
     if report.parts > 1 && report.solids < report.parts {
         out.push(tr!("import_report.solids", solids = &report.solids.to_string(), parts = &report.parts.to_string()));
     }
+    let values_of = |status| report.stated.as_ref().map_or(0, |stated| stated.count(status));
     let sentences = [
         ("import_report.not_imported", parts_of(IssueKind::NotImported)),
         ("import_report.refused", parts_of(IssueKind::Refused)),
@@ -1479,6 +1484,8 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
         ("import_report.not_shown", faces_of(IssueKind::FacesNotShown)),
         ("import_report.needs_repair", parts_of(IssueKind::NeedsRepair)),
         ("import_report.repaired", parts_of(IssueKind::Repaired)),
+        ("import_report.stated_differs", values_of(StatedStatus::Differs)),
+        ("import_report.stated_not_checked", values_of(StatedStatus::NotChecked)),
         ("import_report.file", file),
     ];
     out.extend(sentences.iter().filter(|(_, n)| *n > 0).map(|(key, n)| counted(key, *n)));
@@ -2616,6 +2623,39 @@ mod tests {
         );
         named.issues = ["a.prt", "b.prt", "c.prt", "d.prt"].map(|f| about(IssueKind::UnitAssumed, f)).to_vec();
         assert!(super::import_summary(&named).contains("in a.prt, b.prt, c.prt, …: "), "{}", super::import_summary(&named));
+        // The values the file states are counted themselves, not the warnings about them.
+        use solidcraft_engine::doc::kernel::{StatedCheck, StatedChecks, StatedQuantity, StatedScope, StatedStatus};
+        let row = |status, count| StatedCheck {
+            scope: StatedScope::Part,
+            path: Vec::new(),
+            quantity: StatedQuantity::Volume,
+            name: String::new(),
+            stated: None,
+            measured: None,
+            deviation: None,
+            limit: None,
+            status,
+            reason: None,
+            count,
+        };
+        let stated = ImportReport {
+            issues: vec![issue(IssueKind::StatedDiffers, None, 0, "…"), issue(IssueKind::StatedNotChecked, None, 0, "…")],
+            stated: Some(StatedChecks {
+                rows: vec![
+                    row(StatedStatus::Matches, 1),
+                    row(StatedStatus::Differs, 1),
+                    row(StatedStatus::NotChecked, 7),
+                    row(StatedStatus::NotChecked, 1),
+                ],
+                not_stated: 4,
+                ..StatedChecks::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::import_summary(&stated),
+            "1 check value in the file differs from the imported parts. 8 check values in the file weren't checked."
+        );
         named.issues = vec![about(IssueKind::PositionUnitAssumed, "TOP.asm")];
         assert_eq!(
             super::import_summary(&named),

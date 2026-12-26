@@ -29,6 +29,46 @@ Run `solidcraft-cli eval faces.json` to report the selected body's measurements.
 }
 ```
 
+## Check a STEP file
+
+`file.check_step {path}` reads a STEP file again and reports what in it can be checked again. It
+adds nothing to the design and never answers from an earlier read of the file. Run it on a file
+you were sent, or on an export before you pass it on:
+
+```json
+{"commands": [{"command": "file.check_step", "params": {"path": "frame.step"}}]}
+```
+
+The reply has one row for each check, always all of them. Each says what was compared in `text`
+and what came of it in `status`:
+
+| Row | Passes when |
+|---|---|
+| `readable` | the file reads and every body in it comes in whole |
+| `edition` | the application protocol it declares is known, and for AP242 the edition too |
+| `volume`, `surface_area`, `centre` | the file states the value for every part and each matches |
+| `records`, `assemblies`, `tolerances`, `design` | never: they are `not_checked_yet` |
+
+The rows for volume, surface area and centre compare each part with the values the file states for
+it ([Imports are components](#imports-are-components) says how `checks` compares them). Their
+`values` give the number of parts, how many of them have a value, how many values match, differ or
+were not checked, the limit in percent and the largest deviation with its part.
+
+`result` sums the rows up:
+
+| `result` | Meaning |
+|---|---|
+| `can_be_checked_again` | every row that is checked passed |
+| `incomplete` | nothing is wrong, but something could not be checked, such as a part without values, a value that could not be read, or the volume of a file without a solid |
+| `no_check_values` | the file states no volume, area or centre for its parts, so there was nothing to compare |
+| `failed` | the file or a part of it did not read whole, a body it lists is missing, or a value differs |
+
+A damaged STEP file gets a report with `failed`. A file that is no STEP file is refused. SolidCraft
+writes no such values into its own exports yet, so a plain export is `no_check_values`. The check
+uses SolidCraft's own reader, so an error that the program which wrote the file and this reader
+share needs a second program to be found, and matching values do not prove that a shape is the
+same.
+
 ## Imports are components
 
 Every import (STEP, IGES, 3MF, STL, OBJ; inserted, dropped, opened as a new design, or run as `file.insert_step`, `file.insert_mesh` or `doc.open` from a script, the CLI or MCP) becomes a **new component named after the file** (`bracket.step` → component `bracket`), placed in the active component at the file's origin. The Import feature belongs to it, so the file's bodies never land loose next to your own. Opening a file as a design makes the component too, so the browser shows the file's name. The command's reply reports it: `component` (id), `component_name` and `occurrence`. With the top level (or any component above the part) active, an extrude, revolve or press-pull from a sketch on a part's face cuts or joins that part's body in its own component, wherever the part is placed, and every placement of the part shows the change. It is refused, with the reason, for a part linked to another design and for a face on a further placement of a part placed more than once (activate that placement to change it there).
@@ -38,6 +78,17 @@ A STEP **assembly** keeps its structure: each product under the file's root beco
 A part bought in, such as a circuit board's 3D model, never moves inside, and its structure costs hundreds of components and joints. `file.insert_step` with **`flatten: true`** brings every solid in as a body of the import's own component instead: no components below it, no further occurrences, no joints and no rigid group, so the reply has no `subcomponents` or `rigid_members`. A part the file places several times becomes one body per placement, each where the file puts it (nothing is skipped). As no component says any more which part a body belongs to, each body's name is prefixed with the outermost named product holding it below the file's root (`R63: Terminal`), and a placeholder name (empty, a bare number such as a library model's id, or the names an exporter makes up for sub-shapes, such as Open CASCADE's `Open CASCADE STEP translator 7.5 2.1.1`) gives way to its nearest named product's. The names are stored with the Import feature, so reopening, undo and rebuilding give the same bodies.
 
 A solid no closed B-rep can be made of comes in as open surfaces of its faces, with no volume, so clearance and interference checks do not see it. `file.insert_step` (with or without `split_to_files`) lists each such body in `surface_bodies`, as `{name, reason?}` with the reason the import gives; the key is absent when every body is a solid. A face whose loop encloses no (u, v) area and whose neighbours coincide along its sides (a face of no width or no size) is left out instead, the faces beside it meeting where it was, and the solid stays closed, with a note saying how many faces were left out (naming the face for a face of no size or of several coincident pairs of edges).
+
+A STEP file can state the volume, surface area and centre each of its parts had where it was written (the CAx-IF validation properties). SolidCraft's reader compares them with the bodies that came in, and the replies of `file.insert_step` (with or without `split_to_files`) and `doc.open` say in `checks` what came of every stated value:
+
+| Key | Content |
+|---|---|
+| `matches`, `differs`, `not_checked` | how many values ended each way |
+| `not_stated` | how many parts and assemblies the file states no such value for; nothing about them was checked |
+| `rows` | one entry for each value that was read, and one for all values of a part that could not be read, or are of a kind not compared yet, for the same `quantity`, `name` and `reason`. Each has `scope` (`part`, `assembly`, `placement`, `geometry`, `unknown`) and `path` (product names from the root), `quantity` (with `other`, the file's own `name` for it), `stated`, `measured`, `deviation` and `limit` in mm, mm² or mm³, `status`, for `not_checked` a `reason`, and `count`, how many values the entry stands for (left out when it is 1) |
+| `rows_left_out` | how many entries (not values) a long list leaves out: over 200, those that match, and everything past 1000 |
+
+A value matches within 0.1 % of what the file states, or for a centre within 0.1 % of the part's size, both in the part's own coordinates. A value is `not_checked`, never passed, when its unit or number cannot be read (`unit_not_read`, `value_not_read`), the file does not say which part it is for (`no_part`), the part or a body of it did not come in (`part_not_imported`), no visible body it could be a value of came in (`no_body`), a solid came in open (`body_open`), a body is a mesh (`mesh_body`), a solid has inner voids and the file states only the outer area (`inner_shells`), a body could not be measured (`not_measured`), or the file states more values than are read (`too_many`). Values of assemblies, of single placements and of single solids or faces (`scope_not_supported`) and other kinds, such as the number of children or a bounding box (`kind_not_supported`), are not compared yet. Values that differ and values that were not checked are also in `warnings`; the geometry comes in either way. Matching values do not prove that the shape is the same: different shapes can have the same volume, area and centre. A read of one body (`body_index`), an IGES file and a file read with cadmpeg give no `checks`.
 
 The Browser reuses body, sketch and construction-plane membership, child lists and resolved placements while the
 camera moves. Large assemblies keep their tree open without resolving every part and
@@ -61,7 +112,7 @@ The contents of an imported assembly are **rigid by default**: one rigid group (
 
 Designs saved before imports made components keep their Import where it is (no component is made for it) and rebuild as they did.
 
-Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces, offset surfaces (of an analytic surface exactly; of a B-spline or a sweep as the kernel's certified bicubic offset, within the file's distance uncertainty); lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches; a length unit, or an angle unit that is needed, which the file leaves out or writes unreadably is named in a warning, and the file still opens); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). A part given as triangles (AP242: a triangulated surface set, or a tessellated solid or shell whose faces are triangles, or strips and fans of them) comes in as a mesh body, as an STL's does; a face of it that cannot be read is left out and named in a warning. A tessellated solid or shell linked to an exact body of the same file only shows that body and is not imported again. Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body). A part the file declares a surface (a shell-based surface model of open shells, an open shell or a face on its own) comes in as a surface body with no note: it is open by definition. The note that a part came in as an open body is for a solid or a closed shell whose faces do not close. Not read yet: pcurve-only edges, and an offset of a spline that cannot be certified within the file's uncertainty.
+Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces, offset surfaces (of an analytic surface exactly; of a B-spline or a sweep as the kernel's certified bicubic offset, within the file's distance uncertainty); lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches; a length unit, or an angle unit that is needed, which the file leaves out or writes unreadably is named in a warning, and the file still opens); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). A part given as triangles (AP242: a triangulated surface set, or a tessellated solid or shell whose faces are triangles, or strips and fans of them) comes in as a mesh body, as an STL's does; a face of it that cannot be read is left out and named in a warning. A tessellated solid or shell linked to an exact body of the same file only shows that body and is not imported again. Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body). A part the file declares a surface (a shell-based surface model of open shells, an open shell or a face on its own) comes in as a surface body with no note: it is open by definition. The note that a part came in as an open body is for a solid or a closed shell whose faces do not close. Not read yet: pcurve-only edges, an offset of a spline that cannot be certified within the file's uncertainty, solids described by how they are made (CSG trees; extruded, revolved and swept solids; copies of another solid) and surface models of faces without a shell. Such a solid or surface model is named in a warning, and so is a body that a part's shape lists and the file does not hold.
 
 Extruded circular and elliptical faces keep their profile's parameter seam outside
 the face trim, or on an explicit seam edge. Narrow faces such as rounded gear tooth

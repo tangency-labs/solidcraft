@@ -68,6 +68,7 @@ pub mod browser;
 pub mod cam;
 pub mod canvas;
 pub mod cell_grid;
+pub mod check_step;
 pub mod clearance;
 pub mod compare;
 pub mod component;

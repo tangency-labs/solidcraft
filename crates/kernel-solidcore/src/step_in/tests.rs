@@ -2,6 +2,7 @@ use crate::services::tess::EvaluateMesh as _;
 use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::import::{StatedCheck, StatedChecks, StatedParts, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue};
 
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, measure, revolve, sphere, step_export, torus};
@@ -3057,8 +3058,14 @@ fn a_planar_face_with_a_slit_for_an_inner_bound_keeps_the_solid_closed() {
 
 /// A hand-written unit cube brep (`#100`…) in a representation with the given unit and items.
 fn cube_entities() -> String {
+    block_entities((1, 1, 1))
+}
+
+/// As [`cube_entities`], a block of `size` file units from the origin.
+fn block_entities(size: (i32, i32, i32)) -> String {
     let mut s = String::new();
-    let pts = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)];
+    let at = |(x, y, z): (i32, i32, i32)| (x * size.0, y * size.1, z * size.2);
+    let pts = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)].map(at);
     for (i, (x, y, z)) in pts.iter().enumerate() {
         s += &format!("#{}=CARTESIAN_POINT('',({x}.,{y}.,{z}.));\n#{}=VERTEX_POINT('',#{});\n", 200 + i, 210 + i, 200 + i);
     }
@@ -3091,7 +3098,7 @@ fn cube_entities() -> String {
     ];
     let mut face_ids = Vec::new();
     for (f, (lp, o, n)) in faces.iter().enumerate() {
-        let base = 400 + f * 20;
+        let (base, o) = (400 + f * 20, at(*o));
         let oes: Vec<String> = lp
             .iter()
             .enumerate()
@@ -12436,8 +12443,9 @@ fn volume_and_centre(target: u64, volume: f64, centre: [f64; 3]) -> String {
 /// warnings (sorted by their words).
 fn stated_issues(text: &str) -> Vec<String> {
     let imp = step_import(text).unwrap();
-    let about = |w: &str| w.contains("the file states") || w.contains("was not checked");
-    let issues: Vec<String> = imp.report.issues.iter().filter(|i| i.kind == IssueKind::File && about(&i.detail)).map(|i| i.detail.clone()).collect();
+    let about = |w: &str| w.contains("the file states");
+    let kinds = [IssueKind::StatedDiffers, IssueKind::StatedNotChecked];
+    let issues: Vec<String> = imp.report.issues.iter().filter(|i| kinds.contains(&i.kind)).map(|i| i.detail.clone()).collect();
     let warned: Vec<&String> = imp.warnings.iter().filter(|w| about(w)).collect();
     assert_eq!(warned, issues.iter().collect::<Vec<_>>(), "the import's warnings say each once");
     issues
@@ -12461,6 +12469,20 @@ fn a_part_that_measures_other_than_its_file_says_is_named() {
         centre.len() == 1 && centre[0].contains("part 'washer'") && centre[0].contains("centre") && centre[0].contains("5.0000 mm away"),
         "{centre:?}"
     );
+    // The words, with the figures of the report's rows; a figure of 0 is no percentage off, and a
+    // part without a name is "a part".
+    let none = volume_and_centre(13, 0.0, [5.0, 0.0, 1.5]);
+    let (rows, _) = stated_rows(&stating(WASHER, &none));
+    let [Some(StatedValue::Number(m)), Some(StatedValue::Point([x, y, z]))] = [rows[0].measured, rows[1].measured] else { panic!("{rows:?}") };
+    let (stated, off) = (1.1 * v, "9.091% off");
+    assert_eq!(volume, [format!("part 'washer': the file states its volume as {stated:.6} mm³; it imported as {m:.6} mm³ ({off})")]);
+    assert_eq!(
+        stated_issues(&stating(&WASHER.replace("PRODUCT('washer','washer'", "PRODUCT('',''"), &none)),
+        [
+            format!("a part: the file states its centre at (5.0000, 0.0000, 1.5000) mm; it imported at ({x:.4}, {y:.4}, {z:.4}) mm, 5.0000 mm away"),
+            format!("a part: the file states its volume as 0.000000 mm³; it imported as {m:.6} mm³")
+        ]
+    );
     // The surface area, stated in square centimetres: 900π mm² is 9π cm².
     let area = |cm2: f64| {
         format!(
@@ -12479,7 +12501,8 @@ fn a_part_that_measures_other_than_its_file_says_is_named() {
 
 /// In an assembly the file states a part's centre in the part's own coordinates: a part placed
 /// turned and moved is checked there, not where the assembly puts it. A figure on the assembly
-/// itself is a total over its placed parts, and is not compared with the assembly's own bodies.
+/// itself is a total over its placed parts: it is not compared with the assembly's own bodies, and
+/// the import says so.
 #[test]
 fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
     let text = include_str!("../../../../tests/step-conformance/cylinder_placed.step");
@@ -12503,7 +12526,10 @@ fn a_placed_parts_centre_is_checked_in_its_own_coordinates() {
          #302=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.),#304);\n\
          #304=DERIVED_UNIT((#305));\n#305=DERIVED_UNIT_ELEMENT(#1,3.);\n\
          #306=PROPERTY_DEFINITION_REPRESENTATION(#300,#301);\n";
-    assert_eq!(stated_issues(&stating(text, total)), Vec::<String>::new());
+    assert_eq!(
+        stated_issues(&stating(text, total)),
+        ["1 value the file states was not checked, as this is not supported yet: volume of an assembly"]
+    );
 }
 
 /// A part with a solid the reader could not read is not compared with the figures its file
@@ -12573,8 +12599,8 @@ fn a_part_placed_scaled_is_measured_in_its_own_coordinates() {
 }
 
 /// A body the file hides is not counted in its part's figures (here the washer, the part's only
-/// body: nothing is compared), and a read of one body occurrence, which brings in a piece of the
-/// file, checks nothing.
+/// body: its figures are said not checked), and a read of one body occurrence, which brings in a
+/// piece of the file, checks nothing.
 #[test]
 fn hidden_bodies_and_reads_of_one_body_are_not_checked() {
     let off = stating(WASHER, &volume_and_centre(13, 1237.5 * std::f64::consts::PI, [0.0, 0.0, 1.5]));
@@ -12582,10 +12608,345 @@ fn hidden_bodies_and_reads_of_one_body_are_not_checked() {
     let hidden = stating(&off, "#330=INVISIBILITY((#99));\n");
     let imp = step_import(&hidden).unwrap();
     assert!(imp.bodies.iter().all(|b| b.hidden), "the file hides the washer");
-    assert_eq!(stated_issues(&hidden), Vec::<String>::new());
+    assert_eq!(
+        stated_issues(&hidden),
+        [
+            "part 'washer': its centre the file states was not checked: no visible solid of it came in",
+            "part 'washer': its volume the file states was not checked: no visible solid of it came in"
+        ]
+    );
     let one = step_import_selection_shared(&off, Some(0)).unwrap();
     assert_eq!(one.bodies.len(), 1);
     assert!(!one.warnings.iter().any(|w| w.contains("the file states")), "{:?}", one.warnings);
+    assert_eq!(one.report.stated, None);
+}
+
+/// The rows of the report for `text`, and how many of its products it states nothing for.
+fn stated_rows(text: &str) -> (Vec<StatedCheck>, usize) {
+    let stated = step_import(text).unwrap().report.stated.expect("a whole file read by our reader");
+    (stated.rows, stated.not_stated)
+}
+
+/// A property (`#{id}`…) named `property` on `target` whose representation, in the context
+/// `context`, holds `items`.
+fn stated_property(id: u64, property: &str, target: u64, context: u64, items: &str) -> String {
+    format!(
+        "#{id}=PROPERTY_DEFINITION('{property}','',#{target});\n#{}=REPRESENTATION('',({items}),#{context});\n\
+         #{}=PROPERTY_DEFINITION_REPRESENTATION(#{id},#{});\n",
+        id + 1,
+        id + 2,
+        id + 1
+    )
+}
+
+/// The paths of a report's rows have a limit in memory, and one past it is left out before it is put
+/// together: a part whose name is 8 MiB long, with twenty thousand values, would copy 160 GB. Every
+/// value keeps its row, and a warning names the part by the start of its name.
+#[test]
+fn a_long_path_is_not_put_together_for_every_value() {
+    let name = "N".repeat(8 << 20);
+    let mut text = format!("{HEAD}#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n");
+    text += &(block_entities((10, 20, 30)) + &context(20, MILLIMETRES) + &product(50, &name));
+    text += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let centres: Vec<String> = (0..20_000).map(|k| format!("#{}", 200_000 + k)).collect();
+    text += &stated_property(900, "geometric validation property", 54, 20, &centres.join(","));
+    for (k, id) in centres.iter().enumerate() {
+        text += &format!("{id}=CARTESIAN_POINT('centre point',(5.,10.,{}.));\n", 1000 + k);
+    }
+    text += TAIL;
+    let imp = step_import(&text).unwrap();
+    let stated = imp.report.stated.unwrap();
+    assert_eq!((stated.count(StatedStatus::Differs), stated.rows.len(), stated.not_stated), (20_000, 20_000, 0));
+    // Three paths of 8 MiB fit in 32 MiB with what holds them, a fourth does not.
+    let with_path: Vec<usize> = stated.rows.iter().enumerate().filter(|(_, r)| !r.path.is_empty()).map(|(k, _)| k).collect();
+    assert_eq!(with_path, [0, 1, 2]);
+    assert!(stated.rows[..3].iter().all(|r| r.path == [name.as_str()]));
+    let warned = imp.warnings.iter().filter(|w| w.starts_with(&format!("part '{}': the file states its centre at", "N".repeat(200))));
+    assert_eq!(warned.count(), 20_000);
+}
+
+/// The acceptance test of #36633: a block of 10 × 20 × 30 has a volume of 6000, an area of
+/// 2 (200 + 300 + 600) = 2200 and its centre at (5, 10, 15) from its lower corner. The same numbers
+/// in a file in cm or inches are 10 and 25.4 times as large in mm, as is the block, so all three
+/// match, each with what the file states in mm.
+#[test]
+fn a_blocks_figures_match_in_millimetres_centimetres_and_inches() {
+    for (unit, mm) in [(MILLIMETRES, 1.0), ("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.))", 10.0), (INCHES, 25.4)] {
+        let mut text = format!("{HEAD}#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n");
+        text += &(block_entities((10, 20, 30)) + &context(20, unit) + &product(50, "Block"));
+        text += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+        text += &stated_property(900, "geometric validation property", 54, 20, "#910,#911,#912");
+        text += "#910=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(6000.),#920);\n\
+                 #911=MEASURE_REPRESENTATION_ITEM('surface area measure',AREA_MEASURE(2200.),#922);\n\
+                 #912=CARTESIAN_POINT('centre point',(5.,10.,15.));\n\
+                 #920=DERIVED_UNIT((#921));\n#921=DERIVED_UNIT_ELEMENT(#22,3.);\n\
+                 #922=DERIVED_UNIT((#923));\n#923=DERIVED_UNIT_ELEMENT(#22,2.);\n";
+        text += TAIL;
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        let (rows, not_stated) = stated_rows(&text);
+        assert_eq!(not_stated, 0);
+        let expected = [
+            (StatedQuantity::Volume, vec![6000.0 * mm * mm * mm]),
+            (StatedQuantity::SurfaceArea, vec![2200.0 * mm * mm]),
+            (StatedQuantity::Centre, vec![5.0 * mm, 10.0 * mm, 15.0 * mm]),
+        ];
+        assert_eq!(rows.len(), expected.len(), "{rows:?}");
+        for (row, (quantity, figures)) in rows.iter().zip(expected) {
+            assert_eq!((row.scope, row.status, row.quantity, row.reason, row.count), (StatedScope::Part, StatedStatus::Matches, quantity, None, 1));
+            assert_eq!(row.path, ["Block"]);
+            let numbers = |v: Option<StatedValue>| match v {
+                Some(StatedValue::Number(x)) => vec![x],
+                Some(StatedValue::Point(p)) => p.to_vec(),
+                None => Vec::new(),
+            };
+            for (what, found) in [("stated", numbers(row.stated)), ("measured", numbers(row.measured))] {
+                assert!(found.len() == figures.len() && found.iter().zip(&figures).all(|(a, b)| rel(*a, *b) < 1e-9), "{what}: {row:?}");
+            }
+            assert!(row.deviation.is_some_and(|d| d >= 0.0 && row.limit.is_some_and(|l| d < 1e-6 * l)), "{row:?}");
+        }
+    }
+}
+
+/// The table of #36633's concept: a plate of 40 × 30 × 12 mm with two 6 mm bores has a volume of
+/// 14400 − 2·π·3²·12 = 13721.4159 mm³. Stated so, it matches; stated 2 % larger, it is 0.02/1.02 =
+/// 1.961 % off; stated without a unit, it is not checked, and the import says so.
+#[test]
+fn a_stated_volume_matches_differs_or_is_not_checked() {
+    let bore = |x: f64| cylinder(Vec3::new(x, 15.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 14.0).unwrap();
+    let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 12.0)).unwrap();
+    let plate = [10.0, 30.0].iter().fold(plate, |plate, x| boolean(&plate, &bore(*x), BoolOp::Cut).unwrap().unwrap());
+    let volume = 14400.0 - 216.0 * std::f64::consts::PI;
+    let text = step_export(&[&plate], "Plate").unwrap();
+    let id = |entity: &str| -> u64 {
+        let line = text.lines().find(|l| l.contains(entity)).unwrap_or_else(|| panic!("no {entity}"));
+        line[1..line.find('=').unwrap()].trim().parse().unwrap()
+    };
+    let (shape, context) = (id("PRODUCT_DEFINITION_SHAPE("), id("GLOBAL_UNIT_ASSIGNED_CONTEXT"));
+    let stated = |volume: f64, unit: &str| {
+        let item = format!("#90010=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE({volume:?}),{unit});\n");
+        let units = "#90020=DERIVED_UNIT((#90021));\n#90021=DERIVED_UNIT_ELEMENT(#90022,3.);\n\
+                     #90022=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n";
+        stating(&text, &(stated_property(90000, "geometric validation property", shape, context, "#90010") + &item + units))
+    };
+    let row = |text: &str| {
+        let (rows, _) = stated_rows(text);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].quantity, rows[0].scope), (StatedQuantity::Volume, StatedScope::Part));
+        rows[0].clone()
+    };
+    let number = |v: Option<StatedValue>| if let Some(StatedValue::Number(x)) = v { x } else { f64::NAN };
+
+    let right = stated(volume, "#90020");
+    let matched = row(&right);
+    assert_eq!((matched.status, matched.reason), (StatedStatus::Matches, None));
+    assert!(rel(number(matched.stated), 13721.4159) < 1e-8 && rel(number(matched.measured), 13721.4159) < 1e-6, "{matched:?}");
+    assert!(rel(matched.limit.unwrap(), 13.7214159) < 1e-6, "a thousandth: {matched:?}");
+    assert_eq!(stated_issues(&right), Vec::<String>::new());
+
+    let large = stated(1.02 * volume, "#90020");
+    let off = row(&large);
+    assert_eq!((off.status, off.reason), (StatedStatus::Differs, None));
+    // 0.02 × 13721.4159 = 274.4283 mm³ off.
+    assert!((off.deviation.unwrap() - 274.4283).abs() < 1e-2 && off.deviation > off.limit, "{off:?}");
+    let warned = stated_issues(&large);
+    assert!(warned.len() == 1 && warned[0].contains("the file states its volume as 13995.84") && warned[0].contains("(1.961% off)"), "{warned:?}");
+
+    // No unit at all, and one the file does not hold: the right figure is no match without one.
+    for unit in ["$", "#99999"] {
+        let bare = stated(volume, unit);
+        let unread = row(&bare);
+        assert_eq!((unread.status, unread.reason), (StatedStatus::NotChecked, Some(StatedReason::UnitNotRead)));
+        assert_eq!((unread.stated, unread.measured, unread.deviation, unread.limit), (None, None, None, None));
+        let warned = stated_issues(&bare);
+        assert!(warned.len() == 1 && warned[0].ends_with("its volume the file states was not checked: its unit could not be read"), "{warned:?}");
+    }
+}
+
+/// What a file states for an assembly, for one placement and for one of a part's faces is a row
+/// that says where and that it was not checked, whether it is right or not. The products the file
+/// states nothing for are counted, not passed.
+#[test]
+fn values_of_assemblies_placements_and_faces_are_not_checked() {
+    let of_assembly = |children: u32| {
+        stating(
+            &two_instance_assembly(),
+            &(stated_property(900, "assembly validation property", 74, 30, "#910")
+                + &format!("#910=VALUE_REPRESENTATION_ITEM('number of children',COUNT_MEASURE({children}.));\n")),
+        )
+    };
+    // The assembly has two children, whichever number the file states.
+    for children in [2, 3] {
+        let (rows, not_stated) = stated_rows(&of_assembly(children));
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!((row.scope, row.quantity, row.status), (StatedScope::Assembly, StatedQuantity::ChildCount, StatedStatus::NotChecked));
+        assert_eq!((row.reason, row.path.as_slice()), (Some(StatedReason::KindNotSupported), &["Assembly".to_string()][..]));
+        assert_eq!(not_stated, 1, "the block");
+        assert_eq!(
+            stated_issues(&of_assembly(children)),
+            ["1 value the file states was not checked, as this is not supported yet: number of children"]
+        );
+    }
+
+    let mut text = stated_property(900, "geometric validation property", 611, 30, "#910");
+    text += &stated_property(903, "geometric validation property", 907, 20, "#910,#911");
+    text += "#907=SHAPE_ASPECT('','',#54,.T.);\n#910=CARTESIAN_POINT('centre point',(1.,2.,3.));\n\
+             #911=CARTESIAN_POINT('bounding box corner point',(0.,0.,0.));\n";
+    let text = stating(&two_instance_assembly(), &text);
+    let (rows, not_stated) = stated_rows(&text);
+    let found: Vec<_> = rows.iter().map(|r| (r.scope, r.path.join("/"), r.quantity, r.name.as_str(), r.stated, r.reason)).collect();
+    let block = || "Assembly/Block".to_string();
+    // The placement states its centre in the assembly's mm, the face in the part's cm.
+    let (at, on) = (Some(StatedValue::Point([1.0, 2.0, 3.0])), Some(StatedValue::Point([10.0, 20.0, 30.0])));
+    assert_eq!(
+        found,
+        [
+            (StatedScope::Placement, block(), StatedQuantity::Centre, "", at, Some(StatedReason::ScopeNotSupported)),
+            (StatedScope::Geometry, block(), StatedQuantity::Centre, "", on, Some(StatedReason::ScopeNotSupported)),
+            (StatedScope::Geometry, block(), StatedQuantity::Other, "bounding box corner point", None, Some(StatedReason::KindNotSupported)),
+        ]
+    );
+    assert!(rows.iter().all(|r| r.status == StatedStatus::NotChecked && r.measured.is_none()));
+    assert_eq!(not_stated, 1, "the assembly: the block has a value for one of its faces");
+    assert_eq!(
+        stated_issues(&text),
+        [
+            "3 values the file states were not checked, as this is not supported yet: `bounding box corner point`, centre of a placement, centre of a single solid or face"
+        ]
+    );
+    // A file that states nothing has no rows and no warning, and says how much that is.
+    assert_eq!(stated_rows(&two_instance_assembly()), (Vec::new(), 2));
+}
+
+/// The report counts the parts a file has and those it states each value for (#40826): a part placed
+/// twice is one part, two volumes for it are one part's, a value of the assembly is none of its
+/// parts', a part of surfaces can't have a volume, and a solid outside every product is no part.
+#[test]
+fn the_report_counts_the_parts_a_file_states_each_value_for() {
+    let parts = |text: &str| step_import(text).unwrap().report.stated.expect("a whole file read by our reader").parts;
+    let one_solid = StatedParts { all: 1, with_solids: 1, ..StatedParts::default() };
+    let assembly = two_instance_assembly();
+    assert_eq!(parts(&assembly), one_solid, "the assembly has no bodies of its own");
+
+    let items = "#920=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.),$);\n\
+                 #921=MEASURE_REPRESENTATION_ITEM('independent surface area measure',AREA_MEASURE(1.),$);\n\
+                 #922=CARTESIAN_POINT('centre point',(1.,2.,3.));\n";
+    let of = |target: u64| stating(&assembly, &(stated_property(900, "geometric validation property", target, 20, "#920,#920,#921,#922") + items));
+    assert_eq!(parts(&of(54)), StatedParts { volume: 1, area: 1, centre: 1, ..one_solid }, "of the block, read or not");
+    assert_eq!(parts(&of(74)), one_solid, "of the assembly");
+
+    let sheets = of(54).replace("MANIFOLD_SOLID_BREP('Cube',#100)", "SHELL_BASED_SURFACE_MODEL('Cube',(#100))").replace("CLOSED_SHELL", "OPEN_SHELL");
+    assert!(sheets.contains("SHELL_BASED_SURFACE_MODEL('Cube'"));
+    assert_eq!(parts(&sheets), StatedParts { all: 1, area: 1, centre: 1, ..StatedParts::default() });
+
+    let bare =
+        format!("{HEAD}{}{}#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n{TAIL}", block_entities((1, 2, 3)), context(20, MILLIMETRES));
+    assert_eq!(parts(&bare), StatedParts { loose_bodies: 1, ..StatedParts::default() });
+
+    // An annotation listed with the block is no body, so its part is whole without it; a solid that
+    // can't be read is missing at both places of the part.
+    let listed = |item: &str, entity: &str| stating(&of(54).replace("(#101,#65)", &format!("(#101,#65,{item})")), entity);
+    let annotated = listed("#930", "#930=TESSELLATED_ANNOTATION_OCCURRENCE('',(),#931);\n");
+    let whole = StatedParts { volume: 1, area: 1, centre: 1, ..one_solid };
+    assert!(step_import(&annotated).unwrap().warnings.iter().any(|w| w.contains("TESSELLATED_ANNOTATION_OCCURRENCE")));
+    assert_eq!(parts(&annotated), whole);
+    assert_eq!(parts(&listed("#940", "#940=MANIFOLD_SOLID_BREP('',#941);\n")), StatedParts { missing_bodies: 2, ..whole });
+}
+
+/// What a part's shape lists and the file does not hold, or holds as a solid of a kind that is not
+/// read, may be a body: a warning says so, and it counts as missing at both places of the part
+/// (#40826). An entry that is left out, and what is linked to a shape without being one, is none.
+#[test]
+fn what_a_shape_lists_and_gives_no_body_is_missing() {
+    let read = |list: &str, entities: &str| {
+        let text = stating(&two_instance_assembly().replace("(#101,#65)", &format!("(#101,#65{list})")), entities);
+        let import = step_import(&text).unwrap();
+        assert_eq!(import.bodies.len(), 2, "the block at its two places");
+        let lost = import.report.issues.iter().filter(|i| i.kind == IssueKind::NotImported).map(|i| i.detail.clone()).collect::<Vec<_>>();
+        (import.report.stated.unwrap().parts, lost)
+    };
+    let whole = StatedParts { all: 1, with_solids: 1, ..StatedParts::default() };
+    let link = |to: u64| format!("#950=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#{to});\n");
+    for (list, entities) in [("", ""), (",$,*", ""), ("", &*(link(951) + "#951=DRAUGHTING_MODEL('',(),#20);\n"))] {
+        assert_eq!(read(list, entities), (whole, Vec::new()), "{list} {entities}");
+    }
+    let listed = |n: usize| {
+        format!("product 'Block', shape #60: not imported: {n} item(s) it lists are missing or can't be read, so a body may be missing (×2)")
+    };
+    let shape = "product 'Block', shape #951: not imported: it is missing or can't be read, so a body may be missing (×2)";
+    let rod = |more: &str| format!("solid 'Rod': not imported: a body given as CSG_SOLID can't be read yet{more} (×2)");
+    let csg = |id: u64, name: &str| format!("#{id}=CSG_SOLID('{name}',#999);\n");
+    for (list, entities, missing, warning) in [
+        (",#940", "", 2, listed(1)),
+        (",#940,5.,(#101)", "", 6, listed(3)),
+        (",#940", "#940=MAPPED_ITEM('',#941,#65);\n", 2, listed(1)),
+        ("", &*link(951), 2, shape.to_owned()),
+        ("", &*(link(951) + "#951=ADVANCED_BREP_SHAPE_REPRESENTATION('',$,#20);\n"), 2, shape.to_owned()),
+        (",#940", &*csg(940, "Rod"), 2, rod("")),
+        (",#940,#941,#942", &*(csg(940, "Rod") + &csg(941, "Bar") + &csg(942, "Pin")), 6, rod(" (and 2 more of shape #60)")),
+        (",#940", "#940=(GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM('Rod')SOLID_MODEL()SOLID_REPLICA(#101,$));\n", 2, String::new()),
+    ] {
+        let (parts, lost) = read(list, entities);
+        assert_eq!(parts, StatedParts { missing_bodies: missing, ..whole }, "{list} {entities}");
+        assert!(lost.len() == 1 && (warning.is_empty() || lost[0] == warning), "{lost:?}");
+    }
+}
+
+/// An import kept for the next time has its rows, and a report saved before there were any reads as
+/// one that has none.
+#[test]
+fn a_kept_import_keeps_what_came_of_the_stated_values() {
+    let v = 1125.0 * std::f64::consts::PI;
+    for text in [stating(WASHER, &volume_and_centre(13, 1.1 * v, [0.0, 0.0, 1.5])), WASHER.to_string()] {
+        let read = step_import(&text).unwrap();
+        let stated = read.report.stated.clone().unwrap();
+        assert_eq!((stated.rows.len(), stated.not_stated), if text == WASHER { (0, 1) } else { (2, 0) });
+        let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+        // The limit and the counts of parts are of a fresh read alone: nothing asks a kept one for them.
+        assert!(stated.limit == 1e-3 && stated.parts.all == 1, "{stated:?}");
+        assert_eq!(kept.report.stated, Some(StatedChecks { limit: 0.0, parts: StatedParts::default(), ..stated }));
+        let mut old = serde_json::to_value(&read.report).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("stated").is_some());
+        assert_eq!(serde_json::from_value::<ImportReport>(old).unwrap().stated, None);
+    }
+}
+
+/// A part that comes in as a mesh is not checked, though the box of triangles measures the 6 mm³
+/// the file states: a mesh is not the shape its figures were measured on.
+#[test]
+fn a_part_that_came_in_as_a_mesh_is_not_checked() {
+    let mut volume = stated_property(900, "geometric validation property", 54, 20, "#910");
+    volume += "#910=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(6.),#920);\n\
+               #920=DERIVED_UNIT((#921));\n#921=DERIVED_UNIT_ELEMENT(#22,3.);\n";
+    let text = stating(&tessellated_plate(MILLIMETRES, BOX_SOLID), &volume);
+    let (rows, _) = stated_rows(&text);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].status, rows[0].reason, rows[0].measured), (StatedStatus::NotChecked, Some(StatedReason::MeshBody), None));
+    assert_eq!(rows[0].stated, Some(StatedValue::Number(6.0)));
+    assert_eq!(stated_issues(&text), ["part 'Plate': its volume the file states was not checked: some of its bodies are meshes"]);
+}
+
+/// A file can state values for any number of parts it gives no shape for, or that cannot be read:
+/// each has its row, and the warnings name the first hundred and count the rest.
+#[test]
+fn thousands_of_unread_values_do_not_become_thousands_of_warnings() {
+    let many: String = (0..150)
+        .map(|k| {
+            let id = 10_000 + 20 * k;
+            let item = format!("#{}=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1.),$);\n", id + 10);
+            product(id, &format!("Part {k:03}"))
+                + &stated_property(id + 5, "geometric validation property", id + 4, 5, &format!("#{}", id + 10))
+                + &item
+        })
+        .collect();
+    let text = stating(WASHER, &many);
+    let (rows, _) = stated_rows(&text);
+    assert_eq!(rows.len(), 150);
+    assert!(rows.iter().all(|r| r.status == StatedStatus::NotChecked && r.reason == Some(StatedReason::UnitNotRead)));
+    let warned = stated_issues(&text);
+    assert_eq!(warned.len(), 101, "{warned:?}");
+    assert!(warned.contains(&"50 more values the file states were not checked".to_string()), "{warned:?}");
 }
 
 /// #25511: a solid whose curved wall is a surface of revolution written as two 180-degree
