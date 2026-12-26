@@ -7590,6 +7590,21 @@ fn rotate_member_touches_one_line() {
     assert!(same_box(post_box(&mut s), ([20.0, -70.0, 0.0], [60.0, -30.0, 300.0])));
 }
 
+/// A move that was a mass, so left the member where it was, moves it once its parameter loses the unit.
+#[test]
+fn a_move_parameter_that_loses_its_mass_moves_the_member() {
+    let mut s = post_with_lines(square_tube());
+    run(&mut s, "parameters.add", json!({"name": "by", "expression": "1", "unit": "none"}));
+    let face = face_pick(&s, "Post", [20.0, 0.0, 150.0], [1.0, 0.0, 0.0]);
+    run(&mut s, "frame.rotate_member", json!({"face": face, "angle": "0 deg", "move_across": "by"}));
+    let moved = post_box(&mut s);
+    assert!(!same_box(moved, ([-20.0, -20.0, 0.0], [20.0, 20.0, 300.0])), "{moved:?}");
+    run(&mut s, "parameters.change", json!({"name": "by", "expression": "1 g", "unit": "g"}));
+    assert!(same_box(post_box(&mut s), ([-20.0, -20.0, 0.0], [20.0, 20.0, 300.0])), "{:?}", post_box(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "by", "expression": "1", "unit": "none"}));
+    assert!(same_box(post_box(&mut s), moved), "{:?}", post_box(&mut s));
+}
+
 /// The axes of a part that was moved and not captured yet are where they are shown, for Parallel To and for the lines.
 #[test]
 fn rotate_member_takes_a_moved_parts_axes_where_they_are_shown() {

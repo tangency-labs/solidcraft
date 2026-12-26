@@ -34,12 +34,26 @@ pub struct RotateMember {
     /// The last Parallel To dry run: the command's face and line, and the Angle it gave (None:
     /// refused, and OK sends the line so the command says why).
     pub parallel: Option<(Value, Option<String>)>,
-    /// The lines last touched (with the member and angle), and the moves they gave (None: refused, and OK sends
-    /// the lines so the command says why).
-    pub touching: Option<(Value, Option<[String; 2]>)>,
+    /// The lines the moves were last worked out from.
+    pub touching: Option<Touching>,
     /// Editing: the step's id, which the dry run and the member's side leave out as
     /// `timeline.redefine` does.
     pub step: Option<u64>,
+}
+
+/// Picked lines to touch and what they put in the move boxes.
+#[derive(Clone, Debug)]
+pub struct Touching {
+    /// The member and its lines ([`touch_key`]).
+    key: Value,
+    /// The lines in the member's frame ([`touch_lines`]). None: one of them can't be found.
+    lines: Option<Vec<(Vec3, Vec3)>>,
+    /// The Angle the moves are for.
+    angle: String,
+    /// Whether the lines gave a move. If not, OK sends them so the command says why.
+    gave: bool,
+    /// The boxes as they were left: other text in them was typed since, and wins until another line is picked.
+    left: [String; 2],
 }
 
 impl Default for RotateMember {
@@ -76,8 +90,8 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut RotateMember, inpu
 }
 
 /// Brings the Angle up to date with the picks: a newly picked member's current turn, and a newly
-/// picked Parallel To line's angle. The moves follow the lines to touch, for the Angle as it is. Editing, the step keeps its member: a pick on another member,
-/// or a cleared pick, goes back to a side of the step's.
+/// picked Parallel To line's angle. The moves follow the lines to touch and the Angle, until one is typed over.
+/// Editing, the step keeps its member: a pick on another member, or a cleared pick, goes back to a side of the step's.
 pub fn sync(app: &SolveApp, c: &mut RotateMember, inputs: &mut [SelInput]) {
     let mut member = picked_body(inputs).and_then(|body| member_of(app, body));
     if c.step.is_some()
@@ -105,21 +119,30 @@ pub fn sync(app: &SolveApp, c: &mut RotateMember, inputs: &mut [SelInput]) {
         }
         c.parallel = Some((key, angle));
     }
-    match touch_key(app, c, inputs) {
-        Some(key) if c.touching.as_ref().is_none_or(|(k, _)| *k != key) => {
-            let moves = touching(app, c, &key);
-            if let Some(m) = &moves {
-                c.moves = m.clone();
-            }
-            c.touching = Some((key, moves));
-        }
-        Some(_) => {}
+    let Some(key) = touch_key(app, c, inputs) else {
         // Lines cleared again: back to where the member stood before they were picked.
-        None if c.touching.take().is_some() => {
-            c.moves = c.member.as_ref().map_or_else(unmoved, |m| current_moves(app, m).0);
+        if c.touching.take().is_some() {
+            c.moves = own_moves(app, c);
         }
-        None => {}
+        return;
+    };
+    let known = c.touching.take().filter(|t| t.key == key);
+    if let Some(t) = &known
+        && (t.left != c.moves || t.angle == c.angle)
+    {
+        c.touching = known;
+        return;
     }
+    let lines = match known {
+        Some(t) => t.lines,
+        None => touch_lines(app, c, &key),
+    };
+    let moves = lines.as_ref().and_then(|lines| touching(app, c, lines));
+    let gave = moves.is_some();
+    if let Some(m) = moves {
+        c.moves = m;
+    }
+    c.touching = Some(Touching { key, lines, angle: c.angle.clone(), gave, left: c.moves.clone() });
 }
 
 pub fn commands(
@@ -149,9 +172,10 @@ pub fn commands(
     }
     // The lines go with the moves they gave; a move edited since wins.
     let lines = touch_key(app, c, inputs);
-    let given = lines.as_ref().and_then(|key| c.touching.as_ref().filter(|(k, _)| k == key)).and_then(|(_, m)| m.as_ref());
-    worked &= lines.is_none() || given.is_some();
-    match lines.filter(|_| given.is_none_or(|m| *m == c.moves)) {
+    let known = c.touching.as_ref().filter(|t| lines.as_ref() == Some(&t.key));
+    let typed = known.is_some_and(|t| t.left != c.moves);
+    worked &= lines.is_none() || typed || known.is_some_and(|t| t.gave && t.angle == c.angle);
+    match lines.filter(|_| !typed) {
         Some(key) => {
             for line in ["line_1", "line_2"] {
                 if let Some(v) = key.get(line).filter(|v| !v.is_null()) {
@@ -236,8 +260,8 @@ fn parallel_args(app: &SolveApp, inputs: &[SelInput]) -> Option<Value> {
     Some(json!({"face": face_arg(inputs)?, "parallel_to": line}))
 }
 
-/// What the moves are worked out from: the member, the Angle, and the picked lines to touch, Parallel To standing in
-/// for the second when only one is picked. None: no line to touch.
+/// The member and the picked lines to touch, Parallel To standing in for the second when only one is picked. None: no
+/// line to touch.
 fn touch_key(app: &SolveApp, c: &RotateMember, inputs: &[SelInput]) -> Option<Value> {
     let line = |i: usize| items(inputs, i).first().and_then(|s| crate::dialogs::construct_ref(app, s).ok());
     let (one, two) = match (line(2), line(3)) {
@@ -246,15 +270,26 @@ fn touch_key(app: &SolveApp, c: &RotateMember, inputs: &[SelInput]) -> Option<Va
         (Some(one), None) | (None, Some(one)) => (one, line(1)),
     };
     let member = c.member.as_ref()?;
-    Some(json!({"member": [member.feature.0, member.line], "angle": c.angle, "line_1": one, "line_2": two}))
+    Some(json!({"member": [member.feature.0, member.line], "line_1": one, "line_2": two}))
 }
 
-/// The moves that lay the member against the lines of `key` ([`touch_key`]), worked out without rebuilding the
-/// design, so they follow the dial.
-fn touching(app: &SolveApp, c: &RotateMember, key: &Value) -> Option<[String; 2]> {
-    let angle = crate::length_input::eval(&app.session.doc, &c.angle, ValueKind::Angle).ok()?;
+/// The lines of `key` ([`touch_key`]) in the member's frame, found where the command finds them: for an edited step, in
+/// the design as it was there.
+fn touch_lines(app: &SolveApp, c: &RotateMember, key: &Value) -> Option<Vec<(Vec3, Vec3)>> {
     let lines: Vec<Value> = ["line_1", "line_2"].iter().filter_map(|l| key.get(*l).filter(|v| !v.is_null()).cloned()).collect();
-    let by = solidcraft_engine::cmd::member_touching(&app.session, c.step, c.member.as_ref()?, angle, &lines).ok()?;
+    let member = c.member.as_ref()?;
+    match c.step {
+        Some(_) => solidcraft_engine::cmd::lines_to_touch(&design(app, c.step), member, &lines),
+        None => solidcraft_engine::cmd::lines_to_touch(&app.session, member, &lines),
+    }
+    .ok()
+}
+
+/// The moves that lay the member against `lines` ([`touch_lines`]), worked out without rebuilding the design, so they
+/// follow the dial.
+fn touching(app: &SolveApp, c: &RotateMember, lines: &[(Vec3, Vec3)]) -> Option<[String; 2]> {
+    let angle = crate::length_input::eval(&app.session.doc, &c.angle, ValueKind::Angle).ok()?;
+    let by = solidcraft_engine::cmd::member_touching(&app.session, c.step, c.member.as_ref()?, angle, lines).ok()?;
     Some(by.map(|v| shown_expr(&Expr::new(format!("{v} mm")), ValueKind::Length)))
 }
 
@@ -295,6 +330,14 @@ fn current_moves(app: &SolveApp, m: &Member) -> ([String; 2], [f64; 2]) {
     member_moves(doc, &doc.evaluation_values(), m.feature)
         .remove(&m.line)
         .map_or_else(|| (unmoved(), [0.0; 2]), |(e, at)| (e.map(|e| shown_move(e.as_ref())), at))
+}
+
+/// The moves without any line: the edited step's own, else how far the member stands moved.
+fn own_moves(app: &SolveApp, c: &RotateMember) -> [String; 2] {
+    if let Some(FeatureKind::FrameMemberTurn { move_across, move_up, .. }) = c.step.and_then(|id| app.session.doc.feature(id)).map(|f| &f.kind) {
+        return [move_across, move_up].map(|e| shown_move(e.as_ref()));
+    }
+    c.member.as_ref().map_or_else(unmoved, |m| current_moves(app, m).0)
 }
 
 fn shown_move(e: Option<&Expr>) -> String {

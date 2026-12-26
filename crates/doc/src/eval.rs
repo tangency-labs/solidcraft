@@ -7227,7 +7227,7 @@ fn turns_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature) -> 
             e.hash(&mut h);
             for n in expr::references(e) {
                 // Its unit too: `30` and `30 rad` are the same number.
-                vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang)).hash(&mut h);
+                vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang, v.mass)).hash(&mut h);
             }
         }
     }
