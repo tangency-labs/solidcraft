@@ -337,7 +337,7 @@ fn decoding_is_capped() {
     assert_eq!(solidcraft_cadmpeg::DEFAULT_MAX_BYTES, crate::MAX_STEP_BYTES as u64);
 }
 
-/// A raised "Largest file to open" limit is the limit cadmpeg reads with on every route
+/// A raised "File size limits" limit is the limit cadmpeg reads with on every route
 /// ([`cadmpeg_limit`]), which raises every decode cap in proportion (`crates/cadmpeg`'s tests), not
 /// only the input size.
 #[test]
@@ -488,45 +488,11 @@ fn freecad_hole_on_a_face_keeps_the_saved_solid() {
     assert!(history.features.iter().any(|f| f.pointer("/definition/operation/kind").is_some_and(|k| k == "hole")));
 }
 
-/// #37556: the bracket's file with two drawing views of its Body added to Document.xml, one placed
-/// by a projection group's item. The Body comes in as it does without them, with a warning about
-/// the drawings.
+/// #37556: a file with two drawing views of its Body ([`crate::bracket_with_drawing_views`]). The
+/// Body comes in as it does without them, with a warning about the drawings.
 #[test]
 fn a_freecad_file_with_a_drawing_of_its_body_opens() {
-    use std::io::{Cursor, Read, Write};
-
-    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
-    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for i in 0..source.len() {
-        let mut entry = source.by_index(i).unwrap();
-        if entry.name().unwrap() != "Document.xml" {
-            out.raw_copy_file(entry).unwrap();
-            continue;
-        }
-        let mut xml = String::new();
-        entry.read_to_string(&mut xml).unwrap();
-        let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
-        let declared: String = views.iter().zip(3573..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
-        let data: String = views
-            .iter()
-            .map(|(_, n)| {
-                format!(
-                    r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="Bracket"/></LinkList></Property></Properties></Object>"#
-                )
-            })
-            .collect();
-        let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="Bracket"/></ObjectDeps>"#)).collect();
-        let xml = xml
-            .replace(r#"<Objects Count="14" Dependencies="1">"#, r#"<Objects Count="16" Dependencies="1">"#)
-            // The dependencies are listed in the objects' order, before the first of them.
-            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
-            .replace("</Objects>", &format!("{declared}</Objects>"))
-            .replace(r#"<ObjectData Count="14">"#, r#"<ObjectData Count="16">"#)
-            .replace("</ObjectData>", &format!("{data}</ObjectData>"));
-        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
-        out.write_all(xml.as_bytes()).unwrap();
-    }
-    let bytes = out.finish().unwrap().into_inner();
+    let bytes = crate::bracket_with_drawing_views();
     let warned = |sf: &crate::StepFeature| sf.warnings.iter().any(|w| w.contains("drawings are not imported"));
     for reader in READERS {
         let plain = read(BRACKET_FCSTD, "bracket.FCStd", reader);
@@ -541,6 +507,32 @@ fn a_freecad_file_with_a_drawing_of_its_body_opens() {
     // Its history comes over too.
     let d = native_cad_design(&bytes, "drawn.FCStd").unwrap();
     assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]);
+    let notes = |d: &NativeDesign| d.warnings.iter().filter(|w| w.contains("drawings are not imported")).count();
+    assert_eq!(notes(&d), 1, "{:?}", d.warnings);
+    assert_eq!(notes(&native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap()), 0);
+}
+
+/// The window names only an import's first warning, so the note about the drawings comes before
+/// the others: beside loose edges that were left out, and beside a sketch's constraint that was.
+#[test]
+fn the_note_about_freecad_drawings_comes_first() {
+    let first = |warnings: &[String], other: &str| {
+        assert!(warnings.iter().any(|w| w.contains(other)), "no other warning to come before: {warnings:?}");
+        assert!(warnings[0].contains("drawings are not imported"), "{warnings:?}");
+    };
+    let loose = crate::with_drawing_views(LOOSE_BLOCK_FCSTD, "LooseBlock");
+    first(&native_cad_to_step(&loose, "loose.FCStd").unwrap().1, "2 loose edges and points");
+    for reader in READERS {
+        first(&read(&loose, "loose.FCStd", reader).warnings, "2 loose edges and points");
+    }
+    // The profile's first vertical line called horizontal: the others hold the outline as it is, so
+    // that constraint is left out.
+    let odd = crate::with_document_xml(&crate::bracket_with_drawing_views(), |xml| {
+        assert!(xml.contains(r#"MetaData="" Type="3""#));
+        xml.replacen(r#"MetaData="" Type="3""#, r#"MetaData="" Type="2""#, 1)
+    });
+    let design = native_cad_design(&odd, "bracket.FCStd").unwrap();
+    first(&design.warnings, "5 of its 6 constraints came over");
 }
 
 /// A PartDesign file's solids are its bodies' own shapes: FreeCAD keeps each pad's, pocket's and
@@ -945,14 +937,15 @@ const IGES_CASES: [&str; 7] = [
 ];
 
 /// Each IGES kernel case read by SolidCraft's reader builds what the case expects (its bodies,
-/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.7.0) projects none of
-/// these hand-written trimmed surfaces (144): it takes a composite curve's pieces and a trimmed
-/// surface's carrier only when their directory entries mark them physically dependent, and does
-/// not sew trimmed surfaces into a solid, so with the cadmpeg reader the file is refused with a
-/// message naming it, never imported as something else; should cadmpeg read one, it must build
-/// the same bodies.
+/// faces, area, volume and, where given, box). cadmpeg's IGES decoder (0.7.12) reads trimmed
+/// surfaces (144), but these files are written by hand, with numbers that run from one card on to
+/// the next, which IGES does not allow: it leaves each such surface out with a warning naming it.
+/// With the cadmpeg reader a file is therefore refused with a message naming it, read in part
+/// with every missing face named, or read whole as the same bodies; never imported as something
+/// else without saying so.
 #[test]
 fn iges_kernel_cases_with_either_reader() {
+    const UNREAD: &str = "iges/parameter.data-quarantined";
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/kernel-cases/import");
     for c in IGES_CASES {
         let expected: serde_json::Value = serde_json::from_slice(&std::fs::read(cases.join(c).join("expected.json")).unwrap()).unwrap();
@@ -978,6 +971,12 @@ fn iges_kernel_cases_with_either_reader() {
         }
         match crate::step_import_feature_read(&bytes, &file, crate::StepNames::default(), crate::StepReader::Cadmpeg) {
             Err(e) => assert!(e.to_string().contains(&format!("{c}.igs")), "{c}: the message names the file: {e}"),
+            Ok(theirs) if theirs.warnings.iter().any(|w| w.contains(UNREAD)) => {
+                // Read in part: the faces that came in and the ones named as unread are all of them.
+                let read: usize = built(&theirs.import).iter().map(|b| b.1).sum();
+                let unread = theirs.warnings.iter().filter(|w| w.contains(UNREAD)).count();
+                assert_eq!((read + unread) as u64, expected["faces"].as_u64().unwrap(), "{c}: {:?}", theirs.warnings);
+            }
             Ok(theirs) => assert!(same_bodies(&built(&theirs.import), &built(&sf.import)), "{c}: cadmpeg built different bodies"),
         }
     }
