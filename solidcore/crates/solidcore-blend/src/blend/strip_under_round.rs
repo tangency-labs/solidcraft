@@ -67,9 +67,9 @@ const CLOSE: f64 = 1e-4;
 /// How far the changed body's volume may be off the planned one, as a share of the wedge's.
 const WEDGE_OFF: f64 = 1e-5;
 
-/// How far the changed body's volume may be off the planned one, as a share of the body's: the
-/// rounding of the two measures.
-const BODY_OFF: f64 = 1e-10;
+/// The largest share of the wedge's volume the two measures may be unsure of together: past it a
+/// body the wedge changed is not told from one it left as it was.
+const UNSURE: f64 = 0.1;
 
 /// How a strip under a round is taken out of the body (see the module's note).
 #[derive(Debug, Clone, PartialEq)]
@@ -105,12 +105,32 @@ impl StripUnderRound {
     }
 
     /// Whether `after` is the volume of a body of volume `before` with the wedge joined on or
-    /// cut off, to within the rounding of the measures.
+    /// cut off, both measured to `accuracy`, a share of the volume. Never where the body is so
+    /// large beside the wedge that the measures could not tell it from no change at all.
     #[must_use]
-    pub fn changes(&self, before: f64, after: f64) -> bool {
+    pub fn changes(&self, before: f64, after: f64, accuracy: f64) -> bool {
+        let unsure = accuracy * (before.abs() + after.abs());
         let off = (after - before - self.wedge).abs();
-        off.is_finite() && off <= WEDGE_OFF * self.wedge.abs() + BODY_OFF * before.abs()
+        unsure <= UNSURE * self.wedge.abs() && off <= WEDGE_OFF * self.wedge.abs() + unsure
     }
+}
+
+/// Whether [`plan`] may have a plan for `picks`, read from the topology alone without changing
+/// `b`: one of them lies beside a strip of four edges, and one of the strip's ends is picked too.
+/// A caller asks this before it copies the body.
+///
+/// # Errors
+/// The kernel's errors from the topology walks; a cancellation.
+pub fn may_apply(k: &Kernel, b: &Brep, picks: &[EdgeId]) -> Result<bool> {
+    for (i, &e) in picks.iter().enumerate() {
+        k.check_cancelled("strip_under_round")?;
+        for face in edge::faces(b, e, None)? {
+            if strip_beside(b, picks, i, face)?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The plan for the first of `picks`, rounded at the radius `size`, that swallows a strip as the
@@ -211,6 +231,40 @@ fn strip_of(b: &Brep, face: FaceId, e: EdgeId, at: [VertexId; 2]) -> Result<Opti
         ends: [e0, e1],
         seam,
     }))
+}
+
+/// The strip `face` beside pick `index`, and the picks at its ends by their places; `None` where
+/// it is no strip, its far edge or none of its ends is picked, or a picked end does not go on
+/// across the far edge in a picked edge.
+fn strip_beside(
+    b: &Brep,
+    picks: &[EdgeId],
+    index: usize,
+    face: FaceId,
+) -> Result<Option<(Strip, Vec<usize>)>> {
+    let Some(&e) = picks.get(index) else {
+        return Ok(None);
+    };
+    let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? else {
+        return Ok(None);
+    };
+    let Some(strip) = strip_of(b, face, e, [v0, v1])? else {
+        return Ok(None);
+    };
+    let place_of = |e: EdgeId| picks.iter().position(|&p| p == e);
+    let mut ends = Vec::new();
+    for (g, v) in strip.ends {
+        let next = vertex::edges(b, v, None)?
+            .into_iter()
+            .find(|&n| n != g && n != strip.seam);
+        match (place_of(g), next.and_then(place_of)) {
+            (None, None) => {}
+            (Some(i), Some(_)) => ends.push(i),
+            _ => return Ok(None),
+        }
+    }
+    let applies = !ends.is_empty() && place_of(strip.seam).is_none();
+    Ok(applies.then_some((strip, ends)))
 }
 
 /// The section across the picked edge: `u` along the strip away from the wall, `up` square to
@@ -342,26 +396,9 @@ fn strip_plan(
     let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? else {
         return Ok(None);
     };
-    let Some(strip) = strip_of(b, face, e, [v0, v1])? else {
+    let Some((strip, ends)) = strip_beside(b, picks, index, face)? else {
         return Ok(None);
     };
-    // each picked edge at an end of the strip goes on across the far edge in a picked edge, and
-    // one is picked at least
-    let place_of = |e: EdgeId| picks.iter().position(|&p| p == e);
-    let mut ends = Vec::new();
-    for (g, v) in strip.ends {
-        let next = vertex::edges(b, v, None)?
-            .into_iter()
-            .find(|&n| n != g && n != strip.seam);
-        match (place_of(g), next.and_then(place_of)) {
-            (None, None) => {}
-            (Some(i), Some(_)) => ends.push(i),
-            _ => return Ok(None),
-        }
-    }
-    if ends.is_empty() || place_of(strip.seam).is_some() {
-        return Ok(None);
-    }
     let (Some(Support::Plane(..)), Some(Support::Plane(..))) =
         (support_of(b, face)?, support_of(b, wall)?)
     else {
@@ -408,8 +445,9 @@ fn strip_plan(
     if trace.1 <= END {
         return Ok(None);
     }
-    // the ball touches the strip's plane at the far edge or past it
-    if size * (1.0 + trace.0) < (width - tol) * trace.1 {
+    // the ball touches the strip's plane at the far edge or past it, to the body's own tolerance
+    // and no more: a round a little smaller leaves some of the strip, and is built as it is
+    if size * (1.0 + trace.0) < (width - zone) * trace.1 {
         return Ok(None);
     }
     // the face beyond, a cylinder along the edge smooth to the strip
@@ -584,4 +622,47 @@ fn tool(
         distance,
     };
     Ok(Some((prism, frame.at(first))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wedge_of(wedge: f64) -> StripUnderRound {
+        let o = Point3::new(0.0, 0.0, 0.0);
+        StripUnderRound {
+            tool: Prism {
+                profile: Vec::new(),
+                direction: Vec3::new(0.0, 0.0, 1.0),
+                distance: 1.0,
+            },
+            joined: wedge > 0.0,
+            splits: [[o; 2]; 2],
+            round: 0,
+            edge: [o; 2],
+            ends: Vec::new(),
+            tol: 1e-6,
+            wedge,
+        }
+    }
+
+    /// Only the wedge's own volume, joined on or cut off, is the change, and no change at all
+    /// never is, however large the body: one too large to tell the two apart changes nothing.
+    #[test]
+    fn a_body_the_wedge_left_as_it_was_is_never_taken_for_changed() {
+        for wedge in [0.05, -0.05] {
+            let plan = wedge_of(wedge);
+            for before in [10.0, 1e3, 1e6, 1e8, 1e9, 1e10, 1e12] {
+                assert!(!plan.changes(before, before, 1e-11), "{wedge} of {before}");
+                assert!(!plan.changes(before, before - wedge, 1e-11));
+                assert_eq!(
+                    plan.changes(before, before + wedge, 1e-11),
+                    before < 5e8 * 0.5,
+                    "{wedge} of {before}"
+                );
+            }
+            assert!(!plan.changes(f64::NAN, 1.0, 1e-11));
+            assert!(!plan.changes(1.0, f64::INFINITY, 1e-11));
+        }
+    }
 }

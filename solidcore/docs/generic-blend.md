@@ -721,8 +721,8 @@ one radius are then built with the strip out of the body: the wedge between it a
 beyond, carried on to the wall, lies behind the ball, so it is joined on (or cut off, where the
 cylinder curves away) without changing the result, and the end edge and its neighbour become one
 arc. The plan is the kernel's (`blend/strip_under_round.rs`): a strip of four edges between a plane
-wall and a cylinder along it, with plane ends, those the wedge stops flush with square to it. Ops
-takes the wedge and rounds, after every other way is refused. Tests:
+wall and a cylinder along it, with plane ends, those the wedge stops flush with square to it. It
+is asked before anything is built, and a round that leaves any of the strip has no plan. Tests:
 `solidcore-ops/tests/tangent_rollover.rs` `a_corner_s_rounds_past_a_flat_strip_build` and its
 neighbours.
 

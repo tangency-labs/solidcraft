@@ -10461,3 +10461,43 @@ fn a_corner_s_rounds_past_a_flat_strip_onto_a_rim_s_round_build() {
         assert!((with - without).abs() < 1e-5, "r {r}: {with}, {without}");
     }
 }
+
+/// [`strip_part`]'s rounds are of one size or of one for each edge: a list of any other length is
+/// refused as an argument, equal sizes or not, and the body is left as it was.
+#[test]
+fn a_corner_s_rounds_past_a_flat_strip_take_one_size_or_one_an_edge() {
+    fixes();
+    for count in [0, 2, 3, 5] {
+        let (b, edges) = strip_part(false);
+        let before = b.volume(1e-10).unwrap();
+        let sizes = vec![1.5; count];
+        let refused = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled);
+        assert!(
+            matches!(refused, Err(Error::Argument)),
+            "{count} sizes: {refused:?}"
+        );
+        assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+    }
+    let (b, edges) = strip_part(false);
+    let before = b.volume(1e-10).unwrap();
+    blend(&b, Blend::Round, &edges, &[1.5; 4], &[], Corners::Filled).unwrap();
+    let took = b.volume(1e-10).unwrap() - before;
+    assert!((took - strip_rounds(1.5)).abs() < 1e-6, "{took}");
+}
+
+/// [`strip_part`]'s rounds on both sides of the radius that just reaches the flat's far edge,
+/// where the strip is taken out: one volume runs through it.
+#[test]
+fn a_corner_s_rounds_past_a_flat_strip_run_on_through_its_width() {
+    fixes();
+    for off in [-1e-3, -1e-4, -1e-6, 0.0, 1e-6, 1e-4, 1e-3] {
+        let r = 1.0 + off;
+        let (b, edges) = strip_part(false);
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let took = b.volume(1e-10).unwrap() - before;
+        assert!((took - strip_rounds(r)).abs() < 1e-6, "r {r}: {took}");
+    }
+}

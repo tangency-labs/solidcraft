@@ -4254,13 +4254,6 @@ fn blend_impl_tried(
             || round_the_rim(body, order, sizes),
         ),
     });
-    // (not upstream, #40562) rounds refused where one rolls right across a flat strip whose own
-    // short edge is rounded too: built with the strip taken out first ([`strip_under_round`])
-    let made = strip_under_round::or_without_strips(
-        made,
-        one_radius(kind, sizes) && corners == Corners::Filled && setbacks.is_empty(),
-        || strip_under_round::rounds_without_strips(body, order, edges, sizes, edge_turns, options),
-    );
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
         Err(refused)
@@ -5721,6 +5714,17 @@ fn blend_routes(
         // and the blend goes on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
             wall_carried_down::round_ending_under_a_wall(body, asked, options)
+        })? {
+            return Ok(made);
+        }
+        // (not upstream, #40562) rounds of one radius where one rolls right across a flat strip
+        // whose own short edge is rounded too, an event of the geometry
+        // ([`strip_under_round::rounds_without_strips`]: the kernel's plan). The executives have
+        // no corner there, so the strip is taken out first and the rounds are built on that, and
+        // nothing else is tried; on any other edges the plan does not apply and the blend goes
+        // on as before
+        if let Some(made) = crate::attempts::run_opt("ops.blend.rounds_without_strips", || {
+            strip_under_round::rounds_without_strips(body, asked, options)
         })? {
             return Ok(made);
         }
