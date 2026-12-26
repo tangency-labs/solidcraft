@@ -119,8 +119,8 @@ impl Family {
 const BASE: [(Family, u32); Family::ALL.len()] = [
     (Family::Make, 330),
     (Family::Boolean, 325),
-    (Family::Blend, 641),
-    (Family::Offset, 712),
+    (Family::Blend, 642),
+    (Family::Offset, 713),
     (Family::Split, 265),
     (Family::Exchange, 220),
     (Family::Sketch, 47),
