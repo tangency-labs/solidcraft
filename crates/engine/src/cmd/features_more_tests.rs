@@ -1041,7 +1041,7 @@ fn a_plate_round_an_ellipse_drawn_twice_builds_with_its_hole() {
     assert_eq!(areas["profiles"].as_array().unwrap().len(), 2, "{areas}");
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 1, "operation": "new", "profiles": [0]}));
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-    let half = (100.3093338f64.powi(2) + 8.8984799f64.powi(2)).sqrt();
+    let half = (100.3093338f64.det_powi(2) + 8.8984799f64.det_powi(2)).sqrt();
     let plate = 542.676 * 501.6 - std::f64::consts::PI * half * 57.2084698;
     assert!((volume - plate).abs() < 0.05, "{volume} for {plate}");
 }
