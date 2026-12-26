@@ -8068,7 +8068,9 @@ fn check_values_that_all_match_are_kept_when_the_parts_check_finds_nothing() {
 
     // Saved while the model still holds the check, which the save waits for.
     let waited = model.saved(&doc).unwrap();
-    assert_eq!(opened(&waited).and_then(|r| r.stated.clone()), Some(stated.clone()));
+    // Without the counts that only a fresh read has.
+    let saved = kernel::StatedChecks { rows: stated.rows.clone(), not_stated: stated.not_stated, ..Default::default() };
+    assert_eq!(opened(&waited).and_then(|r| r.stated.clone()), Some(saved));
 
     assert!(!model.settle_import_checks());
     let r = model.result(import).unwrap();
