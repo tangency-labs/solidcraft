@@ -2551,6 +2551,33 @@ fn generator_scale_tolerance(line_scale: f64, half_angle: f64) -> f64 {
     (1.0 + line_scale) * EFF_ZERO + conditioning * angle_rounding
 }
 
+/// Not upstream (tangency-labs/solidcraft#41119): how far the rounding of a cone's half angle `a`
+/// (radians) and of an end's `height` can move the radius `r + tan(a) height` there off 0 where
+/// the cone ends on its apex. `EFF_ZERO` alone is under two units in the last place of a length
+/// from 4 m on and under one from 8 m on, so the two tests that read this radius refused cones no
+/// double could make better. The bound counts operations (`gamma`), as every certified bound:
+/// - `a` is kept in degrees by the surface and in radians by a body's record: `atan2`, then
+///   scaled to degrees, to radians, to degrees and to radians again, 12 roundings `e`, and
+///   `|tan(a + e) - tan(a)| <= (1 + tan^2 a) |e| / (1 - |tan a| |e|)`;
+/// - `height`, `tan` and their product, 4 roundings. The sum with `r` is exact where it is near 0.
+///
+/// It is 0 at height 0, where the radius is `r` as stored, and where it does not stay under the
+/// radius's whole change along the cone (or is not finite): there the angle says nothing about
+/// the apex, and only `EFF_ZERO` is allowed.
+fn end_radius_rounding(cone: &Cone, half_angle: f64, height: f64) -> f64 {
+    let span = cone.rev().step_uv_domain().v_interval().length();
+    let slope = det::tan(half_angle).abs();
+    let turn = gamma(12) * half_angle.abs();
+    let left = 1.0 - slope * turn;
+    let rounding =
+        height.abs() * (turn * (1.0 + slope * slope) / left + gamma(4) * slope) * (1.0 + gamma(8));
+    if left > 0.0 && rounding < slope * span {
+        rounding
+    } else {
+        0.0
+    }
+}
+
 fn cone_of(s: &Surface) -> Result<&Cone> {
     match s.kind() {
         SurfaceKind::Cone(c) => Ok(c),
@@ -3301,13 +3328,21 @@ fn cone_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bo
     let cone = cone_of(s)?;
     let top_radius = cone.top_radius();
     let bot_radius = cone.bot_radius();
+    let half_angle = cone.semi_angle_deg() * (PI / 180.0);
+    let bot_rounding = end_radius_rounding(cone, half_angle, cone.bot_height());
+    let top_rounding = end_radius_rounding(cone, half_angle, cone.top_height());
+    let (end_radius, end_rounding) = if top_radius < bot_radius {
+        (top_radius, top_rounding)
+    } else {
+        (bot_radius, bot_rounding)
+    };
     rtn &= r.report(
         CLASS,
         0,
         0,
-        top_radius >= -EFF_ZERO && bot_radius >= -EFF_ZERO,
-        EFF_ZERO,
-        min2(top_radius, bot_radius),
+        top_radius >= -(EFF_ZERO + top_rounding) && bot_radius >= -(EFF_ZERO + bot_rounding),
+        EFF_ZERO + end_rounding,
+        end_radius,
     )?;
 
     let pos = cone.rev().position();
@@ -3325,7 +3360,6 @@ fn cone_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bo
     rtn &= r.report(CLASS, 4, 0, line.is_some(), UNDEF, UNDEF)?;
     if let Some(line) = line {
         let line_scale = line.line_scale();
-        let half_angle = cone.semi_angle_deg() * (PI / 180.0);
         let cone_scale = 1.0 / det::cos(half_angle);
         let tol = generator_scale_tolerance(line_scale, half_angle);
         // A tolerance at least as large as the scale it checks means the stored angle no
@@ -3343,13 +3377,17 @@ fn cone_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bo
 
     let anal_ivl_v = cone.rev().step_uv_domain().v_interval();
     let apex = cone.apex(k)?;
+    // Not upstream (tangency-labs/solidcraft#41119): the apex may pass an end by that end's
+    // rounding, which moves the height where the radius is 0 by itself over the slope. A cylinder
+    // has no apex, and its slope of 0 is not divided by.
+    let slope = det::tan(half_angle).abs();
     rtn &= r.report(
         CLASS,
         6,
         0,
         apex.is_cylinder
-            || !anal_ivl_v.contains_value(apex.param, EFF_ZERO)
-            || anal_ivl_v.is_value_on_boundary(apex.param, EFF_ZERO).0,
+            || apex.param <= anal_ivl_v.min() + (EFF_ZERO + bot_rounding / slope)
+            || apex.param >= anal_ivl_v.max() - (EFF_ZERO + top_rounding / slope),
         EFF_ZERO,
         UNDEF,
     )?;
@@ -5507,6 +5545,31 @@ mod tests {
                     "radius {radius}, height {height}, test {test}: {failed:?}"
                 );
             }
+        }
+    }
+
+    /// The rounding allowed at a cone's apex is the angle's and the height's, and nothing where
+    /// they have none to give (tangency-labs/solidcraft#41119): not at the base, whose radius is
+    /// stored (-1e-10 there is a cone through its apex however wide the other end is), and not
+    /// where the angle does not place the apex within the cone (a slope of 5e14 with the apex half
+    /// way up, half a turn, an angle that is not a number).
+    #[test]
+    fn a_cone_through_its_apex_is_not_taken_for_rounding() {
+        let k = Kernel::default();
+        let between = |bot: f64, top: f64, height: f64| {
+            Cone::new_bounded(O, X, Y, bot, top, 0.0, 360.0, height, false, false, false)
+        };
+        let base = between(-1e-10, 1.0e6, 1.0e6);
+        let steep = between(-2.5e14, 2.5e14, 1.0);
+        for cone in [base, steep] {
+            let (_, failed) = failed_tests(&k, &Surface::from(cone));
+            for test in [0, 6] {
+                assert!(failed.contains(&(CONE_TYPE, test)), "{test}: {failed:?}");
+            }
+        }
+        for degrees in [180.0, 90.0, f64::NAN, f64::INFINITY] {
+            let cone = between(1.0, 2.0, 1.0);
+            assert_eq!(end_radius_rounding(&cone, degrees * PI / 180.0, 1.0), 0.0);
         }
     }
 
