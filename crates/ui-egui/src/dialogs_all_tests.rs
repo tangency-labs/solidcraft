@@ -550,13 +550,13 @@ fn boundary_recall_keeps_the_rows_but_not_the_curves_settings() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
     let mut boundary = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &mut boundary.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &mut boundary.kind else { panic!("boundary") };
     *continuity = Continuity::G2;
     *join = true;
     curves.push(CurveSetting { input: 0, body: "Sheet".into(), point: Vec3::new(5.0, 0.0, 0.0), continuity: None, strength: "2".into() });
     remember(&mut h.app, &boundary);
     let recalled = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &recalled.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &recalled.kind else { panic!("boundary") };
     assert!(*continuity == Continuity::G2 && *join, "the rows come back");
     assert!(curves.is_empty(), "{curves:?}");
 }

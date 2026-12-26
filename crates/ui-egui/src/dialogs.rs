@@ -9631,7 +9631,22 @@ pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
     if !app.preferences.remember_dialog_values {
         return;
     }
-    let kind = &dialog.kind;
+    let mut kind = dialog.kind.clone();
+    // A network takes no Fullness: the value typed for a loop before the picks made a network was
+    // not applied, so the last loop's stays.
+    if let Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, join, .. }) = &mut kind
+        && crate::dialogs_surface::boundary_loop(&app.session, *join, &dialog.inputs).is_none()
+    {
+        *crown = app
+            .remembered_commands
+            .iter()
+            .find_map(|last| match &last.kind {
+                Kind::Surface(crate::dialogs_surface::Surf::Boundary { crown, .. }) => Some(*crown),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+    }
+    let kind = &kind;
     // Constrain keeps its rule and that rule's value, never its picks (#27345).
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Constrain(f)) = kind {
         crate::dialogs_constrain::remember(app, f, &dialog.inputs);
@@ -10013,6 +10028,8 @@ pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
+    /// Patch and Boundary Surface: what decides Fullness and stands in `extra`.
+    pub(crate) kept_shape: crate::dialogs_surface::KeptShape,
     /// The Start offset while Profile Plane hides it (or Profile Plane's own while it is shown).
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
