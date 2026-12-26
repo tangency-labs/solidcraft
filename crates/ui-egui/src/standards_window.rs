@@ -7,9 +7,7 @@
 
 use serde_json::json;
 use solidcraft_engine::doc::ids;
-use solidcraft_engine::schema::standards::{
-    StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsParams, StandardsResult,
-};
+use solidcraft_engine::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsResult};
 
 use crate::ui_kit;
 use crate::{SolveApp, documents};
@@ -29,7 +27,7 @@ fn state(app: &SolveApp) -> (u64, u64) {
 }
 
 fn read(app: &mut SolveApp) -> StandardsWindow {
-    let reply = app.session.execute("document.standards", &json!(StandardsParams {})).map_err(|e| e.to_string());
+    let reply = app.session.execute("document.standards", &json!({})).map_err(|e| e.to_string());
     let result = reply.and_then(|reply| serde_json::from_value(reply).map_err(|e| e.to_string()));
     StandardsWindow { read: state(app), result }
 }
@@ -80,7 +78,7 @@ fn source(app: &SolveApp, standard: &StandardInUse) -> String {
         StandardSource::Symbols => tr!("ui.standards.from_symbols").into(),
         StandardSource::Preference => tr!("ui.standards.from_preference").into(),
     };
-    let welds: Vec<&str> = doc.welds.iter().filter(|w| standard.welds.contains(&w.id)).map(|w| w.number.as_str()).collect();
+    let welds: Vec<String> = doc.welds.iter().filter(|w| standard.welds.contains(&w.id)).map(|w| format!("W{}", w.number)).collect();
     if welds.is_empty() { from } else { format!("{from} ({})", welds.join(", ")) }
 }
 
