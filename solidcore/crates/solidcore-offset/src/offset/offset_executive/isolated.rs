@@ -19,6 +19,7 @@ use crate::kernel::Kernel;
 use crate::topology::brep::p3;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn shell_offset(
     kernel: &mut Kernel,
     source: &mut Brep,
@@ -26,6 +27,7 @@ pub(super) fn shell_offset(
     open: &[FaceId],
     recharted_shell_triangles: bool,
     loop_gaps: LoopGaps,
+    grown: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let cavity = private_cavity(
@@ -35,13 +37,16 @@ pub(super) fn shell_offset(
         open,
         recharted_shell_triangles,
         loop_gaps,
+        grown,
     )?;
     adopt(cavity, caller)
 }
 
 /// The cavity of `source` (`open` kept) under private notifications: it carries the
 /// source's attributes and names its geometry by its own private identities, and is not
-/// yet registered with any caller ([`adopt`]).
+/// yet registered with any caller ([`adopt`]). `grown` is set where a corner was grown over a
+/// short gap ([`OffsetExecutive::corner_grown_over_gap`](super::OffsetExecutive)), also where the
+/// offset is then refused.
 ///
 /// # Errors
 ///
@@ -53,6 +58,7 @@ pub(super) fn private_cavity(
     open: &[FaceId],
     recharted_shell_triangles: bool,
     loop_gaps: LoopGaps,
+    grown: &mut bool,
 ) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
@@ -95,12 +101,14 @@ pub(super) fn private_cavity(
         executive.recharted_shell_triangles = recharted_shell_triangles;
         executive.loop_gaps = loop_gaps;
         executive.use_creator_tangency_tol(kernel);
-        executive.do_solid_offset(
+        let made = executive.do_solid_offset(
             kernel,
             Some(&mut *source),
             SolidOffsetOptions::default(),
             &mut private,
-        )
+        );
+        *grown |= executive.corner_grown_over_gap;
+        made
     })();
     source.set_key(saved_key);
     let mut cavity = outcome?;

@@ -14,17 +14,22 @@
 //! `σ = s / (1 + s κ)`, `κ = (p / h) C / W ≥ 0` the lines' weight rate
 //! (`C = Σ N_j (ρ w_n − w_(n−1))`, `W = Σ N_j w_n` along the side, [`Lines`]), and the
 //! product form is `κ = 0`: where the rows end in one weight ratio `κ` is 0 and the two are
-//! one. Which is built
-//! depends on the distance asked, which the reach does not know, so both are enclosed, `κ`
-//! taken over its hull with 0. Past a v side the lines start from what the u sides left,
+//! one. Which is built depends on the distance asked, which the reach does not know, but on
+//! the v knots both are one surface, the lines `G + σ G_u`, only on other parameters: so past
+//! a u side a box's coordinate here is the pace `σ` itself, not the parameter `s` of either
+//! form, and no `κ` enters. (On `s`, with `κ` taken over its hull with 0, a box past a side was
+//! as wide as the two forms are apart, `s² κ`, however small it was halved, and a long
+//! extension was never proved.) Past a v side the lines start from what the u sides left,
 //! `E + Δv E_v` at that side (`E` the net on its knots, `G + σ G_u` past a u side): either
 //! form runs each line from its point of the side along that point's tangent, only at another
 //! pace along it, so the lines are one surface on other parameters (as far as the form built
 //! reaches; with no form that reaches, the extension is refused and left short, and the
 //! meeting found is not reached: the operation fails, it builds nothing wrong). The meeting
 //! is a point, not a parameter, so these parameters serve. At a corner past a u and a
-//! v side, `E_v = G_v + σ G_uv + σ_v G_u` carries the u side's parameters, so the corner
-//! differs between the two forms; each is enclosed. A closed direction is not extended: the
+//! v side the tangent `E_v` is taken at a constant `s`, and there alone the forms differ:
+//! `E_v = G_v + σ G_uv + σ_v G_u` with `σ_v = −σ |σ| κ_v` on the lines and 0 on the product
+//! form, so `κ_v` is taken over its hull with 0 and both are enclosed. A closed direction is
+//! not extended: the
 //! net runs on round its seam. A side collapsed to a point (a pole) is not extended either,
 //! and nothing past it is enclosed.
 //!
@@ -68,8 +73,8 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::krawczyk::{
-    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk, newton, Linearised,
-    NEWTON_STEPS,
+    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk_steady, newton,
+    Linearised, NEWTON_STEPS,
 };
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
@@ -236,8 +241,6 @@ pub(super) struct Net {
     /// edge (a thread's flank winds many turns: its stations are thousands, and on every
     /// piece of every edge they were enclosed again).
     stations: std::sync::OnceLock<Vec<((f64, f64), Vec3)>>,
-    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
-    kept_round: bool,
 }
 
 /// The homogeneous lines `H + s (H_u + μ H)` the executive continues the rows by past a u
@@ -251,17 +254,36 @@ struct Lines {
     scale: Ivl,
 }
 
-/// Which extension past a u side a jet encloses ([`Net::jet`]): either one the executive
-/// may build, or the homogeneous lines alone (for Newton's steps and the tests).
+/// Which extension past a corner a jet encloses ([`Net::jet`]; past a u side alone the forms are
+/// one surface, module docs): either one the executive may build, or the homogeneous lines
+/// alone (for Newton's steps and the tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
     Either,
     Lines,
-    /// The product form alone (`κ = 0`), for the tests.
+    /// The product form alone (`κ_v = 0`), for the tests.
     #[cfg(test)]
     Product,
 }
 
+/// Krawczyk's test widening only the components whose `K` left the box ([`krawczyk_steady`]):
+/// the one policy for every net, chosen before the solve, never a retry after another test
+/// fails (#35649 review). A net's partials across a knot line where its speed jumps are
+/// enclosed as their hull, which does not shrink with the box, so widening every component
+/// there chases its own tail. Its first box and test are the plain test's, and a box it
+/// accepts holds the root as the plain test's does.
+///
+/// # Errors
+///
+/// Those of `value` and `jacobian` (a cancel).
+fn krawczyk<const N: usize>(
+    mid: [f64; N],
+    c: [[f64; N]; N],
+    value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
+    jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
+) -> Result<Option<[Ivl; N]>> {
+    krawczyk_steady(mid, c, value, jacobian)
+}
 impl Net {
     /// `surface` as a bare net: a B-spline surface, an extrusion (its net is made from its
     /// generator's exact form) or a surface of revolution (its net is its generator turned
@@ -341,16 +363,7 @@ impl Net {
         let SurfaceKind::ProceduralBlend(round) = surface.kind() else {
             return Ok(None);
         };
-        let net = Self::of_bare(k, &Surface::from(round.net.clone()), tolerance, true)?;
-        Ok(net.map(|net| Self {
-            kept_round: true,
-            ..net
-        }))
-    }
-
-    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
-    pub(super) fn is_kept_round(&self) -> bool {
-        self.kept_round
+        Self::of_bare(k, &Surface::from(round.net.clone()), tolerance, true)
     }
 
     /// [`Net::of`] for a surface that is no offset surface. A swept wall's definition
@@ -458,7 +471,6 @@ impl Net {
             offset: None,
             nurb,
             stations: std::sync::OnceLock::new(),
-            kept_round: false,
         }))
     }
 
@@ -502,11 +514,12 @@ impl Net {
         })
     }
 
-    /// `κ` and `κ_v` of the lines past the u side `side` (`BoxSide::ALL` order) over `v`
-    /// ([`Lines`]): the lines' own for [`Form::Lines`], and hulled with 0 for
-    /// [`Form::Either`], as `κ = 0` is the executive's other extension there (module docs);
-    /// `None` where they are not enclosed.
-    fn kappa(&self, side: usize, v: Ivl, form: Form) -> Result<Option<(Ivl, Ivl)>> {
+    /// `κ_v` of the lines past the u side `side` (`BoxSide::ALL` order) over `v`
+    /// ([`Lines`]), which turns a corner's lines across the side (module docs): with `(C, W)`
+    /// the lines' curve and `c` its scale, `κ_v = c (C' W − C W') / W²`, the lines' own for
+    /// [`Form::Lines`], and hulled with 0 for [`Form::Either`], as 0 is the product form's;
+    /// `None` where it is not enclosed.
+    fn corner_rate(&self, side: usize, v: Ivl, form: Form) -> Result<Option<Ivl>> {
         let Some(lines) = self.lines.get(side).and_then(Option::as_ref) else {
             return Ok(None);
         };
@@ -524,63 +537,14 @@ impl Net {
         if w.lo.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             return Ok(None);
         }
-        let kappa = lines.scale * c / w;
         let rate = lines.scale * (cv * w - c * wv) / (w * w);
-        let with_zero = |x: Ivl| match form {
-            Form::Lines => x,
-            Form::Either => x.hull(Ivl::from(0.0)),
+        let rate = match form {
+            Form::Lines => rate,
+            Form::Either => rate.hull(Ivl::from(0.0)),
             #[cfg(test)]
             Form::Product => Ivl::from(0.0),
         };
-        let (kappa, rate) = (with_zero(kappa), with_zero(rate));
-        let finite = |x: Ivl| x.lo.is_finite() && x.hi.is_finite();
-        Ok((finite(kappa) && finite(rate)).then_some((kappa, rate)))
-    }
-
-    /// `κ`, `κ_v` and `κ_vv` of the lines past the u side `side` over `v`, as
-    /// [`Net::kappa`] takes the first two: with `(C, W)` the lines' curve and `c` its scale,
-    /// `κ = c C / W`, `κ_v = c (C' W − C W') / W²` and
-    /// `κ_vv = c ((C'' W − C W'') / W² − 2 W' (C' W − C W') / W³)`, each hulled with 0 for
-    /// [`Form::Either`] (the product form's `κ` is 0 at every `v`, and so are its
-    /// derivatives).
-    ///
-    /// # Errors
-    ///
-    /// A cancel.
-    fn kappa2(&self, side: usize, v: Ivl, form: Form) -> Result<Option<[Ivl; 3]>> {
-        let Some(lines) = self.lines.get(side).and_then(Option::as_ref) else {
-            return Ok(None);
-        };
-        let ders = match curve_derivs_over(&lines.curve, v, 2, None) {
-            Ok(d) => d,
-            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                return Err(e)
-            }
-            Err(_) => return Ok(None),
-        };
-        let (Some(d0), Some(d1), Some(d2)) = (ders.first(), ders.get(1), ders.get(2)) else {
-            return Ok(None);
-        };
-        let (c, w, cv, wv, cvv, wvv) = (d0.x, d0.y, d1.x, d1.y, d2.x, d2.y);
-        if w.lo.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return Ok(None);
-        }
-        let numerator = cv * w - c * wv;
-        let kappa = lines.scale * c / w;
-        let rate = lines.scale * numerator / (w * w);
-        let rate2 = lines.scale
-            * ((cvv * w - c * wvv) / (w * w) - Ivl::from(2.0) * wv * numerator / (w * w * w));
-        let with_zero = |x: Ivl| match form {
-            Form::Lines => x,
-            Form::Either => x.hull(Ivl::from(0.0)),
-            #[cfg(test)]
-            Form::Product => Ivl::from(0.0),
-        };
-        let out = [kappa, rate, rate2].map(with_zero);
-        Ok(out
-            .iter()
-            .all(|x| x.lo.is_finite() && x.hi.is_finite())
-            .then_some(out))
+        Ok((rate.lo.is_finite() && rate.hi.is_finite()).then_some(rate))
     }
 
     /// The parts of `[a, b]` in direction `d` (0 for u): on the knots, past each side the
@@ -781,7 +745,7 @@ impl Net {
     /// The point and first partials of the net and its extension (module docs) over
     /// `u × v`, enclosed for either extension the executive may build past a u side;
     /// `None` where they are not (past a side not extended, or as [`Net::partials`] and
-    /// [`Net::kappa`]).
+    /// [`Net::corner_rate`]).
     ///
     /// # Errors
     ///
@@ -832,9 +796,10 @@ impl Net {
     }
 
     /// The jet over one part of a box ([`Net::parts`]): on the knots, the net's own; past a
-    /// u side, `E = G + σ G_u` with `σ = Δu / (1 + |Δu| κ)` ([`Net::kappa`]); past a v side,
-    /// `E + Δv E_v` at that side (module docs), each with its partials, from the net's
-    /// partials at the sides (`Δ` zero along a side the part is on).
+    /// u side, `E = G + σ G_u` with `σ = Δu`; past a v side, `E + Δv E_v` at that side, whose
+    /// `E_v` past a u side too holds `σ_v = −σ |σ| κ_v` ([`Net::corner_rate`], module docs),
+    /// each with its partials, from the net's partials at the sides (`Δ` zero along a side
+    /// the part is on).
     fn part_jet(&self, pu: Part, pv: Part, form: Form, about: Option<Vec3>) -> Result<Option<Jet>> {
         self.part_jet_of(pu, pv, form, about, self.offset)
     }
@@ -884,39 +849,29 @@ impl Net {
             return Ok(Some(jet));
         }
         let xuv = of_v3(g.at(1, 1));
-        let (zero, one) = (Ivl::from(0.0), Ivl::from(1.0));
-        // σ and its partials `σ_u`, `σ_v`, `σ_uv`: (0, 1, 0, 0) on the u knots
-        let (sigma, sigma_u, sigma_v, sigma_uv) = match du {
-            None => (zero, one, zero, zero),
-            Some((d, side)) => {
+        let zero = Ivl::from(0.0);
+        // `σ`, and past a corner `σ_v` and its rate along `σ`: 0 on the u knots
+        let sigma = du.map_or(zero, |(d, _)| d);
+        let (sigma_v, sigma_uv) = match (du, dv) {
+            (Some((d, side)), Some(_)) => {
                 let (v0, v1) = at(pv);
-                let Some((kappa, rate)) = self.kappa(side, Ivl::new(v0, v1), form)? else {
+                let Some(rate) = self.corner_rate(side, Ivl::new(v0, v1), form)? else {
                     return Ok(None);
                 };
-                // `|Δu|`: past the low side Δu ≤ 0
+                // `|σ|`: past the low side σ ≤ 0
                 let far = if side == 0 { zero - d } else { d };
-                let q = one + far * kappa;
-                if q.lo.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    return Ok(None);
-                }
-                let q2 = q * q;
-                (
-                    d / q,
-                    one / q2,
-                    zero - d * far * rate / q2,
-                    zero - Ivl::from(2.0) * far * rate / (q2 * q),
-                )
+                (zero - d * far * rate, zero - Ivl::from(2.0) * far * rate)
             }
+            _ => (zero, zero),
         };
         let ev = dv.map_or(zero, |(d, _)| d);
         // the extension past the u side (or the net, on its knots) and its partials at v
         let e = add(x, scale(xu, sigma));
-        let eu = scale(xu, sigma_u);
         let ev_ = add(add(xv, scale(xuv, sigma)), scale(xu, sigma_v));
-        let euv = add(scale(xuv, sigma_u), scale(xu, sigma_uv));
+        let euv = add(xuv, scale(xu, sigma_uv));
         let jet = Jet {
             p: add(e, scale(ev_, ev)),
-            su: add(eu, scale(euv, ev)),
+            su: add(xu, scale(euv, ev)),
             sv: ev_,
         };
         Ok(Some(jet))
@@ -960,22 +915,15 @@ impl Net {
     /// The point and the first and second partials `[E, E_u, E_v, E_uu, E_uv, E_vv]` of the
     /// net and its extension over one part of a box ([`Net::part_jet`]'s `E`, the point
     /// taken back from `E − about`). On the knots (or beyond a continued side) they are the
-    /// net's own. Past a u side, `E = G + σ G_u` from the net's partials `G` at the side, with
-    /// `σ = s / q`, `q = 1 + |s| κ(v)` (`s = Δu`, [`Net::kappa`] with its first two
-    /// derivatives), whose partials are, `ε` the sign of `s` (`|s| = ε s`):
-    ///
-    /// ```text
-    /// σ_s = 1 / q²,                    σ_ss = −2 ε κ / q³,
-    /// σ_v = −s |s| κ_v / q²,           σ_sv = −2 |s| κ_v / q³,
-    /// σ_vv = −s |s| κ_vv / q² + 2 s |s|² κ_v² / q³,
-    /// σ_ssv = −2 ε κ_v / q³ + 6 ε |s| κ κ_v / q⁴,
-    /// ```
-    ///
-    /// so `E_s = σ_s G_u`, `E_v = G_v + σ_v G_u + σ G_uv`, `E_ss = σ_ss G_u`,
-    /// `E_sv = σ_sv G_u + σ_s G_uv` and `E_vv = G_vv + σ_vv G_u + 2 σ_v G_uv + σ G_uvv`. Past
+    /// net's own. Past a u side, `E = G + σ G_u` from the net's partials `G` at the side, `σ` the
+    /// box's own coordinate: `E_σ = G_u`, `E_v = G_v + σ G_uv`, `E_σσ = 0`, `E_σv = G_uv` and
+    /// `E_vv = G_vv + σ G_uvv`. At a corner `E_v` is the tangent at a constant parameter of the
+    /// built form instead, `G_v + σ G_uv + σ_v G_u` with `σ_v = −σ |σ| κ_v`
+    /// ([`Net::corner_rate`]), so with `ε` the sign of `σ` (`|σ| = ε σ`) its partials along `σ`
+    /// are `E_σv = G_uv − 2 |σ| κ_v G_u` and `E_σσv = −2 ε κ_v G_u`. Past
     /// a v side, `F = E + t E_v` at that side (`t = Δv`): `F_u = E_u + t E_uv`, `F_t = E_v`,
     /// `F_uu = E_uu + t E_uuv`, `F_ut = E_uv`, `F_tt = 0`, with `E_uuv` the net's own on the
-    /// u knots and `σ_ssv G_u + σ_ss G_uv` past a u side.
+    /// u knots.
     ///
     /// # Errors
     ///
@@ -1014,43 +962,32 @@ impl Net {
         let [xu, xv, xuu, xuv, xvv] =
             [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2)].map(|(a, b)| of_v3(g.at(a, b)));
         let (xuuv, xuvv) = (of_v3(g.at(2, 1)), of_v3(g.at(1, 2)));
-        let (zero, one) = (Ivl::from(0.0), Ivl::from(1.0));
+        let zero = Ivl::from(0.0);
         // `E` and its partials, with `E_uuv` for a part past a v side
         let (e, eu, ev, euu, euv, evv, euuv) = match du {
             None => (x, xu, xv, xuu, xuv, xvv, xuuv),
             Some((s, side)) => {
-                let (v0, v1) = at(pv);
-                let Some([kappa, rate, rate2]) = self.kappa2(side, Ivl::new(v0, v1), form)? else {
-                    return Ok(None);
+                // `κ_v`, past a corner alone (`E_vv` is asked only on the v knots)
+                let rate = if dv.is_some() {
+                    let (v0, v1) = at(pv);
+                    match self.corner_rate(side, Ivl::new(v0, v1), form)? {
+                        Some(rate) => rate,
+                        None => return Ok(None),
+                    }
+                } else {
+                    zero
                 };
-                // `ε` and `|s|`: past the low side `s ≤ 0`
-                let sign = if side == 0 { Ivl::from(-1.0) } else { one };
-                let far = sign * s;
-                let q = one + far * kappa;
-                if q.lo.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                    return Ok(None);
-                }
-                let (q2, two) = (q * q, Ivl::from(2.0));
-                let q3 = q2 * q;
-                let sigma = s / q;
-                let sigma_s = one / q2;
-                let sigma_v = zero - s * far * rate / q2;
-                let sigma_ss = zero - two * sign * kappa / q3;
-                let sigma_sv = zero - two * far * rate / q3;
-                let sigma_vv = zero - s * far * rate2 / q2 + two * s * far * far * rate * rate / q3;
-                let sigma_ssv = zero - two * sign * rate / q3
-                    + Ivl::from(6.0) * sign * far * kappa * rate / (q3 * q);
+                // `ε` and `|σ|`: past the low side `σ ≤ 0`
+                let sign = Ivl::from(if side == 0 { -1.0 } else { 1.0 });
+                let (far, two) = (sign * s, Ivl::from(2.0));
                 (
-                    add(x, scale(xu, sigma)),
-                    scale(xu, sigma_s),
-                    add(add(xv, scale(xu, sigma_v)), scale(xuv, sigma)),
-                    scale(xu, sigma_ss),
-                    add(scale(xu, sigma_sv), scale(xuv, sigma_s)),
-                    add(
-                        add(add(xvv, scale(xu, sigma_vv)), scale(xuv, two * sigma_v)),
-                        scale(xuvv, sigma),
-                    ),
-                    add(scale(xu, sigma_ssv), scale(xuv, sigma_ss)),
+                    add(x, scale(xu, s)),
+                    xu,
+                    add(add(xv, scale(xuv, s)), scale(xu, zero - s * far * rate)),
+                    [zero; 3],
+                    add(xuv, scale(xu, zero - two * far * rate)),
+                    add(xvv, scale(xuvv, s)),
+                    scale(xu, zero - two * sign * rate),
                 )
             }
         };
@@ -1126,7 +1063,16 @@ impl Net {
     /// through [`Net::jet_near`]). Returns `None` for an offset net ([`Net::offset`]) or
     /// outside the fast path to fall back to [`Net::jet_as`].
     fn at_fast(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
-        if self.offset.is_some() || !(u.is_finite() && v.is_finite()) {
+        match self.offset {
+            Some(_) => None,
+            None => self.base_fast(u, v),
+        }
+    }
+
+    /// [`Net::at_fast`] of the net itself, whether or not the surface is its offset
+    /// ([`Net::offset`]).
+    fn base_fast(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        if !(u.is_finite() && v.is_finite()) {
             return None;
         }
         let [(u0, u1), (v0, v1)] = self.range;
@@ -1178,6 +1124,18 @@ impl Net {
         };
         let finite = |a: Vec3| a.x.is_finite() && a.y.is_finite() && a.z.is_finite();
         (finite(pt) && finite(su) && finite(sv)).then_some((pt, su, sv))
+    }
+
+    /// The distance the surface lies off the net, for an offset surface of the net
+    /// ([`Net::offset`]'s field); `None` for the net itself.
+    pub(super) fn offset_distance(&self) -> Option<f64> {
+        self.offset
+    }
+
+    /// The net's tolerance: an edge it bounds runs within it of the boundary row the edge lies
+    /// on ([`nets_tangent_over_piece`]).
+    pub(super) fn tolerance(&self) -> f64 {
+        self.tolerance
     }
 
     /// The axis the net's surface is turned about, a point of it and its unit direction: the
@@ -1487,7 +1445,7 @@ impl Net {
     }
 
     /// The point and partials at `(u, v)`, as floating point numbers (for Newton's
-    /// steps), past a u side on the homogeneous lines ([`Form::Lines`]); `None` where
+    /// steps), past a corner on the homogeneous lines ([`Form::Lines`]); `None` where
     /// [`Net::jet`] encloses nothing there.
     fn at(&self, u: f64, v: f64) -> Result<Option<(Vec3, Vec3, Vec3)>> {
         if self.is_closed() {
@@ -1554,6 +1512,9 @@ impl Net {
     /// Newton's start only, for a point of the edge, which lies on the net: an offset's
     /// meeting there is the one near those parameters (an offset is parametrised as its
     /// net), where a start from the knots alone may lie a turn away on a thread's flank.
+    /// A start proves nothing, so its steps are taken in plain numbers ([`Net::base_fast`]),
+    /// the enclosures only where those are not to be had: on the two-sided shell of a loft
+    /// with a waist, enclosing each step was three quarters of the time.
     ///
     /// # Errors
     ///
@@ -1561,6 +1522,9 @@ impl Net {
     fn foot(&self, x: Vec3, start: Option<[f64; 2]>) -> Result<Option<[f64; 2]>> {
         let [(u0, u1), (v0, v1)] = self.range;
         let on = |u: f64, v: f64| -> Result<Option<(Vec3, Vec3, Vec3)>> {
+            if let Some(hit) = self.base_fast(u, v) {
+                return Ok(Some(hit));
+            }
             let (Some(us), Some(vs)) = (self.parts(0, u, u), self.parts(1, v, v)) else {
                 return Ok(None);
             };
@@ -2678,6 +2642,353 @@ pub(super) fn line_meets_piece(
     Ok(Some((tau_piece, tau_mid)))
 }
 
+/// Whether the nets `a` and `b` are tangent at the point `p` of both (a vertex of their faces):
+/// the sine of the angle between their normals at the feet of `p` is at most `sine`, either
+/// way round (a face's net may run either way). `false` where a foot or a normal is not
+/// found.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn nets_tangent_at(a: &Net, b: &Net, p: Vec3, sine: f64) -> Result<bool> {
+    let normal = |n: &Net| -> Result<Option<Vec3>> {
+        let Some(grid) = n.nearest_on_grid(p)? else {
+            return Ok(None);
+        };
+        let Some([u, v]) = n.foot(p, Some([grid.0, grid.1]))? else {
+            return Ok(None);
+        };
+        Ok(n.at(u, v)?.map(|(_, su, sv)| su.cross(sv)))
+    };
+    let (Some(na), Some(nb)) = (normal(a)?, normal(b)?) else {
+        return Ok(false);
+    };
+    let scale = na.length() * nb.length();
+    if !(scale.is_finite() && scale > 0.0) {
+        return Ok(false);
+    }
+    Ok(na.cross(nb).length() <= sine * scale)
+}
+
+/// The most pieces [`nets_tangent_along_shared_row`] encloses for one pair of rows, over all
+/// its halvings: each costs two jets, so a row that is not tangent ends in bounded work.
+const TANGENT_ROW_PIECES: usize = 8192;
+
+/// Whether the nets `a` and `b` are tangent all along the boundary row they share that the edge
+/// curve `edge` runs along over `interval`, within `radius` (its tolerance) of the row
+/// ([`Curve::proved_near`]): tangency along another row the two share says nothing of the edge,
+/// along which the walls may cross (#35649 review).
+///
+/// Pinned by `a_tangent_row_is_taken_only_for_an_edge_along_it`: without the edge's check, an
+/// edge across a wall was taken for the row the walls are tangent along.
+///
+/// # Errors
+///
+/// A cancel; those of the row's extraction.
+pub(super) fn nets_tangent_along_edge(
+    kernel: &Kernel,
+    a: &Net,
+    b: &Net,
+    sine: f64,
+    (edge, interval, radius): (&Curve, &Extent1d, f64),
+) -> Result<bool> {
+    let mut along =
+        |row: &Curve, range: &Extent1d| edge.proved_near(kernel, interval, row, range, radius, &[]);
+    nets_tangent_along_shared_row(kernel, a, b, sine, &mut along)
+}
+
+/// Whether the nets `a` and `b` are tangent all along a boundary row their bases share
+/// ([`Net::shared_row_pairs`]) that `along` takes (offered as `a`'s row curve over its range):
+/// along the row, the normals of both at the same parameter, enclosed over pieces of it
+/// ([`Net::jet`]), are within the angle whose sine is `sine`. An offset's normal is its base's,
+/// so offsets of the two by one distance are tangent there too. The whole row is enclosed, not
+/// sampled (#35649 review): walls whose normals agree at the row's ends may part between them.
+/// A piece whose enclosure is too wide to decide is halved, as both nets read the same parameter
+/// there, and so is one over which no jet is enclosed; [`TANGENT_ROW_PIECES`] bounds the pieces
+/// of one call, so a row that is not tangent costs a bounded amount of work.
+///
+/// # Errors
+///
+/// A cancel; those of the row's extraction and of `along`.
+fn nets_tangent_along_shared_row(
+    kernel: &Kernel,
+    a: &Net,
+    b: &Net,
+    sine: f64,
+    along: &mut dyn FnMut(&Curve, &Extent1d) -> Result<bool>,
+) -> Result<bool> {
+    if !(sine.is_finite() && sine > 0.0 && sine < 1.0) {
+        return Ok(false);
+    }
+    for (sa, sb, reversed) in a.shared_row_pairs(b) {
+        let (Some((_, knots, _)), Some(fixed_a), Some(fixed_b)) = (
+            a.row_polygon(sa),
+            a.side_parameter(sa),
+            b.side_parameter(sb),
+        ) else {
+            continue;
+        };
+        // the row must be the one asked about: checked first, as it is cheaper than the
+        // enclosure of the whole row
+        let Some((row, range)) = a.row_curve(sa)? else {
+            continue;
+        };
+        if !along(&row, &range)? {
+            continue;
+        }
+        let proved = proved_along_row(kernel, knots, &mut |k0, k1| {
+            // the piece on `b`'s row: the same parameters, or `1 - t` where the rows run
+            // against each other (on [0, 1], as `same_row` requires)
+            let (j0, j1) = if reversed {
+                (1.0 - k1, 1.0 - k0)
+            } else {
+                (k0, k1)
+            };
+            let along_a = Ivl::from(k0).hull(Ivl::from(k1));
+            let along_b = Ivl::from(j0).hull(Ivl::from(j1));
+            let (Some(ja), Some(jb)) = (
+                a.jet_on_side(sa, fixed_a, along_a)?,
+                b.jet_on_side(sb, fixed_b, along_b)?,
+            ) else {
+                // no jet over the whole piece (a row of a loft's waist, #35649): halved, as a
+                // piece too wide to decide is
+                return Ok(false);
+            };
+            let (na, nb) = (cross(ja.su, ja.sv), cross(jb.su, jb.sv));
+            let least = |n: I3| n.iter().map(|x| x.mig() * x.mig()).sum::<f64>();
+            let apart = length_bound(cross(na, nb));
+            // `|na × nb| <= sine |na| |nb|`, squared, with a margin for the rounding of the
+            // products on the right
+            let room = sine * sine * least(na) * least(nb) * (1.0 - 1e-12);
+            Ok(apart.is_finite() && apart * apart <= room)
+        })?;
+        if proved {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `holds` is proved all along a row with the knots `knots`: over each of its spans, a
+/// piece it does not prove halved until it does, at most [`TANGENT_ROW_PIECES`] pieces in all and
+/// none that no longer narrows. A cancel is seen between the pieces, each of which costs an
+/// enclosure or two (#35649 review).
+///
+/// # Errors
+///
+/// A cancel; those of `holds`.
+fn proved_along_row(
+    kernel: &Kernel,
+    knots: &[f64],
+    holds: &mut dyn FnMut(f64, f64) -> Result<bool>,
+) -> Result<bool> {
+    let mut pieces: Vec<(f64, f64)> = Vec::new();
+    for w in knots.windows(2) {
+        if let &[k0, k1] = w {
+            if k1 > k0 {
+                pieces.push((k0, k1));
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(false);
+    }
+    let mut budget = TANGENT_ROW_PIECES;
+    while let Some((k0, k1)) = pieces.pop() {
+        if budget == 0 {
+            return Ok(false);
+        }
+        budget -= 1;
+        kernel.check_cancelled(super::LOCAL_OP)?;
+        if holds(k0, k1)? {
+            continue;
+        }
+        let mid = k0 + (k1 - k0) * 0.5;
+        if !(mid > k0 && mid < k1) {
+            return Ok(false);
+        }
+        pieces.push((k0, mid));
+        pieces.push((mid, k1));
+    }
+    Ok(true)
+}
+
+/// Whether the edge curve `edge` over `interval` runs along a boundary row of each of the nets
+/// `a` and `b`, the rows of their bases ([`Curve::proved_near`]): the least of `radius`,
+/// `10 radius` and `100 radius` within which it is proved for both, or `None`. Then every
+/// piece of it lies along the row its middle's foot is on, and the edge within that radius of
+/// both bases. [`nets_tangent_over_piece`]'s shortcut is taken only for such an edge, with the
+/// radius proved (#35649 review): an edge that leaves the row, or one whose bases lie away from
+/// it, keeps the certificate's answer. The wider radii are tried because a `false` from
+/// `proved_near` proves nothing: its pieces can be too coarse to show `radius` for an edge that
+/// does lie on the row (the waist edges of #35649's lofts, on their rows to the last bits at
+/// every point sampled, are proved only at ten times the nets' tolerance). The piece's window
+/// grows with the radius, so the shortcut stays sound at any of them.
+///
+/// Pinned by `a_tangent_piece_is_taken_only_for_an_edge_along_both_rows`: without it, an edge
+/// across a wall, one leaving the row and one beside displaced bases were all taken. And by the
+/// engine's `shell_regressions::every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume`:
+/// with `radius` alone, four of its shells of a loft's waist are refused.
+///
+/// # Errors
+///
+/// A cancel; those of the rows' extraction.
+pub(super) fn edge_along_rows(
+    kernel: &Kernel,
+    a: &Net,
+    b: &Net,
+    (edge, interval, radius): (&Curve, &Extent1d, f64),
+) -> Result<Option<f64>> {
+    let mut proved = radius;
+    for net in [a, b] {
+        let mut least = None;
+        'radii: for r in [radius, 10.0 * radius, 100.0 * radius] {
+            for side in 0..4 {
+                let Some((row, range)) = net.row_curve(side)? else {
+                    continue;
+                };
+                if edge.proved_near(kernel, interval, &row, &range, r, &[])? {
+                    least = Some(r);
+                    break 'radii;
+                }
+            }
+        }
+        let Some(r) = least else {
+            return Ok(None);
+        };
+        proved = proved.max(r);
+    }
+    Ok(Some(proved))
+}
+
+/// Whether the nets `a` and `b` are tangent over one piece of the edge they meet at
+/// (`over`, `mid` and `h` as [`section_nets_meet`] takes them): the normals of both, each
+/// enclosed over the span of its own boundary row the piece runs over ([`Net::jet`]), are
+/// within the angle whose sine is `sine`.
+///
+/// The edge lies along a boundary row of each net, which the caller proves for the whole edge
+/// ([`edge_along_rows`]); the rows here are the ones the middle's foot is on. The piece
+/// is found on that row by its length: every point of it lies within `L = |c'| |h|` of the
+/// middle's point along the edge (`c'` enclosed over the piece), and the edge within `r` of
+/// the row (`along`, the radius the caller proved it at, and at least the nets' tolerance),
+/// so a window of the row's parameter around the foot whose least speed `m` gives
+/// `m w >= L + 2 r` on each side, or that ends where the row does,
+/// holds the whole piece. The two rows need not be one curve.
+///
+/// Where two walls turn tangent at one end of their edge (a loft from a polygon to a
+/// circle, #35649), the crossing of their offsets runs into a double root at that end, which
+/// no box proves: the pieces next to it, halved until their normals agree within the
+/// tangency tolerance, are tangent instead.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn nets_tangent_over_piece(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    sine: f64,
+    along: f64,
+) -> Result<bool> {
+    if !(sine.is_finite() && sine > 0.0 && sine < 1.0 && along.is_finite() && along >= 0.0) {
+        return Ok(false);
+    }
+    let r = along.max(a.tolerance).max(b.tolerance);
+    let reach = round_up(length_bound(over.p_rate) * h.mag() + 2.0 * r);
+    if !reach.is_finite() {
+        return Ok(false);
+    }
+    let p = middle(mid.p);
+    let (Some(ja), Some(jb)) = (
+        row_jet_over_piece(a, p, reach)?,
+        row_jet_over_piece(b, p, reach)?,
+    ) else {
+        return Ok(false);
+    };
+    let (na, nb) = (cross(ja.su, ja.sv), cross(jb.su, jb.sv));
+    let least = |n: I3| n.iter().map(|x| x.mig() * x.mig()).sum::<f64>();
+    let apart = length_bound(cross(na, nb));
+    // `|na × nb| <= sine |na| |nb|`, squared, with a margin for the rounding of the products
+    let room = sine * sine * least(na) * least(nb) * (1.0 - 1e-12);
+    Ok(apart.is_finite() && apart * apart <= room)
+}
+
+/// The jet of `n` over the span of the boundary row through the foot of `p` that holds every
+/// point of the row within arc length `reach` of the foot ([`nets_tangent_over_piece`]), or
+/// `None` where the foot is on no boundary row, or no such span is enclosed.
+///
+/// # Errors
+///
+/// A cancel.
+fn row_jet_over_piece(n: &Net, p: Vec3, reach: f64) -> Result<Option<Jet>> {
+    let Some([u, v]) = n.foot(p, None)? else {
+        return Ok(None);
+    };
+    let [(u0, u1), (v0, v1)] = n.range;
+    // the side the foot stands on: sides 0 and 1 stand at u0 and u1 and run along v
+    let near = |x: f64, end: f64, lo: f64, hi: f64| (x - end).abs() <= 1e-9 * (hi - lo).abs();
+    let side = if near(u, u0, u0, u1) {
+        0
+    } else if near(u, u1, u0, u1) {
+        1
+    } else if near(v, v0, v0, v1) {
+        2
+    } else if near(v, v1, v0, v1) {
+        3
+    } else {
+        return Ok(None);
+    };
+    let Some(fixed) = n.side_parameter(side) else {
+        return Ok(None);
+    };
+    let (s, lo, hi) = if side < 2 { (v, v0, v1) } else { (u, u0, u1) };
+    // the least speed along the row over a span of it
+    let speed = |j: &Jet| -> f64 {
+        let r = if side < 2 { j.sv } else { j.su };
+        sqrt(r.iter().map(|x| x.mig() * x.mig()).sum::<f64>())
+    };
+    let Some(at_foot) = n.jet_on_side(side, fixed, Ivl::from(s))? else {
+        return Ok(None);
+    };
+    // The row must stand where the foot does: a foot near a side in parameter only (a span
+    // compressed to a sliver of the range) can lie far from that side in space, whose normals
+    // are then not the edge's (#35649 review).
+    let Some((on_net, _, _)) = n.at(u, v)? else {
+        return Ok(None);
+    };
+    let (row_off, foot_off) = (
+        length_bound(sub(at_foot.p, point(p))),
+        (on_net - p).length() + n.tolerance,
+    );
+    if row_off.is_nan() || foot_off.is_nan() || row_off > foot_off {
+        return Ok(None);
+    }
+    let m0 = speed(&at_foot);
+    if !(m0.is_finite() && m0 > 0.0) {
+        return Ok(None);
+    }
+    let mut w = 2.0 * reach / m0;
+    for _ in 0..4 {
+        let (k0, k1) = ((s - w).max(lo), (s + w).min(hi));
+        if !(k0 <= s && s <= k1) {
+            return Ok(None);
+        }
+        let Some(j) = n.jet_on_side(side, fixed, Ivl::new(k0, k1))? else {
+            return Ok(None);
+        };
+        // each side reaches past the piece, or ends where the row does (a margin for the
+        // rounding of the products)
+        let m = speed(&j) * (1.0 - 1e-12);
+        if (k0 <= lo || m * (s - k0) >= reach) && (k1 >= hi || m * (k1 - s) >= reach) {
+            return Ok(Some(j));
+        }
+        w *= 2.0;
+    }
+    Ok(None)
+}
+
 /// Where the plane `(origin, normal)` and the nets `a` and `b` meet, near the vertex `p`:
 /// an upper bound on the distance from `p` of a meeting proved by Krawczyk's test on
 /// `A(ua, va) − B(ub, vb) = 0`, `normal · (A − origin) = 0` (module docs), or `None`.
@@ -3351,24 +3662,199 @@ impl Net {
         {
             return Vec::new();
         }
-        (0..4)
-            .filter(|&a| {
-                let Some((da, ka, pa)) = self.row_polygon(a) else {
-                    return false;
+        let mut sides: Vec<usize> = Vec::new();
+        for (a, _, _) in self.shared_row_pairs(other) {
+            if !sides.contains(&a) {
+                sides.push(a);
+            }
+        }
+        sides
+    }
+
+    /// The pairs of boundary rows (this net's side, `other`'s side, whether they run against
+    /// each other) whose stored definitions are identical ([`same_row`]), offsets or not: the
+    /// one rule [`Net::shared_rows`] and [`nets_tangent_along_shared_row`] take.
+    pub(super) fn shared_row_pairs(&self, other: &Self) -> Vec<(usize, usize, bool)> {
+        let mut out = Vec::new();
+        for a in 0..4 {
+            let Some((da, ka, pa)) = self.row_polygon(a) else {
+                continue;
+            };
+            for b in 0..4 {
+                let Some((db, kb, pb)) = other.row_polygon(b) else {
+                    continue;
                 };
-                (0..4).any(|b| {
-                    let Some((db, kb, pb)) = other.row_polygon(b) else {
-                        return false;
-                    };
-                    da == db
-                        && ka.len() == kb.len()
-                        && pa.len() == pb.len()
-                        && [false, true].into_iter().any(|reversed| {
-                            same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed)
-                        })
+                if da != db || ka.len() != kb.len() || pa.len() != pb.len() {
+                    continue;
+                }
+                for reversed in [false, true] {
+                    if same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed) {
+                        out.push((a, b, reversed));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The boundary row of `side` (`BoxSide::ALL` order) as a curve over its parameter range:
+    /// the net's iso-curve there, the row [`Net::row_polygon`] reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of the iso-curve's extraction.
+    fn row_curve(&self, side: usize) -> Result<Option<(Curve, Extent1d)>> {
+        let [(u0, u1), (v0, v1)] = self.range;
+        let (at, direction, lo, hi) = match side {
+            0 => (u0, Direction::V, v0, v1),
+            1 => (u1, Direction::V, v0, v1),
+            2 => (v0, Direction::U, u0, u1),
+            3 => (v1, Direction::U, u0, u1),
+            _ => return Ok(None),
+        };
+        let curve = extract_iso_crv(&self.nurb, at, direction)?;
+        Ok(Some((
+            Curve::from(BSplineCurve::from_nurb(curve, 3, false)),
+            Extent1d::from_min_max(lo, hi),
+        )))
+    }
+
+    /// The sides (`BoxSide::ALL` order) whose boundary row, on this offset, lies on `plane` within
+    /// `tolerance` because the net is tangent to the plane there: a loft's curved wall beside a
+    /// flat one, both moved by one distance (#21312). Along such a row the offset touches the plane
+    /// and does not cross it, so no box proves their meeting; the row itself is it.
+    ///
+    /// Every point `x` of the net's own row stands `d` below the plane (`d` the offset, below as
+    /// the net's normal runs), within half the tolerance: its control points do, and it lies in
+    /// their hull. The net's unit normal `n` is enclosed all along the row
+    /// ([`proved_along_row`]) at an angle `t` to the plane's of `sin t` at most `sine` and
+    /// `|d| sin^2 t` at most the other half. So the offset's point `x + d n` lies within the
+    /// tolerance of the plane, as `1 - cos t <= sin^2 t`. None for a net that is no offset
+    /// ([`Net::rows_through`] has its rows).
+    ///
+    /// Pinned by `a_curved_walls_row_is_on_the_flat_wall_it_is_tangent_to`.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn tangent_rows_on(
+        &self,
+        kernel: &Kernel,
+        plane: super::Tangent,
+        sine: f64,
+        tolerance: f64,
+    ) -> Result<Vec<usize>> {
+        let mut out = Vec::new();
+        let Some(d) = self.offset.filter(|d| d.is_finite() && *d != 0.0) else {
+            return Ok(out);
+        };
+        let half = 0.5 * tolerance;
+        // the largest `sin^2 t` the two halves above allow
+        let most = (sine * sine).min(half / d.abs());
+        if !(most > 0.0 && most < 1.0) {
+            return Ok(out);
+        }
+        let normal = point(plane.raw);
+        // the net itself, whose normal the offset runs along
+        let base = Self {
+            offset: None,
+            ..self.clone()
+        };
+        for side in 0..4 {
+            let (Some((_, knots, polygon)), Some(fixed)) =
+                (base.row_polygon(side), base.side_parameter(side))
+            else {
+                continue;
+            };
+            // the plane moved back by the offset, whichever way the net's normal runs
+            let back = |way: f64| super::Tangent {
+                point: plane.point - plane.normal * (way * d),
+                ..plane
+            };
+            let below = |way: f64| {
+                polygon.iter().all(|&[x, y, z, w]| {
+                    w > 0.0
+                        && super::plane_distance(Vec3::new(x / w, y / w, z / w), back(way)) <= half
                 })
-            })
-            .collect()
+            };
+            let Some(way) = [1.0, -1.0].into_iter().find(|&way| below(way)) else {
+                continue;
+            };
+            let tangent = proved_along_row(kernel, knots, &mut |k0, k1| {
+                let along = Ivl::from(k0).hull(Ivl::from(k1));
+                let Some(jet) = base.jet_on_side(side, fixed, along)? else {
+                    return Ok(false);
+                };
+                let n = cross(jet.su, jet.sv);
+                let least = |n: I3| n.iter().map(|x| x.mig() * x.mig()).sum::<f64>();
+                let apart = length_bound(cross(n, normal));
+                // `|n x m|^2 <= most |n|^2 |m|^2`, with a margin for the rounding on the right,
+                // and `n` running the way the row was found below the plane
+                let room = most * least(n) * least(normal) * (1.0 - 1e-12);
+                Ok(apart.is_finite()
+                    && apart * apart <= room
+                    && (dot(n, normal) * Ivl::from(way)).is_positive())
+            })?;
+            if tangent {
+                out.push(side);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the edge curve `edge` runs over `interval` along the net's boundary row of `side`,
+    /// within `radius` of it ([`Curve::proved_near`]).
+    ///
+    /// # Errors
+    ///
+    /// A cancel; those of the row's extraction.
+    pub(super) fn row_runs_along(
+        &self,
+        kernel: &Kernel,
+        side: usize,
+        (edge, interval, radius): (&Curve, &Extent1d, f64),
+    ) -> Result<bool> {
+        match self.row_curve(side)? {
+            Some((row, range)) => edge.proved_near(kernel, interval, &row, &range, radius, &[]),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether the net's own boundary row of `side`, before any offset, passes `p` within
+    /// `tolerance` ([`Net::row_near`]).
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    pub(super) fn base_row_passes(&self, side: usize, p: Vec3, tolerance: f64) -> Result<bool> {
+        let base = Self {
+            offset: None,
+            ..self.clone()
+        };
+        Ok(base.row_near(side, p)?.is_some_and(|d| d <= tolerance))
+    }
+
+    /// The parameter a boundary row of `side` (`BoxSide::ALL` order) stands at: u at the
+    /// first two, v at the last two.
+    fn side_parameter(&self, side: usize) -> Option<f64> {
+        let [(u0, u1), (v0, v1)] = self.range;
+        match side {
+            0 => Some(u0),
+            1 => Some(u1),
+            2 => Some(v0),
+            3 => Some(v1),
+            _ => None,
+        }
+    }
+
+    /// The jet over a boundary row of `side` standing at `fixed`, along the row's own
+    /// parameter `along` ([`Net::jet`]).
+    fn jet_on_side(&self, side: usize, fixed: f64, along: Ivl) -> Result<Option<Jet>> {
+        if side < 2 {
+            self.jet(Ivl::from(fixed), along)
+        } else {
+            self.jet(along, Ivl::from(fixed))
+        }
     }
 }
 
@@ -3990,6 +4476,173 @@ mod tests {
         );
     }
 
+    /// Two walls sharing the row x = 0, z = 0 along y (A's side u = 1, B's side u = 0): A is
+    /// the plane z = 0; B leaves the row along +x, flat at the row's ends (y = ±5) but rising
+    /// by `rise` over its middle. With a rise, both walls are tangent at the row's ends, as
+    /// [`nets_tangent_at`] sees there, but not between them, where B's normal leans by about
+    /// `rise / 2`: [`nets_tangent_along_shared_row`] refuses it (#35649 review). Without a rise
+    /// B is the plane on, and the whole row is tangent.
+    #[test]
+    fn walls_tangent_only_at_their_rows_ends_are_not_tangent_along_it() {
+        let k = Kernel::default();
+        let wall = |x: f64, rise: f64| {
+            vec![
+                CPoint::new(x, -5.0, 0.0, NOW),
+                CPoint::new(x, 0.0, rise, NOW),
+                CPoint::new(x, 5.0, 0.0, NOW),
+            ]
+        };
+        let patch = |rows: Vec<Vec<CPoint>>| {
+            let patch = Patch::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        let sine = 1e-3;
+        let a = patch(vec![wall(-1.0, 0.0), wall(0.0, 0.0)]);
+        let bent = patch(vec![wall(0.0, 0.0), wall(1.0, 0.5)]);
+        let flat = patch(vec![wall(0.0, 0.0), wall(1.0, 0.0)]);
+        assert_eq!(a.shared_row_pairs(&bent), vec![(1, 0, false)]);
+        for y in [-5.0, 5.0] {
+            let end = Vec3::new(0.0, y, 0.0);
+            assert!(nets_tangent_at(&a, &bent, end, sine).unwrap(), "{y}");
+        }
+        assert!(!nets_tangent_along_shared_row(
+            &Kernel::default(),
+            &a,
+            &bent,
+            sine,
+            &mut |_, _| Ok(true)
+        )
+        .unwrap());
+        assert!(nets_tangent_along_shared_row(
+            &Kernel::default(),
+            &a,
+            &flat,
+            sine,
+            &mut |_, _| Ok(true)
+        )
+        .unwrap());
+    }
+
+    /// (#35649 review) The walls of the test above without a rise, tangent along the row x = 0,
+    /// z = 0 they share: an edge along that row is taken ([`nets_tangent_along_edge`]); an edge
+    /// across the first wall (y = 0, x from -1 to 0, which meets the row only at its end) is
+    /// not, though the walls are tangent along their shared row. Without the edge's check, the
+    /// second was taken too.
+    #[test]
+    fn a_tangent_row_is_taken_only_for_an_edge_along_it() {
+        let k = Kernel::default();
+        let wall = |x: f64| {
+            vec![
+                CPoint::new(x, -5.0, 0.0, NOW),
+                CPoint::new(x, 0.0, 0.0, NOW),
+                CPoint::new(x, 5.0, 0.0, NOW),
+            ]
+        };
+        let patch = |rows: Vec<Vec<CPoint>>| {
+            let patch = Patch::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        let (a, flat) = (
+            patch(vec![wall(-1.0), wall(0.0)]),
+            patch(vec![wall(0.0), wall(1.0)]),
+        );
+        let line = |p: crate::math::Point3, q: crate::math::Point3| {
+            let c =
+                Curve::from(crate::curve::line::Line::create_line_segment(3, p, q, None).unwrap());
+            let range = c.natural_interval();
+            (c, range)
+        };
+        let point = crate::math::Point3::new;
+        let (along_row, row_range) = line(point(0.0, -5.0, 0.0), point(0.0, 5.0, 0.0));
+        let (across, across_range) = line(point(-1.0, 0.0, 0.0), point(0.0, 0.0, 0.0));
+        let sine = 1e-3;
+        assert!(
+            nets_tangent_along_edge(&k, &a, &flat, sine, (&along_row, &row_range, 1e-5)).unwrap()
+        );
+        assert!(
+            !nets_tangent_along_edge(&k, &a, &flat, sine, (&across, &across_range, 1e-5)).unwrap()
+        );
+    }
+
+    /// (#35649 review) The tangent piece shortcut is taken only for an edge proved to run along a
+    /// boundary row of each net ([`edge_along_rows`]). The walls of the test above, tangent
+    /// along x = 0: an edge along that row is taken; an edge across the first wall, one that
+    /// leaves the row (from its end at y = -5 to x = 0.5 at y = 5), and the edge along the row
+    /// beside the same walls moved up by 1 (bases away from the edge) are not. With the check
+    /// switched off, all four were taken.
+    #[test]
+    fn a_tangent_piece_is_taken_only_for_an_edge_along_both_rows() {
+        let k = Kernel::default();
+        let wall = |x: f64, z: f64| {
+            vec![
+                CPoint::new(x, -5.0, z, NOW),
+                CPoint::new(x, 0.0, z, NOW),
+                CPoint::new(x, 5.0, z, NOW),
+            ]
+        };
+        let patch = |rows: Vec<Vec<CPoint>>| {
+            let patch = Patch::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        let a = patch(vec![wall(-1.0, 0.0), wall(0.0, 0.0)]);
+        let flat = patch(vec![wall(0.0, 0.0), wall(1.0, 0.0)]);
+        let a_up = patch(vec![wall(-1.0, 1.0), wall(0.0, 1.0)]);
+        let flat_up = patch(vec![wall(0.0, 1.0), wall(1.0, 1.0)]);
+        let line = |p: crate::math::Point3, q: crate::math::Point3| {
+            let c =
+                Curve::from(crate::curve::line::Line::create_line_segment(3, p, q, None).unwrap());
+            let range = c.natural_interval();
+            (c, range)
+        };
+        let point = crate::math::Point3::new;
+        let tol = 1e-5;
+        let (along, along_range) = line(point(0.0, -5.0, 0.0), point(0.0, 5.0, 0.0));
+        let (across, across_range) = line(point(-1.0, 0.0, 0.0), point(0.0, 0.0, 0.0));
+        let (leaving, leaving_range) = line(point(0.0, -5.0, 0.0), point(0.5, 5.0, 0.0));
+        assert!(edge_along_rows(&k, &a, &flat, (&along, &along_range, tol))
+            .unwrap()
+            .is_some());
+        assert!(
+            edge_along_rows(&k, &a, &flat, (&across, &across_range, tol))
+                .unwrap()
+                .is_none(),
+            "an edge across the first wall"
+        );
+        assert!(
+            edge_along_rows(&k, &a, &flat, (&leaving, &leaving_range, tol))
+                .unwrap()
+                .is_none(),
+            "an edge leaving the row"
+        );
+        assert!(
+            edge_along_rows(&k, &a_up, &flat_up, (&along, &along_range, tol))
+                .unwrap()
+                .is_none(),
+            "bases 1 away from the edge"
+        );
+    }
+
     /// The plane x = `x` as a bilinear net over y in [−5, 5], z in [−5, 5].
     fn plane_net_at_x(x: f64) -> Surface {
         plane_net_at_height(x, 0.0)
@@ -4233,26 +4886,48 @@ mod tests {
         }
     }
 
-    /// The distance of `x`, the built extension's point at `(u, v)`, from the model's
-    /// extension of `form` (module docs): on the v knots the model's point at `(u, v)` (past
-    /// a u side the parameters are the construction's own); past a v side, from the line
-    /// `E + λ E_v` the model runs from that side at `u` (the built extension runs the same
-    /// line at another pace).
-    fn model_distance(n: &Net, form: Form, x: Vec3, (u, v): (f64, f64)) -> f64 {
+    /// The distance of `built`'s point at `(u, v)` from the model's extension of `form` (module
+    /// docs). Past a u side the model's coordinate is the pace `σ` along `G_u`, read off the
+    /// built point on the row at `v` (or at the v side it is past): the foot of that point on
+    /// the line `G + σ G_u`. On the v knots the distance is then the model's point's at
+    /// `(σ, v)`; past a v side, from the line `E + λ E_v` the model runs from that side at `σ`
+    /// (the built extension runs the same line at another pace).
+    fn model_distance(
+        n: &Net,
+        form: Form,
+        built: &dyn Fn(f64, f64) -> Vec3,
+        (u, v): (f64, f64),
+    ) -> f64 {
         let at = |u: f64, v: f64| {
             let j = n
                 .jet_as(Ivl::from(u), Ivl::from(v), form, None)
                 .unwrap()
                 .unwrap();
-            (middle(j.p), middle(j.sv))
+            (middle(j.p), middle(j.su), middle(j.sv))
         };
-        let [_, (v0, v1)] = n.range;
+        let foot = |x: Vec3, from: Vec3, along: Vec3| (x - from).dot(along) / along.dot(along);
+        let [(u0, u1), (v0, v1)] = n.range;
+        let row = if v < v0 {
+            v0
+        } else if v > v1 {
+            v1
+        } else {
+            v
+        };
+        let side = if u < u0 { u0 } else { u1 };
+        let pace = if (u0..=u1).contains(&u) {
+            u
+        } else {
+            let (g, gu, _) = at(side, row);
+            side + foot(built(u, row), g, gu)
+        };
+        let x = built(u, v);
         if (v0..=v1).contains(&v) {
-            return (at(u, v).0 - x).length();
+            return (at(pace, v).0 - x).length();
         }
-        let (e, ev) = at(u, if v < v0 { v0 } else { v1 });
-        let r = x - e;
-        (r - ev * (r.dot(ev) / ev.dot(ev))).length()
+        // the direction the lines take past the v side, `σ_v` in it (a corner's jet alone holds it)
+        let ((e, _, _), (_, _, ev)) = (at(pace, row), at(pace, v));
+        (x - e - ev * foot(x, e, ev)).length()
     }
 
     /// The points of `source` extended `Ruled` by `distance` on every side
@@ -4269,6 +4944,12 @@ mod tests {
             .surface;
         let dom = built.natural_uv_domain_with_nurb(&k).unwrap();
         let (lo, hi) = (dom.min(), dom.max());
+        let point_at = |u: f64, v: f64| {
+            let x = built
+                .evaluate_point(&k, crate::geom::vector2d::Point2::new(u, v))
+                .unwrap();
+            Vec3::new(x.x, x.y, x.z)
+        };
         let mut out = Vec::new();
         for i in 0..=8 {
             for j in 0..=8 {
@@ -4277,11 +4958,7 @@ mod tests {
                 if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
                     continue;
                 }
-                let x = built
-                    .evaluate_point(&k, crate::geom::vector2d::Point2::new(u, v))
-                    .unwrap();
-                let x = Vec3::new(x.x, x.y, x.z);
-                out.push(((u, v), model_distance(&n, form, x, (u, v))));
+                out.push(((u, v), model_distance(&n, form, &point_at, (u, v))));
             }
         }
         out
@@ -4465,6 +5142,45 @@ mod tests {
             tau.lo <= 0.5 + 1e-12 && 0.5 - 1e-12 <= tau.hi && tau.hi - tau.lo < 1e-9,
             "{tau:?}"
         );
+    }
+
+    /// A line that crosses the uneven bump's extension 15 to 17 mm past its side, where the two
+    /// forms the executive may build have the same point at parameters far apart: the meeting is
+    /// proved, as the box is taken on the pace along the side's tangent line, which the two
+    /// share. The line runs along the normal of the extension at `G + 2 G_u`, from 0.5 mm below
+    /// it, so it meets the extension 0.5 along it, and the extension's offset by `d` at
+    /// `0.5 + d`.
+    ///
+    /// Pinned: with the box on the forms' own parameter (their weight rate hulled with 0) no
+    /// meeting is proved, the two forms' points at one parameter being 7 to 28 mm apart.
+    #[test]
+    fn a_line_meets_a_long_extension_whichever_form_is_built() {
+        let k = Kernel::default();
+        let n = net(&k, &uneven_bump());
+        // the extension's point `G + 2 G_u` on the row at `v`, from the net on its knots
+        let row = |v: f64| {
+            let (g, gu, _) = n.at(1.0, v).unwrap().unwrap();
+            (g + gu * 2.0, gu)
+        };
+        for v in [0.2, 0.5, 0.9] {
+            let (x, gu) = row(v);
+            let h = 1e-5;
+            let along_v = (row(v + h).0 - row(v - h).0) * (0.5 / h);
+            let normal = gu.cross(along_v).unitize().unwrap();
+            let x0 = x - normal * 0.5;
+            for d in [0.0, 1.0, -1.0] {
+                let mut moved = n.clone();
+                moved.offset = (d != 0.0).then_some(d);
+                let guess = Cell::new(None);
+                let tau = line_meets(&moved, (point(x0), point(normal)), (x0, normal), &guess)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("no meeting proved at v = {v}, offset {d}"));
+                assert!(
+                    (tau.mid() - 0.5 - d).abs() < 1e-8 && tau.hi - tau.lo < 1e-6,
+                    "v = {v}, offset {d}: {tau:?}"
+                );
+            }
+        }
     }
 
     /// The plane z = 2, the quarter cylinder and the plane x = 1 as a net meet at

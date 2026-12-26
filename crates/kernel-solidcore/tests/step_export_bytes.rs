@@ -275,6 +275,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
     ("tests/step-regressions/rod_doubled_edge.step", "f62a5527aa22d610"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
+    ("tests/step-regressions/shell_ruled_loft_circle_to_slot.step", "5b2bbc909d344836"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),

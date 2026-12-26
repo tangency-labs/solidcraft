@@ -13,6 +13,7 @@
 //! - in the overhang: `[7.5 + t, 22.5 − t] × [17.5 − t, 17.5 + o − t] × [35 + t, 42.5 − t]`
 //!
 //! The shell's volume is the solid's volume less those three boxes.
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Session;
 
@@ -171,7 +172,12 @@ fn a_shell_that_opens_no_face_seals_its_void() {
 /// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
 /// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused
 /// and the solid stays. When it builds, expect two shells and between 4 and 5.46 mm³: the outside
-/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm.
+/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm. Since the offset's
+/// boundary starts lie on the surface (#34749) the offset reaches a whole hollow. SMLib's check
+/// refuses it for an edge tolerance past the B-rep's (tests #59 and #82), or, once the stitch's
+/// wide seams are mated, the offset reaches the round's extension along its spine, which the
+/// kernel builds only on a whole section so far. Each of these refusals keeps the solid; a solid
+/// handed back unchanged, or an internal error, fails.
 #[test]
 fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchanged() {
     let mut s = crate::session();
@@ -182,8 +188,17 @@ fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchang
         json!({"edges": [[0, -1, 3]], "radius": 0.14, "type": "variable", "radius2": 0.14, "start": [1, 0, 3], "mid": [[0.5, 0.28]]}),
     );
     let solid = volume(&s);
-    let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
-    assert!(error.contains("cavity"), "{error}");
+    let refused = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err();
+    // an internal error carries its reason's words too: it is told apart by its kind first
+    assert!(!matches!(refused, solidcraft_engine::EngineError::Internal(..)), "an internal error, not a refusal: {refused}");
+    let error = refused.to_string();
+    assert!(
+        error.contains("cavity")
+            || error.contains("SmBrep::Test #59 ")
+            || error.contains("SmBrep::Test #82 ")
+            || error.contains("only on its whole section"),
+        "{error}"
+    );
     assert_eq!(volume(&s), solid, "the solid stays as it was");
 }
 
@@ -882,6 +897,628 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }
 
+/// `shell-loft-both-ends-open-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// #20595 loft (`tests/step-regressions/shell_ruled_loft_circle_to_slot.step`) shelled 3 mm
+/// inward with both end planes open, 42844.095 mm³, saved in this folder so that it names the
+/// STEP by its path in the repository. #34749 mates the seam the stitch left
+/// apart and bridges its outline's gaps, which gives this shell 42839.312 mm³: 4.8 mm³ less, on
+/// the smooth curve the walls from 2 to 4 mm follow, where 0.69.0's value sat above it
+/// (@bherbruck's check on #34749). Opened now, it shows 0.69.0's tube at first; the rebuild then
+/// says the tube came out differently and shows this build's, as an open does for a body of a
+/// linked part (`cmd/open_saved_model.rs`'s notes).
+#[test]
+fn a_loft_shelled_with_both_ends_open_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-loft-both-ends-open-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 42844.095), "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "one tube");
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 42839.312), "rebuilt by this build: {rebuilt}");
+}
+
+/// #20595: shells of a loft from a circle to a rounded rectangle whose neighbouring side faces
+/// are tangent only within the tangency tolerance (a few tenths of a degree apart along their
+/// long edges; `tests/step-regressions/shell_ruled_loft_circle_to_slot.step`). Every wall from 1
+/// to 5 mm must build one closed sound body whose volume lies within the wall times the
+/// outside it lines (the walls narrow inward, so a little less); 2.5 and 3 mm were refused
+/// (edge tolerance over the B-rep's), 3.8 and 4 mm as an ambiguous bridge because the surface
+/// intersector returned one section twice (#34749), 5 mm by SMLib's test #13 on two offset trims
+/// bent within their tolerance and then on the merge of two planar faces after it (#34749), and
+/// 2 mm must not break while they are fixed. A 30 mm wall, wider than the circle's radius of 25 mm, cannot fit: it is refused as
+/// too thick, and a thinner wall the refusal names must build. No wall is refused
+/// for an edge or vertex tolerance past the B-rep's (SMLib's tests #59 and #82), which the
+/// second try with mated tangent edges is for. Every case is run and every failure listed
+/// together, so one run shows the whole state.
+#[test]
+fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
+    const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/shell_ruled_loft_circle_to_slot.step");
+    let shell = |t: f64| -> Result<(Session, f64), String> {
+        let mut s = crate::session();
+        s.execute("file.insert_step", &json!({"path": FILE})).map_err(|e| format!("insert: {e}"))?;
+        let outside = volume_and_area(&s).1;
+        // an internal error carries its reason's words too: it is told apart by its kind
+        s.execute("solid.shell", &json!({"body": "ruled loft", "faces": [[0, 0, 30]], "thickness": format!("{t} mm"), "direction": "inside"}))
+            .map_err(|e| if matches!(e, solidcraft_engine::EngineError::Internal(..)) { format!("internal error: {e}") } else { e.to_string() })?;
+        Ok((s, outside))
+    };
+    // One closed sound body whose volume lies within the wall times the outside it lines.
+    let judge = |t: f64, s: &Session, outside: f64, failures: &mut Vec<String>| {
+        let st = s.model.state();
+        if st.bodies.len() != 1 {
+            failures.push(format!("{t} mm: {} bodies", st.bodies.len()));
+            return;
+        }
+        let body = &st.bodies[0].body;
+        if body.shell_count() != 1 {
+            failures.push(format!("{t} mm: {} shells", body.shell_count()));
+        }
+        let invalid = body.validity();
+        if !invalid.is_empty() {
+            failures.push(format!("{t} mm: invalid: {invalid:?}"));
+        }
+        // The open face is the circle at y = 0; the walls line the rest of the outside.
+        let lined = outside - std::f64::consts::PI * 25.0 * 25.0;
+        let got = volume(s);
+        if !(got < t * lined && got > 0.85 * t * lined) {
+            failures.push(format!("{t} mm: volume {got}, want within 0.85 to 1 x {}", t * lined));
+        }
+    };
+    let mut failures = Vec::new();
+    for t in [1.0, 2.0, 2.5, 3.0, 3.5, 3.8, 4.0, 4.5, 5.0] {
+        let (s, outside) = match shell(t) {
+            Ok(done) => done,
+            Err(e) => {
+                // edges left wider than the B-rep allows are what the second try with mated
+                // tangent edges is for: a refusal still naming them is that try not reached
+                if e.contains("SmBrep::Test #59 ") || e.contains("SmBrep::Test #82 ") {
+                    failures.push(format!("{t} mm: refused for edge or vertex tolerance (tests #59/#82)"));
+                }
+                failures.push(format!("{t} mm: refused: {e}"));
+                continue;
+            }
+        };
+        judge(t, &s, outside, &mut failures);
+    }
+    match shell(30.0) {
+        Ok(_) => failures.push("30 mm: built, though the walls cannot fit".into()),
+        Err(e) if e.starts_with("internal error: ") => failures.push(format!("30 mm: an internal error, not a refusal: {e}")),
+        // the wall the refusal names must be a wall (finite, positive, thinner than 30 mm) and
+        // build as every wall above does, not only be accepted; only a refusal that names no wall
+        // is taken as a plain "too thick" (#34749 review)
+        Err(e) => match e.rsplit_once("a wall of ").and_then(|(_, rest)| rest.strip_suffix(" mm builds")) {
+            Some(named) => match named.parse::<f64>() {
+                Ok(w) if w.is_finite() && w > 0.0 && w < 30.0 => match shell(w) {
+                    Ok((s, outside)) => judge(w, &s, outside, &mut failures),
+                    Err(again) => failures.push(format!("30 mm: the refusal names {w} mm, which is refused too: {again}")),
+                },
+                _ => failures.push(format!("30 mm: the refusal names a wall no shell can have: {e}")),
+            },
+            None if e.contains("too thick") => {}
+            None => failures.push(format!("30 mm: refused, but not as too thick: {e}")),
+        },
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// #21312: a loft from a 70 × 50 rectangle with 12 mm rounded corners on XY up to a 20 mm
+/// circle 17.5 mm above, shelled outward, was refused ("how far its neighbours extend to meet
+/// it has no certified bound"): its walls are B-spline nets tangent across the seams of the
+/// rounded corners, and the bottom plane meets them on a knot line where their speed jumps.
+/// Closed (its void sealed inside) and with the bottom open, at 1 and 3 mm it shells into one
+/// valid body. The shell
+/// holds at least the slab of normals over the faces that grow, their area times the wall (the
+/// walls curve outward); and every point of the outward offset lies within `t / cos(φ / 2)` of
+/// the loft, `φ` the largest turn of the normal across an edge (at the bottom rim, under 136°:
+/// less than 3 t), so it lies inside the loft's box grown by 3 t on every side.
+#[test]
+fn an_outward_shell_of_a_loft_from_a_rounded_rectangle_to_a_circle_builds() {
+    for (open, t) in [(false, 1.0), (false, 3.0), (true, 1.0), (true, 3.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-35, -25], "p1": [35, 25], "radius": 12}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 17.5, "name": "Top"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "body_name": "Body1"}));
+        let (solid, area) = volume_and_area(&s);
+        // the two points the shell's checks below classify: the loft's inside, which becomes the
+        // shell's void, and a point over its top, inside the top's wall once it grows; the loft
+        // itself holds the first and not the second, so an unchanged loft fails both
+        let (void, wall) = (cad_values::Vec3::new(0.0, 0.0, 8.0), cad_values::Vec3::new(0.0, 0.0, 17.5 + t / 2.0));
+        {
+            let st = s.model.state();
+            let loft = &st.bodies[0].body;
+            assert_eq!(loft.classify_point(void).unwrap(), solidcraft_kernel::PointClass::Inside);
+            assert_eq!(loft.classify_point(wall).unwrap(), solidcraft_kernel::PointClass::Outside);
+        }
+        let faces = if open { json!([[0, 0, 0]]) } else { json!([]) };
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": "outside"}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "open {open}, {t} mm: {errors:?}");
+        {
+            let st = s.model.state();
+            assert_eq!(st.bodies.len(), 1, "one body");
+            let body = &st.bodies[0].body;
+            // closed, the loft's void is sealed inside: an outer and an inner shell
+            assert_eq!(body.shell_count(), if open { 1 } else { 2 }, "open {open}, {t} mm");
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            // the loft's inside is the void, open at the bottom or sealed, and the top's wall
+            // stands over the top face (#35649 review: with the bottom open, the counts and the
+            // volume bounds alone also hold for the loft unchanged)
+            assert_eq!(body.classify_point(void).unwrap(), solidcraft_kernel::PointClass::Outside, "open {open}, {t} mm: the void");
+            assert_eq!(body.classify_point(wall).unwrap(), solidcraft_kernel::PointClass::Inside, "open {open}, {t} mm: the top's wall");
+        }
+        let (got, _) = volume_and_area(&s);
+        // with the bottom open, the bottom (the rectangle less its corners' (4 - pi) 12²) grows no wall
+        let grown = if open { area - (70.0 * 50.0 - (4.0 - std::f64::consts::PI) * 144.0) } else { area };
+        let r = 3.0 * t;
+        let most = (70.0 + 2.0 * r) * (50.0 + 2.0 * r) * (17.5 + 2.0 * r) - solid;
+        assert!(got > grown * t && got < most, "open {open}, {t} mm: shell volume {got}, at least {} and less than {most}", grown * t);
+    }
+}
+
+/// The opening ends in an inside corner, on the step's flat: the wall on that flat runs right up
+/// to the opening. It ended 5 mm short of it, with no warning, where the open face was pushed out
+/// before the cut. In section (xz) the solid is 40 × 10 + 20 × 10 = 600 mm², 30 mm long.
+///
+/// - Outside, 2 mm: the outer shape is 44 × 14 + 22 × 10 = 836 mm² in section, 34 mm long.
+/// - Both sides, 2 mm: the outer shape is 42 × 12 + 21 × 10 = 714 mm², 32 mm long, and the hollow
+///   38 × 8 + 19 × 10 = 494 mm², 28 mm long.
+#[test]
+fn a_shell_grown_outward_keeps_the_wall_beside_an_opening_in_an_inside_corner() {
+    for (direction, want) in [("outside", 836.0 * 34.0 - 600.0 * 30.0), ("both", 714.0 * 32.0 - 494.0 * 28.0)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 20, "width": 30, "height": 10, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [[20, 15, 15]], "thickness": 2, "direction": direction}));
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "{direction}: volume {got}, want {want}");
+    }
+}
+
+/// #35649: every outward and two-sided shell of the hard lofts the case generator makes that
+/// this PR builds and main refused ("how far its neighbours extend to meet it has no certified
+/// bound"), and every outward or two-sided shell of the same bodies main already built, each
+/// checked for one sound body (shelled closed, an outer and an inner shell; opened, one shell)
+/// with a volume bounded from the body's own geometry, not from a run (#35649 review):
+///
+/// - Both sides, the wall `t` centred on the surface: by Steiner's formula the volume between
+///   the offsets at `±t/2` is `A t + (t³/12) ∫ K dA`, the mean-curvature terms cancelling, `A`
+///   the area of the faces that grow. The Gaussian term is under `4π t³/12` per turn of the
+///   normal, and the rims add or take wedges of at most `t²/2` per unit of rim length, so the
+///   volume lies within 5 % of `A t` for these walls (at most 3 mm, rims under 400 mm).
+/// - Outward: `A t + t² ∫ H dA + (t³/3) ∫ K dA` plus the rims' wedges. The issue's and the
+///   leaning loft are convex (`H ≥ 0`), so the volume is at least `A t`; the waisted loft is a
+///   saddle at its waist, whose concave radius is at least its smallest section's corner,
+///   6 mm, so at least `A t (1 − t / 6)`. Every point of the outward offset lies within
+///   `t / cos(φ / 2) < 3 t` of the body (`φ` under 136° at its rims, as in the test above), so
+///   the shell lies inside the body's box grown by `3 t` on every side, less the body. The flat
+///   loft's wall leans out by 29 mm over its 9 mm of height, 17.2° from its bottom, so there it
+///   is `t / sin(17.2° / 2) < 7 t`.
+///
+/// The bodies: the issue's rounded rectangle to a circle, a waisted loft of three sections, and a
+/// leaning ellipse to a circle; a hexagon, a square and a long flat rectangle to a circle; the
+/// issue's loft with its circle off centre, tilted by 30°, and 600 mm away from the origin. They are
+/// shelled closed, with the bottom open and with the top open,
+/// at 0.5 to 3 mm (the four that take over 15 s in a release build stay in the local case runs).
+/// A change to the reach of B-spline walls that refuses one of them again, or builds it into a
+/// shape whose volume leaves these bounds, fails here and names the case. The cases run on
+/// threads, as each is its own session.
+#[test]
+fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
+    let bodies: &[(&str, &str)] = &[
+        (
+            "issue",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-35, -25], \"p1\": [35, 25], \"radius\": \"12\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 17.5], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"20\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "waist",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-30, -20], \"p1\": [30, 20], \"radius\": \"8\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 20], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"14\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 40], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-22, -22], \"p1\": [22, 22], \"radius\": \"6\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}, {\"sketch\": 3}]}}]",
+        ),
+        (
+            "lean",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.ellipse\", \"params\": {\"center\": [0, 0], \"major\": [30, 0], \"minor_radius\": 18}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 35], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [12, 6], \"radius\": \"10\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "hex",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.polygon.inscribed\", \"params\": {\"center\": [0, 0], \"radius\": 25, \"sides\": 6}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 30], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"15\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "square",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-25.0, -25.0], \"p1\": [25.0, 25.0], \"radius\": \"5\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 25], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"15\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "flat",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-45.0, -20.0], \"p1\": [45.0, 20.0], \"radius\": \"6\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 9], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"16\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "off",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-35.0, -25.0], \"p1\": [35.0, 25.0], \"radius\": \"12\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 17.5], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [8, 5], \"radius\": \"18\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "tilt",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [0.8660254037844387, 0, -0.49999999999999994], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-35.0, -25.0], \"p1\": [35.0, 25.0], \"radius\": \"12\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [8.749999999999998, 0.0, 15.155444566227677], \"x_dir\": [0.8660254037844387, 0, -0.49999999999999994], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"20\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "far",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [500, -300, 200], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-35.0, -25.0], \"p1\": [35.0, 25.0], \"radius\": \"12\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [500, -300, 217.5], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"20\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+    ];
+    // (body, its box's sides in mm, the smallest radius its waist is concave at, the area in
+    // mm² of its bottom and its top, the faces a shell opening them grows no wall on)
+    let pi = std::f64::consts::PI;
+    let geometry: &[(&str, [f64; 3], Option<f64>, f64, f64)] = &[
+        ("issue", [70.0, 50.0, 17.5], None, 70.0 * 50.0 - (4.0 - pi) * 144.0, pi * 400.0),
+        ("waist", [60.0, 40.0, 40.0], Some(6.0), 60.0 * 40.0 - (4.0 - pi) * 64.0, 44.0 * 44.0 - (4.0 - pi) * 36.0),
+        ("lean", [60.0, 36.0, 35.0], None, pi * 30.0 * 18.0, pi * 100.0),
+        // hexagon and square are shelled to both sides only: their boxes are not used
+        ("hex", [50.0, 50.0, 30.0], None, 1.5 * 3f64.sqrt() * 625.0, pi * 225.0),
+        ("square", [50.0, 50.0, 25.0], None, 50.0 * 50.0 - (4.0 - pi) * 25.0, pi * 225.0),
+        ("flat", [90.0, 40.0, 9.0], None, 90.0 * 40.0 - (4.0 - pi) * 36.0, pi * 256.0),
+        ("off", [70.0, 50.0, 17.5], None, 70.0 * 50.0 - (4.0 - pi) * 144.0, pi * 324.0),
+        ("tilt", [70.0, 50.0, 40.0], None, 70.0 * 50.0 - (4.0 - pi) * 144.0, pi * 400.0),
+        ("far", [70.0, 50.0, 17.5], None, 70.0 * 50.0 - (4.0 - pi) * 144.0, pi * 400.0),
+    ];
+    // (case, body, faces left open, direction, wall in mm, refused on main)
+    let cases: &[(&str, &str, &str, &str, &str, bool)] = &[
+        ("issue_bottom_outside_0.5", "issue", "[[0, 0, 0]]", "outside", "0.5", true),
+        ("issue_bottom_outside_1", "issue", "[[0, 0, 0]]", "outside", "1", true),
+        ("issue_bottom_outside_2", "issue", "[[0, 0, 0]]", "outside", "2", true),
+        ("issue_bottom_outside_3", "issue", "[[0, 0, 0]]", "outside", "3", true),
+        ("issue_closed_both_0.5", "issue", "[]", "both", "0.5", true),
+        ("issue_closed_both_1", "issue", "[]", "both", "1", true),
+        ("issue_closed_both_2", "issue", "[]", "both", "2", true),
+        ("issue_closed_both_3", "issue", "[]", "both", "3", true),
+        ("issue_closed_outside_0.5", "issue", "[]", "outside", "0.5", true),
+        ("issue_closed_outside_1", "issue", "[]", "outside", "1", true),
+        ("issue_closed_outside_2", "issue", "[]", "outside", "2", true),
+        ("issue_closed_outside_3", "issue", "[]", "outside", "3", true),
+        ("issue_bottom_both_2", "issue", "[[0, 0, 0]]", "both", "2", true),
+        ("issue_bottom_both_3", "issue", "[[0, 0, 0]]", "both", "3", true),
+        ("issue_top_both_0.5", "issue", "[[0, 0, 17.5]]", "both", "0.5", true),
+        ("issue_top_both_1", "issue", "[[0, 0, 17.5]]", "both", "1", true),
+        ("issue_top_both_2", "issue", "[[0, 0, 17.5]]", "both", "2", true),
+        ("issue_top_both_3", "issue", "[[0, 0, 17.5]]", "both", "3", true),
+        ("issue_top_outside_0.5", "issue", "[[0, 0, 17.5]]", "outside", "0.5", true),
+        ("issue_top_outside_2", "issue", "[[0, 0, 17.5]]", "outside", "2", true),
+        ("issue_top_outside_3", "issue", "[[0, 0, 17.5]]", "outside", "3", true),
+        ("waist_bottom_outside_0.5", "waist", "[[0, 0, 0]]", "outside", "0.5", true),
+        ("waist_closed_both_0.5", "waist", "[]", "both", "0.5", true),
+        ("waist_closed_both_1", "waist", "[]", "both", "1", true),
+        ("waist_closed_outside_0.5", "waist", "[]", "outside", "0.5", true),
+        ("waist_bottom_both_0.5", "waist", "[[0, 0, 0]]", "both", "0.5", true),
+        ("waist_bottom_both_1", "waist", "[[0, 0, 0]]", "both", "1", true),
+        ("waist_top_both_0.5", "waist", "[[0, 0, 40]]", "both", "0.5", true),
+        ("waist_top_both_1", "waist", "[[0, 0, 40]]", "both", "1", true),
+        ("waist_top_outside_0.5", "waist", "[[0, 0, 40]]", "outside", "0.5", true),
+        ("hex_top_both_1", "hex", "[[0, 0, 30]]", "both", "1", true),
+        ("hex_top_both_3", "hex", "[[0, 0, 30]]", "both", "3", true),
+        ("square_top_both_1", "square", "[[0, 0, 25]]", "both", "1", true),
+        ("square_top_both_2.5", "square", "[[0, 0, 25]]", "both", "2.5", true),
+        ("flat_top_both_1", "flat", "[[0, 0, 9]]", "both", "1", true),
+        ("flat_top_outside_1", "flat", "[[0, 0, 9]]", "outside", "1", true),
+        ("flat_closed_outside_1", "flat", "[]", "outside", "1", true),
+        ("flat_bottom_outside_2.5", "flat", "[[0, 0, 0]]", "outside", "2.5", true),
+        ("off_top_both_2.5", "off", "[[8, 5, 17.5]]", "both", "2.5", true),
+        ("tilt_top_both_2.5", "tilt", "[[8.75, 0, 15.155444566227677]]", "both", "2.5", true),
+        ("far_top_both_2.5", "far", "[[500, -300, 217.5]]", "both", "2.5", true),
+        ("lean_bottom_both_0.5", "lean", "[[0, 0, 0]]", "both", "0.5", false),
+        ("lean_bottom_both_1", "lean", "[[0, 0, 0]]", "both", "1", false),
+        ("lean_bottom_both_2", "lean", "[[0, 0, 0]]", "both", "2", false),
+        ("lean_bottom_both_3", "lean", "[[0, 0, 0]]", "both", "3", false),
+        ("lean_bottom_outside_0.5", "lean", "[[0, 0, 0]]", "outside", "0.5", false),
+        ("lean_bottom_outside_1", "lean", "[[0, 0, 0]]", "outside", "1", false),
+        ("lean_bottom_outside_2", "lean", "[[0, 0, 0]]", "outside", "2", false),
+        ("lean_bottom_outside_3", "lean", "[[0, 0, 0]]", "outside", "3", false),
+        ("lean_closed_both_0.5", "lean", "[]", "both", "0.5", false),
+        ("lean_closed_both_1", "lean", "[]", "both", "1", false),
+        ("lean_closed_both_2", "lean", "[]", "both", "2", false),
+        ("lean_closed_both_3", "lean", "[]", "both", "3", false),
+        ("lean_closed_outside_0.5", "lean", "[]", "outside", "0.5", false),
+        ("lean_closed_outside_1", "lean", "[]", "outside", "1", false),
+        ("lean_closed_outside_2", "lean", "[]", "outside", "2", false),
+        ("lean_closed_outside_3", "lean", "[]", "outside", "3", false),
+        ("lean_top_both_0.5", "lean", "[[12, 6, 35]]", "both", "0.5", false),
+        ("lean_top_both_1", "lean", "[[12, 6, 35]]", "both", "1", false),
+        ("lean_top_both_2", "lean", "[[12, 6, 35]]", "both", "2", false),
+        ("lean_top_both_3", "lean", "[[12, 6, 35]]", "both", "3", false),
+        ("lean_top_outside_0.5", "lean", "[[12, 6, 35]]", "outside", "0.5", false),
+        ("lean_top_outside_1", "lean", "[[12, 6, 35]]", "outside", "1", false),
+        ("lean_top_outside_2", "lean", "[[12, 6, 35]]", "outside", "2", false),
+        ("lean_top_outside_3", "lean", "[[12, 6, 35]]", "outside", "3", false),
+    ];
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = cases
+            .iter()
+            .map(|&(name, body, faces, direction, t, _)| {
+                scope.spawn(move || -> Result<(), String> {
+                    let (_, commands) = bodies.iter().find(|(b, _)| *b == body).ok_or("no body")?;
+                    let commands: Vec<serde_json::Value> = serde_json::from_str(commands).map_err(|e| e.to_string())?;
+                    let mut s = crate::session();
+                    for c in &commands {
+                        s.execute(c["command"].as_str().unwrap_or(""), &c["params"]).map_err(|e| format!("{name}: {c}: {e}"))?;
+                    }
+                    let faces: serde_json::Value = serde_json::from_str(faces).map_err(|e| e.to_string())?;
+                    let before =
+                        s.model.state().bodies.first().map(|b| solidcraft_kernel::measure(&b.body)).ok_or("no body")?.map_err(|e| e.to_string())?;
+                    let shell = json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": direction});
+                    s.execute("solid.shell", &shell).map_err(|e| format!("{name}: refused: {e}"))?;
+                    let st = s.model.state();
+                    let [b] = st.bodies.as_slice() else {
+                        return Err(format!("{name}: {} bodies", st.bodies.len()));
+                    };
+                    // shelled closed, the body keeps its inside as a void: an outer and an inner shell
+                    let shells = if faces.as_array().is_some_and(Vec::is_empty) { 2 } else { 1 };
+                    if b.body.shell_count() != shells || !b.body.validity().is_empty() {
+                        return Err(format!("{name}: {} shells, {:?}", b.body.shell_count(), b.body.validity()));
+                    }
+                    let got = solidcraft_kernel::measure(&b.body).map_err(|e| e.to_string())?.volume;
+                    let &(_, [l, w, h], concave, bottom, top) = geometry.iter().find(|g| g.0 == body).ok_or("no geometry")?;
+                    let t: f64 = t.parse().map_err(|_| "wall")?;
+                    // the faces that grow: every face but those left open
+                    let open = if name.contains("_bottom_") {
+                        bottom
+                    } else if name.contains("_top_") {
+                        top
+                    } else {
+                        0.0
+                    };
+                    let a = before.area - open;
+                    let (low, high) = if direction == "both" {
+                        (0.95 * a * t, 1.05 * a * t)
+                    } else {
+                        let r = if body == "flat" { 7.0 } else { 3.0 } * t;
+                        let low = concave.map_or(a * t, |c| a * t * (1.0 - t / c));
+                        (low, (l + 2.0 * r) * (w + 2.0 * r) * (h + 2.0 * r) - before.volume)
+                    };
+                    if !(got > low && got < high) {
+                        return Err(format!("{name}: volume {got}, outside ({low}, {high}) from the body's area {a} and wall {t}"));
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        runs.into_iter().filter_map(|r| r.join().unwrap_or_else(|_| Err("panicked".into())).err()).collect()
+    });
+    assert!(failures.is_empty(), "{} of {} shells: {failures:#?}", failures.len(), cases.len());
+}
+
+/// #21312: the issue's loft as a tube, its bottom and its top both left open and its wall 2 mm
+/// about the surface, and what is built on it afterwards. Each side wall is there twice, under its own
+/// name on the outside and as the shell's `inner` one inside, and the two ends keep the names of
+/// the faces that were left open: a later feature that names one finds it. A hole drilled across
+/// passes through the wall twice, and a new wall thickness rebuilds the shell and the hole. The
+/// volumes are the walls' area times the thickness (within 5 %, as in the test above).
+///
+/// Refused before: the inner wall was made by pushing the open ends out past the opening, which
+/// walls that meet in a tangent at the circle do not allow.
+#[test]
+fn a_two_sided_tube_of_a_loft_keeps_its_names_and_takes_a_hole_and_a_new_wall() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-35, -25], "p1": [35, 25], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 17.5, "name": "Top"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "body_name": "Body1"}));
+    let names = |s: &mut Session| -> std::collections::BTreeSet<String> {
+        let faces = s.execute("model.faces", &json!({"body": "Body1"})).unwrap();
+        faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
+    };
+    let before = names(&mut s);
+    let ends: Vec<&String> = before.iter().filter(|n| n.ends_with(":start") || n.ends_with(":end")).collect();
+    assert_eq!((before.len(), ends.len()), (10, 2), "{before:?}");
+    let pi = std::f64::consts::PI;
+    let walls = volume_and_area(&s).1 - (70.0 * 50.0 - (4.0 - pi) * 144.0) - pi * 400.0;
+    run(
+        &mut s,
+        "solid.shell",
+        json!({"body": "Body1", "faces": [[0, 0, 0], [0, 0, 17.5]], "thickness": "2 mm", "direction": "both", "name": "Tube"}),
+    );
+    let judge = |s: &Session, t: f64, holed: bool| {
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{t} mm, hole {holed}: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "{t} mm, hole {holed}");
+        let body = &st.bodies[0].body;
+        assert_eq!(body.shell_count(), 1, "{t} mm, hole {holed}");
+        assert!(body.validity().is_empty(), "{t} mm, hole {holed}: {:?}", body.validity());
+        // open from end to end, and open to the side along the hole
+        for z in [0.1, 8.0, 17.4] {
+            let at = body.classify_point(cad_values::Vec3::new(0.0, 0.0, z)).unwrap();
+            assert_eq!(at, solidcraft_kernel::PointClass::Outside, "{t} mm, hole {holed}: the axis at {z}");
+        }
+        let (got, a) = volume_and_area(s);
+        // the hole takes a disc of 3 mm radius out of each of the two walls it passes, longer
+        // the more they lean; they lean by under 60°, so at most twice that
+        let disc = 2.0 * pi * 9.0 * t;
+        let (low, high) = if holed { (0.95 * walls * t - 2.0 * disc, 1.05 * walls * t - disc) } else { (0.95 * walls * t, 1.05 * walls * t) };
+        assert!(got > low && got < high, "{t} mm, hole {holed}: volume {got}, area {a}, outside ({low}, {high})");
+        got
+    };
+    let whole = judge(&s, 2.0, false);
+    // The shell's own feature id, off one of its walls' names, then every name derived from it.
+    let after = names(&mut s);
+    let shell = after.iter().find_map(|n| n.split_once(":inner(")).map(|(id, _)| id.to_string()).expect("an inner wall");
+    let mut want = before.clone();
+    want.extend(before.iter().filter(|n| !ends.contains(n)).map(|n| format!("{shell}:inner({n})")));
+    assert_eq!(after, want);
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 200, "base": [-100, 0, 8], "axis": "X", "operation": "cut"}));
+    let holed = judge(&s, 2.0, true);
+    assert!(holed < whole, "{holed} of {whole}");
+    for t in [1.0, 3.0, 2.0] {
+        run(&mut s, "timeline.edit", json!({"feature": "Tube", "set": {"thickness": format!("{t} mm")}}));
+        let again = judge(&s, t, true);
+        assert!(t != 2.0 || (again - holed).abs() < 1e-6 * holed, "back at 2 mm: {again}, before {holed}");
+    }
+}
+
+/// #34749, found by @bherbruck: the four corners of #20595's lofted body shell alike. The body is
+/// the same on both sides of x = 0 and of z = 30, so the four quarters of its shell hold the same
+/// volume, whatever the right volume is. At these four walls the offsets of a corner and of the
+/// flat face beside it cross in several curves that leave one point near the open end, and the
+/// short stem below goes with any one of them. The mate took the curve that had the stem: at one
+/// or two corners the wrong one, up to 4.6 mm from the edge's offset, and the shell came out 1.9 to
+/// 25 mm^3 too large with nothing said.
+///
+/// Equal quarters alone would also hold if all four corners went wrong alike, so the whole is
+/// checked too. Each volume is four times a quarter whose corner is right, and lies within
+/// 0.01 mm^3 of the curve through the volumes of the walls beside it.
+#[test]
+fn the_four_corners_of_a_lofted_shell_are_alike() {
+    let walls = [(3.45, 55_393.188), (3.55, 56_832.800), (3.75, 59_684.840), (4.9, 75_389.696)];
+    quarters_are_alike(&walls.map(|(t, whole)| (ROUND_END, t, whole)));
+}
+
+/// #34749: two walls of that shell can meet at a thousandth of a radian, and the edge between them
+/// then steps sideways by a few micrometres where the error of the two offsets crosses it. The
+/// step is within the edge's tolerance, but it turns on too small a radius for SMLib's check, which
+/// refused these walls: 4.05 and 4.3 mm with the round end open, five with both ends open. The
+/// kernel bridges the step (`heal_trim_cusps`).
+///
+/// Each volume lies within 0.002 mm^3 of the curve through the volumes of the walls beside it.
+#[test]
+fn a_lofted_shell_whose_edge_steps_sideways_builds() {
+    let round = [(4.05, 63_895.311), (4.3, 67_342.486)];
+    let both = [(3.8, 53_470.958), (4.05, 56_724.951), (4.15, 58_017.429), (4.2, 58_661.714), (4.35, 60_586.752)];
+    let round = round.map(|(t, whole)| (ROUND_END, t, whole));
+    quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
+}
+
+/// #34749: the dome of #25995, hollowed. The dome is a loft through 15 arches, each a cosine from
+/// its ridge down to a straight foot 3 mm high. `main` refuses these walls: 2 and 2.9 mm with the
+/// wide end open, 1 mm with the narrow end open, and 2.999 and 4 mm with the bottom open. The last
+/// two stand for one branch of an intersection traced twice, which was taken for two.
+///
+/// From 2.999 mm up the walls with an end open stay refused, as on `main`: the inset of the foot
+/// closes along a part of its length there.
+///
+/// The shells run as they do in the app for a design with "Certify geometry" off, the setting of a
+/// new design. With it on the offset of the dome's roof is not proved within its bound, at any of
+/// these walls and at thinner ones, and the shell is refused (on `main` as well).
+#[test]
+fn the_dome_of_25995_shells() {
+    solidcraft_kernel::rigor::following_designs(shell_the_dome);
+}
+
+/// [`the_dome_of_25995_shells`].
+fn shell_the_dome() {
+    // each arch's half width, foot, ridge and half width at the bottom, 13 mm apart
+    const ARCHES: [[f64; 4]; 15] = [
+        [19.0, -1.0, 5.0, 19.0],
+        [27.0, 0.0, 9.0, 26.0],
+        [34.0, 0.0, 13.0, 31.0],
+        [41.0, 1.0, 16.0, 37.0],
+        [47.0, 1.0, 19.0, 42.0],
+        [51.0, 2.0, 21.0, 45.0],
+        [54.0, 2.0, 22.0, 47.0],
+        [56.0, 2.0, 23.0, 49.0],
+        [57.0, 2.0, 23.0, 50.0],
+        [56.0, 2.0, 22.0, 49.0],
+        [54.0, 1.0, 21.0, 47.0],
+        [50.0, 1.0, 18.0, 44.0],
+        [46.0, 0.0, 16.0, 41.0],
+        [40.0, 0.0, 12.0, 36.0],
+        [33.0, -1.0, 9.0, 30.0],
+    ];
+    let rounded = |x: f64| (x * 1e4 + 0.5).floor() / 1e4;
+    let mut s = crate::session();
+    for (i, [half, foot, ridge, bottom]) in ARCHES.into_iter().enumerate() {
+        let arch: Vec<[f64; 2]> = (0..=40)
+            .map(|j| {
+                let y = half - f64::from(j) * half / 20.0;
+                let up = (ridge - foot) * (std::f64::consts::FRAC_PI_2 * y / half).det_cos();
+                [rounded(y), rounded(foot + up)]
+            })
+            .collect();
+        let base = json!([arch[40], [-bottom, -17], [-bottom, -20], [bottom, -20], [bottom, -17], arch[0]]);
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 13 * i, "name": format!("S{i}")}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": arch}));
+        run(&mut s, "sketch.line", json!({"points": base}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections: Vec<_> = (0..ARCHES.len()).map(|i| json!({"sketch": format!("S{i}")})).collect();
+    run(&mut s, "solid.loft", json!({"sections": sections, "body_name": "Dome"}));
+    let whole = volume(&s);
+    assert!((whole - 512_638.887).abs() < 0.001, "the dome holds {whole}");
+    let (wide, narrow, bottom) = ([182.0, 0.0, -7.87], [0.0, 0.0, -8.3], [168.27, 8.17, -20.0]);
+    let walls =
+        [(wide, 2.0, 81_123.140), (wide, 2.9, 115_475.059), (narrow, 1.0, 42_082.184), (bottom, 2.999, 82_459.756), (bottom, 4.0, 107_989.483)];
+    let mut failures = Vec::new();
+    for (open, t, want) in walls {
+        let shell = json!({"body": "Dome", "faces": [open], "thickness": format!("{t} mm"), "direction": "inside", "tangent_chain": true});
+        if let Err(e) = s.execute("solid.shell", &shell) {
+            failures.push(format!("{t} mm open at {open:?}: refused: {e}"));
+            continue;
+        }
+        sound(&s);
+        let got = volume(&s);
+        // (a volume that cannot be measured is not a number, and is no match)
+        let same = (got - want).abs() <= 0.01;
+        if !same {
+            failures.push(format!("{t} mm open at {open:?}: {got:.3} mm^3, want {want:.3}"));
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The end faces of #20595's loft that a shell opens.
+const ROUND_END: &[[i32; 3]] = &[[0, 0, 30]];
+const BOTH_ENDS: &[[i32; 3]] = &[[0, 0, 30], [0, 80, 30]];
+
+/// Shells #20595's loft open at each of the ends to each wall (mm), cuts the shell at x = 0 and at
+/// z = 30, and holds the four quarters to one volume (0.01 mm^3) and to the whole (0.05 mm^3).
+fn quarters_are_alike(shells: &[(&[[i32; 3]], f64, f64)]) {
+    const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/shell_ruled_loft_circle_to_slot.step");
+    let mut failures = Vec::new();
+    for &(open, t, whole) in shells {
+        let case = format!("{t} mm, {} open", if open.len() == 1 { "round end" } else { "both ends" });
+        let mut s = crate::session();
+        run(&mut s, "file.insert_step", json!({"path": FILE}));
+        let shell = json!({"body": "ruled loft", "faces": open, "thickness": format!("{t} mm"), "direction": "inside"});
+        if let Err(e) = s.execute("solid.shell", &shell) {
+            failures.push(format!("{case}: refused: {e}"));
+            continue;
+        }
+        run(&mut s, "solid.split_body", json!({"body": "ruled loft", "plane": "YZ"}));
+        let halves: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        for half in &halves {
+            run(&mut s, "solid.split_body", json!({"body": half, "plane": {"origin": [0, 0, 30], "normal": [0, 0, 1]}}));
+        }
+        let quarters: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        if halves.len() != 2 || quarters.len() != 4 {
+            failures.push(format!("{case}: {} halves, {} quarters", halves.len(), quarters.len()));
+            continue;
+        }
+        let (least, most) = quarters.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        if most - least > 0.01 {
+            failures.push(format!("{case}: the quarters differ by {:.3} mm^3: {quarters:.3?}", most - least));
+        }
+        let got: f64 = quarters.iter().sum();
+        if (got - whole).abs() > 0.05 {
+            failures.push(format!("{case}: {got:.3} mm^3 in all, want {whole:.3}"));
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The volume and outside area of the one body.
+fn volume_and_area(s: &Session) -> (f64, f64) {
+    let st = s.model.state();
+    let m = solidcraft_kernel::measure(&st.bodies[0].body).unwrap();
+    (m.volume, m.area)
+}
+
 /// #29672: a 1.2 mm wall inside a modelled M12x1.75 rod uses up its whole thread, so the
 /// cavity is the plain cylinder of the thread's root inset by the wall. The shell was refused
 /// ("its offset by 1.2 is not proved regular"), and before that ran for minutes.
@@ -911,6 +1548,66 @@ fn a_modelled_m12_rod_shell_keeps_a_sealed_cavity() {
         let want = cavity_area * height;
         assert!((removed - want).abs() < 1e-6 * solid, "open faces {faces}: removed {removed}, want {want}");
     }
+}
+
+/// #20056, #21312: a loft between two rounded rectangles, shelled outward or to both sides of its
+/// surface, was refused ("how far its neighbours extend to meet it has no certified bound"): its
+/// flat walls are true planes, tangent to the curved walls at the corners, and the rule for
+/// tangent walls knew two curved ones only.
+///
+/// Four lofts, shelled closed and with the top open: the plain one, one that keeps its corners'
+/// radius, one leaning to a side, and one that widens upward to larger corners. The volumes do
+/// not come from a shell of the app: at a height `z` the shell's section lies between two
+/// outlines, each the curved walls' own points moved along their normals (`x + d n`, from the
+/// loft's control points) joined by straight lines, and the area between them is integrated
+/// over the height by a script outside the app. The same script gives the volumes of the eight
+/// inward shells of these lofts, which already built, to 0.0002 mm³.
+#[test]
+fn a_loft_between_two_rounded_rectangles_shells_outward() {
+    /// A rectangle's two corners and its corners' radius.
+    type Rounded = ([i32; 2], [i32; 2], i32);
+    // the two sections, the height, a point on the top, and the volumes of a 2 mm wall: outward
+    // closed and open at the top, both sides closed and open at the top
+    let lofts: [(Rounded, Rounded, i32, [i32; 2], [f64; 4]); 4] = [
+        (([-30, -20], [30, 20], 6), ([-20, -15], [20, 15], 8), 25, [0, 0], [17123.5647, 14362.2965, 15352.1241, 13057.1084]),
+        (([-25, -25], [25, 25], 5), ([-17, -17], [17, 17], 5), 20, [0, 0], [15968.8949, 13234.5246, 14168.2154, 11894.2924]),
+        (([-30, -20], [30, 20], 6), ([-14, -11], [26, 19], 8), 25, [6, 4], [17283.1330, 14513.0475, 15479.6190, 13184.4341]),
+        (([-20, -15], [20, 15], 5), ([-40, -30], [40, 30], 14), 30, [0, 0], [27741.7964, 16918.9695, 25186.7689, 15908.5774]),
+    ];
+    let shell = |(bottom, top, height, at, volumes): &(Rounded, Rounded, i32, [i32; 2], [f64; 4])| {
+        let mut wrong = Vec::new();
+        let ways = [("outside", false), ("outside", true), ("both", false), ("both", true)];
+        for ((direction, open), want) in ways.into_iter().zip(volumes) {
+            let mut s = Session::default();
+            for (z, (p0, p1, radius)) in [(0, bottom), (*height, top)] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": format!("At {z}")}));
+                run(&mut s, "sketch.rectangle.rounded", json!({"p0": p0, "p1": p1, "radius": radius}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let sections = json!([{"sketch": "At 0"}, {"sketch": format!("At {height}")}]);
+            run(&mut s, "solid.loft", json!({"sections": sections, "body_name": "Body1"}));
+            let faces = if open { json!([[at[0], at[1], height]]) } else { json!([]) };
+            let case = format!("{bottom:?} to {top:?}, {direction}, top open {open}");
+            let p = json!({"body": "Body1", "faces": faces, "thickness": "2 mm", "direction": direction});
+            if let Err(e) = s.execute("solid.shell", &p) {
+                wrong.push(format!("{case}: {e}"));
+                continue;
+            }
+            let (volume, _) = volume_and_area(&s);
+            let st = s.model.state();
+            let body = &st.bodies[0].body;
+            let shells = if open { 1 } else { 2 };
+            if (volume - want).abs() > 2e-3 || body.shell_count() != shells || !body.validity().is_empty() {
+                wrong.push(format!("{case}: volume {volume}, not {want}; {} shells; {:?}", body.shell_count(), body.validity()));
+            }
+        }
+        wrong
+    };
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = lofts.iter().map(|loft| scope.spawn(|| shell(loft))).collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap_or_else(|_| vec!["panicked".into()])).collect()
+    });
+    assert!(wrong.is_empty(), "{} of 16 shells: {wrong:#?}", wrong.len());
 }
 
 /// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with
@@ -993,5 +1690,32 @@ fn right_shells_beside_slots_at_small_angles_are_not_refused() {
         assert!(errors.is_empty(), "{part}: {errors:?}");
         let got = volume(&s);
         assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
+    }
+}
+
+/// An outward or two-sided shell cuts its cavity without reading the picks, so a pick that lies on
+/// no face has to be refused before it: left out, the shell would open one face of the two asked
+/// for and say nothing. In both directions, with the missed pick first or last, on a box and on a
+/// round body, whose own pick alone builds.
+#[test]
+fn an_outward_shell_refuses_a_pick_that_misses_the_body() {
+    for round in [false, true] {
+        let mut s = Session::default();
+        if round {
+            run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 20}));
+        } else {
+            run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [-15, -15, 0]}));
+        }
+        let before = s.doc.to_json();
+        for direction in ["outside", "both"] {
+            for faces in [json!([[0, 0, 20], [0, 0, 60]]), json!([[0, 0, 60], [0, 0, 20]])] {
+                let error = s.execute("solid.shell", &json!({"body": "Body1", "faces": faces, "thickness": 2, "direction": direction}));
+                let error = error.expect_err("a pick 40 mm above the body").to_string();
+                assert!(error.contains("no face at"), "{direction} {faces}, round {round}: {error}");
+                assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+            }
+        }
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [[0, 0, 20]], "thickness": 2, "direction": "both"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "round {round}");
     }
 }

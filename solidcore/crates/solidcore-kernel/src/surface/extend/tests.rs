@@ -4257,6 +4257,56 @@ fn a_ruled_extension_that_would_merge_source_knots_names_a_distance_that_works()
     }
 }
 
+/// (#35649 review) A stop met while an all-sides extension names its reach is the operation's.
+/// The first try (half the distance, 0.5) is refused naming a shorter reach, 0.3; the try at 0.3
+/// is stopped (out of fuel, then cancelled), and the naming returns that stop after exactly
+/// those two tries. Before the review the stop was one more distance that failed: the naming
+/// went on to 0.15, which extends here, and named it. With no stop, the same tries name 0.3.
+#[test]
+fn a_stop_while_naming_a_reach_is_the_operations() {
+    use super::sides::name_reach;
+    let refused = || SolidError::ExtendRefused {
+        operation: "extend",
+        refusal: ExtendRefusal::NotExact,
+        distance: Some(0.3),
+    };
+    let stops = [
+        SolidError::OutOfFuel {
+            operation: "extend",
+            spent: 11,
+            limit: 10,
+        },
+        SolidError::Cancelled {
+            operation: "extend",
+        },
+    ];
+    for stop in stops {
+        let mut tries = Vec::new();
+        let mut stop = Some(stop);
+        let named = name_reach(1.0, None, |tried| {
+            tries.push(tried);
+            match tries.len() {
+                1 => Err(refused()),
+                2 => stop.take().map_or(Ok(true), Err),
+                _ => Ok(true),
+            }
+        });
+        let Err(e) = named else {
+            panic!("the stop was lost: {named:?} after tries {tries:?}");
+        };
+        assert!(e.is_cancelled(), "{e:?}");
+        assert_eq!(tries, [0.5, 0.3]);
+    }
+    let named = name_reach(1.0, None, |tried| {
+        if tried > 0.4 {
+            Err(refused())
+        } else {
+            Ok(true)
+        }
+    });
+    assert_eq!(named.unwrap(), Some(0.3));
+}
+
 /// (#3093, jyviko's review of #3177) A degree 1 piece over `[0, 10]` (the issue's extrusion,
 /// `z = v` along its rows) extended Tangent by `e = 20 + ulp(20)`, under #3176's rule:
 ///

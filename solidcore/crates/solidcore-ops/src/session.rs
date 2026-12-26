@@ -242,6 +242,20 @@ pub fn chamfers_held_stationwise() -> u64 {
     solidcore::blend::fillet_executive::session::open_chains_held_stationwise()
 }
 
+/// Runs `f` with this thread's offsets mating the tangent edges whose offset copies part
+/// (solidcore's `Kernel::mate_parted_tangent_edges`, #34749), restoring the thread's own
+/// setting afterwards, also when `f` panics. Off outside it: upstream's construction.
+pub fn mating_parted_tangent_edges<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MATE_PARTED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(MATE_PARTED.with(|c| c.replace(on)));
+    f()
+}
+
 /// Sets this thread's "Certify geometry" for its calls from now on ([`certifying`] for a scope),
 /// giving the setting before, for the caller to put back.
 pub fn set_thread_certify(on: bool) -> bool {
@@ -1082,6 +1096,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let trying = k.trying_size;
+        let mate_parted = k.mate_parted_tangent_edges;
         let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
@@ -1132,6 +1147,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.trying_size = trying;
+                    wk.mate_parted_tangent_edges = mate_parted;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
@@ -1226,6 +1242,8 @@ thread_local! {
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether this thread's offsets mate parted tangent edges ([`mating_parted_tangent_edges`]).
+    static MATE_PARTED: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
@@ -1687,6 +1705,7 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
+    k.mate_parted_tangent_edges = MATE_PARTED.with(Cell::get);
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token

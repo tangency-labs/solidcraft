@@ -3313,6 +3313,18 @@ impl OffsetExecutive {
                 return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
             }
             join_merge_splits(kernel, &mut result, &made_by_merge)?;
+            // (not upstream, #34749) seams welded past the body's limit: one curve between
+            // their two faces ([`super::wide_seams`]). Not for a local operation: its kept
+            // edges and their vertices must not move, so it keeps `main`'s result (#34749
+            // review)
+            if self.operation() != OffsetOperation::LocalOperation {
+                super::wide_seams::mate_wide_seams(
+                    kernel,
+                    &mut result,
+                    self.create_offset_solid(),
+                    notifications,
+                )?;
+            }
             // WR-667 (tangency-labs/smlib@37af643): an inset keeps the regions that are
             // cavity, not every finite region (upstream's TODO here: "we will need to
             // select regions to keep"). Where the body is no thicker than the wall, the
@@ -6061,18 +6073,24 @@ pub(crate) fn copy_local_sweep_attributes(
 
 /// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam
 /// turns that failed: such a turn moves no point of the body (`shell_seams`), so a caller
-/// that only takes the body loses nothing of it.
+/// that only takes the body loses nothing of it. Where the parted tangent edges are mated
+/// ([`Kernel::mate_parted_tangent_edges`]), the shell's sharp trims are mended too
+/// (`mend_sharp_trims`).
 ///
 /// # Errors
 ///
-/// Those of [`shell_brep_simple_reporting`].
+/// Those of [`shell_brep_simple_reporting`]; a cancellation of the mending.
 pub fn shell_brep_simple(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<Brep> {
-    shell_brep_simple_reporting(kernel, original, options, faces).map(|made| made.shell)
+    let mut made = shell_brep_simple_reporting(kernel, original, options, faces)?.shell;
+    if kernel.mate_parted_tangent_edges {
+        super::step_gaps::mend_sharp_trims(kernel, &mut made)?;
+    }
+    Ok(made)
 }
 
 /// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
@@ -6668,6 +6686,7 @@ fn shell_cutting_necks(
         &open,
         false,
         LoopGaps::default(),
+        &mut false,
         notifications,
     ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
@@ -6679,11 +6698,15 @@ fn shell_cutting_necks(
 /// The offset of a shell ([`run_shell_offset_closing`]). (Not upstream, solidcraft#37182) A
 /// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
 /// that reaches another one, is offset again with the narrow gaps in their loops closed too
-/// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
+/// ([`LoopGaps::PastTolerance`]). (#34749) Where a corner was grown over a gap in the first run,
+/// it is offset first with that gap bridged ([`LoopGaps::BridgedPastTenTolerances`]): the grown
+/// corner can be the one that reaches another, as at a wall of 1.01 mm of
+/// `a_block_lofted_to_a_cylinder_about_its_middle_shells_closed` (solidcore-ops), which pins this.
+/// Where no run makes a solid, the first refusal stands.
 ///
 /// # Errors
 ///
-/// Those of the first offset; a cancellation, or the work budget spent, of the second.
+/// Those of the first offset; a cancellation, or the work budget spent, of a later one.
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -6692,6 +6715,7 @@ fn run_shell_offset(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
 ) -> Result<Brep> {
+    let mut grown = false;
     let refused = match run_shell_offset_closing(
         kernel,
         original,
@@ -6700,6 +6724,7 @@ fn run_shell_offset(
         notifications,
         splits,
         LoopGaps::default(),
+        &mut grown,
     ) {
         Err(e)
             if options.offset.distance < 0.0
@@ -6714,22 +6739,29 @@ fn run_shell_offset(
         }
         made => return made,
     };
-    match run_shell_offset_closing(
-        kernel,
-        original,
-        options,
-        faces,
-        notifications,
-        splits,
-        LoopGaps::PastTolerance,
-    ) {
-        Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
-        Err(e) if e.is_cancelled() => Err(e),
-        _ => Err(refused),
+    let bridged = grown.then_some(LoopGaps::BridgedPastTenTolerances);
+    for gaps in bridged.into_iter().chain([LoopGaps::PastTolerance]) {
+        match run_shell_offset_closing(
+            kernel,
+            original,
+            options,
+            faces,
+            notifications,
+            splits,
+            gaps,
+            &mut false,
+        ) {
+            Ok(made) if brep_is_manifold_solid(&made)? => return Ok(made),
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => {}
+        }
     }
+    Err(refused)
 }
 
-/// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops.
+/// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops; `grown` is set
+/// where a corner was grown over one of them.
+#[allow(clippy::too_many_arguments)]
 fn run_shell_offset_closing(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -6738,6 +6770,7 @@ fn run_shell_offset_closing(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
     gaps: LoopGaps,
+    grown: &mut bool,
 ) -> Result<Brep> {
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
@@ -6807,12 +6840,14 @@ fn run_shell_offset_closing(
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
-        return executive.do_solid_offset(
+        let made = executive.do_solid_offset(
             kernel,
             Some(original),
             SolidOffsetOptions::default(),
             notifications,
         );
+        *grown |= executive.corner_grown_over_gap;
+        return made;
     };
     super::isolated::shell_offset(
         kernel,
@@ -6821,6 +6856,7 @@ fn run_shell_offset_closing(
         &open,
         triangles,
         gaps,
+        grown,
         notifications,
     )
 }

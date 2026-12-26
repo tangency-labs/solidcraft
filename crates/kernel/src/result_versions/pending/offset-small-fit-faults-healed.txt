@@ -1,0 +1,1 @@
+offset: a moved wall whose body has only a trim turning within its tolerance or an edge 0.0001 mm off its face is healed and checked again instead of refused, so more shells grown outward or to both sides build (#21312)

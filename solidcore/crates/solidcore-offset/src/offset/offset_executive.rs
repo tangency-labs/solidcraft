@@ -47,9 +47,10 @@ mod round_end;
 mod short_wall;
 mod spline_seams;
 mod spurs;
-mod step_gaps;
+pub(crate) mod step_gaps;
 pub mod tube_pinch;
 mod vertex;
+mod wide_seams;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p2::{

@@ -3513,11 +3513,36 @@ fn surface_loft_along_centerline(
 
 /// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
 /// input: it is passed on, never tried another way.
-fn stopped(e: &DocError) -> bool {
+pub(super) fn stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()
         || crate::progress::cancelled()
+}
+
+/// What `first` gives or, where that is refused, what `again` gives: another way to the same
+/// result. Where both are refused, the first refusal is the answer, with the failure code it had
+/// ([`kernel::failure::code_for`]), which the second one's calls take the place of. An end that is no
+/// answer about the input is passed on from either: work that was stopped ([`stopped`]), and an
+/// internal failure of the kernel, which a second way that builds would hide (#35649 review).
+pub(super) fn or_again<T>(first: Result<T>, again: impl FnOnce() -> Result<T>) -> Result<T> {
+    let no_answer = |e: &DocError| stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)));
+    let refused = match first {
+        Err(refused) if !no_answer(&refused) => refused,
+        answer => return answer,
+    };
+    let code = match &refused {
+        DocError::Kernel(e) => kernel::failure::code_for(e),
+        _ => None,
+    };
+    match again() {
+        Err(second) if no_answer(&second) => Err(second),
+        Err(_) => Err(match refused {
+            DocError::Kernel(e) => DocError::Kernel(kernel::failure::with_code(e, code)),
+            refused => refused,
+        }),
+        made => made,
+    }
 }
 
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
@@ -3901,6 +3926,31 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// (#35649 review) A shell whose two cuts are both refused is refused with the first one's words
+    /// and its failure code, though the second one's calls failed after it; a cut that failed inside
+    /// the kernel or was stopped is the answer whichever came first, and no second cut is made after
+    /// it; and a second cut that is made is the shell.
+    #[test]
+    fn a_second_way_keeps_the_first_refusal_and_its_code() {
+        use kernel::KernelError as E;
+        let code = |call: &str| kernel::failure::ErrorCode { call: call.into(), kind: 5, operation: format!("{call}::cut"), class: "refused".into() };
+        let refused = |call: &str| Err::<u8, _>(DocError::Kernel(kernel::failure::with_code(E::Failed(format!("{call} refused")), Some(code(call)))));
+
+        let Err(DocError::Kernel(both)) = or_again(refused("flush"), || refused("pushed")) else { panic!("both ways are refused") };
+        assert_eq!(both, E::Failed("flush refused".into()));
+        assert_eq!(kernel::failure::code_for(&both), Some(code("flush")));
+
+        for ended in [E::Internal("index out of bounds".into()), E::Stopped("cancelled".into())] {
+            let first = or_again(Err::<u8, _>(DocError::Kernel(ended.clone())), || panic!("no second way after {ended:?}"));
+            assert!(matches!(&first, Err(DocError::Kernel(e)) if *e == ended), "{first:?}");
+            let second = or_again(refused("flush"), || Err(DocError::Kernel(ended.clone())));
+            assert!(matches!(&second, Err(DocError::Kernel(e)) if *e == ended), "{second:?}");
+        }
+
+        assert!(matches!(or_again(refused("flush"), || Ok(2)), Ok(2)));
+        assert!(matches!(or_again(Ok(1), || panic!("the first way is made")), Ok(1)));
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.

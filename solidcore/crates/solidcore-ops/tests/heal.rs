@@ -3340,6 +3340,136 @@ fn heal_curve_cusps_heals_2d_uv_trim_near_collapsed_pole_without_dog_leg() {
     no_tolerance_grew(&rec, &after_rec, 0.0);
 }
 
+/// A flat face below a wavy edge of degree 5 on 24 spans, whose trim turns back in a spike of 8e-6
+/// near its middle: no cubic on 8 to 48 even spans, on the edge's own spans or on those halved once
+/// follows the edge within its tolerance of 1e-5 (the best is 4e-5 off), while one on the spans
+/// halved twice does (2.5e-6 off). The spike must go, and the trim must still lie on the edge.
+///
+/// Pinned (#21312): with the refit on the edge's own spans alone the trim is refused, as those of
+/// the outward shells of a flat loft were.
+#[test]
+fn heal_curve_cusps_halves_the_edge_spans_until_a_smooth_trim_fits() {
+    const DEGREE: usize = 5;
+    const SPANS: usize = 24;
+    let mut knots = vec![0.0; DEGREE + 1];
+    knots.extend((1..SPANS).map(|i| i as f64 / SPANS as f64));
+    knots.extend([1.0; DEGREE + 1]);
+    let mut points: Vec<[f64; 2]> = (0..SPANS + DEGREE)
+        .map(|i| {
+            let x = knots[i + 1..=i + DEGREE].iter().sum::<f64>() / DEGREE as f64;
+            [10.0 * x, 5.0 + 0.3 * (9.0 * std::f64::consts::PI * x).sin()]
+        })
+        .collect();
+    let flat = |p: &[[f64; 2]]| -> Vec<[f64; 3]> { p.iter().map(|p| [p[0], p[1], 0.0]).collect() };
+    let edge_curve = Curve::Spline {
+        knots: knots.clone(),
+        points: flat(&points),
+    };
+    let ends = [points[0], points[points.len() - 1]];
+
+    // The trim: the same curve with a cluster of knots at its middle (put in by Boehm's rule, so
+    // it stays the same curve) and one of the points there moved.
+    for j in 0..=DEGREE + 1 {
+        let t = 0.51 + 1e-6 * j as f64;
+        let s = knots.iter().rposition(|&k| k <= t).unwrap();
+        let mut next = points[..=s - DEGREE].to_vec();
+        for i in s - DEGREE + 1..=s {
+            let a = (t - knots[i]) / (knots[i + DEGREE] - knots[i]);
+            next.push([0, 1].map(|c| (1.0 - a) * points[i - 1][c] + a * points[i][c]));
+        }
+        next.extend_from_slice(&points[s..]);
+        points = next;
+        knots.insert(s + 1, t);
+    }
+    let spike = knots.iter().position(|&k| k == 0.51).unwrap();
+    points[spike][1] += 1.5e-5;
+
+    let corner = |x: f64, y: f64| Vertex {
+        point: [x, y, 0.0],
+        tolerance: 2e-5,
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let straight = |a: [f64; 2], b: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![a, b],
+    };
+    let corners = [[0.0, 0.0], [10.0, 0.0], ends[1], ends[0]];
+    let mut edges = Vec::new();
+    let mut around = Vec::new();
+    for i in 0..4_usize {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        // edge 2 is the wavy one, drawn from left to right, so the loop runs it backwards
+        let (curve, vertices, pcurve) = if i == 2 {
+            let trim = Curve2::Spline {
+                knots: knots.clone(),
+                points: points.clone(),
+            };
+            (edge_curve.clone(), [3, 2], trim)
+        } else {
+            (line(a, b), [i as u32, (i as u32 + 1) % 4], straight(a, b))
+        };
+        edges.push(Edge {
+            nurbs: None,
+            curve,
+            interval: [0.0, 1.0],
+            vertices,
+            tolerance: 1e-5,
+            uses: vec![EdgeUseRef {
+                face: 0,
+                r#loop: 0,
+                position: i as u32,
+                upper: i == 2,
+            }],
+        });
+        around.push(OrientedEdge {
+            edge: i as u32,
+            forward: i != 2,
+            pcurve,
+        });
+    }
+    let rec = Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 1e-5,
+        vertices: corners.iter().map(|c| corner(c[0], c[1])).collect(),
+        edges,
+        faces: vec![Face {
+            nurbs: None,
+            surface: Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[-1.0, 11.0], [-1.0, 11.0]],
+            loops: vec![Loop::Edges { edges: around }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(before.text.contains("Test #13"), "{}", before.text);
+    let (healed, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(report.kept && report.healed_trims == 1, "{report:?}");
+    let healed = healed.unwrap();
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert_eq!(after.failures, 0, "after:\n{}", after.text);
+    let (after, _) = healed.body.to_record().unwrap();
+    no_tolerance_grew(&rec, &after, 0.0);
+}
+
 #[test]
 fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
     let tols = Tols {

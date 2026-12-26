@@ -389,6 +389,31 @@ fn is_far_from_origin(net: &Nurbs) -> bool {
     pw_is_far_from_origin(&net.pw)
 }
 
+/// (#34749 review) Units of rounding (`EFF_ZERO` of the net's own size) a knot snap may move a
+/// piece's end point in space ([`NetSurface::onto_knot_lines_within`]).
+const SNAP_ROUNDINGS: f64 = 64.0;
+
+/// The largest side of the box of the points of `pw` (`[x w, y w, z w, w]` each): a net's own
+/// size, the same wherever it is placed. 0 for no point, or for a weight that is not positive
+/// (no snap is then taken).
+fn net_extent(pw: &[f64]) -> f64 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in pw.chunks_exact(4) {
+        let &[x, y, z, w] = p else {
+            return 0.0;
+        };
+        if !w.is_finite() || w <= 0.0 {
+            return 0.0;
+        }
+        for ((l, h), c) in lo.iter_mut().zip(hi.iter_mut()).zip([x / w, y / w, z / w]) {
+            *l = l.min(c);
+            *h = h.max(c);
+        }
+    }
+    lo.iter().zip(&hi).map(|(l, h)| h - l).fold(0.0, f64::max)
+}
+
 fn curve_is_far_from_origin(cn: &NurbsCurve) -> bool {
     pw_is_far_from_origin(&cn.pw)
 }
@@ -802,6 +827,110 @@ impl<'d> NetSurface<'d> {
         ))
     }
 
+    /// (#34749) The ends of a piece with each coordinate that both ends hold within a billionth of
+    /// its knot range of one knot of the net, on its two sides or on it, moved onto that knot.
+    /// Nearest points dropped on either side of a knot line by rounding (1e-13 apart across the
+    /// corner of two such lines on #20595's file shelled as a
+    /// tube) make the piece between them straddle both lines, which [`Self::partials_with`]
+    /// refuses, so the bound of a curve lying 1e-8 off the surface was not enclosed and the
+    /// shell was refused. Any point of the surface is a witness of the bound (`dist(C(t), S) <=
+    /// |C(t) - S(w)|`, as [`plane_face_gap_bound`] says), so the bound stays sound.
+    /// Only a line [`Self::partials_with`] refuses to straddle is a target ([`Self::low_lines`],
+    /// or the domain's end): across a line the surface is C^1 across, the box is enclosed as it
+    /// is, and a snap there could move a witness far in space on a steeply scaled surface and
+    /// loosen a bound that held (#34749 review).
+    /// Only the one knot [`snap_onto_knot`] names is checked ([`Self::low_knot`]), so a piece
+    /// pays no scan of the knot vectors (#34749 review).
+    /// Pinned by `a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded` and
+    /// `a_piece_across_a_smooth_knot_line_keeps_its_feet`.
+    fn onto_knot_lines(&self, [w0, w1]: [Point2; 2]) -> [Point2; 2] {
+        let n = &self.net;
+        let (du, dv) = self.domain();
+        let lowered = self.offset.is_some();
+        // a snap onto `k` stands where `k` is a low line or an end of the domain
+        let target = |(a, z): (f64, f64), k: (f64, f64), knots: &[f64], p: usize, d: Ivl| {
+            if k.0 == k.1
+                && (k.0 == d.lo || k.0 == d.hi || Self::low_knot(knots, p, lowered, k.0, d))
+            {
+                k
+            } else {
+                (a, z)
+            }
+        };
+        let (u0, u1) = target(
+            (w0.x, w1.x),
+            snap_onto_knot(w0.x, w1.x, &n.u, du),
+            &n.u,
+            n.p,
+            du,
+        );
+        let (v0, v1) = target(
+            (w0.y, w1.y),
+            snap_onto_knot(w0.y, w1.y, &n.v, dv),
+            &n.v,
+            n.q,
+            dv,
+        );
+        [Point2::new(u0, v0), Point2::new(u1, v1)]
+    }
+
+    /// (#34749 review) [`Self::onto_knot_lines`], taken only where it moves each end's surface
+    /// point by at most [`SNAP_ROUNDINGS`] units of rounding (`EFF_ZERO`) of the net's own size
+    /// (the largest side of its control box, the same in any placement): the snap is for ends a
+    /// rounding apart, and on a steeply scaled surface a billionth of the knot range can be far in
+    /// space, so the moved witnesses would loosen the bound past its limit where the bisection
+    /// would have cut the piece at the line and bounded it as it is. The ends are kept otherwise.
+    /// Pinned by `a_piece_on_a_steep_surface_keeps_its_feet_off_a_knot_line`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the net's evaluation at the ends.
+    fn onto_knot_lines_within(&self, ends: [Point2; 2]) -> Result<[Point2; 2]> {
+        let snapped = self.onto_knot_lines(ends);
+        if snapped == ends {
+            return Ok(ends);
+        }
+        let reach = SNAP_ROUNDINGS * crate::math::EFF_ZERO * net_extent(&self.net.pw);
+        // both ends about one pole of the net, so the rounding of their difference is of the
+        // net's size, not of its place: far from the origin a snap is taken as near it (#34749
+        // review)
+        let about = match self.net.pw.chunks_exact(4).next() {
+            Some(&[x, y, z, w]) if w.is_finite() && w > 0.0 => [x / w, y / w, z / w],
+            _ => return Ok(ends),
+        };
+        let point = |w: Point2| -> Result<V3<Ivl>> {
+            let at = V3 {
+                x: Ivl::from(w.x),
+                y: Ivl::from(w.y),
+                z: Ivl::from(0.0),
+            };
+            Ok(self.partials_about(&[at], 0, 0, about)?.0.at(0, 0))
+        };
+        for (to, from) in snapped.into_iter().zip(ends) {
+            if to == from {
+                continue;
+            }
+            let moved = norm_upper(minus(point(to)?, point(from)?));
+            if !moved.is_some_and(|m| m <= reach) {
+                return Ok(ends);
+            }
+        }
+        Ok(snapped)
+    }
+
+    /// Whether `x`, strictly inside `d`, is a knot of `knots` across which a surface of degree
+    /// `p` is not C^1: a multiplicity of at least `p`, or for an offset (`lowered`), one order
+    /// less continuous than its net, at least `p - 1` and at least one. The one rule of
+    /// [`Self::low_lines`] and [`Self::onto_knot_lines`].
+    fn low_knot(knots: &[f64], p: usize, lowered: bool, x: f64, d: Ivl) -> bool {
+        let p = if lowered {
+            p.saturating_sub(1).max(1)
+        } else {
+            p
+        };
+        x > d.lo && x < d.hi && knots.iter().filter(|&&y| y == x).count() >= p
+    }
+
     /// The knot lines strictly inside `u x v` across which the surface is not C^1 (a knot of
     /// the net of multiplicity at least the degree; for an offset, which is one order less
     /// continuous than its net, at least the degree less one, and at least one): the `u`
@@ -810,26 +939,18 @@ impl<'d> NetSurface<'d> {
     pub(crate) fn low_lines(&self, u: Ivl, v: Ivl) -> (Vec<f64>, Vec<f64>) {
         let n = &self.net;
         let lowered = self.offset.is_some();
-        let lines = |knots: &[f64], p: usize, lo: f64, hi: f64| {
-            let p = if lowered {
-                p.saturating_sub(1).max(1)
-            } else {
-                p
-            };
+        let lines = |knots: &[f64], p: usize, d: Ivl| {
             let mut out: Vec<f64> = Vec::new();
             for &x in knots {
-                if x > lo && x < hi && out.last() != Some(&x) {
-                    let m = knots.iter().filter(|&&y| y == x).count();
-                    if m >= p {
-                        out.push(x);
-                    }
+                if out.last() != Some(&x) && Self::low_knot(knots, p, lowered, x, d) {
+                    out.push(x);
                 }
             }
             out.sort_by(f64::total_cmp);
             out.dedup();
             out
         };
-        (lines(&n.u, n.p, u.lo, u.hi), lines(&n.v, n.q, v.lo, v.hi))
+        (lines(&n.u, n.p, u), lines(&n.v, n.q, v))
     }
 
     /// The net's domain: `([u_lo, u_hi], [v_lo, v_hi])`.
@@ -4578,7 +4699,7 @@ fn exact_corner_offset(
 /// bounds). `window` limits a cone's residual to the net's parameters in that box
 /// ([`net_to_surface_bound_within`]: a trim's UV box, [`nurbs_uv_box`]); the whole net where
 /// `None`.
-fn bisection_residual(
+pub(super) fn bisection_residual(
     k: &Kernel,
     surface: &Surface,
     net: &NetSurface,
@@ -6578,8 +6699,10 @@ fn bisected_surface_gap_bound(
         // the same bounds, bit for bit, [`StackAhead`])
         let copies = NetCopies::new();
         let mut ahead = StackAhead::new(k);
+        // (a caller with no upper limit still needs the gap within `enough`, #35649 review)
+        let limit = enough.min(over_limit);
         let piece_on = |net: &NetSurface, a: f64, b: f64, ends: [Point2; 2]| {
-            surface_piece(cn, [a, b], net, ends, a, b, centre)
+            surface_piece(cn, [a, b], net, ends, [a, b], centre, limit)
         };
         while let Some((a, b, ends, depth, parent)) = stack.pop() {
             k.check_cancelled(OP)?;
@@ -6778,11 +6901,11 @@ fn ruled_line_gap_bound(
     range: [f64; 2],
     feet: [Point2; 2],
 ) -> Result<Option<f64>> {
-    let [lo, hi] = range;
     let Some(net) = NetSurface::of(k, surface, &feet)? else {
         return Ok(None);
     };
-    let piece = match surface_piece(cn, range, &net, feet, lo, hi, true) {
+    // (a bound past what the caller takes leaves the piece to its bisection)
+    let piece = match surface_piece(cn, range, &net, feet, range, true, f64::INFINITY) {
         Ok(Some(p)) => p,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
@@ -7185,6 +7308,36 @@ fn slope([lo, hi]: [f64; 2], [w0, w1]: [f64; 2]) -> Ivl {
     (Ivl::from(w1) - Ivl::from(w0)) / (Ivl::from(hi) - Ivl::from(lo))
 }
 
+/// [`NetSurface::onto_knot_lines`] in one coordinate: ends `a` and `z` are taken onto a knot
+/// `k` of the domain `d` only where both lie within a billionth of `d`'s range of it and not on
+/// one side of it: there the piece's box would cross the line by rounding alone. A piece on one
+/// side keeps its feet, so its bound is not loosened (#34749 review). So does a piece with
+/// another knot that near: knots that close bound a whole knot span, whose ends can lie far
+/// apart in space, so moving both ends onto one of them would measure the wrong points
+/// (#34749 review).
+fn snap_onto_knot(a: f64, z: f64, knots: &[f64], d: Ivl) -> (f64, f64) {
+    let near = 1e-9 * (d.hi - d.lo);
+    let (lo, hi) = if a <= z { (a, z) } else { (z, a) };
+    let mut close = knots
+        .iter()
+        .copied()
+        .filter(|&k| lo - near <= k && k <= hi + near);
+    match close.next() {
+        Some(k)
+            if lo <= k
+                && k <= hi
+                && k - lo <= near
+                && hi - k <= near
+                && d.lo <= k
+                && k <= d.hi
+                && close.all(|j| j == k) =>
+        {
+            (k, k)
+        }
+        _ => (a, z),
+    }
+}
+
 /// `x` cut to `[a, b]` (both ends of `x` past it become its ends): the map's exact values lie
 /// between its exact ends, which lie in `[a, b]`, so cutting the enclosure keeps them.
 fn clamp_ivl(x: Ivl, a: f64, b: f64) -> Ivl {
@@ -7192,18 +7345,66 @@ fn clamp_ivl(x: Ivl, a: f64, b: f64) -> Ivl {
     Ivl::new(x.lo.max(lo).min(hi), x.hi.min(hi).max(lo))
 }
 
+/// The bound of one piece of the curve against the surface `s` ([`surface_piece_between`]), its
+/// ends' points of the surface, `feet`, first taken onto a knot line they lie a rounding off
+/// ([`NetSurface::onto_knot_lines_within`]). The moved points are other witnesses, so where the
+/// bound they give is past `limit`, the bound the caller needs, the piece is bounded from the feet
+/// as they are too (#34749 review) and the smaller of the two bounds holds, or the caller cuts it
+/// at the line.
+/// Pinned by `a_snap_that_takes_the_bound_past_the_limit_is_not_taken` and
+/// `a_snap_without_an_upper_limit_stays_within_what_the_caller_needs`.
+fn surface_piece(
+    cn: &NurbsCurve,
+    range: [f64; 2],
+    s: &NetSurface,
+    feet: [Point2; 2],
+    piece: [f64; 2],
+    centre: bool,
+    limit: f64,
+) -> Result<Option<PieceBound>> {
+    let whole = |p: &PieceBound| (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
+    let snapped = s.onto_knot_lines_within(feet)?;
+    let mut moved = None;
+    if snapped != feet {
+        match surface_piece_between(cn, range, s, snapped, piece, centre) {
+            Ok(Some(p)) if whole(&p) <= limit => return Ok(Some(p)),
+            Ok(p) => moved = p,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let kept = surface_piece_between(cn, range, s, feet, piece, centre)?;
+    Ok(match (moved, kept) {
+        (Some(m), Some(k)) if whole(&k) <= whole(&m) => Some(k),
+        (Some(m), _) => Some(m),
+        (None, k) => k,
+    })
+}
+
+/// (#35649 review) What a piece may stand off the target ([`surface_piece`]'s `limit`): `limit`
+/// less `extra`, the target's own rounding and a cone's residual, which the end check adds after,
+/// rounded down, and 0 where `extra` takes all of it. All of `limit` where `extra` is 0: there is
+/// nothing to leave, and the interval difference would still round a step down.
+/// Pinned by `the_snap_budget_leaves_the_rounding_the_end_check_adds`.
+fn snap_budget(limit: f64, extra: f64) -> f64 {
+    if extra <= 0.0 {
+        return limit;
+    }
+    let room = (Ivl::from(limit) - Ivl::from(extra)).lo;
+    room.max(0.0)
+}
+
 /// The bound of one piece `[a, b]` of the curve against the surface `s`, matched to it by the
 /// straight map from `range` onto `[w0, w1]` ([`target_piece`]'s surface target): the larger
 /// end value plus `h^2 / 8 sup |g''|` with the surface's slack past its net, or the Lipschitz
 /// form `h sup |g'|` where the box crosses a knot line the surface is only C^0 across. `None`
 /// when some enclosure is not finite.
-fn surface_piece(
+fn surface_piece_between(
     cn: &NurbsCurve,
     range: [f64; 2],
     s: &NetSurface,
     [w0, w1]: [Point2; 2],
-    a: f64,
-    b: f64,
+    [a, b]: [f64; 2],
     centre: bool,
 ) -> Result<Option<PieceBound>> {
     let mut ends = 0.0_f64;
@@ -7270,16 +7471,17 @@ fn surface_piece(
 /// past its net, as [`second_term`]), `None` when some enclosure is not finite (module docs; the same chord bound as [`piece`] with the straight map in place of the
 /// correspondence `W`). A target curve whose
 /// knot lies inside the piece's image, or a surface only C^0 across a knot line the box
-/// crosses, is bounded by the Lipschitz form, `h sup |g'|`.
+/// crosses, is bounded by the Lipschitz form, `h sup |g'|`. `limit`: [`surface_piece`]'s.
 fn target_piece(
     cn: &NurbsCurve,
     range: [f64; 2],
     target: &Prepared,
     a: f64,
     b: f64,
+    limit: f64,
 ) -> Result<Option<PieceBound>> {
     if let Prepared::Surface(s, w) = target {
-        return surface_piece(cn, range, s, *w, a, b, true);
+        return surface_piece(cn, range, s, *w, [a, b], true, limit);
     }
     let mut ends = 0.0_f64;
     for t in [a, b] {
@@ -7434,13 +7636,14 @@ pub(crate) fn curve_piece_gap_bound(
     let Some(extra) = plus_net_offset(err + target_err, net_off) else {
         return Ok(None);
     };
+    let net_limit = snap_budget(limit, extra);
     let mut worst = 0.0_f64;
     let mut made = stack.len();
     while let Some((a, b, depth, parent)) = stack.pop() {
         let mid = 0.5 * (a + b);
         let last = depth >= MAX_DEPTH || !(a < mid && mid < b) || made + 2 > MAX_PIECES;
         let mut slack = f64::INFINITY;
-        match target_piece(&cn, range, &prepared, a, b) {
+        match target_piece(&cn, range, &prepared, a, b, net_limit) {
             Ok(Some(p)) => {
                 let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack) + Ivl::from(extra)).hi;
                 if !bound.is_finite() {
@@ -16343,6 +16546,406 @@ mod tests {
         };
         assert!(net.partials(&[box_at(1.0 + 0.5 * e)], 1, 1).is_ok());
         assert!(net.partials(&[box_at(1.0 + 1.5 * e)], 1, 1).is_err());
+    }
+
+    /// (#34749) A piece whose ends' nearest points lie a rounding apart across a corner of two
+    /// knot lines below the continuity asked for: the base is the plane of the test above, now
+    /// degree 1 with joins at `0` and `1` in both directions, offset by `d`, and the ends
+    /// straddle the corner `(1, 1)` by `1e-13` each way (as on #20595's file shelled as a tube,
+    /// whose bridge 1e-8 off its face was then not enclosed, so the shell was refused). Such a
+    /// box is past knot lines in both directions, which the net refuses; the ends are taken
+    /// onto the lines, so the piece is bounded, by the curve's true height `lift`.
+    #[test]
+    fn a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let (e, d, lift) = (0.02, -2.0, 1.0e-4);
+        let z = |x: f64, y: f64| 0.3 * x + 0.2 * y;
+        let at = [-e, 0.0, 1.0, 1.0 + e];
+        let net: Vec<Vec<CPoint>> = at
+            .iter()
+            .map(|&x| {
+                at.iter()
+                    .map(|&y| CPoint::new(x, y, z(x, y), NOW))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![-e, -e, 0.0, 1.0, 1.0 + e, 1.0 + e];
+        let base = NurbSurface::new(net, 1, 1, knots.clone(), knots).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(base, false));
+        let surface = Surface::from(OffsetSurface::new(&k, d, base, true, 0).unwrap());
+        let n = Point3::new(-0.3, -0.2, 1.0);
+        let n = n * (1.0 / n.length());
+        let (a, b) = (
+            [1.0 - 1.0e-13, 1.0 + 1.0e-13],
+            [1.0 + 1.0e-13, 1.0 - 1.0e-13],
+        );
+        let on = |f: [f64; 2]| surface.evaluate_point(&k, Point2::new(f[0], f[1])).unwrap();
+        let curve = Top::curve(
+            &[on(a) + n * lift, on(b) + n * lift],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            false,
+        );
+        let cn = NurbsCurve::of(curve.b_spline_base().unwrap()).unwrap();
+        let net = NetSurface::of_exact(&k, &surface, &[Point2::new(0.5, 0.5)])
+            .unwrap()
+            .unwrap();
+        let ends = [Point2::new(a[0], a[1]), Point2::new(b[0], b[1])];
+        let p = surface_piece(&cn, [0.0, 1.0], &net, ends, [0.0, 1.0], true, 2.0 * lift)
+            .expect("a box across the corner by rounding is not refused")
+            .expect("the piece is enclosed");
+        let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
+        assert!(
+            bound >= lift * (1.0 - 1.0e-9) && bound <= lift * (1.0 + 1.0e-6),
+            "{bound:e} against {lift:e}"
+        );
+        // a piece on one side of a knot line keeps its feet, so its bound is not loosened; the
+        // straddling ends are taken onto both lines (#34749 review)
+        let side = [
+            Point2::new(1.0 + 5.0e-12, 0.5),
+            Point2::new(1.0 + 6.0e-12, 0.6),
+        ];
+        assert_eq!(net.onto_knot_lines(side), side);
+        assert_eq!(net.onto_knot_lines(ends), [Point2::new(1.0, 1.0); 2]);
+    }
+
+    /// A piece whose ends straddle a knot line by rounding keeps its feet where the surface is
+    /// smooth across that line (#34749 review): a quadratic net's single interior knot at
+    /// `u = 1/2` is C^1, so [`NetSurface::partials_with`] encloses a box across it and nothing
+    /// needs the snap, which on a steeply scaled surface would move a witness far in space and
+    /// loosen a bound that held. Before, the ends were moved onto `u = 1/2`.
+    #[test]
+    fn a_piece_across_a_smooth_knot_line_keeps_its_feet() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let net: Vec<Vec<CPoint>> = [0.0, 0.3, 0.7, 1.0]
+            .iter()
+            .map(|&x| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&y| CPoint::new(x, y, 0.1 * x * x, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(base, false));
+        let net = NetSurface::of_exact(&k, &surface, &[Point2::new(0.5, 0.5)])
+            .unwrap()
+            .unwrap();
+        let ends = [
+            Point2::new(0.5 - 1.0e-13, 0.3),
+            Point2::new(0.5 + 1.0e-13, 0.4),
+        ];
+        assert_eq!(net.onto_knot_lines(ends), ends);
+    }
+
+    /// (#34749 review) A piece whose ends straddle a low knot line by a billionth of the knot range
+    /// keeps its feet where moving them onto the line moves their points far in space: on the
+    /// plane `S(u, v) = (2^26 u, v, 0)` of degree one with one interior `u` knot at `1/2` (C^0 by
+    /// its multiplicity, though flat), ends `2^-32` either side of the knot lie `2^-6` mm from the
+    /// line's points. The segment between their images lies on the plane, and its bound is within
+    /// the limit: the bisection cuts it at the knot line. Before, both ends were moved onto
+    /// `u = 1/2`, the end values were `2^-6` mm and the bound came back above the limit.
+    #[test]
+    fn a_piece_on_a_steep_surface_keeps_its_feet_off_a_knot_line() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let wide = 67_108_864.0; // 2^26
+        let net: Vec<Vec<CPoint>> = [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&u| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&v| CPoint::new(wide * u, v, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let e = 1.0 / 4_294_967_296.0; // 2^-32
+        let uv = [Point2::new(0.5 - e, 0.25), Point2::new(0.5 + e, 0.75)];
+        let image = |w: Point2| Point3::new(wide * w.x, w.y, 0.0);
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                image(uv[0]),
+                image(uv[1]),
+                Some(&crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0)),
+            )
+            .unwrap(),
+        );
+        let limit = 1.0e-5;
+        let g = curve_piece_gap_bound(
+            &k,
+            &line,
+            [0.0, 1.0],
+            PieceTarget::Surface(&s, uv),
+            0.0,
+            limit,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(g <= limit, "{g:e} against {limit:e}");
+    }
+
+    /// (#34749 review) A knot snap that takes the bound past the limit asked for is not taken,
+    /// though it moves the feet by no more than the rounding of the net's own size: on the same
+    /// plane `S(u, v) = (2^26 u, v, 0)`, ends `2^-41` either side of the knot at `1/2` lie `2^-15`
+    /// mm, 3e-5, from the line's points, and that rounding allows 4e-3. The segment lies on the
+    /// plane, so its bound is within a limit of 1e-5. Before, the ends were taken onto the line and
+    /// the bound came back as 3e-5.
+    #[test]
+    fn a_snap_that_takes_the_bound_past_the_limit_is_not_taken() {
+        use crate::geom::extent1d::Extent1d;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let wide = 67_108_864.0; // 2^26
+        let row = |u: f64| [0.0, 1.0].map(|v| CPoint::new(wide * u, v, 0.0, NOW));
+        let net: Vec<Vec<CPoint>> = [0.0, 0.5, 1.0].iter().map(|&u| row(u).to_vec()).collect();
+        let (us, vs) = (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]);
+        let base = NurbSurface::new(net, 1, 1, us, vs).unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let e = 1.0 / 2_199_023_255_552.0; // 2^-41
+        let uv = [Point2::new(0.5 - e, 0.25), Point2::new(0.5 + e, 0.75)];
+        let [p, q] = uv.map(|w| Point3::new(wide * w.x, w.y, 0.0));
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let line = Curve::from(Line::create_line_segment(3, p, q, Some(&unit)).unwrap());
+        let limit = 1.0e-5;
+        let target = PieceTarget::Surface(&s, uv);
+        let g = curve_piece_gap_bound(&k, &line, [0.0, 1.0], target, 0.0, limit);
+        let g = g.unwrap().unwrap();
+        assert!(g <= limit, "{g:e} against {limit:e}");
+    }
+
+    /// (#35649 review) The same steep surface with ends `2^-36` either side of the knot line: the
+    /// snap onto it moves each end `2^-10` mm, under the size cap (`SNAP_ROUNDINGS` roundings of
+    /// the net's `2^26` mm) but past the caller's limit of `1e-5` mm. The ends keep their feet,
+    /// and the segment, which lies on the plane, is bounded within the limit. Without the budget
+    /// the moved ends were measured as the gap, `2^-10` past the limit.
+    #[test]
+    fn a_piece_on_a_steeper_surface_keeps_its_feet_within_the_budget() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let wide = 67_108_864.0; // 2^26
+        let net: Vec<Vec<CPoint>> = [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&u| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&v| CPoint::new(wide * u, v, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let e = 1.0 / 68_719_476_736.0; // 2^-36
+        let uv = [Point2::new(0.5 - e, 0.25), Point2::new(0.5 + e, 0.75)];
+        let image = |w: Point2| Point3::new(wide * w.x, w.y, 0.0);
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                image(uv[0]),
+                image(uv[1]),
+                Some(&crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0)),
+            )
+            .unwrap(),
+        );
+        let limit = 1.0e-5;
+        let g = curve_piece_gap_bound(
+            &k,
+            &line,
+            [0.0, 1.0],
+            PieceTarget::Surface(&s, uv),
+            0.0,
+            limit,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(g <= limit, "{g:e} against {limit:e}");
+    }
+
+    /// (#35649 review) The steep surface of
+    /// `a_piece_on_a_steeper_surface_keeps_its_feet_within_the_budget` through the bisection a
+    /// caller with no upper limit runs (`[enough, over] = [1e-5, inf]`): the snap of the
+    /// segment's ends onto the knot line would move each `2^-10` mm, past `enough`, so the ends
+    /// keep their feet, and the segment, which lies on the plane, closes within `enough`. Before
+    /// the review the snap's budget was `over`, infinite here, and the moved ends were measured
+    /// as the gap.
+    #[test]
+    fn a_snap_without_an_upper_limit_stays_within_what_the_caller_needs() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let wide = 67_108_864.0; // 2^26
+        let net: Vec<Vec<CPoint>> = [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&u| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&v| CPoint::new(wide * u, v, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let e = 1.0 / 68_719_476_736.0; // 2^-36
+        let image = |u: f64, v: f64| Point3::new(wide * u, v, 0.0);
+        let line = Line::create_line_segment(
+            3,
+            image(0.5 - e, 0.25),
+            image(0.5 + e, 0.75),
+            Some(&crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0)),
+        )
+        .unwrap();
+        let pieces = Cell::new(0);
+        let g = bisected_surface_gap_bound(
+            &k,
+            &s,
+            &dom,
+            line.base(),
+            [0.0, 1.0],
+            0.0,
+            [1.0e-5, f64::INFINITY],
+            &pieces,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(g.is_some_and(|g| g <= 1.0e-5), "{g:?}");
+    }
+
+    /// (#35649 review) The snap's budget leaves the target's own rounding to the end check: it
+    /// is at most `limit - extra` (so a pair snapped within it stays within `limit` once
+    /// `extra` is added), all of `limit` where there is no rounding, and 0 where the rounding
+    /// takes all of it. Before the review the budget was `limit` whatever `extra` was.
+    #[test]
+    fn the_snap_budget_leaves_the_rounding_the_end_check_adds() {
+        for (limit, extra) in [(1e-5, 3e-6), (1e-5, 1e-12), (2.5e-4, 1e-7)] {
+            let budget = snap_budget(limit, extra);
+            assert!(
+                budget > 0.0 && budget <= limit - extra,
+                "{budget:e} for {limit:e}, {extra:e}"
+            );
+        }
+        assert_eq!(snap_budget(1e-5, 0.0), 1e-5);
+        assert_eq!(snap_budget(1e-5, 1e-5), 0.0);
+        assert_eq!(snap_budget(1e-5, 2e-5), 0.0);
+    }
+
+    /// (#35649 review) The same steep surface with ends `2^-43` either side of the knot line and
+    /// the segment lifted `2^-17` mm off the plane: the snap moves each end `2^-17` mm, within the
+    /// size cap and the caller's limit of `1e-5` mm, but the moved ends would stand
+    /// `sqrt(2) 2^-17` mm (1.08e-5) from the curve, past the limit. The ends keep their feet, and
+    /// the bound covers the lift (7.63e-6 mm) within the limit. Without the check of the ends'
+    /// whole gap, the moved ends were measured and the bound was past the limit.
+    #[test]
+    fn a_lifted_piece_on_a_steep_surface_keeps_its_feet_where_the_snap_would_pass_the_limit() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let wide = 67_108_864.0; // 2^26
+        let net: Vec<Vec<CPoint>> = [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&u| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&v| CPoint::new(wide * u, v, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let e = 1.0 / 8_796_093_022_208.0; // 2^-43
+        let lift = 1.0 / 131_072.0; // 2^-17
+        let uv = [Point2::new(0.5 - e, 0.25), Point2::new(0.5 + e, 0.75)];
+        let image = |w: Point2| Point3::new(wide * w.x, w.y, lift);
+        let line = Curve::from(
+            Line::create_line_segment(
+                3,
+                image(uv[0]),
+                image(uv[1]),
+                Some(&crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0)),
+            )
+            .unwrap(),
+        );
+        let limit = 1.0e-5;
+        let g = curve_piece_gap_bound(
+            &k,
+            &line,
+            [0.0, 1.0],
+            PieceTarget::Surface(&s, uv),
+            0.0,
+            limit,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            lift <= g && g <= limit,
+            "{g:e} against {lift:e} and {limit:e}"
+        );
+    }
+
+    /// The knot snap moves a piece's ends onto a knot line only when that line is the one knot
+    /// near them (#34749 review): with knots `2^-32` apart around `1/2`, ends `2^-33` either side
+    /// of it bound two whole knot spans, which can lie a unit apart in space, so they keep their
+    /// feet; the same ends beside one lone knot are taken onto it, and a repeated knot counts
+    /// once. Without the check, the first pair was moved onto `1/2`.
+    #[test]
+    fn the_knot_snap_needs_one_knot_near_the_ends() {
+        let d = Ivl::new(0.0, 1.0);
+        let e = 1.0 / 4_294_967_296.0;
+        let h = e / 2.0;
+        let crowded = [0.0, 0.5 - e, 0.5, 0.5 + e, 1.0];
+        assert_eq!(
+            snap_onto_knot(0.5 - h, 0.5 + h, &crowded, d),
+            (0.5 - h, 0.5 + h)
+        );
+        let lone = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+        assert_eq!(snap_onto_knot(0.5 - h, 0.5 + h, &lone, d), (0.5, 0.5));
+        assert_eq!(snap_onto_knot(0.5 + h, 0.5 - h, &lone, d), (0.5, 0.5));
     }
 
     /// The bound is to the image `S(W)` itself, not only to the surface's closure (#18219

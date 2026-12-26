@@ -39140,6 +39140,57 @@ fn joined_face_targets(doc: &Document, st: &ModelState, f: &Feature, operation: 
     out
 }
 
+/// The walls of a shell grown outward or to both sides: `outer`, the body with its walls moved
+/// out, less `cavity`, the body with its walls moved in (or as it was), open at the faces `open`.
+/// The cavity cut with, too: the body the inner walls' names are read from.
+///
+/// The cavity is cut as it is: its open faces lie on the outer body's own, so the cut ends flush
+/// with the opening. Where the kernel refuses that cut, the open faces are pushed out by `past`
+/// first, so that the cavity reaches through the opening. Pushing comes second because it stretches
+/// the walls round the opening that far past it, which costs another offset, and which walls that
+/// curve or meet in a tangent there may not allow though nothing of the stretch is left in the shell
+/// (#21312: walls of a loft into a circle, no longer tangent past it). Where both are refused, the
+/// first refusal is the answer ([`surface::or_again`]).
+///
+/// Pushing leaves the same walls only where the opening ends at an outside edge. Where it ends in an
+/// inside corner, the pushed cavity also reaches into the wall beside the opening. The cavity lies
+/// within the outer body, so the shell is the outer body's volume less the cavity's, and a pushed cut
+/// that leaves less has taken wall away: it is refused.
+///
+/// `picked`: whether every pick lies on a face of the body. The flush cut reads no pick, so one on
+/// no face is the push's to refuse, naming it (#29460); the shell would leave it out unsaid.
+///
+/// Pinned by `every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume`: where only the
+/// pushed cavity is cut, each of its two-sided shells of a loft open at the circle is refused. And
+/// by `an_outward_shell_refuses_a_pick_that_misses_the_body`. The check of the pushed cut by
+/// `a_pushed_cavity_that_takes_wall_beside_the_opening_is_refused`: without it a shell opened on a
+/// step's upright face lost a strip of the wall on the step's flat.
+fn cut_cavity(outer: &Traced, cavity: Traced, open: &[Vec3], past: f64, picked: bool) -> Result<(kernel::Body, Traced)> {
+    let cut = |cavity: &Traced| -> Result<kernel::Body> {
+        kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the shell removed everything".into()))
+    };
+    let pushed = || -> Result<_> {
+        let through = Traced::step(kernel::offset_faces(&cavity.body, open, past)?, &[&cavity]);
+        let made = cut(&through)?;
+        let (whole, hollow, left) = (kernel::measure(&outer.body)?.volume, kernel::measure(&cavity.body)?.volume, kernel::measure(&made)?.volume);
+        // within what the volumes are measured to
+        if !(left >= whole - hollow - 1e-6 * whole) {
+            return Err(DocError::Invalid("the opening can't be cut without taking away the wall beside it".into()));
+        }
+        Ok((made, through))
+    };
+    if !picked {
+        return pushed();
+    }
+    // a cavity that stays sealed inside has no opening to reach through
+    if open.is_empty() {
+        return Ok((cut(&cavity)?, cavity));
+    }
+    let flush = cut(&cavity).map(|made| (made, None));
+    let (made, through) = surface::or_again(flush, || pushed().map(|(made, through)| (made, Some(through))))?;
+    Ok((made, through.unwrap_or(cavity)))
+}
+
 /// [`eval_feature`] for one kind of feature. `heal` is the tolerance heal preference the
 /// evaluation read once ([`Model::heals`]): Repair heals first as it says, whatever the
 /// preference became since.
@@ -39746,14 +39797,9 @@ fn eval_feature_kind(
                         } else {
                             inner
                         };
-                        // The open faces pushed out of the way (none: the cavity stays sealed inside).
-                        let cavity = if open.is_empty() {
-                            cavity
-                        } else {
-                            Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
-                        };
-                        let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
-                            .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
+                        let reach = shell_pick_reach(&mb);
+                        let picked = mb.body.nearest_distances(&crate::plain(faces)).iter().all(|d| *d < reach);
+                        let (cut, cavity) = cut_cavity(&outer, cavity, &open, 2.0 * t + 1.0, picked)?;
                         (cut, vec![outer, cavity], Vec::new())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
@@ -45619,6 +45665,40 @@ pub fn sketch_line_plane(st: &ModelState, sketch: u64, line: &str) -> Result<Pla
 fn sketch_line_plane_in(doc: &Document, st: &ModelState, sketch: u64, line: &str) -> Result<Plane> {
     let _ = require_sketch(doc, st, sketch, "sketch")?;
     sketch_line_plane(st, sketch, line)
+}
+
+#[cfg(test)]
+mod cut_cavity_tests {
+    use super::*;
+
+    /// The boxes `[from, to]`, joined.
+    fn joined(boxes: [[[f64; 3]; 2]; 2]) -> kernel::Body {
+        let [a, b] = boxes.map(|[p, q]| kernel::box_solid(Vec3::new(p[0], p[1], p[2]), Vec3::new(q[0], q[1], q[2])).unwrap());
+        kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap()
+    }
+
+    /// Where the flush cut is refused, the cavity is pushed 5 mm out through the opening. Here that
+    /// cut is asked for directly (`picked: false`), on a 40 × 30 × 10 box with a 20 × 30 × 10 one on
+    /// top of its left half (18000 mm³) and its 2 mm walls outside (836 mm² in section, 34 mm long).
+    ///
+    /// - Open at the step's upright face, the pushed cavity also cuts 5 × 30 × 2 = 300 mm³ out of the
+    ///   wall on the step's flat: refused, where 10124 mm³ of the 10424 used to come back unsaid.
+    /// - Open at the top, no wall stands beside the pushed part, and the shell is whole.
+    #[test]
+    fn a_pushed_cavity_that_takes_wall_beside_the_opening_is_refused() {
+        let traced = |body| ModelBody::new("Body1".into(), body, 1).traced();
+        let part = || traced(joined([[[0.0, 0.0, 0.0], [40.0, 30.0, 10.0]], [[0.0, 0.0, 10.0], [20.0, 30.0, 20.0]]]));
+        // the open face stays where it is, every other one stands 2 mm out
+        let beside = traced(joined([[[-2.0, -2.0, -2.0], [42.0, 32.0, 12.0]], [[-2.0, -2.0, 12.0], [20.0, 32.0, 22.0]]]));
+        let refused = cut_cavity(&beside, part(), &[Vec3::new(20.0, 15.0, 15.0)], 5.0, false);
+        let refused = refused.map(|(made, _)| kernel::measure(&made).unwrap().volume).unwrap_err().to_string();
+        assert!(refused.contains("the wall beside it"), "{refused}");
+
+        let above = traced(joined([[[-2.0, -2.0, -2.0], [42.0, 32.0, 12.0]], [[-2.0, -2.0, 12.0], [22.0, 32.0, 20.0]]]));
+        let (made, _) = cut_cavity(&above, part(), &[Vec3::new(10.0, 15.0, 20.0)], 5.0, false).unwrap();
+        let (got, want) = (kernel::measure(&made).unwrap().volume, (44.0 * 14.0 + 24.0 * 8.0) * 34.0 - 18000.0);
+        assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
+    }
 }
 
 #[cfg(test)]

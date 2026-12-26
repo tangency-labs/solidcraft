@@ -468,6 +468,28 @@ records the growth on the
 body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
 (§10).
 
+A shell raises a tolerance at two places after its faces are cut, each with a proof of the
+clearance.
+
+The offset's loop close (`close_loop_gap` in `solidcore-offset`) is a measured
+growth of the same kind, listed here so it is not taken for a certified one. Where an offset
+face's loop is left open at a vertex by a gap of at most 64 tolerances, the vertex grows to twice
+an enclosed cover of the gap and of its distance from each face at it (`certified_gap_cover`), and
+only where the grown ball reaches no other vertex or edge of the body (`ball_is_clear`); the copies
+of that vertex which the neighbouring offset faces hold until they are merged are told by the
+corner of the input body they come from, not by how near they lie. The gap
+lies between the ends of two offset intersections, which carry no δ; on the shells this closes it
+is 0.00010 to 0.00028 mm, five to fourteen times the two edges' tolerances, so the bound above
+does not hold for it. Bridging those gaps instead refuses shells that build with the close: a
+dome's shells open at its end or side, and lofts. A δ carried by an
+intersection's end, or the vertex recomputed on the faces that meet there, would make this growth
+a certified one (§10).
+
+A bridge over a sharp place of a trim (`heal/curve_cusps/bridges.rs`) raises the edge's tolerance
+to the gap proved between the trim's image and the edge's curve, and its two vertices' with it,
+where no other vertex or edge of the shell lies within that tube (`raise_is_clear`). Without a
+caller that proves the clearance, a bridge has to keep within the edge's own tolerance.
+
 ## 9. Invariants
 
 A reviewer can check each of these on a change to the topology, the check, the healer or a

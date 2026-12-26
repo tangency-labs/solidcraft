@@ -1,0 +1,1 @@
+offset: a flat wall tangent to a curved one along their edge is moved with it, so a loft between two rounded rectangles is shelled outward or to both sides instead of refused (#20056, #21312)

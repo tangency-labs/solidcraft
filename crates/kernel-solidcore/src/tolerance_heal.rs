@@ -92,13 +92,7 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
     };
-    let (healed, report) = healed.map_err(|e| match e {
-        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
-        // a panic the session caught stays the kernel's internal error, as SMLib's do
-        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("heal: {m}")),
-        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
-        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
-    })?;
+    let (healed, report) = healed.map_err(|e| heal_failure("heal", e))?;
     let Some(healed) = healed else {
         log::debug!(target: "repair", "tolerance heal not kept: {:?} ({} refused: {:?})", report.why_not, report.refused.len(), report.refused);
         return Ok(None);
@@ -205,12 +199,7 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
     };
-    let (healed, report) = healed.map_err(|e| match e {
-        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
-        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("curve cusp heal: {m}")),
-        _ if stopped() => KernelError::Heal(HealFailure::Stopped),
-        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
-    })?;
+    let (healed, report) = healed.map_err(|e| heal_failure("curve cusp heal", e))?;
     let Some(healed) = healed else {
         log::debug!(target: "repair", "curve cusp heal not kept: {:?}", report.why_not);
         return Ok(None);
@@ -684,6 +673,21 @@ fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
+/// A heal's error `e` (`what` names the heal) as the application's: stopped work, cancelled or
+/// out of fuel ([`crate::body::ops_stopped`]) or met while the token is stopped, is
+/// [`HealFailure::Stopped`]; a panic the session caught stays the kernel's internal error, as
+/// SMLib's do; the rest is a heal that could not run. Out of fuel is a stop as a cancel is
+/// (#35649 review): read as a heal that could not run, the shell's cusp heal left the shell's
+/// refusal standing, and the shell then tried thinner walls instead of stopping.
+/// Pinned by `a_heal_out_of_fuel_is_stopped_as_a_cancelled_one`.
+fn heal_failure(what: &str, e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("{what}: {m}")),
+        e if crate::body::ops_stopped(&e) || stopped() => KernelError::Heal(HealFailure::Stopped),
+        e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
+    }
+}
+
 /// Why the check of the body kept (`after`, `None` when it passes) is not better than the
 /// check that decided the heal (`before`), or `None` when it is: it fails fewer tests, and no
 /// kind of test (its owner's class and number, `SmEdge::Test #7`) more often.
@@ -758,6 +762,23 @@ fn kind(line: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::validation::FailedTest;
+
+    /// (#35649 review) A heal that runs out of fuel has stopped, as a cancelled one has: the
+    /// shell's cusp heal passes it on as the shell's stop, so the shell tries no thinner wall.
+    /// A failure of the heal itself is one that could not run, and a caught panic stays
+    /// internal. Before the review only a cancel was a stop, and out of fuel could not run.
+    #[test]
+    fn a_heal_out_of_fuel_is_stopped_as_a_cancelled_one() {
+        let fuel = solidcore_ops::Error::OutOfFuel { op: "heal_curve_cusps", spent: 11, limit: 10 };
+        for e in [solidcore_ops::Error::Cancelled, fuel] {
+            let got = heal_failure("curve cusp heal", e);
+            assert!(matches!(got, KernelError::Heal(HealFailure::Stopped)), "{got:?}");
+        }
+        let failed = heal_failure("curve cusp heal", solidcore_ops::Error::Argument);
+        assert!(matches!(failed, KernelError::Heal(HealFailure::CouldNotRun(_))), "{failed:?}");
+        let panicked = heal_failure("curve cusp heal", solidcore_ops::Error::Internal("x".into()));
+        assert!(matches!(panicked, KernelError::Internal(_)), "{panicked:?}");
+    }
 
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {
         CheckFailure {

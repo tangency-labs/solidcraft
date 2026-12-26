@@ -1,0 +1,1 @@
+split: a surface intersection that starts on a face's boundary takes the boundary's own parameter for the start point where that point lies nearer the other surface, and keeps the start point's gap within its deviation, so some splits get slightly other bodies (#34749)

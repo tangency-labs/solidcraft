@@ -249,7 +249,7 @@ pub(crate) fn contract_complete_cone(
             b.set_editing_enabled(editing);
             moved?;
             b.refresh_cached_topology();
-            refuse_unsound(k, b, &mut input)
+            sound_or_healed(k, b, &mut input)
         },
         Result::is_ok,
     )?;
@@ -825,7 +825,7 @@ fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) 
             b.set_editing_enabled(editing);
             moved?;
             b.refresh_cached_topology();
-            refuse_unsound(k, b, &mut input)
+            sound_or_healed(k, b, &mut input)
         },
         Result::is_ok,
     )?;
@@ -2552,7 +2552,7 @@ fn local_operation_on(
     // outside along a line (a notch's wall tangent to it) into a region of its own, made
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
-    refuse_unsound(k, b, &mut input)?;
+    sound_or_healed(k, b, &mut input)?;
     // (a run that is made again without the swallowed skins is judged then)
     if swallowed && !drop_swallowed {
         return Ok(Some(Run::SkinsNested));
@@ -2639,6 +2639,81 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// (#21312) The final gate ([`refuse_unsound`]), asked again of the body once the kernel's own
+/// certified healing has mended what it has against it first, where that is one of two small
+/// faults of a fit:
+///
+/// - a UV trim that turns too sharply (`SmBSplineCurve::Test #13`). A trim is fitted to where two
+///   extended faces meet, within the edge's tolerance, and such a fit can turn within that
+///   tolerance in a radius far below the edge's size: on the outward shell of a flat loft from a
+///   rounded rectangle into a circle, 0.0001 mm where a wall runs out into the corner beside it,
+///   where the meeting itself turns nowhere.
+///   [`heal_trims_where_clear`](crate::offset::offset_executive::step_gaps::heal_trims_where_clear)
+///   bridges the turn within the same tolerance, or no farther off the edge than the trim lay;
+/// - an edge or a vertex a little off its face or its edge (`SmBrep::Test #0` to `#4`): 0.0001 mm
+///   against a tolerance of 0.00002 on the outward shell of a loft from a square with cut corners
+///   into a circle. [`heal_bad_gaps`](crate::heal::bad_gaps::heal_bad_gaps) proves how far off it
+///   is and takes that as its tolerance, up to the gap a loop is closed over (`tolerance_gap`).
+///
+/// Each fault is healed once, and the gate then judges the whole body again, its bound on grown
+/// tolerances included, so nothing it refuses is let through. A body it takes at once never
+/// comes here.
+///
+/// Pinned by `every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume`: without the
+/// first the flat loft's outward shells of 1 and 2.5 mm are refused, without the second those of
+/// the loft with cut corners.
+///
+/// # Errors
+///
+/// Those of [`refuse_unsound`], the first where the healing changes nothing or cannot run; a
+/// cancellation of the healing.
+fn sound_or_healed(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
+    use crate::geom::assert_array::labels::{BREP_TYPE, B_SPLINE_CURVE_TYPE};
+    use crate::heal::bad_gaps::heal_bad_gaps;
+    use crate::offset::offset_executive::step_gaps::{heal_trims_where_clear, tolerance_gap};
+    use crate::topology::brep::p3::edit_brep;
+    let (mut trims, mut gaps) = (false, false);
+    loop {
+        let Err(refused) = refuse_unsound(k, b, input) else {
+            return Ok(());
+        };
+        let healed = match first_failed_test(&refused) {
+            Some((B_SPLINE_CURVE_TYPE, 13)) if !trims => {
+                trims = true;
+                edit_brep(k, b, |k, b, scope| {
+                    // 0: a trim within its edge's tolerance stays within it.
+                    Ok(!heal_trims_where_clear(k, b, 0.0, scope.env)?.is_empty())
+                })
+            }
+            Some((BREP_TYPE, 0..=4)) if !gaps => {
+                gaps = true;
+                let most = tolerance_gap(b);
+                edit_brep(k, b, |k, b, scope| {
+                    let h = heal_bad_gaps(k, b, scope.env, most)?;
+                    let moved = !(h.moved_vertices.is_empty() && h.snapped_edges.is_empty());
+                    let grown = !(h.grown_edges.is_empty() && h.grown_vertices.is_empty());
+                    Ok(moved || grown || h.rebuilt_trims > 0)
+                })
+            }
+            _ => return Err(refused),
+        };
+        if crate::error::ignored(healed)? != Some(true) {
+            return Err(refused);
+        }
+    }
+}
+
+/// The reporting type and index of the first test `refused` says the body fails and its input
+/// did not; `None` for a refusal of another kind.
+fn first_failed_test(refused: &SolidError) -> Option<(i64, u64)> {
+    match refused.failure().map(|f| &f.reason) {
+        Some(crate::error::Reason::Offset(OffsetFailure::Unsound {
+            what: crate::error::offset::Unsoundness::Check { first, .. },
+        })) => *first,
+        _ => None,
+    }
 }
 
 /// (not upstream) What [`measure_result`] finds: the private copy checked, its standing, and the

@@ -16,6 +16,7 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | [`krawczyk`], [`newton`], [`KRAWCZYK_STEPS`], [`NEWTON_STEPS`] | (not upstream: #15009's, moved) |
+//! | [`krawczyk_steady`] | (not upstream: #35649) |
 //! | [`inverse3`], [`inverse_of_columns2`], [`inverse_of_columns3`], [`inverse_of_columns4`] | (not upstream: #15009's, moved) |
 //! | [`contraction`], [`k_operator`] | `sm_GnEncloseOver`'s `C`, `q` and `K` (the fork's order), extracted (#15140) |
 //! | [`KNumber`], [`start_minus_y`], [`plus_c_times`] | `K`'s two sums, in the same order, for the feet's Taylor-model tube (not upstream: #14405's, #15140) |
@@ -103,6 +104,27 @@ pub fn krawczyk<const N: usize>(
     Ok(krawczyk_region(mid, c, value, jacobian)?.map(|(root, _)| root))
 }
 
+/// [`krawczyk`], widening only the components whose `K` left the box (not upstream, #35649).
+/// Where `F′` is enclosed as the hull of two smooth pieces (a net's knot line where its speed
+/// jumps but not its direction, module docs), `F′(Y)` does not shrink with `Y`, so a
+/// component held by the box is pushed out again when the others are widened with it, and
+/// [`krawczyk`]'s widening of every component chases its own tail. The test on each box is
+/// Krawczyk's, so a box it accepts holds the root as [`krawczyk`]'s does; only the boxes tried
+/// differ. The offset reach's nets (`reach/net.rs`) prove every box this way: one policy chosen
+/// before the solve, never a retry after [`krawczyk`] fails (#35649 review).
+///
+/// # Errors
+///
+/// As [`krawczyk`].
+pub fn krawczyk_steady<const N: usize>(
+    mid: [f64; N],
+    c: [[f64; N]; N],
+    value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
+    jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
+) -> Result<Option<[Ivl; N]>> {
+    Ok(region_widened(mid, c, value, jacobian, true)?.map(|(root, _)| root))
+}
+
 /// [`krawczyk`]'s box and the box its test ran on, `Y`, in which the root it holds is the
 /// only one (Krawczyk's strict inclusion `K(Y) ⊂ int Y` proves it unique there).
 ///
@@ -114,6 +136,18 @@ pub fn krawczyk_region<const N: usize>(
     c: [[f64; N]; N],
     value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
     jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
+) -> Result<Option<([Ivl; N], [Ivl; N])>> {
+    region_widened(mid, c, value, jacobian, false)
+}
+
+/// [`krawczyk_region`], widening every component (`steady` false) or only those whose `K`
+/// left the box ([`krawczyk_steady`]).
+fn region_widened<const N: usize>(
+    mid: [f64; N],
+    c: [[f64; N]; N],
+    value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
+    jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
+    steady: bool,
 ) -> Result<Option<([Ivl; N], [Ivl; N])>> {
     let Some(f) = value(mid.map(Ivl::from))? else {
         return Ok(None);
@@ -154,7 +188,10 @@ pub fn krawczyk_region<const N: usize>(
             }
             return Ok(Some((out, y)));
         }
-        for ((r, ki), &m) in radius.iter_mut().zip(&k).zip(&mid) {
+        for (((r, ki), &m), yi) in radius.iter_mut().zip(&k).zip(&mid).zip(&y) {
+            if steady && ki.lo > yi.lo && ki.hi < yi.hi {
+                continue;
+            }
             let reach = (ki.lo - m).abs().max((ki.hi - m).abs());
             *r = round_up(1.5 * reach.max(*r) + 1e-12 * (1.0 + m.abs()));
         }

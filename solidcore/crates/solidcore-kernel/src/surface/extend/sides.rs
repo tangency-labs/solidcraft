@@ -250,35 +250,13 @@ impl Surface {
             }) if reached.is_none() || asked.len() > 1 => {
                 // A reach measured for one side may be too far for a later side. Check the
                 // complete operation, using a shorter certified reach when a side gives one.
-                let mut tried = reached
-                    .filter(|&reach| reach > 0.0 && reach < distance)
-                    .unwrap_or(distance * 0.5);
-                let mut named = None;
-                for _ in 0..NAMING_TRIES {
-                    if tried <= 0.0 {
-                        break;
-                    }
-                    match self.extended_in_turn(k, asked, how, tried, runs) {
-                        Ok(e) => {
-                            // Below every side's resolution the operation extends nothing.
-                            if e.sides.iter().any(|s| {
-                                matches!(
-                                    s,
-                                    SideExtension::Extended(_) | SideExtension::UpToLimit(_)
-                                )
-                            }) {
-                                named = Some(tried);
-                            }
-                            break;
-                        }
-                        Err(SolidError::ExtendRefused {
-                            refusal: ExtendRefusal::NotExact,
-                            distance: Some(reach),
-                            ..
-                        }) if reach > 0.0 && reach < tried => tried = reach,
-                        _ => tried *= 0.5,
-                    }
-                }
+                let named = name_reach(distance, reached, |tried| {
+                    // Below every side's resolution the operation extends nothing.
+                    let e = self.extended_in_turn(k, asked, how, tried, runs)?;
+                    Ok(e.sides.iter().any(|s| {
+                        matches!(s, SideExtension::Extended(_) | SideExtension::UpToLimit(_))
+                    }))
+                })?;
                 Err(SolidError::ExtendRefused {
                     operation,
                     refusal: ExtendRefusal::NotExact,
@@ -484,4 +462,41 @@ impl Surface {
             extension,
         })
     }
+}
+
+/// The reach an all-sides extension refused at `distance` names (its refusal's `distance`):
+/// tried from the reach a side gave (`reached`), else from half the distance, and shorter after
+/// each refusal (the shorter reach a refusal names, else half), up to [`NAMING_TRIES`] times.
+/// `extends(tried)` extends every side by `tried`, `true` where some side then extends. `None`
+/// where no reach tried extends anything.
+///
+/// # Errors
+///
+/// A stop of a try (cancelled, out of fuel): it is the operation's, not one more distance that
+/// failed, since a caller that takes the refusal as optional would lose it (#35649 review: a
+/// wide seam's repair). Pinned by `a_stop_while_naming_a_reach_is_the_operations`.
+pub(super) fn name_reach(
+    distance: f64,
+    reached: Option<f64>,
+    mut extends: impl FnMut(f64) -> Result<bool>,
+) -> Result<Option<f64>> {
+    let mut tried = reached
+        .filter(|&reach| reach > 0.0 && reach < distance)
+        .unwrap_or(distance * 0.5);
+    for _ in 0..NAMING_TRIES {
+        if tried <= 0.0 {
+            break;
+        }
+        match extends(tried) {
+            Ok(some) => return Ok(some.then_some(tried)),
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::NotExact,
+                distance: Some(reach),
+                ..
+            }) if reach > 0.0 && reach < tried => tried = reach,
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            _ => tried *= 0.5,
+        }
+    }
+    Ok(None)
 }
