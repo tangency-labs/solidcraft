@@ -5575,6 +5575,10 @@ mod tests {
             let mut frame = |events: Vec<egui::Event>| {
                 let input = egui::RawInput { screen_rect: Some(view), events, ..Default::default() };
                 let mut output = ctx.run_ui(input, |ui| {
+                    // A drag ends with the button, as in the view.
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        labels.grab = None;
+                    }
                     let painter = ui.painter().clone();
                     measure_line(&h.app, ui, &painter, &proj, &r, Some(show), &mut labels, MeasureLook::default());
                 });
