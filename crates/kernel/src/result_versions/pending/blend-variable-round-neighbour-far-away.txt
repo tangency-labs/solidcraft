@@ -1,0 +1,1 @@
+blend: a variable round's tangent is no longer read from a neighbour the solve put far from its point, so rounds on hole rims and boss feet that were refused build (#40741)

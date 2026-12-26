@@ -235,55 +235,43 @@ where
     tol_snap.extra_max_edge_tol = extra_edge_tol_cap;
     tol_snap.extra_max_vertex_tol = extra_vertex_tol_cap;
 
-    let backup = b.snapshot()?;
+    let point = b.undo_point()?;
     k.work_counters.add_heal_candidate_snapshot();
-    let applied = match op(k, b) {
-        Ok(true) => true,
-        Err(e) if e.is_cancelled() => {
-            b.restore(backup);
-            return Err(e);
+    // The edit, the pointer check and the tolerance gate: `Ok(false)` for a refusal.
+    let tried = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
+        match op(k, b) {
+            Ok(true) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => return Ok(false),
         }
-        Ok(false) | Err(_) => {
-            b.restore(backup);
-            return Ok(false);
+        let naming = match b.naming() {
+            NamingScheme::Unknown => NamingScheme::Arena,
+            other => other,
+        };
+        let recorded = b.shared_geometry_owner_keys();
+        let key_fn = |e: EntityRef| owner_identity_of(naming, recorded.get(&e).copied(), e);
+        match validate_pointers(k, b, None, 0, false, &key_fn) {
+            Ok(PointerCheck::Passed) => {}
+            // A stop while the pointers are read is the caller's stop, not a failed check.
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => return Ok(false),
         }
-    };
-
-    if !applied {
-        b.restore(backup);
-        return Ok(false);
-    }
-
-    let naming = match b.naming() {
-        NamingScheme::Unknown => NamingScheme::Arena,
-        other => other,
-    };
-    let recorded = b.geometry_owner_keys().clone();
-    let key_fn = |e: EntityRef| owner_identity_of(naming, recorded.get(&e).copied(), e);
-    match validate_pointers(k, b, None, 0, false, &key_fn) {
-        Ok(PointerCheck::Passed) => {}
-        // A stop while the pointers are read is the caller's stop, not a failed check.
-        Err(e) if e.is_cancelled() => {
-            b.restore(backup);
-            return Err(e);
-        }
-        Ok(_) | Err(_) => {
-            b.restore(backup);
-            return Ok(false);
-        }
-    }
-    if !tol_snap.verify_no_growth(b)? {
-        b.restore(backup);
-        return Ok(false);
-    }
-
+        tol_snap.verify_no_growth(b)
+    }));
     // `b` as it was, for the checks that compare with it: the edit is set aside, the body put
     // back to make them, then set aside again so a refusal below can still put it back.
-    let Ok(edited) = b.snapshot() else {
-        b.restore(backup);
+    let edited = match &tried {
+        Ok(Ok(true)) => b.snapshot().ok(),
+        _ => None,
+    };
+    let copied = b.settle(point, false);
+    k.work_counters.add_heal_undo_records(copied);
+    if !tried.unwrap_or_else(|panic| resume_unwind(panic))? {
+        return Ok(false);
+    }
+    let Some(edited) = edited else {
         return Ok(false);
     };
-    b.restore(backup);
     k.work_counters.add_heal_candidate_check();
     let before = (|| -> Result<_> {
         let before_edges = face_incident_edges(b, watch_faces)?;
@@ -366,7 +354,7 @@ fn try_with_rollback_env<F>(
 where
     F: FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<bool>,
 {
-    let saved_records = env.records.clone();
+    let records = env.records.undo_point();
     let saved_attributes = env.attributes.clone();
     // Observers hear of the candidate only once it is kept: a refused one is rolled back, and
     // a destruction already sent would name an edge the rollback restores.
@@ -387,8 +375,9 @@ where
     if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
         context.close_candidate(scope, keep);
     }
+    let copied = env.records.settle_undo(records, keep);
+    k.work_counters.add_heal_undo_records(copied);
     if !keep {
-        *env.records = saved_records;
         *env.attributes = saved_attributes;
     }
     match outcome {
