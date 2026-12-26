@@ -7,7 +7,8 @@
 //! The arrow pulled last has its value beside it, in the canvas value box, to read while it is
 //! pulled and to type over afterwards. A parameter's name or a formula is never replaced by a
 //! pull: its field has no arrow. An arrow that points at the viewer is not drawn, as it could not
-//! be pulled.
+//! be pulled. An arrow whose tip would lie on another one starts further out on its own line, so
+//! each can be taken where many stand close together ([`stands`]).
 
 use cad_values::Vec3;
 use egui::{Id, Pos2};
@@ -21,6 +22,19 @@ use crate::viewport::Proj;
 
 /// An arrow shorter than this on screen (logical points) points at the viewer, or nearly.
 const SHORTEST: f32 = 10.0;
+
+/// How far out an arrow in the way of another moves at a time (logical points), and how many
+/// places it tries.
+const STEP_OUT: f32 = 20.0;
+const PLACES: u8 = 8;
+
+/// Where an arrow stands on the screen: at its wall, and how far past it it starts (logical
+/// points).
+#[derive(Clone, Copy, Debug)]
+struct Stand {
+    wall: Pos2,
+    clear: f32,
+}
 
 /// The size whose arrow ([`arrow_id`]) was pulled last, in the window opened as `opened`; `held`
 /// while that pull lasts.
@@ -37,8 +51,17 @@ fn pulled_id() -> Id {
 
 /// The fields that can have an arrow, and the name it is published under for scenarios and the
 /// control channel.
-const HANDLES: [(&str, &str); 5] =
-    [("length", "size:length"), ("width", "size:width"), ("height", "size:height"), ("diameter", "size:diameter"), ("radius", "size:radius")];
+const HANDLES: [(&str, &str); 9] = [
+    ("length", "size:length"),
+    ("width", "size:width"),
+    ("height", "size:height"),
+    ("diameter", "size:diameter"),
+    ("radius", "size:radius"),
+    ("top_diameter", "size:top_diameter"),
+    ("top_radius", "size:top_radius"),
+    ("major", "size:major"),
+    ("minor", "size:minor"),
+];
 
 fn handle_name(key: &str) -> &'static str {
     HANDLES.iter().find(|(k, _)| *k == key).map_or("size", |(_, name)| name)
@@ -48,6 +71,7 @@ fn handle_name(key: &str) -> &'static str {
 fn arrow_id(key: &str) -> Id {
     Id::unique("sc_size_arrow").with(match key {
         "radius" => "diameter",
+        "top_radius" => "top_diameter",
         key => key,
     })
 }
@@ -96,8 +120,9 @@ pub(super) fn show(
     let mut pulled = before.map(|p| Pulled { held: false, ..p });
     // Where the value box of the size pulled last hangs: the arrow's tail and tip.
     let mut hangs = None;
-    for size in &sizes {
-        let drawn = pull(app, ui, painter, proj, d, size, grid_ctx);
+    let stands = stands(app, &ctx, proj, d, &sizes);
+    for (size, stand) in sizes.iter().zip(stands) {
+        let drawn = stand.and_then(|stand| pull(app, ui, painter, proj, d, size, stand, grid_ctx));
         if let Some(line) = drawn {
             covered.push(super::arrow_grab(line.0, line.1));
         }
@@ -150,8 +175,51 @@ fn wall(size: &Size, mm: Option<f64>) -> Vec3 {
     size.base + size.dir * (mm.unwrap_or(0.0) * size.share)
 }
 
-/// One size's arrow: its drag writes the field. Its tail and tip on the screen; `None` when the
-/// field holds a formula, or the arrow points at the viewer.
+/// Where each arrow stands; `None` for a field that holds a formula, or an arrow that points at
+/// the viewer. An arrow whose tip would lie on another, or on the placement marker, starts
+/// further out on its own line until it is free. The one being pulled keeps its place, and the
+/// others make room for it.
+fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &[Size]) -> Vec<Option<Stand>> {
+    let half_height = app.cam.half_height();
+    let held = |size: &Size| crate::motion::primary_dragging(ctx, arrow_id(size.key));
+    // As near as a press on one arrow's tip and one on another's stem come.
+    let apart = super::ARROW_TIP * 0.5 + super::ARROW_STEM_REACH;
+    let mut taken: Vec<(Pos2, Pos2)> = Vec::new();
+    let mut order: Vec<(usize, &Size)> = sizes.iter().enumerate().collect();
+    order.sort_by_key(|(_, size)| !held(size));
+    let mut found: Vec<(usize, Stand)> = Vec::new();
+    for (i, size) in order {
+        let Some(l) = size.mm.filter(|_| size.plain) else { continue };
+        let at = wall(size, Some(l));
+        let Some(tail) = proj.to_screen(at) else { continue };
+        let line = |clear: f32| {
+            let tip = proj.to_screen(at + size.dir * super::px_length(proj, half_height, super::ARROW_STUB + clear))?;
+            Some((super::arrow_start(tail, tip, clear), tip))
+        };
+        if line(0.0).is_none_or(|(_, tip)| tail.distance(tip) < SHORTEST) && !held(size) {
+            continue;
+        }
+        // On a small shape the wall is at the placement marker: the arrow starts past it.
+        let first = if crate::place_gizmo::drawn_at(tail) { crate::place_gizmo::arrow_clearance(app, d) } else { 0.0 };
+        let free = |(from, tip): (Pos2, Pos2)| {
+            !crate::place_gizmo::drawn_at(tip)
+                && taken.iter().all(|(a, b)| super::to_segment(tip, *a, *b) > apart && super::to_segment(*b, from, tip) > apart)
+        };
+        let kept = arrow_id(size.key).with("clear");
+        let clear = if held(size) {
+            ctx.data(|m| m.get_temp::<f32>(kept)).unwrap_or(first)
+        } else {
+            (0..PLACES).map(|k| first + STEP_OUT * f32::from(k)).find(|clear| line(*clear).is_some_and(free)).unwrap_or(first)
+        };
+        ctx.data_mut(|m| m.insert_temp(kept, clear));
+        taken.extend(line(clear));
+        found.push((i, Stand { wall: tail, clear }));
+    }
+    (0..sizes.len()).map(|i| found.iter().find(|(k, _)| *k == i).map(|(_, stand)| *stand)).collect()
+}
+
+/// One size's arrow: its drag writes the field. Where it starts and its tip on the screen.
+#[allow(clippy::too_many_arguments)]
 fn pull(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -159,29 +227,22 @@ fn pull(
     proj: &Proj,
     d: &mut Dialog,
     size: &Size,
+    stand: Stand,
     grid_ctx: solidcraft_engine::view::GridDrawContext,
 ) -> Option<(Pos2, Pos2)> {
-    let l = size.mm.filter(|_| size.plain)?;
+    let l = size.mm?;
     let id = arrow_id(size.key);
     let half_height = app.cam.half_height();
-    let at = wall(size, Some(l));
-    let tail = proj.to_screen(at)?;
-    let stub = proj.to_screen(at + size.dir * super::px_length(proj, half_height, super::ARROW_STUB))? - tail;
-    if stub.length() < SHORTEST && !crate::motion::primary_dragging(ui.ctx(), id) {
-        return None;
-    }
-    // On a small shape the wall is at the placement marker: the arrow starts past it.
-    let clear_px = if crate::place_gizmo::drawn_at(tail) { crate::place_gizmo::arrow_clearance(app, d) } else { 0.0 };
     let rests = d.drag_undo.rests();
     let text = text_mut(d, size.key)?;
     let t = Tokens::get();
     let line = ArrowLine {
         base: size.base,
-        bs: tail,
+        bs: stand.wall,
         n: size.dir,
         l,
         signed: false,
-        clear_px,
+        clear_px: stand.clear,
         look: ArrowLook::Plain,
         max: None,
         head_on_value: false,
@@ -194,5 +255,5 @@ fn pull(
     let (tip, ..) = super::drag_arrow_to(&app.session.doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, text, ink)?;
     // The wall as it is now: a pull has just moved it.
     let now = crate::length_input::eval(&app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).ok();
-    Some((proj.to_screen(wall(size, now))?, tip))
+    Some((super::arrow_start(proj.to_screen(wall(size, now))?, tip, stand.clear), tip))
 }

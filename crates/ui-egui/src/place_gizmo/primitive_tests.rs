@@ -796,7 +796,7 @@ fn editing_a_tilted_cylinder_follows_its_moved_reference_edge() {
     }
 }
 
-// The size arrows (#41195): one on each wall a size of the open Box, Cylinder or Sphere moves.
+// The size arrows (#41195): one on each wall a size of the open base shape moves.
 
 /// An empty design with `cmd`'s window open, its `fields` typed, seen from above and the front
 /// right, near enough for the arrows to snap to whole millimetres.
@@ -944,6 +944,88 @@ fn set_size_kind(h: &mut Harness, key: &'static str, text: &str) {
     h.settle();
 }
 
+/// The foot, the top edge and the top. A closed cone opens from its tip, and closes again.
+#[test]
+fn a_cones_foot_top_edge_and_height_are_pulled_and_its_axis_stays() {
+    let mut h = sized("solid.cone", &[("diameter", "20"), ("top_diameter", "0"), ("height", "20")]);
+    assert_eq!(arrows(&mut h), ["diameter", "height", "top_diameter"]);
+    let right = h.app.cam.basis().0;
+    let out = |r: f64, z: f64| [right.x * r, right.y * r, z];
+    pull(&mut h, "top_diameter", out(0.0, 20.0), out(5.0, 20.0));
+    assert_eq!([mm(&h, "diameter"), mm(&h, "top_diameter"), mm(&h, "height")], [20.0, 10.0, 20.0]);
+    pull(&mut h, "diameter", out(10.0, 0.0), out(15.0, 0.0));
+    pull(&mut h, "height", [0.0, 0.0, 20.0], [0.0, 0.0, 30.0]);
+    ok(&mut h);
+    let (volume, low, high) = measured(&mut h);
+    // A frustum of 15 and 5 mm radius, 30 mm high.
+    let expected = std::f64::consts::PI * 30.0 / 3.0 * (225.0 + 75.0 + 25.0);
+    assert!((volume - expected).abs() < 1e-3 * expected, "{volume} {expected}");
+    assert!(near(low, [-15.0, -15.0, 0.0], 0.05) && near(high, [15.0, 15.0, 30.0], 0.05), "{low:?} {high:?}");
+    // Edit Feature: closed to a point again, which the foot then may not be.
+    let (name, _) = last(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    let (foot, top) = if arrows(&mut h).contains(&"radius".to_string()) { ("radius", "top_radius") } else { ("diameter", "top_diameter") };
+    pull(&mut h, top, out(5.0, 30.0), out(-20.0, 30.0));
+    assert_eq!(mm(&h, top), 0.0);
+    pull(&mut h, foot, out(15.0, 0.0), out(-20.0, 0.0));
+    assert!(mm(&h, foot) > 0.0, "{}", size_text(&h, foot));
+    ok(&mut h);
+    let (_, low, high) = measured(&mut h);
+    assert!(low.z.abs() < 1e-6 && (high.z - 30.0).abs() < 1e-6, "{low:?} {high:?}");
+}
+
+/// A cylinder or a cone of a height below zero hangs down from its base: its arrows are there, and
+/// the height is pulled further down, never past the base.
+#[test]
+fn a_height_below_zero_is_pulled_down() {
+    for (cmd, side) in [("solid.cylinder", "diameter"), ("solid.cone", "top_diameter")] {
+        let mut h = sized(cmd, &[(side, "20"), ("height", "-20")]);
+        let right = h.app.cam.basis().0;
+        let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().unwrap(), &|_, _| Some(right));
+        let round = sizes.iter().find(|s| s.key == side).expect("the round size");
+        assert!(round.base.z < -5.0, "{cmd}: beside the shape, {:?}", round.base);
+        pull(&mut h, "height", [0.0, 0.0, -20.0], [0.0, 0.0, -30.0]);
+        assert_eq!(mm(&h, "height"), -30.0, "{cmd}");
+        pull(&mut h, "height", [0.0, 0.0, -30.0], [0.0, 0.0, 30.0]);
+        assert!(mm(&h, "height") < 0.0, "{cmd}: {}", size_text(&h, "height"));
+        ok(&mut h);
+        let (_, low, high) = measured(&mut h);
+        assert!(low.z < 0.0 && high.z.abs() < 1e-6, "{cmd}: {low:?} {high:?}");
+    }
+}
+
+/// The outside and the top of the ring, whose hole stays open: the major radius above the minor.
+#[test]
+fn a_toruss_radii_are_pulled_and_its_ring_stays_open() {
+    let mut h = sized("solid.torus", &[("major", "20"), ("minor", "5")]);
+    assert_eq!(arrows(&mut h), ["major", "minor"]);
+    let right = h.app.cam.basis().0;
+    let out = |r: f64, z: f64| [right.x * r, right.y * r, z];
+    pull(&mut h, "major", out(25.0, 0.0), out(30.0, 0.0));
+    pull(&mut h, "minor", out(25.0, 5.0), out(25.0, 8.0));
+    assert_eq!([mm(&h, "major"), mm(&h, "minor")], [25.0, 8.0]);
+    ok(&mut h);
+    let (volume, low, high) = measured(&mut h);
+    let expected = 2.0 * std::f64::consts::PI.powi(2) * 25.0 * 64.0;
+    assert!((volume - expected).abs() < 1e-3 * expected, "{volume} {expected}");
+    assert!(near(low, [-33.0, -33.0, -8.0], 0.1) && near(high, [33.0, 33.0, 8.0], 0.1), "{low:?} {high:?}");
+    let (name, _) = last(&h);
+    for ctrl in [false, true] {
+        for (key, wall, to) in [("minor", out(25.0, 8.0), out(25.0, 60.0)), ("major", out(33.0, 0.0), out(-10.0, 0.0))] {
+            h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+            h.settle();
+            let (from, to) = pull_points(&mut h, key, wall, to);
+            h.step(&json!({"drag": [from, to], "ctrl": ctrl})).unwrap();
+            h.settle();
+            let (major, minor) = (mm(&h, "major"), mm(&h, "minor"));
+            assert!(major > minor && major - minor < 3.0, "{key}, free {ctrl}: {major} {minor}");
+            escape(&mut h);
+            h.settle();
+        }
+    }
+}
+
 #[test]
 fn a_box_placed_by_its_centre_or_on_a_face_grows_from_there() {
     let mut h = sized("solid.box", &[("length", "20"), ("width", "20"), ("height", "20")]);
@@ -1037,6 +1119,121 @@ fn escape_during_a_pull_puts_the_size_back_and_keeps_the_window() {
     assert!(h.app.dialog.is_none());
 }
 
+/// Of every shape: Esc puts the size back, and what is pulled then goes with one Undo.
+#[test]
+fn every_shapes_pull_goes_back_with_escape_and_its_window_with_one_undo() {
+    for (cmd, key, wall, to, was, is) in SHAPES {
+        let mut h = sized(cmd, &[]);
+        // A round shape's walls are given to the right of the view, where its arrows stand.
+        let right = h.app.cam.basis().0;
+        let on = |p: [f64; 3]| if matches!(cmd, "solid.box" | "solid.wedge") { p } else { [right.x * p[0], right.y * p[0], p[2]] };
+        let (wall, to) = (on(wall), on(to));
+        let (from, away) = pull_points(&mut h, key, wall, to);
+        pointer(&mut h, from, None);
+        pointer(&mut h, from, Some(true));
+        pointer(&mut h, away, None);
+        assert_eq!(mm(&h, key), is, "{cmd}: pulled");
+        escape(&mut h);
+        pointer(&mut h, away, Some(false));
+        h.settle();
+        assert_eq!(mm(&h, key), was, "{cmd}: put back");
+        pull(&mut h, key, wall, to);
+        assert_eq!(mm(&h, key), is, "{cmd}: pulled again");
+        ok(&mut h);
+        assert_eq!(h.app.session.doc.features.len(), 1, "{cmd}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.features.is_empty(), "{cmd}: the window is one step");
+    }
+}
+
+/// A wall of each shape as its window opens, by the size it moves: where it is and where it is
+/// pulled, and the size (mm) before and after.
+type Pull = (&'static str, &'static str, [f64; 3], [f64; 3], f64, f64);
+const SHAPES: [Pull; 5] = [
+    ("solid.box", "height", [10.0, 10.0, 20.0], [10.0, 10.0, 30.0], 20.0, 30.0),
+    ("solid.cylinder", "height", [0.0, 0.0, 20.0], [0.0, 0.0, 30.0], 20.0, 30.0),
+    ("solid.cone", "height", [0.0, 0.0, 20.0], [0.0, 0.0, 30.0], 20.0, 30.0),
+    ("solid.sphere", "diameter", [10.0, 0.0, 0.0], [15.0, 0.0, 0.0], 20.0, 30.0),
+    ("solid.torus", "minor", [20.0, 0.0, 5.0], [20.0, 0.0, 8.0], 5.0, 8.0),
+];
+
+/// In a component that is placed turned every shape lies turned, and so do its walls and arrows.
+#[test]
+fn the_arrows_of_every_shape_in_a_turned_component_stand_on_its_walls() {
+    // The component takes its point (x, y, z) to (x, -z, y + 10).
+    let placed = |p: [f64; 3]| [p[0], -p[2], p[1] + 10.0];
+    for (cmd, params, key, wall, dir) in TURNED {
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 10]})).unwrap();
+        let params: serde_json::Value = serde_json::from_str(params).unwrap();
+        let made = h.app.run(cmd, params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        let name = made["name"].as_str().unwrap().to_string();
+        h.settle();
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+        h.settle();
+        let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("Edit Feature"), &|_, _| Some(Vec3::X));
+        let size = sizes.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{cmd} {key}: {sizes:?}"));
+        let at = size.base + size.dir * (size.mm.expect("a number") * size.share);
+        let way = Vec3::new(dir[0], -dir[2], dir[1]);
+        assert!(near(at, placed(wall), 1e-6) && size.dir.dist(way) < 1e-9, "{cmd} {key}: {size:?}");
+    }
+}
+
+/// A shape made with no place, so at its component's origin and along its axes, and a wall there
+/// with the way its arrow points.
+type Turned = (&'static str, &'static str, &'static str, [f64; 3], [f64; 3]);
+const TURNED: [Turned; 6] = [
+    ("solid.box", r#"{"length": 40, "width": 30, "height": 20}"#, "height", [20.0, 15.0, 20.0], [0.0, 0.0, 1.0]),
+    ("solid.cylinder", r#"{"radius": 10, "height": 30}"#, "height", [0.0, 0.0, 30.0], [0.0, 0.0, 1.0]),
+    ("solid.cone", r#"{"radius": 10, "top_radius": 4, "height": 30}"#, "height", [0.0, 0.0, 30.0], [0.0, 0.0, 1.0]),
+    ("solid.sphere", r#"{"center": [5, 0, 10], "diameter": 20}"#, "diameter", [15.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+    ("solid.torus", r#"{"major": 20, "minor": 5}"#, "minor", [20.0, 0.0, 5.0], [0.0, 0.0, 1.0]),
+    ("solid.torus", r#"{"major": 20, "minor": 5}"#, "major", [25.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+];
+
+/// Where walls lie close together no arrow covers another: each is taken at its tip and moves its
+/// own size alone.
+#[test]
+fn every_arrow_of_a_small_shape_can_be_taken() {
+    for (cmd, count, fields) in SMALL {
+        let mut h = sized(cmd, fields);
+        h.call("ui.camera", json!({"distance": 400}));
+        h.settle();
+        let names = arrows(&mut h);
+        assert_eq!(names.len(), count, "{cmd}: {names:?}");
+        let tip = |name: &str| crate::scenario::handle_at(&format!("size:{name}")).expect("the arrow");
+        for (i, a) in names.iter().enumerate() {
+            assert!(names[..i].iter().all(|b| tip(a).distance(tip(b)) > 16.0), "{cmd}: {a} at {:?} of {names:?}", tip(a));
+        }
+        for name in names {
+            let before: Vec<String> = fields.iter().map(|(key, _)| size_text(&h, key)).collect();
+            let from = tip(&name);
+            for by in [[30.0, -30.0], [30.0, 30.0]] {
+                let to = [f64::from(from.x) + by[0], f64::from(from.y) + by[1]];
+                h.step(&json!({"drag": [[from.x, from.y], to], "ctrl": true})).unwrap();
+                h.settle();
+                let changed: Vec<&str> =
+                    fields.iter().zip(&before).filter(|((key, _), was)| size_text(&h, key) != **was).map(|((key, _), _)| *key).collect();
+                for (key, text) in fields {
+                    set_size(&mut h, key, text);
+                }
+                h.settle();
+                assert!(changed.iter().all(|key| *key == name), "{cmd}: {name} changed {changed:?}");
+                if !changed.is_empty() {
+                    break;
+                }
+                assert!(by[1] < 0.0, "{cmd}: {name} did not follow");
+            }
+        }
+    }
+}
+
+type Small = (&'static str, usize, &'static [(&'static str, &'static str)]);
+const SMALL: [Small; 2] =
+    [("solid.cone", 3, &[("diameter", "4"), ("top_diameter", "2"), ("height", "2")]), ("solid.torus", 2, &[("major", "3"), ("minor", "1")])];
+
 /// The size pulled last has its value beside the arrow: read while it is pulled, typed over after.
 #[test]
 fn the_pulled_size_is_shown_and_typed_beside_its_arrow() {
@@ -1104,10 +1301,6 @@ fn an_arrow_pointing_at_the_viewer_is_not_drawn() {
     h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
     h.settle();
     assert_eq!(arrows(&mut h), ["diameter"]);
-    // Other shapes keep to their window for now.
-    for cmd in ["solid.cone", "solid.torus", "solid.wedge", "solid.coil"] {
-        assert!(arrows(&mut sized(cmd, &[])).is_empty(), "{cmd}");
-    }
 }
 
 /// The arrows follow the shape's own axes: a tilted cylinder, and a box in a component that is
@@ -1194,7 +1387,9 @@ fn the_arrows_of_a_cylinder_on_a_face_of_a_moved_component_stand_at_the_cylinder
 #[test]
 fn size_arrows_leave_the_window_and_the_marker_alone() {
     for (w, tall) in [(1280, 720), (960, 600)] {
-        for (cmd, key) in [("solid.box", "length"), ("solid.cylinder", "height"), ("solid.sphere", "diameter")] {
+        for (cmd, key) in
+            [("solid.box", "length"), ("solid.cylinder", "height"), ("solid.sphere", "diameter"), ("solid.cone", "height"), ("solid.torus", "major")]
+        {
             let mut h = sized(cmd, &[]);
             h.app.preferences.placement_handles = true;
             h.step(&json!({"call": "ui.resize", "params": {"width": w, "height": tall}})).unwrap();

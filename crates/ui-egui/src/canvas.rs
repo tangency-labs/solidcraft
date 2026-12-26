@@ -3653,6 +3653,12 @@ pub(crate) fn arrow_ends(base: Vec3, n: Vec3, l: f64, min: f64, head_on_value: b
     }
 }
 
+/// Where the arrow drawn from `tail` to its tip `ts` starts: at the tail, or past what it leaves
+/// clear there.
+fn arrow_start(tail: Pos2, ts: Pos2, clear_px: f32) -> Pos2 {
+    if clear_px > 0.0 && (ts - tail).length() > clear_px { tail + (ts - tail).normalized() * clear_px } else { tail }
+}
+
 /// Whether the window is a Fillet or Chamfer of one size, which its main arrow drags (a variable
 /// or spline fillet has several radii).
 fn one_size_blend(d: &Dialog) -> bool {
@@ -3726,10 +3732,7 @@ fn drag_arrow_to(
         Some((tail, proj.to_screen(head)?))
     };
     let (mut tail, mut ts) = ends(l)?;
-    // Where the drawn arrow starts: the tail, or past the cleared marker at the base.
-    let start = |tail: Pos2, ts: Pos2| {
-        if clear_px > 0.0 && (ts - tail).length() > clear_px { tail + (ts - tail).normalized() * clear_px } else { tail }
-    };
+    let start = |tail: Pos2, ts: Pos2| arrow_start(tail, ts, clear_px);
     let at_tip = egui::Rect::from_center_size(ts, vec2(ARROW_TIP, ARROW_TIP));
     // Over the stem, the arrow answers where the pointer is. A placement handle the arrow crosses
     // (the turn ring's grip) keeps the pointer: the arrow then answers nowhere.

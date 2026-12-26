@@ -4,7 +4,8 @@
 //! lists its walls.
 //!
 //! What stays in place as a size changes: a box's corner (its centre, or the side on its face,
-//! when that places it), the axis and the bottom of a cylinder, and a sphere's centre.
+//! when that places it), the axis and the bottom of a cylinder or a cone, and the centre of a
+//! sphere or a torus.
 
 use cad_values::Vec3;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -46,6 +47,11 @@ pub(crate) struct Range {
 impl Range {
     const ABOVE_ZERO: Range = Range { low: 0.0, high: f64::INFINITY, ends: false };
 
+    /// Longer than `low`, along the axis or, where `way` is below zero, against it.
+    fn beyond(low: f64, way: f64) -> Range {
+        if way < 0.0 { Range { low: f64::NEG_INFINITY, high: -low, ends: false } } else { Range { low, ..Range::ABOVE_ZERO } }
+    }
+
     /// `v` held in the range, `gap` short of an end it may not reach, and whether it was held.
     pub(crate) fn hold(self, v: f64, gap: f64) -> (f64, bool) {
         let gap = if self.ends { 0.0 } else { gap.min((self.high - self.low) * 0.5).max(0.0) };
@@ -59,6 +65,9 @@ impl Range {
         }
     }
 }
+
+/// Below this (mm) the end of a cone is a point, as it is built.
+const POINT: f64 = 1e-6;
 
 /// The text of the size `key` of a base shape's dialog.
 fn text<'a>(d: &'a Dialog, key: &str) -> Option<&'a str> {
@@ -92,7 +101,9 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
     let done = match *cmd {
         "solid.box" => shape.box_(),
         "solid.cylinder" => shape.cylinder(),
+        "solid.cone" => shape.cone(),
         "solid.sphere" => shape.sphere(),
+        "solid.torus" => shape.torus(),
         _ => None,
     };
     if done.is_some() { shape.sizes } else { Vec::new() }
@@ -166,7 +177,7 @@ impl<'a> Shape<'a> {
     /// The base and the axis of a shape that stands on its base.
     fn standing(&self) -> Option<(Vec3, Vec3)> {
         let (base, axis) = match self.saved {
-            Some(FeatureKind::Cylinder { base, axis, .. }) => (Some(base), Some(axis)),
+            Some(FeatureKind::Cylinder { base, axis, .. } | FeatureKind::Cone { base, axis, .. }) => (Some(base), Some(axis)),
             _ => (None, None),
         };
         match self.at {
@@ -215,19 +226,52 @@ impl<'a> Shape<'a> {
 
     fn cylinder(&mut self) -> Option<()> {
         let (base, axis) = self.standing()?;
-        self.add("height", (base, axis, 1.0), Range::ABOVE_ZERO);
-        self.add_round(["diameter", "radius"], base + axis * (self.size("height") * 0.5), Some(axis), Range::ABOVE_ZERO)
+        let (height, way) = self.run("height");
+        self.add("height", (base, axis * way, way), Range::beyond(0.0, way));
+        self.add_round(["diameter", "radius"], base + axis * (height * 0.5), Some(axis), Range::ABOVE_ZERO)
+    }
+
+    /// The length in the field `key` and the way it runs: along the axis, or against it below zero.
+    fn run(&self, key: &str) -> (f64, f64) {
+        let length = value(self.app, self.d, key).unwrap_or(0.0);
+        (length, if length < 0.0 { -1.0 } else { 1.0 })
+    }
+
+    /// The foot, the top edge and the top. The top may close to a point, unless the foot is one.
+    fn cone(&mut self) -> Option<()> {
+        let (base, axis) = self.standing()?;
+        let (height, way) = self.run("height");
+        let top = base + axis * height;
+        let foot = self.size("diameter").max(self.size("radius"));
+        self.add_round(["diameter", "radius"], base, Some(axis), Range::ABOVE_ZERO)?;
+        self.add("height", (base, axis * way, way), Range::beyond(0.0, way));
+        self.add_round(["top_diameter", "top_radius"], top, Some(axis), Range { ends: foot > POINT, ..Range::ABOVE_ZERO })
+    }
+
+    /// The centre of a shape that is placed by it.
+    fn centre(&self) -> Option<Vec3> {
+        let saved = match self.saved {
+            Some(FeatureKind::Sphere { center, .. } | FeatureKind::Torus { center, .. }) => Some(center),
+            _ => None,
+        };
+        match self.at {
+            Some((p, _)) => Some(p),
+            None => self.placed_point("center", saved),
+        }
     }
 
     fn sphere(&mut self) -> Option<()> {
-        let saved = match self.saved {
-            Some(FeatureKind::Sphere { center, .. }) => Some(center),
-            _ => None,
-        };
-        let centre = match self.at {
-            Some((p, _)) => p,
-            None => self.placed_point("center", saved)?,
-        };
-        self.add_round(["diameter", "radius"], centre, None, Range::ABOVE_ZERO)
+        self.add_round(["diameter", "radius"], self.centre()?, None, Range::ABOVE_ZERO)
+    }
+
+    /// The outside and the top of the ring, which lies flat in its component. The ring stays open:
+    /// the major radius above the minor one.
+    fn torus(&mut self) -> Option<()> {
+        let (centre, axis) = (self.centre()?, apply_vector(&self.frame, Vec3::Z));
+        let (major, minor) = (self.size("major"), self.size("minor"));
+        let side = (self.side)(centre, Some(axis))?;
+        self.add("major", (centre + side * minor, side, 1.0), Range { low: minor, ..Range::ABOVE_ZERO });
+        self.add("minor", (centre + side * major, axis, 1.0), Range { high: major, ..Range::ABOVE_ZERO });
+        Some(())
     }
 }
