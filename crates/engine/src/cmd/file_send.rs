@@ -10,7 +10,7 @@
 use serde_json::{Value, json};
 use solidcraft_io::Format;
 
-use super::easyprint::{Exported, export_bodies, sent_bodies};
+use super::easyprint::{Exported, export_bodies_as, sent_bodies};
 use super::{export_laid_to, threads};
 use crate::apps;
 use crate::params::bad;
@@ -66,6 +66,9 @@ pub(super) struct Send<'a> {
     pub bodies: Vec<String>,
     /// 3MF objects with parts (`objects: "component"`, #8139). Only for [`Dest::Path`].
     pub parts: Vec<(String, Vec<String>)>,
+    /// A 3MF sent to the slicer folder: each body an object of its own (`objects: "body"`,
+    /// #35939), not the bodies of one placed component as one object (#27495).
+    pub separate: bool,
     pub format: Format,
     /// Only for [`Dest::Path`]; the slicer folder's file is always standard.
     pub quality: solidcraft_io::MeshOptions,
@@ -196,7 +199,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
     let bodies = sent_bodies(s, r.cmd, &r.bodies)?;
     let made = r.threads.as_ref().map(|ask| threads::modelled(s, r.cmd, ask)).transpose()?;
     let from = made.as_ref().map_or(s, |made| &made.copy);
-    let exported = export_bodies(from, r.cmd, &bodies, r.format)?;
+    let exported = export_bodies_as(from, r.cmd, &bodies, r.format, r.separate)?;
     Ok(Exported { threads: made.map(|made| made.report), ..exported })
 }
 
@@ -445,6 +448,7 @@ mod tests {
             name: None,
             copy,
             single_instance: false,
+            separate: false,
             wait: Wait::No,
             design: true,
             threads: None,

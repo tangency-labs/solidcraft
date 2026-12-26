@@ -44,13 +44,20 @@ pub(super) fn sent_bodies(s: &Session, cmd: &str, named: &[String]) -> Result<Ve
 /// together, as in a 3MF). A 3MF that can't be written is
 /// written as an STL, and `fell_back` says so.
 pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format) -> Result<Exported> {
+    export_bodies_as(s, cmd, named, format, false)
+}
+
+/// [`export_bodies`], with `separate` writing each body of a 3MF as an object of its own, laid on
+/// its own print face, so the slicer can arrange the bodies of one component apart (#35939).
+pub(super) fn export_bodies_as(s: &Session, cmd: &str, named: &[String], format: Format, separate: bool) -> Result<Exported> {
     let bodies = sent_bodies(s, cmd, named)?;
     // A slicer drops every 3MF object onto the bed on its own, so the bodies sent together from one
     // placed component are one object: they stay where they are to each other (#27495). It is one
     // mesh with each body a shell of its own, not an object with components, which SuperSlicer
     // splits into its parts and drops onto the bed one by one (#28199).
     // A STEP has no such objects, but the component's bodies are laid together there too.
-    let parts = if format.takes("objects") || format == Format::STEP { sent_component_parts(s, &bodies) } else { Vec::new() };
+    let together = !separate && (format.takes("objects") || format == Format::STEP);
+    let parts = if together { sent_component_parts(s, &bodies) } else { Vec::new() };
     let mut doc = s.doc.painted(&*s.world_state()?);
     let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &parts);
     // What meshing the bodies reported goes with the print-face warnings. Only a 3MF has parts.
