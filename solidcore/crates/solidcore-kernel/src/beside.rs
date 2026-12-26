@@ -158,6 +158,14 @@ impl Drop for PoolHeld {
     }
 }
 
+/// Runs `f` on this thread as one of a caller's own workers, whose items are already beside each
+/// other: what it would share out over the kept pool it works out itself, as on a thread of that
+/// pool. No result depends on it.
+pub fn among_workers<R>(f: impl FnOnce() -> R) -> R {
+    let _marked = MarkedWorker(A_WORKER.with(|w| w.replace(true)));
+    f()
+}
+
 /// The calling thread marked as one of [`work_beside`]'s workers while it takes items, and
 /// put back as it was (`.0`) when dropped, also by a panic.
 struct MarkedWorker(bool);
@@ -651,6 +659,27 @@ mod tests {
         assert!(made
             .iter()
             .all(|((declined, serial), _)| *declined && *serial));
+        assert!(!declines(&k));
+    }
+
+    /// A caller's own worker works its items out itself, plain and nested, and the thread is
+    /// put back as it was, also by a panic.
+    #[test]
+    fn a_callers_own_worker_shares_nothing_out() {
+        let k = Kernel::default();
+        if declines(&k) {
+            return;
+        }
+        let alone = among_workers(|| {
+            declines(&k)
+                && declines_within(&k)
+                && work_beside(&k, 8, |_, i| i).is_none()
+                && work_beside_within(&k, 8, |_, i| i).is_none()
+        });
+        assert!(alone);
+        assert!(!declines(&k));
+        let panicked = std::panic::catch_unwind(|| among_workers(|| panic!("an item panics")));
+        assert!(panicked.is_err());
         assert!(!declines(&k));
     }
 }

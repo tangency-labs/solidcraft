@@ -1381,7 +1381,7 @@ mod tests {
             app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name,"operation":"new_body"})).unwrap();
         }
         app.run("select.set", json!({"items":[{"type":"body","name":"A"}]})).unwrap();
-        app.preferences.orbit_around_selection = true;
+        app.preferences.navigation.orbit_around_selection = true;
         app.ui.auto_ortho_faces = true;
         app.cam.pitch = 0.6;
         app.cam.yaw = 0.4;
@@ -1409,7 +1409,7 @@ mod tests {
     fn selection_preview_owns_its_camera_and_leaves_isolation_and_undo_intact() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.preferences.nav = "fusion".into();
+        h.app.preferences.navigation.nav = "fusion".into();
         for (name, x) in [("A", 0), ("B", 80)] {
             h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name,"operation":"new_body"})).unwrap();
         }
@@ -1503,8 +1503,8 @@ mod tests {
         h.app.home.open = false;
         h.app.ui.show_browser = false;
         h.app.ui.show_timeline = false;
-        h.app.preferences.navigator_style = crate::prefs::NavigatorStyle::Axes;
-        h.app.preferences.orbit_cursor_wrap = false;
+        h.app.preferences.navigation.navigator_style = crate::prefs::NavigatorStyle::Axes;
+        h.app.preferences.navigation.orbit_cursor_wrap = false;
         let ground = h.app.docs.views.active().id;
         assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
         h.frames(4);
