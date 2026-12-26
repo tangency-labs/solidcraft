@@ -178,7 +178,7 @@ pub(super) fn show(
 
 /// The point of the wall `size` moves that its arrow stands on, for a size of `mm`.
 fn wall(size: &Size, mm: Option<f64>) -> Vec3 {
-    size.base + size.dir * (mm.unwrap_or(0.0) * size.share)
+    size.wall.at(mm.unwrap_or(0.0))
 }
 
 /// Where each arrow stands; `None` for a field that holds a formula, or an arrow that points at
@@ -199,7 +199,7 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
         let at = wall(size, Some(l));
         let Some(tail) = proj.to_screen(at) else { continue };
         let line = |clear: f32| {
-            let tip = proj.to_screen(at + size.dir * super::px_length(proj, half_height, super::ARROW_STUB + clear))?;
+            let tip = proj.to_screen(at + size.wall.dir * super::px_length(proj, half_height, super::ARROW_STUB + clear))?;
             Some((super::arrow_start(tail, tip, clear), tip))
         };
         if line(0.0).is_none_or(|(_, tip)| (tip - tail).length() < SHORTEST) && !held(size) {
@@ -243,9 +243,9 @@ fn pull(
     let text = text_mut(d, size.key)?;
     let t = Tokens::get();
     let line = ArrowLine {
-        base: size.base,
+        base: size.wall.base,
         bs: stand.wall,
-        n: size.dir,
+        n: size.wall.dir,
         l,
         signed: false,
         clear_px: stand.clear,
@@ -254,7 +254,7 @@ fn pull(
         head_on_value: false,
         give_way: None,
         base_dot: false,
-        wall: Some(Wall { share: size.share, range: size.range, handle: handle_name(size.key), rests }),
+        wall: Some(Wall { share: size.wall.share, range: size.range, handle: handle_name(size.key), rests }),
     };
     let decimals = app.preferences.length_decimals;
     let ink = [t.manipulator, t.accent];

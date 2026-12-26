@@ -656,6 +656,52 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
     }
 }
 
+/// What [`base_now`] last found, and what for: the model state (held weakly: a closed design's is
+/// freed), the feature, its base and axis, and the distances.
+type BaseNow = (std::sync::Weak<solidcraft_engine::doc::ModelState>, u64, [Vec3; 2], Vec<f64>, Option<Vec3>);
+
+thread_local! {
+    static BASE_NOW: std::cell::RefCell<Option<BaseNow>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the saved reference edges of the cylinder (or cone) `f` put its base now, as the model
+/// places it: for a window that does not show it on their face, so has none of them picked. `at`
+/// and `axis` are in the world, and `frame` takes what the feature saved there. `at` for one
+/// without references; `None` when they place it nowhere.
+pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: &solidcraft_engine::doc::Mat, at: Vec3, axis: Vec3) -> Option<Vec3> {
+    use solidcraft_engine::doc::{FeatureKind, apply_point, apply_vector};
+    let (FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. }) = &f.kind else { return Some(at) };
+    if references.is_empty() {
+        return Some(at);
+    }
+    let circle = references.first().and_then(|r| r.circle.as_ref());
+    let texts = match circle {
+        Some(o) => vec![&o.x, &o.y],
+        None => references.iter().map(|r| &r.distance).collect(),
+    };
+    let distances = texts.into_iter().map(|e| s.doc.eval(&e.to_string(), ValueKind::Length).ok()).collect::<Option<Vec<f64>>>()?;
+    let st = crate::open_meshing::session_world(s);
+    let known = BASE_NOW.with_borrow(|known| {
+        let (of, id, from, by, to) = known.as_ref()?;
+        (std::ptr::eq(of.as_ptr(), std::sync::Arc::as_ptr(&st)) && *id == f.id && *from == [at, axis] && *by == distances).then_some(*to)
+    });
+    if let Some(to) = known {
+        return to;
+    }
+    let edges: Vec<(Vec3, Option<&str>)> =
+        references.iter().enumerate().map(|(k, r)| (apply_point(frame, r.edge.0), f.edge_names.get(k).map(String::as_str))).collect();
+    let to = match (circle, distances.as_slice(), edges.first()) {
+        // A circle's offset runs along its component's axes: in a turned one the world's differ.
+        (Some(_), [x, y], Some(edge)) => {
+            let turned = [Vec3::X, Vec3::Y, Vec3::Z].iter().any(|a| apply_vector(frame, *a).dist(*a) > 1e-9);
+            (!turned || (*x == 0.0 && *y == 0.0)).then(|| circle_frame(&st, at, -axis, *edge, false).ok()?.place([*x, *y]).ok()).flatten()
+        }
+        _ => reference_frame(&st, at, -axis, &edges, false).ok().and_then(|found| found.place(at, &distances).ok()),
+    };
+    BASE_NOW.set(Some((std::sync::Arc::downgrade(&st), f.id, [at, axis], distances, to)));
+    to
+}
+
 /// Editing a hole (or a cylinder) on a reference circle (#18047): the circle picked again where it
 /// is now, its offsets, and the place where they put it now.
 fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_engine::doc::CircleOffset, name: Option<&str>, decimals: u8) {

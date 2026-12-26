@@ -134,6 +134,7 @@ mod tests {
             "asked along the axis it is seen along"
         );
         // A value that is not finite gives no side, though the way asked for would.
+        let right = [1.0, 0.0, 0.0];
         for bad in [f64::NAN, f64::INFINITY] {
             assert_eq!(outline_side(z, [bad, 0.0, 1.0], right), None);
             assert_eq!(outline_side(z, z, [1.0, bad, 0.0]), None);

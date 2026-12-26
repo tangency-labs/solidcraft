@@ -786,6 +786,10 @@ fn editing_a_tilted_cylinder_follows_its_moved_reference_edge() {
         }
         h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
         h.settle();
+        // Its size arrows (#41195) stand where the edge puts it now, 30 mm from x = -25.
+        let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("Edit Feature"), &|_, _| Some(Vec3::X));
+        let height = sizes.iter().find(|s| s.key == "height").expect("the height");
+        assert!(near(height.wall.base, [5.0, 25.0, 10.0], 1e-6), "strict {strict}: {:?}", height.wall);
         ok(&mut h);
         let f = h.app.session.doc.find_feature(&name).expect("the cylinder");
         let FeatureKind::Cylinder { axis, references, .. } = &f.kind else { panic!("a Cylinder: {:?}", f.kind) };
@@ -987,7 +991,7 @@ fn a_height_below_zero_is_pulled_down() {
         let right = h.app.cam.basis().0;
         let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().unwrap(), &|_, _| Some(right));
         let round = sizes.iter().find(|s| s.key == side).expect("the round size");
-        assert!(round.base.z < -5.0, "{cmd}: beside the shape, {:?}", round.base);
+        assert!(round.wall.base.z < -5.0, "{cmd}: beside the shape, {:?}", round.wall);
         pull(&mut h, "height", [0.0, 0.0, -20.0], [0.0, 0.0, -30.0]);
         assert_eq!(mm(&h, "height"), -30.0, "{cmd}");
         pull(&mut h, "height", [0.0, 0.0, -30.0], [0.0, 0.0, 30.0]);
@@ -1156,7 +1160,7 @@ fn a_coils_arrow_follows_the_way_it_climbs_and_a_drawn_section_has_no_diameter()
     let end = high.z - 2.0;
     assert!((high.z - low.z - 36.0).abs() < 0.1, "{low:?} {high:?}");
     let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().unwrap(), &|_, _| None);
-    let wall = sizes[0].base + sizes[0].dir * (8.0 * sizes[0].share);
+    let wall = sizes[0].wall.at(8.0);
     assert!(near(wall, [0.0, 0.0, end], 0.1), "{wall:?} {end}");
     pull(&mut h, "pitch", [0.0, 0.0, end], [0.0, 0.0, end + 8.0]);
     ok(&mut h);
@@ -1315,9 +1319,9 @@ fn the_arrows_of_every_shape_in_a_turned_component_stand_on_its_walls() {
         h.settle();
         let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().expect("Edit Feature"), &|_, _| Some(Vec3::X));
         let size = sizes.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{cmd} {key}: {sizes:?}"));
-        let at = size.base + size.dir * (size.mm.expect("a number") * size.share);
+        let at = size.wall.at(size.mm.expect("a number"));
         let way = Vec3::new(dir[0], -dir[2], dir[1]);
-        assert!(near(at, placed(wall), 1e-6) && size.dir.dist(way) < 1e-9, "{cmd} {key}: {size:?}");
+        assert!(near(at, placed(wall), 1e-6) && size.wall.dir.dist(way) < 1e-9, "{cmd} {key}: {size:?}");
     }
 }
 
@@ -1501,11 +1505,11 @@ fn the_arrows_of_a_tilted_cylinder_and_a_turned_box_follow_the_shape() {
     let sizes = super::sizes::sizes(&h.app, dialog, &|_, _| Some(Vec3::X));
     // Each wall is a side of the box where it stands in the world.
     for s in &sizes {
-        let wall = s.base + s.dir * (s.mm.expect("a number") * s.share);
+        let wall = s.wall.at(s.mm.expect("a number"));
         let inside = |p: Vec3| {
             [(p.x, low.x, high.x), (p.y, low.y, high.y), (p.z, low.z, high.z)].iter().all(|(v, lo, hi)| (lo - 1e-6..=hi + 1e-6).contains(v))
         };
-        assert!(inside(wall) && !inside(wall + s.dir * 0.01) && inside(s.base), "{}: {wall:?} in {low:?} {high:?}", s.key);
+        assert!(inside(wall) && !inside(wall + s.wall.dir * 0.01) && inside(s.wall.base), "{}: {wall:?} in {low:?} {high:?}", s.key);
     }
     let length = sizes[0];
     let end = length.base + length.dir * 40.0;
@@ -1539,7 +1543,7 @@ fn the_arrows_of_a_cylinder_on_a_face_of_a_moved_component_stand_at_the_cylinder
     assert!(!dialog.inputs[0].items.is_empty(), "on its face");
     let sizes = super::sizes::sizes(&h.app, dialog, &|_, _| Some(Vec3::X));
     let height = sizes.iter().find(|s| s.key == "height").expect("the height");
-    assert!(near(height.base, [100.0, 50.0, 12.0], 1e-6), "{:?}", height.base);
+    assert!(near(height.wall.base, [100.0, 50.0, 12.0], 1e-6), "{:?}", height.wall);
 }
 
 /// On a window of 1280 × 720 and of 960 × 600 the arrows and the value stay off the command's
