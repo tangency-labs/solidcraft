@@ -157,6 +157,9 @@ const SAVED_GAP: f64 = 0.01;
 /// through (#39228) is refused as a record, and its STEP text can come back without the face at the
 /// gap: it is frozen as its own record with the gap stated as the edge's tolerance, where that
 /// comes back as it was saved and passes the check. Only a closed body is, and only opening a saved design asks for it.
+/// One whose STEP text is no single body, as of a body in two pieces that fails a check
+/// (#40692), is frozen as its own record where that comes back as it was saved: it is what the
+/// design was saved with, and the choice left is to show another body in its place.
 pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let frozen = freeze(s, body);
     let back = match &frozen {
@@ -181,7 +184,14 @@ pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
         let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if sound(&read.body) && comes_back(body, &read.body));
         kept.then_some(records)
     };
-    let Some(records) = stated() else { return frozen };
+    let as_it_is = || {
+        let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
+        let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+        let read = solidcraft_kernel::records_import(&records).ok()?;
+        let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body));
+        kept.then_some(records)
+    };
+    let Some(records) = stated().or_else(|| if frozen.is_err() { as_it_is() } else { None }) else { return frozen };
     Ok(Frozen {
         payload: FrozenPayload::Records(records),
         faces: (0..body.body.face_count()).map(Some).collect(),

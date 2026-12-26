@@ -660,6 +660,31 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
     assert!((exact_volume(&old) - 12558.7954).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
 
+/// Two box cuts side by side along a bend and then a hole through it, saved by 0.72.0 with too much
+/// of the bend standing (`sheet-hole-after-two-boxes-*.sc`). The second box takes its share now, and
+/// the hole after it can't be cut yet (#41033). Each design still opens with the body it was saved
+/// with, says that it came out differently and which step no longer builds, and a later hole is cut
+/// in that body. Undo shows the rebuilt one. The first has a wall parted from the plate by its cuts,
+/// two pieces in one body.
+#[test]
+fn a_hole_after_two_boxes_saved_by_0_72_0_opens_as_saved() {
+    for (part, t, saved, rebuilt) in [(189, 0.8, 8581.99922, 8701.61576), (509, 1.5, 15612.80374, 15855.1779)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/sheet-hole-after-two-boxes-{part}-0.72.0.sc"));
+        let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut old, "doc.open", json!({"path": path}));
+        assert!((exact_volume(&old) - saved).abs() < 1e-3, "{part} opened as saved: {}", exact_volume(&old));
+        let said = old.settle_recheck(true).join(" ");
+        assert!(said.contains("C3 built when this design was saved and no longer builds"), "{part}: {said:?}");
+        assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{part}: {said:?}");
+        assert!((exact_volume(&old) - saved).abs() < 1e-3, "{part} kept as saved: {}", exact_volume(&old));
+        run(&mut old, "solid.cylinder", json!({"radius": 1, "height": 20, "base": [4, 45, -10], "axis": "Z", "operation": "cut"}));
+        assert!((exact_volume(&old) - (saved - PI * t)).abs() < 1e-3, "{part} with a later hole: {}", exact_volume(&old));
+        run(&mut old, "edit.undo", json!({}));
+        run(&mut old, "edit.undo", json!({}));
+        assert!((exact_volume(&old) - rebuilt).abs() < 1e-3, "{part} rebuilt: {}", exact_volume(&old));
+    }
+}
+
 /// `sheet-small-slanted-hole-0.71.0.sc` was saved by the released SolidCraft 0.71.0
 /// (`solidcraft-cli run --save`): a hole 0.31 mm wide, half a degree off square, in the web of a
 /// flanged 1 mm sheet. That release took 3.2 % too little for it, 0.075091 mm³; its shadow is
