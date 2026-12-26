@@ -3190,6 +3190,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::stand_up::offer(app, &request.path, &running.before, Some(&made.result));
                     }
                     crate::frame_watch::step(app, "stand-up offer");
+                    crate::timeline::keep_warnings(app, &made.result);
                     if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
@@ -4810,6 +4811,28 @@ M30
         assert_eq!(asked.get(), 0);
         h.app.start("sketch.insert_svg");
         assert_eq!(asked.get(), 1, "a later Insert SVG asks for its file");
+    }
+
+    /// The Canvas tool holds one picture, so a drop of several names the ones it does not place
+    /// instead of leaving them out without a word.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_drop_of_several_pictures_names_the_ones_not_placed() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let file = |name: &str| h.dir.join(name).to_string_lossy().into_owned();
+        let paths = [file("front.png"), file("side.jpg"), file("top.jpeg")];
+        h.app.drop_paths(&paths);
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("canvas.insert"));
+        let (said, error) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).expect("a message");
+        assert!(error && said.contains("front.png, side.jpg") && said.contains("top.jpeg"), "{said}");
+
+        // One picture says nothing of the kind.
+        h.app.status = None;
+        h.app.drop_path(&paths[0]);
+        h.settle();
+        assert!(h.app.status.as_ref().is_none_or(|s| !s.2), "{:?}", h.app.status);
     }
 
     /// A file dropped while an earlier dropped SVG is read for its placement window, or placed in

@@ -21,7 +21,7 @@ open, no value is converted, and OK waits for a missing limit or acceptance rule
 both and has no default for them. Until then the symbol being placed reads `Ra ?`. The view draws
 `preview_geometry` at the drawing's text height of 3.5 mm with the sheet's text and stroke painter
 (`solidcraft_engine::drawing_scene::texture`), at a constant size on screen like a frame, its leader
-starting at the symbol's tip. `at` is that tip. A number is written as it is saved, in powers of ten
+starting at the symbol's tip and ending with a dot on the face. `at` is that tip. A number is written as it is saved, in powers of ten
 when it is longer than 128 bytes, in the symbol and in the Browser. A design with only surface
 textures says after a STEP export how many of those in the exported design weren't written.
 
