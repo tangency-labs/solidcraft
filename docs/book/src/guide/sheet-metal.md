@@ -334,6 +334,11 @@ flange already there in the same way: the earlier flange runs on to meet it. To 
 off a corner instead, give it a `start_setback` or `end_setback` (see above) at that end: it
 stops that far short of the corner, and the flange already there keeps its end as it was.
 
+Flanges can also run into each other only when laid flat, such as two made by separate features at
+a corner the outline turns in at. No flat blank gives such a part, though it builds. The feature
+that causes it warns, naming the two features and how far they run into each other: shorten one of
+the flanges, or set its end back.
+
 The flanges of one edge flange feature can each have an angle and a height of their own. An
 entry of `edges` is a point `[x, y, z]`, which takes the feature's `height` and `angle`, or an
 object `{"point": [x, y, z], "angle": "105 deg", "height": "30 mm"}` whose `angle` and `height`

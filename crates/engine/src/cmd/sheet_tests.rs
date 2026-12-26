@@ -14725,6 +14725,89 @@ fn two_hems_on_the_default_rule_build_at_the_corner_they_share() {
     assert!((volume(&mut s) - folded).abs() < 1e-6 * folded, "refolds");
 }
 
+/// #39927: a strip bent 30° (the default rule: T 2.5, R 2.5, K 0.44) with a wall 20 high on its
+/// ramp, a flange `end` high on that wall's end, then a wall on the flat part, on the outside of the
+/// bend.
+fn end_flange_beside_an_outside_bend(end: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Sec"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [111.961524, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Sec", "curves": ["l1", "l2"], "distance": 40}));
+    run(&mut s, "sheet.flange", json!({"name": "Ramp", "edges": [[87.230762, 40, -12.834936]], "height": 20}));
+    run(&mut s, "sheet.flange", json!({"name": "End", "edges": [[67.83, 40, 12.22]], "height": end}));
+    run(&mut s, "sheet.flange", json!({"name": "Run", "edges": [[30, 40, 2.5]], "height": 20}));
+    s
+}
+
+/// What a feature says of flanges that lie over each other in the flat pattern.
+const FLAT_OVERLAP: &str = "into each other when laid flat";
+
+/// By hand along the strip's flat: its bend's tangent lines lie at a = 60 − R·tan 15° and at
+/// a + BA(30°). The wall on the flat part ends (R + T)·tan 15° before the first. The end flange's
+/// bend starts R + T past the second and lies BA(90°) wide toward the wall, and its leg goes on
+/// `end` − (R + T). So the two run BA(90°) − BA(30°) + `end` − 2·(R + T) − (R + T)·tan 15° into each
+/// other, with BA(θ) = θ·(R + K·T): 0.430 mm for an end flange 8 high and 12.430 for 20, and they
+/// lie 0.070 apart for 7.5.
+#[test]
+fn an_end_flange_over_the_next_wall_in_the_flat_pattern_is_said() {
+    for end in [7.5, 8.0, 20.0] {
+        let s = end_flange_beside_an_outside_bend(end);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{end}: {:?}", s.model.results);
+        let depth = PI / 3.0 * (2.5 + 0.44 * 2.5) + end - 10.0 - 5.0 * 15f64.to_radians().det_tan();
+        let said = last_warning(&s);
+        assert!(said.contains(solidcraft_doc::OUTSIDE_BEND_OPEN), "{end}: {said}");
+        if depth > 0.0 {
+            assert!(said.contains(&format!("End and Run run {depth:.3} mm {FLAT_OVERLAP}")), "{end}: {depth}: {said}");
+            assert_eq!(said.matches(FLAT_OVERLAP).count(), 1, "{end}: {said}");
+        } else {
+            assert!(!said.contains(FLAT_OVERLAP), "{end}: {said}");
+        }
+    }
+}
+
+/// #39927: two flanges 20 high, made one after the other on the two edges at the corner an L's
+/// outline turns in at (T 2, R 2, K 0.5), take the same square of the flat: each lies past its edge
+/// by its leg, 20 − (R + T), and its bend, π/2·(R + T/2), less the R + T the bend starts before the
+/// edge, 16.712 mm. The second says so; a flange elsewhere, made after them, does not say it again.
+#[test]
+fn flanges_made_one_by_one_at_an_inside_corner_say_they_overlap_in_the_flat_pattern() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "active": true, "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 40], [50, 40], [50, 80], [0, 80]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"name": "A", "edges": [[75, 40, 2]], "height": 20}));
+    assert_eq!(last_warning(&s), "");
+    run(&mut s, "sheet.flange", json!({"name": "B", "edges": [[50, 60, 2]], "height": 20}));
+    let past = 20.0 - 4.0 + PI / 2.0 * 3.0 - 4.0;
+    let said = last_warning(&s);
+    assert!(said.contains(&format!("A and B run {past:.3} mm {FLAT_OVERLAP}")), "{said}");
+    run(&mut s, "sheet.flange", json!({"name": "C", "edges": [[0, 40, 2]], "height": 20}));
+    assert!(!last_warning(&s).contains(FLAT_OVERLAP), "{}", last_warning(&s));
+}
+
+/// `sheet-flat-overlap-0.72.0.sc`, saved by 0.72.0: [`end_flange_beside_an_outside_bend`] with an
+/// end flange 8 high and the default feature names, of which that release said nothing (#39927).
+/// Opened as saved and with its results at this build's numbers (where only the salt rebuilds it),
+/// the part stays as it was, and its last flange now says that it overlaps the end flange.
+#[test]
+fn a_flat_overlap_saved_by_0_72_0_is_said_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flat-overlap-0.72.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let saved = volume(&mut s);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file:?}: {said}");
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{file:?}: {} vs {saved}", volume(&mut s));
+        let said = last_warning(&s);
+        assert!(said.contains(&format!("EdgeFlange2 and EdgeFlange3 run 0.430 mm {FLAT_OVERLAP}")), "{file:?}: {said}");
+    }
+}
+
 /// #20417: a sheet metal sheet in a moved component folds where its sketch line lies in the
 /// world, not where the line would lie before the move. Sketched outside the moved sheet the
 /// fold is refused; sketched on the moved sheet the sheet folds there.

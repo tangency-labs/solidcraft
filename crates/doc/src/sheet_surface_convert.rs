@@ -4665,6 +4665,10 @@ pub struct SurfaceSheet {
     /// The beads pressed into its planar panels (see `sheet_surface_bead`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beads: Vec<crate::SurfaceBead>,
+    /// Where its flat lies over itself, as it was last built (see [`SurfaceSheet::flat_overlaps`]):
+    /// what the feature that built it warns of.
+    #[serde(skip)]
+    pub(crate) overlaps: Vec<crate::sheet_surface::FlatOverlap>,
 }
 
 /// What a face of a sheet's body was made for, by its builder: the sheet's own structure, never a
@@ -5174,6 +5178,7 @@ impl SurfaceSheet {
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
+            overlaps: Vec::new(),
         };
         for (i, source) in c.origins.iter().enumerate() {
             sheet.remember_panel_origins(i, source.clone());
@@ -5182,7 +5187,9 @@ impl SurfaceSheet {
         let pieces = &c.pieces()?.geometry;
         // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
         let cuts = crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
-        sheet.laid_out(&c.development, pieces, c.flat()?)?;
+        let flat = c.flat()?;
+        sheet.overlaps = crate::sheet_surface::overlaps(&c.development, pieces, &flat);
+        sheet.laid_out(&c.development, pieces, flat)?;
         sheet.cut_along(cuts);
         let (solid, parts, frames) = c.parted_solid(&sheet)?;
         sheet.parts = parts;
@@ -5414,6 +5421,7 @@ impl SurfaceSheet {
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
+            overlaps: Vec::new(),
         };
         let solid = sheet.build()?;
         Ok((sheet, solid))
@@ -5601,6 +5609,35 @@ impl SurfaceSheet {
         develop(&self.sheet, &flat_anchors(&self.sheet, &self.places, &self.flat))
     }
 
+    /// Where the sheet's flat lies over itself, worked out from the sheet as it is: a sheet read
+    /// from a file doesn't hold what its last build found. None where it can't be laid out.
+    pub(crate) fn flat_overlaps(&self) -> Vec<crate::sheet_surface::FlatOverlap> {
+        let found = || -> Result<_> {
+            let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+            let mut work = FlatWork::new();
+            let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work)?.geometry;
+            let joined = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
+            Ok(crate::sheet_surface::overlaps(&dev, &pieces, &joined))
+        };
+        found().unwrap_or_default()
+    }
+
+    /// `overlaps` by the features that made the two panels of each, the earlier feature first (0
+    /// where it is not known): how far the deepest between those two features runs.
+    pub(crate) fn overlapping_features(&self, overlaps: &[crate::sheet_surface::FlatOverlap]) -> BTreeMap<[u64; 2], f64> {
+        let made_by = |i: usize| {
+            let name = self.sheet.panels.get(i).map(|p| p.name.as_str());
+            self.recipes.iter().find(|(key, _)| Some(key.as_str()) == name).map_or(0, |(_, made)| made.feature())
+        };
+        let mut out = BTreeMap::new();
+        for o in overlaps {
+            let [a, b] = o.panels.map(made_by);
+            let deepest = out.entry([a.min(b), a.max(b)]).or_insert(0.0_f64);
+            *deepest = deepest.max(o.depth);
+        }
+        out
+    }
+
     /// Each panel's frame in space as the sheet folds now: [`SurfaceSheet::places`], with the
     /// panels later features added placed where their joints fold them.
     pub fn folded_places(&self) -> crate::Result<Vec<Option<Rigid3>>> {
@@ -5771,6 +5808,7 @@ impl SurfaceSheet {
         // A flange on a hole's edge must lie clear in the hole when laid flat.
         let cuts = crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
+        self.overlaps = crate::sheet_surface::overlaps(&dev, &pieces, &regions);
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;
         self.cut_along(cuts);

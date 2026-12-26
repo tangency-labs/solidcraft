@@ -5515,6 +5515,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // after them: the flat they keep holds a flange's free side, or a hole's, as a cut too.
         "sheet-slit-along-the-outline-39416".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+    ) {
+        // Saved sheets predating the warning that two flanges lie over each other in the flat
+        // pattern (#39927) rebuild once, with the features after them.
+        "sheet-flat-overlap-note-39927".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
         // in a closed cavity facing the cavity (#32517) rebuild once: a plate standing on such a
@@ -14137,6 +14150,7 @@ impl Model {
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
                     if r.is_ok() {
                         note_cut_removed(doc, &state, &next, f, &mut warning);
+                        note_flat_overlaps(doc, &state, &next, f, &mut warning);
                     }
                 }
                 let ms = match (&cached, refused) {
@@ -16515,6 +16529,37 @@ fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &
 /// The closed voids of a body: its shells beyond the one outside each of its pieces.
 fn voids(b: &Body) -> usize {
     b.shell_count().saturating_sub(b.lumps().map_or(1, |l| l.len()))
+}
+
+/// A sheet whose flat pattern lies over itself builds, but no blank gives the part: the flat pattern
+/// and DXF draw the two parts as one (#39927). Says so when feature `f` makes it so, or worse, with
+/// the features that made the two parts. A feature that leaves a sheet's panels and bends as they
+/// were, or copies a body, says nothing.
+fn note_flat_overlaps(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    for sk in after.surface_sheets.iter().filter(|sk| !sk.overlaps.is_empty()) {
+        let old = before.surface_sheets.iter().find(|b| b.body == sk.body);
+        if old.map_or(!f.kind.is_sheet(), |old| old.sheet == sk.sheet) {
+            continue;
+        }
+        let was = old.map(|old| old.overlapping_features(&old.flat_overlaps())).unwrap_or_default();
+        for (made, depth) in sk.overlapping_features(&sk.overlaps) {
+            if was.get(&made).is_some_and(|was| depth <= was + 1e-6) {
+                continue;
+            }
+            let [a, b] = made.map(|id| doc.feature(id).map(|g| g.name.as_str()));
+            let who = match (a, b) {
+                (Some(a), Some(_)) if made[0] == made[1] => format!("two parts of {a}"),
+                (Some(a), Some(b)) => format!("{a} and {b}"),
+                _ => format!("two parts of `{}`", sk.body),
+            };
+            append_warning(
+                warning,
+                format!(
+                    "{who} run {depth:.3} mm into each other when laid flat, so no flat blank gives this part: shorten one of them, or set its end back"
+                ),
+            );
+        }
+    }
 }
 
 /// A cut whose tool covers a whole body takes that body out of the design: almost never what a
