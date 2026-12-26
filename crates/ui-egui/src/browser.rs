@@ -24,6 +24,7 @@ mod model;
 
 mod features;
 mod point_clouds;
+pub(crate) use features::{features_have_eye, toggle_features_shown};
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
 

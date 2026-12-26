@@ -333,6 +333,7 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
         Item::action("select", "Select Features", "select"),
         Item::action("roll", "Roll History Marker Here", "rollback"),
     ]);
+    items.extend(crate::timeline::show_hide_item(app, &crate::timeline_left::folder_features(app, &[folder.id])));
     if let Some(picked) = crate::ui_kit::Menu::context_items(response, &items) {
         match picked.id.as_str() {
             "fold" => set_open(app, folder.id, !folder.open),
@@ -358,6 +359,7 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
                 let position = if end >= app.session.doc.features.len() { json!({}) } else { json!({"position":end}) };
                 let _ = app.run_heavy("timeline.roll_to", position);
             }
+            "ui.featureVisibility" => crate::context_menu::run_item(app, &picked, at),
             _ => {
                 crate::timeline::run_holes_item(app, &picked);
             }

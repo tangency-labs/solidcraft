@@ -16,6 +16,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.show" => {
             let _ = app.run("browser.visibility", json!({ "items": bodies, "visible": true }));
         }
+        "ui.featureVisibility" => {
+            if let Some(features) = ids_of(p, "features") {
+                crate::browser::toggle_features_shown(app, &features);
+            }
+        }
         "ui.showAll" => {
             // One command and so one undo step: everything shown, folders and placements included.
             let _ = app.run("browser.visibility", json!({ "folder": "all", "visible": true }));

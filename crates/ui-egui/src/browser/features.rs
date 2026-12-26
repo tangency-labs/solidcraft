@@ -476,6 +476,53 @@ fn write_order_key(here: &Here, id: u64, key: &mut String) {
     };
 }
 
+/// The eye of a sketch or a construction item, `Some(shown)`; `None` for any other feature, whose
+/// eye stands for the bodies it made. `path` is the placement the row is in, whose sketches show and
+/// hide on their own; `None` reads a sketch in the placement it is drawn in.
+fn own_eye(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Option<bool> {
+    let feature = app.session.doc.feature(id)?;
+    if matches!(feature.kind, FeatureKind::Sketch { .. }) {
+        Some(super::sketch_visible_at(app, id, path))
+    } else {
+        feature.kind.is_construction().then(|| !app.session.visibility.hidden_origin.contains(&feature.name))
+    }
+}
+
+/// The bodies of `names` that are not hidden themselves. A feature's eye is on while there is one.
+fn still_shown<'a>(names: &'a [String], hidden: &'a [String]) -> impl Iterator<Item = &'a String> {
+    names.iter().filter(move |name| !hidden.contains(name))
+}
+
+/// The world names of the bodies `ids` made, as the eyes of their rows take them: the design's own
+/// features in the design, a component's features in all of its placements.
+fn made_bodies(app: &SolveApp, ids: &[u64]) -> Vec<String> {
+    let (root, placed): (Vec<u64>, Vec<u64>) =
+        ids.iter().copied().partition(|id| app.session.doc.feature(*id).is_some_and(|feature| feature.component == 0));
+    let mut names = app.session.feature_bodies(&root, Some((0, &[])));
+    names.extend(app.session.feature_bodies(&placed, None));
+    names
+}
+
+/// Whether any of the features `ids` has an eye on its Browser row, so there is something for
+/// [`toggle_features_shown`] to show or hide.
+pub(crate) fn features_have_eye(app: &SolveApp, ids: &[u64]) -> bool {
+    ids.iter().any(|id| own_eye(app, *id, None).is_some()) || !made_bodies(app, ids).is_empty()
+}
+
+/// Show/Hide in the Timeline's menus (#36201): what the eyes of the features `ids` stand for is
+/// hidden when any of it is shown, else shown, in one undo step. Features without an eye are left
+/// out.
+pub(crate) fn toggle_features_shown(app: &mut SolveApp, ids: &[u64]) {
+    let own: Vec<(u64, bool)> = ids.iter().filter_map(|id| own_eye(app, *id, None).map(|shown| (*id, shown))).collect();
+    let bodies = made_bodies(app, ids);
+    let any_shown = own.iter().any(|(_, shown)| *shown) || still_shown(&bodies, &app.session.visibility.hidden_bodies).next().is_some();
+    // Sketches and construction items by id: a name may also be a body's (#28152).
+    let items: Vec<serde_json::Value> = own.iter().map(|(id, _)| json!(id)).chain(bodies.iter().map(|name| json!(name))).collect();
+    if !items.is_empty() {
+        let _ = app.run("browser.visibility", json!({ "items": items, "visible": !any_shown }));
+    }
+}
+
 /// Whether feature `id` made bodies in `placement` ([`solidcraft_engine::Session::feature_bodies`])
 /// and whether any of them is shown. With the model, their names are worked out once for each row
 /// drawn rather than from every body of the design on every frame (#14850).
@@ -485,7 +532,7 @@ fn made_bodies_shown(app: &mut SolveApp, id: u64, placement: Option<(u64, &[u64]
     let session = &app.session;
     let hidden = &session.visibility.hidden_bodies;
     let shown = |names: &[String]| {
-        let mut on = names.iter().filter(|name| !hidden.contains(name)).peekable();
+        let mut on = still_shown(names, hidden).peekable();
         let visible = on.peek().is_some();
         let folders: Option<Vec<String>> = on.map(|name| session.body_hiding_folder(name)).collect();
         (!names.is_empty(), visible, folders.and_then(|keys| keys.into_iter().next()))
@@ -815,16 +862,18 @@ fn feature_row(
         let (component, path) = placement?;
         app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path), component, folder, &id.to_string())
     };
-    let (has_bodies, visible, hiding) = if is_sketch {
+    let own = own_eye(app, id, Some(path));
+    let (eye, hiding) = if is_sketch {
         // The open sketch is drawn even in a hidden folder.
         let drawn_open = solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path);
-        (false, super::sketch_visible_at(app, id, Some(path)), item_folder("sketches").filter(|_| !drawn_open))
+        (own, item_folder("sketches").filter(|_| !drawn_open))
     } else if is_construction {
-        (false, !app.session.visibility.hidden_origin.contains(&label), item_folder("construction"))
+        (own, item_folder("construction"))
     } else {
-        made_bodies_shown(app, id, placement)
+        let (has_bodies, visible, hiding) = made_bodies_shown(app, id, placement);
+        (has_bodies.then_some(visible), hiding)
     };
-    let eye = (is_sketch || is_construction || has_bodies).then_some(visible);
+    let visible = eye == Some(true);
     // Its folder's eye is off: the row fades as the item's row in that folder does, and says why.
     let eye_note = hiding.filter(|_| visible).map(|key| crate::browser::hidden_by_folder(app, &key));
     let status = match current_model(app) {
