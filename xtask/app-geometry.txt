@@ -262,7 +262,7 @@ crates/doc/src/naming.rs:Curves::nearest components=4
 crates/doc/src/naming.rs:FaceIndex::new triangles=1
 crates/doc/src/naming.rs:carried_face_names triangles=1
 crates/doc/src/naming.rs:closest dot=6
-crates/doc/src/naming.rs:geometric_names cross=1
+crates/doc/src/naming.rs:geometric_names_from cross=1
 crates/doc/src/naming.rs:normals cross=1,normalized=1,triangles=1
 crates/doc/src/naming.rs:polyline_dist dot=1
 crates/doc/src/naming.rs:ray_hit cross=2,dot=4
