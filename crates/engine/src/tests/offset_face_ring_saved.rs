@@ -428,7 +428,7 @@ fn beside_a_flat_end(plane: &str, wall: [[f64; 2]; 4], x: f64, command: &str, pa
 }
 
 /// [`beside_a_flat_end`] turned a whole turn about the axis.
-fn turned(wall: [[f64; 2]; 4], x: f64) -> Session {
+fn wall_turned(wall: [[f64; 2]; 4], x: f64) -> Session {
     beside_a_flat_end("XZ", wall, x, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}))
 }
 
@@ -441,13 +441,13 @@ fn turned(wall: [[f64; 2]; 4], x: f64) -> Session {
 #[test]
 fn a_wall_moved_in_beside_a_groove_keeps_the_groove() {
     for (d, want) in [(-0.1, 8667.970), (-0.2, 8511.726), (-0.5, 8032.803), (-0.9, 7383.539)] {
-        let mut s = turned(GROOVED, 0.0);
+        let mut s = wall_turned(GROOVED, 0.0);
         run(&mut s, "solid.offset_face", json!({"faces": [[-15.970, 0, 3.144]], "distance": d}));
         let v = volume(&mut s);
         assert!((v - want).abs() < 5e-3, "{d}: {v} against {want}");
     }
     // twice 0.1 is 0.2
-    let mut s = turned(GROOVED, 0.0);
+    let mut s = wall_turned(GROOVED, 0.0);
     for at in [[-15.970, 0.0, 3.144], [-15.876, 0.0, 3.177]] {
         run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": -0.1}));
     }
@@ -464,8 +464,8 @@ fn a_groove_is_kept_at_either_end_in_a_bore_and_in_an_extruded_part() {
     let bore = GROOVED.map(|[r, y]| [30.0 - r, y]);
     let extruded = beside_a_flat_end("XY", GROOVED, 0.0, "solid.extrude", json!({"sketch": "S", "distance": 5}));
     let parts = [
-        ("other end", turned(other_end, 0.0), [-15.970, 0.0, 6.856], 8511.726),
-        ("bore", turned(bore, 30.0), [-14.030, 0.0, 3.144], 22518.867),
+        ("other end", wall_turned(other_end, 0.0), [-15.970, 0.0, 6.856], 8511.726),
+        ("bore", wall_turned(bore, 30.0), [-14.030, 0.0, 3.144], 22518.867),
         ("extruded", extruded, [15.970, -3.144, 2.5], 823.112),
     ];
     for (part, mut s, at, want) in parts {
@@ -485,7 +485,7 @@ fn a_wall_moved_beside_another_groove_ends_where_it_did() {
     for (wall, at, d, want) in
         [(away, [-15.077, 0.0, 6.785], -0.5, 5414.850), (steep, [-16.160, 0.0, 2.802], -0.2, 8746.918), (deep, [-15.664, 0.0, 3.708], 0.1, 8025.449)]
     {
-        let mut s = turned(wall, 0.0);
+        let mut s = wall_turned(wall, 0.0);
         run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": d}));
         let v = volume(&mut s);
         assert!((v - want).abs() < 5e-3, "{wall:?} by {d}: {v} against {want}");
@@ -559,7 +559,7 @@ fn a_wall_moved_past_the_groove_beside_a_crest_is_refused_with_the_room() {
         (leaning, [-13.875, 0.0, 2.3125], [-0.23, -0.3], "0.221525"),
     ] {
         for d in distances {
-            let mut s = turned(wall, 0.0);
+            let mut s = wall_turned(wall, 0.0);
             let before = volume(&mut s);
             let e = s.execute("solid.offset_face", &json!({"faces": [at], "distance": d})).unwrap_err().to_string();
             assert!(e.contains(&format!("keep the distance below {room} mm")), "{wall:?} by {d}: {e}");
@@ -574,7 +574,7 @@ fn a_wall_moved_past_the_groove_beside_a_crest_is_refused_with_the_room() {
 #[test]
 fn a_wall_moved_past_a_groove_names_no_distance_that_would_fail() {
     let tight = [[17.178, 0.0], [16.606, 1.368], [16.096, -7.45], [19.766, -10.0]];
-    let bore = turned(tight, 40.0);
+    let bore = wall_turned(tight, 40.0);
     let part = beside_a_flat_end("XZ", CRESTED, 0.0, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "200 deg"}));
     for (mut s, at, d) in [(bore, [-18.201, 0.0, 8.174], -0.2), (part, [-2.825, 16.021, 3.228], 0.3)] {
         let e = s.execute("solid.offset_face", &json!({"faces": [at], "distance": d})).unwrap_err().to_string();
@@ -589,7 +589,7 @@ fn a_wall_moved_past_a_groove_names_no_distance_that_would_fail() {
 fn a_wall_moved_out_beside_a_groove_builds_short_of_its_depth_or_under_the_end() {
     let under = [[8.0, 0.0], [10.0, -3.0], [14.0, 6.0], [17.0, -10.0]];
     for (wall, at, d, want) in [(CRESTED, [-16.268, 0.0, 3.228], 0.18, 9234.267), (under, [-15.349, 0.0, 3.699], 1.0, 8736.512)] {
-        let mut s = turned(wall, 0.0);
+        let mut s = wall_turned(wall, 0.0);
         run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": d}));
         let v = volume(&mut s);
         assert!((v - want).abs() < 5e-3, "{wall:?} by {d}: {v} against {want}");
