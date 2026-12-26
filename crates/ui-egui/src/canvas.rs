@@ -21,6 +21,7 @@ use crate::dialogs::{Dialog, Kind};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
+pub(crate) mod pattern_handles;
 pub(crate) mod size_arrows;
 
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
@@ -711,7 +712,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::place_gizmo::frame_anchor::contains_pointer(app, p)
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
-        || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
+        || app.dialog.as_ref().and_then(|d| d.handle_grip).is_some_and(|grip| grip.contains(p))
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Weld(state) if state.extent_grips.iter().any(|grip| grip.contains(p))))
         || weld_section_at(app, proj, p)
         || weld_corner_at(app, proj, p)
@@ -736,9 +737,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     let _tool_window = ToolWindow::enter(app);
     let grid_ctx = grid_draw_context(app, proj);
     crate::extrude_face_snap::set(None);
-    // Plane Along Path's handle owns the pointer only where this frame draws it.
+    // A path's or a pattern's handle owns the pointer only where this frame draws it.
     if let Some(d) = app.dialog.as_mut() {
-        d.path_plane_grip = None;
+        d.handle_grip = None;
     }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
     let sketch_move_id = egui::Id::unique(crate::sketch_move_ui::TRIAD_ID);
@@ -1458,6 +1459,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // stays beside it for typing an exact value (#26900).
     if matches!(d.kind, Kind::PathPlane { .. }) {
         draw_path_plane(app, ui, painter, proj, d, Some(bs), focus);
+        return;
+    }
+    // Circular Pattern and Pattern on Path: a handle turns the total angle, or slides a copy along
+    // the path (#41262). Without one the value has its box alone, below.
+    if pattern_handles::show(app, ui, painter, proj, d, base, focus) {
         return;
     }
     // A box is placed after all arrows are drawn, so it clears the other direction too.
@@ -5023,10 +5029,66 @@ fn path_position_near(screen: &[(f64, Option<Pos2>)], pointer: Pos2) -> Option<f
     best.map(|(_, t)| t).filter(|t| t.is_finite())
 }
 
-/// Plane Along Path: the handle that slides the plane along its path (#26900). The path is drawn
-/// faintly so its run is seen; dragging the handle moves it to the point of the path nearest
-/// the pointer, in steps of 0.01 unless the manipulators run free. The position box sits beside
-/// the handle (beside the pick at `bs` while there is none) for typing an exact value.
+/// The point of the screen path `screen` at position `t`, while it is in the view.
+fn path_point_in_view(proj: &Proj, screen: &[(f64, Option<Pos2>)], t: f64) -> Option<Pos2> {
+    path_point_at(screen, t).filter(|at| proj.rect.contains(*at))
+}
+
+/// A path (`samples`, each a position along it and its point) as this view shows it. Samples off
+/// screen (behind the eye) keep their place, so no segment bridges them.
+fn path_on_screen(proj: &Proj, samples: &[(f64, Vec3)]) -> Vec<(f64, Option<Pos2>)> {
+    samples.iter().map(|(s, p)| (*s, proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect()
+}
+
+/// A mark on a path as [`path_mark`] drew it.
+struct PathMark {
+    at: Pos2,
+    /// Where a press takes it.
+    grip: egui::Rect,
+    /// The position on the path nearest the pointer that drags it, once it moved since the press.
+    /// A press that has not moved keeps what was typed, though the pointer moved on its way to it.
+    moved: Option<f64>,
+}
+
+/// A mark that a drag slides along the path `screen`, at position `now` on it: the path is drawn
+/// faintly so its run is seen, and the mark while its point is in the view. `name` publishes it for
+/// scenarios and the control channel. The caller writes the position it is dragged to.
+fn path_mark(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    screen: &[(f64, Option<Pos2>)],
+    now: f64,
+    id: egui::Id,
+    name: &str,
+) -> Option<PathMark> {
+    let tokens = Tokens::get();
+    for run in screen.split(|(_, q)| q.is_none()).filter(|run| run.len() > 1) {
+        let line = run.iter().filter_map(|(_, q)| *q).collect();
+        painter.add(egui::Shape::line(line, Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
+    }
+    let at = path_point_in_view(proj, screen, now)?;
+    crate::scenario::publish_handle(name, at);
+    let grip = egui::Rect::from_center_size(at, vec2(20.0, 20.0));
+    let response = crate::motion::handle(ui, grip, id, egui::Sense::DRAG);
+    let hot = response.hovered() || response.dragged();
+    let color = if hot { tokens.accent } else { tokens.manipulator };
+    painter.circle(at, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    if response.dragged() {
+        // A handle drag, not a click: its release picks nothing and it is one undo step.
+        crate::tool_modifiers::set_manipulator_dragging(true);
+    }
+    let moved = response.dragged() && ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|delta| delta != egui::Vec2::ZERO);
+    let moved = response.interact_pointer_pos().filter(|_| moved).and_then(|pointer| path_position_near(screen, pointer));
+    Some(PathMark { at, grip, moved })
+}
+
+/// Plane Along Path: the handle that slides the plane along its path (#26900), as a [`path_mark`]
+/// in steps of 0.01 unless the manipulators run free. The position box sits beside the handle
+/// (beside the pick at `bs` while there is none) for typing an exact value.
 fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, bs: Option<Pos2>, focus: bool) {
     let samples = path_plane_samples(app, ui.ctx(), d);
     let Kind::PathPlane { t, .. } = &mut d.kind else { return };
@@ -5035,61 +5097,38 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     // A position the plane refuses (outside 0 to 1) shows no handle.
     let now = crate::length_input::eval(&app.session.doc, t, ValueKind::Unitless).ok().filter(|v| (0.0..=1.0).contains(v));
     if let (Some(samples), Some(now)) = (samples, now) {
-        // Samples off screen (behind the eye) keep their place, so no segment bridges them.
-        let screen: Vec<(f64, Option<Pos2>)> =
-            samples.iter().map(|(s, p)| (*s, proj.to_screen(*p).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect();
-        let tokens = Tokens::get();
-        for run in screen.split(|(_, q)| q.is_none()).filter(|run| run.len() > 1) {
-            let line = run.iter().filter_map(|(_, q)| *q).collect();
-            painter.add(egui::Shape::line(line, Stroke::new(1.0, tokens.origin_plane_edge.linear_multiply(0.35))));
-        }
-        // The handle shows while the plane's point is in the view.
-        let in_view = |t: f64| path_point_at(&screen, t).filter(|at| proj.rect.contains(*at));
-        if let Some(at) = in_view(now) {
-            crate::scenario::publish_handle("path_plane", at);
-            let grip = egui::Rect::from_center_size(at, vec2(20.0, 20.0));
-            let response = crate::motion::handle(ui, grip, egui::Id::unique("sc_path_plane_handle"), egui::Sense::DRAG);
-            let hot = response.hovered() || response.dragged();
-            let color = if hot { tokens.accent } else { tokens.manipulator };
-            painter.circle(at, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
-            if hot {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            }
-            if response.dragged() {
-                // A handle drag, not a click: its release picks nothing and it is one undo step.
-                crate::tool_modifiers::set_manipulator_dragging(true);
-            }
-            // Only a pointer moved since the press writes: a press that has not moved keeps what
-            // was typed, though the pointer moved on its way to the press. A position whose point
-            // would leave the view is not written, so the handle stays to carry on the drag.
-            if response.dragged()
-                && ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|delta| delta != egui::Vec2::ZERO)
-                && let Some(pointer) = response.interact_pointer_pos()
-                && let Some(moved) = path_position_near(&screen, pointer)
-            {
+        let screen = path_on_screen(proj, &samples);
+        if let Some(mark) = path_mark(ui, painter, proj, &screen, now, egui::Id::unique("sc_path_plane_handle"), "path_plane") {
+            if let Some(moved) = mark.moved {
                 let digits: usize = if crate::tool_modifiers::manipulator_free() { 5 } else { 2 };
                 let typed = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();
-                if typed.parse::<f64>().ok().and_then(in_view).is_some() {
+                // A position whose point would leave the view is not written, so the handle stays
+                // to carry on the drag.
+                if typed.parse::<f64>().ok().and_then(|t| path_point_in_view(proj, &screen, t)).is_some() {
                     *t = typed;
                 }
             }
-            handle = Some((at, grip));
+            handle = Some((mark.at, mark.grip));
         }
     }
-    // A box over a handle takes the press meant for the handle (#6608): the box moves aside.
-    let mut place = box_place(app, proj);
-    if let Some((end, _)) = handle {
-        place.handles = Some(egui::Rect::from_center_size(end, vec2(28.0, 28.0)));
-    }
-    let dragging = *t != before;
+    let changed = *t != before;
     // While the typed position has no handle (half typed, or past an end), the box stays where
     // the handle last was, so it keeps the keyboard.
-    let box_at = handle.map(|(at, _)| at).or(d.path_plane_box).or(bs);
+    let box_at = handle.map(|(at, _)| at).or(d.handle_box).or(bs);
     if let Some(box_at) = box_at {
-        value_box(ui, "Position (0 to 1)", t, box_at + vec2(16.0, -30.0), focus || dragging, place);
+        box_beside(app, ui, proj, "Position (0 to 1)", t, box_at, handle.map(|(at, _)| at), focus || changed);
     }
-    d.path_plane_grip = handle.map(|(_, grip)| grip);
-    d.path_plane_box = box_at;
+    d.handle_grip = handle.map(|(_, grip)| grip);
+    d.handle_box = box_at;
+}
+
+/// A value box up and to the right of `at`, clear of the round `handle` it belongs to: a box over a
+/// handle takes the press meant for the handle (#6608).
+#[allow(clippy::too_many_arguments)]
+fn box_beside(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, label: &str, value: &mut String, at: Pos2, handle: Option<Pos2>, select_all: bool) {
+    let mut place = box_place(app, proj);
+    place.handles = handle.map(|at| egui::Rect::from_center_size(at, vec2(28.0, 28.0)));
+    value_box(ui, label, value, at + vec2(16.0, -30.0), select_all, place);
 }
 
 fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {

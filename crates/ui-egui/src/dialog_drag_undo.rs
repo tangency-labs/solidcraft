@@ -39,6 +39,8 @@ struct Values {
     auto: Option<crate::dialogs::Auto>,
     /// Align's Cumulative snap: the matches kept so far, and the pending pair's flip and axis.
     align_matches: Option<Box<crate::dialogs_align::cumulative::Draft>>,
+    /// The parameter a pattern's handle pulled (#41262).
+    pulled_parameter: Option<String>,
 }
 
 impl Values {
@@ -54,6 +56,7 @@ impl Values {
             profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
             align_matches: d.align_matches.clone(),
+            pulled_parameter: d.pulled_parameter.clone(),
         }
     }
 
@@ -70,12 +73,14 @@ impl Values {
             profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
             align_matches: std::mem::replace(&mut d.align_matches, self.align_matches),
+            pulled_parameter: std::mem::replace(&mut d.pulled_parameter, self.pulled_parameter),
         }
     }
 }
 
-/// The pull of a base shape's size arrow under the press that lasts (#41195): Esc takes it back
-/// and the window stays open, where Esc during another handle's drag closes the window.
+/// The pull of a base shape's size arrow (#41195) or a pattern's handle (#41262) under the press
+/// that lasts: Esc takes it back and the window stays open, where Esc during another handle's drag
+/// closes the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Pull {
     #[default]

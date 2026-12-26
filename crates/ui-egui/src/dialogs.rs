@@ -1157,11 +1157,14 @@ pub struct Dialog {
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
-    /// Plane Along Path: the handle's grip as this frame draws it, so a press there drags the
-    /// handle rather than navigating or picking, and where its position box last stood
-    /// (#26900). UI state only, never saved or sent.
-    pub(crate) path_plane_grip: Option<egui::Rect>,
-    pub(crate) path_plane_box: Option<egui::Pos2>,
+    /// Plane Along Path, Circular Pattern and Pattern on Path: the handle's grip as this frame
+    /// draws it, so a press there drags the handle rather than navigating or picking, and where
+    /// its value box last stood (#26900, #41262). UI state only, never saved or sent.
+    pub(crate) handle_grip: Option<egui::Rect>,
+    pub(crate) handle_box: Option<egui::Pos2>,
+    /// The parameter whose value a pattern's handle set last (#41262): the field then reads
+    /// `name = value`, which OK and the preview run as a change of that parameter.
+    pub(crate) pulled_parameter: Option<String>,
     /// Which opening of a dialog this is, new each time one opens: where it and its value box
     /// were dragged belongs to this opening only, so the next opens docked even on the very
     /// next frame (#22388).
@@ -1641,8 +1644,9 @@ impl Dialog {
             legacy_closed_sheet: false,
             drag_undo: Default::default(),
             loft_shape: Default::default(),
-            path_plane_grip: None,
-            path_plane_box: None,
+            handle_grip: None,
+            handle_box: None,
+            pulled_parameter: None,
             opened: next_opened(),
         }
     }
@@ -11588,6 +11592,13 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    // A pattern's handle pulled a parameter: its new value goes first, and the pattern keeps the
+    // parameter's name (#41262).
+    if let Some((named, change)) = crate::canvas::pattern_handles::parameter_change(app, d) {
+        let mut commands = commands_for_apply(app, &named, preview)?;
+        commands.insert(0, change);
+        return Ok(commands);
+    }
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
     }
@@ -11897,7 +11908,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
 /// The unwrapped pattern command, with every member enabled for viewport picking.
 pub(crate) fn pattern_skip_params(app: &SolveApp, d: &Dialog) -> Option<(&'static str, Value)> {
     let pattern = d.pattern_skip_command()?;
-    let (cmd, mut params) = apply_commands(app, d).ok()?.into_iter().next()?;
+    // The markers stand where a pulled parameter's new value puts the copies (#41262).
+    let valued = crate::canvas::pattern_handles::with_pulled_value(app, d);
+    let (cmd, mut params) = apply_commands(app, valued.as_ref().unwrap_or(d)).ok()?.into_iter().next()?;
     if cmd == "timeline.redefine" && params.get("command")?.as_str() == Some(pattern) {
         params = params.get_mut("params")?.take();
     } else if cmd != pattern {
@@ -11917,8 +11930,10 @@ fn clear_pattern_exclusions(params: &mut Value) {
 
 /// Preview all the editable copies, keeping the original command for OK and for a fallback
 /// when a skipped copy would make the full pattern fail.
-pub(crate) fn pattern_edit_all_copies(commands: &[(String, Value)]) -> Option<[(String, Value); 1]> {
-    let [(command, params)] = commands else { return None };
+pub(crate) fn pattern_edit_all_copies(commands: &[(String, Value)]) -> Option<Vec<(String, Value)>> {
+    // A parameter its handle pulled changes first (#41262).
+    let edit = usize::from(commands.first().is_some_and(|(command, _)| command == "parameters.change"));
+    let (change, [(command, params)]) = commands.split_at_checked(edit)? else { return None };
     if command != "timeline.redefine"
         || !matches!(
             params.get("command").and_then(Value::as_str),
@@ -11933,7 +11948,7 @@ pub(crate) fn pattern_edit_all_copies(commands: &[(String, Value)]) -> Option<[(
     }
     let mut all = params.clone();
     clear_pattern_exclusions(all.get_mut("params")?);
-    Some([(command.clone(), all)])
+    Some(change.iter().cloned().chain([(command.clone(), all)]).collect())
 }
 
 /// A wrapped Emboss edit keeps its profile guide in the saved author occurrence.

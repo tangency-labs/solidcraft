@@ -82,14 +82,16 @@ fn arrow_id(key: &str) -> Id {
     })
 }
 
-/// A click on an arrow is the view's (`view` is its response), which picks what lies under it: only
-/// a pull is the arrow's. egui gives no click to what is under a widget that takes drags.
+/// A click on an arrow, or on a pattern's handle, is the view's (`view` is its response), which
+/// picks what lies under it: only a pull is the arrow's. egui gives no click to what is under a
+/// widget that takes drags.
 pub(crate) fn pass_click(app: &SolveApp, view: &mut egui::Response) {
-    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. })) {
-        return;
-    }
+    let Some(kind) = app.dialog.as_ref().map(|d| &d.kind) else { return };
     let Some(id) = view.ctx.drag_stopped_id() else { return };
-    let ours = HANDLES.iter().any(|(key, _)| arrow_id(key) == id);
+    let ours = match kind {
+        Kind::Primitive { .. } => HANDLES.iter().any(|(key, _)| arrow_id(key) == id),
+        kind => super::pattern_handles::is_handle(kind, id),
+    };
     if ours && view.contains_pointer() && view.ctx.input(|i| i.pointer.primary_clicked()) {
         view.flags.insert(egui::response::Flags::CLICKED);
     }
