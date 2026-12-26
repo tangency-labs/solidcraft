@@ -9342,7 +9342,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
         }
     }
-    let reply = add_feature(
+    let mut reply = add_feature(
         s,
         &p,
         FeatureKind::Hole {
@@ -9387,7 +9387,36 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
+    append_hole_advice(s, &p, &mut reply);
     Ok(reply)
+}
+
+/// The sizes of a counterbore or a countersink given for a hole of another type, which reads none of
+/// them: a `cb_diameter` without `type: counterbore` drilled a plain hole and said nothing (#9088).
+/// The reply names them and the type they need, for a new hole and a redefined one. A `bridge` or
+/// `head_clearance` there is refused.
+pub(super) fn append_hole_advice(s: &Session, p: &Value, reply: &mut Value) {
+    use solidcraft_doc::HoleKind;
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    let FeatureKind::Hole { hole, .. } = &feature.kind else { return };
+    let made = match hole {
+        HoleKind::Simple => "simple",
+        HoleKind::Drilled { .. } => "drilled",
+        HoleKind::Counterbore { .. } => "counterbore",
+        HoleKind::Countersink { .. } => "countersink",
+    };
+    // Null and blank text are the same as left out.
+    let given = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    };
+    for (needs, sizes) in [("counterbore", ["cb_diameter", "cb_depth"]), ("countersink", ["cs_diameter", "cs_angle"])] {
+        let unused: Vec<String> = sizes.into_iter().filter(|key| needs != made && given(key)).map(|key| format!("`{key}`")).collect();
+        if !unused.is_empty() {
+            append_reply_warning(reply, &format!("{} not used: the hole is `type: {made}`, and this needs `type: {needs}`", unused.join(" and ")));
+        }
+    }
 }
 
 const MIN_TIP_ANGLE_DEG: f64 = 0.115;

@@ -7198,6 +7198,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         error: failure,
     };
     let mut result = reply(cmd, out)?;
+    if !rolled_back && spec.id == "solid.hole" {
+        super::features::append_hole_advice(s, &params, &mut result);
+    }
     // Behind the marker the constructor's warning is already in the reply.
     if !rolled_back && spec.id == "solid.extrude" {
         super::features::append_extrude_advice(s, &params, &mut result);
