@@ -223,7 +223,7 @@ fn not_le(a: f64, b: f64) -> bool {
 }
 
 /// `smsurf_DropVectors(du, dv, 1, &CrvDeriv, &UVDeriv(srf))` for both surfaces.
-pub(super) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
+pub(crate) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
     for s in [SrfIndex::First, SrfIndex::Second] {
         let v = drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?;
         *p.uv_deriv_mut(s) = v.first().copied().unwrap_or(Vec2::new(0.0, 0.0));
@@ -1806,7 +1806,7 @@ impl SurfaceIntersector<'_> {
     }
 
     /// `m_vUVDomain[srf]`.
-    const fn domain(&self, s: SrfIndex) -> &Extent2d {
+    pub(crate) const fn domain(&self, s: SrfIndex) -> &Extent2d {
         match s {
             SrfIndex::First => &self.uv_domains[0],
             SrfIndex::Second => &self.uv_domains[1],

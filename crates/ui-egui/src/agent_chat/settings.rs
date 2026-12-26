@@ -515,7 +515,7 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
     }
 }
 
-/// An endpoint's request timeout field: seconds, 30 s to an hour.
+/// An endpoint's request timeout field: seconds, 30 s to a day.
 fn timeout_field(ui: &mut egui::Ui, secs: &mut u64, handle: &str) -> bool {
     let r = ui_kit::number_field(ui, secs, agents::MIN_REQUEST_TIMEOUT_S..=agents::MAX_REQUEST_TIMEOUT_S, 5.0, "")
         .backing_on_hover_text(tr!("ui.ai_request_timeout_hint"));
@@ -1027,7 +1027,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                             edit = Some(entry.id.clone());
                                         }
                                     }
-                                    let button = ui_kit::button(ui, tr!("ui.ai_remove"), ui_kit::Button::Ghost);
+                                    let button = ui_kit::button(ui, tr!("ui.ai_remove"), ui_kit::Button::Small);
                                     solidcraft_ui_registry::publish_target(&format!("prefs:ai_remove:{}", entry.id), button.rect);
                                     if button.clicked() {
                                         remove = Some(entry.id.clone());
@@ -1457,7 +1457,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                 super::probe_missing_agents(app);
             }
             if !app.preferences.agent_hidden_discovered.is_empty()
-                && ui_kit::button(ui, tr!("ui.ai_restore_discovered"), ui_kit::Button::Small).clicked()
+                && ui_kit::button(ui, tr!("ui.ai_restore_discovered"), ui_kit::Button::Normal).clicked()
             {
                 app.preferences.agent_hidden_discovered.clear();
                 refresh(app, &ui.ctx().clone());
@@ -2311,6 +2311,42 @@ mod card_tests {
         assert!(!h.app.agent_chat.login_results.contains_key("api-public"));
         assert!(h.app.preferences.agent_last.is_empty());
         assert_eq!(keys.values.get("api-public").unwrap(), None);
+    }
+
+    /// #38953: buttons that stand in one row have one height: Remove in an agent's card, and
+    /// Restore removed agents under the cards.
+    #[test]
+    fn agent_buttons_in_one_row_have_one_height() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.agent_chat.detection = Some(Default::default());
+        h.app.preferences.agents = vec![AgentConfig {
+            id: "acp-public".into(),
+            name: "Public ACP".into(),
+            command: "solidcraft-fixture-agent --acp".into(),
+            ..Default::default()
+        }];
+        h.app.preferences.agent_hidden_discovered.insert("removed-agent".to_owned());
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.call("ui.prefs", json!({"open":"Assistant"}));
+        h.app.prefs_window.shell.filter = "Agents".into();
+        h.frames(4);
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let heights = |labels: &[&str]| -> Vec<f64> {
+            let height = |label: &&str| {
+                let button = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(*label));
+                let bounds = button.unwrap_or_else(|| panic!("no button {label}")).1.bounds().unwrap();
+                bounds.y1 - bounds.y0
+            };
+            labels.iter().map(height).collect()
+        };
+        for row in [
+            &[tr!("ui.ai_test"), tr!("ui.ai_edit"), tr!("ui.ai_remove")][..],
+            &[tr!("ui.ai_add_agent"), tr!("ui.agent_chat_refresh"), tr!("ui.ai_restore_discovered")],
+        ] {
+            let got = heights(row);
+            assert!(got.iter().all(|h| (h - got[0]).abs() < 0.5), "{row:?}: {got:?}");
+        }
     }
 
     #[test]

@@ -244,7 +244,7 @@ impl OpenSteps {
         // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
         let mut opened = opened;
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        if !rebuild && opened.doc.pieces_named_before {
+        if !rebuild && opened.doc.has_names_to_settle() {
             let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
             self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
         }
@@ -252,8 +252,8 @@ impl OpenSteps {
         // design was evaluated here, and is compared with it as an open that rebuilt first is.
         // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
         let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|m| evaluated && !m.is_unchecked()));
-        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
-        if let Some(keep) = keep {
+        let (reply, as_saved) = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
+        if let Some(keep) = keep.filter(|_| as_saved) {
             keep.write(s);
         }
         if rebuild {
