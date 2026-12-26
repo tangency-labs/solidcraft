@@ -414,6 +414,36 @@ fn a_cut_face_is_not_the_face_it_was() {
     assert!(!same(&[&whole, &hole(0.4)], &[&whole, &hole(0.5)]));
 }
 
+/// A surface with u and v exchanged has the same points at (v, u), a pcurve on it the same points at
+/// the same parameters, and exchanged twice each is itself, a rational one with its weights.
+#[test]
+fn an_exchanged_surface_has_the_same_points() {
+    for (surface, [u1, v1]) in [(wall(), [1.0, 20.0]), (quarter(), [1.0, 10.0])] {
+        let turned = exchanged(&surface).unwrap();
+        assert_ne!(turned, surface);
+        assert_eq!(exchanged(&turned).as_ref(), Some(&surface));
+        let slanted = line(&[[0.2 * u1, 0.1 * v1], [0.7 * u1, 0.9 * v1]]);
+        let on_turned = exchanged_pcurve(&slanted);
+        assert_eq!(exchanged_pcurve(&on_turned), slanted);
+        let (was, is) = (
+            SurfaceEval::new(&surface).unwrap(),
+            SurfaceEval::new(&turned).unwrap(),
+        );
+        let (a, b) = (slanted.evaluator().unwrap(), on_turned.evaluator().unwrap());
+        for t in [0.0, 0.3, 0.8, 1.0] {
+            let p = was.point(a.eval(t).unwrap()).unwrap();
+            let q = is.point(b.eval(t).unwrap()).unwrap();
+            near([p.x, p.y, p.z], [q.x, q.y, q.z]);
+        }
+    }
+    let ragged = Surface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![vec![[0.0; 3]; 2], vec![[0.0; 3]; 3]],
+    };
+    assert_eq!(exchanged(&ragged), None);
+}
+
 /// A slanted edge with a vertex put on it is still the same edge, on the part's own knots; one bent
 /// a little is not.
 #[test]

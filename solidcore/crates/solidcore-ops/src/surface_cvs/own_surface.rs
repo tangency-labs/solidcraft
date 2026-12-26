@@ -7,7 +7,9 @@
 //! its curve, every vertex, the other faces and the topology are the record's. Ops picks the faces
 //! and puts the kernel's answer in the record.
 
-use solidcore::eval::own_surface::{own_surface, the_same_loops, LoopUse};
+use solidcore::eval::own_surface::{
+    exchanged, exchanged_pcurve, own_surface, the_same_loops, LoopUse,
+};
 use solidcore::eval::Curve2 as KernelCurve2;
 use solidcore_convert::{curve2, record_curve2, record_surface, surface};
 use solidcore_record::brep::{Brep, Face, Loop};
@@ -134,19 +136,31 @@ pub fn own_surfaces(body: &Brep, before: &[&Brep]) -> Result<(Brep, OwnSurfaces)
 
 /// Whether a body of `before` has `face`, whose loops for the kernel are `loops`: a face on the same
 /// surface with the same loops ([`the_same_loops`]; the record's own where one is no run of edges).
+/// A sheet's face that its body uses backward comes back from any operation turned over, its
+/// surface's u and v exchanged ([`crate::Body::turn_over_listed`]): that face is the same one too.
 fn had(
     before: &[&Brep],
     face: &Face,
     on: &solidcore::eval::Surface,
     loops: Option<&[Vec<Use>]>,
 ) -> Result<bool> {
+    let turned = exchanged(on).and_then(|s| record_surface(s).ok());
     for body in before {
-        for old in body.faces.iter().filter(|f| f.surface == face.surface) {
+        for old in &body.faces {
+            let as_it_was = old.surface == face.surface;
+            if !as_it_was && turned.as_ref() != Some(&old.surface) {
+                continue;
+            }
             let same = match (loops, loops_of(body, old)?) {
-                (Some(now), Some(then)) => {
+                (Some(now), Some(mut then)) => {
+                    if !as_it_was {
+                        for (pcurve, ..) in then.iter_mut().flatten() {
+                            *pcurve = exchanged_pcurve(pcurve);
+                        }
+                    }
                     the_same_loops(on, &all_uses(now), &all_uses(&then)).map_err(unmade)?
                 }
-                (None, None) => old.loops == face.loops,
+                (None, None) => as_it_was && old.loops == face.loops,
                 _ => false,
             };
             if same {

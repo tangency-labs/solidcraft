@@ -30,7 +30,7 @@ use solidcore_ops::{
     blend_ordered, make_box, make_cone, make_cylinder, Blend, BlendOptions, Body, CheckLevel,
     Corners, Error,
 };
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Shell, Surface};
 
 /// The record of `body`.
 fn record(body: &Body) -> Brep {
@@ -2529,7 +2529,12 @@ fn an_edit_face_on_a_changed_net_that_moves_a_shared_edge_is_refused() {
 /// body, and its two spline faces.
 fn split_wall(z: [f64; 4]) -> (Brep, Vec<usize>) {
     let whole = wavy_wall();
-    let (body, order) = Body::from_record(&whole, true).unwrap();
+    split_along(&whole, wall_face(&whole), z)
+}
+
+/// `whole` with its face `face`, the wave's wall, split as [`split_wall`] says.
+fn split_along(whole: &Brep, face: usize, z: [f64; 4]) -> (Brep, Vec<usize>) {
+    let (body, order) = Body::from_record(whole, true).unwrap();
     let wave = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
     let cut = Curve3::Nurbs {
         degree: 3,
@@ -2540,7 +2545,7 @@ fn split_wall(z: [f64; 4]) -> (Brep, Vec<usize>) {
             .collect(),
         knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
     };
-    let (split, regions) = split_face_by_curves(&body, &order, wall_face(&whole), &[cut], 1e-6)
+    let (split, regions) = split_face_by_curves(&body, &order, face, &[cut], 1e-6)
         .expect("the curve cuts the wall in two");
     assert_eq!(regions.len(), 2);
     (record(&split), regions.iter().map(|r| r.face).collect())
@@ -2620,6 +2625,56 @@ fn a_cut_piece_that_reaches_as_far_as_the_wall_is_said() {
         assert_eq!(done.made, Vec::<usize>::new());
         assert_eq!(done.left, pieces);
         assert_eq!(own, split);
+    }
+}
+
+/// `r` with every face of its open shells used backward, as Reverse Normal leaves a sheet.
+fn used_backward(r: &Brep) -> Brep {
+    let mut loose = r.clone();
+    for shell in &mut loose.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for f in faces {
+                f.forward = false;
+            }
+        }
+    }
+    for e in &mut loose.edges {
+        e.uses.clear();
+    }
+    loose.canonical().unwrap().brep
+}
+
+/// A sheet its body uses backward comes back from the kernel with every face turned over, u and v
+/// exchanged. Two trims of a wall, neither cut: turned over they are still the faces they were, and
+/// stay as they are, whether they are boxes of the wall or not. With no body before, each counts.
+#[test]
+fn a_trim_that_comes_back_turned_over_is_left_alone() {
+    let wave = Curve3::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 2.0, 0.0, 1.0],
+            [3.0, 2.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let up = [0.0, 0.0, 1.0];
+    let sheet = extrude(&[wave], up, 2.0, 0.0, DraftCorner::Curvature, false).unwrap();
+    let sheet = record(&sheet);
+    for (z, boxes) in [([0.5; 4], 2), ([0.5, 0.8, 1.1, 1.4], 0)] {
+        let (split, pieces) = split_along(&sheet, 0, z);
+        assert_eq!(pieces.len(), 2);
+        let before = used_backward(&split);
+        let after = record(&Body::from_record(&before, true).unwrap().0);
+        for (was, is) in before.faces.iter().zip(&after.faces) {
+            assert_eq!(is.domain, [was.domain[1], was.domain[0]], "turned over");
+        }
+        let (own, done) = own_surfaces(&after, &[&before]).unwrap();
+        assert_eq!(done, OwnSurfaces::default());
+        assert_eq!(own, after);
+        let (_, done) = own_surfaces(&after, &[]).unwrap();
+        assert_eq!((done.made.len(), done.left.len()), (boxes, 2 - boxes));
     }
 }
 
