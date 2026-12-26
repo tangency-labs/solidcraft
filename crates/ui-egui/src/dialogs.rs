@@ -633,8 +633,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 enclosed: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
-                /// The design `result` measured ([`measured_design`]).
-                at: Option<(String, usize, u64)>,
+                /// The design `result` measured ([`measured_design`]), and the section where it
+                /// measured a cut face.
+                at: Option<((String, usize, u64), Option<crate::cut_face::CutBy>)>,
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
@@ -1283,9 +1284,17 @@ impl DialogComputation {
         })
     }
 
-    fn compute(self) -> Result<solidcraft_engine::ComputedCommands, String> {
+    fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
         match self.editing {
-            Some(state) => self.session.compute_editor_commands(&self.cmds, &state.source, state.original),
+            Some(state) => {
+                let revolves = |p: &Value| matches!(p.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve"));
+                for (_, params) in self.cmds.iter_mut().filter(|(command, params)| command == "timeline.redefine" && revolves(params)) {
+                    // As OK builds it: with a parameter changed while the window was open.
+                    let whole = self.session.with_changed_parameters(&state.source, state.original.scratch()).map_err(|e| e.to_string())?;
+                    carry_revolve_axis(&self.session, &whole, params);
+                }
+                self.session.compute_editor_commands(&self.cmds, &state.source, state.original)
+            }
             None => self.session.compute_commands(&self.cmds, self.marker),
         }
         .map_err(|e| e.to_string())
@@ -1528,6 +1537,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchCurve { .. } => a & selection::SKETCH_LINES != 0,
         Sel::Vertex { .. } => a & selection::VERTICES != 0,
         Sel::PointCloudPoint { .. } => a & selection::CLOUD_POINTS != 0,
+        Sel::CutFace { .. } => a & selection::CUT_FACES != 0,
         Sel::Feature { .. } => a & selection::FEATURES != 0,
         // Sketch points go into a sketch command's own inputs (Entities, a base point), so a
         // box selection and a pre-selection reach them the way a click already does.
@@ -1978,7 +1988,8 @@ impl Dialog {
                         | selection::CONSTRUCTION_POINTS
                         | selection::ORIGIN
                         | selection::SNAP_POINTS
-                        | selection::CLOUD_POINTS,
+                        | selection::CLOUD_POINTS
+                        | selection::CUT_FACES,
                     true,
                 )],
             ),
@@ -2454,6 +2465,7 @@ impl Dialog {
         }
         Self::take_component_bodies(app, &mut d);
         crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
+        crate::cut_face::refuse_selected(&mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
         // Sphere and Torus also go to a sketch point (#9403).
         if let Kind::Primitive { cmd, at, .. } = &mut d.kind {
@@ -6228,6 +6240,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         // Points picked on one face are told apart by where they are (#24384).
         Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
         Sel::Face { body, index, .. } => format!("{body} · face {index}"),
+        Sel::CutFace { body, .. } => tr!("cut_face.of_body", body = body),
         Sel::Edge { body, index, .. } if matches!(d.kind, Kind::Section { .. }) => {
             let kind = if axis { tr!("section.refs_rim") } else { tr!("Edge") };
             format!("{body} · {kind} {}", index.saturating_add(1))
@@ -6394,6 +6407,61 @@ pub(crate) fn line_axis_value(s: &Session, frame: &solidcraft_engine::doc::Mat, 
     match s.doc.eval_point(origin) {
         Ok(at) => json!({"origin": pt(solidcraft_engine::doc::apply_point(frame, at)), "dir": dir_world}),
         Err(_) => json!({"origin": origin, "dir": dir_world}),
+    }
+}
+
+fn world_axis_direction(name: &str) -> Option<Vec3> {
+    match name {
+        "X" => Some(Vec3::X),
+        "Y" => Some(Vec3::Y),
+        "Z" => Some(Vec3::Z),
+        _ => None,
+    }
+}
+
+/// The line, in world coordinates, a revolve saved about X, Y or Z turns about when its component
+/// is placed elsewhere (`frame`): the component's own axis, which a pick of the world's X, Y or Z
+/// would not be (#37646). `None` where the two are the same, and for every other axis.
+pub(crate) fn placed_world_axis(frame: &solidcraft_engine::doc::Mat, axis: &AxisRef) -> Option<Value> {
+    let AxisRef::World { axis } = axis else { return None };
+    if solidcraft_engine::doc::is_identity(frame) {
+        return None;
+    }
+    let dir = world_axis_direction(&axis.to_ascii_uppercase())?;
+    Some(json!({"origin": pt(solidcraft_engine::doc::apply_point(frame, Vec3::ZERO)), "dir": pt(solidcraft_engine::doc::apply_vector(frame, dir))}))
+}
+
+/// The axis of the revolve `id` where the window `d` leaves it alone (#37646): its component's own X,
+/// Y or Z as it is saved, `{type: world, axis}`, or the saved line where the component is now, which a
+/// parameter changed since the window opened may have moved.
+fn revolve_axis_as_saved(s: &Session, d: &Dialog, id: u64) -> Option<Value> {
+    let feature = s.doc.feature(id)?;
+    let (FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. }) = &feature.kind else { return None };
+    match axis {
+        _ if !sels(d, 1).is_empty() => None,
+        AxisRef::World { axis } => Some(json!({"type": "world", "axis": axis.to_ascii_uppercase()})),
+        AxisRef::Line { origin, dir } => Some(line_axis_value(s, &feature_frame(s, feature.component), origin, dir.0)),
+        _ => None,
+    }
+}
+
+/// Edit Feature shows the design as it was at the feature (`shown`), while OK runs on all of it
+/// (`whole`). Where a move captured after a revolve has its component elsewhere there, the axis line
+/// or the world's X, Y or Z that the window sends goes along with the component, so the revolve
+/// turns about the line that was shown (#37646).
+fn carry_revolve_axis(shown: &Session, whole: &Session, redefine: &mut Value) {
+    use solidcraft_engine::doc::{apply_point, apply_vector, is_identity, mat_inverse, mat_mul};
+    let Some(component) = redefine.get("feature").and_then(Value::as_u64).and_then(|id| whole.doc.feature(id)).map(|f| f.component) else { return };
+    let (from, to) = (feature_frame(shown, component), feature_frame(whole, component));
+    let Some(axis) = redefine.pointer_mut("/params/axis").filter(|_| from != to) else { return };
+    if let Some((name, dir)) = axis.as_str().and_then(|name| Some((name.to_string(), world_axis_direction(name)?))) {
+        // Shown in place, the world's axes are the component's own, saved by name.
+        *axis = if is_identity(&from) { json!({"type": "world", "axis": name}) } else { json!({"origin": [0, 0, 0], "dir": pt(dir)}) };
+    }
+    let part = |key: &str| axis.get(key).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| Vec3::new(x, y, z));
+    if let (Some(origin), Some(dir), Some(back)) = (part("origin"), part("dir"), mat_inverse(&from)) {
+        let moved = mat_mul(&to, &back);
+        *axis = json!({"origin": pt(apply_point(&moved, origin)), "dir": pt(apply_vector(&moved, dir))});
     }
 }
 
@@ -8249,10 +8317,11 @@ fn fill_cells_between(
 const MEASURE_SEVERAL_ITEMS: usize = 64;
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
-/// or an agent), as the quick readout does: the panel never shows the design as it was.
+/// or an agent) or the section a picked cut face is part of, as the quick readout does: the panel
+/// never shows the design as it was.
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
-    let now = Some(measured_design(&app.session));
+    let now = Some((measured_design(&app.session), crate::cut_face::cut_by(&app.session, &items)));
     if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
         && (*of != items || *at != now)
     {
@@ -8260,9 +8329,11 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
         if *of != items {
             *labels = Default::default();
         }
-        *result = if items.is_empty() { None } else { Some(app.session.measure_items(&items)) };
+        // A cut face still being looked for is measured once it is found.
+        let ready = !crate::cut_face::awaited(app, &items);
+        *result = (ready && !items.is_empty()).then(|| app.session.measure_items(&items));
         *of = items;
-        *at = now;
+        *at = now.filter(|_| ready);
     }
 }
 
@@ -9184,8 +9255,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.value_focus = ctx.memory(|memory| memory.focused()).filter(|id| value_fields.iter().any(|(field, _)| field == id));
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
-            d.awaiting_pick = false;
-            d.pick_refused = None;
+            let waited = std::mem::take(&mut d.awaiting_pick);
+            d.pick_refused = d.pick_refused.filter(|why| !waited && crate::cut_face::refused(why));
         }
     }
     d.had_keyboard_focus = ctx.memory(|m| m.focused()).is_some();
@@ -11815,6 +11886,9 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     }
                 }
             }
+        }
+        if let Some(axis) = revolve_axis_as_saved(&app.session, d, id) {
+            params["axis"] = axis;
         }
         // A dialog's values are world ones, also where they match the saved numbers (#37460).
         let mut cmds = vec![("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params, "world": true}))];
@@ -15841,8 +15915,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         } => {
             let mut d = start("solid.revolve")?;
             let frame = feature_frame(s, f.component);
+            let placed_axis = placed_world_axis(&frame, axis);
             let stored_axis = match axis {
                 AxisRef::Line { origin, dir } => Some(line_axis_value(s, &frame, origin, dir.0)),
+                AxisRef::World { .. } => placed_axis.clone(),
                 // An edge or face that is gone stays the reference until another is picked.
                 AxisRef::Model { geo } if model_axis_sel(s, geo).is_none() => serde_json::to_value(geo).ok(),
                 _ => None,
@@ -15886,7 +15962,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.get_mut(0) {
                 inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
             }
-            let ax = axis_reference_pick(s, axis, Some(sketch.0));
+            let ax = if placed_axis.is_some() { None } else { axis_reference_pick(s, axis, Some(sketch.0)) };
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = ax.into_iter().collect();
             }
@@ -19612,8 +19688,8 @@ mod right_click_tests {
         for gestures in [false, true] {
             let mut h = mirror();
             if gestures {
-                h.app.preferences.nav = crate::mouse_gesture::MOUSE_MODE.into();
-                h.app.preferences.mouse_gestures.enabled = true;
+                h.app.preferences.navigation.nav = crate::mouse_gesture::MOUSE_MODE.into();
+                h.app.preferences.navigation.mouse_gestures.enabled = true;
             }
             h.step(&json!({"click": {"world": [25, 15, 20]}})).unwrap();
             right_drag(&mut h);
