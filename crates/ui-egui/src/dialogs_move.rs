@@ -39,9 +39,14 @@ const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNA
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
-pub const OBJECTS: [&str; 2] = ["Components", "Bodies"];
+pub const OBJECTS: [&str; 3] = ["Components", "Bodies", "Faces"];
 pub const OBJECT_COMPONENTS: usize = 0;
 pub const OBJECT_BODIES: usize = 1;
+/// Faces are moved by Transform Face: choosing them opens its dialog with the Object row kept on.
+pub const OBJECT_FACES: usize = 2;
+/// Marks a Transform Face dialog opened as Move/Copy's Faces object. Dialog state, never a
+/// command parameter.
+pub(crate) const FROM_MOVE: &str = "from_move";
 
 /// A fresh Move dialog of a type (all values zero).
 pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
@@ -75,6 +80,22 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
 /// The Object row (above Selection). Object follows what is picked, and choosing it turns the
 /// picks into that kind ([`switch_object`]). An edited Move feature moves bodies alone.
 pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if moving_faces(d) {
+        let mut o = OBJECT_FACES;
+        render(host, [Field::choice("move_object", "Object", &mut o, &OBJECTS)]);
+        if o != OBJECT_FACES
+            && let Some(mut next) = Dialog::for_command(app, "solid.move")
+        {
+            // Changing what moves starts over: the face picks do not carry to bodies.
+            if let Some(input) = next.inputs.first_mut() {
+                input.items.clear();
+            }
+            next.active = 0;
+            switch_object(app, &mut next, o);
+            *d = next;
+        }
+        return;
+    }
     if !matches!(d.kind, Kind::Move { .. }) || d.editing.is_some() {
         return;
     }
@@ -82,9 +103,29 @@ pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let current = object(d);
     let mut o = current;
     render(host, [Field::choice("move_object", "Object", &mut o, &OBJECTS)]);
-    if o != current {
+    if o == OBJECT_FACES {
+        if let Some(next) = face_dialog(app, None) {
+            *d = next;
+        }
+    } else if o != current {
         switch_object(app, d, o);
     }
+}
+
+/// Whether `d` is the Transform Face dialog opened as Move/Copy's Faces object.
+pub(crate) fn moving_faces(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::TransformFace { .. }) && d.editing.is_none() && d.extra.contains_key(FROM_MOVE)
+}
+
+/// Transform Face as Move/Copy's Faces object, on `pick` or waiting for one. Its pivot is the
+/// picked point, and it has no Create Copy: a face cannot be copied.
+fn face_dialog(app: &SolveApp, pick: Option<Sel>) -> Option<Dialog> {
+    let mut d = Dialog::for_command(app, "solid.transform_face")?;
+    let input = d.inputs.first_mut()?;
+    input.items = pick.into_iter().collect();
+    d.active = 0;
+    d.extra.insert(FROM_MOVE.into(), json!(true));
+    Some(d)
 }
 
 /// The Move Type row (below Selection, above the type's own picks). Switching keeps the picks and
@@ -1385,6 +1426,197 @@ fn turns_about_bodies(app: &SolveApp, d: &Dialog) -> bool {
         && chain(d).is_none()
         && (saved_pivot_cleared(d) || !(d.extra.contains_key("origin") || d.extra.contains_key("pivot") || pivot_typed_over(d)))
         && (copies(d) || app.session.doc.welded_to(&bodies_of(app, d)).is_empty())
+}
+
+/// A Move/Copy opened from the model's own right-click menu starts with its pivot on the point
+/// under the cursor, when that point is on one of the picked bodies. Where the cursor was is not a
+/// pick the user made in the dialog, so the Pivot row shows it as a picked point and the move
+/// treats it as one: the triad sits there, a turn is about it and OK saves it as the move's origin.
+pub(crate) fn start_at_menu_point(app: &mut SolveApp) {
+    if app.menu.target != crate::context_menu::Target::Viewport {
+        return;
+    }
+    let (Some(at), Some(body)) = (app.menu.move_point.or(app.menu.note_at), app.menu.note_body.clone()) else { return };
+    if !at.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    let Some(d) = app.dialog.as_ref() else { return };
+    let Kind::Move { mode: FREE, .. } = d.kind else { return };
+    if d.editing.is_some() || !items(d, 1).is_empty() || !bodies_of(app, d).contains(&body) {
+        return;
+    }
+    let point = Vec3::new(at[0], at[1], at[2]);
+    if let Some(pivot) = app.dialog.as_mut().and_then(|d| d.inputs.get_mut(1)) {
+        pivot.items = vec![Sel::Vertex { body: String::new(), point }];
+    }
+}
+
+/// Move/Copy from the right-click list of a selected face moves that face: it opens with Faces as
+/// its object, the face picked and the pivot on the clicked point. `false`, and the body move
+/// stays, for picks of other bodies and for a face Transform Face cannot take (a mesh's). What
+/// was selected is the caller's to ask: starting Move/Copy took the selection.
+pub(crate) fn start_on_face(app: &mut SolveApp) -> bool {
+    if app.menu.target != crate::context_menu::Target::Viewport {
+        return false;
+    }
+    let Some(face) = app.menu.face.clone() else { return false };
+    let Sel::Face { body, .. } = &face else { return false };
+    let Some(d) = app.dialog.as_ref() else { return false };
+    if !matches!(d.kind, Kind::Move { .. }) || d.editing.is_some() || bodies_of(app, d).iter().any(|b| b != body) {
+        return false;
+    }
+    if crate::dialogs::transform_face::pick_point(&app.session, &face).is_none() {
+        return false;
+    }
+    let Some(mut next) = face_dialog(app, Some(face)) else { return false };
+    if let Some(at) = app.menu.move_point.filter(|at| at.iter().all(|c| c.is_finite())) {
+        set_face_pivot(&mut next, Vec3::new(at[0], at[1], at[2]));
+    }
+    app.dialog = Some(next);
+    true
+}
+
+/// What a click on the model found in a Move/Copy dialog before it was taken: the row it went
+/// to and what Selection (or Face) held. See [`after_model_pick`].
+pub(crate) struct BeforePick {
+    active: usize,
+    picks: Vec<Sel>,
+}
+
+pub(crate) fn before_model_pick(app: &SolveApp) -> Option<BeforePick> {
+    let d = app.dialog.as_ref()?;
+    let free = matches!(d.kind, Kind::Move { mode: FREE, .. }) && d.editing.is_none();
+    (free || moving_faces(d)).then(|| BeforePick { active: d.active, picks: items(d, 0).to_vec() })
+}
+
+/// The points of the face under the pointer that a pivot snaps to, nearest kind first:
+/// corners, then edge middles, then centres.
+fn snap_candidates(app: &SolveApp, hit: &crate::viewport::Hit) -> Vec<(u8, Vec3)> {
+    use crate::viewport::Hit;
+    use solidcraft_engine::snap::SnapKind;
+    let item = match hit {
+        Hit::Face { body, index, point } => Sel::Face { body: body.clone(), index: *index, point: *point },
+        Hit::Edge { body, index, mid, .. } => Sel::Edge { body: body.clone(), index: *index, point: *mid },
+        _ => return Vec::new(),
+    };
+    solidcraft_engine::snap::snap_points(&app.session, &item)
+        .into_iter()
+        .map(|p| {
+            let rank = match p.kind {
+                SnapKind::Vertex | SnapKind::End => 0,
+                SnapKind::Middle => 1,
+                SnapKind::Centre | SnapKind::FaceCentre => 2,
+            };
+            (rank, p.at)
+        })
+        .collect()
+}
+
+/// Where a click at `pos` puts the pivot: the snap point within reach on screen, a corner before
+/// an edge's middle before a centre, else the model point under the pointer.
+pub(crate) fn snapped_point(app: &SolveApp, hit: &crate::viewport::Hit, proj: &crate::viewport::Proj, pos: egui::Pos2) -> Option<Vec3> {
+    use crate::viewport::Hit;
+    let under = match hit {
+        Hit::Face { point, .. } | Hit::Edge { point, .. } | Hit::Vertex { point, .. } if point.is_finite() => *point,
+        _ => return None,
+    };
+    if matches!(hit, Hit::Vertex { .. }) {
+        return Some(under);
+    }
+    let near = snap_candidates(app, hit)
+        .into_iter()
+        .filter_map(|(rank, at)| proj.to_screen(at).map(|s| (rank, solidcraft_kernel::form_maths::pixel_distance(s.into(), pos.into()), at)))
+        .filter(|(_, d, _)| *d <= crate::snap_wake::REACH)
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    Some(near.map_or(under, |n| n.2))
+}
+
+/// Before anything is picked, the triad follows the pointer over the model, with the points it
+/// snaps to marked. It is only drawn: the click picks, and puts the pivot where it was shown.
+pub(crate) fn paint_preview(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj: &crate::viewport::Proj, pos: egui::Pos2) {
+    let free = matches!(d.kind, Kind::Move { mode: FREE, .. }) && d.editing.is_none();
+    if !(free || moving_faces(d)) || d.active != 0 || !items(d, 0).is_empty() || !proj.rect.contains(pos) {
+        return;
+    }
+    let Some(hit) = app.viewport.hover.as_ref() else { return };
+    let Some(at) = snapped_point(app, hit, proj, pos) else { return };
+    let tk = solidcraft_theme::Tokens::get();
+    for (_, p) in snap_candidates(app, hit) {
+        if let Some(s) = proj.to_screen(p) {
+            painter.circle_stroke(s, 3.5, egui::Stroke::new(1.5, tk.accent));
+        }
+    }
+    crate::gizmo::paint_preview(painter, proj, &gizmo::Triad::world(at, true, true));
+}
+
+/// A pivot coordinate as its box shows it: millimetres to six decimals, so a snap point's
+/// rounding noise does not fill the box.
+fn pivot_mm(v: f64) -> String {
+    let text = format!("{v:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{} mm", if text == "-0" { "0" } else { text })
+}
+
+/// A face's pivot away from the picked point is a custom one, in exact millimetres.
+fn set_face_pivot(d: &mut Dialog, at: Vec3) {
+    let picked = matches!(items(d, 0), [Sel::Face { point, .. }] if (*point - at).len() < 1e-9);
+    if let Kind::TransformFace { explicit_pivot, origin, .. } = &mut d.kind {
+        if picked {
+            // A new face picked at its own point: the last face's custom pivot is not this one's.
+            *explicit_pivot = false;
+        } else {
+            *origin = [at.x, at.y, at.z].map(pivot_mm);
+            *explicit_pivot = true;
+        }
+    }
+}
+
+/// A click that picks what to move also says where: the first pick's point is the pivot, later
+/// picks leave it there, and it goes once nothing is picked. A pick made for the Pivot row goes
+/// back to Selection. A second click on the picked face takes it out, as it does a body.
+pub(crate) fn after_model_pick(app: &mut SolveApp, point: Option<Vec3>, before: Option<BeforePick>) {
+    // While OK computes the inputs are frozen: a click then changes nothing.
+    if app.applying.is_some() {
+        return;
+    }
+    let Some(before) = before else { return };
+    let Some(d) = app.dialog.as_mut() else { return };
+    if moving_faces(d) {
+        if before.active != 0 {
+            return;
+        }
+        if let ([Sel::Face { body, index, .. }], [Sel::Face { body: now, index: at, .. }]) = (before.picks.as_slice(), items(d, 0))
+            && body == now
+            && index == at
+        {
+            if let Some(input) = d.inputs.first_mut() {
+                input.items.clear();
+            }
+            if let Kind::TransformFace { explicit_pivot, .. } = &mut d.kind {
+                *explicit_pivot = false;
+            }
+        } else if let Some(point) = point {
+            set_face_pivot(d, point);
+        }
+        return;
+    }
+    if !matches!(d.kind, Kind::Move { mode: FREE, .. }) {
+        return;
+    }
+    if before.active == 1 {
+        if !items(d, 1).is_empty() {
+            d.active = 0;
+        }
+        return;
+    }
+    let first = before.picks.is_empty() && !items(d, 0).is_empty();
+    let none = items(d, 0).is_empty();
+    let Some(pivot) = d.inputs.get_mut(1) else { return };
+    if first {
+        pivot.items = point.map(|point| Sel::Vertex { body: String::new(), point }).into_iter().collect();
+    } else if none {
+        pivot.items.clear();
+    }
 }
 
 /// Whether the move turns about the origin an edited move stored: its stored values, expressions

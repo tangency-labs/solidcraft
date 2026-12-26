@@ -368,7 +368,6 @@ crates/doc/src/sheet_surface_convert.rs:read_surfaces acos=3,components=2,cross=
 crates/doc/src/sheet_surface_convert.rs:rigid_seg cross=1
 crates/doc/src/sheet_surface_convert.rs:rip_plane cross=2,dot=1,normalized=1
 crates/doc/src/sheet_surface_convert.rs:settle dot=1,normalized=2
-crates/doc/src/sheet_surface_convert.rs:tear dot=1,normalized=1
 crates/doc/src/sheet_surface_convert.rs:to_sharp cross=1,dot=3,normalized=3
 crates/doc/src/sheet_surface_cuts.rs:arcs_near normalized=1
 crates/doc/src/sheet_surface_cuts.rs:curve_line_near dot=2,normalized=1
