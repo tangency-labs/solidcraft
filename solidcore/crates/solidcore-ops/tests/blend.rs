@@ -43581,6 +43581,645 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
     }
 }
 
+/// #35969: a Ø40 x 60 cylinder (seam at `SEAM_ANGLE = 0.6131`, as `solid.cylinder` builds
+/// it) with a 4.8 mm notch cut through its top rim is mirror-symmetric about the notch's
+/// centre, and its remaining rim is a two-edge tangent chain split at the cylinder's seam. A
+/// linear variable fillet from 1 to 2 mm along that rim must give the same volume whether it
+/// starts from the right side of the notch (+2.4), the left side (-2.4), or when the notch
+/// sits at x = -20.
+#[test]
+fn variable_round_along_a_notched_cylinder_rim_is_symmetric_and_seam_independent() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{fillet_variable_chain_from, BooleanOp};
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+
+    let y = (20.0_f64 * 20.0 - 2.4 * 2.4).sqrt();
+    let notched = |corner: [f64; 3]| {
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 20.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let notch = make_box(corner, [4.8, 4.8, 20.0]).unwrap();
+        boolean(cyl, notch, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let round = |corner: [f64; 3], pick: [f64; 3], start: [f64; 3]| {
+        let body = notched(corner);
+        let seed = edge_at(&body, pick);
+        let chain = tangent_chain(&body, None, &[seed], &[], 1.0e-3).unwrap();
+        assert_eq!(
+            chain.members.len(),
+            2,
+            "seam splits the notched rim into 2 edges"
+        );
+        fillet_variable_chain_from(
+            &body,
+            &chain.members,
+            start,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[1.0, 2.0],
+        )
+        .unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(body.to_record().unwrap().0.faces.len(), 9);
+        volume(&body)
+    };
+
+    let v_right = round([-2.4, 17.6, 40.0], [0.0, -20.0, 60.0], [2.4, y, 60.0]);
+    let v_left = round([-2.4, 17.6, 40.0], [0.0, -20.0, 60.0], [-2.4, y, 60.0]);
+    let v_west = round([-22.4, -2.4, 40.0], [0.0, 20.0, 60.0], [-y, 2.4, 60.0]);
+
+    assert!(
+        (v_right - v_left).abs() < 1e-8,
+        "mirror starts must match: right={v_right:.11}, left={v_left:.11}, diff={:.3e}",
+        (v_right - v_left).abs()
+    );
+    assert!(
+        (v_right - v_west).abs() < 1e-8,
+        "notch position relative to seam must not change volume: right={v_right:.11}, west={v_west:.11}, diff={:.3e}",
+        (v_right - v_west).abs()
+    );
+    // Analytic rolling-ball integral from #35969 (~75113.065 mm^3; measured 75113.06630575004
+    // vs 75113.090 / 75112.990 / 75113.108 on 0.69.0).
+    assert!(
+        (v_right - 75113.065).abs() < 0.005,
+        "volume should match analytic rolling-ball sum ~75113.065: got {v_right:.11}"
+    );
+
+    // PR #36260 rev-165: single-picked rims split across a seam (`fillet_variable_from`, #36868)
+    // keep the same parameter-split retry as `fillet_variable_chain_from`, and backward-only arc
+    // extension clipping prevents a short split rim from wrapping behind the cylinder.
+    let make_cyl = |r: f64| {
+        extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let check_single_and_chain = |make_body: &dyn Fn() -> Body,
+                                  pick: [f64; 3],
+                                  start: [f64; 3],
+                                  radii: [f64; 2],
+                                  want_faces: usize,
+                                  label: &str| {
+        let b_single = make_body();
+        let seed = edge_at(&b_single, pick);
+        fillet_variable_from(&b_single, seed, start, 1, &[0.0, 0.0, 1.0, 1.0], &radii)
+            .unwrap_or_else(|e| panic!("{label} single-edge failed: {e:?}"));
+        assert!(
+            b_single.check(CheckLevel::All).unwrap().is_valid(),
+            "{label} single-edge invalid"
+        );
+        assert_eq!(b_single.solid_count().unwrap(), 1, "{label} single-edge");
+        assert_eq!(
+            b_single.to_record().unwrap().0.faces.len(),
+            want_faces,
+            "{label} single-edge face count"
+        );
+
+        let b_chain = make_body();
+        let seed_c = edge_at(&b_chain, pick);
+        let chain = tangent_chain(&b_chain, None, &[seed_c], &[], 1.0e-3).unwrap();
+        assert_eq!(chain.members.len(), 2, "{label} seam splits rim into 2");
+        fillet_variable_chain_from(
+            &b_chain,
+            &chain.members,
+            start,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &radii,
+        )
+        .unwrap_or_else(|e| panic!("{label} chain failed: {e:?}"));
+        assert!(
+            b_chain.check(CheckLevel::All).unwrap().is_valid(),
+            "{label} chain invalid"
+        );
+        assert_eq!(b_chain.solid_count().unwrap(), 1, "{label} chain");
+        assert_eq!(
+            b_chain.to_record().unwrap().0.faces.len(),
+            want_faces,
+            "{label} chain face count"
+        );
+        let (v_s, v_c) = (volume(&b_single), volume(&b_chain));
+        assert!(
+            (v_s - v_c).abs() < 1e-6,
+            "{label}: single ({v_s:.9}) and chain ({v_c:.9}) volumes must agree"
+        );
+        v_s
+    };
+
+    // 1. R=20, w=7 notch at 0 deg, 2 -> 1 mm (plus symmetric 1 -> 2 from the other notch side).
+    let rev165_w7 = || {
+        let cyl = make_cyl(20.0);
+        let notch = make_box([17.6, -3.5, 40.0], [5.4, 7.0, 20.0]).unwrap();
+        boolean(cyl, notch, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let x_w7 = (400.0_f64 - 3.5 * 3.5).sqrt();
+    let v_w7_21 = check_single_and_chain(
+        &rev165_w7,
+        [-20.0, 0.0, 60.0],
+        [x_w7, 3.5, 60.0],
+        [2.0, 1.0],
+        9,
+        "R20 w7 0deg 2->1",
+    );
+    let v_w7_12 = check_single_and_chain(
+        &rev165_w7,
+        [-20.0, 0.0, 60.0],
+        [x_w7, -3.5, 60.0],
+        [1.0, 2.0],
+        9,
+        "R20 w7 0deg 1->2",
+    );
+    assert!(
+        (v_w7_21 - v_w7_12).abs() < 1e-6,
+        "R20 w7 symmetric starts must agree: 2->1={v_w7_21:.9}, 1->2={v_w7_12:.9}"
+    );
+
+    // 2. Rotated notches across the remaining rev-165 single-edge regressions.
+    for (r, w, deg, radii) in [
+        (10.0, 4.8, 90.0_f64, [2.0, 1.0]),
+        (20.0, 2.4, 143.0, [2.0, 1.0]),
+        (20.0, 2.4, 270.0, [1.0, 2.0]),
+        (20.0, 4.8, 143.0, [2.0, 1.0]),
+        (20.0, 4.8, 270.0, [1.0, 2.0]),
+    ] {
+        let rad = deg.to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let rot = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], rad).unwrap();
+        let make_rot = || {
+            let cyl = make_cyl(r);
+            let notch = make_box([r - 2.4, -0.5 * w, 40.0], [w + 2.4, w, 20.0]).unwrap();
+            notch.transform(&rot).unwrap();
+            boolean(cyl, notch, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let x0 = (r * r - 0.25 * w * w).sqrt();
+        let y0 = 0.5 * w;
+        let start = [x0 * c - y0 * s, x0 * s + y0 * c, 60.0];
+        let pick = [-r * c, -r * s, 60.0];
+        check_single_and_chain(
+            &make_rot,
+            pick,
+            start,
+            radii,
+            9,
+            &format!("R{r} w{w} {deg}deg {radii:?}"),
+        );
+    }
+
+    // 3. R=30 with a 6 mm wide flat cut at 270 deg, both 1 -> 2 and 2 -> 1 mm.
+    let y_flat = (900.0_f64 - 9.0).sqrt();
+    let make_flat = || {
+        let cyl = make_cyl(30.0);
+        let cut = make_box([-35.0, -35.0, 40.0], [70.0, 35.0 - y_flat, 20.0]).unwrap();
+        boolean(cyl, cut, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    for radii in [[1.0, 2.0], [2.0, 1.0]] {
+        check_single_and_chain(
+            &make_flat,
+            [0.0, 30.0, 60.0],
+            [3.0, -y_flat, 60.0],
+            radii,
+            9,
+            &format!("R30 flat6 270deg {radii:?}"),
+        );
+    }
+}
+
+/// #36260: a variable round over a line-arc-line tangent chain (a D-shaped plate and a box
+/// with one rounded upright edge) retries with the speed-matched parameter split when the
+/// arc-length split does not close, rounding all three edges instead of falling back to the
+/// picked edge alone; cancellation stops the work on both attempts.
+#[test]
+fn variable_round_line_arc_line_tangent_chains_round_all_three_edges_and_honor_cancel() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::fillet_variable_chain_from;
+    all_fixes();
+
+    // 1. D-shaped plate: semicircle of radius 15 on top of a 30 x 20 rectangle, extruded 20,
+    //    variable linear round 1 -> 2 mm along the 3-edge top chain from [15, -20, 20].
+    let make_d_plate = || {
+        extrude(
+            &[
+                Curve::Arc {
+                    center: [0.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 15.0,
+                    start: 0.0,
+                    end: PI,
+                },
+                Curve::Line {
+                    start: [-15.0, 0.0, 0.0],
+                    end: [-15.0, -20.0, 0.0],
+                },
+                Curve::Line {
+                    start: [-15.0, -20.0, 0.0],
+                    end: [15.0, -20.0, 0.0],
+                },
+                Curve::Line {
+                    start: [15.0, -20.0, 0.0],
+                    end: [15.0, 0.0, 0.0],
+                },
+            ],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let d_plate = make_d_plate();
+    let d_seed = edge_at(&d_plate, [0.0, 15.0, 20.0]);
+    let d_chain = tangent_chain(&d_plate, None, &[d_seed], &[], 1.0e-3).unwrap();
+    assert_eq!(d_chain.members.len(), 3, "line-arc-line tangent chain");
+    fillet_variable_chain_from(
+        &d_plate,
+        &d_chain.members,
+        [15.0, -20.0, 20.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[1.0, 2.0],
+    )
+    .unwrap();
+    assert!(d_plate.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(d_plate.solid_count().unwrap(), 1);
+    assert_eq!(d_plate.to_record().unwrap().0.faces.len(), 9);
+    let d_vol = volume(&d_plate);
+    assert!(
+        (d_vol - 19025.544).abs() < 0.005,
+        "D-plate variable chain volume should match 0.69.0/main (19025.544 mm^3, not 19045.555): got {d_vol:.6}"
+    );
+
+    // 2. 50 x 30 x 20 box with upright edge [50, 0, 10] rounded by 3, then top 3-edge chain
+    //    at [20, 0, 20] variable linear round 2 -> 1 mm from [0, 0, 20].
+    let box3 = make_box([0.0, 0.0, 0.0], [50.0, 30.0, 20.0]).unwrap();
+    let upright = edge_at(&box3, [50.0, 0.0, 10.0]);
+    blend(
+        &box3,
+        Blend::Round,
+        &[upright],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let top_seed = edge_at(&box3, [20.0, 0.0, 20.0]);
+    let top_chain = tangent_chain(&box3, None, &[top_seed], &[], 1.0e-3).unwrap();
+    assert_eq!(top_chain.members.len(), 3, "line-arc-line top chain");
+    fillet_variable_chain_from(
+        &box3,
+        &top_chain.members,
+        [0.0, 0.0, 20.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[2.0, 1.0],
+    )
+    .unwrap();
+    assert!(box3.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(box3.solid_count().unwrap(), 1);
+    let box3_vol = volume(&box3);
+    assert!(
+        (box3_vol - 29922.200).abs() < 0.005,
+        "box R3 variable chain volume should match main (29922.200 mm^3, not 29937.631): got {box3_vol:.6}"
+    );
+
+    // 2b. Same 50 x 30 x 20 box with upright edge rounded by 5 and top chain 0.5 -> 2.5
+    //     from [0, 0, 20]: rounds all three edges directly via the arc-length split.
+    let box5 = make_box([0.0, 0.0, 0.0], [50.0, 30.0, 20.0]).unwrap();
+    let upright5 = edge_at(&box5, [50.0, 0.0, 10.0]);
+    blend(
+        &box5,
+        Blend::Round,
+        &[upright5],
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let top_seed5 = edge_at(&box5, [20.0, 0.0, 20.0]);
+    let top_chain5 = tangent_chain(&box5, None, &[top_seed5], &[], 1.0e-3).unwrap();
+    assert_eq!(top_chain5.members.len(), 3, "line-arc-line top chain");
+    fillet_variable_chain_from(
+        &box5,
+        &top_chain5.members,
+        [0.0, 0.0, 20.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.5, 2.5],
+    )
+    .unwrap();
+    assert!(box5.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(box5.solid_count().unwrap(), 1);
+
+    // 3. Cancellation stops the D-plate chain (which takes the parameter-split retry) without
+    //    retrying past the cancel or mutating the body.
+    let probe = make_d_plate();
+    let probe_seed = edge_at(&probe, [0.0, 15.0, 20.0]);
+    let probe_chain = tangent_chain(&probe, None, &[probe_seed], &[], 1.0e-3).unwrap();
+    let count_token = CancelToken::after_polls(u64::MAX);
+    within(&count_token, || {
+        fillet_variable_chain_from(
+            &probe,
+            &probe_chain.members,
+            [15.0, -20.0, 20.0],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[1.0, 2.0],
+        )
+    })
+    .unwrap();
+    let total_polls = count_token.polls().unwrap();
+    assert!(
+        total_polls > 8,
+        "expected polls during chain blend: {total_polls}"
+    );
+    for m in [1, total_polls / 4, total_polls / 2, (3 * total_polls) / 4] {
+        let body = make_d_plate();
+        let before = volume(&body);
+        let seed = edge_at(&body, [0.0, 15.0, 20.0]);
+        let chain = tangent_chain(&body, None, &[seed], &[], 1.0e-3).unwrap();
+        let token = CancelToken::after_polls(m);
+        let r = within(&token, || {
+            fillet_variable_chain_from(
+                &body,
+                &chain.members,
+                [15.0, -20.0, 20.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[1.0, 2.0],
+            )
+        });
+        assert_eq!(r, Err(Error::Cancelled), "cancel at poll {m}/{total_polls}");
+        let want_polls = if m <= 1 { 1 } else { m + 1 };
+        assert_eq!(
+            token.polls(),
+            Some(want_polls),
+            "polled after cancel at {m}/{total_polls}"
+        );
+        assert_eq!(volume(&body), before, "cancelled at {m}, yet body changed");
+    }
+}
+
+/// #36260 review: on a notched circular rim (post, bore, or boss foot) whose seam splits the rim
+/// into a long arc (`> 270°`) and a short arc, extending the long arc's variable-radius trace by
+/// `5 * r_max` can cross the perpendicular bisector of the remaining circle gap, causing global
+/// `drop_point` in `skin_splits` to jump to the far end of the law and fail with
+/// `SkinPastStationCap`. Capping variable-radius arc extension to `0.25 * spine_r * gap_rad` lets
+/// the exact arc-length law build across posts, bores, and boss feet of radii 5 to 30 mm.
+#[test]
+fn variable_round_on_notched_post_bore_and_boss_foot_stays_before_gap_bisector() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{fillet_variable_chain_from, BooleanOp};
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+
+    // 1. Exact case reported in PR #36260 review: post R = 10, H = 36.7735, notch w = 2.4 at
+    //    +y, variable round 1.0 -> 1.5 mm from (+1.2006, 9.9277, H).
+    let h = 36.773_493_583_463_21;
+    let z0 = 20.627_567_003_413_42;
+    let make_bherbruck_post = || {
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            h,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let pts = [
+            [1.200_588_120_787_472_5, 7.5, z0],
+            [1.200_588_120_787_473, 15.0, z0],
+            [-1.200_588_120_787_471_1, 15.0, z0],
+            [-1.200_588_120_787_471_6, 7.5, z0],
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % 4],
+            })
+            .collect();
+        let tool = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        boolean(cyl, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let pick = [5.065_973_601_854_319, -8.621_827_617_466_913, h];
+    let start = [1.200_588_120_787_472, 9.927_667_810_932_434, h];
+
+    // Single-edge pick (`fillet_variable_from`) and full chain (`fillet_variable_chain_from`)
+    // both build with exact arc-length volume matching the symmetric reverse direction.
+    let single = make_bherbruck_post();
+    let seed = edge_at(&single, pick);
+    fillet_variable_from(&single, seed, start, 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 1.5]).unwrap();
+    assert!(single.check(CheckLevel::All).unwrap().is_valid());
+    let single_vol = volume(&single);
+    assert!(
+        (single_vol - 11_436.827).abs() < 0.05,
+        "single-edge volume={single_vol}"
+    );
+
+    let chained = make_bherbruck_post();
+    let seed_c = edge_at(&chained, pick);
+    let chain = tangent_chain(&chained, None, &[seed_c], &[], 1.0e-3).unwrap();
+    assert_eq!(chain.members.len(), 2);
+    fillet_variable_chain_from(
+        &chained,
+        &chain.members,
+        start,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[1.0, 1.5],
+    )
+    .unwrap();
+    assert!(chained.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (volume(&chained) - single_vol).abs() < 1e-6,
+        "chain ({}) vs single ({single_vol})",
+        volume(&chained)
+    );
+
+    // 2. Sweep notched posts across radii 5..30, widths 1..20, and notch angles near the seam.
+    let make_post = |r_cyl: f64, w: f64, deg: f64| {
+        let th = deg.to_radians();
+        let (c, s) = (th.cos(), th.sin());
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r_cyl,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            30.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let hw = 0.5 * w;
+        let depth = (r_cyl * 0.3).max(2.0);
+        let r_in = r_cyl - depth;
+        let r_out = r_cyl + 5.0;
+        let rot = |lx: f64, ly: f64| [lx * c - ly * s, lx * s + ly * c, 15.0];
+        let pts = [
+            rot(r_in, -hw),
+            rot(r_out, -hw),
+            rot(r_out, hw),
+            rot(r_in, hw),
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % 4],
+            })
+            .collect();
+        let tool = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            25.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let body = boolean(cyl, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let opp = th + PI;
+        let pick_pt = [r_cyl * opp.cos(), r_cyl * opp.sin(), 30.0];
+        let half_ang = (hw / r_cyl).asin();
+        let st_ang = th + half_ang;
+        let start_pt = [r_cyl * st_ang.cos(), r_cyl * st_ang.sin(), 30.0];
+        (body, pick_pt, start_pt)
+    };
+    for (r_cyl, w, deg, r0, r1) in [
+        (5.0, 1.0, 60.0, 0.5, 1.0),
+        (5.0, 1.0, 90.0, 1.0, 0.5),
+        (10.0, 2.4, 90.0, 1.0, 1.5),
+        (10.0, 2.4, 60.0, 1.5, 1.0),
+        (20.0, 4.8, 90.0, 1.0, 2.0),
+        (30.0, 20.0, 90.0, 1.5, 3.0),
+    ] {
+        let (body, pick_pt, start_pt) = make_post(r_cyl, w, deg);
+        let seed_p = edge_at(&body, pick_pt);
+        fillet_variable_from(&body, seed_p, start_pt, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1])
+            .unwrap_or_else(|e| panic!("post R={r_cyl} w={w} deg={deg} {r0}->{r1}: {e}"));
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "post R={r_cyl} w={w} deg={deg} {r0}->{r1} invalid"
+        );
+    }
+
+    // 3. Notched bore (R = 10 hole through a 40x40x20 block, notch w = 2.4 at +y).
+    let make_bore = || {
+        let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+        let hole = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let with_bore = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+        let notch = make_box([-1.2, 8.0, 0.0], [2.4, 6.0, 20.0]).unwrap();
+        boolean(with_bore, notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for (r0, r1) in [(1.0, 1.5), (1.5, 1.0)] {
+        let body = make_bore();
+        let seed_b = edge_at(&body, [0.0, -10.0, 20.0]);
+        let start_b = [1.2, (100.0_f64 - 1.44).sqrt(), 20.0];
+        fillet_variable_from(&body, seed_b, start_b, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1])
+            .unwrap_or_else(|e| panic!("bore {r0}->{r1}: {e}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+
+    // 4. Notched boss foot (R = 10 boss on a 40x40x10 base, notch w = 2.4 at +y).
+    let make_boss = || {
+        let base = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+        let boss = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 10.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let joined = boolean(base, boss, BooleanOp::Union).unwrap().unwrap();
+        let notch = make_box([-1.2, 7.5, 10.0], [2.4, 7.5, 25.0]).unwrap();
+        boolean(joined, notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for (r0, r1) in [(1.0, 1.5), (1.5, 1.0)] {
+        let body = make_boss();
+        let seed_f = edge_at(&body, [0.0, -10.0, 10.0]);
+        let start_f = [1.2, (100.0_f64 - 1.44).sqrt(), 10.0];
+        fillet_variable_from(&body, seed_f, start_f, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1])
+            .unwrap_or_else(|e| panic!("boss foot {r0}->{r1}: {e}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
 /// #32351: the top round leaves a 0.00002-wide annulus beside the bore.
 #[test]
 fn cone_boss_round_beside_bore_rim() {

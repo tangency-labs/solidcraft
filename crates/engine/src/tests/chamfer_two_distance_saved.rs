@@ -417,6 +417,49 @@ fn a_root_round_on_one_of_two_conic_walls_is_one_valid_shell() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// The design of `variable-fillet-notched-rim-0.69.0.sc` (#35969): a cylinder of radius 20 and
+/// height 60 with a 4.8 mm wide notch cut down through its top rim, and a linear variable
+/// fillet from 1 to 2 mm running round the rest of the rim (a two-edge tangent chain split by
+/// the cylinder's seam).
+fn notched_rim_variable_round(s: &mut Session, start_x: f64) {
+    let y = (20.0_f64 * 20.0 - 2.4 * 2.4).sqrt();
+    run(s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 20, "corner": [-2.4, 17.6, 40], "operation": "cut", "targets": ["Part"]}));
+    run(s, "solid.fillet", json!({"edges": [[0, -20, 60]], "radius": 1, "radius2": 2, "type": "variable", "start": [start_x, y, 60]}));
+}
+
+/// #35969: SolidCraft 0.69.0 saved `variable-fillet-notched-rim-0.69.0.sc` from the design
+/// above (start at x = +2.4, volume 75113.09023233567 mm3; starting at x = -2.4 gave
+/// 75112.99027509506 mm3 because `FilletLaw::chain_of_radii` split the chain by curve
+/// parameter rather than arc length and `FilletLaw::along_arc_length` could miss a C1 knot
+/// by 1 ULP and drop back to curve parameter). This build splits chains by arc length and
+/// evaluates knots at their exact curve parameters (pending `blend` result version
+/// `blend-variable-round-chain-arc-length.txt`), so both mirror starts match at
+/// 75113.06630575004 mm3, and the 0.69.0 saved file opens as saved, says it came out
+/// differently on recheck, and Undo shows the rebuilt symmetric part.
+#[test]
+fn a_variable_round_along_a_notched_rim_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved_volume = 75113.09023233567;
+    let mut fresh_right = Session::default();
+    notched_rim_variable_round(&mut fresh_right, 2.4);
+    let now_right = volume(&mut fresh_right);
+    let mut fresh_left = Session::default();
+    notched_rim_variable_round(&mut fresh_left, -2.4);
+    let now_left = volume(&mut fresh_left);
+    assert!((now_right - now_left).abs() < 1e-6, "mirror starts must match: {now_right} vs {now_left}");
+    assert!((now_right - saved_volume).abs() > 1e-3, "rebuilt volume differs from 0.69.0: {now_right} vs {saved_volume}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-fillet-notched-rim-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now_right).abs() < 1e-6, "rebuilt as built here: {} vs {now_right}", volume(&mut opened));
+}
+
 /// #38112: `chamfer-past-an-earlier-chamfer-0.69.0.sc`, saved by SolidCraft 0.69.0, is a block 40 x
 /// 30 x 10 whose back half stands 15 higher (21000), the step's upright edge at x = 40 chamfered
 /// 2, then in a second Chamfer the step's foot and the front half's top edge at x = 40, 2 each.

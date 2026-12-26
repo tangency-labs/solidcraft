@@ -510,8 +510,6 @@ impl FilletLaw {
                 (t - t0) / length
             }
         };
-        // the pieces' ends: the map's nodes
-        let mut cuts: Vec<f64> = map.node_parameters().map(share_of).collect();
         // the law over the edge and as far past its ends as the map follows the curve
         let (lo, hi) = {
             let ends = [share_of(map.first.t), share_of(map.last.t)];
@@ -520,14 +518,28 @@ impl FilletLaw {
                 ends[0].max(ends[1]).min(1.0 + run_on),
             )
         };
-        cuts.extend([lo, 0.0, 1.0, hi]);
-        cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-13);
+        // the pieces' ends: the map's nodes kept with their exact curve parameters so
+        // `map.values_side` hits C1 knots without a `share_of` -> `t_of` rounding miss
+        let mut cuts: Vec<(f64, f64, bool)> = map
+            .node_parameters()
+            .map(|t| (share_of(t), t, true))
+            .chain([lo, 0.0, 1.0, hi].into_iter().map(|s| (s, t_of(s), false)))
+            .filter(|&(s, t, _)| s.is_finite() && t.is_finite() && (lo..=hi).contains(&s))
+            .collect();
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
+        cuts.dedup_by(|later, kept| {
+            if (later.0 - kept.0).abs() <= 1.0e-13 {
+                if later.2 && !kept.2 {
+                    *kept = *later;
+                }
+                true
+            } else {
+                false
+            }
+        });
         let mut law = self.clone();
-        // the law's value and derivatives by T at the share T, from the left of T or its right
-        let mut at = |share: f64, from_left: bool| -> Result<Node> {
-            let t = t_of(share);
+        // the law's value and derivatives by T at (share, t), from the left of T or its right
+        let mut at = |share: f64, t: f64, from_left: bool| -> Result<Node> {
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
             // (the law's flag, as the curve's, picks the span above a knot when set)
@@ -547,16 +559,16 @@ impl FilletLaw {
         let mut pieces: Vec<[f64; 6]> = Vec::new();
         let mut knots: Vec<f64> = Vec::new();
         for pair in cuts.windows(2) {
-            let [a, b] = *pair else {
+            let &[(a, ta, _), (b, tb, _)] = pair else {
                 continue;
             };
-            let start = at(a, false)?;
-            let end = at(b, true)?;
-            if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
+            let start = at(a, ta, false)?;
+            let end = at(b, tb, true)?;
+            if !fit_piece(&mut at, (start, ta), (end, tb), 0, &mut pieces, &mut knots)? {
                 return Ok(None);
             }
         }
-        let (Some(&first), Some(last)) = (cuts.first(), pieces.last()) else {
+        let (Some(&(first, _, _)), Some(last)) = (cuts.first(), pieces.last()) else {
             return Ok(None);
         };
         // one B-spline of degree 5: each piece's Bezier points, the joints shared
@@ -609,20 +621,22 @@ impl FilletLaw {
 /// halved where the quintic is more than [`LAW_FIT`] of the radius off the law inside it;
 /// `false` (nothing to push for the law) where a piece is still off after [`MAX_HALVINGS`].
 fn fit_piece(
-    at: &mut dyn FnMut(f64, bool) -> Result<Node>,
-    start: Node,
-    end: Node,
+    at: &mut dyn FnMut(f64, f64, bool) -> Result<Node>,
+    (start, ta): (Node, f64),
+    (end, tb): (Node, f64),
     halvings: u32,
     pieces: &mut Vec<[f64; 6]>,
     knots: &mut Vec<f64>,
 ) -> Result<bool> {
     let h = end.t - start.t;
+    let dt = tb - ta;
     let tol = LAW_FIT * (1.0 + start.s.abs() + end.s.abs());
     let mut worst: f64 = 0.0;
     for x in [0.25, 0.5, 0.75] {
         let share = start.t + x * h;
+        let t = ta + x * dt;
         let (fitted, _, _) = hermite(start, end, share);
-        worst = worst.max((fitted - at(share, false)?.s).abs());
+        worst = worst.max((fitted - at(share, t, false)?.s).abs());
     }
     // (a NaN is not within it either)
     if worst.is_nan() || worst > tol {
@@ -631,11 +645,12 @@ fn fit_piece(
             return Ok(false);
         }
         let mid = start.t + 0.5 * h;
-        let (left, right) = (at(mid, true)?, at(mid, false)?);
-        if !fit_piece(at, start, left, halvings + 1, pieces, knots)? {
+        let mid_t = ta + 0.5 * dt;
+        let (left, right) = (at(mid, mid_t, true)?, at(mid, mid_t, false)?);
+        if !fit_piece(at, (start, ta), (left, mid_t), halvings + 1, pieces, knots)? {
             return Ok(false);
         }
-        return fit_piece(at, right, end, halvings + 1, pieces, knots);
+        return fit_piece(at, (right, mid_t), (end, tb), halvings + 1, pieces, knots);
     }
     let (p0, m0, a0) = (start.s, start.right.ds * h, start.right.dds * h * h);
     let (p1, m1, a1) = (end.s, end.left.ds * h, end.left.dds * h * h);
@@ -989,6 +1004,75 @@ mod tests {
         for t in [-0.7, -0.5, -0.1, 0.0, 0.2, 0.5, 0.77, 1.0, 1.5, 1.9] {
             let back = map.inverse(map.map(t));
             assert!((back - t).abs() < 1e-12, "{t}: {back}");
+        }
+    }
+
+    /// #35969: on a rational circle trimmed to a sub-interval that crosses C1 quarter-circle
+    /// knots (such as the long rim edge of a notched cylinder, `t` running from the seam to
+    /// the notch's wall), `along_arc_length` must hit every knot at its exact curve parameter
+    /// in both directions instead of missing by 1 ULP through `share_of` -> `t_of` and
+    /// falling back to `None`.
+    #[test]
+    fn a_trimmed_rational_circle_crossing_knots_builds_its_arc_length_law_both_ways() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::ellipse::Ellipse;
+        use std::f64::consts::PI;
+        let k = Kernel::default();
+        let circle = Ellipse::arc(
+            &k,
+            &ArcDefinition {
+                centre: Point3::new(0.0, 0.0, 60.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                reference: Vec3::new(1.0, 0.0, 0.0),
+                radius: 20.0,
+                start: 0.0,
+                end: 2.0 * PI,
+            },
+        )
+        .unwrap();
+        let curve = Curve::from(circle);
+        let nat = curve.natural_interval();
+        let span = nat.max() - nat.min();
+        let law = FilletLaw::linear(1.0, 2.0, None);
+        // Sub-intervals mimicking a notched rim split at the seam (0.0) and at non-dyadic
+        // notch parameters, crossing 1, 2 or 3 internal C1 knots of the rational circle.
+        for (a_frac, b_frac) in [
+            (0.0, 0.730_854_123_456_789),
+            (0.269_145_876_543_211, 1.0),
+            (0.019_123_456_789_012, 0.980_876_543_210_988),
+            (0.031_415_926_535_897, 0.718_584_073_464_103),
+        ] {
+            let ivl = Extent1d::from_min_max(nat.min() + a_frac * span, nat.min() + b_frac * span);
+            let total_len = curve.length(&k, &ivl, 1e-13).unwrap();
+            for reverse in [false, true] {
+                let mut along = law
+                    .along_arc_length(&k, &curve, &ivl, reverse, 0.5)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("along_arc_length dropped to None for ({a_frac}, {b_frac}) reverse={reverse}")
+                    });
+                for i in 0..=40 {
+                    let t = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 40.0;
+                    let sub = if t > ivl.min() {
+                        curve
+                            .length(&k, &Extent1d::from_min_max(ivl.min(), t), 1e-13)
+                            .unwrap()
+                    } else {
+                        0.0
+                    };
+                    let share = if reverse {
+                        1.0 - sub / total_len
+                    } else {
+                        sub / total_len
+                    };
+                    let [r, _, _] = along.evaluate(t, &ivl, reverse).unwrap();
+                    assert!(
+                        (r - (1.0 + share)).abs() < 1e-11,
+                        "({a_frac}, {b_frac}) reverse={reverse} t={t}: got {r}, want {}",
+                        1.0 + share
+                    );
+                }
+            }
         }
     }
 }

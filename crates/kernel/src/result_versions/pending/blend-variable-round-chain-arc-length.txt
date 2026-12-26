@@ -1,0 +1,1 @@
+blend: a variable round's arc-length law hits internal C1 knots at their exact curve parameter instead of dropping back to curve parameter, and a variable round along a tangent chain splits its law by arc length rather than joined-curve parameter (#35969)
