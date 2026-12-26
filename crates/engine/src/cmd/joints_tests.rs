@@ -856,8 +856,9 @@ fn values_that_are_not_a_list_are_read_or_refused() {
         assert!(e.contains("`values`") && e.contains("`value`"), "{values}: {e}");
         assert!(near(at(&s), turned), "{values}: the joint moved");
     }
-    // The same on joint.create: a lone number is made, a `value` wins, and the rest refuse.
-    let make = |values: Value| {
+    // The same on joint.create: a lone number is made, a `value` beside it wins, and a `values`
+    // that is not a value is refused.
+    let make = |values: Value, value: Option<f64>| {
         let mut t = Session::default();
         leaf(&mut t, "LeafA");
         leaf(&mut t, "LeafB");
@@ -865,16 +866,22 @@ fn values_that_are_not_a_list_are_read_or_refused() {
         run(&mut t, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
         let mut p = hinge.clone();
         p["values"] = values;
+        if let Some(v) = value {
+            p["value"] = json!(v);
+        }
         (t, p)
     };
-    let (mut t, p) = make(json!(30));
+    let (mut t, p) = make(json!(30), None);
     t.execute("joint.create", &p).unwrap();
-    assert_eq!(t.doc.assembly.joints.last().map(|j| j.values.clone()).unwrap_or_default().as_slice(), &[30.0]);
-    let (mut t, mut p) = make(json!(true));
-    p["value"] = json!(10);
+    let made = t.doc.assembly.joints.last().unwrap().values.clone();
+    assert_eq!(made.len(), 1, "one value for a revolute: {made:?}");
+    // A revolute stores its angle in radians; 30 degrees is pi/6.
+    assert!((made[0] - std::f64::consts::FRAC_PI_6).abs() < 1e-9, "{made:?}");
+    let (mut t, p) = make(json!(true), Some(10.0));
     t.execute("joint.create", &p).unwrap();
-    assert_eq!(t.doc.assembly.joints.last().map(|j| j.values.clone()).unwrap_or_default().as_slice(), &[10.0]);
-    let (mut t, p) = make(json!(true));
+    let made = t.doc.assembly.joints.last().unwrap().values.clone();
+    assert!((made[0] - 10.0_f64.to_radians()).abs() < 1e-9, "{made:?}");
+    let (mut t, p) = make(json!(true), None);
     let e = t.execute("joint.create", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("`values`"), "{e}");
     assert!(t.doc.assembly.joints.is_empty(), "a refused joint.create left a joint");
