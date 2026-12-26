@@ -89,6 +89,11 @@ colour. A face's own colour is not written. The reply's warnings name each body 
 FreeCAD files cannot be exported yet: cadmpeg only writes back a FreeCAD file it read. Rhino export is
 not available in the browser yet.
 
+An IGES file can hold only ASCII characters in names. In a body name, any other character, such as `ä` or
+`板`, is written as `_`, and a number is added when another body already has that name in the file: `底板` and
+`盖板` become `__` and `__ (2)`. The reply's warnings give the old and the new name of each body this changes.
+STEP keeps such names as they are.
+
 STEP and IGES are written by SolidCraft's own writers. To compare them with cadmpeg's, turn on
 Preferences › General › Export STEP and IGES with cadmpeg (off by default), or pass `writer: "cadmpeg"`
 to `file.export` (`writer` applies to STEP and IGES only). cadmpeg then writes the file from the design:
