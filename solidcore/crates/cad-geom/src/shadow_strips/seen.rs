@@ -11,8 +11,8 @@ use crate::vec_geom::{EPS, Vec3Geom as _};
 pub(super) type Edge = [[f64; 2]; 2];
 
 /// A patch that can't be read: a number that is not finite, a direction, a radius or an
-/// outward side that is degenerate, a loop of fewer than two corners, or a line where a
-/// round face turns over that the outline crosses an odd number of times.
+/// outward side that is degenerate, no loop or a loop of fewer than two corners, or a line
+/// where a round face turns over that the outline crosses an odd number of times.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Unusable;
 
@@ -47,7 +47,8 @@ impl Seen {
     /// [`Unusable`] when the patch or the view can't be read. It may still cover others, so
     /// it must not be left out as if it faced neither way.
     pub(super) fn new(patch: &Patch, view: &View, side: f64) -> Result<Option<Seen>, Unusable> {
-        let short = patch.rings.iter().any(|ring| ring.len() < 2);
+        // No loop at all is an outline that was not read, not a face that faces neither way.
+        let short = patch.rings.is_empty() || patch.rings.iter().any(|ring| ring.len() < 2);
         if short || !(patch.is_finite() && view.is_finite() && side.is_finite()) {
             return Err(Unusable);
         }

@@ -104,8 +104,8 @@ pub struct Patch {
     /// Its outline as closed loops, each corner once, in order along the loop, the last
     /// joining the first. The caller closes any small gap between two edges as it makes a
     /// loop. A loop runs out and back along a seam, so it may have as few as two corners; a
-    /// loop of fewer makes the patch unusable. For [`Shape::Box`], any loops whose corners
-    /// include those of the box.
+    /// loop of fewer, or no loop at all, makes the patch unusable. For [`Shape::Box`], any
+    /// loops whose corners include those of the box.
     pub rings: Vec<Vec<Vec3>>,
     /// How far the outline may lie from the true edge.
     pub error: f64,

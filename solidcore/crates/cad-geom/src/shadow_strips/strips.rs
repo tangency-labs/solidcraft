@@ -418,8 +418,11 @@ impl Measure {
                 // The angle round the axis, from the chord.
                 let chord = det::sqrt(run * run + rise * rise);
                 let turn = 2.0 * det::asin((chord / (2.0 * radius)).min(1.0));
-                let mean = 0.5 * (at_left + at_right);
                 let tilt = (at_right - at_left) / width;
+                // The height half way along what is measured, which is not the middle of
+                // the strip where the strip reaches past the radius.
+                let cut = 0.5 * (from + to) - (0.5 * (strip.left + strip.right) - axis_x);
+                let mean = 0.5 * (at_left + at_right) + tilt * cut;
                 stretch * (mean * turn - tilt * (rise + 0.5 * (from + to) * turn))
             }
         }
@@ -435,7 +438,7 @@ mod tests {
 
     use super::super::seen::{Seen, Unusable};
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
-    use super::{Covered, covered};
+    use super::{Covered, Line, Measure, Piece, Strip, covered};
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
 
@@ -1155,5 +1158,56 @@ mod tests {
             Seen::new(&region, &square_on(), 1.0),
             Err(Unusable)
         ));
+    }
+
+    #[test]
+    fn a_patch_with_no_loops_at_all_is_unusable() {
+        let flat = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        let round = whole_cylinder(v(0.0, 1.0, 0.0), 4.0, 30.0, 0.0);
+        let boxed = Patch {
+            shape: Shape::Box,
+            ..flat.clone()
+        };
+        for mut patch in [flat, round, boxed] {
+            patch.rings.clear();
+            for side in [1.0, -1.0] {
+                let got = Seen::new(&patch, &square_on(), side);
+                assert!(matches!(got, Err(Unusable)), "{:?}", patch.shape);
+            }
+        }
+    }
+
+    #[test]
+    fn a_strip_past_the_radius_is_measured_up_to_it() {
+        // Radius 4, the axis along the strips at x = 0, and one strip from x = 3.99 to
+        // 4.001, a corner 1e-3 outside. The height runs from 1 at 3.99 to 30 at 4.001:
+        // h = k0 + k1 x with k1 = 29 / 0.011 and k0 = 1 - 3.99 k1. On the surface that is
+        // 4 ∫ h / sqrt(16 - x²) dx from 3.99 to 4
+        //   = 4 (k0 acos(3.99 / 4) + k1 sqrt(16 - 3.99²)) = 5.254698.
+        let line = |left: f64, right: f64| Line {
+            left,
+            middle: 0.5 * (left + right),
+            right,
+        };
+        let round = Measure::Round {
+            axis_x: 0.0,
+            radius: 4.0,
+            stretch: 4.0,
+        };
+        // And the same on the other side of the axis.
+        for (left, right, at_left, at_right) in
+            [(3.99, 4.001, 1.0, 30.0), (-4.001, -3.99, 30.0, 1.0)]
+        {
+            let piece = Piece {
+                low: line(0.0, 0.0),
+                high: line(at_left, at_right),
+            };
+            let strip = Strip {
+                left,
+                middle: 0.5 * (left + right),
+                right,
+            };
+            near(round.area(piece, strip), 5.254698, 1e-5);
+        }
     }
 }
