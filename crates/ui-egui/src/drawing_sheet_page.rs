@@ -1107,7 +1107,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if owns_tools {
         view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
-    let first_lines = waiting_views(&painter, &at, &drawing, &view);
+    // Only asked where a view has no lines yet: a held drawing opened from its file (#41094).
+    let undrawn = undrawn_views(&view);
+    let held = !undrawn.is_empty() && app.session.drawing_is_held();
+    say_undrawn(&painter, &at, &drawing, &undrawn, held);
     // Views a deferred drawing holds stay out of date without being worked on: their words say so.
     let waiting = view.stale.len() + view.stale_dimensions.len();
     if working {
@@ -1141,7 +1144,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "lines": colours[1..].iter().copied().map(hex).collect::<Vec<_>>(),
         "generation": view.generation,
         "views": states,
-        "waiting_views": first_lines.iter().copied().map(encode).collect::<Vec<_>>(),
+        "waiting_views": undrawn.iter().copied().map(encode).collect::<Vec<_>>(),
+        "waiting_for_update": held,
         "pictures": app.drawing_workspace.page.pictures.inspect(),
         "working": working,
         "hover": hit.map(|h| json!({"object": encode(h.object), "kind": kind_name(h.kind), "on_edge": h.on_edge, "lit": lit.contains(&h.object)})),
@@ -1295,27 +1299,29 @@ fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u6
     crate::scenario::publish_rect(&format!("sheet:view:{}:state", solidcraft_engine::doc::ids::encode(view)), chip);
 }
 
-/// The views placed on the sheet whose first lines are still being worked out: each says
-/// "Projecting…" at its place on the sheet, from the frame it is placed, so a view that takes long
-/// is never silence. Their ids, for `ui.inspect`. Where it says so is the view's centre, which the
-/// drawing has without measuring anything: the window never works a view's extents out for it. A
-/// view drawn before keeps its last lines and says Needs update instead ([`view_states`]).
-fn waiting_views(
-    painter: &egui::Painter,
-    at: &OnScreen,
-    drawing: &solidcraft_engine::doc::drawing::Drawing,
-    view: &drawing_scene::SheetView,
-) -> Vec<u64> {
+/// The views placed on the sheet that have no lines yet. Their ids, for `ui.inspect` too.
+fn undrawn_views(view: &drawing_scene::SheetView) -> Vec<u64> {
+    view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect()
+}
+
+/// Each of the `undrawn` views says "Projecting…" at its place on the sheet, from the frame it is
+/// placed, so a view that takes long is never silence. In a deferred drawing that is `held`, nobody
+/// is working on it: it says Needs update, as a held view that has its last lines does
+/// ([`view_states`]). Where it says so is the view's centre, which the drawing has without
+/// measuring anything: the window never works a view's extents out for it.
+fn say_undrawn(painter: &egui::Painter, at: &OnScreen, drawing: &solidcraft_engine::doc::drawing::Drawing, undrawn: &[u64], held: bool) {
     let t = Tokens::get();
-    let waiting: Vec<u64> =
-        view.stale.iter().copied().filter(|id| !view.objects.iter().any(|o| o.kind == ObjectKind::View && o.object == *id)).collect();
-    for id in &waiting {
+    let (text, colour) = if held {
+        (format!("⟳ {}", tr!("ui.sheet_page.needs_update")), t.warning)
+    } else {
+        (tr!("ui.sheet_page.projecting").to_owned(), t.text_dim)
+    };
+    for id in undrawn {
         let Ok(centre) = drawing.view_centre(*id) else { continue };
         // The words alone, on the chip the other states use: no outline round an empty place.
         let place = Rect::from_center_size(at.screen(centre), egui::Vec2::ZERO);
-        say(painter, place, tr!("ui.sheet_page.projecting").to_owned(), t.text_dim, *id);
+        say(painter, place, text.clone(), colour, *id);
     }
-    waiting
 }
 
 /// What is said beside a view: why it draws nothing, and whether it needs an update (D26's
