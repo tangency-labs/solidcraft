@@ -6714,6 +6714,8 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
         kind,
         group: Some(Group { object, kind, items: vec![stroke.clone(); count] }),
         why: None,
+        fonts: Vec::new(),
+        pending: false,
         rim: None,
     };
     assembly.add_centre_annotations([mark(1, ObjectKind::CentreMark, 2), mark(2, ObjectKind::CentreLine, 1)]);
@@ -7306,7 +7308,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let frame = s.drawing_scenes.views.get(&front).unwrap().drawn.frame.unwrap();
     let d = s.drawing("test").unwrap().clone();
     let frames = BTreeMap::from([(front, (frame, Vec2::ZERO))]);
-    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default());
+    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default(), true);
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble_for_test(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     assembly.add_centre_annotations(marks);
@@ -9566,7 +9568,16 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
                 let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group, is_iso_a_sheet(sheet)).unwrap();
-                annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None, rim: None });
+                annotations.push(Mark {
+                    object: view,
+                    view,
+                    kind: ObjectKind::CentreMark,
+                    group: Some(group),
+                    why: None,
+                    fonts: Vec::new(),
+                    pending: false,
+                    rim: None,
+                });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
                 let text = centre + Vec2::new(3.0, 3.0);

@@ -130,6 +130,32 @@ pub(crate) fn extend_sheet_measured(
     how: Continuation,
     measure: Measure,
 ) -> Result<(Body, Option<ExtendNote>)> {
+    extend_sheet_inner(sheet, point, tol, distance, how, measure, false)
+}
+
+/// [`extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
+/// whole-box face ([`solidcore_ops::extend::extend_sheet_keeping_splits`]), for a face taken from
+/// a multi-face sheet.
+pub(crate) fn extend_sheet_keeping_splits(
+    sheet: &Body,
+    point: [f64; 3],
+    tol: f64,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+) -> Result<(Body, Option<ExtendNote>)> {
+    extend_sheet_inner(sheet, point, tol, distance, how, measure, true)
+}
+
+fn extend_sheet_inner(
+    sheet: &Body,
+    point: [f64; 3],
+    tol: f64,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+    keep_side_splits: bool,
+) -> Result<(Body, Option<ExtendNote>)> {
     const CALL: &str = "smlib_extend_sheet";
     if !point.iter().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
         return Err(Error::Argument);
@@ -155,7 +181,13 @@ pub(crate) fn extend_sheet_measured(
         Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
         Continuation::Ruled => solidcore_ops::extend::Continuation::Ruled,
     };
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet_measured(sheet, &order, edge, distance, how, measure))
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || {
+        if keep_side_splits {
+            solidcore_ops::extend::extend_sheet_keeping_splits(sheet, &order, edge, distance, how, measure)
+        } else {
+            solidcore_ops::extend::extend_sheet_measured(sheet, &order, edge, distance, how, measure)
+        }
+    })
 }
 
 /// How far each edge of `sheet` nearest one of `points` (within `tol`, each the nearest by the

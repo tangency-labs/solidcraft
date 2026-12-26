@@ -423,7 +423,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -2327,6 +2327,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             part: None,
             numbers: Vec::new(),
             section,
+            active_switch: None,
             evaluated: None,
         });
         s.trim_undo_history();
@@ -3104,8 +3105,28 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
     draw_reply(out, info)
 }
 
+/// Whether a radius and a diameter given for one circle name the same size, to 1e-4 of it (the
+/// sketch's own point tolerance scaled by the size), so a diameter rounded to four or five
+/// figures still agrees.
+fn radius_and_diameter_agree(radius: f64, diameter: f64) -> bool {
+    (2.0 * radius - diameter).abs() <= 1e-4 * diameter.abs().max((2.0 * radius).abs()).max(1e-9)
+}
+
+fn radius_and_diameter_differ(cmd: &str, radius: f64, diameter: f64) -> crate::EngineError {
+    bad(
+        cmd,
+        format!(
+            "`radius` {radius} is a diameter of {}, not the `diameter` {diameter}: give `radius` or `diameter`, not two sizes that differ",
+            2.0 * radius
+        ),
+    )
+}
+
 pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
     let r = match (num(p, "radius"), num(p, "diameter")) {
+        // Both numbers: the radius is used, so a diameter that is not twice it would be dropped
+        // without a word. Refused when they differ.
+        (Some(r), Some(d)) if !radius_and_diameter_agree(r, d) => return Err(radius_and_diameter_differ(cmd, r, d)),
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
         (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, format!("`radius` {}", number_problem(p.get("radius"))))),
@@ -3135,6 +3156,15 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
+    // A `diameter` typed as an expression beside a `radius` typed as one is dropped: both read in
+    // the design's unit, so they must say the same size. (A number beside an expression has no
+    // common unit to compare in here.)
+    if radius_given && p.get("diameter").is_some_and(Value::is_string) {
+        let d = length_expr(s, p, "diameter", cmd)?.0;
+        if !radius_and_diameter_agree(r, d) {
+            return Err(radius_and_diameter_differ(cmd, r, d));
+        }
+    }
     if r >= 1e8 {
         return Err(bad(cmd, "radius must be less than 1e8"));
     }
@@ -7009,7 +7039,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         && ids.iter().all(|wire| sk.wire_index(wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.ink_diameter.is_some()))
     {
         super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
-        return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), released_patterns: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     // The last piece cut from a projected edge takes the edge's hidden source with it (#8979),
     // and the link stays for its other edges, as when Trim takes a whole projected edge.
@@ -7045,7 +7078,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let mut patterns = Vec::new();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let mut curves = Vec::new();
         let mut points = Vec::new();
         let mut cons = Vec::new();
@@ -7187,7 +7222,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, param_warnings: Vec::new() })
+    let released_patterns =
+        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 
 fn reflect_across_line(p: Vec2, a: Vec2, b: Vec2) -> Option<Vec2> {

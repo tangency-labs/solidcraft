@@ -608,6 +608,9 @@ inspect.section .at LengthExpr
 inspect.section .offset LengthExpr
 inspect.section .plane<Plane>.origin Point3
 inspect.section .slice LengthExpr
+inspect.section.measure .at LengthExpr
+inspect.section.measure .offset LengthExpr
+inspect.section.measure .plane<Plane>.origin Point3
 inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
