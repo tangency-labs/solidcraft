@@ -498,8 +498,16 @@ fn matched_open<C: OpenSection>(
     max_segments: usize,
     by_rounding: bool,
 ) -> Result<OpenMatch<C::Seg>> {
-    let matched =
-        |loop_ends: bool| matched_with(sections, joins, connectors, max_segments, loop_ends);
+    let matched = |loop_ends: bool| {
+        matched_with(
+            sections,
+            joins,
+            connectors,
+            max_segments,
+            by_rounding,
+            loop_ends,
+        )
+    };
     let named = matched(true);
     let at_a_loop_end = |points: &Vec<SectionPoint>| {
         sections.iter().zip(points).any(|(s, p)| {
@@ -519,6 +527,7 @@ fn matched_with<C: OpenSection>(
     joins: &[Vec<bool>],
     connectors: &[Vec<SectionPoint>],
     max_segments: usize,
+    by_rounding: bool,
     loop_ends: bool,
 ) -> Result<OpenMatch<C::Seg>> {
     let invalid = |reason: &'static str| SolidError::InvalidInput {
