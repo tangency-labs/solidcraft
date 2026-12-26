@@ -1412,26 +1412,35 @@ impl SurfaceSheet {
         }
         let slit_at: Vec<(usize, Vec2)> = slits.iter().map(|(panel, at, _)| (*panel, *at)).collect();
         for (panel, _, corners) in slits {
-            let slit = Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() };
-            let Some(region) = self.sheet.panels.get(panel).map(|p| p.region.clone()) else { continue };
-            let origins = self.panel_origins(panel);
-            let cut = crate::sheet_surface::planar_boolean(
-                &[region],
-                std::slice::from_ref(&slit),
-                BoolOp::Cut,
-                &[origins],
-                &[RegionOrigins::unknown(&slit)],
-                &mut crate::sheet::FlatWork::new(),
-            )?;
-            match (cut.geometry.as_slice(), cut.origins.as_slice()) {
-                ([one], [kept]) => self.set_panel_region(panel, one.clone(), kept.clone())?,
-                _ => {
-                    return err(
-                        "the slit that parts two flanges at an inside corner would cut the panel apart: the corner lies too near another edge of the panel",
-                    );
-                }
-            }
+            self.cut_slit(panel, &corners)?;
         }
+        self.edges_between_slits(edges, &slit_at)
+    }
+
+    /// Cuts the slit `corners` from panel `panel`, which it may not cut apart.
+    fn cut_slit(&mut self, panel: usize, corners: &[Vec2; 4]) -> Result<()> {
+        let slit = Region2 { outer: Loop2::polygon(corners).ccw(), holes: Vec::new() };
+        let Some(region) = self.sheet.panels.get(panel).map(|p| p.region.clone()) else { return Ok(()) };
+        let origins = self.panel_origins(panel);
+        let cut = crate::sheet_surface::planar_boolean(
+            &[region],
+            std::slice::from_ref(&slit),
+            BoolOp::Cut,
+            &[origins],
+            &[RegionOrigins::unknown(&slit)],
+            &mut crate::sheet::FlatWork::new(),
+        )?;
+        match (cut.geometry.as_slice(), cut.origins.as_slice()) {
+            ([one], [kept]) => self.set_panel_region(panel, one.clone(), kept.clone()),
+            _ => err(
+                "the slit that parts two flanges at an inside corner would cut the panel apart: the corner lies too near another edge of the panel",
+            ),
+        }
+    }
+
+    /// `edges` as slits at the corners `slit_at` (each with its panel) leave them: an end at one
+    /// moves to where the slit cuts the edge's line, and every other end stays.
+    fn edges_between_slits(&self, edges: &[FreeEdge], slit_at: &[(usize, Vec2)]) -> Result<Vec<FreeEdge>> {
         edges
             .iter()
             .map(|e| {
@@ -1444,6 +1453,124 @@ impl SurfaceSheet {
                 Ok(FreeEdge { a: if at_a { s.a } else { e.a }, b: if at_b { s.b } else { e.b }, ..*e })
             })
             .collect()
+    }
+
+    /// Slits the inside corners where one of `edges`, straight free edges about to be flanged, ends
+    /// beside a flange already there, as [`SurfaceSheet::slit_inside_corners`] slits those where two
+    /// of them meet, and ends that flange on its side of the slit: made one after the other, the two
+    /// are the part one feature makes of both edges. `out` says, for each edge's ends `a` and `b`,
+    /// how far out past the edge its new bend's sharp is to lie there, and whether it turns toward
+    /// the material; `None` for an end the new flange stops short of or runs on past, where nothing
+    /// is slit.
+    ///
+    /// Nor is it beside a flange set back from the corner, or one that carries bends of its own,
+    /// which would have to end on the slit with it. The edges as the slits leave them.
+    pub(crate) fn slit_beside_flanges(
+        &mut self,
+        edges: &[FreeEdge],
+        out: &[[Option<(f64, bool)>; 2]],
+        depth: f64,
+        spread: f64,
+    ) -> Result<Vec<FreeEdge>> {
+        let mut slit_at = Vec::new();
+        for (e, out) in edges.iter().zip(out) {
+            for ((corner, far), out) in [(e.a, e.b), (e.b, e.a)].into_iter().zip(out) {
+                if let Some(out) = *out
+                    && self.slit_beside_flange(e, (corner, far), out, depth, spread)?
+                {
+                    slit_at.push((e.panel, corner));
+                }
+            }
+        }
+        self.edges_between_slits(edges, &slit_at)
+    }
+
+    /// The slit of [`SurfaceSheet::slit_beside_flanges`] at the end `v` of edge `e`, its other end
+    /// `far`: whether a flange stands beside it there.
+    fn slit_beside_flange(&mut self, e: &FreeEdge, (v, far): (Vec2, Vec2), (out, toward): (f64, bool), depth: f64, spread: f64) -> Result<bool> {
+        /// How far (mm) the flange's bend may end off the edge's line and still end on it.
+        const ON_LINE: f64 = 1e-6;
+        use solidcraft_feature_sheet_metal::flat::{inside_corner_depth, inside_corner_slit, slit_side_across};
+        let (t, k, gap) = (self.sheet.thickness, self.sheet.k_factor, self.reliefs.gap);
+        let Ok((_, _, run)) = straight(e) else { return Ok(false) };
+        let (d, away) = (if v == e.a { run } else { -run }, Vec2::new(run.y, -run.x));
+        for j in 0..self.sheet.joints.len() {
+            let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = self.sheet.joints.get(j).cloned() else { continue };
+            // The bend's anchor on this panel, the side its material lies on (1 on the left), and the
+            // anchor on its flange.
+            let (on, side, wall) = if a.panel == e.panel {
+                (a, 1.0, b)
+            } else if b.panel == e.panel {
+                (b, -1.0, a)
+            } else {
+                continue;
+            };
+            let alone = !self
+                .sheet
+                .joints
+                .iter()
+                .enumerate()
+                .any(|(i, x)| i != j && !matches!(x.kind, JointKind::Rip(_)) && (x.a.panel == wall.panel || x.b.panel == wall.panel));
+            let Some(flange) = self.sheet.panels.get(wall.panel).filter(|p| p.surface == Surface::Plane && alone && bend.datum == Datum::Sharp)
+            else {
+                continue;
+            };
+            // A flange that runs to the corner has its bend end on this edge's line, at most the
+            // bend's own reach from the corner.
+            let deep = inside_corner_depth(bend.radius, t, bend.angle, 0.0);
+            let Some(at) = cross_lines((v, d), (on.origin, on.dir)).filter(|at| at.dist(v) <= deep) else { continue };
+            let ends = [(on.origin, on.dir, false), (on.origin + on.dir * bend.length, -on.dir, true)];
+            let Some((_, into, at_end)) = ends.into_iter().find(|(end, ..)| end.dist(at) <= ON_LINE) else { continue };
+            if self.kept_ends.contains(&(j, at_end)) {
+                continue;
+            }
+            let Some(region) = self.sheet.panels.get(e.panel).map(|p| &p.region) else { continue };
+            let spread = spread.max(bend.allowance(t, k) - 2.0 * bend.setback(t));
+            let slit = inside_corner_slit(&region.outer, &region.holes, v, far, v + into * bend.length, gap, spread, depth.max(deep));
+            let Some([p0, p1, p2, p3]) = slit else { continue };
+            // Where the flange moved its edge to its sharp, the outline's corner went with it along
+            // this edge's line, and what it moved belongs on both sides of the slit. The corner goes
+            // back to where the edges met: across from there, on the corner's bisector, lies the
+            // point where the two bends' sharps cross, and the outline runs through it. A flange
+            // whose sharp lies no more than the thickness inside its edge leaves the edge where it is
+            // (see `flanges_on`), as does one on its edge; one further in is taken to stand as the new
+            // one will if it turns the same way.
+            let moved = at.dist(v) <= ON_LINE && (out > ON_LINE || (out < -t - ON_LINE && bend.toward_material == toward));
+            let (corner, on_out, outline) = if moved {
+                let line = (on.origin, on.dir);
+                let Some(sharps) = cross_lines((v + away * out, d), line) else { continue };
+                let Some(corner) = cross_lines((v, d), (sharps, d + into)) else { continue };
+                let Some(outline) = foot_moved(region, self.panel_origins(e.panel), v, &[sharps, corner], line, ON_LINE) else { continue };
+                (corner, if out > 0.0 { sharps - corner } else { Vec2::ZERO }, Some(outline))
+            } else {
+                (v, Vec2::ZERO, None)
+            };
+            let step = corner - v;
+            let slit = [p0 + step + on_out, p1 + step, p2 + step, p3 + step + on_out];
+            // The flange's side goes onto the slit's, carried on across its bend, as the new
+            // flange's will.
+            let Some((along, slant)) = slit_side_across(&slit, on.origin, on.dir, side, at_end) else { continue };
+            let end = if at_end { bend.length } else { 0.0 };
+            let up = wall.dir * slant - wall.dir.perp() * side;
+            let Some(MovedSide { region, origins, .. }) = to_line(&flange.region, self.panel_origins(wall.panel), &wall, -side, end, along, up, 0.0)?
+            else {
+                continue;
+            };
+            let left = if at_end { along } else { bend.length - along };
+            if !(left > ON_LINE) {
+                return err("the flange beside this edge is too short for the slit that parts the two at their inside corner");
+            }
+            if let Some((region, origins)) = outline {
+                self.set_panel_region(e.panel, region, origins)?;
+            }
+            self.cut_slit(e.panel, &slit)?;
+            self.set_panel_region(wall.panel, region, origins)?;
+            if let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = self.sheet.joints.get_mut(j) {
+                to_corner(a, b, bend, along, end);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The straight stretch of free edge `e`'s panel's outline or holes that `e` lies on once
@@ -1623,21 +1750,10 @@ impl SurfaceSheet {
                 return err("a segment of the edge has no length");
             }
             let half = (angle / 2.0).det_tan();
-            // How far inside the edge the bend starts, as a flange-built sheet has it.
-            let start = match position {
-                "inside" | "" => (radius + t) * half,
-                "outside" => 0.0,
-                "middle" | "mid" => (radius + t) * half / 2.0,
-                "material_outside" => radius * half,
-                "tangent" if angle < std::f64::consts::FRAC_PI_2 => (radius + t) * angle.det_sin(),
-                "tangent" => radius + t,
-                other => return err(format!("unknown bend position `{other}` (inside, outside, middle, material_outside or tangent)")),
-            } - offset;
             // On the side of the face picked: toward the material from the face a thickness in.
             let toward = edge.far_face != flip;
-            // The panels' surface is the bend's outside where it turns toward the material: the
-            // anchors mark that surface's virtual sharp, this far past the bend's start.
-            let sharp = if toward { (radius + t) * half } else { radius * half };
+            let (start, sharp) = bend_start_and_sharp(position, angle, radius, t, toward)?;
+            let start = start - offset;
             let leg = height - from.before_leg(angle, radius, t);
             if !(leg >= -1e-9) {
                 let datum = match from {
@@ -4919,6 +5035,24 @@ struct FlangeRun {
     junction: (bool, bool),
     anchor: (Vec2, Vec2),
     strip: (Vec2, Vec2),
+}
+
+/// How far inside its edge an edge flange's bend starts, as a flange-built sheet has it (`position`:
+/// inside, outside, middle, material_outside or tangent), and how far past that start the bend's
+/// virtual sharp lies on the panels' surface, which the anchors mark: that surface is the bend's
+/// outside where it turns `toward` the material.
+pub(crate) fn bend_start_and_sharp(position: &str, angle: f64, radius: f64, t: f64, toward: bool) -> Result<(f64, f64)> {
+    let half = (angle / 2.0).det_tan();
+    let start = match position {
+        "inside" | "" => (radius + t) * half,
+        "outside" => 0.0,
+        "middle" | "mid" => (radius + t) * half / 2.0,
+        "material_outside" => radius * half,
+        "tangent" if angle < std::f64::consts::FRAC_PI_2 => (radius + t) * angle.det_sin(),
+        "tangent" => radius + t,
+        other => return err(format!("unknown bend position `{other}` (inside, outside, middle, material_outside or tangent)")),
+    };
+    Ok((start, if toward { (radius + t) * half } else { radius * half }))
 }
 
 /// How an edge flange's ends stand against its edge's ends: at the edge's start (met first walking

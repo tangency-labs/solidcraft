@@ -4338,6 +4338,85 @@ fn flanges_on_both_edges_at_an_outlines_inside_corner_end_on_its_diagonal() {
     assert!(rel(volume(&mut s), folded) < 1e-9, "unfolded {} vs {folded}", volume(&mut s));
 }
 
+/// An L of 1.5 mm sheet (R 1.5, K 0.5, a gap of 1), its inside corner at (50, 50) `corner` degrees
+/// open, picked from its top face or its `bottom`, with a flange 20 high on each of the two edges
+/// there: the first of `features` on its edges, then the next. An edge is `'a'`, the one that leaves
+/// the corner at that angle, or `'b'`, the one along x.
+fn flanges_at_an_ls_inside_corner(corner: f64, bottom: bool, features: &[&str], extra: &Value) -> Session {
+    let (x, y) = (corner.to_radians().det_cos(), corner.to_radians().det_sin());
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "G", "thickness": "1.5 mm", "k_factor": 0.5, "bend_radius": "1.5 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    let (far, up) = (50.0 + 60.0 * x, 50.0 + 60.0 * y);
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [120, 0], [120, 50], [50, 50], [far, up], [0, up]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Tray"}));
+    let z = if bottom { 0.0 } else { 1.5 };
+    for edges in features {
+        let picks: Vec<Value> =
+            edges.chars().map(|e| if e == 'a' { json!([50.0 + 30.0 * x, 50.0 + 30.0 * y, z]) } else { json!([85, 50, z]) }).collect();
+        let mut p = json!({"body": "Tray", "edges": picks, "height": 20});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        run(&mut s, "sheet.flange", p);
+    }
+    assert!(ends_well(&s) && one_valid_shell(&s), "{corner} deg, bottom {bottom}, {features:?}, {extra}: {:?}", s.model.results);
+    s
+}
+
+/// Whether every feature builds and the last has nothing to say. A flange alone at such a corner
+/// may have, of what the next one puts right.
+fn ends_well(s: &Session) -> bool {
+    s.model.results.iter().all(|r| r.error.is_none()) && s.model.results.last().is_some_and(|r| r.warning.is_none())
+}
+
+/// Two flanges at an inside corner are one part, whether one feature makes both or one follows the
+/// other, in either order: the corner is slit along its bisector, both end on it, and what is laid
+/// flat is what is folded (K 0.5: the flat's area times T is the solid's volume). Made one after the
+/// other they each ran to the corner: at 90 degrees 16905.687 mm³ of sheet from a flat of 16444.51,
+/// and at 60 degrees, or standing outside their edges, no solid at all. At 60 degrees one of the
+/// two edges, a from the top and b from below, takes no flange alone: that order isn't tried.
+#[test]
+fn flanges_at_an_inside_corner_are_one_part_made_together_or_one_after_the_other() {
+    for corner in [90.0, 120.0, 60.0] {
+        for (position, angle) in [("inside", 90), ("inside", 120), ("inside", 45), ("outside", 90), ("material_outside", 120), ("middle", 45)] {
+            for bottom in [false, true] {
+                let extra = json!({"position": position, "angle": angle});
+                let case = format!("{corner} deg, {extra}, bottom {bottom}");
+                let mut together = flanges_at_an_ls_inside_corner(corner, bottom, &["ab"], &extra);
+                let (want, blank) = (exact_volume(&together), flat_area(&flat(&mut together)) * 1.5);
+                assert!(rel(blank, want) < 1e-6, "{case}: together, {want} from a flat of {blank}");
+                let alone = if bottom { "a" } else { "b" };
+                for order in [["a", "b"], ["b", "a"]].into_iter().filter(|o| corner > 60.0 || o[0] == alone) {
+                    let mut s = flanges_at_an_ls_inside_corner(corner, bottom, &order, &extra);
+                    let (got, blank) = (exact_volume(&s), flat_area(&flat(&mut s)) * 1.5);
+                    assert!(rel(got, want) < 1e-9, "{case}: {order:?}, {got}, not {want}");
+                    assert!(rel(blank, want) < 1e-6, "{case}: {order:?}, {got} from a flat of {blank}");
+                    run(&mut s, "sheet.unfold", json!({"body": "Tray"}));
+                    assert!(ends_well(&s) && one_valid_shell(&s), "{case}: {order:?}, unfolded {:?}", s.model.results);
+                }
+            }
+        }
+    }
+}
+
+/// A tray 0.69.1 saved with two flanges that ran into each other at such a corner says it came out
+/// differently when it opens.
+#[test]
+fn a_tray_saved_with_flanges_over_each_other_at_an_inside_corner_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inside-corner.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-inside-corner-one-by-one-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+}
+
 /// A hole's edge split into stretches bends each to its own side, height and angle, all laid out
 /// in the hole side by side (their bends butting at the junctions): one valid shell, the solid
 /// the flat, 2 thick (K 0.5).

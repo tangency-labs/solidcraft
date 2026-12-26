@@ -334,6 +334,13 @@ flange already there in the same way: the earlier flange runs on to meet it. To 
 off a corner instead, give it a `start_setback` or `end_setback` (see above) at that end: it
 stops that far short of the corner, and the flange already there keeps its end as it was.
 
+At a corner the base turns in at, the inside of an L, two flanges that both ran to the corner
+would lie over each other in the flat. The corner is slit along its bisector instead, as deep as
+the bends reach, and each flange ends on its side of the slit. Made by one feature or one after
+the other, the two are the same part: the flange already there is cut back to the slit. The corner
+and the flange already there stay as they were where the new flange has a set-back or an extension
+at that end, and where the flange already there has bends of its own (a return, a hem).
+
 The flanges of one edge flange feature can each have an angle and a height of their own. An
 entry of `edges` is a point `[x, y, z]`, which takes the feature's `height` and `angle`, or an
 object `{"point": [x, y, z], "angle": "105 deg", "height": "30 mm"}` whose `angle` and `height`

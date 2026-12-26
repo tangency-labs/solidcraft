@@ -2966,6 +2966,22 @@ pub(super) fn sheet_eval(
                 .fold(0.0, f64::max);
             let picked: Vec<crate::sheet_surface_features::FreeEdge> = picks.iter().map(|(edge, _)| *edge).collect();
             let slit = sk.slit_inside_corners(&picked, depth, spread)?;
+            // And where one of them ends at an inside corner beside a flange already there, the
+            // same slit parts the two (see `SurfaceSheet::slit_beside_flanges`). An edge starts at
+            // its `b`, with its first run.
+            let mut out = Vec::with_capacity(picks.len());
+            for (k, (edge, runs)) in picks.iter().enumerate() {
+                let own = own_ends.get(k).copied().unwrap_or(ends);
+                let end = |run: Option<&SegmentRun>, (setback, extension): (f64, f64)| {
+                    let (_, _, _, angle, flip) = run.filter(|_| setback == 0.0 && extension == 0.0 && outline.is_none())?.span;
+                    // A position that is none is refused below, where the flange is made.
+                    let toward = edge.far_face != flip;
+                    let bend = crate::sheet_surface_features::bend_start_and_sharp(position, angle, rr, t, toward);
+                    bend.ok().map(|(start, sharp)| (sharp - start + offset, toward))
+                };
+                out.push([end(runs.last(), (own.setback.1, own.extension.1)), end(runs.first(), (own.setback.0, own.extension.0))]);
+            }
+            let slit = sk.slit_beside_flanges(&slit, &out, depth, spread)?;
             // A profile's flange: its panel, and where its profile lies in the panel's chart.
             let mut profile_panel = None;
             // The relief each junction between a split edge's runs asks for: the pair of bends

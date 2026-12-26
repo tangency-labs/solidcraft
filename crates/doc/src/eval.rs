@@ -5470,6 +5470,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuilt; a pattern or mirror of one follows it in the chain.
         "hole-run-on-cut-31891".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
+        // Saved flanges made one after the other at an inside corner ran into each other laid flat:
+        // they rebuild once, so a design that comes out differently says so.
+        "sheet-inside-corner-one-by-one".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Scale { .. }) && doc.features.iter().any(|x| matches!(x.kind, FeatureKind::SheetPerforate { .. })) {
         // Saved scales predating a perforated sheet keeping the scale for its holes rebuild once:
         // the cached sheet lacks it, and its holes would be measured unscaled.
