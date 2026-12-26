@@ -595,3 +595,129 @@ fn a_line_on_a_control_point_the_spline_happens_to_pass_through_is_joined_to_it(
         }
     }
 }
+
+/// A rectangle on XY, a block, and on XZ the sketch `Side`: a spline through 31 points about 20 mm
+/// up and a point beside it. With the sketch closed: its id, the spline's, and the spline's points.
+fn side_spline() -> (Session, u64, String, Vec<String>) {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 80, "width": 10, "height": 40, "name": "Block", "body_name": "Block"}));
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.point", json!({"point": [110, -5], "id": "mark"}));
+    let top: Vec<[f64; 2]> = (0..=30).map(|i| [40.0 + 2.0 * i as f64, -20.0 - 3.0 * (std::f64::consts::PI * i as f64 / 15.0).det_sin()]).collect();
+    let id = run(&mut s, "sketch.spline.fit_point", json!({"points": top}))["curves"][0].as_str().unwrap().to_string();
+    let sk = sketch(&s);
+    let points = spline(&sk, &id).0.iter().map(|&p| sk.points[p].id.clone()).collect();
+    run(&mut s, "sketch.finish", json!({}));
+    (s, side, id, points)
+}
+
+/// What holds one of the spline's points by its id from outside the sketch stops a rebuild that
+/// takes the point away, and is named: a To Object, a hole, a construction point, a projection
+/// into another sketch, a joint origin, an Align and an image that follows the sketch. The design
+/// stays as it was. Held at the spline's end, which the rebuild keeps, they do not stop it, and
+/// nothing fails after it.
+#[test]
+fn a_spline_point_used_outside_the_sketch_stops_the_rebuild_unless_it_stays() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(40u32.to_be_bytes());
+    png.extend(20u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let image = crate::tests::image_file(&png);
+    let hold = |s: &mut Session, user: &str, side: u64, point: &str| {
+        let at = json!({"sketch": side, "point": point});
+        match user {
+            "Post" => {
+                let f = run(s, "solid.extrude", json!({"sketch": "Base", "to": at, "body_name": "Post"}))["feature"].as_u64().unwrap();
+                return s.doc.feature(f).unwrap().name.clone();
+            }
+            "Hole" => run(s, "solid.hole", json!({"sketch": side, "points": [point], "diameter": 3, "depth": 4, "name": user})),
+            "Pin" => run(s, "construct.point.vertex", json!({"point": at, "name": user})),
+            "Copy" => {
+                run(s, "sketch.create", json!({"plane": "XZ", "name": user}));
+                run(s, "sketch.project", json!({"refs": [at]}));
+                run(s, "sketch.finish", json!({}))
+            }
+            "On" => run(s, "joint.origin", json!({"name": user, "sketch": side, "point": point})),
+            "Put" => run(s, "solid.align", json!({"bodies": ["Block"], "from_frame": {"face": [70, 5, 40]}, "to_frame": at, "name": user})),
+            _ => {
+                let id = run(s, "canvas.insert", json!({"path": image, "plane": "XZ", "width": 10, "name": user}))["canvas"].clone();
+                run(s, "canvas.edit", json!({"canvas": id, "anchor": {"sketch": side, "bottom_left": point, "bottom_right": "mark"}}))
+            }
+        };
+        user.to_string()
+    };
+    for user in ["Post", "Hole", "Pin", "Copy", "On", "Put", "Picture"] {
+        let (mut s, side, id, points) = side_spline();
+        let name = hold(&mut s, user, side, &points[20]);
+        run(&mut s, "sketch.edit", json!({"sketch": side}));
+        let before = s.doc.to_json();
+        let why = refusal(&mut s, json!({"curve": id, "tolerance": 0.05}));
+        assert!(why.contains(&format!("used by `{name}`")), "{user}: {why}");
+        assert_eq!(s.doc.to_json(), before, "{user}: a refusal leaves the design");
+
+        let (mut s, side, id, points) = side_spline();
+        hold(&mut s, user, side, points.last().unwrap());
+        run(&mut s, "sketch.edit", json!({"sketch": side}));
+        let r = run(&mut s, CMD, json!({"curve": id, "tolerance": 0.05}));
+        assert!(r["removed_points"].as_array().unwrap().contains(&json!(points[20])), "{user}: {r}");
+        run(&mut s, "sketch.finish", json!({}));
+        for r in &s.model.results {
+            assert!(r.error.is_none() && r.warning.is_none(), "{user}: {}: {:?} {:?}", r.name, r.error, r.warning);
+        }
+    }
+}
+
+/// A named measurement of a point the rebuild takes away goes with it, so an expression that uses
+/// it stops the rebuild and is named: a box's length, or a dimension of the same sketch. One that
+/// nothing uses does not stop it, nor one of the spline's end, which stays; nor does a dimension
+/// that uses it and goes too.
+#[test]
+fn a_measurement_the_rebuild_takes_away_stops_it_while_it_is_used() {
+    for (at, user, stops) in [(20, "", false), (20, "Bar", true), (20, "mark", true), (20, "inner", false), (30, "Bar", false)] {
+        let (mut s, side, id, points) = side_spline();
+        run(&mut s, "sketch.edit", json!({"sketch": side}));
+        run(&mut s, "sketch.dimension", json!({"entities": [points[at], "origin"], "driven": true, "name": "reach"}));
+        match user {
+            "mark" => drop(run(&mut s, "sketch.dimension", json!({"entities": ["mark", "origin"], "value": "reach * 2"}))),
+            "inner" => drop(run(&mut s, "sketch.dimension", json!({"entities": [points[10], "mark"], "value": "reach"}))),
+            _ => {}
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        if user == "Bar" {
+            run(&mut s, "solid.box", json!({"corner": [0, -50, 0], "length": "reach", "width": 5, "height": 5, "name": "Bar"}));
+        }
+        run(&mut s, "sketch.edit", json!({"sketch": side}));
+        let ask = json!({"curve": id, "points": 12});
+        if stops {
+            let before = s.doc.to_json();
+            let why = refusal(&mut s, ask);
+            assert!(why.contains("takes away the measurement `reach`, used by "), "{user}: {why}");
+            assert!(why.contains(if user == "Bar" { "Bar" } else { "Side" }), "{user}: {why}");
+            assert_eq!(s.doc.to_json(), before, "{user}: a refusal leaves the design");
+        } else {
+            let r = run(&mut s, CMD, ask);
+            assert_eq!(r["removed_constraints"].as_array().unwrap().is_empty(), at == 30, "{at} {user}: {r}");
+        }
+    }
+}
+
+/// One Undo after a rebuild gives the sketch back as it was: the spline on its own points, and the
+/// inner point's fix and dimension that went with it.
+#[test]
+fn undo_after_a_rebuild_restores_the_points_and_what_was_tied_to_them() {
+    let (mut s, side, id, points) = side_spline();
+    run(&mut s, "sketch.edit", json!({"sketch": side}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": points[10], "fixed": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": [points[20], "origin"], "driven": true, "name": "reach"}));
+    let (stored, shown) = (s.doc.sketch(side).unwrap().clone(), sketch(&s));
+    let r = run(&mut s, CMD, json!({"curve": id, "tolerance": 0.05}));
+    assert!(!r["removed_constraints"].as_array().unwrap().is_empty(), "{r}");
+    assert_ne!(s.doc.sketch(side).unwrap().curves, stored.curves);
+    run(&mut s, "edit.undo", json!({}));
+    let (back, live) = (s.doc.sketch(side).unwrap(), sketch(&s));
+    assert_eq!((&back.curves, &back.points, &back.constraints), (&stored.curves, &stored.points, &stored.constraints));
+    assert_eq!((live.curves, live.points, live.constraints), (shown.curves, shown.points, shown.constraints));
+}

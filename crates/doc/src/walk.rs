@@ -727,22 +727,27 @@ impl GeoRef {
     }
 }
 
-/// Whether a pick stands on a point or curve of sketch `sketch`, which it holds by that point's or
-/// curve's id, or on a face, edge or vertex whose persistent name contains `face`. The feature's
-/// references ([`Ref`]) list neither. A pick nested too deep to read counts as one, so a caller
-/// that refuses on a pick refuses what it cannot check.
+/// What a pick stands on, as it holds it: a sketch's point or curve by its id, or a face, edge or
+/// vertex by its persistent name. The feature's references ([`Ref`]) list none of them.
+#[derive(Clone, Copy)]
+pub(crate) enum PickOn<'a> {
+    SketchPoint { sketch: u64, point: &'a str },
+    SketchCurve { sketch: u64 },
+    Named(&'a str),
+}
+
 impl PlaneRef {
-    pub(crate) fn picks_named(&self, sketch: u64, face: &str, depth: usize) -> bool {
+    /// Whether anything the plane is picked on is a `hit`. A pick nested too deep to read counts as
+    /// one, so a caller that refuses on a pick refuses what it cannot check.
+    pub(crate) fn stands_on(&self, hit: &dyn Fn(PickOn<'_>) -> bool, depth: usize) -> bool {
         if depth >= 64 {
             return true;
         }
-        let geo = |g: &GeoRef| g.picks_named(sketch, face, depth + 1);
+        let geo = |g: &GeoRef| g.stands_on(hit, depth + 1);
         match self {
-            Self::Offset { base, .. } | Self::Flipped { base, .. } => base.picks_named(sketch, face, depth + 1),
-            Self::ThroughPoint { base, point } => base.picks_named(sketch, face, depth + 1) || geo(point),
-            Self::AtAngle { base, line, pivot, .. } => {
-                base.picks_named(sketch, face, depth + 1) || line.as_deref().into_iter().chain(pivot.as_deref()).any(geo)
-            }
+            Self::Offset { base, .. } | Self::Flipped { base, .. } => base.stands_on(hit, depth + 1),
+            Self::ThroughPoint { base, point } => base.stands_on(hit, depth + 1) || geo(point),
+            Self::AtAngle { base, line, pivot, .. } => base.stands_on(hit, depth + 1) || line.as_deref().into_iter().chain(pivot.as_deref()).any(geo),
             Self::Midplane { a, b, .. }
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
@@ -751,7 +756,7 @@ impl PlaneRef {
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
             Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
             Self::AlongPath { path, .. } => geo(path),
-            Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
+            Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| hit(PickOn::Named(n))),
             Self::Origin { .. }
             | Self::Custom { .. }
             | Self::Datum { .. }
@@ -763,18 +768,19 @@ impl PlaneRef {
 }
 
 impl GeoRef {
-    /// See [`PlaneRef::picks_named`]. The plane a sketch lies on is no point or curve of it.
-    pub(crate) fn picks_named(&self, sketch: u64, face: &str, depth: usize) -> bool {
+    /// See [`PlaneRef::stands_on`]. The plane a sketch lies on is no point or curve of it.
+    pub(crate) fn stands_on(&self, hit: &dyn Fn(PickOn<'_>) -> bool, depth: usize) -> bool {
         if depth >= 64 {
             return true;
         }
         match self {
-            Self::SketchPoint { sketch: of, .. } | Self::SketchCurve { sketch: of, .. } => *of == sketch,
-            Self::Edge { name, .. } | Self::Face { name, .. } => name.as_deref().is_some_and(|n| n.contains(face)),
-            Self::PlacedEdge { name, .. } => name.contains(face),
-            Self::Vertex { edges, .. } => edges.iter().flatten().any(|n| n.contains(face)),
-            Self::Plane { plane } => plane.picks_named(sketch, face, depth + 1),
-            Self::Snap { of, .. } => of.picks_named(sketch, face, depth + 1),
+            Self::SketchPoint { sketch, point } => hit(PickOn::SketchPoint { sketch: *sketch, point }),
+            Self::SketchCurve { sketch, .. } => hit(PickOn::SketchCurve { sketch: *sketch }),
+            Self::Edge { name, .. } | Self::Face { name, .. } => name.as_deref().is_some_and(|n| hit(PickOn::Named(n))),
+            Self::PlacedEdge { name, .. } => hit(PickOn::Named(name)),
+            Self::Vertex { edges, .. } => edges.iter().flatten().any(|n| hit(PickOn::Named(n))),
+            Self::Plane { plane } => plane.stands_on(hit, depth + 1),
+            Self::Snap { of, .. } => of.stands_on(hit, depth + 1),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
