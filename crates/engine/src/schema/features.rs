@@ -68,6 +68,10 @@ pub struct BoxParams {
     /// `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -506,6 +510,10 @@ pub struct CylinderParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -548,6 +556,10 @@ pub struct SphereParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -606,6 +618,10 @@ pub struct WedgeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -646,6 +662,10 @@ pub struct TorusParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -716,6 +736,10 @@ pub struct ConeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

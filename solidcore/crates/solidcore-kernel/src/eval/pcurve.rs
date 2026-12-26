@@ -1648,6 +1648,22 @@ struct On {
     face: Option<[[f64; 2]; 2]>,
 }
 
+/// One way to place a loop's trims by whole periods ([`On::close`]): how badly it fits the face's
+/// box, whether it turns the right way, its moves beside the pole and at it, and the offsets.
+type Placed = (u64, bool, [usize; 2], Vec<f64>);
+
+/// Why the offset of a loop's junction is free ([`On::close`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Free {
+    /// The use after the junction starts at a pole.
+    AtPole,
+    /// Only the use before it ends at the pole; the next starts beside it.
+    Beside,
+    /// Neither end is at a pole, and they lie half a period apart, to rounding: either offset
+    /// is as near.
+    Halfway,
+}
+
 impl On {
     fn new(s: &Surface) -> Result<Self> {
         let flat = flat_patch(s);
@@ -2060,7 +2076,12 @@ impl On {
     /// Where uses meet at a pole (within `tol`) the periodic parameter is free: there the offsets
     /// that turn the loop counter-clockwise in (u, v) (a face boundary seen from the natural
     /// normal) by more than rounding are taken, else the nearest. A seam used twice from pole to
-    /// pole thus encloses its face, never nothing.
+    /// pole thus encloses its face, never nothing. Where only the use before a junction ends at
+    /// the pole and the next starts beside it, the parameter of the next is known, so a move
+    /// there is taken only where the loop turns clockwise without one, to turn it round. So it is
+    /// where the two ends lie half a period apart, just past `tol` from the pole: either offset is
+    /// as near. That one is moved only where the loop then spans the face's box, as the face's
+    /// outer loop does: a hole is to turn clockwise.
     fn close(&self, uses: &mut [(Curve2, bool)], tol: f64) -> Result<()> {
         let n = uses.len();
         let mut ends = Vec::new();
@@ -2084,29 +2105,57 @@ impl On {
             else {
                 continue;
             };
-            // Start after a pole junction if there is one: from there continuity fixes the
-            // offsets up to the next pole.
-            let at_pole: Vec<bool> = ends
-                .iter()
-                .map(|(s, _)| Ok(self.pole(*s, tol)?.get(d).copied().unwrap_or(false)))
-                .collect::<Result<_>>()?;
-            let first = at_pole.iter().position(|&p| p).unwrap_or(0);
+            // Start after a pole junction if there is one, a use that starts at the pole first:
+            // from there continuity fixes the offsets up to the next pole.
+            // A junction is at a pole where either of the two ends that meet there is: the
+            // parameter of that end is free, whatever the other's is (#29854: an edge ending on
+            // a sphere's pole, the next one starting 2e-5 beside it, half a turn round).
+            let pole = |uv: [f64; 2]| -> Result<bool> {
+                Ok(self.pole(uv, tol)?.get(d).copied().unwrap_or(false))
+            };
+            let starts: Vec<bool> = ends.iter().map(|&(s, _)| pole(s)).collect::<Result<_>>()?;
+            let stops: Vec<bool> = ends.iter().map(|&(_, e)| pole(e)).collect::<Result<_>>()?;
+            let at_pole: Vec<bool> = (stops.last().into_iter().chain(&stops))
+                .zip(&starts)
+                .map(|(&before, &start)| before || start)
+                .collect();
+            let first = (starts.iter().position(|&p| p))
+                .or_else(|| at_pole.iter().position(|&p| p))
+                .unwrap_or(0);
             let order: Vec<usize> = (first..n).chain(0..first).collect();
             let mut shift = vec![0.0; n];
-            let mut free: Vec<usize> = Vec::new();
+            // The junctions whose offset is free, each with why.
+            let mut free: Vec<(usize, Free)> = Vec::new();
             let mut prev: Option<f64> = None;
             for (k, &i) in order.iter().enumerate() {
                 let (Some(&(s, e)), Some(slot)) = (ends.get(i), shift.get_mut(i)) else {
                     continue;
                 };
-                if k > 0 && at_pole.get(i).copied().unwrap_or(false) {
-                    free.push(k);
+                let turns = prev.map_or(0.0, |p| (p - at(s, d)) / period);
+                // (to a millionth of a period, as the box's fit below)
+                let halfway = ((turns - turns.round()).abs() - 0.5).abs() < 1e-6;
+                let why = if starts.get(i).copied().unwrap_or(false) {
+                    Some(Free::AtPole)
+                } else if at_pole.get(i).copied().unwrap_or(false) {
+                    Some(Free::Beside)
+                } else {
+                    halfway.then_some(Free::Halfway)
+                };
+                if let Some(why) = why.filter(|_| k > 0) {
+                    free.push((k, why));
                 }
-                *slot = prev.map_or(0.0, |p| ((p - at(s, d)) / period).round() * period);
+                *slot = turns.round() * period;
                 prev = Some(at(e, d) + *slot);
             }
+            if free.len() > 6 {
+                free.retain(|&(_, why)| why == Free::AtPole);
+            }
             // After each later pole one period less, none or more: the right turn, then the
-            // fewest moves.
+            // fewest moves. A use that starts beside the pole has its own parameter: its offset
+            // stays where continuity puts it, unless the loop then has the wrong turn and a move
+            // there gives the right one with no worse fit. The fit alone doesn't decide it: it
+            // measures a trim by its control points, and a rational trim's can lie far outside
+            // the face's box though the trim is in it.
             if !free.is_empty() && free.len() <= 6 {
                 // Less than this is rounding: a loop that encloses nothing (a seam's two uses
                 // on one line) has no turn, whatever the sign of its area.
@@ -2144,15 +2193,20 @@ impl On {
                         ((b - a - width).abs() / period * 1e6).round() as u64
                     }
                 };
-                let mut best: Option<(u64, bool, usize, Vec<f64>)> = None;
+                // the best with no move beside the pole, and the best with one
+                let mut best: [Option<Placed>; 2] = [None, None];
                 for combo in 0..3usize.pow(free.len() as u32) {
-                    let (mut code, mut moved, mut add) = (combo, 0, 0.0);
+                    let (mut code, mut moved, mut add) = (combo, [0, 0], 0.0);
+                    let mut halfway = false;
                     let mut extra = shift.clone();
                     for (k, &i) in order.iter().enumerate() {
-                        if free.contains(&k) {
+                        if let Some(&(_, why)) = free.iter().find(|f| f.0 == k) {
                             let step = (code % 3) as f64 - 1.0;
                             code /= 3;
-                            moved += usize::from(step != 0.0);
+                            let [beside, at] = &mut moved;
+                            let count = if why == Free::AtPole { at } else { beside };
+                            *count += usize::from(step != 0.0);
+                            halfway |= why == Free::Halfway && step != 0.0;
                             add += step * period;
                         }
                         if let Some(slot) = extra.get_mut(i) {
@@ -2161,13 +2215,29 @@ impl On {
                     }
                     let right = area(uses, &extra, d) > flat;
                     let fit = misfit(&extra);
-                    if best.as_ref().is_none_or(|(f, r, m, _)| {
+                    if halfway && (width.is_none() || fit > 0) {
+                        continue;
+                    }
+                    let [kept, turned] = &mut best;
+                    let slot = if moved[0] == 0 {
+                        kept
+                    } else if right {
+                        turned
+                    } else {
+                        continue;
+                    };
+                    if slot.as_ref().is_none_or(|(f, r, m, _)| {
                         fit < *f || (fit == *f && ((right && !r) || (right == *r && moved < *m)))
                     }) {
-                        best = Some((fit, right, moved, extra));
+                        *slot = Some((fit, right, moved, extra));
                     }
                 }
-                if let Some((_, _, _, extra)) = best {
+                let [kept, turned] = best;
+                let turned = turned.filter(|(fit, ..)| {
+                    kept.as_ref()
+                        .is_none_or(|(kept_fit, right, ..)| !right && fit <= kept_fit)
+                });
+                if let Some((_, _, _, extra)) = turned.or(kept) {
                     shift = extra;
                 }
             }
