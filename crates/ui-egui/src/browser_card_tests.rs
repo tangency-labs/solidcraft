@@ -1830,6 +1830,31 @@ fn semantic_click(h: &mut Harness, owners: &[ContentOwner], at: Pos2, modifiers:
     semantic_frame(h, owners, vec![semantic_button(at, egui::PointerButton::Primary, false, modifiers)], modifiers);
 }
 
+/// The Bodies rows at the top of the History take the arrows as the Browser's do, so a click on one
+/// keeps them from the view too, plain and with Shift.
+#[test]
+fn arrows_in_the_historys_bodies_rows_leave_the_view_alone() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.ui.show_browser = false;
+    h.app.run("view.history_layout", json!({"dock":"left","width":260})).unwrap();
+    h.app.preferences.timeline_origin_bodies = true;
+    h.frames(4);
+    let body = semantic_at(ContentOwner::HISTORY, "One");
+    h.step(&json!({"click":[body.x, body.y]})).unwrap();
+    h.frames(2);
+    let before = h.app.cam;
+    h.step(&json!({"key": "ArrowDown"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [Sel::Body { name: "Two".into() }], "Down goes to the next body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+    h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection.len(), 2, "Shift+Down adds the third body");
+    assert_eq!(h.app.cam, before, "and does not turn the view");
+}
+
 #[test]
 fn history_bodies_and_origin_work_with_browser_hidden() {
     let mut h = Harness::new();

@@ -1124,6 +1124,34 @@ fn the_gestures_of_a_presentation_not_drawn_end_from_the_context() {
     assert!(end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), Source { scope: 7, presentation: 0 }).is_empty(), "once");
 }
 
+/// Enter is the panel's only on an item while it has the keyboard, and a press while the panel is
+/// hidden takes the keyboard away; a hidden frame without one leaves it.
+#[test]
+fn enter_is_the_panels_on_an_item_and_a_press_while_hidden_takes_the_keyboard() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.frame(Vec::new());
+    let source = Source { scope: 7, presentation: 0 };
+    assert!(!rig.state.borrow().enter_opens_row(), "no row was clicked yet");
+    rig.click(rig.at("row:A"));
+    assert!(rig.state.borrow().focused() && rig.state.borrow().enter_opens_row(), "on an item");
+    rig.click(rig.at("row:Bodies"));
+    assert!(rig.state.borrow().focused() && !rig.state.borrow().enter_opens_row(), "a folder is not opened by Enter");
+    rig.frame(Vec::new());
+    end_gestures(&rig.ctx, &mut rig.state.borrow_mut(), source);
+    assert!(rig.state.borrow().focused(), "hidden for a frame, with nothing pressed");
+    let _ = rig.ctx.run_ui(
+        egui::RawInput {
+            events: vec![Input::PointerButton { pos: pos2(900.0, 900.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            ..Default::default()
+        },
+        |ui| {
+            end_gestures(ui.ctx(), &mut rig.state.borrow_mut(), source);
+        },
+    );
+    assert!(!rig.state.borrow().focused(), "the press was somewhere else");
+}
+
 /// A trailing badge follows its row's name and stays clear of the count, also when the name is
 /// cut off to fit (#22361): the badge used to land on the count.
 #[test]

@@ -445,6 +445,19 @@ impl BrowserState {
     pub fn focused(&self) -> bool {
         self.focused
     }
+
+    /// Give the keyboard up, as a press outside the rows does: the host hides the panel.
+    pub fn release_keyboard(&mut self) {
+        self.focused = false;
+    }
+
+    /// Enter opens the row under the keyboard, with [`Browser::enter_opens`] on: the panel has the
+    /// keyboard, no name editor is open, and the row is an item. The host leaves that Enter to it.
+    pub fn enter_opens_row(&self) -> bool {
+        self.focused
+            && self.editor.is_none()
+            && self.cursor.is_some_and(|c| self.keys.iter().any(|r| r.id == c && matches!(r.select, Selectable::Yes(_))))
+    }
 }
 
 /// Open and closed rows kept by key, whichever way each starts: a row opened or closed by hand is
@@ -751,7 +764,8 @@ fn inactive(ui: &mut egui::Ui, state: &mut BrowserState, source: Source) -> Outp
 
 /// End what a presentation holds, for one that is hidden or not drawn at all this frame: an eye
 /// drag ends ([`Gesture::End`], the only event), a row drag it began is cancelled and its widget
-/// released, and a held slow click or rename request is dropped.
+/// released, and a held slow click or rename request is dropped. A press while it is hidden is
+/// somewhere else, so it takes the keyboard away, as a press outside the drawn rows does.
 pub fn end_gestures(ctx: &egui::Context, state: &mut BrowserState, source: Source) -> Vec<Event> {
     let mut events = Vec::new();
     if state.eye_gesture {
@@ -769,6 +783,9 @@ pub fn end_gestures(ctx: &egui::Context, state: &mut BrowserState, source: Sourc
     }
     state.pending = None;
     state.rename_request = None;
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        state.release_keyboard();
+    }
     events
 }
 
@@ -1265,13 +1282,23 @@ fn search_shown(rows: &[(NodeId, usize, bool)]) -> HashSet<NodeId> {
     shown
 }
 
+/// Whether something above the rows takes the keys though the last click was on a row: a modal card
+/// (a delete confirmation, a dialog: Enter is its default button, not Open on the row, #26051), an
+/// open window or menu, or a widget with the focus (command search opened by its key, a value box).
+/// The keys are the rows' again once it is gone.
+pub fn keyboard_elsewhere(ctx: &egui::Context) -> bool {
+    crate::Container::modal_input_blocked(ctx)
+        || crate::Window::holds_keyboard(ctx)
+        || egui::Popup::is_any_open(ctx)
+        || crate::Menu::any_open(ctx)
+        || ctx.memory(|m| m.focused().is_some())
+}
+
 /// The arrow keys, Enter (when `enter_opens`) and F2 while the panel has the keyboard, over the
 /// last frame's rows.
 fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<Event> {
     let mut out = Vec::new();
-    // A modal card (a delete confirmation, a dialog) answers its own keys: Enter is its default
-    // button, not Open on the row the panel last had (#26051).
-    if !state.focused || state.editor.is_some() || crate::Container::modal_input_blocked(ui.ctx()) {
+    if !state.focused || state.editor.is_some() || keyboard_elsewhere(ui.ctx()) {
         return out;
     }
     let mods = ui.input(|i| i.modifiers);

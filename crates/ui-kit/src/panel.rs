@@ -1765,11 +1765,12 @@ impl<'a> Window<'a> {
         shown.and_then(|r| r.inner).unwrap_or((false, super::Action::None))
     }
 
-    /// Whether a system window has the keyboard (#33290): one that just opened or was clicked
-    /// last, shown this frame or the one before (the view's keys may run before it draws).
+    /// Whether a system window has the keyboard of the OS window being drawn (#33290): one that just
+    /// opened or was clicked last, shown this frame or the one before (the view's keys may run
+    /// before it draws).
     pub fn holds_keyboard(ctx: &egui::Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
-        ctx.data(|d| d.get_temp::<KeyboardOwner>(keyboard_owner_key())).is_some_and(|owner| owner.frame + 1 >= frame)
+        ctx.data(|d| d.get_temp::<KeyboardOwner>(keyboard_owner_key(ctx.viewport_id()))).is_some_and(|owner| owner.frame + 1 >= frame)
     }
 
     /// A window takes the keyboard when it opens or is pressed; a press on a panel or the view
@@ -1787,7 +1788,7 @@ impl<'a> Window<'a> {
             })
         });
         let pressed_layer = pressed.and_then(|at| ctx.layer_id_at(at));
-        let key = keyboard_owner_key();
+        let key = keyboard_owner_key(ctx.viewport_id());
         ctx.data_mut(|d| {
             d.insert_temp(seen, frame);
             let mine = d.get_temp::<KeyboardOwner>(key).is_some_and(|owner| owner.id == self.id);
@@ -1809,8 +1810,10 @@ struct KeyboardOwner {
     frame: u64,
 }
 
-fn keyboard_owner_key() -> egui::Id {
-    egui::Id::unique("sc_window_keyboard_owner")
+/// Each OS window has its own keyboard owner: Preferences open in the main window leaves the keys
+/// of a panel or view in a window of its own alone.
+fn keyboard_owner_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("sc_window_keyboard_owner", viewport))
 }
 
 /// A page's icon, translated label key, stable handle and draw callback.
