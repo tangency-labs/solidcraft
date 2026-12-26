@@ -793,9 +793,71 @@ fn whole_lines(
     Ok(groups.into_values().collect())
 }
 
+/// What a line is found again by where its set moved.
+struct Shape {
+    style: u32,
+    family: Family,
+    /// Its size as a point, the same whichever way it runs and however it is cut up.
+    size: Vec2,
+    /// Where it is.
+    at: Vec2,
+    length: f64,
+}
+
+impl Shape {
+    /// The shape of the one line `pieces` make up; none without a piece.
+    fn of<'a>(pieces: impl Iterator<Item = &'a DrawnLine> + Clone, tol: f64) -> Option<Shape> {
+        let longest = pieces
+            .clone()
+            .max_by(|a, b| a.seg.length().total_cmp(&b.seg.length()))?;
+        let length = pieces.clone().map(|piece| piece.seg.length()).sum::<f64>();
+        let (size, at) = match longest.seg {
+            Seg2::Line { a, b } => {
+                // From the first end to the last along it.
+                let along = (b - a).normalized().unwrap_or(Vec2::ZERO);
+                let ends = pieces.flat_map(|piece| [piece.seg.start(), piece.seg.end()]);
+                let by = |p: &Vec2, q: &Vec2| along.dot(*p).total_cmp(&along.dot(*q));
+                let (from, to) = (ends.clone().min_by(by)?, ends.max_by(by)?);
+                let d = to - from;
+                let back = d.x < -tol || (d.x <= tol && d.y < 0.0);
+                (if back { -d } else { d }, from.lerp(to, 0.5))
+            }
+            Seg2::Arc { center, radius, .. } => {
+                (Vec2::new(radius, length.min(TAU * radius)), center)
+            }
+            _ => {
+                let all = pieces.fold(Aabb2::EMPTY, |all, piece| all.union(&piece.seg.bounds()));
+                (all.size(), all.center())
+            }
+        };
+        Some(Shape {
+            style: longest.style,
+            family: family(&longest.seg),
+            size,
+            at,
+            length,
+        })
+    }
+
+    /// The shape of each of `lines`, and of each whole line that is cut into several of them.
+    fn all(lines: &[DrawnLine], tol: f64, work: &mut Work) -> Result<Vec<Shape>, TooDetailed> {
+        let mut out = Vec::with_capacity(lines.len());
+        for whole in whole_lines(lines, tol, work)? {
+            let pieces = whole.iter().filter_map(|at| lines.get(*at));
+            let single = |piece| Shape::of(std::iter::once(piece), tol);
+            out.extend(pieces.clone().filter_map(single));
+            if whole.len() > 1 {
+                out.extend(Shape::of(pieces, tol));
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// The moves that would bring lines of `old` onto lines of `new` of the same shape, the one that
 /// moves the greatest length first, at most [`MOST_MOVES`]. Every pair of lines alike in style, kind
 /// and size says how far one is from the other: a set that moved as a whole says one move for all.
+/// Whole lines are paired as well as their pieces, as the two sets can be cut up differently.
 fn likely_moves(
     old: &[DrawnLine],
     new: &[DrawnLine],
@@ -803,30 +865,20 @@ fn likely_moves(
     work: &mut Work,
 ) -> Result<Vec<Vec2>, TooDetailed> {
     let cell = 4.0 * tol;
-    // A line's size as a point, the same whichever way it runs, and where it is.
-    let shape = |line: &DrawnLine| {
-        if let Seg2::Arc { center, radius, .. } = line.seg {
-            return (Vec2::new(radius, line.seg.length()), center);
-        }
-        let (a, b) = (line.seg.start(), line.seg.end());
-        let d = b - a;
-        let back = d.x < -tol || (d.x <= tol && d.y < 0.0);
-        (if back { -d } else { d }, a.lerp(b, 0.5))
-    };
     let mut alike: HashMap<(u32, Family, Cell), Vec<(Vec2, Vec2)>> = HashMap::new();
-    for line in old {
-        let (size, at) = shape(line);
-        let key = (line.style, family(&line.seg), cell_of(size, cell));
-        alike.entry(key).or_default().push((size, at));
+    for line in Shape::all(old, tol, work)? {
+        let key = (line.style, line.family, cell_of(line.size, cell));
+        alike.entry(key).or_default().push((line.size, line.at));
     }
     let mut votes: BTreeMap<Cell, (f64, Vec2)> = BTreeMap::new();
-    for line in new {
-        let (size, at) = shape(line);
-        let length = line.seg.length();
+    for line in Shape::all(new, tol, work)? {
+        let Shape {
+            size, at, length, ..
+        } = line;
         let mut pairs = 0;
         for c in around(cell_of(size, cell)) {
             work.spend(1)?;
-            let there = alike.get(&(line.style, family(&line.seg), c));
+            let there = alike.get(&(line.style, line.family, c));
             for (other, from) in there.into_iter().flatten() {
                 if pairs >= MOST_ALIKE {
                     break;
@@ -1055,6 +1107,54 @@ mod tests {
             .collect();
         let (at, c) = best_aligned(&hatch, &hatch[1..], TOL, &mut work()).unwrap();
         assert_eq!((at, c.removed, c.added), (Vec2::ZERO, 1, 0));
+    }
+
+    /// A rectangle 60 x 40 with a hole and a free curve in it, moved, its lines cut up on one side
+    /// only: one edge, and then every line, so that no piece is as long as what it was.
+    #[test]
+    fn a_set_that_moved_is_found_however_its_lines_are_cut() {
+        let by = Vec2::new(20.0, -5.0);
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let free = Seg2::Cubic {
+            p0: p(20.0, 20.0),
+            p1: p(30.0, 40.0),
+            p2: p(40.0, 0.0),
+            p3: p(50.0, 25.0),
+        };
+        let rectangle = &plate(60.0, 40.0, 3.0)[..4];
+        let whole = [
+            rectangle,
+            &[
+                arc((10.0, 10.0), 3.0, 0.0, TAU),
+                DrawnLine {
+                    seg: free,
+                    style: 0,
+                },
+            ],
+        ]
+        .concat();
+        // Each line in two, one of them backwards.
+        let cut = |lines: &[DrawnLine]| -> Vec<DrawnLine> {
+            let halves = |line: &DrawnLine| {
+                let (a, b) = line.seg.split_at(0.4);
+                [b.reversed(), a].map(|seg| DrawnLine { seg, ..*line })
+            };
+            lines.iter().flat_map(halves).collect()
+        };
+        let one_edge = [cut(&rectangle[..1]), rectangle[1..].to_vec()].concat();
+        for (old, new) in [
+            (rectangle.to_vec(), one_edge),
+            (rectangle.to_vec(), cut(rectangle)),
+            (whole.clone(), cut(&whole)),
+            (whole[4..5].to_vec(), cut(&whole[4..5])),
+            (whole[5..].to_vec(), cut(&whole[5..])),
+        ] {
+            for (old, new, by) in [(&old, &new, by), (&new, &old, -by)] {
+                let moved: Vec<DrawnLine> = new.iter().map(|line| shifted(line, by)).collect();
+                let (at, c) = best_aligned(old, &moved, TOL, &mut work()).unwrap();
+                assert!(at.dist(by) < 1e-9 && c.is_none(), "{at:?} {c:?} {old:?}");
+            }
+        }
     }
 
     /// The closed forms against 2,000 points along each of 4,000 random pairs of lines and arcs.
