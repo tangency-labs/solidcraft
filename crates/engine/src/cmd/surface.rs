@@ -14241,6 +14241,107 @@ mod tests {
         (s, reply)
     }
 
+    /// The lofted floor of #37173 with a hole of `sides` sides in it (four: the issue's 101.6 x 76.2
+    /// rectangle; else on a circle of radius 45), filled by a Patch, `Fill`, with `crown`.
+    fn crowned_floor(sides: usize, continuity: &str, crown: f64) -> Session {
+        let mut s = Session::default();
+        let sections = [
+            (-127.0, [-60.033418, -33.048077, -25.4, -27.276923, -28.866582]),
+            (-63.5, [-72.733418, -48.923077, -44.45, -49.501923, -54.266582]),
+            (0.0, [-72.733418, -52.098077, -50.8, -59.026923, -66.966582]),
+            (63.5, [-60.033418, -42.573077, -44.45, -55.851923, -66.966582]),
+            (127.0, [-34.633418, -20.348077, -25.4, -39.976923, -54.266582]),
+        ];
+        for (k, (offset, heights)) in sections.iter().enumerate() {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": offset, "name": format!("Section {k}")}));
+            let points: Vec<[f64; 2]> = heights.iter().zip([-127.0, -63.5, 0.0, 63.5, 127.0]).map(|(h, x)| [x, *h]).collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<Value> = (0..5).map(|k| json!({"sketch": format!("Section {k}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Floor"}));
+        let hole: Vec<[f64; 2]> = if sides == 4 {
+            vec![[-50.8, -38.1], [50.8, -38.1], [50.8, 38.1], [-50.8, 38.1]]
+        } else {
+            let at = |k: usize| std::f64::consts::TAU * k as f64 / sides as f64 + 0.4;
+            (0..sides).map(|k| [45.0 * at(k).det_cos(), 45.0 * at(k).det_sin()]).collect()
+        };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.line", json!({"points": hole, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let keep = json!([[114.3, 114.3, 54.257497], [-114.3, -114.3, 57.629503]]);
+        run(&mut s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Hole"}, "keep": keep}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Floor"}));
+        let inside = |m: &Value| [0, 1].iter().all(|k| m[k].as_f64().unwrap().abs() < 100.0);
+        let rim: Vec<Value> = edges["edges"].as_array().unwrap().iter().map(|e| e["mid"].clone()).filter(inside).collect();
+        assert_eq!(rim.len(), sides);
+        run(&mut s, "surface.patch", json!({"body": "Floor", "edges": rim, "continuity": continuity, "crown": crown, "body_name": "Fill"}));
+        s
+    }
+
+    /// The area of `Floor` with `Fill` stitched into it, which must be the two areas' sum, with only
+    /// the floor's four outer edges open: the patch still meets every edge of the hole.
+    fn stitched_into_the_floor(s: &mut Session, what: &str) {
+        let parts = area(s, "Floor") + area(s, "Fill");
+        run(s, "surface.stitch", json!({"bodies": ["Floor", "Fill"]}));
+        let said = s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join(" ");
+        assert!(said.contains("remains open (boundary edges: 4)"), "{what}: {said}");
+        let whole = area(s, "Floor");
+        assert!((whole - parts).abs() < 1e-6 * parts, "{what}: {whole} against {parts}");
+    }
+
+    /// A Patch with a crown over a lofted floor's hole stitches into the floor and thickens (#37173).
+    /// The hole's edges break where the loft's spans join, and from a crown of 0.08 on, or -0.1, the
+    /// patch had creases of 1.3 degrees and more across those breaks, which Stitch refused, and
+    /// Thicken too. At 0.05 the creases stay under the degree Stitch takes, and the patch is the one
+    /// 0.72.1 made, by its area there.
+    #[test]
+    fn a_crowned_patch_on_a_lofted_floor_stitches_and_thickens() {
+        let mut s = crowned_floor(4, "g1", 0.05);
+        let made = area(&s, "Fill");
+        assert!((made - 7940.4936973131435).abs() < 1e-8, "the patch at crown 0.05 changed: {made}");
+        stitched_into_the_floor(&mut s, "crown 0.05");
+        for crown in [0.08, 0.1, 0.2, -0.1] {
+            let mut s = crowned_floor(4, "g1", crown);
+            run(&mut s, "surface.thicken", json!({"bodies": ["Fill"], "thickness": 1, "operation": "new", "body_name": "Wall"}));
+            let (wall, sheet) = (volume(&s, "Wall"), area(&s, "Fill"));
+            assert!((wall - sheet).abs() < 0.05 * sheet, "crown {crown}: a wall of {wall} on {sheet}");
+            run(&mut s, "edit.undo", json!({}));
+            stitched_into_the_floor(&mut s, &format!("crown {crown}"));
+        }
+    }
+
+    /// `patch-crown-floor-0.72.1.sc` was saved by the SolidCraft 0.72.1 release CLI: the floor above
+    /// with a crown of 0.1. Opened, its patch is shown as saved, the rebuild beside the window says it
+    /// came out differently and keeps it, and Undo shows the patch without creases, which stitches.
+    #[test]
+    fn a_creased_patch_saved_by_0_72_1_is_kept_until_it_is_rebuilt() {
+        let saved = 8308.070099980632;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-crown-floor-0.72.1.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((area(&s, "Fill") - saved).abs() < 1e-6, "shown as 0.72.1 saved it: {}", area(&s, "Fill"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&s, "Fill") - saved).abs() < 1e-6, "kept as saved: {}", area(&s, "Fill"));
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = area(&s, "Fill");
+        assert!((rebuilt - saved).abs() < 1e-3 * saved, "hardly another size: {rebuilt} against {saved}");
+        stitched_into_the_floor(&mut s, "rebuilt");
+    }
+
+    /// The same over holes of three, five and six sides, the last two made of a piece to each corner,
+    /// held to the floor's edges, tangent planes and curvature.
+    #[test]
+    fn crowned_patches_of_any_count_of_sides_stitch_into_a_lofted_floor() {
+        for sides in [3, 4, 5, 6] {
+            for continuity in ["g0", "g1", "g2"] {
+                let mut s = crowned_floor(sides, continuity, 0.15);
+                stitched_into_the_floor(&mut s, &format!("{sides} sides, {continuity}"));
+            }
+        }
+    }
+
     /// `surface.patch crown`: a fitted patch's middle is fuller by `crown` times the loop's size,
     /// the rim still meets the body's own edges (it stitches), and a planar loop is the plane it
     /// always was. Hostile crowns are refused.

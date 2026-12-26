@@ -852,3 +852,85 @@ fn a_near_break_of_the_opposite_side_moves_onto_it_without_changing_the_points()
         assert!(map.is_empty());
     }
 }
+
+/// A 10 x 10 square whose bottom and top edges break at `t = 1/2`: each is a line run at another
+/// speed past the break, `fast[0]` and `fast[1]` times as fast.
+fn broken_square(fast: [f64; 2]) -> Vec<IsoEdge> {
+    let broken = |fast: f64, y: f64, reverse: bool| {
+        let at = 10.0 / (1.0 + fast);
+        let mut points: Vec<Vec3> = [0.0, 0.5 * at, at, 0.5 * (at + 10.0), 10.0].iter().map(|x| Vec3::new(*x, y, 0.0)).collect();
+        if reverse {
+            points.reverse();
+        }
+        IsoEdge { degree: 2, knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], points, weights: None }
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| IsoEdge {
+        degree: 1,
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![Vec3::new(a[0], a[1], 0.0), Vec3::new(b[0], b[1], 0.0)],
+        weights: None,
+    };
+    vec![broken(fast[0], 0.0, false), line([10.0, 0.0], [10.0, 10.0]), broken(fast[1], 10.0, true), line([0.0, 10.0], [0.0, 0.0])]
+}
+
+/// The largest angle (degrees) a fill's patches turn by across the breaks of their spaces that are
+/// as many times as the degree.
+fn largest_crease(fill: &IsoFill) -> f64 {
+    let mut worst = 0.0f64;
+    for patch in &fill.patches {
+        let s = &patch.surface;
+        let at = |d: usize, x: f64, t: f64| if d == 0 { s.eval(x, t) } else { s.eval(t, x) }.unwrap();
+        for d in 0..2 {
+            let space = Space::new(s.degree()[d], s.knots()[d].clone()).unwrap();
+            for (x, m) in interior_knots(&space) {
+                if m < space.degree() {
+                    continue;
+                }
+                for k in 1..40 {
+                    let (t, h) = (f64::from(k) / 40.0, 1e-6);
+                    let mid = at(d, x, t);
+                    let (a, b) = (mid - at(d, x - h, t), at(d, x + h, t) - mid);
+                    worst = worst.max(a.cross(b).len().det_atan2(a.dot(b)).to_degrees());
+                }
+            }
+        }
+    }
+    worst
+}
+
+/// A crown on a tangent fill whose edges break creases it across the breaks, and kept tangent it
+/// does not (#37173): with the edges as fast on both sides of a break, three times as fast past it,
+/// and so many times on one edge and another on the other. The loop's own rows stay to the bit.
+#[test]
+fn a_crown_kept_tangent_leaves_no_crease_where_the_edges_break() {
+    let flat = |p: Vec3| {
+        let leave = if p.y < 1e-9 {
+            Vec3::Y
+        } else if p.x > 10.0 - 1e-9 {
+            -Vec3::X
+        } else if p.y > 10.0 - 1e-9 {
+            -Vec3::Y
+        } else {
+            Vec3::X
+        };
+        (Vec3::Z, leave)
+    };
+    for fast in [[1.0, 1.0], [3.0, 1.0 / 3.0], [3.0, 1.0]] {
+        let edges = broken_square(fast);
+        let fill = |crown: f64, crease_free: bool| iso_fill(&edges, &mut beside_by(&edges, flat), &IsoSpec { crown, crease_free, ..spec() }).unwrap();
+        let (plain, creased, smooth) = (fill(0.0, false), fill(0.2, false), fill(0.2, true));
+        let turns = [&plain, &creased, &smooth].map(largest_crease);
+        eprintln!("{fast:?}: the fill turns by {turns:?} degrees across its breaks: plain, crowned, crowned and kept tangent");
+        assert!(turns[0] < 0.01 && turns[1] > 1.0, "{fast:?}: {turns:?}");
+        assert!(turns[2] < 0.05 * turns[1], "{fast:?}: {turns:?}");
+        for i in 0..=20 {
+            let x = f64::from(i) / 20.0;
+            for uv in [[x, 0.0], [x, 1.0], [0.0, x], [1.0, x]] {
+                let at = |f: &IsoFill| f.patches[0].surface.eval(uv[0], uv[1]).unwrap();
+                assert_eq!(at(&plain), at(&smooth), "the loop moved at {uv:?}");
+            }
+        }
+        let middle = |f: &IsoFill| f.patches[0].surface.eval(0.4, 0.5).unwrap().z;
+        assert!((middle(&smooth) - middle(&creased)).abs() < 0.1 * middle(&creased), "{fast:?}: {} for {}", middle(&smooth), middle(&creased));
+    }
+}
