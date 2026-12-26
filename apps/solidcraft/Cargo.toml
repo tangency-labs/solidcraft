@@ -161,7 +161,7 @@ objc2 = { workspace = true }
 # The main window's view for src/native_titlebar_macos.rs (already in the tree through eframe and winit).
 raw-window-handle = { workspace = true }
 objc2-app-kit = { workspace = true, default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { workspace = true, default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL"] }
+objc2-foundation = { workspace = true, default-features = false, features = ["std", "block2", "NSArray", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL", "NSUserDefaults"] }
 block2 = { workspace = true }
 # Native crash capture (src/native_crash_macos.rs): the signal handler, the faulting module
 # (already in the tree through many crates).

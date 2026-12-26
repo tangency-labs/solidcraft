@@ -61,6 +61,8 @@ mod space_mouse;
 mod startup;
 #[cfg(unix)]
 mod system_quit;
+#[cfg(target_os = "macos")]
+mod titlebar_double_click_macos;
 mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
@@ -2579,6 +2581,8 @@ pub fn run() -> eframe::Result {
         if !native_titlebar_macos::install(creation_window) {
             solidcraft_engine::note!("SolidCraft window: could not stop native title bar drags; tabs may move the window");
         }
+        #[cfg(target_os = "macos")]
+        solidcraft_ui_egui::window_chrome::set_bar_double_click_setting(&cc.egui_ctx, titlebar_double_click_macos::double_click_action);
         app.integrated_titlebar = cfg!(target_os = "macos");
         app.cpu_meshing = safe_mode || safe;
         app.safe_graphics = safe;
