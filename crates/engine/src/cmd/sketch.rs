@@ -7261,8 +7261,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    let released_patterns =
-        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    let released_patterns = super::sketch_modify::released_patterns(s, p, cmd, &patterns)?;
     reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 

@@ -214,6 +214,52 @@ mod tests {
         assert!(said.contains("pattern was released") && said.contains("deleted; ") && !error && h.app.status_undo, "{said}");
     }
 
+    /// Trim and a Trim drag of one copy, and Break of a copied circle, say that the pattern was
+    /// released, with Undo beside it.
+    #[test]
+    fn cutting_a_copy_says_that_the_pattern_was_released() {
+        for command in ["sketch.trim", "sketch.trim.path", "sketch.break"] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            if command == "sketch.break" {
+                h.app.run("sketch.circle.center", json!({"center":[0,4],"radius":4})).unwrap();
+            } else {
+                h.app.run("sketch.line", json!({"points":[[0,0],[0,10]]})).unwrap();
+            }
+            let source = h.app.session.doc.sketch(sketch).unwrap().curves[0].id.clone();
+            h.app.run("sketch.pattern.rectangular", json!({"entities":[source],"count":3,"spacing":20})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[15,5],[25,5]],"ids":["across"]})).unwrap();
+            let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns[0].clone();
+            let copy = pattern.instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone();
+            let params = match command {
+                "sketch.trim.path" => json!({"points":[[18,8],[22,8]]}),
+                _ => json!({"curve":copy,"at":[20,8]}),
+            };
+            if command == "sketch.trim.path" {
+                let mut dry = params.clone();
+                dry["dry_run"] = json!(true);
+                h.app.run(command, dry).unwrap();
+                assert!(!h.app.status_undo, "a dry run releases nothing: {:?}", h.app.status);
+            }
+            h.app.run(command, params).unwrap();
+            let (said, _, error) = h.app.status.clone().expect("a status message");
+            assert!(said.contains("pattern was released") && !error && h.app.status_undo, "{command}: {said}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(h.app.session.doc.sketch(sketch).unwrap().patterns.contains(&pattern), "{command}: Undo brings the pattern back");
+
+            // With a drawing open, Undo goes through the drawing's steps: said without the button.
+            if command == "sketch.trim" {
+                h.app.run("sketch.finish", json!({})).unwrap();
+                h.app.run("drawing.create", json!({})).unwrap();
+                h.app.run(command, json!({"sketch":sketch,"curve":copy,"at":[20,8]})).unwrap();
+                let (said, ..) = h.app.status.clone().expect("a status message");
+                assert!(said.contains("pattern was released") && !h.app.status_undo, "{said}");
+            }
+        }
+    }
+
     /// #39672: a pattern with fewer copies says how many constraints and dimensions went with them.
     #[test]
     fn fewer_copies_say_what_went_with_them() {

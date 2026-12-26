@@ -13818,3 +13818,65 @@ fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
     let reply = run(&mut s, "selection.delete", json!({"items": items}));
     assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
 }
+
+/// Trim and Trim along a path name the pattern they release when they cut its source or one of its
+/// copies, and none when they cut a curve beside it. A dry run names it and keeps it. Break leaves
+/// a pattern of lines as it is and names none.
+#[test]
+fn cutting_a_curve_of_a_pattern_names_the_pattern_it_releases() {
+    let drawn = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["source"]}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["source"], "count": 3, "spacing": 20}));
+        run(&mut s, "sketch.line", json!({"points": [[70, 0], [70, 10]], "ids": ["apart"]}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, 5], [75, 5]], "ids": ["across"]}));
+        (s, made["pattern"].as_str().unwrap().to_string())
+    };
+    for (x, releases) in [(0.0, true), (20.0, true), (70.0, false)] {
+        for command in ["sketch.trim", "sketch.trim.path", "sketch.break"] {
+            let (mut s, id) = drawn();
+            let sketch = s.active_sketch.unwrap();
+            let sk = s.doc.sketch(sketch).unwrap();
+            let curve = match x {
+                0.0 => "source".to_string(),
+                20.0 => sk.patterns[0].instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone(),
+                _ => "apart".to_string(),
+            };
+            let params = match command {
+                "sketch.trim.path" => json!({"points": [[x - 2.0, 8], [x + 2.0, 8]]}),
+                _ => json!({"curve": curve, "at": [x, 8]}),
+            };
+            let releases = releases && command != "sketch.break";
+            let named = releases.then(|| json!([id]));
+            if command == "sketch.trim.path" {
+                let mut dry = params.clone();
+                dry["dry_run"] = json!(true);
+                let reply = run(&mut s, command, dry);
+                assert_eq!(reply.get("released_patterns").cloned(), named, "dry run at {x}: {reply}");
+                assert_eq!(s.doc.sketch(sketch).unwrap().patterns.len(), 1);
+            }
+            let reply = run(&mut s, command, params);
+            assert_eq!(reply.get("released_patterns").cloned(), named, "{command} at {x}: {reply}");
+            assert_eq!(s.doc.sketch(sketch).unwrap().patterns.is_empty(), releases, "{command} at {x}");
+        }
+    }
+}
+
+/// Break makes arcs of a circle, which releases the pattern the circle is in, and says so.
+#[test]
+fn breaking_a_circle_of_a_pattern_names_the_pattern_it_releases() {
+    for x in [0, 20] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        let sketch = s.active_sketch.unwrap();
+        let source = s.doc.sketch(sketch).unwrap().curves[0].id.clone();
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [source], "count": 3, "spacing": 20}));
+        run(&mut s, "sketch.line", json!({"points": [[-8, 2], [48, 2]]}));
+        let curve = if x == 0 { json!(source) } else { made["curves"][0].clone() };
+        let reply = run(&mut s, "sketch.break", json!({"curve": curve, "at": [x, 5]}));
+        assert_eq!(reply["released_patterns"], json!([made["pattern"]]), "at {x}: {reply}");
+        assert!(s.doc.sketch(sketch).unwrap().patterns.is_empty(), "at {x}");
+    }
+}
