@@ -1209,16 +1209,17 @@ fn a_round_0_73_0_left_open_over_a_boss_beside_a_hole_says_so_when_opened() {
     }
 }
 
-/// #39498: a round hole that leans by up to 1.1 degrees, with the foot of a boss over part of it, is open
-/// along its axis over the rest: the round of 9 mm over it is the round made first, less the hole outside
+/// #39498, #39580: a round hole that leans by up to 1.1 degrees, with the foot of a boss over part of it, is open
+/// along its axis over the rest: the round or chamfer of 9 mm over it is the one made first, less the hole outside
 /// the boss, with the boss and its bore on it.
 #[test]
-fn a_round_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis() {
+fn a_blend_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis() {
     let bare = [
         ("solid.box", json!({"corner": [0, -40, -20], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "B"})),
         ("solid.box", json!({"corner": [0, 0, -20], "length": 60, "width": 20, "height": 26, "operation": "join", "targets": ["B"]})),
     ];
     let round = ("solid.fillet", json!({"edges": [[2, 0, 0]], "radius": 9}));
+    let chamfer = ("solid.chamfer", json!({"edges": [[2, 0, 0]], "distance": 9}));
     for (degrees, turn, deep, bore) in [(0.3_f64, 0.0_f64, 30.0, None), (0.5, 2.0, 30.0, Some(0.4)), (0.5, 4.5, 2.5, None), (1.1, 5.0, 0.6, None)] {
         let lean = degrees.to_radians();
         let axis = [lean.det_sin() * turn.det_cos(), lean.det_sin() * turn.det_sin(), lean.det_cos()];
@@ -1234,12 +1235,64 @@ fn a_round_over_a_leaning_hole_that_a_boss_covers_in_part_is_open_along_its_axis
         };
         let mut stands = vec![upright([31.2, -3.4, -1.0], 0.9, 1.5, "join")];
         stands.extend(bore.map(|r| upright([31.3, -3.4, -9.0], r, 80.0, "cut")));
-        let made = [&bare[..], &[hole("cut")], &stands, &[round.clone()]].concat();
         let covered = json!({"base": [31.2, -3.4, -1], "axis": [0, 0, 1], "radius": 0.9, "height": 80, "operation": "cut", "targets": ["T"]});
-        let less =
-            [round.clone(), hole("new"), ("solid.cylinder", covered), ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"}))];
-        let right = [&bare[..], &less, &stands].concat();
-        let (made, right) = (built(&made).unwrap(), built(&right).unwrap());
-        assert!((made - right).abs() < 1e-3, "{degrees} degrees, {deep} deep, bore {bore:?}: {made} against {right}");
+        for blend in [&round, &chamfer] {
+            let made = [&bare[..], &[hole("cut")], &stands, &[blend.clone()]].concat();
+            let less = [
+                blend.clone(),
+                hole("new"),
+                ("solid.cylinder", covered.clone()),
+                ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"})),
+            ];
+            let right = [&bare[..], &less, &stands].concat();
+            let (made, right) = (built(&made).unwrap(), built(&right).unwrap());
+            assert!((made - right).abs() < 1e-3, "{}, {degrees} degrees, {deep} deep, bore {bore:?}: {made} against {right}", blend.0);
+        }
+    }
+}
+
+/// #39498: two rounds over a hole that leans by 0.5 degrees and that a bored boss covers in part, 1.05 and
+/// 0.90 mm³ too light before, and refused only after 8 s where the opening could not follow the hole.
+#[test]
+fn a_round_over_a_leaning_hole_beside_a_bored_boss_is_built() {
+    let up = |base: [f64; 3], radius: f64, height: f64, operation: &str, body: &str| {
+        ("solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": radius, "height": height, "operation": operation, "targets": [body]}))
+    };
+    for (wall, hole, boss, bore, radius) in [
+        (
+            [14.890_955, 6.889_925, 2.890_955],
+            ([18.932_221, -4.861_088, -29.998_858], [-0.005_442_441, 0.006_821_456, 0.999_961_923], 0.911_409),
+            ([17.372_529, -5.023_123, -1.0], 1.063_993, 2.081_568),
+            (0.540_784, 0.530_103),
+            21.283_692_789_7,
+        ),
+        (
+            [12.0, 4.746_963, 0.0],
+            ([20.515_853, -1.804_719, -29.998_858], [0.005_167_45, -0.007_032_061, 0.999_961_923], 0.719_122),
+            ([20.778_687, -1.895_727, -1.0], 0.840_942, 1.391_211),
+            (0.195_605, 0.613_658),
+            5.262_686,
+        ),
+    ] {
+        let [end, top, back] = wall;
+        let bare = [
+            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"})),
+            ("sketch.line", json!({"points": [[-60, -22], [end, -22], [end, top], [back, top], [0, 0], [-60, 0]], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "new", "body_name": "B"})),
+        ];
+        let round = [("solid.fillet", json!({"edges": [[1.2, 0, 0]], "radius": radius}))];
+        let (base, axis, r) = hole;
+        let cut = [("solid.cylinder", json!({"base": base, "axis": axis, "radius": r, "height": 90, "operation": "cut", "targets": ["B"]}))];
+        let ([x, y, z], wide, high) = boss;
+        let stands = [up([x, y, z], wide, high, "join", "B"), up([x, y, bore.0], bore.1, 70.0, "cut", "B")];
+        let less = [
+            ("solid.cylinder", json!({"base": base, "axis": axis, "radius": r, "height": 90, "operation": "new", "body_name": "T"})),
+            up([x, y, z], wide, 200.0, "cut", "T"),
+            ("solid.combine", json!({"target": "B", "tools": ["T"], "operation": "cut"})),
+        ];
+        let made = built(&[&bare[..], &cut, &stands, &round].concat()).unwrap();
+        let right = built(&[&bare[..], &round, &less, &stands].concat()).unwrap();
+        assert!((made - right).abs() < 1e-2, "radius {radius}: {made} against {right}");
     }
 }
