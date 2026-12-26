@@ -13292,6 +13292,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.invalidate_view_uploads();
         app.viewport.scene_target = scene_slot;
     }
+    // Here for a view alone in its window too: another window has drawn its own since.
+    crate::per_view::turn_to((ui.ctx().viewport_id(), app.viewport.tile));
     crate::dim_view::read_model_view(ui.ctx().viewport_id(), app.viewport.tile);
     crate::joint_handles::sync(app);
     crate::selection_mode::prepare(app);

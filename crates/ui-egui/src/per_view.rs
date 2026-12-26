@@ -7,11 +7,12 @@
 
 use std::cell::{Cell, RefCell};
 
-/// A view: its window, and its own id as a tile of it.
-pub(crate) type View = (egui::ViewportId, u64);
+/// A view: its window, and its own id as a tile of it (`None` untiled, alone in its window).
+pub(crate) type View = (egui::ViewportId, Option<u64>);
 
-/// A handful of views at most; the one put away first drops out.
-const VIEWS: usize = 8;
+/// As many views as a design can have; past that the one put away first drops out, a closed one before
+/// any still shown.
+const VIEWS: usize = solidcraft_views::MAX_VIEWS;
 
 /// A list's contents for the views whose turn it is not.
 pub(crate) struct Kept<T>(Vec<(View, Vec<T>)>);
@@ -65,7 +66,7 @@ mod tests {
 
     #[test]
     fn a_list_comes_back_as_its_view_left_it() {
-        let view = |id| (egui::ViewportId::ROOT, id);
+        let view = |id| (egui::ViewportId::ROOT, Some(id));
         let mut kept = Kept::new();
         let mut list = vec!["a"];
         kept.turn(&mut list, view(1), view(2));
@@ -79,7 +80,7 @@ mod tests {
         kept.turn(&mut list, view(2), view(1));
         assert_eq!(list, ["d"], "what it drew last, not first");
         // Views closed since drop out.
-        for id in 2..40 {
+        for id in 2..200 {
             kept.turn(&mut list, view(id - 1), view(id));
         }
         assert!(kept.0.len() <= VIEWS);
