@@ -364,6 +364,13 @@ pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     None
 }
 
+/// How many chamfers kept a straight edge's own size beside a round: none, in the stub build.
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn chains_keeping_own_offsets() -> u64 {
+    0
+}
+
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]

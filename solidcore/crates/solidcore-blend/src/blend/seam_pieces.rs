@@ -1863,6 +1863,20 @@ fn seams_cleared() -> bool {
     SEAMS_CLEARED.with(std::cell::Cell::get)
 }
 
+/// Whether a face of the body meets itself along a seam. Where none does, [`with_seams_cleared`]
+/// changes nothing: what it takes a chain off is always such an edge.
+///
+/// # Errors
+/// Those of the topology walks.
+pub fn has_a_seam(b: &Brep) -> Result<bool> {
+    for &e in b.edge_list() {
+        if vertex::is_seam_edge(b, e)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `f`, with the chains it blends on this thread taken off a cylinder's or cone's seam that
 /// splits them or lies under their ends, however long the pieces (module docs, "A chamfer that
 /// does not hold its setback across a seam").

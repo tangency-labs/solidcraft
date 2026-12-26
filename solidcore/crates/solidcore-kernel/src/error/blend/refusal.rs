@@ -26,6 +26,17 @@ pub enum BlendRefusal {
         /// The bound below which an angle meets the other face: pi less the wedge.
         largest: f64,
     },
+    /// A chamfer held at every station that comes out another size than asked along the whole of
+    /// `edge`, beside a face that bends across it: its sizes are read on the faces' tangents at
+    /// its own feet, which meet off the edge there. No chamfer that holds the size asked beside
+    /// that face and meets the chain's other chamfers is built.
+    ChamferHeldOffSize {
+        /// The edge.
+        edge: EdgeId,
+        /// How much of the section the sizes ask for is missing, in percent of it (negative
+        /// where the chamfer comes out larger).
+        percent_small: f64,
+    },
     /// A blend that cannot end at `vertex`, where its edge runs on tangentially into
     /// `continues_into`, an edge of its convexity that is not blended
     /// ([`crate::error::blend::NoRoomReason::TangentContinuationEndUnsupported`]):
@@ -250,6 +261,7 @@ impl BlendRefusal {
     pub const fn kind(&self) -> ErrorKind {
         match *self {
             Self::ChamferAngleTooLarge { .. } => ErrorKind::FilletTooLarge,
+            Self::ChamferHeldOffSize { .. } => ErrorKind::Unsupported,
             Self::ContinuesInto { .. } => ErrorKind::TangentContinuationEnd,
             Self::EdgeNotBlendable { .. } => ErrorKind::InvalidInput,
             Self::LawCornerWhereItCloses { .. } => ErrorKind::InvalidInput,
@@ -279,6 +291,7 @@ impl BlendRefusal {
     pub const fn entity(&self) -> EntityRef {
         match *self {
             Self::ChamferAngleTooLarge { edge, .. } => EntityRef::Edge(edge),
+            Self::ChamferHeldOffSize { edge, .. } => EntityRef::Edge(edge),
             Self::ContinuesInto { edge, .. } => EntityRef::Edge(edge),
             Self::EdgeNotBlendable { edge, .. } => EntityRef::Edge(edge),
             Self::LawCornerWhereItCloses { edge, .. } => EntityRef::Edge(edge),

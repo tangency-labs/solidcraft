@@ -1052,6 +1052,8 @@ mod imp {
                     (smallest * 1e3).ceil() / 1e3
                 )),
                 SmError::Refused(e @ (solidcore_ops::Error::StripEdgeLeftSharp { .. } | solidcore_ops::Error::StripEndLeftOver { .. } | solidcore_ops::Error::ChamferUnderBoss { .. })) => KernelError::Invalid(e.to_string()),
+                // nothing wrong with what was asked, and no size to name: it is not built here
+                SmError::Refused(e @ solidcore_ops::Error::ChamferHeldOffSize { .. }) => KernelError::Failed(e.to_string()),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(

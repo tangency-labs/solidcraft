@@ -713,6 +713,16 @@ pub enum Error {
         /// The bound below which an angle meets the other face.
         largest: f64,
     },
+    /// A chamfer that would come out another size than asked all along an edge beside a curved
+    /// face, where that edge runs on into others (the kernel's
+    /// `BlendRefusal::ChamferHeldOffSize`): no chamfer of the size asked is built there.
+    ChamferHeldOffSize {
+        /// The edge's index.
+        edge: usize,
+        /// How much of the section asked for is missing, in percent of it (negative where the
+        /// chamfer comes out larger).
+        percent_small: f64,
+    },
     /// An offset, shell, thicken, sheet offset or draft the kernel refuses with a reason of
     /// its own (its `OffsetFailure`, other than those [`Error::WallsTouch`],
     /// [`Error::WallFolds`] and [`Error::Unsupported`] carry, or a surface extension it
@@ -985,6 +995,7 @@ impl Error {
             Error::SetbackTooShort { .. } => "SetbackTooShort",
             Error::SetbackTooLong { .. } => "SetbackTooLong",
             Error::ChamferAngleTooLarge { .. } => "ChamferAngleTooLarge",
+            Error::ChamferHeldOffSize { .. } => "ChamferHeldOffSize",
             Error::OffsetRefused { .. } => "OffsetRefused",
             Error::BlendFailed { .. } => "BlendFailed",
             Error::Dome(..) => "Dome",
@@ -1105,6 +1116,7 @@ impl Error {
             }
             | Error::SectionPastCorner { .. }
             | Error::ChamferAngleTooLarge { .. }
+            | Error::ChamferHeldOffSize { .. }
             | Error::TurnClosesInsideTolerance { .. } => SOME_SIZE,
             Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
                 what: InputChange::AlsoBlend {
@@ -2636,6 +2648,18 @@ impl std::fmt::Display for Error {
                 degrees(*angle),
                 degrees_down(*largest)
             ),
+            Error::ChamferHeldOffSize { percent_small, .. } => {
+                let than = if *percent_small < 0.0 {
+                    "larger"
+                } else {
+                    "smaller"
+                };
+                write!(
+                    f,
+                    "the chamfer comes out {than} than asked here, by {:.1}% beside a curved face",
+                    percent_small.abs()
+                )
+            }
             Error::OffsetRefused { face, why } => match face {
                 Some(face) => write!(f, "the offset is refused at face {face}: {why}"),
                 None => write!(f, "the offset is refused: {why}"),
@@ -4398,6 +4422,13 @@ mod remedy_tests {
                 },
                 SOME_SIZE,
             ),
+            (
+                Error::ChamferHeldOffSize {
+                    edge: 3,
+                    percent_small: 6.3,
+                },
+                SOME_SIZE,
+            ),
             (offset(OffsetRefusal::NotCertified { distance: 1.0 }), None),
             (
                 offset(OffsetRefusal::Collapses {
@@ -4708,6 +4739,23 @@ mod chamfer_angle_message_tests {
             e.to_string(),
             "the chamfer angle 100° runs past the other face: below 90° fits"
         );
+    }
+
+    #[test]
+    fn a_chamfer_off_its_size_says_which_way_and_by_how_much() {
+        let said = |percent_small: f64| {
+            let edge = 1;
+            Error::ChamferHeldOffSize {
+                edge,
+                percent_small,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            said(6.31),
+            "the chamfer comes out smaller than asked here, by 6.3% beside a curved face"
+        );
+        assert!(said(-5.04).contains("larger than asked here, by 5.0%"));
     }
 
     /// The limit is rounded down: 89.996° fits, and must not be shown as "below 90°".
