@@ -7415,7 +7415,7 @@ mod still_sheet_on_the_gpu {
         }
     }
 
-    /// A sheet with a shaded view's picture is painted mark by mark, as before: no GPU picture.
+    /// A sheet with a shaded view's picture is painted from its kept meshes: no GPU picture.
     #[test]
     fn a_sheet_with_pictures_keeps_its_meshes_path() {
         let Some(window) = Window::new() else { return };
@@ -8798,7 +8798,8 @@ fn model_shading_crosses_the_paper_edge_but_respects_detail_windows() {
 /// The page paints in the scene's order: a fill before a picture lies under it, one after it on it.
 #[test]
 fn fills_and_pictures_paint_in_the_scenes_order() {
-    // Whether each mesh in `shapes` is textured (a picture's) or not (a fill's), in paint order.
+    // Whether the meshes in `shapes` are textured (a picture's) or not (a fill's and its outline's), in
+    // paint order, neighbours of the same kind once.
     fn meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<bool> {
         fn walk(shape: &egui::Shape, out: &mut Vec<bool>) {
             match shape {
@@ -8809,6 +8810,7 @@ fn fills_and_pictures_paint_in_the_scenes_order() {
         }
         let mut out = Vec::new();
         shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out.dedup();
         out
     }
     let ctx = egui::Context::default();
@@ -8822,6 +8824,202 @@ fn fills_and_pictures_paint_in_the_scenes_order() {
         let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() };
         assert_eq!(meshes(&painted(&ctx, &Marks::of(&scene, 1, 0.01), &pictures)), expected);
     }
+}
+
+/// Three views on a 100 mm square sheet: the first and the last each a square, stroked and filled,
+/// and between them in the sheet's order one that draws nothing, or with `shaded` a picture (source 7)
+/// over 0 to 10 mm each way. The last square is `last` mm a side, and both reach under or over the picture.
+fn views_around_a_picture(last: f64, shaded: bool) -> Arc<Scene> {
+    let filled = |at: Vec2, side: f64| {
+        let ring = square(at, side);
+        let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+        vec![stroke, Item::Fill { region: Region2 { outer: ring, holes: Vec::new() } }]
+    };
+    let rect = Aabb2 { min: Vec2::ZERO, max: Vec2::new(10.0, 10.0) };
+    let picture = Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0, clip: None });
+    let groups = vec![
+        Group { object: 1, kind: ObjectKind::View, items: filled(Vec2::new(1.0, 1.0), 6.0) },
+        Group { object: 2, kind: ObjectKind::View, items: if shaded { vec![picture] } else { Vec::new() } },
+        Group { object: 3, kind: ObjectKind::View, items: filled(Vec2::new(5.0, 5.0), last) },
+    ];
+    Arc::new(Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() })
+}
+
+/// The meshes painted in `shapes` that lie under the picture, and those over it: all under, when no
+/// picture is painted. Panics when more than one picture is.
+fn around_the_picture(shapes: &[egui::epaint::ClippedShape]) -> [Vec<Arc<egui::Mesh>>; 2] {
+    let mut meshes = painted_meshes(shapes);
+    let textured = |mesh: &Arc<egui::Mesh>| mesh.texture_id != egui::TextureId::default();
+    let Some(at) = meshes.iter().position(textured) else { return [meshes, Vec::new()] };
+    let over = meshes.split_off(at + 1);
+    assert!(!over.iter().any(textured), "one picture");
+    meshes.pop();
+    [meshes, over]
+}
+
+/// Every vertex of `shapes`, tessellated, in paint order: its place and its colour.
+fn drawn_vertices(ctx: &egui::Context, shapes: Vec<egui::epaint::ClippedShape>) -> Vec<([f32; 2], Color32)> {
+    let options = ctx.tessellation_options(|o| *o);
+    let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+    let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+    meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| ([v.pos.x, v.pos.y], v.color))).collect()
+}
+
+/// A sheet with a picture on it (a shaded view's) keeps its lines between frames, those under the
+/// picture and those over it (#38674): a frame at rest, a pan by whole pixels and new pixels for the
+/// picture make none of them again, and another colour or a zoom makes them all. What is painted, and in
+/// which order, is what stroking every mark each frame paints. Before, one picture on the sheet had
+/// every line of every view stroked again each frame.
+#[test]
+fn a_sheet_with_a_picture_keeps_its_lines_between_frames() {
+    let ctx = egui::Context::default();
+    let mut pictures = PictureTextures::default();
+    pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
+    let marks = Marks::of(&views_around_a_picture(6.0, true), 1, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let paint = |at: &OnScreen, colour: Color32, pictures: &PictureTextures| {
+        frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint(ui.painter(), at, visible, [colour; 5], 1.0, pictures)).shapes
+    };
+    let kept = || {
+        let ink = marks.ink.lock().unwrap();
+        let shapes = ink.as_ref().map_or(&[][..], |ink| ink.meshes.as_slice());
+        shapes.iter().filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh.clone()) } else { None }).collect::<Vec<_>>()
+    };
+    let shares = |a: &[Arc<egui::Mesh>], b: &[Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| Arc::ptr_eq(a, b)));
+
+    let first = paint(&at, Color32::BLACK, &pictures);
+    let made = kept();
+    let [under, over] = around_the_picture(&first);
+    assert!(!under.is_empty() && !over.is_empty(), "lines under the picture and over it: {}, {}", under.len(), over.len());
+    let stroked = frame_on(&ctx, egui::RawInput::default(), |ui| {
+        marks.paint_some(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false)
+    });
+    assert_eq!(drawn_vertices(&ctx, first.clone()), drawn_vertices(&ctx, stroked.shapes), "what stroking every mark paints, in its order");
+
+    let [still_under, still_over] = around_the_picture(&paint(&at, Color32::BLACK, &pictures));
+    assert!(same_meshes(&under, &still_under) && same_meshes(&over, &still_over), "the next frame paints the very same meshes");
+
+    // 5 mm, 50 whole pixels: the picture goes with the lines, and none is made again.
+    let panned = paint(&OnScreen { target: Vec2::new(-5.0, 0.0), ..at }, Color32::BLACK, &pictures);
+    assert!(same_meshes(&kept(), &made), "a pan makes no line again");
+    let (was, is) = (textured(&first), textured(&panned));
+    assert_eq!((was.len(), is.len()), (1, 1));
+    assert!((is[0].1.min.x - was[0].1.min.x - 50.0).abs() < 1e-3, "the picture moved: {:?} to {:?}", was[0].1, is[0].1);
+
+    // The same picture drawn anew shows its new pixels, over and under the same lines.
+    pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
+    let redrawn = paint(&at, Color32::BLACK, &pictures);
+    assert_ne!(textured(&redrawn)[0].0.texture_id, was[0].0.texture_id, "the new pixels show");
+    assert!(same_meshes(&kept(), &made), "and no line is made again");
+
+    // Another theme's colour, then another zoom: every line is made again.
+    let red = around_the_picture(&paint(&at, Color32::RED, &pictures)).concat();
+    assert!(!red.is_empty() && !shares(&red, &made), "another colour makes the lines again");
+    assert!(red.iter().flat_map(|mesh| &mesh.vertices).any(|v| v.color == Color32::RED), "in that colour");
+    let zoomed = around_the_picture(&paint(&OnScreen { scale: 20.0, ..at }, Color32::RED, &pictures)).concat();
+    assert!(!zoomed.is_empty() && !shares(&zoomed, &red), "a zoom makes the lines again");
+}
+
+/// Ink kept over a change of the sheet follows a picture that comes, stays or goes (#38674): a view that
+/// turns shaded has the lines before it under its picture and those after it over it, though they were
+/// kept together before; an edit after that makes only the lines on its side of the picture again.
+#[test]
+fn ink_kept_over_an_edit_is_cut_where_a_picture_comes() {
+    let ctx = egui::Context::default();
+    let mut pictures = PictureTextures::default();
+    pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let paint = |marks: &Marks| {
+        let shapes =
+            frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, &pictures)).shapes;
+        let stroked = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint_some(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false)
+        });
+        (around_the_picture(&shapes), drawn_vertices(&ctx, shapes), drawn_vertices(&ctx, stroked.shapes))
+    };
+    let runs = |marks: &Marks| marks.ink.lock().unwrap().as_ref().map(|ink| ink.runs.len());
+
+    let plain = Marks::for_sheet(&views_around_a_picture(6.0, false), 1, 0.01, true, None);
+    let ([all, none], ..) = paint(&plain);
+    assert!(!all.is_empty() && none.is_empty(), "no picture yet");
+    assert_eq!(runs(&plain), Some(1), "both squares are kept as one run");
+
+    let shaded = Marks::for_sheet(&views_around_a_picture(6.0, true), 2, 0.01, true, Some(plain));
+    let ([under, over], shown, stroked) = paint(&shaded);
+    assert!(!under.is_empty() && !over.is_empty(), "the picture lies between them: {}, {}", under.len(), over.len());
+    assert_eq!(shown, stroked, "what stroking every mark paints, in its order");
+    assert_eq!(runs(&shaded), Some(2));
+
+    let edited = Marks::for_sheet(&views_around_a_picture(7.0, true), 3, 0.01, true, Some(shaded));
+    let ([same, new], shown, stroked) = paint(&edited);
+    assert!(same_meshes(&under, &same), "the lines under the picture didn't change, and are the very same meshes");
+    assert!(!new.is_empty() && !new.iter().any(|a| over.iter().any(|b| Arc::ptr_eq(a, b))), "the changed ones are made again");
+    assert_eq!(shown, stroked, "and show the edit");
+
+    let plain = Marks::for_sheet(&views_around_a_picture(7.0, false), 4, 0.01, true, Some(edited));
+    let ([_, none], shown, stroked) = paint(&plain);
+    assert!(none.is_empty(), "the picture is gone");
+    assert_eq!(shown, stroked, "and every line is there");
+}
+
+/// A shaded view that is selected or dragged keeps its accent lines between frames too (#38674), its
+/// picture in its place among them. Before, they were stroked again each frame.
+#[test]
+fn a_lit_or_dragged_shaded_view_keeps_its_lines_between_frames() {
+    let ctx = egui::Context::default();
+    let mut pictures = PictureTextures::default();
+    pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
+    let marks = Marks::of(&views_around_a_picture(6.0, true), 1, 0.01);
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let moved = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let all = Only { owners: &[1, 2, 3], labels: &[] };
+    let stroked = run(&|painter| marks.paint_some(painter, &at, visible, [Color32::RED; 5], 1.0, &pictures, &[], Some(all), false));
+    let stroked = drawn_vertices(&ctx, stroked);
+
+    let lit = |at: &OnScreen| run(&|painter| marks.paint_lit(painter, at, visible, 1.0, &pictures, &[], &[1, 2, 3], Color32::RED));
+    let first = lit(&at);
+    let [under, over] = around_the_picture(&first);
+    assert!(!under.is_empty() && !over.is_empty(), "lit under the picture and over it");
+    assert_eq!(drawn_vertices(&ctx, first), stroked, "the highlight is what stroking it paints");
+    let kept = kept_lit(&marks);
+    lit(&at);
+    lit(&moved);
+    assert!(!kept.is_empty() && same_meshes(&kept_lit(&marks), &kept), "the highlight is stroked once");
+
+    let drag = |at: &OnScreen| run(&|painter| marks.paint_dragged(painter, at, visible, 1.0, &pictures, &[], &[1, 2, 3], &[], Color32::RED));
+    let dragged = || {
+        let ink = marks.dragged.lock().unwrap();
+        let shapes = ink.as_ref().map_or(&[][..], |ink| ink.meshes.as_slice());
+        shapes.iter().filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh.clone()) } else { None }).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn_vertices(&ctx, drag(&at)), stroked, "the drag is what stroking it paints");
+    let kept = dragged();
+    drag(&moved);
+    assert!(!kept.is_empty() && same_meshes(&dragged(), &kept), "a drag by whole pixels moves the same meshes");
+}
+
+/// On the sheet page, a pointer moving over a sheet with a shaded view makes none of the sheet's lines
+/// again (#38674).
+#[test]
+fn a_pointer_over_a_sheet_with_a_shaded_view_makes_no_line_again() {
+    let (mut h, front) = plate_sheet();
+    h.app.run("drawing.view.edit", json!({"view": front, "set": {"visual_style": "shaded"}})).unwrap();
+    settle(&mut h);
+    assert!(!textured(&h.shapes).is_empty(), "the shaded view's picture shows");
+    let (before, _) = still_ink(&h);
+    let before = before.concat();
+    assert!(!before.is_empty(), "the sheet's lines are kept");
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    for step in 1..6 {
+        h.frame_with(vec![egui::Event::PointerMoved(paper.min + paper.size() * (step as f32 / 6.0))]);
+        assert!(same_meshes(&still_ink(&h).0.concat(), &before), "step {step}: the very same meshes");
+    }
+    assert!(kept_ink_is_fresh(&h), "and they are what the sheet's marks give now");
 }
 
 /// How long making a sheet picture's textures takes on the window thread: 16 Mpx (the provider's
