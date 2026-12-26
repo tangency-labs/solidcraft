@@ -151,7 +151,7 @@ impl Execute {
     }
 }
 
-/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?}`.
+/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, discard?}`.
 #[derive(Deserialize)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
@@ -163,6 +163,9 @@ pub(crate) struct Batch {
     pub profile: bool,
     #[serde(default)]
     pub coalesce_parameters: bool,
+    /// A dry run: the client puts the design back afterwards, and the app the user's library picks.
+    #[serde(default)]
+    pub discard: bool,
 }
 
 /// `ui.move {x, y, shift?, ctrl?, alt?, cmd?}`.
@@ -393,9 +396,9 @@ pub(crate) struct Help {
     pub item: Option<String>,
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?, labels?, transparent?, supersample?, isolate?, hide?,
-/// opacity?}`: `grid` and `axes` as the window shows them when left out; `supersample` 1 or 2, the
-/// device's default when left out.
+/// `ui.render {path?, width?, height?, grid?, axes?, threads?, labels?, transparent?, supersample?,
+/// isolate?, hide?, opacity?}`: `grid` and `axes` as the window shows them when left out; cosmetic
+/// thread marks drawn unless `threads` is false; `supersample` 1 or 2, the device's default when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
     pub path: Option<String>,
@@ -405,6 +408,7 @@ pub(crate) struct Render {
     pub height: f64,
     pub grid: Option<bool>,
     pub axes: Option<bool>,
+    pub threads: Option<bool>,
     pub labels: Option<RenderLabels>,
     /// Leave the background out: clear pixels around the model, as `solidcraft-cli snapshot --transparent`.
     pub transparent: Option<bool>,

@@ -641,6 +641,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
                 options: fonts,
                 custom: custom.as_deref(),
                 pending: families.is_none().then(|| tr!("sketch_text.loading_fonts")),
+                font_preview: Some(solidcraft_ui_intent::form::FontPreview::Sketch),
                 chosen: &mut chosen_font,
             },
         ),
@@ -744,30 +745,59 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     enter
 }
 
-/// The installed font families, listed once in the background (none on the web).
-pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
-    static FAMILIES: OnceLock<Arc<Vec<String>>> = OnceLock::new();
+/// Installed font families and each family's preferred upright regular face on disk.
+struct InstalledFontIndex {
+    names: Arc<Vec<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    faces: std::collections::HashMap<String, (std::path::PathBuf, u32)>,
+}
+
+static INSTALLED_FONT_INDEX: OnceLock<InstalledFontIndex> = OnceLock::new();
+
+fn start_family_scan(ctx: &egui::Context) {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Some(list) = FAMILIES.get() {
-        return Some(list.clone());
+    if INSTALLED_FONT_INDEX.get().is_some() {
+        return;
     }
     if !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let ctx = ctx.clone();
             let spawned = std::thread::Builder::new().name("font list".into()).spawn(move || {
-                let _ = FAMILIES.set(Arc::new(solidcraft_engine::sketch::installed_families()));
+                let entries = solidcraft_engine::sketch::installed_family_faces();
+                let mut names = Vec::with_capacity(entries.len());
+                let mut faces = std::collections::HashMap::with_capacity(entries.len());
+                for entry in entries {
+                    faces.insert(entry.name.clone(), (entry.path, entry.index));
+                    names.push(entry.name);
+                }
+                let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(names), faces });
                 ctx.request_repaint();
             });
             if spawned.is_err() {
-                let _ = FAMILIES.set(Arc::new(Vec::new()));
+                let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(Vec::new()), faces: std::collections::HashMap::new() });
             }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = FAMILIES.set(Arc::new(Vec::new()));
+        let _ = INSTALLED_FONT_INDEX.set(InstalledFontIndex { names: Arc::new(Vec::new()) });
     }
+}
+
+/// The installed font families, listed once in the background (none on the web).
+pub(crate) fn families(ctx: &egui::Context) -> Option<Arc<Vec<String>>> {
+    if let Some(index) = INSTALLED_FONT_INDEX.get() {
+        return Some(index.names.clone());
+    }
+    start_family_scan(ctx);
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    FAMILIES.get().cloned()
+    INSTALLED_FONT_INDEX.get().map(|index| index.names.clone())
+}
+
+/// O(1) lookup of an installed family's preferred upright regular `(path, face_index)` captured
+/// during [`families`]'s single background scan.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn family_face(name: &str) -> Option<(std::path::PathBuf, u32)> {
+    INSTALLED_FONT_INDEX.get()?.faces.get(name).cloned()
 }
 
 /// Does the font search name a font file rather than filter the list?

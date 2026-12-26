@@ -2040,9 +2040,14 @@ impl AppPanelRuntime {
                     .iter()
                     .find(|declared| declared.id == *panel)
                     .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
-                let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
+                let instance = plugin::instance_for(&workspace.plugin.id, declared)?;
                 placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible, declared.default_height.is_some()));
             }
+        }
+        // Register all declared panels of this plugin so saved workspace layouts that opened an
+        // unplaced panel via `show-panel` restore cleanly on restart.
+        for declared in &workspace.plugin.declarations.panels {
+            self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
         }
         if registered {
             return Ok(());
@@ -2107,6 +2112,8 @@ impl AppPanelRuntime {
                     preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
+                // The declared height is the plugin's, not the user's: a later one may replace it.
+                default_extent: preferred_extent.filter(|_| shown),
             });
             if !shown {
                 continue;
