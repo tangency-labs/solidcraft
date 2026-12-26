@@ -128,6 +128,32 @@ fn a_line_that_ends_at_or_just_over_the_next_sheet_bends_its_own() {
     }
 }
 
+/// The same with the two sheets in different components: the active component's own is not bent for
+/// the 5 mm of the line on it, whichever was made first.
+#[test]
+fn a_line_bends_its_own_sheet_beside_one_of_the_active_component() {
+    for (id, more) in ON_A_LINE {
+        for inner_first in [true, false] {
+            for (active, ends, bent) in [("root", [0.0, 105.0], "Inside"), ("Inner", [95.0, 200.0], "Outside")] {
+                let mut s = design();
+                let outside = |s: &mut Session| plate(s, "Outside", 0.0, [100.0, 0.0], [200.0, 60.0]);
+                if !inner_first {
+                    outside(&mut s);
+                }
+                run(&mut s, "component.create", json!({"name": "Inner", "activate": true}));
+                plate(&mut s, "Inside", 0.0, [0.0, 0.0], [100.0, 60.0]);
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                if inner_first {
+                    outside(&mut s);
+                }
+                run(&mut s, "component.activate", json!({"component": active}));
+                let line = along(ends.map(|x| [x, 30.0, 2.0]), more);
+                assert_eq!(changed(&mut s, id, line), json!([bent]), "{id}, {active} active, inner first: {inner_first}");
+            }
+        }
+    }
+}
+
 /// A line on a sheet's top face, part of it under a smaller cover that rests there, bends the
 /// sheet: the cover holds less than half of the line.
 #[test]

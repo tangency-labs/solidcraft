@@ -2000,8 +2000,8 @@ const TOUCHES: f64 = 2.0;
 const RUNS_ON: f64 = 1e-4;
 
 /// The sheets `on` a fold's or a jog's line (see [`sheet_fits`]) that it may be meant for: the one
-/// its fixed point is on, where that is one of them, and none the line only touches where it runs
-/// on another.
+/// its fixed point is on, where that is one of them, none the line only touches where it runs on
+/// another, and none that holds less than half of it where another holds more.
 fn fold_sheets(doc: &Document, st: &ModelState, kind: &FeatureKind, owner: u64, mut on: Vec<SheetFit>) -> Vec<SheetFit> {
     if on.iter().any(|x| x.off < TOUCHES) {
         on.retain(|x| x.off < TOUCHES);
@@ -2016,6 +2016,10 @@ fn fold_sheets(doc: &Document, st: &ModelState, kind: &FeatureKind, owner: u64, 
     };
     if on.iter().any(holds) {
         on.retain(holds);
+    }
+    // Before whose the sheets are is asked: the component decides only between two that both do.
+    if on.iter().any(|x| x.off == HOLDS_MOST) {
+        on.retain(|x| x.off == HOLDS_MOST);
     }
     on
 }
