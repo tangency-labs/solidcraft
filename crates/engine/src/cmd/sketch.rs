@@ -7054,25 +7054,26 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
-/// The outer curves of the letters "every profile" takes from `sketch`, when a letter there has a
-/// hole of its own and every profile is the default pick; otherwise none. Read before a text is
-/// broken off, for [`keep_letter_holes`].
-fn letter_loops(s: &Session, sketch: u64) -> Vec<Vec<String>> {
+/// The outer curves and holes of the letters "every profile" takes from `sketch`, when a letter
+/// there has a hole of its own and every profile is the default pick; otherwise none. Read before a
+/// text is broken off, for [`keep_letter_holes`].
+fn letter_loops(s: &Session, sketch: u64) -> Vec<(Vec<String>, Vec<Vec<String>>)> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     let counters = solidcraft_sketch::text_counters(&ss.sketch, &ss.profiles);
     if !counters.contains(&true) || solidcraft_doc::default_profile_selection(ss) != ProfileSel::All {
         return Vec::new();
     }
-    ss.profiles.iter().zip(counters).filter(|(_, counter)| !counter).map(|(p, _)| p.outer_curves.clone()).collect()
+    ss.profiles.iter().zip(counters).filter(|(_, counter)| !counter).map(|(p, _)| (p.outer_curves.clone(), p.hole_curves.clone())).collect()
 }
 
 /// A text of `sketch` becomes plain curves. "Every profile" leaves a letter's hole open only while
 /// the letter is a text, so a feature that takes every profile would fill the hole of an O. It
 /// takes the default pick instead, which leaves a loop inside another open whatever drew it; a
 /// feature that cannot hold that one takes the letters still whole, by their curves.
-fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u64, letters: &[Vec<String>], cmd: &str) {
-    let whole: Vec<Vec<String>> = letters.iter().filter(|l| l.iter().all(|id| sk.curve_index(id).is_some())).cloned().collect();
+fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u64, letters: &[(Vec<String>, Vec<Vec<String>>)], cmd: &str) {
+    let whole: Vec<(Vec<String>, Vec<Vec<String>>)> =
+        letters.iter().filter(|(outer, _)| outer.iter().all(|id| sk.curve_index(id).is_some())).cloned().collect();
     if letters.is_empty() {
         return;
     }
@@ -7089,10 +7090,12 @@ fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u6
         let Some(kind) = with(&f.kind, &ProfileSel::DrawnMaterial) else { continue };
         if super::features::check_drawn_material(&kind, cmd).is_ok() {
             f.kind = kind;
-        } else if !whole.is_empty()
-            && let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops: whole.clone(), sides: Vec::new() })
-        {
-            f.kind = kind;
+        } else if !whole.is_empty() {
+            let loops: Vec<Vec<String>> = whole.iter().map(|(outer, _)| outer.clone()).collect();
+            let holes: Vec<Vec<Vec<String>>> = whole.iter().map(|(_, holes)| holes.clone()).collect();
+            if let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops, sides: Vec::new(), holes }) {
+                f.kind = kind;
+            }
         }
     }
 }
