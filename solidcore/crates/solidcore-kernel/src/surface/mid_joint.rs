@@ -3307,8 +3307,8 @@ mod tests {
             inner: 30.0,
             ..c
         };
-        assert!(none(&[whole.clone()], &small));
-        assert!(foot_onto_circle(&[whole.clone()], &c, f64::NAN).is_err());
+        assert!(none(std::slice::from_ref(&whole), &small));
+        assert!(foot_onto_circle(std::slice::from_ref(&whole), &c, f64::NAN).is_err());
         assert!(foot_onto_circle(&[whole], &JointCircle { radius: 1.0, ..c }, 1e-6).is_err());
     }
 
