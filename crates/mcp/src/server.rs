@@ -20,6 +20,7 @@ use solidcraft_mcp_server::{Incoming, Work, cancelled_notification, read_message
 use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
+use crate::feedback::Feedback;
 use crate::options::Options;
 use crate::tools::{ASSISTANT_TOOLS, CONJURE_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
 #[cfg(not(target_arch = "wasm32"))]
@@ -661,6 +662,9 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// The design as the agent's last call left it, for the design feedback block
+    /// ([`Options::design_feedback`]).
+    feedback: Feedback,
     /// Where each step that gets a `delta` is logged (`--step-log`).
     step_log: Option<crate::StepLog>,
     /// Per-session named checkpoint bookmarks (`checkpoint` / `restore_checkpoint`).
@@ -855,7 +859,9 @@ impl Tools for Agent {
     fn instructions(&self) -> String {
         let effective = self.options.or(self.app_options.unwrap_or_default());
         let instructions = instructions_for(effective);
-        format!("{instructions} Backend: {}.", self.backend.describe())
+        // Turned on in the app instead, the first block says it (`Feedback::after`).
+        let feedback = if self.options.design_feedback { format!("\n\n{}", crate::feedback::ABOUT) } else { String::new() };
+        format!("{instructions}{feedback} Backend: {}.", self.backend.describe())
     }
 
     fn list(&mut self) -> Vec<Value> {
@@ -893,6 +899,12 @@ impl Tools for Agent {
     }
 
     fn call_with_progress(&mut self, name: &str, args: &Value, progress: Option<&ProgressReporter>) -> Value {
+        // What the design is before the call, for the feedback block (only when it is on).
+        let design_before = if self.options().design_feedback && !matches!(name, "running" | "pending" | "quit_app") {
+            self.feedback.before(self.backend.as_mut())
+        } else {
+            None
+        };
         // The open design's folder counts, and goes on counting for the rest of this run when a
         // save-as or open moves the design elsewhere (#7181).
         let open = self.backend.design_path();
@@ -1009,6 +1021,11 @@ impl Tools for Agent {
         } else {
             None
         };
+        // What the call did to the design, and what changed in it since the agent's last call.
+        if let Some(before) = design_before {
+            let done = !ctx.is_cancelled() && !Self::result_unavailable(&result);
+            self.feedback.after(self.backend.as_mut(), before, done, &mut result);
+        }
         if self.options.structured {
             structure(&mut result);
         }
@@ -1291,6 +1308,7 @@ impl Server {
             own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            feedback: Feedback::default(),
             step_log: None,
             checkpoints: crate::conjure::CheckpointStore::default(),
             defer_remote_baseline: false,
@@ -1323,6 +1341,10 @@ impl Server {
     /// turn an option on too ([`Server::options`]).
     pub fn with_options(mut self, options: Options) -> Self {
         let agent = self.inner.tools();
+        if options.design_feedback {
+            // The instructions describe the block.
+            agent.feedback.explained();
+        }
         agent.options = options;
         // Until something is listed, a call shapes its reply by these: one answered on the side
         // channel never asks for a definition first (#30774).

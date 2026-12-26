@@ -60,6 +60,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("inspect.tolerance_stack", "arithmetic over the given contributors"),
     ("model.body_features", "walks the evaluated timeline's bodies, no geometry computed"),
     ("model.control_net", "one face's control net"),
+    ("model.health", "lists the evaluation's messages and the undo history, which a copy does not have"),
     ("model.threads", "lists the threads the evaluation holds"),
     ("joint.inspect", "the joints' records and values, no geometry computed"),
     ("frame.end_plate.inspect", "one end plate's record"),

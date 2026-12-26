@@ -459,6 +459,7 @@ model.body_features               a listing of the model's timeline per body; cr
 model.control_net                 exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs and solidcore-ops surface_cvs tests
 model.edges                       a listing of the model's topology
 model.faces                       a listing of the model's topology
+model.health                      read-only query: tested in crates/engine/src/cmd/health_tests.rs and crates/engine/src/schema/inspect_tests.rs
 model.mesh                        a plugin's bounded copy of a body's display mesh; crates/engine/src/plugin/tests.rs
 model.select                      a read-only query of the model's faces and edges; crates/engine/src/cmd/model_select_tests.rs
 model.threads                     a listing of the model's topology

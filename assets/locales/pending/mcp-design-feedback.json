@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.model_health": "Design Health",
+    "ui.mcp_design_feedback": "Design feedback",
+    "ui.mcp_design_feedback_note": "Tool results tell agents connected through the MCP server, and the Assistant's agent, what each call broke or mended in the design and what you changed in the window between their calls. Applies to agent sessions started after the change; --design-feedback also turns it on."
+  },
+  "ar": {
+    "cmd.model_health": "حالة التصميم",
+    "ui.mcp_design_feedback": "ملاحظات التصميم",
+    "ui.mcp_design_feedback_note": "تُخبر نتائج الأدوات الوكلاء المتصلين عبر خادم MCP، وكذلك وكيل المساعد، بما أفسده كل استدعاء أو أصلحه في التصميم، وبما غيّرته أنت في النافذة بين استدعاءاتهم. ينطبق ذلك على جلسات الوكلاء التي تبدأ بعد التغيير؛ ويمكن تفعيله أيضًا بالخيار --design-feedback."
+  },
+  "de": {
+    "cmd.model_health": "Designzustand",
+    "ui.mcp_design_feedback": "Design-Rückmeldung",
+    "ui.mcp_design_feedback_note": "Werkzeugergebnisse teilen Agenten, die über den MCP-Server verbunden sind, und dem Agenten des Assistenten mit, was jeder Aufruf im Design beschädigt oder repariert hat und was Sie zwischen den Aufrufen im Fenster geändert haben. Gilt für Agentensitzungen, die nach der Änderung beginnen; --design-feedback schaltet dies ebenfalls ein."
+  },
+  "he": {
+    "cmd.model_health": "מצב התכן",
+    "ui.mcp_design_feedback": "משוב על התכן",
+    "ui.mcp_design_feedback_note": "תוצאות הכלים מדווחות לסוכנים שמחוברים דרך שרת ה-MCP, וגם לסוכן של העוזר, מה כל קריאה קלקלה או תיקנה בתכן ומה שינית בחלון בין הקריאות שלהם. חל על הפעלות סוכן שמתחילות אחרי השינוי; גם --design-feedback מפעיל את האפשרות."
+  },
+  "ja": {
+    "cmd.model_health": "設計の状態",
+    "ui.mcp_design_feedback": "設計フィードバック",
+    "ui.mcp_design_feedback_note": "MCP サーバー経由で接続したエージェントとアシスタントのエージェントに、各呼び出しが設計の何を壊し何を直したか、また呼び出しの合間にウィンドウで行った変更を、ツールの結果で伝えます。変更後に開始したエージェントのセッションに適用されます。--design-feedback でもオンになります。"
+  },
+  "ko": {
+    "cmd.model_health": "설계 상태",
+    "ui.mcp_design_feedback": "설계 피드백",
+    "ui.mcp_design_feedback_note": "도구 결과를 통해 MCP 서버로 연결된 에이전트와 어시스턴트의 에이전트에 각 호출이 설계에서 무엇을 망가뜨리거나 고쳤는지, 그리고 호출 사이에 사용자가 창에서 무엇을 변경했는지 알려 줍니다. 변경 후 시작한 에이전트 세션에 적용되며, --design-feedback으로도 켤 수 있습니다."
+  },
+  "vi": {
+    "cmd.model_health": "Tình trạng thiết kế",
+    "ui.mcp_design_feedback": "Phản hồi về thiết kế",
+    "ui.mcp_design_feedback_note": "Kết quả công cụ cho các tác nhân kết nối qua máy chủ MCP, và cả tác nhân của Trợ lý, biết mỗi lượt gọi đã làm hỏng hoặc sửa được gì trong thiết kế và bạn đã thay đổi gì trong cửa sổ giữa các lượt gọi của chúng. Áp dụng cho các phiên tác nhân bắt đầu sau khi thay đổi; --design-feedback cũng bật tùy chọn này."
+  },
+  "zh": {
+    "cmd.model_health": "设计状态",
+    "ui.mcp_design_feedback": "设计反馈",
+    "ui.mcp_design_feedback_note": "工具结果会告诉通过 MCP 服务器连接的智能体以及助手的智能体：每次调用在设计中破坏或修复了什么，以及在它们两次调用之间你在窗口中做了哪些更改。对更改之后开始的智能体会话生效；--design-feedback 也可开启。"
+  }
+}

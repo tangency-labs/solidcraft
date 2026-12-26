@@ -1762,6 +1762,20 @@ fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 }
 
+/// `model.health` answers to its output schema, with no feature failing and with one.
+#[test]
+fn model_health_replies_match_its_schema() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    matches::<crate::schema::inspect::ModelHealth>("model.health", &run(&mut s, "model.health", json!({})), false);
+    run(&mut s, "parameters.add", json!({"name": "T", "expression": "1", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10}));
+    run(&mut s, "solid.shell", json!({"faces": [[10, 5, 10]], "thickness": "T"}));
+    run(&mut s, "parameters.change", json!({"name": "T", "expression": "30"}));
+    let reply = run(&mut s, "model.health", json!({}));
+    matches::<crate::schema::inspect::ModelHealth>("model.health", &reply, false);
+    assert_eq!(reply["errors"].as_array().map(Vec::len), Some(1), "{reply}");
+}
+
 /// #31762: `inspect.measure` counts (`count_only`) and pages (`limit`/`offset`) bodies, and
 /// `document.inspect` pages bodies and timeline; without them the replies are as before.
 #[test]

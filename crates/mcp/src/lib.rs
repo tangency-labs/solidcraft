@@ -14,6 +14,7 @@ mod backend;
 mod batch_report;
 mod code_mode;
 mod conjure;
+mod feedback;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
@@ -42,12 +43,14 @@ pub use backend::Remote;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::SubscribeOutcome;
 pub use conjure::CheckpointStore;
+pub use feedback::PREFIX as FEEDBACK_PREFIX;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;
 pub use options::COMPACT_FLAG;
 pub use options::CONJURE_FLAG;
 pub use options::CONJURE_TEXT_ONLY_FLAG;
+pub use options::DESIGN_FEEDBACK_FLAG;
 pub use options::Options;
 pub use options::STEP_MODE_ENV;
 pub use options::STEP_MODE_FLAG;
