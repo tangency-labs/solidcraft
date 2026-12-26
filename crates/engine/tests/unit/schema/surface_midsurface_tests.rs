@@ -117,6 +117,23 @@ fn unreadable_limits_and_an_empty_pair_list_are_refused_not_defaulted() {
     assert!(s.model.state().body("Plate").is_some(), "{reply}");
 }
 
+/// An aspect limit past what a design file holds (1e9 either way) was stored in the feature, and
+/// the design then did not open again: "damaged design: the number 10000000000 is out of range".
+#[test]
+fn an_aspect_limit_past_what_a_design_file_holds_is_refused() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
+    let saved = s.doc.to_json();
+    for min_aspect in [json!(1e10), json!(1e300), json!(-1e10)] {
+        let p = json!({"body": "Plate", "max_thickness": "11 mm", "min_aspect": min_aspect});
+        for id in ["surface.midsurface", "surface.midsurface_analyze"] {
+            let e = s.execute(id, &p).unwrap_err().to_string();
+            assert!(e.contains("`min_aspect`") && e.contains("below 1e9"), "{id} {min_aspect}: {e}");
+        }
+        assert_eq!(s.doc.to_json(), saved, "{min_aspect}: a refused call changed the design");
+    }
+}
+
 /// A plate 40 x 30 x 10 spans sqrt(1200) / 10 = 3.46 times its thickness: below the default 5
 /// it needs a decision, but with `min_aspect: 0` it is sure and built. The feature keeps the 0,
 /// so its rebuild judges by the same limit, and the warning asks for no decision.
@@ -1404,11 +1421,384 @@ fn a_plate_saved_by_0_69_0_with_a_slit_under_its_rib_rebuilds_whole() {
     assert!(matches!(check(&opened), Ok(solidcraft_kernel::Checked::Failed(_))), "the saved plate has the slit");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    let maker = opened
+        .doc
+        .features
+        .iter()
+        .find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SurfaceMidsurface { .. }))
+        .unwrap_or_else(|| panic!("no midsurface"));
+    assert!(said.contains(&format!("Mid, the midsurface of {}, came out differently", maker.name)), "{said}");
+    assert!(said.contains("Undo shows the rebuilt one instead, and so does Use Rebuilt Body"), "{said}");
     opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
     let (area, warning) = saved_mid(&opened);
     assert!((area - 6000.0).abs() < 1e-6, "rebuilt: {area}");
     assert!(warning.contains("stops inside it"), "{warning}");
     assert_eq!(check(&opened), Ok(solidcraft_kernel::Checked::Passed));
+}
+
+/// #39192: designs the SolidCraft 0.70.0 release CLI saved, each a plate 110 x 60 x 4 (halfway
+/// plane z = 2) with a rib 2 thick, 20 high and 40 long from its edge at x = 30, its midsurface,
+/// and an Offset by 5 of every sheet, `Off0` on. 0.70.0's plate has a slit under the rib, and the
+/// Offsets pick a sheet by its number. Rebuilt whole, the sheets keep those numbers, so each
+/// Offset is of the sheet it was drawn on, when opened and after an edit: the plate 5 up at
+/// z = 7, a rib's sheet (22 high, z = 2 to 24) 5 to the side. The second design has another rib
+/// right across at x = 70, which parts the plate at x = 71.
+#[test]
+fn offsets_saved_by_0_70_0_stay_on_their_sheets_when_the_slit_under_a_rib_goes() {
+    type Sheet = (f64, [f64; 3]);
+    let one: &[Sheet] = &[(110.0 * 60.0, [55.0, 30.0, 7.0]), (40.0 * 22.0, [26.0, 20.0, 13.0])];
+    let two: &[Sheet] =
+        &[(60.0 * 22.0, [76.0, 30.0, 13.0]), (39.0 * 60.0, [90.5, 30.0, 7.0]), (71.0 * 60.0, [35.5, 30.0, 7.0]), (40.0 * 22.0, [26.0, 20.0, 13.0])];
+    for (fixture, sheets) in [("midsurface-one-rib-offsets-0.70.0.sc", one), ("midsurface-two-ribs-offsets-0.70.0.sc", two)] {
+        let mut opened = open_saved(fixture);
+        let shown = |s: &Session, when: &str| {
+            for (i, (area, [x, y, z])) in sheets.iter().enumerate() {
+                let state = s.model.state();
+                let off = state.body(&format!("Off{i}")).unwrap_or_else(|| panic!("{fixture}, {when}: no body Off{i}"));
+                let m = solidcraft_kernel::measure(&off.body).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(off.body.face_count(), 1, "{fixture}, {when}: Off{i}");
+                let (_, at) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+                assert!((m.area - area).abs() < 1e-6, "{fixture}, {when}: Off{i} is {} mm², not {area}", m.area);
+                let off_by = (at.x - x).abs().max((at.y - y).abs()).max((at.z - z).abs());
+                assert!(off_by < 1e-6, "{fixture}, {when}: Off{i} is at {at:?}");
+            }
+        };
+        shown(&opened, "opened");
+        opened.settle_recheck(true);
+        shown(&opened, "after the recheck");
+        opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+        shown(&opened, "rebuilt");
+        assert!(saved_mid(&opened).1.contains("stops inside it"), "{fixture}: the plate is whole");
+    }
+}
+
+/// #39192: an Offset of a Midsurface's sheet follows that sheet through edits, though the sheets
+/// come in another order after them: its saved point still lies on the sheet it was drawn on. A
+/// plate 110 x 60 with a rib 40 long, its sheets offset by 5. The rib 30 long comes before the
+/// plate, as it did in 0.70.0, which put each Offset on the other sheet. The plate 120 long, or
+/// the rib 15 high, 0.70.0 refused.
+#[test]
+fn offsets_of_a_midsurface_follow_their_sheets_through_an_edit() {
+    for (parameter, value, plate, rib) in [
+        ("RibLength", "30", 110.0 * 60.0, 30.0 * 22.0),
+        ("PlateLength", "120", 120.0 * 60.0, 40.0 * 22.0),
+        ("RibHeight", "15", 110.0 * 60.0, 40.0 * 17.0),
+        ("RibHeight", "25", 110.0 * 60.0, 40.0 * 27.0),
+    ] {
+        let mut s = design(&[
+            ("parameters.add", json!({"name": "PlateLength", "value": "110"})),
+            ("parameters.add", json!({"name": "RibLength", "value": "40"})),
+            ("parameters.add", json!({"name": "RibHeight", "value": "20"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": "PlateLength", "width": 60, "height": 4, "body_name": "P"})),
+            (
+                "solid.box",
+                json!({"corner": [30, 0, 4], "length": 2, "width": "RibLength", "height": "RibHeight", "operation": "join", "targets": ["P"]}),
+            ),
+            ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+            ("surface.offset", json!({"faces": [[89, 33, 2]], "distance": 5, "body_name": "OffPlate"})),
+            ("surface.offset", json!({"faces": [[31, 25, 10]], "distance": 5, "body_name": "OffRib"})),
+        ]);
+        let area = |s: &Session, name: &str| {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("{parameter} = {value}: no body {name}"));
+            solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area
+        };
+        assert!((area(&s, "OffPlate") - 6600.0).abs() < 1e-6 && (area(&s, "OffRib") - 880.0).abs() < 1e-6, "as drawn");
+        s.execute("parameters.change", &json!({"name": parameter, "value": value})).unwrap_or_else(|e| panic!("{e}"));
+        let (p, r) = (area(&s, "OffPlate"), area(&s, "OffRib"));
+        assert!((p - plate).abs() < 1e-6 && (r - rib).abs() < 1e-6, "{parameter} = {value}: {p} and {r}, not {plate} and {rib}");
+    }
+}
+
+/// #39192: ribs moved by their spacing, or swapped, put one rib where the other's saved point is.
+/// The number still names the sheet each Offset was drawn on, so each stays with its own rib. A
+/// plate 110 x 60 with a rib right across at `X0` (its sheet 60 x 22) and one 40 long and 25 high
+/// at `X1` (40 x 27), both 2 thick, so that their sheets stand 1 past those.
+#[test]
+fn offsets_of_a_midsurface_stay_on_their_ribs_when_these_trade_places() {
+    for (x0, x1) in [(35.0, 55.0), (35.0, 15.0)] {
+        let mut s = design(&[
+            ("parameters.add", json!({"name": "X0", "value": "15"})),
+            ("parameters.add", json!({"name": "X1", "value": "35"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 4, "body_name": "P"})),
+            ("solid.box", json!({"corner": ["X0", 0, 4], "length": 2, "width": 60, "height": 20, "operation": "join", "targets": ["P"]})),
+            ("solid.box", json!({"corner": ["X1", 0, 4], "length": 2, "width": 40, "height": 25, "operation": "join", "targets": ["P"]})),
+            ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+            ("surface.offset", json!({"faces": [[16, 50, 15]], "distance": 5, "body_name": "OffAcross"})),
+            ("surface.offset", json!({"faces": [[36, 30, 11]], "distance": 5, "body_name": "OffShort"})),
+        ]);
+        let off = |s: &Session, name: &str| {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("X0 = {x0}, X1 = {x1}: no body {name}"));
+            body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"))
+        };
+        for (name, value) in [("X0", x0), ("X1", x1)] {
+            s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        }
+        for (name, area, x) in [("OffAcross", 60.0 * 22.0, x0 + 1.0), ("OffShort", 40.0 * 27.0, x1 + 1.0)] {
+            let (got, at) = off(&s, name);
+            // 5 to one side of its rib: which side is the sheet's own.
+            let beside = (at.x - x).abs();
+            assert!((got - area).abs() < 1e-6 && (beside - 5.0).abs() < 1e-6, "X0 = {x0}, X1 = {x1}: {name} is {got} mm² at {at:?}");
+            assert!(!doubtful(&s, name), "X0 = {x0}, X1 = {x1}: {name} is told by its walls");
+        }
+    }
+}
+
+/// Whether the Offset `name` says that more than one sheet of the Midsurface can be its own.
+fn doubtful(s: &Session, name: &str) -> bool {
+    off_warning(s, name).contains("check that this is still on the right sheet")
+}
+
+/// The design saved by a build before `sheet_walls`, without the walls of the sheets picked, and
+/// opened by this one, which finds them again.
+fn opened_without_sheet_walls(s: &Session) -> Session {
+    let mut doc = (*s.doc).clone();
+    assert!(doc.features.iter().any(|f| !f.sheet_walls.is_empty()), "a pick keeps the walls of its sheet");
+    doc.features.iter_mut().for_each(|f| f.sheet_walls.clear());
+    let doc = solidcraft_doc::Document::from_json(&doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
+    let s = Session::opened_at(doc, None, None);
+    assert!(s.doc.features.iter().any(|f| !f.sheet_walls.is_empty()), "the opened design keeps the walls");
+    s
+}
+
+/// What the feature that made the body `name` warns of.
+fn off_warning(s: &Session, name: &str) -> String {
+    let state = s.model.state();
+    let made = state.body(name).unwrap_or_else(|| panic!("no body {name}")).feature;
+    s.model.result(made).and_then(|r| r.warning.clone()).unwrap_or_default()
+}
+
+/// #39192, from the review of its fix: two ribs of one size, 25 long and 20 high at x = 15 and
+/// x = 30 on a plate 130 x 60 x 3. Made 25 high, the second's sheet (25 x 26.5) comes before the
+/// first's, so the numbers trade places and nothing but the walls tells the two apart. One then cut
+/// short of its Offset's saved point (#39456) keeps its own too.
+#[test]
+fn offsets_of_a_midsurface_stay_on_ribs_of_one_size() {
+    let picks = [("OffFirst", [16.0, 12.0, 14.0]), ("OffSecond", [31.0, 20.0, 14.0]), ("OffPlate", [100.0, 40.0, 1.5])];
+    // The same in a design saved without the walls of the sheets picked: as it opens, number, point
+    // and walls agree.
+    let edits: [&[(&str, f64)]; 4] = [&[("H1", 25.0)], &[("H0", 25.0)], &[("X1", 45.0), ("X0", 30.0)], &[("H1", 25.0), ("L1", 15.0)]];
+    for (edit, kept) in edits.iter().flat_map(|edit| [(*edit, false), (*edit, true)]) {
+        let mut size = std::collections::BTreeMap::from([("X0", 15.0), ("X1", 30.0), ("L0", 25.0), ("L1", 25.0), ("H0", 20.0), ("H1", 20.0)]);
+        let mut commands: Vec<(&str, Value)> =
+            size.iter().map(|(name, value)| ("parameters.add", json!({"name": name, "value": value.to_string()}))).collect();
+        commands.push(("solid.box", json!({"corner": [0, 0, 0], "length": 130, "width": 60, "height": 3, "body_name": "P"})));
+        for k in 0..2 {
+            commands.push((
+                "solid.box",
+                json!({"corner": [format!("X{k}"), 0, 3], "length": 2, "width": format!("L{k}"), "height": format!("H{k}"), "operation": "join", "targets": ["P"]}),
+            ));
+        }
+        commands.push(("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})));
+        commands.extend(picks.iter().map(|(name, at)| ("surface.offset", json!({"faces": [at], "distance": 5, "body_name": name}))));
+        let mut s = design(&commands);
+        if !kept {
+            s = opened_without_sheet_walls(&s);
+        }
+        for (name, value) in edit {
+            size.insert(name, *value);
+            s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let off = |name: &str| {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("{edit:?}: no body {name}"));
+            body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"))
+        };
+        for (name, x, long, high) in [("OffFirst", "X0", "L0", "H0"), ("OffSecond", "X1", "L1", "H1")] {
+            let ((area, at), want) = (off(name), size[long] * (size[high] + 1.5));
+            assert!((area - want).abs() < 1e-6, "{edit:?}: {name} is {area} mm², not {want}");
+            assert!(((at.x - size[x] - 1.0).abs() - 5.0).abs() < 1e-6, "{edit:?}: {name} is at {at:?}");
+            assert!(!doubtful(&s, name), "{edit:?}, walls kept: {kept}: {name}");
+        }
+        let (area, at) = off("OffPlate");
+        assert!((area - 7800.0).abs() < 1e-6 && ((at.z - 1.5).abs() - 5.0).abs() < 1e-6, "{edit:?}: the plate's is {area} mm² at {at:?}");
+    }
+}
+
+/// #39192: two ribs of one size, 30 long and 12 high on a plate 150 x 70 x 4, trade places before
+/// their sheets are picked. Each sheet is then where the other's walls were when the Midsurface was
+/// made. The picks keep the walls their sheets are between, so after each of a row of edits, a
+/// saved copy opened again among them, each rib keeps its own Offset (30 x (its height + 2), 5
+/// beside it) and nothing is in doubt.
+#[test]
+fn an_offset_picked_after_the_ribs_traded_places_stays_on_its_rib() {
+    let mut s = ribs_that_traded_places();
+    let mut size = std::collections::BTreeMap::from([("X0", 29.0), ("X1", 14.0), ("H0", 12.0), ("H1", 12.0)]);
+    for (name, value) in [("X1", 17.0), ("H0", 15.0), ("X0", 14.0), ("X1", 29.0), ("H1", 18.0), ("X0", 44.0), ("H0", 12.0)] {
+        size.insert(name, value);
+        s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        if name == "H1" {
+            let saved = s.doc.to_json();
+            assert!(saved.contains("sheet_walls"), "the picks are saved with their walls");
+            s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+        }
+        for (body, x, high) in [("OffFirst", "X0", "H0"), ("OffSecond", "X1", "H1")] {
+            let state = s.model.state();
+            let made = state.body(body).unwrap_or_else(|| panic!("no body {body}"));
+            let (area, at) = made.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+            let want = 30.0 * (size[high] + 2.0);
+            assert!((area - want).abs() < 1e-6, "{name} = {value}: {body} is {area} mm², not {want}");
+            assert!(((at.x - size[x] - 1.0).abs() - 5.0).abs() < 1e-6, "{name} = {value}: {body} is at {at:?}");
+            assert!(!doubtful(&s, body), "{name} = {value}: {body} is told by its walls");
+        }
+    }
+}
+
+/// #39192: the same design saved without the walls of the sheets picked, as 0.71.0 saves it. Walls
+/// and number do not agree, and 0.71.0 had the number right. Opened, each rib keeps its own Offset
+/// (30 x 14, 5 beside it) through every edit, also one that puts it where the other was, and says
+/// that it could be the other's until its sheet is picked again.
+#[test]
+fn an_offset_saved_without_its_walls_says_it_can_be_another_ribs_until_picked_again() {
+    let mut s = opened_without_sheet_walls(&ribs_that_traded_places());
+    let on_its_rib = |s: &Session, name: &str, x: f64| {
+        let state = s.model.state();
+        let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+        let (area, at) = body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+        assert!((area - 420.0).abs() < 1e-6 && ((at.x - x).abs() - 5.0).abs() < 1e-6, "{name} is {area} mm² at {at:?}");
+    };
+    for (name, value, first, second) in [("X1", 17.0, 30.0, 18.0), ("X0", 44.0, 45.0, 18.0), ("X1", 29.0, 45.0, 30.0), ("X0", 14.0, 15.0, 30.0)] {
+        s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        for (body, x) in [("OffFirst", first), ("OffSecond", second)] {
+            on_its_rib(&s, body, x);
+            assert!(doubtful(&s, body), "{name} = {value}: {body} could be the other rib's");
+        }
+    }
+    let id = s.model.state().body("OffSecond").unwrap_or_else(|| panic!("no body")).feature;
+    s.execute("timeline.edit", &json!({"feature": id, "set": {"faces": [[30, 9, 11]]}})).unwrap_or_else(|e| panic!("{e}"));
+    let kept = s.doc.feature(id).map(|f| f.sheet_walls.clone()).unwrap_or_default();
+    assert!(matches!(kept.as_slice(), [walls] if !walls.unsure), "the new pick keeps its walls: {kept:?}");
+    for x in [17.0, 20.0, 32.0] {
+        s.execute("parameters.change", &json!({"name": "X1", "value": x.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        on_its_rib(&s, "OffSecond", x + 1.0);
+        assert!(!doubtful(&s, "OffSecond"), "X1 = {x}: picked again, its walls tell");
+    }
+}
+
+/// Two ribs of one size at x = `X0` and `X1`, `H0` and `H1` high, that trade places (14 and 29)
+/// between the Midsurface and the Offsets of their sheets, `OffFirst` and `OffSecond`.
+fn ribs_that_traded_places() -> Session {
+    let rib = |x: &str, h: &str| json!({"corner": [x, 0, 4], "length": 2, "width": 30, "height": h, "operation": "join", "targets": ["P"]});
+    design(&[
+        ("parameters.add", json!({"name": "X0", "value": "14"})),
+        ("parameters.add", json!({"name": "X1", "value": "29"})),
+        ("parameters.add", json!({"name": "H0", "value": "12"})),
+        ("parameters.add", json!({"name": "H1", "value": "12"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 150, "width": 70, "height": 4, "body_name": "P"})),
+        ("solid.box", rib("X0", "H0")),
+        ("solid.box", rib("X1", "H1")),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("parameters.change", json!({"name": "X0", "value": "29"})),
+        ("parameters.change", json!({"name": "X1", "value": "14"})),
+        ("surface.offset", json!({"faces": [[30, 9, 11]], "distance": 5, "body_name": "OffFirst"})),
+        ("surface.offset", json!({"faces": [[15, 9, 11]], "distance": 5, "body_name": "OffSecond"})),
+    ])
+}
+
+/// #39192: two ribs in line, 20 and 24 long at x = 30 on a plate 110 x 60 x 3, have one halfway
+/// plane, so the walls leave both. Moved to x = 36, the point moved with them is on its own only.
+#[test]
+fn offsets_of_a_midsurface_stay_on_ribs_in_line() {
+    let rib = |y: f64, long: f64| json!({"corner": ["X", y, 3], "length": 2, "width": long, "height": 20, "operation": "join", "targets": ["P"]});
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "X", "value": "30"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 3, "body_name": "P"})),
+        ("solid.box", rib(0.0, 20.0)),
+        ("solid.box", rib(36.0, 24.0)),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[31, 6, 8]], "distance": 5, "body_name": "Off20"})),
+        ("surface.offset", json!({"faces": [[31, 53, 8]], "distance": 5, "body_name": "Off24"})),
+        ("surface.offset", json!({"faces": [[89, 32, 1.5]], "distance": 5, "body_name": "OffPlate"})),
+    ]);
+    s.execute("parameters.change", &json!({"name": "X", "value": "36"})).unwrap_or_else(|e| panic!("{e}"));
+    for (name, area) in [("Off20", 20.0 * 21.5), ("Off24", 24.0 * 21.5), ("OffPlate", 110.0 * 60.0)] {
+        let state = s.model.state();
+        let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+        let got = solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area;
+        assert!((got - area).abs() < 1e-6 && !doubtful(&s, name), "{name} is {got} mm², not {area}");
+    }
+}
+
+/// #39192: ribs in a U, 2 thick, from the edge of a plate 160 x 50 x 4 cut its sheet in two, at one
+/// height and over one underside: 48 x 36.966 inside the U, the rest outside it, each up to the
+/// middle of the ribs. Ribs 22 instead of 12 high change the order of the sheets. Only the upper
+/// walls tell the two apart, so each Offset stays on its own part, with nothing in doubt, also in a
+/// design saved without the walls.
+#[test]
+fn offsets_of_a_plate_that_ribs_part_in_two_stay_on_their_parts() {
+    let rib = |corner: Value, length: f64, width: f64| json!({"corner": corner, "length": length, "width": width, "height": "H", "operation": "join", "targets": ["P"]});
+    let made = design(&[
+        ("parameters.add", json!({"name": "H", "value": "12"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 50, "height": 4, "body_name": "P"})),
+        ("solid.box", rib(json!([30, 0, 4]), 2.0, 37.966)),
+        ("solid.box", rib(json!([78, 0, 4]), 2.0, 37.966)),
+        ("solid.box", rib(json!([30, 35.966, 4]), 48.0, 2.0)),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[141.7, 28.5, 2]], "distance": 5, "body_name": "Outside"})),
+        ("surface.offset", json!({"faces": [[66.8, 12.2, 2]], "distance": 5, "body_name": "Inside"})),
+    ]);
+    let inside = 48.0 * 36.966;
+    for mut s in [opened_without_sheet_walls(&made), made] {
+        for high in ["12", "22", "9"] {
+            s.execute("parameters.change", &json!({"name": "H", "value": high})).unwrap_or_else(|e| panic!("{e}"));
+            for (name, area) in [("Inside", inside), ("Outside", 160.0 * 50.0 - inside)] {
+                let state = s.model.state();
+                let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+                let got = solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area;
+                assert!((got - area).abs() < 1e-3, "H = {high}: {name} is {got} mm², not {area}");
+                assert!(!doubtful(&s, name), "H = {high}: {name} is told by its upper wall");
+            }
+        }
+    }
+}
+
+/// #39192: a wall cut shorter than the saved point is not the one picked there, though the two are
+/// parallel. A plate 160 x 50 x 3 with a rib 2 thick along its edge x = 0 and one 40 long at
+/// x = 30, both 12 high; an Offset by 5 of the first's sheet, picked 44 along it, past the other's
+/// end. Both ribs 22 high, their sheets change places in the order: the Offset stays on the one at
+/// the edge, 50 x 23.5.
+#[test]
+fn an_offset_of_a_midsurface_does_not_go_to_a_shorter_rib() {
+    let mut s = design(&[
+        ("parameters.add", json!({"name": "H", "value": "12"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 50, "height": 3, "body_name": "P"})),
+        ("solid.box", json!({"corner": [0, 0, 3], "length": 2, "width": 50, "height": "H", "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [30, 0, 3], "length": 2, "width": 40, "height": "H", "operation": "join", "targets": ["P"]})),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[1, 44, 7.3]], "distance": 5, "body_name": "Off"})),
+    ]);
+    let off = |s: &Session| {
+        let state = s.model.state();
+        let body = state.body("Off").unwrap_or_else(|| panic!("no body Off"));
+        body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"))
+    };
+    let (area, _) = off(&s);
+    assert!((area - 50.0 * 13.5).abs() < 1e-6 && off_warning(&s, "Off").is_empty(), "as drawn: {area}");
+    s.execute("parameters.change", &json!({"name": "H", "value": "22"})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, at) = off(&s);
+    assert!((area - 50.0 * 23.5).abs() < 1e-6 && ((at.x - 1.0).abs() - 5.0).abs() < 1e-6, "{area} at {at:?}");
+    assert!(!doubtful(&s, "Off"), "its walls tell");
+}
+
+/// #39192: `midsurface-swapped-offset-0.70.0.sc` is that plate with its rib cut from 40 to 30 long
+/// by the 0.70.0 release CLI, which put the plate's Offset on the rib's sheet (30 x 22) and saved
+/// it so, the pick still at its point on the plate. It opens as it was saved and says that the
+/// Offset came out differently; rebuilt, the Offset is of the plate, 110 x 60.
+#[test]
+fn an_offset_0_70_0_saved_on_the_wrong_sheet_opens_as_saved_and_says_so() {
+    let mut opened = open_saved("midsurface-swapped-offset-0.70.0.sc");
+    let area = |s: &Session| {
+        let state = s.model.state();
+        let body = state.body("OffPlate").unwrap_or_else(|| panic!("no body OffPlate"));
+        solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area
+    };
+    assert!((area(&opened) - 30.0 * 22.0).abs() < 1e-6, "shown as saved: {}", area(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("OffPlate"), "{said}");
+    assert!((area(&opened) - 30.0 * 22.0).abs() < 1e-6, "kept as saved: {}", area(&opened));
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert!((area(&opened) - 110.0 * 60.0).abs() < 1e-6, "rebuilt: {}", area(&opened));
 }
 
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
