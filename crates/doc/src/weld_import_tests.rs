@@ -24,6 +24,12 @@ fn a_file_of_points_reads_in_any_column_order() {
 }
 
 #[test]
+fn a_file_saved_as_csv_macintosh_reads() {
+    let points = read_points(b"x_mm,y_mm,z_mm,diameter_mm\r1,2,3,5\r4,5,6,5\r").unwrap();
+    assert_eq!(points.iter().map(|p| (p.row, p.point)).collect::<Vec<_>>(), [(2, [1.0, 2.0, 3.0]), (3, [4.0, 5.0, 6.0])]);
+}
+
+#[test]
 fn a_point_becomes_a_resistance_spot_with_the_given_diameter_only() {
     let settings = spot_settings([1.0, 2.0, 3.0], 5.0);
     assert_eq!((settings.weld_type.as_str(), settings.process.as_deref()), ("spot", Some("21")));

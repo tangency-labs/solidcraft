@@ -380,7 +380,8 @@ fn chosen_bodies_leave_the_pictures_out() {
     let corners = [[0.0, 0.0, 30.0], [10.0, 0.0, 30.0], [10.0, 5.0, 30.0], [0.0, 5.0, 30.0]];
     let image = SurfaceMap { sha256: "f00d".into(), bytes: std::sync::Arc::from(tiny_png()) };
     let decals = vec![DecalPlan { name: "Logo".into(), component: 0, local: corners, world: corners, image }];
-    let logo = |built: &export_build::Built| built.ir.geometry.bodies.iter().any(|b| b.name.as_deref() == Some("Logo"));
+    // A picture has no exact shape: it is a mesh of the design's root, under its own name.
+    let logo = |built: &export_build::Built| mesh_names(&built.ir).contains(&"Logo".to_string());
     let mut model = flat("Box", vec![shown(body("Body1", &one))]);
     model.decals = decals;
     let all = cadir(&model);
@@ -559,6 +560,59 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let ir = rhino_model(&exported.bytes);
     let block = ir.geometry.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
     assert_eq!(block.visible, Some(false));
+}
+
+/// The names of the meshes that are geometry of their own (of a definition, not of a body).
+fn mesh_names(ir: &cadmpeg_ir::document::CadIr) -> Vec<String> {
+    use cadmpeg_ir::tessellation::Meshed;
+    let name = |of: &Meshed| match of {
+        Meshed::Definition { name, .. } => name.as_ref().map(|n| n.as_str().to_string()),
+        _ => None,
+    };
+    ir.model.tessellations.iter().filter_map(|t| name(&t.of)).collect()
+}
+
+/// A meshes-only OpenUSD file holds every body's mesh, with its name and its look: cadmpeg's
+/// writer writes a mesh bound to a body only beside the body's exact shape, so each is a mesh of
+/// its component. The needle, placed twice, is written once and referenced.
+#[test]
+fn a_meshes_only_export_writes_every_body_with_its_look() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let mut red = Look::custom([255, 0, 0], 1.0);
+    red.name = "Red".into();
+    model.structure.as_mut().unwrap().parts[1].body.look = Some(red);
+    let options = ExportOptions { meshes_only: true, ..options("design.usda") };
+    let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
+    assert_eq!(mesh_names(&built.ir), ["frame", "needle"]);
+    assert!(built.ir.geometry.bodies.is_empty(), "no body record without an exact shape");
+    let written = export(&model, Format::Usd, &options).unwrap();
+    let usda = String::from_utf8(written.bytes).unwrap();
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    assert_eq!(usda.matches("def Mesh \"").count(), 2, "{usda}");
+    assert!(usda.contains("def Mesh \"frame\"") && usda.contains("def Mesh \"needle\""), "{usda}");
+    let needle = usda.split("def Mesh \"needle\"").nth(1).unwrap();
+    assert!(needle.contains("rel material:binding = ") && needle.contains("/Looks/Red>"), "{usda}");
+}
+
+/// A body hidden in every shown placement stays hidden in a meshes-only file, also when it is named
+/// as its placement, where cadmpeg's writer writes the two as one mesh.
+#[test]
+fn a_hidden_body_of_a_meshes_only_export_stays_hidden() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    for name in ["frame", "Frame:1"] {
+        let mut model = galvanometer(&frame, &needle, &[], 0);
+        let structure = model.structure.as_mut().unwrap();
+        structure.placements.retain(|p| p.component == FRAME);
+        structure.walked = [vec![], vec![FRAME_AT]].into_iter().collect();
+        structure.parts.truncate(1);
+        structure.parts[0].body.definition = name.into();
+        structure.parts[0].hidden_in = 1;
+        let options = ExportOptions { meshes_only: true, ..options("design.usda") };
+        let usda = String::from_utf8(export(&model, Format::Usd, &options).unwrap().bytes).unwrap();
+        assert_eq!(usda.matches("def Mesh \"").count(), 1, "{usda}");
+        assert!(usda.contains("token visibility = \"invisible\""), "{name}: {usda}");
+    }
 }
 
 /// A body with an exact B-rep whose display mesh cannot be made is written as its B-rep alone,
@@ -753,4 +807,18 @@ fn a_placement_hidden_on_one_path_only_is_hidden_there_alone() {
     assert_eq!(needle_one.len(), 2, "{needle_one:?}");
     assert_eq!(needle_one.iter().filter(|v| **v == Some(false)).count(), 1, "{needle_one:?}");
     assert!(!built.warnings.iter().any(|w| w.contains("written shown")), "{:?}", built.warnings);
+}
+
+/// A mesh body (an imported STL) in a STEP file is AP242 tessellated geometry under its own name,
+/// beside the exact shape of the body next to it.
+#[test]
+fn a_step_export_keeps_a_mesh_body() {
+    let (one, two) = (block(Vec3::ZERO), block(Vec3::new(50.0, 0.0, 0.0)));
+    let mut scan = body("Scan", &two);
+    (scan.is_mesh, scan.record) = (true, Err("a mesh body".into()));
+    let written = crate::staged::export_step(&flat("Mixed", vec![shown(body("Box", &one)), shown(scan)]), &options("mixed.step")).unwrap();
+    let step = String::from_utf8(written.bytes).unwrap();
+    assert!(!written.warnings.iter().any(|w| w.contains("body-link-unwritable")), "{:?}", written.warnings);
+    assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), 1);
+    assert!(step.contains("TESSELLATED_SHAPE_REPRESENTATION(") && step.contains("'Scan'"), "{:?}", written.warnings);
 }
