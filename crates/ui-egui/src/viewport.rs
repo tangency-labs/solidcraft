@@ -5654,7 +5654,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             std::collections::HashMap::new()
         };
         // Closed profiles are shaded (lifted off a face they may lie on); a failed sketch has none.
-        let lift = if lies_on_section(app, ss.plane.origin, ss.plane.normal()) { Vec3::ZERO } else { ss.plane.normal() * 0.01 };
+        let on_section = lies_on_section(app, ss.plane.origin, ss.plane.normal());
         let hidden = failed || app.session.visibility.hidden_profiles.contains(&sid) || ss.sketch.view.hide_profile;
         let profiles = if hidden { &[][..] } else { &ss.profiles[..] };
         let profile_fill = sc.color(if faded { faded_colour(c4(tk.profile_fill)) } else { c4(tk.profile_fill) });
@@ -5670,7 +5670,11 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             for tri in display.as_ref().map_or_else(Vec::new, |region| crate::sketch_display::fill_triangles(region, &mut fill_budget)) {
                 for m in &frames {
                     for q in tri {
-                        sc.trans_tri(at(m, ss.plane.to_world(q) + lift), [0.0; 3], profile_fill);
+                        let p = ss.plane.to_world(q);
+                        // By the view's height where this corner is drawn, not at the target.
+                        let height = proj.cam.half_height_at(solidcraft_engine::doc::apply_point(m, p));
+                        let lift = if on_section { Vec3::ZERO } else { ss.plane.normal() * sketch_fill_lift(height) };
+                        sc.trans_tri(at(m, p + lift), [0.0; 3], profile_fill);
                     }
                 }
             }
@@ -6778,7 +6782,7 @@ fn construction_axes_where(shown: &ShownSession<'_>, keep: impl Fn(u64, &str) ->
 
 /// How far an axis through `o` along `d` is drawn: across the model's box `bb` where it passes
 /// it (a little past it either side), at least the origin axes' length around `o`.
-fn axis_span(app: &SolveApp, bb: &solidcraft_engine::geom::Aabb3, o: Vec3, d: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn axis_span(app: &SolveApp, bb: &solidcraft_engine::geom::Aabb3, o: Vec3, d: Vec3) -> (Vec3, Vec3) {
     let h = origin_size(app.cam.half_height()) * AXIS_LEN;
     let (mut lo, mut hi) = (-h, h);
     if !bb.is_empty() {
@@ -8888,9 +8892,9 @@ pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<Sectio
 
 /// The section a Section Analysis dialog `d` would leave if OK were pressed now.
 fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcraft_engine::SectionState {
-    // A section joins those on show, or moves the one opened: until its plane is picked (or
-    // while it cannot be made) the planes on show stay as they are.
-    let Some((_, mut p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
+    // A replacement may preview its last complete plane while waiting for a valid pick.
+    // Without a preview the planes already on show stay as they are.
+    let Some((_, mut p)) = crate::dialogs::preview_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
         return app.session.section_state();
     };
     // Save also keeps the cut as a saved section of the design, which copies the whole design
@@ -10166,6 +10170,20 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .map(|s| (h.clone(), crate::dialogs_assembly::woken_pick(app, snaps, crate::dialogs_move::component_pick(app, h, s))))
         };
         let first = hits.iter().filter(|h| snap_allowed(app, snaps, h)).find_map(take);
+        // The origin axes have a wider hit area than their strokes. A first
+        // section click can already define a cut on a plane under that area.
+        // Select Other keeps all candidates, including the axis.
+        if matches!(&first, Some((Hit::Axis { feature: None, name }, _)) if matches!(name.as_str(), "X" | "Y" | "Z"))
+            && matches!(&d.kind, crate::dialogs::Kind::Section { placement, .. } if placement.target == 0)
+            && d.inputs.first().is_some_and(|input| input.items.is_empty())
+            && !d.extra.contains_key("plane")
+            && let Some(support) =
+                hits.iter().filter(|h| matches!(h, Hit::Plane { .. } | Hit::Face { .. }) && snap_allowed(app, snaps, h)).filter_map(take).find(
+                    |(_, sel)| matches!(crate::dialogs::section::reference(&app.session, sel), Some(crate::dialogs::section::Reference::Support(_))),
+                )
+        {
+            return (Some(support), false);
+        }
         // A profile a body's face hides is still the profiles input's pick (`Dialog::profile_behind`),
         // when its fill is shown: a profile with Show Profile off is not taken through the face.
         let shown_profile = |h: &Hit| matches!(h, Hit::Profile { sketch, .. } if profile_fill_shown(app, *sketch));
@@ -10400,6 +10418,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.refuse(app, why.to_string());
         }
     }
+    crate::dialogs::section::note_point(app, &mut d, hit, &sel);
     if let Some(input) = d.inputs.get_mut(target) {
         input.from_face.retain(|(x, ..)| x != &sel && input.items.contains(x));
         if let Some((kind, from)) = from_face.filter(|_| input.items.contains(&sel)) {
@@ -10722,6 +10741,13 @@ fn hidden_face_outline(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, fac
             }
         }
     }
+}
+
+/// How far a sketch's profile fill is lifted off its plane, so that it shows over a face it lies
+/// on: 0.01 mm, and less in a view under 10 mm tall, where that would draw the fill visibly away
+/// from its outline when the plane is seen at a slant (#37727).
+fn sketch_fill_lift(half_height: f64) -> f64 {
+    (half_height * 0.002).min(0.01)
 }
 
 pub(crate) fn profile_fill(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32) {
@@ -14409,7 +14435,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         {
                             d.prepare_add_pick(&app.session, &sel);
                         }
+                        let before = crate::dialogs_move::before_model_pick(app);
+                        let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
                         dialog_pick(app, &hit, sel);
+                        crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
                     // A member or plate with a row in the list: the row is marked, or taken out.
@@ -14755,6 +14784,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
                 } else if !pen_wheel {
                     crate::context_menu::open(app, p, held_mods);
+                    app.menu.move_point =
+                        app.viewport.hover.as_ref().and_then(|hit| crate::dialogs_move::snapped_point(app, hit, &proj, p)).map(|v| [v.x, v.y, v.z]);
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
@@ -30940,6 +30971,17 @@ mod grid_plane_tests {
             faded_ink * 4 < full_ink,
             "the grid still shows at full strength where the far plane cuts the ground: {faded_ink} against {full_ink}"
         );
+    }
+
+    /// #37727: a fill lifted 0.01 mm off a 0.002 mm profile was drawn five profiles away from its
+    /// outline. The lift is 0.002 of the half height, at most 0.01 mm, which it reaches at a half
+    /// height of 0.01 / 0.002 = 5 mm.
+    #[test]
+    fn a_profile_fills_lift_shrinks_with_a_close_view() {
+        assert_eq!(sketch_fill_lift(50.0), 0.01);
+        assert_eq!(sketch_fill_lift(5.0), 0.01);
+        // 0.001 * 0.002 = 0.000002 mm: a thousandth of a 0.002 mm profile.
+        assert!((sketch_fill_lift(0.001) - 2e-6).abs() < 1e-18);
     }
 
     /// An open sketch has its grid, on its own plane, whatever the Grid switch and the
