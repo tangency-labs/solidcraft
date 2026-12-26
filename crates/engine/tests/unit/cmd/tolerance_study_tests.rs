@@ -446,3 +446,195 @@ fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
     unknown["definition"]["default_process"] = json!("limits_only");
     assert!(run(&unknown)["measures"][0].get("planning").is_none(), "nothing says how the parts spread");
 }
+
+// Limits from drawing dimensions (#36591).
+
+/// A drawing with a bore of 20.000 to 20.021 mm and a shaft of 19.987 to 20.000 mm, both drawn as
+/// 20 mm, and a study of the gap that reads size and limits of both from it.
+fn bore_and_shaft() -> (Session, Value) {
+    let mut s = crate::session();
+    let mut exec = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    for (name, x) in [("bore", 0), ("shaft", 40)] {
+        exec("parameters.add", json!({"name": name, "expression": "20 mm"}));
+        exec("solid.box", json!({"length": name, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name, "operation": "new"}));
+    }
+    let drawing = exec("drawing.create", json!({"name": "Fit"}))["id"].clone();
+    let view = exec("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"}))["view"].clone();
+    let mut add = |x: f64, tolerance: Value| {
+        let added = exec("drawing.dimension.add", json!({"view": view, "kind": {"length": {"edge": [x, 0, 10]}}, "tolerance": tolerance}));
+        assert_eq!(added["value"], 20.0, "{added}");
+        json!({"drawing_dimension": {"drawing": drawing, "dimension": added["dimension"]}})
+    };
+    let bore = add(10.0, json!({"upper": 20.021, "lower": 20}));
+    let shaft = add(50.0, json!({"plus": 0, "minus": 0.013}));
+    let variables = json!([
+        {"id": "bore", "name": "Bore", "nominal": bore, "limits": "from_dimension"},
+        {"id": "shaft", "nominal": shaft, "limits": "from_dimension"}
+    ]);
+    (s, study(variables, &[("bore", 1.0), ("shaft", -1.0)], json!({"lower": "0 mm"})))
+}
+
+/// Changes the dimension that variable `index` of `p` reads.
+fn edit_dimension(s: &mut Session, p: &Value, index: usize, set: Value) {
+    let dimension = &p["definition"]["variables"][index]["nominal"]["drawing_dimension"]["dimension"];
+    s.execute("drawing.dimension.edit", &json!({"dimension": dimension, "set": set})).unwrap_or_else(|e| panic!("{set}: {e}"));
+}
+
+fn worst(r: &Value, lower: f64, upper: f64) {
+    near(&r["measures"][0]["worst_case"]["lower"], lower);
+    near(&r["measures"][0]["worst_case"]["upper"], upper);
+}
+
+fn refusal_in(s: &mut Session, p: &Value) -> String {
+    s.execute("tolerance.study.evaluate", p).unwrap_err().to_string()
+}
+
+/// The issue's example: 20.000 - 20.000 = 0 to 20.021 - 19.987 = 0.034 mm, and 0.046 mm once the bore
+/// may reach 20.033 mm. The nominal sizes stay, and so does a change of the model reach the study.
+#[test]
+fn limits_from_a_drawing_follow_the_drawing() {
+    let (mut s, p) = bore_and_shaft();
+    let r = run_in(&mut s, &p);
+    worst(&r, 0.0, 0.034);
+    near(&r["measures"][0]["nominal"], 0.0);
+    let [bore, shaft] = r["sources"].as_array().unwrap().as_slice() else { panic!("{r}") };
+    assert_eq!((&bore["variable"], &bore["name"], &shaft["variable"]), (&json!("bore"), &json!("Bore"), &json!("shaft")));
+    for (source, index) in [(bore, 0), (shaft, 1)] {
+        assert_eq!(source["drawing_dimension"], p["definition"]["variables"][index]["nominal"]["drawing_dimension"]);
+        assert_eq!((&source["limits_from"], source["nominal"].as_f64()), (&json!("dimension"), Some(20.0)));
+        assert!(source.get("differs").is_none() && source.get("text_overridden").is_none(), "{source}");
+    }
+    assert_eq!(bore["written"], json!({"sizes": {"lower": 20.0, "upper": 20.021}}));
+    assert_eq!(shaft["written"], json!({"deviations": {"lower": -0.013, "upper": 0.0}}));
+    near(&bore["limits"]["upper"], 0.021);
+    near(&shaft["limits"]["lower"], -0.013);
+
+    edit_dimension(&mut s, &p, 0, json!({"tolerance": {"upper": 20.033, "lower": 20}}));
+    let r = run_in(&mut s, &p);
+    worst(&r, 0.0, 0.046);
+    near(&r["measures"][0]["nominal"], 0.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    worst(&run_in(&mut s, &p), 0.0, 0.034);
+
+    // Deviations go with the size, two sizes stay where they are: the shaft is now 20.987 to 21 mm.
+    s.execute("parameters.change", &json!({"name": "shaft", "expression": "21 mm"})).unwrap();
+    worst(&run_in(&mut s, &p), -1.0, -0.966);
+}
+
+/// Typed limits replace the drawing's in the study alone. The reply marks them where they differ, and
+/// `from_dimension` is back at the drawing's present ones.
+#[test]
+fn typed_limits_stay_and_are_marked_where_they_differ_from_the_drawing() {
+    let (mut s, linked) = bore_and_shaft();
+    let mut p = linked.clone();
+    for (limits, differs, upper) in [
+        (json!({"sizes": {"lower": "20 mm", "upper": "20.05 mm"}}), true, 0.063),
+        (deviations("0 mm", "0.021 mm"), false, 0.034),
+        (json!({"sizes": {"lower": "20 mm", "upper": "20021 um"}}), false, 0.034),
+        (json!("exact"), true, 0.013),
+    ] {
+        p["definition"]["variables"][0]["limits"] = limits.clone();
+        let r = run_in(&mut s, &p);
+        worst(&r, 0.0, upper);
+        let source = &r["sources"][0];
+        assert_eq!((&source["limits_from"], &source["differs"]), (&json!("study"), &json!(differs)), "{limits}");
+        assert_eq!(source["written"], json!({"sizes": {"lower": 20.0, "upper": 20.021}}), "{limits}");
+    }
+    p["definition"]["variables"][0]["limits"] = deviations("0 mm", "0.021 mm");
+    edit_dimension(&mut s, &p, 0, json!({"tolerance": {"upper": 20.033, "lower": 20}}));
+    let r = run_in(&mut s, &p);
+    worst(&r, 0.0, 0.034);
+    assert_eq!(r["sources"][0]["differs"], true);
+    worst(&run_in(&mut s, &linked), 0.0, 0.046);
+}
+
+/// What a dimension says that is no lower and upper limit is refused by its reason and never taken for
+/// zero. Its size can still be used with typed limits.
+#[test]
+fn a_dimension_without_two_limits_is_refused_with_the_reason() {
+    let (mut s, p) = bore_and_shaft();
+    for (set, written, why) in [
+        (json!({"tolerance": null}), json!("none"), "no tolerance is written on the dimension"),
+        (json!({"tolerance": {"fit": "H7"}}), json!({"fit": "H7"}), "the fit `H7`, and SolidCraft does not know its limits yet"),
+        (json!({"tolerance": null, "role": "auxiliary"}), json!("auxiliary"), "a reference dimension in parentheses"),
+        (json!({"tolerance": null, "role": "exact"}), json!("exact"), "an exact dimension in a box"),
+    ] {
+        edit_dimension(&mut s, &p, 0, set.clone());
+        for command in ["tolerance.study.evaluate", "tolerance.study.simulate"] {
+            let e = s.execute(command, &p).unwrap_err().to_string();
+            assert!(e.contains(&format!("`{command}`: row 1 `Bore`: `limits`: ")) && e.contains(why), "{set}: {e}");
+        }
+        let mut typed = p.clone();
+        typed["definition"]["variables"][0]["limits"] = deviations("0 mm", "0.021 mm");
+        let r = run_in(&mut s, &typed);
+        worst(&r, 0.0, 0.034);
+        assert_eq!((&r["sources"][0]["written"], r["sources"][0].get("differs")), (&written, None), "{set}");
+    }
+
+    let mut typed = p.clone();
+    typed["definition"]["variables"][0]["nominal"] = json!({"expression": "20 mm"});
+    let e = refusal_in(&mut s, &typed);
+    assert!(e.contains("row 1 `Bore`: `limits`: \"from_dimension\" needs a `nominal` with a `drawing_dimension`"), "{e}");
+}
+
+/// A member of a chain gives its size and no limits.
+#[test]
+fn a_chain_member_gives_a_size_and_no_limits() {
+    let (mut s, mut p) = bore_and_shaft();
+    let source = p["definition"]["variables"][0]["nominal"]["drawing_dimension"].clone();
+    let dimension = solidcraft_doc::ids::decode(source["dimension"].as_str().unwrap()).unwrap();
+    let view = solidcraft_doc::ids::encode(s.drawing("test").unwrap().dimension(dimension).unwrap().view);
+    let kind = json!({"chain": {"points": [[0, 0, 0], [20, 0, 0], [40, 0, 0]]}});
+    let chain = s.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).unwrap()["dimension"].clone();
+    p["definition"]["variables"][0]["nominal"] = json!({"drawing_dimension": {"drawing": source["drawing"], "dimension": chain}});
+    let e = refusal_in(&mut s, &p);
+    assert!(e.contains("row 1 `Bore`: `nominal`: ") && e.contains("requires an explicit member"), "{e}");
+    p["definition"]["variables"][0]["nominal"]["drawing_dimension"]["member"] = json!(0);
+    let e = refusal_in(&mut s, &p);
+    assert!(e.contains("row 1 `Bore`: `limits`: a member of a chain"), "{e}");
+    p["definition"]["variables"][0]["limits"] = deviations("0 mm", "0.021 mm");
+    let r = run_in(&mut s, &p);
+    worst(&r, 0.0, 0.034);
+    assert_eq!(r["sources"][0]["written"], "member");
+}
+
+/// Two variables on one dimension are two parts made to one drawing: they differ by up to the whole
+/// width, 0.021 mm, either way. One variable in both rows is one part, and cancels.
+#[test]
+fn two_variables_on_one_dimension_are_two_parts() {
+    let (mut s, mut p) = bore_and_shaft();
+    p["definition"]["variables"][1]["nominal"] = p["definition"]["variables"][0]["nominal"].clone();
+    let r = run_in(&mut s, &p);
+    worst(&r, -0.021, 0.021);
+    assert_eq!(r["sources"][0]["drawing_dimension"], r["sources"][1]["drawing_dimension"]);
+    p["definition"]["measures"][0]["equation"]["linear"][1]["variable"] = json!("bore");
+    worst(&run_in(&mut s, &p), 0.0, 0.0);
+}
+
+/// Typed text on the sheet is never read, and the reply says that the sheet shows some. A simulation
+/// names its sources too.
+#[test]
+fn typed_text_on_the_sheet_changes_no_limit_and_is_reported() {
+    let (mut s, p) = bore_and_shaft();
+    edit_dimension(&mut s, &p, 0, json!({"override_text": "25 H11"}));
+    let r = run_in(&mut s, &p);
+    worst(&r, 0.0, 0.034);
+    assert_eq!((&r["sources"][0]["text_overridden"], r["sources"][1].get("text_overridden")), (&json!(true), None));
+    let simulated = s.execute("tolerance.study.simulate", &p).unwrap();
+    assert_eq!(simulated["sources"], r["sources"]);
+}
+
+/// A dimension whose geometry or whose drawing is gone stops the study, and the refusal names the variable.
+#[test]
+fn a_lost_dimension_names_the_variable_and_never_uses_an_old_size() {
+    let (mut s, p) = bore_and_shaft();
+    let feature = s.doc.features.last().unwrap().id;
+    s.execute("timeline.delete", &json!({"feature": feature})).unwrap();
+    let shaft = &p["definition"]["variables"][1]["nominal"]["drawing_dimension"]["dimension"];
+    let e = refusal_in(&mut s, &p);
+    assert!(e.contains("row 2 `shaft`: `nominal`: ") && e.contains("lost") && e.contains(shaft.as_str().unwrap()), "{e}");
+    let drawing = &p["definition"]["variables"][1]["nominal"]["drawing_dimension"]["drawing"];
+    s.execute("drawing.delete", &json!({"drawing": drawing})).unwrap();
+    let e = refusal_in(&mut s, &p);
+    assert!(e.contains("row 1 `Bore`: `nominal`: ") && e.contains("drawing not found; restore it or relink this variable"), "{e}");
+}

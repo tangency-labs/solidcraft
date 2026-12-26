@@ -8,13 +8,11 @@ use std::collections::BTreeMap;
 
 use cad_geom::process_spread::ProcessKind;
 use serde_json::Value;
-use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::expr::{Kind, Value as ParameterValue};
 use solidcraft_feature_tolerance::stack::{self, Row, RowInput, RowShare, Settings, Stack, StackRefusal};
 
-use super::CommandSpec;
+use super::{CommandSpec, tolerance_dimension};
 use crate::params::bad;
-use crate::schema::parameters::FailedFeature;
 use crate::schema::tolerance_stack::{
     CoatingEffect, DrawingDimensionReference, MonteCarloSummary, RssSummary, StackContributorInput, StackContributorReport, ToleranceDistribution,
     ToleranceStackParams, ToleranceStackReply, WorstCaseSummary,
@@ -69,66 +67,6 @@ fn refused(why: StackRefusal) -> EngineError {
     bad(CMD, why.to_string())
 }
 
-fn drawing_nominal(s: &Session, sessions: &mut crate::drawing_view::ViewSessions<'_>, source: &DrawingDimensionReference, link: &str) -> Result<f64> {
-    let drawing_id = solidcraft_doc::ids::encode(source.drawing);
-    let dimension_id = solidcraft_doc::ids::encode(source.dimension);
-    let link = format!("{link}: drawing `{drawing_id}`, dimension `{dimension_id}`");
-    let drawing =
-        s.doc.drawing(source.drawing).ok_or_else(|| bad(CMD, format!("{link}: drawing not found; restore it or relink this contributor")))?;
-    let dimension =
-        drawing.dimension(source.dimension).ok_or_else(|| bad(CMD, format!("{link}: dimension not found; restore it or relink this contributor")))?;
-    if dimension.kind.is_angle() {
-        return Err(bad(CMD, format!("{link}: an angular dimension cannot supply a length")));
-    }
-    let view = drawing.resolve_view(dimension.view).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
-    let source_session = s.drawn(drawing, view.source).map_err(|why| bad(CMD, format!("{link}: {why}")))?;
-    // A view whose state cannot be built must not fall back to the currently placed model.
-    let from = sessions.of(&view).map_err(|why| bad(CMD, format!("{link}: view cannot be evaluated: {why}")))?;
-    // View copies only report failures added by the row. A placed model or a failed sketch
-    // can still retain measurable geometry, so inspect the complete resolved rebuild.
-    let failing: Vec<_> = FailedFeature::of(&from.model.results).into_iter().map(|f| f.feature).collect();
-    if let Some(why) = crate::drawing_view::state_reason(source_session, &view, &failing) {
-        return Err(bad(CMD, format!("{link}: repair the view's references: {why}")));
-    }
-    if let Some(name) = failing.first() {
-        return Err(bad(CMD, format!("{link}: repair the failing feature `{name}` before measuring this view")));
-    }
-    let resolved = from
-        .doc
-        .resolve_dimensions(&from.model, drawing, &[source.dimension])
-        .map_err(|why| bad(CMD, format!("{link}: {why}")))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| bad(CMD, format!("{link}: dimension could not be read")))?;
-    if !matches!(resolved.status, Status::Ok | Status::Overridden) {
-        let (status, why, _) = super::drawing_dimension::status_words(resolved.status);
-        return Err(bad(
-            CMD,
-            format!(
-                "{link}: {status}{}. Inspect with drawing.dimension.inspect; repair lost geometry with drawing.dimension.repair",
-                why.map(|why| format!(": {why}")).unwrap_or_default()
-            ),
-        ));
-    }
-    if !resolved.exact {
-        return Err(bad(
-            CMD,
-            format!("{link}: unverified geometry reference. Restore an exact reference or add a new dimension and relink this contributor"),
-        ));
-    }
-    let measured = match source.member {
-        Some(member) => {
-            resolved.members.get(member).map(|member| member.measured).ok_or_else(|| bad(CMD, format!("{link}: member {member} not found")))?
-        }
-        None if resolved.members.is_empty() => resolved.measured.ok_or_else(|| bad(CMD, format!("{link}: no current measurement")))?,
-        None => return Err(bad(CMD, format!("{link}: a chain, baseline or ordinate requires an explicit member"))),
-    };
-    if !measured.value.is_finite() {
-        return Err(bad(CMD, format!("{link}: measurement is not finite")));
-    }
-    Ok(measured.value)
-}
-
 fn resolve_contributor(
     s: &Session,
     sessions: &mut crate::drawing_view::ViewSessions<'_>,
@@ -168,7 +106,10 @@ fn resolve_contributor(
             }
             (v, Some(trimmed.to_string()), None)
         }
-        (None, None, Some(source)) => (drawing_nominal(s, sessions, source, &link)?, None, Some(source.clone())),
+        (None, None, Some(source)) => {
+            let measured = tolerance_dimension::measure(s, sessions, source, "contributor").map_err(|why| bad(CMD, format!("{link}: {why}")))?;
+            (measured.size, None, Some(source.clone()))
+        }
         _ => return Err(bad(CMD, format!("{link}: give exactly one of `nominal`, `parameter` or `drawing_dimension`"))),
     };
 

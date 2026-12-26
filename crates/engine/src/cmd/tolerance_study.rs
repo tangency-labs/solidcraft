@@ -10,6 +10,9 @@
 //! `prediction` and changes nothing about the worst case or `satisfied`. Neither do `shared_effects`
 //! (#36592), which say what variables vary by together, a process's drift, or the `planning_factor`
 //! (#36609), which adds a `planning` range beside the prediction.
+//!
+//! A variable may read its size and its limits from a drawing dimension (`tolerance_dimension`,
+//! #36591). The reply's `sources` say what was read and where the study's own limits differ.
 
 use std::collections::BTreeMap;
 
@@ -25,13 +28,16 @@ use solidcraft_feature_tolerance::study::{
 };
 
 use super::CommandSpec;
+use super::tolerance_dimension::{self, Measured};
+use crate::drawing_view::ViewSessions;
 use crate::params::bad;
+use crate::schema::tolerance_stack::DrawingDimensionReference;
 use crate::schema::tolerance_study::{
     StudyBoundedInput, StudyBoundedShape, StudyCause, StudyContribution, StudyDefinition, StudyEquationInput, StudyExpectedOutside,
-    StudyFromLimitsInput, StudyLimit, StudyLimitPair, StudyLimitsInput, StudyMeasureInput, StudyMeasureReport, StudyNominalInput, StudyNormalInput,
-    StudyOutsideLimits, StudyPlanning, StudyPrediction, StudyProcessInput, StudyProcessReport, StudyProcessShape, StudyProcessSource, StudyRange,
-    StudySharedEffectInput, StudySides, StudyStatus, StudyTarget, StudyVariableInput, StudyVarianceShare, StudyViolation, ToleranceStudyParams,
-    ToleranceStudyReply,
+    StudyFromLimitsInput, StudyLimit, StudyLimitPair, StudyLimitsInput, StudyLimitsSource, StudyMeasureInput, StudyMeasureReport, StudyNominalInput,
+    StudyNormalInput, StudyOutsideLimits, StudyPlanning, StudyPrediction, StudyProcessInput, StudyProcessReport, StudyProcessShape,
+    StudyProcessSource, StudyRange, StudySharedEffectInput, StudySides, StudySourceReport, StudyStatus, StudyTarget, StudyVariableInput,
+    StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -60,23 +66,30 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "definition: {name?, variables: [{id, name?, nominal: {expression: \"30 mm\"|parameter|formula}, limits: {deviations: {lower, upper}}|{sizes: {lower, upper}}|\"exact\", process?, draw_number?: integer, for tolerance.study.simulate}] (1..=256), measures: [{id, name?, equation: {linear: [{variable: id, factor}] (1..=256), constant?: length}, requirement?: {lower?, upper?, target?}, reading?: diametral|radial}] (1..=64), default_process?, shared_effects?: [{name, std_dev, acts_on: [{variable: id, factor}]}], each part of the spread of the normal variables it acts on, planning_factor?: 1..=10}. process: {from_limits: {shape?: normal|uniform|triangular, sigma_level?: number (default 3), drift? | shift_share?: 0..=1}} (default) | {normal: {mean_offset?, std_dev | cp: number, drift?}} | {bounded: {shape?: uniform|triangular, lower, upper}} | \"limits_only\". Lengths are expressions with a unit. A positive factor opens the gap. Reaching a limit meets it. Refusals name the row or measure. \
-     → name?, satisfied, measures: [{id, name, reading?, nominal, worst_case: {lower, upper}, required: {lower?, upper?}, margins: {lower?, upper?}, target?: {value, distance}, status: met|at_limit|violated|open, violations: [{limit: lower|upper, required, actual, by, nominal_outside, causes: [{variable, name, at, size, shift}]}], contributions: [{variable, name, factor, nominal, size_at_lower, size_at_upper, to_lower, to_upper}], prediction?: {mean: {lower, upper}, drift?, std_dev, std_devs, range: {lower, upper}, all_normal, limits_only, variance_shares: [{variable, name, share} | {shared_effect, share}], effective_count?, expected_outside?: {below_ppm, above_ppm, outside_ppm}}, planning?: {factor, allowance, range: {lower, upper}, wider_than_worst_case}}], processes: [{variable, name, source: variable|study|default, from_limits, distribution?, mean?, drift?, std_dev?, ends?: {lower, upper}, outside_limits?: {below_ppm, above_ppm}}], in mm",
+    "definition: {name?, variables: [{id, name?, nominal: {expression: \"30 mm\"|parameter|formula} | {drawing_dimension: {drawing: id, dimension: id, member?: zero-based chain/set member}}, limits: {deviations: {lower, upper}}|{sizes: {lower, upper}}|\"exact\"|\"from_dimension\" (the tolerance written on that dimension), process?, draw_number?: integer, for tolerance.study.simulate}] (1..=256), measures: [{id, name?, equation: {linear: [{variable: id, factor}] (1..=256), constant?: length}, requirement?: {lower?, upper?, target?}, reading?: diametral|radial}] (1..=64), default_process?, shared_effects?: [{name, std_dev, acts_on: [{variable: id, factor}]}], each part of the spread of the normal variables it acts on, planning_factor?: 1..=10}. process: {from_limits: {shape?: normal|uniform|triangular, sigma_level?: number (default 3), drift? | shift_share?: 0..=1}} (default) | {normal: {mean_offset?, std_dev | cp: number, drift?}} | {bounded: {shape?: uniform|triangular, lower, upper}} | \"limits_only\". Lengths are expressions with a unit. A positive factor opens the gap. Reaching a limit meets it. Dimensions are read as they are now, never from text or last_good; a fit code or no tolerance is refused, not taken for 0. Refusals name the row or measure. \
+     → name?, satisfied, measures: [{id, name, reading?, nominal, worst_case: {lower, upper}, required: {lower?, upper?}, margins: {lower?, upper?}, target?: {value, distance}, status: met|at_limit|violated|open, violations: [{limit: lower|upper, required, actual, by, nominal_outside, causes: [{variable, name, at, size, shift}]}], contributions: [{variable, name, factor, nominal, size_at_lower, size_at_upper, to_lower, to_upper}], prediction?: {mean: {lower, upper}, drift?, std_dev, std_devs, range: {lower, upper}, all_normal, limits_only, variance_shares: [{variable, name, share} | {shared_effect, share}], effective_count?, expected_outside?: {below_ppm, above_ppm, outside_ppm}}, planning?: {factor, allowance, range: {lower, upper}, wider_than_worst_case}}], processes: [{variable, name, source: variable|study|default, from_limits, distribution?, mean?, drift?, std_dev?, ends?: {lower, upper}, outside_limits?: {below_ppm, above_ppm}}], sources?: [{variable, name, drawing_dimension, nominal, written: {deviations|sizes: {lower, upper}}|{fit}|none|auxiliary|exact|member, limits: {lower, upper}, limits_from: dimension|study, differs?, text_overridden?}], in mm",
 )];
 
 pub(super) fn refused(why: StudyRefusal) -> EngineError {
     bad(READER, why.to_string())
 }
 
-/// The design's parameters as they are now, read when the first expression names one.
+/// The design's lengths as they are now: its parameters, read when the first expression names one, and
+/// the dimensions of its drawings.
 pub(super) struct Lengths<'a> {
     session: &'a Session,
+    views: ViewSessions<'a>,
     parameters: Option<(BTreeMap<String, ParameterValue>, BTreeMap<String, String>)>,
 }
 
 impl<'a> Lengths<'a> {
     pub(super) fn of(session: &'a Session) -> Self {
-        Self { session, parameters: None }
+        Self { session, views: ViewSessions::new(session), parameters: None }
+    }
+
+    /// The dimension `source` as it reads now, or why it does not.
+    fn measure(&mut self, source: &DrawingDimensionReference) -> std::result::Result<Measured, String> {
+        tolerance_dimension::measure(self.session, &mut self.views, source, "variable")
     }
 
     /// The length in mm that `text` stands for, or why it is none.
@@ -117,11 +130,23 @@ fn note_id<'a>(id: &'a str, index: usize, row: &str, seen: &mut BTreeMap<&'a str
     Ok(())
 }
 
-/// `default` is the study's process, for a variable without its own.
-fn variable(input: &StudyVariableInput, default: Option<&StudyProcessInput>, row: &str, lengths: &mut Lengths) -> Result<Variable> {
-    let mut length = |field: &str, text: &str| lengths.read(text).map_err(|why| bad(READER, format!("{row}: `{field}`: {why}")));
-    let StudyNominalInput::Expression(text) = &input.nominal;
-    let nominal = length("nominal", text)?;
+/// `default` is the study's process, for a variable without its own. A variable linked to a dimension
+/// comes with what it took from it.
+fn variable(
+    input: &StudyVariableInput,
+    default: Option<&StudyProcessInput>,
+    row: &str,
+    lengths: &mut Lengths,
+) -> Result<(Variable, Option<StudySourceReport>)> {
+    let refused = |field: &str, why: String| bad(READER, format!("{row}: `{field}`: {why}"));
+    let (nominal, linked) = match &input.nominal {
+        StudyNominalInput::Expression(text) => (lengths.read(text).map_err(|why| refused("nominal", why))?, None),
+        StudyNominalInput::DrawingDimension(source) => {
+            let measured = lengths.measure(source).map_err(|why| refused("nominal", why))?;
+            (measured.size, Some((source, measured)))
+        }
+    };
+    let mut length = |field: &str, text: &str| lengths.read(text).map_err(|why| refused(field, why));
     let limits = match &input.limits {
         StudyLimitsInput::Exact => Limits::default(),
         StudyLimitsInput::Deviations(StudyLimitPair { lower, upper }) => {
@@ -135,6 +160,13 @@ fn variable(input: &StudyVariableInput, default: Option<&StudyProcessInput>, row
             }
             Limits { lower: lower - nominal, upper: upper - nominal }
         }
+        StudyLimitsInput::FromDimension => match &linked {
+            Some((_, measured)) => measured.limits().map_err(|why| refused("limits", why))?,
+            None => {
+                let why = "\"from_dimension\" needs a `nominal` with a `drawing_dimension`, whose tolerance it reads";
+                return Err(refused("limits", why.into()));
+            }
+        },
     };
     let mut variable = Variable::new(name(&input.id, input.name.as_ref()), nominal, limits);
     if let Some(input) = chosen_process(input, default) {
@@ -142,7 +174,21 @@ fn variable(input: &StudyVariableInput, default: Option<&StudyProcessInput>, row
         variable.drift = drift(input, row, lengths)?;
     }
     variable.draw_number = Some(input.draw_number.unwrap_or_else(|| draw_number(&input.id)));
-    Ok(variable)
+    let source = linked.map(|(dimension, measured)| {
+        let own = !matches!(input.limits, StudyLimitsInput::FromDimension);
+        StudySourceReport {
+            variable: input.id.clone(),
+            name: variable.name.clone(),
+            drawing_dimension: dimension.clone(),
+            nominal,
+            limits: StudyRange { lower: limits.lower, upper: limits.upper },
+            limits_from: if own { StudyLimitsSource::Study } else { StudyLimitsSource::Dimension },
+            differs: if own { measured.differ(limits) } else { None },
+            text_overridden: measured.text_overridden,
+            written: measured.written,
+        }
+    });
+    Ok((variable, source))
 }
 
 /// The process a variable goes by, `None` for the one assumed from its limits. The study's is not for
@@ -240,8 +286,16 @@ fn measure(index: usize, input: &StudyMeasureInput, ids: &BTreeMap<&str, usize>,
     Ok((ClosingDimension { name: name.to_string(), equation, requirement }, target))
 }
 
-/// The checked definition: the study, and each measure's target.
-pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Result<(Study, Vec<Option<f64>>)> {
+/// A definition with its expressions evaluated and its links read.
+pub(super) struct Checked {
+    pub study: Study,
+    /// Each measure's target.
+    pub targets: Vec<Option<f64>>,
+    /// What the variables linked to dimensions took from them.
+    pub sources: Vec<StudySourceReport>,
+}
+
+pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Result<Checked> {
     // Before the rows are looked up, so that a huge request costs no more than reading it.
     if definition.variables.len() > MAX_VARIABLES {
         return Err(refused(StudyRefusal::TooManyVariables));
@@ -254,10 +308,13 @@ pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Resul
     }
     let mut ids = BTreeMap::new();
     let mut variables = Vec::with_capacity(definition.variables.len());
+    let mut sources = Vec::new();
     for (index, input) in definition.variables.iter().enumerate() {
         let row = study::row(index, name(&input.id, input.name.as_ref()));
         note_id(&input.id, index, &row, &mut ids)?;
-        variables.push(variable(input, definition.default_process.as_ref(), &row, lengths)?);
+        let (variable, source) = variable(input, definition.default_process.as_ref(), &row, lengths)?;
+        variables.push(variable);
+        sources.extend(source);
     }
     study::check_variables(&variables).map_err(refused)?;
 
@@ -271,7 +328,8 @@ pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Resul
     }
     let effects = definition.shared_effects.iter().enumerate();
     let shared_effects = effects.map(|(index, input)| shared_effect(index, input, &ids, lengths)).collect::<Result<Vec<_>>>()?;
-    Ok((Study { variables, closing_dimensions, shared_effects, planning_factor: definition.planning_factor }, targets))
+    let study = Study { variables, closing_dimensions, shared_effects, planning_factor: definition.planning_factor };
+    Ok(Checked { study, targets, sources })
 }
 
 /// A shared effect with its variables looked up by id.
@@ -471,7 +529,7 @@ fn report(
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let ToleranceStudyParams { definition } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let (study, targets) = read(&definition, &mut Lengths::of(s))?;
+    let Checked { study, targets, sources } = read(&definition, &mut Lengths::of(s))?;
     let results = study::evaluate(&study).map_err(refused)?;
     for (index, ((dimension, target), result)) in study.closing_dimensions.iter().zip(&targets).zip(&results).enumerate() {
         if target.is_some_and(|target| !(result.closing.nominal - target).is_finite()) {
@@ -492,6 +550,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|(((input, dimension), target), result)| report(input, dimension, target, result, &variables))
             .collect(),
         processes: variables.processes(),
+        sources,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }
