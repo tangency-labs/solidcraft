@@ -167,14 +167,14 @@ pub struct StepFailure<E> {
     pub cause: StepCause<E>,
 }
 
-fn failed<E>(what: &'static str) -> impl FnOnce(E) -> StepFailure<E> {
+pub(super) fn failed<E>(what: &'static str) -> impl FnOnce(E) -> StepFailure<E> {
     move |e| StepFailure {
         what,
         cause: StepCause::Failed(e),
     }
 }
 
-fn nothing<E>(what: &'static str) -> impl FnOnce() -> StepFailure<E> {
+pub(super) fn nothing<E>(what: &'static str) -> impl FnOnce() -> StepFailure<E> {
     move || StepFailure {
         what,
         cause: StepCause::Nothing,

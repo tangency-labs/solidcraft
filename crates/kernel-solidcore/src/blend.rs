@@ -756,6 +756,13 @@ fn carried_on_failure((what, why, cause): FailedStep) -> KernelError {
     }
 }
 
+/// The failure of a round over a hole that cuts a low wall's top edge, at the step `what`, for `why`.
+fn over_bites_failure((what, why, _): FailedStep) -> KernelError {
+    KernelError::Failed(format!(
+        "the round rolls over the wall's top edge, which a hole cuts, and building it open over that hole failed {what}: {why}"
+    ))
+}
+
 /// Whether `rounded` (the blend of `carried`, which extended `c_face` past its outline) built by
 /// rolling off `e`'s other face (`other`) onto a sharp edge of `other`: `other` has no surviving
 /// face in `rounded` and the blend face meets `other`'s far edge (parallel to `along`) at an
@@ -865,6 +872,21 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
         && let Some(kept) = attempts::run_opt("app.carried_on.features_kept", || round_with_features_kept(&steps, &blend))?
     {
         return Ok(Some(kept));
+    // A wall lower than its round whose top edge a hole cuts: the round as it is without the hole,
+    // open over it (solidcraft#41110). Where that round builds but can't be opened over the hole,
+    // none is made with the wall carried on instead: it would end in a ledge along the wall's top.
+    if beside == Beside::Read
+        && let Ok(bites) = solidcore_ops::bites_ordered(ops, order, e, reach)
+        && !bites.is_empty()
+    {
+        match solidcore_ops::blend_over_bites(&steps, body, &bites, &blend) {
+            Ok(solidcore_ops::OverBites::Built(joined)) => return Ok(Some(over_body_alone(joined, body, e))),
+            Ok(solidcore_ops::OverBites::No) => {}
+            Ok(solidcore_ops::OverBites::Refused) => {
+                return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost)));
+            }
+            Err(f) => return Err(over_bites_failure(failed_step(f))),
+        }
     }
     let refused = std::cell::RefCell::new(None);
     let keeping = std::cell::Cell::new(beside == Beside::Unread);
