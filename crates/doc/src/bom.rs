@@ -1215,6 +1215,11 @@ impl<'a> Tree<'a> {
         if !self.doc.adds_mass(&body.name) {
             return Some((0.0, 1));
         }
+        // A surface body encloses nothing until it is stitched. A closed one's faces still add up
+        // to a volume, but Measure and the mass properties give it none.
+        if body.is_closed_sheet() {
+            return Some((0.0, 1));
+        }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
         let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
             Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),

@@ -451,7 +451,7 @@ solidcraft-cli mcp --all-tools
 
 - Every command a script can name is a function taking one object of parameters, with an optional second object of step options (`{expect: {volume_mm3?, tol?, bodies?, bbox?}}`). `cmd(id, params, options?)` reaches any command by id. A command error throws a `CommandError` (`command`, `error.message`) the script may catch.
 - Each command runs as a `batch` step runs: the same parameter check, the same refusals (no tab changes, layout changes or checkpoints inside a script), the same `engine.execute`. Each step that keeps an undo step gets a delta (`deltas: false` turns them off).
-- **Checked:** the run stops at the first wrong step: an uncaught command error, a step whose expectation does not hold, `expect({...})` that does not hold, or a step that leaves the design invalid (a feature that fails now and did not before, a body that no longer encloses a volume; `allow_invalid: true` carries on). Expectations and invalid steps can't be caught by the script. The reply names the step in `failed_step` (step, line, command, why, measured and expected), gives `error` with the line and `source_line`, and the design goes back to the checkpoint taken before the script (`rollback: false` keeps what ran).
+- **Checked:** the run stops at the first wrong step: an uncaught command error, a step whose expectation does not hold, `expect({...})` that does not hold, or a step that leaves the design invalid (a feature that fails now and did not before, a body that no longer encloses a volume; `allow_invalid: true` carries on). Expectations and invalid steps can't be caught by the script. The reply names the step in `failed_step` (step, line, command, why, measured and expected), gives `error` with the line and `source_line`, and `output` with what the script had printed, and the design goes back to the checkpoint taken before the script (`rollback: false` keeps what ran).
 - `dry_run: true` runs and measures every step, returns `steps`, and always goes back. It refuses every command outside the open design (files, documents, app settings, plugins), so it never writes a file.
 - The sandbox has no file, network, process, module loader, clock or `Math.random`. `Math.sin` and the other transcendental functions are solidcore's deterministic ones. `**` is refused, since it would run the platform's `pow`: write `Math.pow`. Limits: an operation budget (deterministic), 256 MB of heap, a 1 MB stack, 20,000 command calls and two minutes; a limit or a cancelled request ends the run with `type: "limit"` or `"cancelled"` and rolls back.
 - `engine.script_types {commands?: [ids or families]}` returns the TypeScript declarations (`.d.ts`) of the functions, generated from the same registry: each command's input schema as its parameter type and its output schema as its result type.
@@ -1053,8 +1053,10 @@ In addition to tools, the MCP server exposes read-only resources, resource templ
 The server advertises `"resources": {"subscribe": true, "listChanged": true}` in its `initialize` capabilities so clients can follow changes with `resources/subscribe` and `resources/unsubscribe`:
 
 - **`resources/subscribe`** (`{"uri": "solidcraft://design"}`) registers the URI for the current
-  session and returns `{}`. Re-subscribing an already subscribed URI is idempotent. Missing or
-  non-string/empty `uri` values fail with JSON-RPC `-32602` (`Invalid params`); unknown URIs fail
+  session and returns `{}`. Any URI `resources/read` serves can be subscribed to, including one
+  made from a resource template (for example `solidcraft://body/{name}`). Re-subscribing an
+  already subscribed URI is idempotent. Missing or non-string/empty `uri` values fail with JSON-RPC
+  `-32602` (`Invalid params`); unknown URIs fail
   with `-32002` (`Resource not found`). Each session allows at most 256 concurrent subscriptions
   (exceeding the limit returns `-32602`).
 - **`resources/unsubscribe`** (`{"uri": "solidcraft://design"}`) removes the URI from the session's
@@ -1066,8 +1068,9 @@ The server advertises `"resources": {"subscribe": true, "listChanged": true}` in
   `undo`, or `redo`).
 - **`notifications/resources/updated`** (`{"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"solidcraft://design"}}`)
   is emitted for each subscribed design resource affected by a revision change (including parameter
-  edits that keep the same bodies and features). Static resources unaffected by design edits, such
-  as `solidcraft://commands`, do not receive spurious `updated` notifications on design edits.
+  edits that keep the same bodies and features). Resources unaffected by design edits
+  (`solidcraft://commands`, `solidcraft://command/{id}` and `solidcraft://skill/{skill}/{file}`)
+  do not receive spurious `updated` notifications on design edits.
 - **No spurious notifications:** read-only calls (`inspect_design`, `measure`, `body_topology`,
   `list_commands`, `describe_command`, `version`, `running`, `pending`, `skill_reference`,
   `crash_reports`), failed edits, rolled-back batches, and `check_parameters` leave the design
@@ -1218,6 +1221,12 @@ still succeeds. Combine numeric and visual checks after each stage:
   with `summary: true` (`volume_mm3`, `bbox`, `faces`, `closed`).
 - **Hole and boss positions:** call `body_topology` with `faces: "cylinders"` to inspect every
   merged cylindrical axis, origin, radius, and extent in a few lines.
+- **Hole spacing:** before export, pass the two cylindrical hole faces as `items` to `measure`.
+  For parallel holes, compare `center_distance` (the distance between the axes) with the
+  spacing on the drawing. For example, if each centre moves 0.04 mm outwards, both stay
+  within 0.05 mm of their targets, but the spacing grows from 40.00 to 40.08 mm. For a
+  drawing that specifies 40.00 ± 0.05 mm, that is 0.03 mm over the limit. Adjust the pitch
+  and measure again.
 - **Assembly overlaps and clearances:** call `execute` with `inspect.clearance` or
   `inspect.interference` (and `inspect.compare` to compare bodies).
 - **Parametric robustness:** call `check_parameters` (`{"set": {"width": "60 mm"}}`) to rebuild,

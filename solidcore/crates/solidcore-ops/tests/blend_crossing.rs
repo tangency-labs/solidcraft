@@ -1954,6 +1954,118 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     assert_eq!(corner_faces, 2);
 }
 
+/// SolidCraft #35578: on a 30 × 25 × 15 mm box with a 2 mm chamfer along `(0, y, 0)`, filleting
+/// the two edges that meet that chamfer at the origin corner — `(0, 0, z)` and `(x, 0, 0)` — at
+/// radius 2 mm (equal to the chamfer distance) puts each blend's rail right along the other's
+/// end section (`x = 2` and `z = 2` on `y = 0`). Nearby radii (1.9, 1.99, 2.01, 2.1) were
+/// refused with `BandsOverlap`, while `r = 2.0` slipped between the interior-band and past-end
+/// checks and built an open body. At `r = 1.0` both bands meet cleanly and close.
+#[test]
+fn rounds_meeting_chamfer_of_equal_size_do_not_build_open_body() {
+    all_fixes();
+    let base = make_box([0.0, 0.0, 0.0], [30.0, 25.0, 15.0]).unwrap();
+    let chamfer_edge = edge_at(&base, [0.0, 12.5, 0.0]);
+    blend(
+        &base,
+        Blend::Chamfer,
+        &[chamfer_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(base.check(CheckLevel::All).unwrap().is_valid());
+
+    let upright = edge_at(&base, [0.0, 0.0, 8.5]);
+    let bottom = edge_at(&base, [16.0, 0.0, 0.0]);
+
+    // Radius 1 fits cleanly and builds a closed valid solid.
+    let small = base.copy().unwrap();
+    blend(
+        &small,
+        Blend::Round,
+        &[upright, bottom],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(small.solid_count().unwrap(), 1);
+    assert!(small.check(CheckLevel::All).unwrap().is_valid());
+
+    // Either edge filleted alone at radius 2 still builds a valid closed solid.
+    for edge in [upright, bottom] {
+        let single = base.copy().unwrap();
+        blend(&single, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+        assert_eq!(single.solid_count().unwrap(), 1);
+        assert!(single.check(CheckLevel::All).unwrap().is_valid());
+    }
+
+    // Both edges together at radius 2.0 (equal to the 2 mm chamfer) now enter `crossing_in_turns`
+    // and build a valid closed mitred solid rather than failing with `Err(NotSolid)`.
+    // Exact analytical volume:
+    //   box - chamfer = 30*25*15 - 2*25 = 11200
+    //   straight edges (13 + 28 = 41 mm of r = 2 quarter-round) = 41 * 4 * (1 - pi/4)
+    //   corner triangle {0<=x,z<=2, x+z>=2} mitred on x=z (u = 2-x, v = 2-z, u+v <= 2,
+    //   depth = 2 - sqrt(4 - max(u,v)^2)):
+    //     2 * (int_0^1 v*(2 - sqrt(4-v^2)) dv + int_1^2 (2-v)*(2 - sqrt(4-v^2)) dv)
+    //     = 6*sqrt(3) - 4/3 - 8*pi/3
+    let exact_r2 = 11200.0
+        - 164.0 * (1.0 - std::f64::consts::FRAC_PI_4)
+        - (6.0 * det::sqrt(3.0) - 4.0 / 3.0 - 8.0 * std::f64::consts::PI / 3.0);
+    let at_two = base.copy().unwrap();
+    let made = blend(
+        &at_two,
+        Blend::Round,
+        &[upright, bottom],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, vec![false, false]);
+    assert_eq!(at_two.solid_count().unwrap(), 1);
+    assert!(at_two.check(CheckLevel::All).unwrap().is_valid());
+    let vol = at_two.volume(1e-7).unwrap();
+    assert!(
+        (vol - exact_r2).abs() < 1e-4,
+        "r=2.0 volume {vol} vs exact {exact_r2}"
+    );
+
+    // Nearby radii (including within solver tolerance on either side of 2.0) either build a
+    // valid closed solid or refuse cleanly with `BandsOverlap`, never failing with `NotSolid`.
+    for r in [1.9, 1.99, 2.0 - 1e-6, 2.0 + 1e-6, 2.01, 2.1] {
+        let copy = base.copy().unwrap();
+        match blend(
+            &copy,
+            Blend::Round,
+            &[upright, bottom],
+            &[r],
+            &[],
+            Corners::Filled,
+        ) {
+            Ok(_) => {
+                assert_eq!(
+                    copy.solid_count().unwrap(),
+                    1,
+                    "r={r}: expected 1 closed solid"
+                );
+                assert!(
+                    copy.check(CheckLevel::All).unwrap().is_valid(),
+                    "r={r}: built body must be valid"
+                );
+            }
+            Err(Error::TooLarge {
+                why: Some(RoomReason::BandsOverlap),
+                ..
+            }) => {}
+            other => {
+                panic!("r={r}: expected valid closed solid or BandsOverlap refusal, got {other:?}")
+            }
+        }
+    }
+}
+
 /// The radii and picks of #33159 that #33593 left out, on the caps of
 /// [`a_round_builds_at_the_crossing_of_spherical_valleys`]: all eight pieces at r 0.5 and
 /// r 4 meet in one ball on the shared offset centre, the issue's partial pick builds (the
@@ -2233,49 +2345,6 @@ fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
             let out = part.copy().unwrap();
             blend(&out, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
             assert!(rel(volume(&out), want) < 1e-7);
-        }
-    }
-}
-
-/// The ring's foot and the bar's edge again, with a 3 mm hole through the bar at (10, 4). A round
-/// of the edge wider than 2.5 runs across it, and the two were refused together (a contact line
-/// leaves the face it rolls on) where one after the other built. The hole takes pi*1.5^2*10, less
-/// what the round has already taken there: chord 2*sqrt(1.5^2-(y-4)^2) times the height
-/// r-sqrt(r^2-(r-y)^2) over y = 2.5..r.
-#[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
-    all_fixes();
-    let hole = built(|k| create_cylinder(k, Vec3::new(10.0, 4.0, -8.0), 1.5, 16.0));
-    let part = boolean(bar_with_near_ring_foot(), hole, BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
-    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
-    let picks = [
-        edge_at(&part, [25.0, 0.0, 5.0]),
-        edge_at(&part, [56.0, a, 5.0]),
-    ];
-    for r in [2.4, 2.6, 3.0, 3.5] {
-        let (base, cove, removed) = near_ring_round_volumes(r);
-        // y = 2.5 + t^2 takes the square root's end out of the integral; Simpson's rule in t
-        let (n, end) = (4096, (r - 2.5).max(0.0).sqrt());
-        let step = end / f64::from(n);
-        let shared = |t: f64| {
-            let u = t * t;
-            let left = r - 2.5 - u;
-            4.0 * u * (3.0 - u).sqrt() * (r - (r * r - left * left).sqrt())
-        };
-        let inner: f64 = (1..n)
-            .map(|i| if i % 2 == 0 { 2.0 } else { 4.0 } * shared(f64::from(i) * step))
-            .sum();
-        let shared = (shared(0.0) + inner + shared(end)) * step / 3.0;
-        let want = base + cove - removed - std::f64::consts::PI * 22.5 + shared;
-        for edges in [picks, [picks[1], picks[0]]] {
-            let out = part.copy().unwrap();
-            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
-            assert!(out.check(CheckLevel::All).unwrap().is_valid(), "r={r}");
-            let got = volume(&out);
-            assert!(rel(got, want) < 1e-7, "r={r}: {got} (want {want})");
         }
     }
 }

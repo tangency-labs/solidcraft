@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::drawing_dimension::{EdgeParam, FaceParam};
-use super::drawing_gdt::{CharacteristicParam, ChoiceResult, DatumRefParam, MaterialParam, PickKind, StandardParam};
+use super::drawing_gdt::{CharacteristicParam, ChoiceResult, DatumRefParam, MaterialParam, StandardParam};
 
 /// What an annotation plane lies on: `{plane: "XY"}` (an origin plane, XY, XZ or YZ, or a
 /// construction plane by name), `{view: "front"}` (a fixed plane square to a standard view:
@@ -245,6 +245,14 @@ pub struct StandardResult {
     pub needs_attention: Vec<u64>,
 }
 
+/// What a model frame is on: a surface (a face or an edge), or a size dimension on its plane.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPickKind {
+    Surface,
+    Size,
+}
+
 /// What `annotation.choices` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -252,7 +260,7 @@ pub struct StandardResult {
 pub struct ChoicesParams {
     #[serde(default)]
     pub component: u64,
-    pub pick: PickKind,
+    pub pick: ModelPickKind,
     pub characteristic: CharacteristicParam,
 }
 

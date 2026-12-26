@@ -156,6 +156,12 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// Whether ending this process would lose work held here: a design with changes not saved,
+    /// or a render still running (`solidcraft_mcp_server::Tools::holds_work`). A bridge to the app
+    /// holds none: the design is the app's.
+    fn holds_work(&self) -> bool {
+        false
+    }
     /// The design as it is now, for a step's `delta`, worked out in the session itself
     /// (`solidcraft_engine::step_delta`). `None`: the design is elsewhere (a bridged app), and
     /// the delta reads it through the control channel instead.
@@ -490,6 +496,10 @@ impl Backend for Headless {
     }
     fn param_check(&self) -> ParamCheck {
         self.session.param_check
+    }
+    fn holds_work(&self) -> bool {
+        let renders = self.session.render_queue_state();
+        self.session.is_dirty() || renders.running > 0 || renders.waiting > 0 || renders.preparing
     }
     fn design_state(&mut self) -> Option<DesignState> {
         let revision = self.session.design_revision();

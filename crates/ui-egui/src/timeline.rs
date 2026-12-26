@@ -920,6 +920,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let targets = menu_targets(app, id);
     let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
+    v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
     // A new folder of the selected features, or of this one when it isn't selected.
     v.push(
         Item::action("ui.groupFeatures", "Group Features", "feature_group")
@@ -1187,6 +1188,17 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
         None => return None,
     };
     result.import_report.as_deref().map(import_summary)
+}
+
+/// Keep every warning of an open's or an import's `reply` in Messages. The status line has room
+/// for the first one only.
+pub(crate) fn keep_warnings(app: &mut SolveApp, reply: &Value) {
+    use crate::i18n::LocaleNames as _;
+
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    for warning in reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        app.messages.push(&language.diagnostic(warning), false, crate::now_ms());
+    }
 }
 
 /// The status line after an open or an import that warns: the import's summary
@@ -2760,6 +2772,7 @@ mod tests {
                 start: None,
                 start_fraction: None,
                 follow_frame: true,
+                even_spacing: false,
                 from_seed: true,
                 skip: Vec::new(),
                 skip_members: Vec::new(),

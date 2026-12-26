@@ -2689,6 +2689,15 @@ impl crate::topology::proto_topology::p3::BrepGlue<H> for ArenaPair<'_> {
     fn delete_edge(&mut self, k: &mut Kernel, brep: H, edge: H) -> crate::Result<()> {
         IntersectorBrep::brep_delete_edge(self, k, brep, edge)
     }
+
+    fn collapse_closed_edge(&mut self, k: &mut Kernel, brep: H, edge: H) -> crate::Result<()> {
+        if brep.kind != K_BREP || edge.b != brep.b {
+            return Err(invalid("edge is not in the B-rep"));
+        }
+        self.with_edit_env(brep, |b, env| {
+            crate::topology::brep::p3::collapse_closed_edge(k, b, env, eid(edge))
+        })
+    }
 }
 
 pub(super) fn encode(entity: EntityRef, other: bool) -> H {
