@@ -3189,3 +3189,50 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
+
+/// A datum feature and a frame on a view of another configuration row stand on that row's part, as
+/// its dimensions and notes do: the block's end face is at x = 120 mm in Long and 100 mm in the
+/// design, and at 1:2 the leaders end on the view's right edge, not 10 mm inside it.
+#[test]
+fn a_datum_and_a_frame_on_a_view_of_another_row_stand_on_that_rows_part() {
+    use solidcraft_geom::paper::ObjectKind;
+    let (mut s, sheet, [front, _], _) = crate::drawing_scene::tests::configured_front_and_top();
+    let view = ids::encode(front);
+    let end = json!({"edge": {"point": [100, 0, 10]}});
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": end, "at": [60, 0]}));
+    run(
+        &mut s,
+        FRAME_ADD,
+        json!({"view": view, "controls": end, "at": [60, -20], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]}),
+    );
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Long"}}));
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, sheet).unwrap();
+    let bounds = |kind: ObjectKind| built.objects.iter().find(|o| o.kind == kind).unwrap_or_else(|| panic!("no {kind:?}")).bounds_mm;
+    let right = built.objects.iter().find(|o| o.object == front).unwrap().bounds_mm.max.x;
+    for kind in [ObjectKind::DatumFeature, ObjectKind::FeatureFrame] {
+        let tip = bounds(kind).min.x;
+        assert!((tip - right).abs() < 0.5, "{kind:?} leader ends at {tip}, the view's edge is at {right}");
+    }
+}
+
+/// A view of a row that has no boss says a datum on the boss's rim has lost it, and a view of the
+/// design's own row, which has it, doesn't.
+#[test]
+fn a_datum_on_a_view_of_a_row_without_its_feature_is_reported() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 10, "base": [40, 20, 30], "operation": "join", "targets": ["Box"], "name": "Boss"}));
+    run(&mut s, "config.configure", json!({"features": ["Boss"]}));
+    run(&mut s, "config.row", json!({"name": "Bare", "values": {"suppress:Boss": true}}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1"}))["view"].clone();
+    let datum = run(&mut s, DATUM_ADD, json!({"view": view, "controls": {"edge": {"point": [46, 20, 40]}}, "at": [50, 30]}));
+    assert_eq!(datum["status"], "ok");
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Bare"}}));
+    let inspected = run(&mut s, DATUM_INSPECT, json!({"datum": datum["datum"]}));
+    assert_ne!(inspected["status"], "ok", "{inspected}");
+    let checked = run(&mut s, "drawing.check", json!({}));
+    let found = checked["findings"].as_array().unwrap().iter().any(|f| f["object"]["id"] == datum["datum"]);
+    assert!(found, "{checked}");
+}

@@ -1224,7 +1224,7 @@ fn built_sheet(
         slot.0.push(record);
         slot.1.push(lines);
     }
-    let mut marks = gdt::groups(s, drawing, &mark_frames, &datum_lines);
+    let mut marks = gdt::groups(s, Some(&mut sessions), drawing, &mark_frames, &datum_lines);
     marks.extend(centre_marks);
     marks.extend(manual_weld::groups(s, drawing, &mark_frames, true));
     for state in &assembly.states {
@@ -1343,7 +1343,8 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
             cache.serial = cache.serial.wrapping_add(1);
             let serial = cache.serial;
             let pixels = cache.views.remove(&id).map(|e| e.pixels).unwrap_or_default();
-            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, centre_key, serial, pixels, retold: false });
+            let gdt = GdtKey::of(d, id, &lettering);
+            cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, centre_key, gdt, serial, pixels, retold: false });
         } else if let Some(entry) = cache.views.get_mut(&id)
             && entry.centre_key != centre_key
         {
@@ -4237,6 +4238,8 @@ struct Entry {
     marks: Vec<Mark>,
     /// The saved centre annotations on this view that `marks` were built from.
     centre_key: ViewCentreKey,
+    /// What the frames and datum features in `marks` were drawn from.
+    gdt: GdtKey,
     serial: u64,
     /// Its pictures' pixels, by source, carried over from its last drawing until drawn again.
     pixels: BTreeMap<u64, Pixels>,
@@ -4366,6 +4369,28 @@ impl ViewCentreKey {
             circles: d.centre_circles.iter().filter(|c| c.view == view).cloned().collect(),
             automatic: d.view(view).and_then(|v| v.centre_marks.clone()),
         }
+    }
+}
+
+/// What a view's frames and datum features were drawn from: their records, the dimensions they stand
+/// on, the standard and how they are written. Empty for a view with none.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct GdtKey {
+    frames: Vec<Arc<solidcraft_doc::drawing::gdt::FeatureFrame>>,
+    datums: Vec<Arc<solidcraft_doc::drawing::gdt::DatumFeature>>,
+    on: Vec<Arc<Dimension>>,
+    written: Option<(solidcraft_geom::gdt::Standard, Lettering)>,
+}
+
+impl GdtKey {
+    fn of(d: &Drawing, view: u64, lettering: &Lettering) -> Self {
+        let frames: Vec<_> = d.feature_frames.iter().filter(|f| f.view == view).cloned().collect();
+        let datums: Vec<_> = d.datum_features.iter().filter(|x| x.view == view).cloned().collect();
+        let named: BTreeSet<u64> =
+            frames.iter().map(|f| &f.controls).chain(datums.iter().map(|x| &x.controls)).filter_map(|c| c.dimension()).collect();
+        let on = d.dimensions.iter().filter(|r| named.contains(&r.id)).cloned().collect();
+        let written = (!frames.is_empty() || !datums.is_empty()).then(|| (d.gdt_standard_in_use(), lettering.clone()));
+        GdtKey { frames, datums, on, written }
     }
 }
 
@@ -4638,6 +4663,7 @@ impl Cache {
     fn redraw(&mut self, id: u64) {
         if let Some(entry) = self.views.get_mut(&id) {
             entry.state = Arc::default();
+            entry.shows = None;
             self.serial += 1;
         }
     }
@@ -4946,6 +4972,7 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
     let doc = s.doc.clone();
     s.drawing_scenes.sheet = Some(sheet);
     catch_up(s, &d, on.iter().map(|(id, ..)| *id), &state);
+    redraw_changed_gdt(s, &d, &on, &lettering);
     let cache = &mut s.drawing_scenes;
     let sketches = sketches_on(&d, sheet);
     let fills = fills_on(&d, sheet);
@@ -5150,7 +5177,15 @@ fn provider_marks(
     } else {
         Err(Unmeasured::NoBodies)
     };
-    let resolved = marks::groups(s, d, &frames, automatic.then_some(&shown), dimensions, false);
+    // A view drawing another design state (a configuration, a position, an exploded view) has its
+    // frames and datum features drawn by its job alone, which reads them on that state.
+    let copied = drawn_from_copies(s, on);
+    let mut resolved = marks::groups(s, d, &frames, automatic.then_some(&shown), dimensions, false);
+    resolved.retain(|mark| !(is_gdt(mark.kind) && copied.contains(&mark.view)));
+    for view in frames.keys().filter(|view| copied.contains(view)) {
+        let kept = s.drawing_scenes.views.get(view).into_iter().flat_map(|entry| &entry.marks);
+        resolved.extend(kept.filter(|mark| is_gdt(mark.kind)).cloned());
+    }
     let owner = |object| {
         d.centre_mark(object)
             .map(|m| m.view)
@@ -5552,7 +5587,7 @@ impl ViewJob {
         // put on it), so its records are read on it.
         let lines = draw_dimensions(from, None, &drawing, &dimensions, |_| frame, |_| drawn.shape(&neighbours, &centre_strokes), false);
         let marks = if drawn.frame.is_some() {
-            let mut all = gdt::groups(from, &drawing, &frames, &dimension_lines(lines.iter()));
+            let mut all = gdt::groups(from, None, &drawing, &frames, &dimension_lines(lines.iter()));
             all.extend(centre_marks);
             all.extend(manual_weld::groups(from, &drawing, &frames, false));
             all
@@ -5725,7 +5760,8 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let serial = cache.serial;
     // Its last pictures show, stale, until they are drawn again.
     let pixels = cache.views.remove(&ticket.view).map(|e| e.pixels).unwrap_or_default();
-    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, centre_key, serial, pixels, retold: false };
+    let gdt = GdtKey::of(&d, ticket.view, &ticket.lettering);
+    let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, centre_key, gdt, serial, pixels, retold: false };
     cache.views.insert(ticket.view, entry);
     cache.keep_dimensions(dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision, &d);
     // Include the new view's optional original strokes, also when it was the last view to draw
@@ -5784,6 +5820,27 @@ fn step_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], 
     let cache = &mut s.drawing_scenes;
     cache.serial = cache.serial.wrapping_add(1);
     cache.keep_dimensions(these, lines, state, view_serial, &lettering, revision, d);
+}
+
+/// The views of `on` that draw from a copy of the design, not from the design as it places its parts.
+fn drawn_from_copies(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
+    let sessions = ViewSessions::new(s);
+    on.iter().filter(|(_, view, _)| !sessions.choice(view).is_placed()).map(|(id, ..)| *id).collect()
+}
+
+fn is_gdt(kind: ObjectKind) -> bool {
+    matches!(kind, ObjectKind::FeatureFrame | ObjectKind::DatumFeature)
+}
+
+/// Hands back to its job each view of `on` drawn from a copy of the design whose frames and datum
+/// features, or what they are written in or stand on, changed since it drew them.
+fn redraw_changed_gdt(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], lettering: &Lettering) {
+    for view in drawn_from_copies(s, on) {
+        let now = GdtKey::of(d, view, lettering);
+        if s.drawing_scenes.views.get(&view).is_some_and(|entry| entry.gdt != now) {
+            s.drawing_scenes.redraw(view);
+        }
+    }
 }
 
 /// The views of `on` whose copy evaluates the design ([`Choice::evaluates`]): the window's frame paths

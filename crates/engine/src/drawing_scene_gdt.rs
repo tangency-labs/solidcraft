@@ -27,6 +27,7 @@ use solidcraft_kernel::api::record::Vec2;
 
 use super::marks::Mark;
 use crate::Session;
+use crate::drawing_view::ViewSessions;
 
 /// The lettering height of frames and datum boxes, in millimetres of paper: the drawing's text height
 /// (D27), so a frame is 7 mm high.
@@ -118,8 +119,16 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
     }
 }
 
-/// Every frame and datum feature in the views of `frames`, by kind then id.
-pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, dimensions: &DimensionLines) -> Vec<Mark> {
+/// Every frame and datum feature in the views of `frames`, by kind then id, each read on the design
+/// its view draws: its own of `sessions` (another configuration, position or exploded view), as the
+/// view's dimensions are; with none, `s` is that already.
+pub(super) fn groups(
+    s: &Session,
+    mut sessions: Option<&mut ViewSessions>,
+    drawing: &Drawing,
+    frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
+    dimensions: &DimensionLines,
+) -> Vec<Mark> {
     let standard = drawing.gdt_standard_in_use();
     let units = s.doc.drawing_units(drawing);
     let mut out = Vec::new();
@@ -131,7 +140,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
             let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
             let corner = Vec2::new(f.at[0], f.at[1]) + *at;
             let mut items = shifted(layout.items, corner);
-            if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at, None).map(|p| p + *at) {
+            let from = sessions.as_deref_mut().map_or(s, |sessions| sessions.of_view(drawing, f.view));
+            if let Some(end) = leader_end(from, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at, None).map(|p| p + *at) {
                 let start = nearest_side(corner, corner + layout.size_mm, end);
                 let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };
                 // A frame on top of what it controls takes no leader: one shorter than its arrowhead is refused.
@@ -153,7 +163,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
             let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
             let mut items = shifted(layout.items, corner);
             let lines = d.controls.dimension().and_then(|id| dimensions.get(&id)).map(Vec::as_slice);
-            if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at, lines).map(|p| p + *at) {
+            let from = sessions.as_deref_mut().map_or(s, |sessions| sessions.of_view(drawing, d.view));
+            if let Some(end) = leader_end(from, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at, lines).map(|p| p + *at) {
                 let start = datum_box_point(corner, corner + layout.size_mm, end, nearest_side(corner, corner + layout.size_mm, end), TRIANGLE_MM);
                 items.extend(datum_triangle(end, start, TRIANGLE_MM, LEADER_MM).into_iter().flatten());
             }

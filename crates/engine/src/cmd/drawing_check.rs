@@ -382,9 +382,12 @@ fn gdt(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut out = Vec::new();
     let frames = d.feature_frames.iter().map(|f| (CheckedKind::FeatureFrame, f.id, f.view, &f.controls));
     let datums = d.datum_features.iter().map(|x| (CheckedKind::DatumFeature, x.id, x.view, &x.controls));
+    // Each on the design its view draws, as the sheet draws it.
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
     for (kind, id, view, controls) in frames.chain(datums) {
         let Some(sheet) = on(view) else { continue };
-        out.extend(status_finding(sheet, object(kind, id), s.doc.resolve_controls(&s.model, d, controls).0));
+        let from = sessions.of_view(d, view);
+        out.extend(status_finding(sheet, object(kind, id), from.doc.resolve_controls(&from.model, d, controls).0));
     }
     for found in d.gdt_findings() {
         let (kind, checked, id, why) = match found {

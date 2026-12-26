@@ -12703,3 +12703,19 @@ fn a_hover_over_another_rows_view_does_not_read_the_rim_under_its_outline() {
     assert!(matches!(hovered.source, Source::Silhouette { .. }), "{:?}", hovered.source);
     assert_eq!(hovered.path, clicked.path);
 }
+
+/// The window draws a datum feature added to an already drawn view of another row on that row's
+/// part: the view is drawn again by its job, and the triangle lands on the view's right edge.
+#[test]
+fn a_datum_added_to_a_drawn_view_of_another_row_stands_on_that_rows_part() {
+    let (mut s, sheet, [front, _], _) = configured_front_and_top();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"configuration": "Long"}}));
+    let before = settled(&mut s, sheet);
+    let controls = json!({"edge": {"point": [100, 0, 10]}});
+    run(&mut s, "drawing.gdt.datum.add", json!({"view": ids::encode(front), "controls": controls, "at": [60, 0]}));
+    let shown = settled(&mut s, sheet);
+    let right = before.objects.iter().find(|o| o.object == front).unwrap().bounds_mm.max.x;
+    let datum =
+        shown.objects.iter().find(|o| o.kind == ObjectKind::DatumFeature).unwrap_or_else(|| panic!("no datum: {:?}", shown.annotation_failures));
+    assert!((datum.bounds_mm.min.x - right).abs() < 0.5, "leader ends at {}, the view's edge is at {right}", datum.bounds_mm.min.x);
+}

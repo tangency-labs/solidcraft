@@ -342,7 +342,8 @@ pub(super) fn groups(
     dimensions: &super::gdt::DimensionLines,
     wait: bool,
 ) -> Vec<Mark> {
-    let mut out = super::gdt::groups(s, drawing, frames, dimensions);
+    // `s` is the design as it places its parts: `extract` keeps a copied view's own from its job.
+    let mut out = super::gdt::groups(s, None, drawing, frames, dimensions);
     out.extend(centre_groups(s, drawing, frames, shown));
     out.extend(super::manual_weld::groups(s, drawing, frames, wait));
     out
