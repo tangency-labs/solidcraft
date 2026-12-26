@@ -12,6 +12,7 @@ use solidcraft_sketch::CurveKind;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
+use crate::schema::appearance::{IdentificationColorParams, IdentificationColorResult};
 use crate::schema::inspect::{
     BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
     DocumentBodies, GeometryDefect, HistoryStep, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
@@ -32,6 +33,7 @@ use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
 const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
+const IDENTIFICATION_COLOR_CONTRACT: TypedContract<IdentificationColorParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -114,7 +116,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -203,6 +205,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MATERIAL_ASSIGN_CONTRACT)
         .output(output_schema_for::<MaterialAssignResult>)
         .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied) → entry?, reused?"),
+    CommandSpec::new("appearance.identification_color", "Identification Color", crate::checked!("appearance.identification_color", set_identification_color))
+        .icon("colored_components")
+        .contract(&IDENTIFICATION_COLOR_CONTRACT)
+        .output(output_schema_for::<IdentificationColorResult>)
+        .params("One of body: name, feature: id or component: id (0 for the design). color?: #rrggbb or [r,g,b], omitted to clear. Setting a colour turns Component Colors on. uniform?: true covers local colours on a body or component without removing them."),
     CommandSpec::new("appearance.assign", "Appearance", crate::checked!("appearance.assign", appearance))
         .at("SOLID", "MODIFY")
         .icon("appearance")
@@ -213,7 +220,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
              appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
              entry?: a library appearance entry's id (library.entry.list), in place of the look keys: its look, copied with its receipt (library.entry.status); \
-             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
+             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
         .contract(&COPY_CONTRACT).output(crate::schema::output_schema_for::<AppearanceCopyResult>)
@@ -2055,6 +2062,59 @@ fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
         })
         .collect::<Result<Vec<_>>>()?;
     typed_reply("material.list", MaterialListResult { materials: built_in.chain(user).collect(), param_warnings: Vec::new() })
+}
+
+fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::component_color::Tint;
+    const CMD: &str = "appearance.identification_color";
+    let args: IdentificationColorParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let uniform = args.uniform;
+    let color = args.color.map(|c| c.0);
+    if uniform && (args.feature.is_some() || color.is_none()) {
+        return Err(bad(CMD, "uniform needs a body or component and a color"));
+    }
+    let tint = color.map(|color| Tint { color, uniform });
+    match (args.body, args.feature, args.component) {
+        (Some(name), None, None) => {
+            let state = s.world_state()?;
+            let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+            let name = body.definition_name();
+            let bodies = &mut s.doc_mut().identification.bodies;
+            if let Some(tint) = tint {
+                bodies.insert(name.to_string(), tint);
+            } else {
+                bodies.remove(name);
+            }
+        }
+        (None, Some(id), None) => {
+            if !s.doc.feature(id).is_some_and(|f| f.kind.can_supply_bodies()) {
+                return Err(bad(CMD, "choose a feature that creates or changes a body"));
+            }
+            let features = &mut s.doc_mut().identification.features;
+            if let Some(color) = color {
+                features.insert(id, color);
+            } else {
+                features.remove(&id);
+            }
+        }
+        (None, None, Some(0)) => s.doc_mut().identification.root = tint,
+        (None, None, Some(id)) => {
+            let doc = s.doc_mut();
+            let component = doc.components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(CMD, "unknown component"))?;
+            component.identification_color = color;
+            let assemblies = &mut doc.identification.assemblies;
+            if color.is_some() {
+                assemblies.insert(id, uniform);
+            } else {
+                assemblies.remove(&id);
+            }
+        }
+        _ => return Err(bad(CMD, "choose exactly one body, feature or component")),
+    }
+    if color.is_some() {
+        s.colored_components = Some(());
+    }
+    typed_reply(CMD, IdentificationColorResult { color, uniform, enabled: s.colored_components.is_some(), param_warnings: Vec::new() })
 }
 
 fn colored_components(s: &mut Session, p: &Value) -> Result<Value> {
