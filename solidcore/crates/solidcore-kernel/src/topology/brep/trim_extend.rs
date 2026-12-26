@@ -1,6 +1,6 @@
 //! A face on a plane extended past one of its edges by growing its trim within the plane
 //! ([`extend_trim`]), by a distance or, for a straight edge, through a point
-//! ([`extend_trim_through`]).
+//! ([`extend_trim_through`]), or past its whole circular rim ([`extend_circular_rim`]).
 //!
 //! Not upstream. A plane continued past any edge is the plane itself, its own tangent and
 //! curvature continuation, so extending its face moves the trim, not the surface: the picked
@@ -28,6 +28,8 @@ use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{native_failure, Result, SolidError};
+use crate::eval::Frame;
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
@@ -38,6 +40,10 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::primitive::api_curves::create_line_segment;
+use crate::prism::measure::loop_circle;
+use crate::prism::profile::to_world;
+use crate::prism::read::{circular_boundary, edge_run};
+use crate::prism::sheet::READ_WORK;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
@@ -332,6 +338,11 @@ pub fn extend_trim(
         ));
     }
     let g = grown(k, b, f, e, Move::By(distance))?;
+    build_checked(k, g)
+}
+
+/// Build the grown trim once, retaining the correspondence of the old edges.
+fn build_checked(k: &mut Kernel, g: Grown) -> Result<TrimExtension> {
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(g.tol);
     let Built { face, edges, added } = build_into(k, &mut nb, g)?;
@@ -368,21 +379,114 @@ pub fn extend_trim_through(
     through: Point3,
 ) -> Result<TrimExtension> {
     let g = grown(k, b, f, e, Move::Through(through))?;
-    let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
-    nb.set_tolerance(g.tol);
-    let Built { face, edges, added } = build_into(k, &mut nb, g)?;
-    let check = check_brep_with_keys(k, &mut nb, CheckLevel::Level2, &notify_ref)?;
-    if !check.is_valid() {
-        return Err(unsupported(
-            "the extended trim crosses the face's other edges or is not valid",
+    build_checked(k, g)
+}
+
+/// Move all arcs of a planar face's outer circle out by `distance`. At a split both arcs
+/// move together, so there is no stationary neighbour whose tangent should cut the offset.
+/// Returns `None` unless the outer loop is one circle made of several edges.
+///
+/// # Errors
+/// An invalid distance, `Unsupported` if rounding erases the growth, or the errors of
+/// reading, transforming and rebuilding the trim.
+pub fn extend_circular_rim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    distance: f64,
+) -> Result<Option<TrimExtension>> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a distance not finite and positive",
         ));
     }
-    Ok(TrimExtension {
-        brep: nb,
-        face,
-        edges,
-        added,
-    })
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    if fp2::outer_loops(b, f)?.len() != 1 {
+        return Ok(None);
+    }
+    let mut loops = loops_of(k, b, f)?.into_iter();
+    let Some(outer) = loops.next().filter(|l| l.len() > 1) else {
+        return Ok(None);
+    };
+    let (origin, x, y) = plane.position().canonical();
+    let frame = Frame {
+        origin: origin.to_array(),
+        x_axis: x.to_array(),
+        y_axis: y.to_array(),
+    };
+    let edges: Vec<_> = outer.iter().map(|u| (u.edge, u.same)).collect();
+    let tol = b.tolerance();
+    let bound = tol.min(k.tolerances.zone_tol_3d);
+    let Some((center, radius)) = loop_circle(k, b, &edges, &frame, 0.1 * bound) else {
+        return Ok(None);
+    };
+
+    // C + (P - C) (r + d) / r preserves every arc's interval, weights and orientation.
+    let factor = (radius + distance) / radius;
+    let shift = to_world(&frame, center, 0.0) * (1.0 - factor);
+    if !(factor.is_finite() && shift.to_array().into_iter().all(f64::is_finite)) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a circular extension not finite",
+        ));
+    }
+    // The arc reader gives each arc its own circle. Check every span against the same
+    // circle, allowing for the enlargement of any radial error by the scale factor.
+    let mut work = READ_WORK;
+    for (edge, same) in edges {
+        let Some(run) = edge_run(b, edge, same) else {
+            return Ok(None);
+        };
+        if circular_boundary(k, &run, &frame, center, radius, bound / factor, &mut work).is_none() {
+            return Ok(None);
+        }
+    }
+
+    // A positive distance may round away in r + d. This is a recognized rim:
+    // returning None would send its arcs through the individual-edge operation.
+    if factor == 1.0 {
+        return Err(unsupported(
+            "the extension is too small to change the radius",
+        ));
+    }
+    let mut placement = Axis2Placement::IDENTITY;
+    placement.set_origin(shift);
+    let scale = Some(Vec3::new(factor, factor, factor));
+    let mut moved = Vec::new();
+    let mut changed = false;
+    for mut u in outer {
+        // The general transform's approximate identity shortcut would discard
+        // representable growth. Carry the defining data and the net together.
+        let before = (!changed)
+            .then(|| u.curve.clone_for_evaluation())
+            .transpose()?;
+        match u.curve.kind_mut() {
+            CurveKind::BSpline(c) => c.transform_non_identity(&placement, scale)?,
+            CurveKind::Ellipse(c) => c.transform_non_identity(k, &placement, scale)?,
+            CurveKind::Hyperbola(c) => c.transform_non_identity(&placement, scale)?,
+            _ => return Err(unsupported("a circular boundary without a spline net")),
+        }
+        if let Some(before) = before {
+            changed = !u.curve.same_definition(&before);
+        }
+        moved.push(NewCurve {
+            from: Some(u.edge),
+            orientation: u.orientation(),
+            curve: u.curve,
+        });
+    }
+    // Far from the origin the coordinates can still round back to the originals.
+    if !changed {
+        return Err(unsupported("the extension is too small to move the rim"));
+    }
+    let g = with_outer(k, surface, distance, &[], loops, moved, tol)?;
+    build_checked(k, g).map(Some)
 }
 
 /// How far the picked edge moves: by a distance, or (a straight edge) to pass through a point.
@@ -483,14 +587,12 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             "a surface that reaches past its trims but is not a plane",
         ));
     };
-    let (origin, x, y) = plane.position().canonical();
+    let (_, x, y) = plane.position().canonical();
     let normal = x.cross(y);
-    let scale = plane.uv_scale();
     let tol = b.tolerance();
-    let loops = loops_of(k, b, f)?;
+    let mut loops = loops_of(k, b, f)?.into_iter();
     let outer = loops
-        .first()
-        .cloned()
+        .next()
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
     let Some(at) = outer.iter().position(|u| u.edge == e) else {
         return Err(SolidError::invalid_input(
@@ -666,7 +768,24 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         }
     }
 
-    // the plane widened to hold the new trim: its box grown by the distance, and the new corners
+    with_outer(k, surface, distance, &corners, loops, new_outer, tol)
+}
+
+/// Widen the plane to hold the new outline and any new corners. Keep all inner loops.
+fn with_outer(
+    k: &Kernel,
+    surface: &Surface,
+    distance: f64,
+    corners: &[Point3],
+    holes: impl Iterator<Item = Vec<Use>>,
+    new_outer: Vec<NewCurve>,
+    tol: f64,
+) -> Result<Grown> {
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Err(unsupported("a trim not on a plane"));
+    };
+    let (origin, x, y) = plane.position().canonical();
+    let scale = plane.uv_scale();
     let natural = surface.natural_uv_domain_with_nurb(k)?;
     let param = |p: Point3| {
         let d = p - origin;
@@ -679,7 +798,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         natural.u_max() + gu,
         natural.v_max() + gv,
     );
-    for p in &corners {
+    for p in corners {
         let (u, v) = param(*p);
         (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
     }
@@ -694,7 +813,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
     // the loops' curves, the outer loop first
     let mut all: Vec<NewCurve> = new_outer;
     let mut counts = vec![all.len()];
-    for l in loops.into_iter().skip(1) {
+    for l in holes {
         counts.push(l.len());
         for u in l {
             all.push(NewCurve {
@@ -1072,6 +1191,32 @@ mod tests {
             assert_eq!(out.added.len(), added);
             assert_eq!(out.edges.len(), 2);
         }
+    }
+
+    /// Scaling is about the rim's centre, even off the world plane. Two arcs sharing their
+    /// endpoints and radius but with different centres form a lens and stay separate.
+    #[test]
+    fn only_a_common_circle_grows_as_one() {
+        let mut k = Kernel::default();
+        let center = Point3::new(4.0, -3.0, 6.0);
+        let arc = |c, start, end| Curve::from(create_arc(c, 10.0, start, end).unwrap());
+        let (disc, f) = planar(
+            &mut k,
+            &[arc(center, 0.0, 180.0), arc(center, 180.0, 360.0)],
+        );
+        let out = extend_circular_rim(&mut k, &disc, f, 5.0).unwrap().unwrap();
+        assert_eq!(out.edges.len(), 2);
+        assert!(out.added.is_empty());
+        assert!(near(bounds(&out.brep), [-11.0, -3.0, 19.0, -3.0]));
+        for &v in out.brep.vertex_list() {
+            assert!((out.brep.vertex(v).unwrap().point.z - center.z).abs() < 1e-9);
+        }
+
+        let other = center + Vec3::new(10.0, 10.0, 0.0);
+        let (lens, f) = planar(&mut k, &[arc(center, 0.0, 90.0), arc(other, 180.0, 270.0)]);
+        assert!(extend_circular_rim(&mut k, &lens, f, 5.0)
+            .unwrap()
+            .is_none());
     }
 
     /// Moved through a point, an edge goes where the distance to that point would take it: the

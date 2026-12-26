@@ -71,7 +71,7 @@ use solidcore::topology::brep::trim_extend::corner::corner_distances;
 use solidcore::topology::brep::trim_extend::curved::{
     extend_trim_on_surface, extend_trim_past_the_sides_told,
 };
-use solidcore::topology::brep::trim_extend::extend_trim;
+use solidcore::topology::brep::trim_extend::{extend_circular_rim, extend_trim, TrimExtension};
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
 use solidcore::{EntityRef, SolidError};
@@ -79,6 +79,7 @@ use solidcore_convert::brep::Order;
 
 use crate::body::{copy_attributes, finish, upward, Body, Expect};
 use crate::error::status;
+use crate::history::{recorded_if_changed_in_order, History, Made};
 use crate::session::{read_body, with_body};
 use crate::{Error, Result};
 
@@ -666,6 +667,35 @@ fn all_along(
     .map(|r| (r, note)))
 }
 
+/// Natural extension by a distance of the entire outer rim of a one-face sheet. Returns
+/// the record and its history, or `None` unless the rim is a circle in several pieces.
+///
+/// # Errors
+/// An invalid distance or order, or an error constructing or recording the extension.
+pub fn extend_circular_rim_with_history(
+    sheet: &Body,
+    order: &Order,
+    distance: f64,
+) -> Result<Option<(solidcore_record::brep::Brep, History)>> {
+    let (result, mapped) = sheet.copy_with_order(order)?;
+    let [f] = mapped.faces.as_slice() else {
+        return Ok(None);
+    };
+    let made = Made::Local { moved: &[0] };
+    let edit = recorded_if_changed_in_order(&result, &mapped, made, || {
+        with_body("extend_circular_rim", &result, |k, b| {
+            let Some(trim) = extend_circular_rim(k, b, *f, distance)? else {
+                return Ok(Ok(false));
+            };
+            Ok(finish_trim(k, b, *f, trim)?.map(|grown| {
+                *b = grown;
+                true
+            }))
+        })?
+    })?;
+    Ok(edit.map(|(history, record, _)| (record, history)))
+}
+
 /// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
 /// moved `distance` outward, its neighbours carried along their tangents.
 fn trim_grown(
@@ -689,6 +719,15 @@ fn trim_grown(
         }
         Err(e) => return Ok(Err(refused(e))),
     };
+    finish_trim(k, b, f, made)
+}
+
+fn finish_trim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    made: TrimExtension,
+) -> solidcore::Result<Result<Brep>> {
     let mut r = made.brep;
     copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
     for (from, to) in made.edges {

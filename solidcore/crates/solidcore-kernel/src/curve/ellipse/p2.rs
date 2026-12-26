@@ -2566,7 +2566,16 @@ impl Ellipse {
         {
             return Ok(());
         }
+        self.transform_non_identity(k, rotate_n_move, scale)
+    }
 
+    /// Carry the analytic ellipse and its net by the same known nonidentity map.
+    pub(crate) fn transform_non_identity(
+        &mut self,
+        k: &Kernel,
+        rotate_n_move: &Axis2Placement,
+        scale: Option<Vec3>,
+    ) -> Result<()> {
         // check input and get scaling value - only allow uniform scaling
         let mut d_scale = 1.0;
         if let Some(s) = scale {
@@ -2611,11 +2620,13 @@ impl Ellipse {
 
         // apply transformation to underlying Nurb, which notifies the polar converter
         if self.base.nurb.is_some() {
-            self.base.transform(rotate_n_move, scale).map_err(|e| {
-                Failure::new(OP_TRANSFORM, CurveFailure::NurbNotTransformed)
-                    .caused_by(e)
-                    .into_error()
-            })?;
+            self.base
+                .transform_non_identity(rotate_n_move, scale)
+                .map_err(|e| {
+                    Failure::new(OP_TRANSFORM, CurveFailure::NurbNotTransformed)
+                        .caused_by(e)
+                        .into_error()
+                })?;
             self.notify_post_edit(k)?;
         }
         Ok(())
