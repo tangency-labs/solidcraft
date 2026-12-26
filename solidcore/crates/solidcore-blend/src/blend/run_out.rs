@@ -3230,18 +3230,35 @@ impl ChamferCutSeparation {
                     {
                         return Some(Err(error));
                     }
-                    (!a.vertices.iter().any(|v| b.vertices.contains(v))
-                        && chamfer_sections_near(a, b, [*da, *db], self.tolerance))
-                    .then_some(Ok([i, j]))
+                    if a.vertices.iter().any(|v| b.vertices.contains(v)) {
+                        return None;
+                    }
+                    match chamfer_sections_near(a, b, [*da, *db], self.tolerance) {
+                        Ok(true) => Some(Ok([i, j])),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
                 })
         })
     }
 }
 
 /// Whether two distinct chamfer prisms might meet, before clipping them to the body.
-fn chamfer_sections_near(a: &StraightWedge, b: &StraightWedge, size: [f64; 2], tol: f64) -> bool {
+fn chamfer_sections_near(
+    a: &StraightWedge,
+    b: &StraightWedge,
+    size: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
     let apart = line_distance(a.start, a.along, b.start, b.along);
-    apart <= size[0] + size[1] + tol && !one_prism([a, b], size, apart, tol)
+    let reach = size[0] + size[1] + tol;
+    if !(apart.is_finite() && reach.is_finite()) {
+        return Err(SolidError::invalid_input(
+            "blend::run_out::chamfer_cut_pairs",
+            "the distance and total reach of the two chamfer sections must be finite",
+        ));
+    }
+    Ok(apart <= reach && !one_prism([a, b], size, apart, tol))
 }
 
 /// The run-outs of equal chamfers of convex `edges` (distances `each`) the executives refused,
@@ -3327,7 +3344,7 @@ pub fn plan_chamfer_cut(
     for (i, (a, da)) in picks.iter().enumerate() {
         for (j, (b, db)) in picks.iter().enumerate().skip(i + 1) {
             k.check_cancelled("blend::run_out::plan_chamfer_cut")?;
-            if !chamfer_sections_near(a, b, [*da, *db], tolerance) {
+            if !chamfer_sections_near(a, b, [*da, *db], tolerance)? {
                 continue;
             }
             if a.vertices.iter().any(|v| b.vertices.contains(v)) {
@@ -5251,6 +5268,19 @@ mod tests {
             separation.pairs(Some(&spent)).next(),
             Some(Err(SolidError::OutOfFuel { .. }))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn chamfer_pair_rejects_non_finite_distance_or_reach() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        assert!(chamfer_sections_near(&w, &w, [f64::MAX; 2], 1e-8).is_err());
+
+        let mut invalid = w;
+        invalid.start.x = f64::NAN;
+        assert!(chamfer_sections_near(&w, &invalid, [0.5; 2], 1e-8).is_err());
         Ok(())
     }
 
