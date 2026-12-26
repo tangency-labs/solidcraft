@@ -1209,6 +1209,33 @@ pub enum AxisRef {
     Construction { feature: FeatureId },
 }
 
+/// A selected Rib or Web stop. A reader that predates this selection preserves its
+/// unknown fields but cannot update the name when renaming a body. Keep the creator
+/// too, so another body that takes the old name cannot become the stop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RibLimit {
+    pub body: BodyName,
+    pub feature: FeatureId,
+    /// The pinned output slot, including any earlier siblings omitted from the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
+}
+
+impl Document {
+    /// An older reader can change the name on the creator but leave this pick untouched.
+    /// Resolve against its original slot even if a sibling took the old name.
+    pub fn rib_limit_names<'a>(&'a self, limits: &'a [RibLimit]) -> impl Iterator<Item = (&'a RibLimit, Option<&'a str>)> {
+        let creators: std::collections::HashMap<_, _> = self.features.iter().map(|f| (f.id, &f.body_names)).collect();
+        limits.iter().map(move |stop| {
+            let name = match stop.slot {
+                Some(i) => creators.get(&stop.feature.0).and_then(|names| names.get(i)).filter(|n| !n.is_empty()),
+                None => Some(&stop.body.0),
+            };
+            (stop, name.map(String::as_str))
+        })
+    }
+}
+
 /// Persistent cylindrical Emboss selection, authored in the feature component frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct EmbossFace {
@@ -3040,6 +3067,10 @@ pub enum FeatureKind {
         new_body: bool,
         sketch: SketchId,
         curves: Vec<String>,
+        /// Bodies that stop the wall and its extended ends. Empty uses all bodies.
+        /// The join still uses the feature's participants.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        limit_bodies: Vec<RibLimit>,
         #[walk(length = "Thickness")]
         thickness: Expr,
         /// Depth from the curves; `None` = to the next face of the body.

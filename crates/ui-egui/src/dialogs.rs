@@ -1819,7 +1819,7 @@ impl Dialog {
                     extend: false,
                     symmetric: false,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![SelInput::new("Curves", CURVES, true), SelInput::new("ui.rib_limit_bodies", BODIES, true).tip("ui.rib_limit_bodies_tip")],
             ),
             "solid.replace_face" => Dialog::new(
                 Kind::ReplaceFace,
@@ -12971,6 +12971,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *symmetric {
                 p["symmetric"] = json!(true);
             }
+            let limits = sels(d, 1).body_names();
+            if !limits.is_empty() {
+                p["limit_bodies"] = json!(limits);
+            }
             put(&mut p, &[("depth", depth), ("draft", draft)]);
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
                 p["pull"] = serde_json::from_str::<Value>(pull).ok().filter(|v| v.is_array() || v.is_object()).unwrap_or_else(|| json!(pull.trim()));
@@ -17556,7 +17560,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { new_body, draft, pull, sketch, curves, limit_bodies, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 new_body: *new_body,
@@ -17572,6 +17576,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+            }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = s.doc.rib_limit_names(limit_bodies).map(|(stop, name)| Sel::Body { name: name.unwrap_or(&stop.body.0).into() }).collect();
             }
             d
         }

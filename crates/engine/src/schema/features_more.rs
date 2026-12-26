@@ -93,6 +93,10 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "rib_curves")]
     #[schemars(schema_with = "rib_curves_schema")]
     pub curves: Option<NameList>,
+    /// The bodies the wall and its extended ends grow to. Empty or omitted uses all bodies.
+    /// The join uses `participants` independently.
+    #[serde(default)]
+    pub limit_bodies: Option<StringList>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
     /// normal`.
     pub thickness: LengthExpr,

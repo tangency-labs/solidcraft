@@ -11,6 +11,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Curves | The open sketch lines, one wall per line. | Two crossing lines over a pocket. |
+| Limiting bodies | Only the selected bodies stop the wall and its extended ends. Leave empty to use all bodies. This choice does not change which bodies join. | Pick a tray so a removable insert cannot stop the wall above the floor. |
 | Direction | In plane: each wall fills within the sketch plane, Thickness across the plane. Normal: each wall grows along the sketch's normal, Thickness across its line. | Normal for walls standing in a pocket. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick each wall is. It starts at 2 mm. | 0.080 in for the ribs of a lightened pocket. |

@@ -868,6 +868,9 @@ impl Writer {
         if !st.pattern_body_layouts.is_empty() {
             r["pattern_body_layouts"] = serde_json::to_value(&st.pattern_body_layouts).ok()?;
         }
+        if !st.rib_bounds.is_empty() {
+            r["rib_bounds"] = serde_json::to_value(&st.rib_bounds).ok()?;
+        }
         // Only a state after a Frame Member has ends to keep: the rest stay as small as before.
         if !st.member_ends.is_empty() {
             r["member_ends"] = serde_json::to_value(&st.member_ends).ok()?;
@@ -1509,6 +1512,13 @@ impl SavedModel {
                     held = held.saturating_add(1).saturating_add(slots.len());
                 }
             }
+            if let Some(ribs) = s.get("rib_bounds") {
+                let invalid = || bad("saved model: rib bounds");
+                for walls in ribs.as_object().ok_or_else(invalid)?.values() {
+                    let walls = walls.as_array().filter(|w| (1..=1000).contains(&w.len())).ok_or_else(invalid)?;
+                    held = held.saturating_add(1).saturating_add(walls.len());
+                }
+            }
             if held > MAX_HELD {
                 return Err(bad("saved model: states"));
             }
@@ -1623,6 +1633,10 @@ impl SavedModel {
                     None => BTreeMap::new(),
                 },
                 pattern_body_layouts: match s.get("pattern_body_layouts") {
+                    Some(v) => decode(v).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
+                rib_bounds: match s.get("rib_bounds") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },

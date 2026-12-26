@@ -3333,6 +3333,36 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
 }
 
+#[test]
+fn rib_limits_can_be_picked_reopened_and_cleared() {
+    use solidcraft_engine::Sel;
+
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":2,"corner":[0,0,0],"body_name":"Floor"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"YZ","offset":20,"name":"R"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,8],[25,8]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let sketch = h.app.session.doc.find_feature("R").unwrap().id;
+        let floor = Sel::Body { name: "Floor".into() };
+        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }, floor.clone()];
+        h.app.start(command);
+        h.frames(8);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        let rib = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(rib);
+        h.frames(8);
+        let limits = &mut h.app.dialog.as_mut().unwrap().inputs[1];
+        assert_eq!(limits.items, vec![floor]);
+        limits.items.clear();
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        let FeatureKind::Rib { limit_bodies, .. } = &h.app.session.doc.feature(rib).unwrap().kind else { panic!("rib") };
+        assert!(limit_bodies.is_empty());
+    }
+}
+
 /// #31409: Rib and Web take a name as they are made, from a sketch curve selected before the
 /// window opens.
 #[test]

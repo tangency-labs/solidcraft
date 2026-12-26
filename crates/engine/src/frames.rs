@@ -163,6 +163,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "face_body",
     "ignore",
     "keep_body",
+    "limit_bodies",
     "part",
     "participants",
     "path_body",
