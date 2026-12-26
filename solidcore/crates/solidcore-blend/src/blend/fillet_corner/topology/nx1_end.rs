@@ -43,7 +43,9 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
-use crate::blend::fillet_tangent_rollover::{contact_beside_rolled_rail, planar_section};
+use crate::blend::fillet_tangent_rollover::{
+    contact_beside_rolled_rail, planar_section, planar_section_of_stretch,
+};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerShape, CornerStep};
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -616,7 +618,10 @@ pub(crate) fn rolled_rail_turns_back(
 ///   through the section's contact on S, in closed form ([`planar_section`]), and it crosses E's
 ///   line at R. Where the other rail rolled onto the face beyond its own, a plane or a cylinder
 ///   along the edge, the contact is that of the ball on S and that face
-///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's;
+///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's.
+///   An edge that is a straight stretch of a longer curve ([`planar_section_of_stretch`]: the
+///   foot of a bent wall) counts too, where W is farther from R than a loop's gap closes
+///   ([`LOOP_GAP_ZONES`]): nearer, the corner's end at W is closed without the cap edge;
 /// - R lies past W along E, by more than the body's tolerance;
 /// - at W, an open edge N with a tangent there, between P and a face other than S, leaves W,
 ///   and every such N leaves it more than 45 degrees from running on along E's arriving
@@ -732,8 +737,14 @@ pub(crate) fn rail_passes_side_edge_end(
         None => return Ok(None),
     };
     // the rail in closed form, and E's line
-    let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
-        return Ok(None);
+    let whole = planar_section(k, target, filleted, faces, offsets)?;
+    let of_stretch = whole.is_none();
+    let section = match whole {
+        Some(section) => section,
+        None => match planar_section_of_stretch(k, target, filleted, faces, offsets)? {
+            Some(section) => section,
+            None => return Ok(None),
+        },
     };
     let other = 1 - rail;
     let rolled_onto = match solver.rolled_edges.get(other) {
@@ -783,6 +794,16 @@ pub(crate) fn rail_passes_side_edge_end(
     }
     let past = l - (w - origin).dot(u);
     if past.is_nan() || past <= tol {
+        return Ok(None);
+    }
+    // the longest gap a loop closes, with the rounding of `past` (differences and products of
+    // the points' coordinates): a rail that far past W to rounding takes the corner's end at W
+    let size = [origin, w, r]
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let closes = LOOP_GAP_ZONES * tol + crate::nurbs::math::gamma(16) * size;
+    if of_stretch && past <= closes {
         return Ok(None);
     }
     // a cylindrical P holds E's line from W to R: every point of the segment on it
@@ -842,13 +863,6 @@ pub(crate) fn rail_passes_side_edge_end(
             ..crate::query::face::p2::PointClassifyOptions::default()
         },
     )?;
-    // the longest gap a loop closes, with the rounding of `past` (differences and products of
-    // the points' coordinates): a rail that far past W to rounding takes the corner's end at W
-    let size = [origin, w, r]
-        .iter()
-        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
-        .fold(0.0_f64, f64::max);
-    let closes = LOOP_GAP_ZONES * tol + crate::nurbs::math::gamma(16) * size;
     // the edge of S that R is on within its tolerance, if any: which side of it R is on is
     // decided below, not by the tolerance
     let passing = match (class.point_class(), class.object()) {

@@ -31,15 +31,18 @@
 //! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
-//! | `planar_section`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 //!
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
+use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -254,14 +257,78 @@ pub(crate) fn planar_section(
     faces: [FaceId; 2],
     offsets: [f64; 2],
 ) -> Result<Option<PlanarSection>> {
-    let tol = target.tolerance();
     let Some(curve) = edge::curve(target, filleted)?.cloned() else {
         return Ok(None);
     };
-    let Some((_, vector)) = curve.is_line(k, 3, CURVE_TOL)? else {
+    match curve.is_line(k, 3, CURVE_TOL)? {
+        Some((_, along)) => section_along(k, target, filleted, &curve, along, faces, offsets),
+        None => Ok(None),
+    }
+}
+
+/// [`planar_section`] of an edge that is a straight stretch of a curve that is no line. A round
+/// of a bent wall's upright leaves the wall's foot on one curve (a line, an arc and a line), and
+/// each edge of the foot is its own stretch of it: straight within the body's tolerance, which
+/// holds the rounding of a part far from the origin too, though the curve is not. `None` also
+/// where the whole curve is a line, whose section [`planar_section`] gives.
+///
+/// # Errors
+///
+/// Those of [`planar_section`].
+pub(crate) fn planar_section_of_stretch(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+) -> Result<Option<PlanarSection>> {
+    let Some(curve) = edge::curve(target, filleted)?.cloned() else {
         return Ok(None);
     };
-    let Ok(d) = vector.unitize() else {
+    if curve.is_line(k, 3, CURVE_TOL)?.is_some() {
+        return Ok(None);
+    }
+    match straight_stretch(
+        &curve,
+        &edge::interval(target, filleted)?,
+        target.tolerance(),
+    ) {
+        Some(along) => section_along(k, target, filleted, &curve, along, faces, offsets),
+        None => Ok(None),
+    }
+}
+
+/// The vector between the ends of `curve`'s stretch over `interval` where the whole stretch is
+/// proved to lie within `tol` of the line through them: every point of a hull that holds it
+/// does, with that point's own error ([`Curve::piece_hull_points`]). `None` where it does not,
+/// where the ends are no farther apart than `tol`, and for a curve without such a hull.
+fn straight_stretch(curve: &Curve, interval: &Extent1d, tol: f64) -> Option<Vec3> {
+    let hull = curve.piece_hull_points(interval)?;
+    let (&(first, _), &(last, _)) = (hull.first()?, hull.last()?);
+    let along = last - first;
+    let length = along.length();
+    if length.is_nan() || length <= tol {
+        return None;
+    }
+    let u = along / length;
+    hull.iter()
+        .all(|&(p, error)| (p - first).cross(u).length() + error <= tol)
+        .then_some(along)
+}
+
+/// [`planar_section`] across the middle of the edge `filleted`, on `curve` and straight along
+/// `along`.
+fn section_along(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    curve: &Curve,
+    along: Vec3,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+) -> Result<Option<PlanarSection>> {
+    let tol = target.tolerance();
+    let Ok(d) = along.unitize() else {
         return Ok(None);
     };
     let ivl = edge::interval(target, filleted)?;
