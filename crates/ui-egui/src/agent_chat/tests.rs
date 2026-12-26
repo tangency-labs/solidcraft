@@ -13850,6 +13850,7 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
         ("material.inspect", json!({"material": "Steel"})),
         ("browser.find", json!({"text": "plate"})),
         ("model.body_features", json!({})),
+        ("model.identities", json!({"key": "014d2pf2db9qqr28t5cy4tqkff"})),
         ("model.threads", json!({})),
     ] {
         let ok = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": command, "params": params})));

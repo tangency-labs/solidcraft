@@ -561,6 +561,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "model.body_features",
     "model.edges",
     "model.faces",
+    "model.identities",
     "model.select",
     "model.threads",
     "sketch.inspect",

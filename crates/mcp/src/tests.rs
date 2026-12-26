@@ -10021,6 +10021,7 @@ fn side_call_and_remote_read_only_classification_stay_aligned() {
         "inspect.measure",
         "model.edges",
         "model.faces",
+        "model.identities",
         "sketch.inspect",
     ];
     let same_conn_read_only_commands = ["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
