@@ -70,16 +70,31 @@ pub fn paint_text(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink
 
 /// Like [`paint_text`], returning whether the text was elided to fit `rect`.
 pub(super) fn paint_text_elided(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32, spaced: bool) -> bool {
-    paint_text_aligned_elided(ui, rect, text, font, ink, spaced, false)
+    paint_text_aligned_elided(ui, rect, text, font, ink, spaced, false, false)
+}
+
+/// Single-line elided text that breaks at characters instead of dropping whole trailing words
+/// (so lists sharing a prefix like `Noto Sans …` remain distinguishable), returning whether elided.
+pub(super) fn paint_text_char_elided(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32) -> bool {
+    paint_text_aligned_elided(ui, rect, text, font, ink, false, false, true)
 }
 
 /// Like [`paint_text`], but with `middle` an ellipsis sits in the middle so a path's file name
 /// stays visible (#9081).
 pub(super) fn paint_text_aligned(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32, spaced: bool, middle: bool) {
-    let _ = paint_text_aligned_elided(ui, rect, text, font, ink, spaced, middle);
+    let _ = paint_text_aligned_elided(ui, rect, text, font, ink, spaced, middle, false);
 }
 
-fn paint_text_aligned_elided(ui: &Ui, rect: egui::Rect, text: &str, font: egui::FontId, ink: egui::Color32, spaced: bool, middle: bool) -> bool {
+fn paint_text_aligned_elided(
+    ui: &Ui,
+    rect: egui::Rect,
+    text: &str,
+    font: egui::FontId,
+    ink: egui::Color32,
+    spaced: bool,
+    middle: bool,
+    break_anywhere: bool,
+) -> bool {
     let size = font.size;
     let mut format = egui::TextFormat::simple(font.clone(), ink);
     if spaced {
@@ -93,6 +108,7 @@ fn paint_text_aligned_elided(ui: &Ui, rect: egui::Rect, text: &str, font: egui::
     let mut job = egui::text::LayoutJob::single_section(shown, format);
     job.wrap.max_width = rect.width().max(0.0);
     job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = break_anywhere;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let elided = galley.elided;
     // Snap to whole device pixels: a fractional origin blurs every glyph edge.

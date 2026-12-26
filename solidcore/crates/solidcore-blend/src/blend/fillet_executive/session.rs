@@ -544,6 +544,7 @@ enum PastWalls {
 
 /// Owned objects and the target borrowed by the executive.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // each an independent switch or note of the session
 struct SessionObjects<'target> {
     target: &'target mut Brep,
     second_base: Option<SecondBase<'target>>,
@@ -624,6 +625,12 @@ struct SessionObjects<'target> {
     /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
     /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
     met_a_turn: bool,
+    /// Not upstream (solidcraft#20018): sides roll over at a joint of the blend too
+    /// ([`FilletSession::set_roll_over_at_joints`]).
+    roll_over_at_joints: bool,
+    /// Not upstream (solidcraft#20018): a side was kept on its own face because its rail comes
+    /// onto it at a joint ([`FilletSession::kept_a_side_at_a_joint`]).
+    kept_a_side_at_a_joint: bool,
     /// The fork's `m_vSetBackVertices` (`AddSetBackVertex`; WR-697, 79d4763): the
     /// vertices the caller sets back, where no Ball is built.
     set_back_vertices: Vec<VertexId>,
@@ -2439,6 +2446,8 @@ impl<'target> FilletSession<'target> {
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
+                roll_over_at_joints: false,
+                kept_a_side_at_a_joint: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
                 radius_corner_surfaces: Vec::new(),
@@ -4303,6 +4312,22 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn met_a_turn(&self) -> bool {
         self.objects.met_a_turn
+    }
+
+    /// Not upstream (solidcraft#20018): whether a side whose rail comes onto its own face at a
+    /// joint of the blend rolls over all the same, where the sections' ball says so. Off (the
+    /// default), it stays on its face. A caller turns it on to build again a blend that was
+    /// refused after [`Self::kept_a_side_at_a_joint`]. Set it before
+    /// [`Self::create_corners`], which rolls the rounds over.
+    pub fn set_roll_over_at_joints(&mut self, roll: bool) {
+        self.objects.roll_over_at_joints = roll;
+    }
+
+    /// Not upstream (solidcraft#20018): whether this session kept a side on its own face
+    /// because its rail comes onto it at a joint of the blend, whatever the session's outcome.
+    #[must_use]
+    pub fn kept_a_side_at_a_joint(&self) -> bool {
+        self.objects.kept_a_side_at_a_joint
     }
 
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
