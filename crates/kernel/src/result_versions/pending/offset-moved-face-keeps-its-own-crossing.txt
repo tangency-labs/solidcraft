@@ -1,0 +1,1 @@
+offset: a face moved past where its neighbours cut its far side keeps the cut it had, so a round top moved far up stays as wide as its wall, and a face turned onto itself as it moves is only moved (#39008)

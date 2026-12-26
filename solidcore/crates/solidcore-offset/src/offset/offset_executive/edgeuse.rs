@@ -1467,6 +1467,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn tells_directions(&self) -> bool {
+        self.is_local_operation() && !self.inner.turned_over
+    }
+
     fn moves_face_surface(&self, face: Handle) -> bool {
         match face.object {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {

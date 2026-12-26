@@ -48,6 +48,7 @@ use crate::query::edge_turn;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::{global_point_solve_starts, NoObject};
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, squeeze_edge, DeleteFaceOptions};
@@ -3339,6 +3340,13 @@ impl OffsetExecutive {
     /// and the corner bound the same triangle, which is filled the same way
     /// (`runs_along_another_face`).
     ///
+    /// Where a face's own surface was moved as a whole ([`Self::set_moved_whole`]), a polygon at a
+    /// corner of three faces that all cross there at an angle is left open too
+    /// (solidcraft#39008): their surfaces meet in one point, so a gap says that one of
+    /// them ended before it. A cylinder ends at its own seam, and moved until its seam lies across
+    /// the corner of a round top, it left the corner to a flat of its own, without a message. The
+    /// body is then refused as open.
+    ///
     /// # Errors
     ///
     /// Those of the topology queries, the closest point solves and the face's construction.
@@ -3489,6 +3497,14 @@ impl OffsetExecutive {
             }
         }
         for polygon in polygons {
+            if self.moved_whole {
+                let sine = det::sin(self.tangency_tol_degrees().to_radians());
+                if let Some(v) = polygon.vertex {
+                    if three_faces_cross(kernel, original, v, sine)? {
+                        continue;
+                    }
+                }
+            }
             if let Some(e) = polygon.along.filter(|_| !polygon.pinched) {
                 let mut b = self
                     .take_offset_brep()
@@ -4206,6 +4222,51 @@ fn on_a_face_of(b: &Brep, v: VertexId, faces: &[FaceId]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `v` of `original` is a corner of three faces whose surfaces cross there at an angle:
+/// the volume of their unit normals more than `sine`. `false` where a normal is not told.
+///
+/// # Errors
+///
+/// Those of the topology queries; a cancelled or unported evaluation.
+fn three_faces_cross(k: &Kernel, original: &Brep, v: VertexId, sine: f64) -> Result<bool> {
+    let mut faces = crate::topology::vertex::faces(original, v)?;
+    faces.sort_unstable();
+    faces.dedup();
+    if faces.len() != 3 {
+        return Ok(false);
+    }
+    let corner = original.vertex(v)?.point;
+    let mut normals = Vec::with_capacity(3);
+    for f in faces {
+        let Some(surface) = face2::surface(original, f)? else {
+            return Ok(false);
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let at = match surface.drop_point::<NoObject>(
+            k,
+            corner,
+            &domain,
+            &DropPointOptions::default(),
+        ) {
+            Ok(found) if found.success => found.result_uv,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            _ => return Ok(false),
+        };
+        match surface.evaluate_normal(k, at, Side::Left, Side::Left) {
+            Ok(n) => match n.unitize() {
+                Ok(n) => normals.push(n),
+                Err(_) => return Ok(false),
+            },
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        }
+    }
+    let [a, b, c] = normals[..] else {
+        return Ok(false);
+    };
+    Ok(a.cross(b).dot(c).abs() > sine)
 }
 
 /// The index of the one segment of `open` not `used` that `meets`, if exactly one does.

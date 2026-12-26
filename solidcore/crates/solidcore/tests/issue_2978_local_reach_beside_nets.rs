@@ -29,6 +29,8 @@ use solidcore::math::det;
 mod offset_fixture;
 
 use offset_fixture::Notifications;
+use solidcore::error::offset::OffsetFailure;
+use solidcore::error::Reason;
 use solidcore::geom::attribute::AttributeStore;
 use solidcore::mass::integrator::properties::{brep_volume_default, face_area, face_centroid};
 use solidcore::math::{Point3, Vec3};
@@ -279,10 +281,7 @@ fn sound_or_refused_unchanged(moves: &[(usize, f64, [f64; 3])]) {
             // a refusal of the local operation, not an internal failure rolled back
             assert_eq!(e.kind(), solidcore::error::ErrorKind::Unsupported, "{e}");
             assert!(
-                matches!(
-                    e.failure().map(|f| &f.reason),
-                    Some(solidcore::error::Reason::Offset(_))
-                ),
+                matches!(e.failure().map(|f| &f.reason), Some(Reason::Offset(_))),
                 "not an offset refusal: {e}"
             );
             let after = (
@@ -583,9 +582,7 @@ fn a_half_plane_moved_past_a_revolutions_turn_is_refused() {
     assert!(
         matches!(
             e.failure().map(|f| &f.reason),
-            Some(solidcore::error::Reason::Offset(
-                solidcore::error::offset::OffsetFailure::ReachUncertified { .. }
-            ))
+            Some(Reason::Offset(OffsetFailure::ReachUncertified { .. }))
         ),
         "{e:?}"
     );
@@ -650,8 +647,8 @@ fn plane_face_lies_on_its_plane(k: &Kernel, b: &Brep, o: Point3, n: Vec3) {
 /// and that now have a certified reach beside the revolutions: `built`, a sound manifold
 /// solid (`check_brep` level 2) with one face on each new plane, every vertex and every
 /// edge of it certified on that plane ([`plane_face_lies_on_its_plane`]); otherwise refused
-/// as an offset edge that vanishes, with the input left as it came in (its volume, faces
-/// and edges).
+/// for an edge whose new faces meet only the other way (solidcraft#39008), with the input left as
+/// it came in (its volume, faces and edges).
 fn revolution_built_sound_or_refused_unchanged(moves: &[(usize, f64, [f64; 3])], built: bool) {
     let mut k = Kernel::default();
     let Some(mut b) = solid(&mut k, "revolution.smb") else {
@@ -680,8 +677,14 @@ fn revolution_built_sound_or_refused_unchanged(moves: &[(usize, f64, [f64; 3])],
         }
         Err(e) => {
             assert!(!built, "refused: {e}");
-            // (the one case refused: an offset edge vanishes, not an uncertified reach)
-            assert!(e.is_offset_edge_vanishes(), "{e:?}");
+            // (the one case refused: an offset edge ends, not an uncertified reach)
+            assert!(
+                matches!(
+                    e.failure().map(|f| &f.reason),
+                    Some(Reason::Offset(OffsetFailure::FacesApart { .. }))
+                ),
+                "{e:?}"
+            );
             let after = (
                 volume(&mut k, &mut b).unwrap(),
                 bp1::faces(&b, None).unwrap().len(),
@@ -729,8 +732,9 @@ const GEN0012: [(usize, f64, [f64; 3]); 3] = [
     ),
 ];
 
-/// `gen0012`: refused with the input unchanged (past the reach, an edge vanishes:
-/// `SM_ERR_OFFSET_EDGE_VANISHES`).
+/// `gen0012`: refused with the input unchanged. Its moves are refused at every share of them that was
+/// tried, from a fiftieth on, mostly as an edge that vanishes (`SM_ERR_OFFSET_EDGE_VANISHES`); with
+/// the whole of the tilt an edge is refused before that: its new faces cross the other way only.
 #[test]
 fn a_revolution_face_given_two_planes_is_refused_unchanged() {
     revolution_built_sound_or_refused_unchanged(&GEN0012, false);
@@ -740,12 +744,13 @@ fn a_revolution_face_given_two_planes_is_refused_unchanged() {
 /// [`a_revolution_refusal_cancelled_late_comes_back_cancelled`] cancels at.
 const LAST_POLLS: u64 = 64;
 
-/// `gen0012`'s local operation cancelled at each of its last [`LAST_POLLS`] polls
-/// (`CancelToken::after_polls`) comes back cancelled every time: a gap pass cancelled after
+/// Four fifths of `gen0012`'s moves, whose local operation is refused by its gap pass (the whole of
+/// them is refused before it), cancelled at each of its last [`LAST_POLLS`] polls
+/// (`CancelToken::after_polls`), comes back cancelled every time: a gap pass cancelled after
 /// an edge closed to a point is never turned into the refusal of that edge
 /// (`SM_ERR_OFFSET_EDGE_VANISHES`). The loop gaps are closed at the end of the operation,
-/// just before its refusal: of its 5914 polls, the one at 5912 is inside a gap pass after
-/// a squeeze. Swept over every poll (about 14 minutes), every one comes back cancelled.
+/// just before its refusal: of the 5914 polls the whole moves took when they came to it, the one
+/// at 5912 was inside a gap pass after a squeeze.
 #[test]
 fn a_revolution_refusal_cancelled_late_comes_back_cancelled() {
     let run = |token: CancelToken| -> Option<solidcore::Result<()>> {
@@ -753,7 +758,7 @@ fn a_revolution_refusal_cancelled_late_comes_back_cancelled() {
         let mut b = solid(&mut k, "revolution.smb")?;
         let (faces, planes): (Vec<FaceId>, Vec<(Point3, Vec3)>) = GEN0012
             .iter()
-            .map(|&(i, offset, tilt)| plane_for(&k, &b, i, offset, tilt))
+            .map(|&(i, offset, tilt)| plane_for(&k, &b, i, 0.8 * offset, tilt.map(|t| 0.8 * t)))
             .unzip();
         let surfaces = planes
             .iter()
