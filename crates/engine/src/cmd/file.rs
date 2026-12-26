@@ -35,7 +35,7 @@ use crate::schema::file::{
     RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
-use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
+use crate::schema::insert_step::{FileChecks, InsertStepParams, StepImportHeader, StepInserted, SurfaceBody};
 use crate::schema::new_design::{NewDesignParams, NewDesignResult};
 use crate::schema::save::{
     PackageParams, PackageResult, SaveAllParams, SaveAllResult, SaveAllSkipped, SaveAsParams, SaveParams, SaveResult, SignedSave,
@@ -99,6 +99,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
             "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}); ",
+            "→ checks for a STEP file (see file.insert_step); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -143,6 +144,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
             "path: STEP, IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid); ",
+            "→ checks: {matches, differs, not_checked, not_stated, rows: [{scope, path?, quantity, name?, stated?, measured?, deviation?, limit?, status, reason?, count?}], rows_left_out?} (a STEP file read whole by SolidCraft's own reader: the values it states to check an import with (each part's volume, surface area and centre), compared with the bodies that came in, in mm, mm² and mm³; status matches, differs or not_checked with the reason; count: how many values a row stands for when more than one, as those of one part that were not read for the same reason share a row; not_stated counts the parts and assemblies the file states no value for; matching values do not prove that the shape is the same); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -1038,6 +1040,14 @@ fn add_read_step(
             description: sf.import.description.clone(),
         }),
         pmi,
+        // An IGES file, read through the same reader, has no such values.
+        checks: sf
+            .import
+            .report
+            .stated
+            .as_ref()
+            .filter(|_| !solidcraft_io::is_iges_path(path) && !solidcraft_io::is_native_cad_path(path))
+            .map(FileChecks::new),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1221,6 +1231,7 @@ fn add_rebuilt(
         surface_bodies: Vec::new(),
         step_import: None,
         pmi: None,
+        checks: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -1297,6 +1308,7 @@ fn add_sketches_alone(
         surface_bodies: Vec::new(),
         step_import: None,
         pmi: None,
+        checks: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
@@ -2731,6 +2743,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
             pmi: r.pmi,
+            checks: r.checks,
             history: r.history,
             features_added: r.features_added,
             board_path: r.board_path,
@@ -3433,6 +3446,8 @@ struct ImportedFile {
     import_reused: Option<bool>,
     #[serde(default)]
     pmi: Option<crate::schema::insert_step::PmiRead>,
+    #[serde(default)]
+    checks: Option<FileChecks>,
     /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
     #[serde(default)]
     history: Option<String>,

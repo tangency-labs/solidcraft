@@ -3,7 +3,7 @@
 //! GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT's distance uncertainty. Missing or malformed units read
 //! as millimetres and radians; nothing here fails.
 
-use crate::p21::{Exchange, Param};
+use crate::p21::{Entity, Exchange, Param};
 use crate::read::Units;
 use std::collections::HashSet;
 
@@ -63,6 +63,11 @@ fn is_si_prefix(p: &Param) -> bool {
     )
 }
 
+/// Whether an `SI_UNIT`'s prefix is none or one STEP defines.
+fn prefix_defined(p: Option<&Param>) -> bool {
+    p.is_none_or(|p| matches!(p, Param::Null) || is_si_prefix(p))
+}
+
 /// What a unit measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitKind {
@@ -80,9 +85,9 @@ pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
 /// The millimetres in length unit `#id`, when its size can be read: an `SI_UNIT` of the metre with
 /// its prefix, or a `CONVERSION_BASED_UNIT` of such a length. `None` for a unit that is not a
 /// length, or one whose size is not stated (a `CONTEXT_DEPENDENT_UNIT`, an `SI_UNIT` that is not
-/// the metre, such as a `LENGTH_UNIT` naming the radian, a conversion to either), which
-/// [`unit_factor`] takes as 1 mm so that geometry still reads. A quantity that is not geometry,
-/// such as a density, must not guess its size.
+/// the metre, such as a `LENGTH_UNIT` naming the radian, a prefix STEP does not define, a conversion
+/// to any of them), which [`unit_factor`] takes as 1 mm, or as no prefix, so that geometry still
+/// reads. A quantity that is not geometry, such as a density, must not guess its size.
 pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
     match factor(ex, id, 0, true)? {
         (UnitKind::Length, mm) => Some(mm),
@@ -91,9 +96,9 @@ pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
 }
 
 /// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, for an
-/// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle), and
-/// for a conversion to a unit of another kind; and a conversion factor read from its measure
-/// record wherever a complex factor lists it.
+/// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle) or
+/// whose prefix STEP does not define, and for a conversion to a unit of another kind; and a
+/// conversion factor read from its measure record wherever a complex factor lists it.
 fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKind, f64)> {
     if depth > 4 {
         return None;
@@ -114,7 +119,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKin
         };
         // A length unit naming the radian (or an angle unit naming the metre) has no size a
         // quantity can trust; geometry still reads the base's size, as it always has.
-        if strict && of != kind {
+        if strict && (of != kind || !prefix_defined(si.first())) {
             return None;
         }
         return Some((kind, si_prefix(si.first()) * base));
@@ -192,6 +197,18 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
     c
 }
 
+/// The length unit geometry takes from context `e`: the last one it lists.
+fn context_length_unit(ex: &Exchange, e: &Entity) -> Option<u64> {
+    let units = e.record("GLOBAL_UNIT_ASSIGNED_CONTEXT")?.first()?.as_list()?;
+    units.iter().rev().filter_map(Param::as_ref_id).find(|u| ex.get(*u).is_some_and(|e| e.has("LENGTH_UNIT")))
+}
+
+/// The millimetres in the length unit representation context `id` names, when its size is stated
+/// ([`length_mm`]): `None` where [`context`] guesses it so that geometry still reads.
+pub fn context_length_mm(ex: &Exchange, id: u64) -> Option<f64> {
+    length_mm(ex, context_length_unit(ex, ex.get(id)?)?)
+}
+
 /// What the file leaves unsaid or unreadable about the length unit of the representation context
 /// `id`, in words that say what geometry is read as: `None` when the context names a length unit
 /// whose size is stated (an `SI_UNIT` of the metre with a prefix STEP defines, or a conversion
@@ -200,14 +217,7 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
 pub fn length_unit_note(ex: &Exchange, id: u64) -> Option<String> {
     let c = context(ex, id);
     let Some(e) = ex.get(id) else { return Some(format!("it is missing, so lengths are read as {} mm per unit", c.units.len)) };
-    let units: Vec<u64> = e
-        .record("GLOBAL_UNIT_ASSIGNED_CONTEXT")
-        .and_then(|r| r.first())
-        .and_then(Param::as_list)
-        .map(|l| l.iter().filter_map(Param::as_ref_id).collect())
-        .unwrap_or_default();
-    // The unit geometry takes: the last length unit the context lists.
-    let Some(unit) = units.iter().rev().copied().find(|u| ex.get(*u).is_some_and(|e| e.has("LENGTH_UNIT"))) else {
+    let Some(unit) = context_length_unit(ex, e) else {
         return Some(format!("it names no length unit, so lengths are read as {} mm per unit", c.units.len));
     };
     if let Some(prefix) = ex.get(unit).and_then(|e| e.record("SI_UNIT")).and_then(|si| si.first()).filter(|p| !matches!(p, Param::Null))
@@ -231,7 +241,7 @@ fn angle_stated(ex: &Exchange, id: u64, depth: usize) -> bool {
         return false;
     };
     if let Some(si) = e.record("SI_UNIT") {
-        return si.get(1).and_then(Param::as_enum) == Some("RADIAN") && si.first().is_none_or(|p| matches!(p, Param::Null) || is_si_prefix(p));
+        return si.get(1).and_then(Param::as_enum) == Some("RADIAN") && prefix_defined(si.first());
     }
     let base = e
         .record("CONVERSION_BASED_UNIT")
@@ -358,11 +368,15 @@ mod tests {
              #3=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.),#1);
              #4=(CONVERSION_BASED_UNIT('two',#3)LENGTH_UNIT()NAMED_UNIT(*));
              #5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));
+             #6=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILI.,.METRE.));
              ENDSEC;END-ISO-10303-21;",
         )
         .unwrap();
         assert_eq!(length_mm(&ex, 1), None);
         assert_eq!(length_mm(&ex, 4), None);
+        // A prefix STEP does not define is not taken as none: geometry reads the unit as a metre.
+        assert_eq!(length_mm(&ex, 6), None);
+        assert_eq!(unit_factor(&ex, 6), Some((UnitKind::Length, 1000.0)));
         assert_eq!(factor(&ex, 2, 0, true), None);
         assert_eq!(length_mm(&ex, 5), Some(10.0));
         assert_eq!(unit_factor(&ex, 1), Some((UnitKind::Length, 1.0)));

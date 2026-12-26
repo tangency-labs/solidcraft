@@ -63,7 +63,8 @@ pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap
 
 /// A note about a part that came in as a body (what was read is there, with this flaw).
 pub fn body_kind(kind: IssueKind) -> bool {
-    !lost_kind(kind) && !matches!(kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed)
+    use IssueKind::{File, PositionUnitAssumed, StatedDiffers, StatedNotChecked, UnitAssumed};
+    !lost_kind(kind) && !matches!(kind, File | UnitAssumed | PositionUnitAssumed | StatedDiffers | StatedNotChecked)
 }
 
 /// A note about a part that is not in the design.
@@ -299,6 +300,15 @@ mod tests {
         assert_eq!(holders(&doc, top, &issue, true), BTreeSet::from([left, right]));
         let file = ImportIssue { kind: IssueKind::File, item: None, paths: Vec::new(), ..issue };
         assert_eq!(holders(&doc, top, &file, true), BTreeSet::from([top]));
+    }
+
+    /// A value the file states that differs or was not checked is about the import: it marks no body
+    /// as one with a flaw and names no part as missing.
+    #[test]
+    fn a_stated_value_is_no_flaw_of_a_body() {
+        for kind in [IssueKind::StatedDiffers, IssueKind::StatedNotChecked] {
+            assert!(!body_kind(kind) && !lost_kind(kind), "{kind:?}");
+        }
     }
 
     #[test]

@@ -12379,6 +12379,7 @@ impl Model {
                 issues: Vec::new(),
                 single_root: true,
                 split_edges: 0,
+                stated: None,
                 checks: checks.clone(),
             });
             r.import_report = Some(std::sync::Arc::new(kernel::ImportReport { checks, ..report }));

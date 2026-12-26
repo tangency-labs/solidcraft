@@ -39,6 +39,17 @@ A part bought in, such as a circuit board's 3D model, never moves inside, and it
 
 A solid no closed B-rep can be made of comes in as open surfaces of its faces, with no volume, so clearance and interference checks do not see it. `file.insert_step` (with or without `split_to_files`) lists each such body in `surface_bodies`, as `{name, reason?}` with the reason the import gives; the key is absent when every body is a solid. A face whose loop encloses no (u, v) area and whose neighbours coincide along its sides (a face of no width or no size) is left out instead, the faces beside it meeting where it was, and the solid stays closed, with a note saying how many faces were left out (naming the face for a face of no size or of several coincident pairs of edges).
 
+A STEP file can state the volume, surface area and centre each of its parts had where it was written (the CAx-IF validation properties). SolidCraft's reader compares them with the bodies that came in, and the replies of `file.insert_step` (with or without `split_to_files`) and `doc.open` say in `checks` what came of every stated value:
+
+| Key | Content |
+|---|---|
+| `matches`, `differs`, `not_checked` | how many values ended each way |
+| `not_stated` | how many parts and assemblies the file states no such value for; nothing about them was checked |
+| `rows` | one entry for each value that was read, and one for all values of a part that could not be read, or are of a kind not compared yet, for the same `quantity`, `name` and `reason`. Each has `scope` (`part`, `assembly`, `placement`, `geometry`, `unknown`) and `path` (product names from the root), `quantity` (with `other`, the file's own `name` for it), `stated`, `measured`, `deviation` and `limit` in mm, mm² or mm³, `status`, for `not_checked` a `reason`, and `count`, how many values the entry stands for (left out when it is 1) |
+| `rows_left_out` | how many entries (not values) a long list leaves out: over 200, those that match, and everything past 1000 |
+
+A value matches within 0.1 % of what the file states, or for a centre within 0.1 % of the part's size, both in the part's own coordinates. A value is `not_checked`, never passed, when its unit or number cannot be read (`unit_not_read`, `value_not_read`), the file does not say which part it is for (`no_part`), the part or a body of it did not come in (`part_not_imported`), no visible body it could be a value of came in (`no_body`), a solid came in open (`body_open`), a body is a mesh (`mesh_body`), a solid has inner voids and the file states only the outer area (`inner_shells`), a body could not be measured (`not_measured`), or the file states more values than are read (`too_many`). Values of assemblies, of single placements and of single solids or faces (`scope_not_supported`) and other kinds, such as the number of children or a bounding box (`kind_not_supported`), are not compared yet. Values that differ and values that were not checked are also in `warnings`; the geometry comes in either way. Matching values do not prove that the shape is the same: different shapes can have the same volume, area and centre. A read of one body (`body_index`), an IGES file and a file read with cadmpeg give no `checks`.
+
 The Browser reuses body, sketch and construction-plane membership, child lists and resolved placements while the
 camera moves. Large assemblies keep their tree open without resolving every part and
 folder again on each frame. Geometry edits, assembly changes and uncaptured or reverted
