@@ -2748,6 +2748,7 @@ mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
+mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_open_rim_saved;
