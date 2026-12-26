@@ -2785,6 +2785,7 @@ mod leg_foot_cut_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
+mod loft_shell_inside_out_saved;
 mod loft_spacing;
 mod loft_spiral_shell_saved;
 mod loose_hole_rim_join_refused_saved;

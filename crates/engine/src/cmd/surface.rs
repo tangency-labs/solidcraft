@@ -186,7 +186,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let continuity = patch_continuity(p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
-    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let edges = edge_points(p.get("edges"), cmd, "`edges` must list points [x, y, z] on a closed loop of a body's edges")?;
     let mut v = if !edges.is_empty() {
         if !profiles_3d.is_empty() {
             return Err(bad(cmd, "`profiles_3d` is for a patch on a sketch"));
@@ -239,6 +239,13 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("continuity".into(), serde_json::to_value(&continuity).unwrap_or(Value::Null));
     }
     Ok(v)
+}
+
+/// The points of an edge list, none when `v` is not a list. A point that cannot be read is
+/// refused with `message`: skipped, the surface would be made from the edges left.
+fn edge_points(v: Option<&Value>, cmd: &str, message: &str) -> Result<Vec<cad_values::Vec3>> {
+    let Some(list) = v.and_then(Value::as_array) else { return Ok(Vec::new()) };
+    list.iter().map(vec3).collect::<Option<Vec<_>>>().ok_or_else(|| bad(cmd, message))
 }
 
 /// Indices of the sketch's planar 3D loops (#741): `profiles_3d: [0, 2]`, as listed by
@@ -325,9 +332,13 @@ fn crown_param(p: &Value, cmd: &str) -> Result<f64> {
 fn blend_side(p: &Value, cmd: &str, key: &str) -> Result<BlendSide> {
     let side = p.get(key).ok_or_else(|| bad(cmd, format!("`{key}` must be {{body, edges}}")))?;
     let body = str_(side, "body").ok_or_else(|| bad(cmd, format!("`{key}.body` must name a body")))?;
-    let edges: Vec<cad_values::Vec3> = side.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let list = side.get("edges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let edges: Vec<cad_values::Vec3> = list.iter().filter_map(vec3).collect();
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, format!("`{key}.edges` must list 1 to 10000 points on the edges of a chain")));
+    }
+    if edges.len() != list.len() {
+        return Err(bad(cmd, format!("`{key}.edges`: a point must be [x, y, z]")));
     }
     Ok(BlendSide { body: BodyName(body.to_string()), edges: edges.into_iter().map(Position).collect() })
 }
@@ -708,10 +719,10 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         // A section is a chain of sketch curves, or an edge chain of a body whose face the end of
         // the loft repeats.
         if let Some(body) = str_(sec, "body") {
-            let edges: Vec<cad_values::Vec3> =
-                sec.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+            let message = "`sections.edges` must list 1 to 10000 points on the edges of a chain";
+            let edges = edge_points(sec.get("edges"), cmd, message)?;
             if edges.is_empty() || edges.len() > 10_000 {
-                return Err(bad(cmd, "`sections.edges` must list 1 to 10000 points on the edges of a chain"));
+                return Err(bad(cmd, message));
             }
             if sec.get("sketch").is_some() {
                 return Err(bad(cmd, "a section is either a sketch chain or a body edge chain"));
@@ -1675,9 +1686,10 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let mut edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let message = "`edges` must list points on the edges to extend";
+    let mut edges = edge_points(p.get("edges"), cmd, message)?;
     if edges.is_empty() || edges.len() > 10_000 {
-        return Err(bad(cmd, "`edges` must list points on the edges to extend"));
+        return Err(bad(cmd, message));
     }
     let mode = match str_(p, "mode").map(str::trim) {
         None | Some("natural") => ExtendMode::Natural,
