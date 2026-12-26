@@ -2551,7 +2551,14 @@ fn sweep_clearance_lists_a_saved_intended_pair_apart() {
     assert_eq!(r["pairs"][0]["min_clearance"], 0.0, "the pin overlaps the base all the way: {r}");
 
     run(&mut s, "assembly.intended_contact.add", json!({"a": "PinBody", "b": "BaseBody", "reason": "pressed in"}));
-    let r = run(&mut s, "inspect.sweep_clearance", sweep);
+    let r = run(&mut s, "inspect.sweep_clearance", sweep.clone());
+    assert_eq!(r["pairs"], json!([]), "{r}");
+    assert_eq!(r["intended"], json!([{"a": "PinBody", "b": "BaseBody", "reason": "pressed in"}]), "{r}");
+
+    // #39282: so it is when the gap is followed between the positions.
+    let mut followed = sweep;
+    followed["gap_tolerance"] = json!(0.01);
+    let r = run(&mut s, "inspect.sweep_clearance", followed);
     assert_eq!(r["pairs"], json!([]), "{r}");
     assert_eq!(r["intended"], json!([{"a": "PinBody", "b": "BaseBody", "reason": "pressed in"}]), "{r}");
 }

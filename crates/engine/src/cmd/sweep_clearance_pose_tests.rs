@@ -21,6 +21,653 @@ fn joint(s: &Session, name: &str) -> u64 {
     s.doc.assembly.joints.iter().find(|j| j.name == name).unwrap().id
 }
 
+/// #39282: when the measurements run out before the least gap is settled, the reply gives the range
+/// it lies in and is not certain, and nothing is said to be clear. A 10 mm cube is slid along
+/// (1, 1, 0) past a post of radius 5 about (53, 32). Its corner that starts at (10, 0) keeps
+/// (53 - 10 - 32) / √2 = 7.778 mm to the side of the post's axis, so it comes within 2.778 mm of the
+/// post, at (53 - 10 + 32) / √2 = 53.03. No box is square to that way, so boxes do not tell. The six
+/// positions of a step of 20 mm leave six of the twelve measurements for the stretches between them.
+#[test]
+fn measurements_that_run_out_leave_a_range() {
+    let mut s = Session::default();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Column"}));
+    run(&mut s, "solid.cylinder", json!({"base": [53, 32, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    let o = occurrence(&s, "Carriage");
+    let p = json!({"occurrence": o, "direction": [1, 1, 0], "from": 0, "to": 100, "step": 20, "clearance": 4, "gap_tolerance": 0.01});
+    let want = 11.0 / 2.0_f64.sqrt() - 5.0;
+    let range = |r: &Value| (r["pairs"][0]["min_clearance_at_least"].as_f64().unwrap(), r["pairs"][0]["min_clearance"].as_f64().unwrap());
+    let limit = pose_counts::MeasurementLimitGuard::set(12);
+    let r = run(&mut s, SWEEP, p.clone());
+    let (floor, least) = range(&r);
+    let pair = &r["pairs"][0];
+    assert_eq!((&r["certain"], &pair["certain"]), (&json!(false), &json!(false)), "{r}");
+    assert!(floor <= want && want <= least + 1e-6 && least - floor > 0.01, "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("ran out"), "{r}");
+    assert!(r["sampling"].as_str().unwrap().contains("not every pair is settled"), "{r}");
+    assert!(r["measurements"].as_u64().unwrap() <= 12, "{r}");
+    drop(limit);
+    let r = run(&mut s, SWEEP, p);
+    let (floor, least) = range(&r);
+    assert_eq!((&r["certain"], &r["pairs"][0]["certain"]), (&json!(true), &json!(true)), "with enough of them: {r}");
+    assert!(floor <= want + 1e-6 && want <= least + 1e-6 && least - floor <= 0.01 + 1e-5, "{r}");
+}
+
+/// Measurements that run out before a stretch too close at both ends is halved leave it open: the
+/// pair may come free in it. `BB` slid 12 to 28 mm toward `BA` is in it all the way (from 10 to
+/// 30). One measurement for the first gap and one at each end are all there are. With enough of
+/// them the 16 mm are halved to pieces of 2, ten times the tolerance.
+#[test]
+fn measurements_that_run_out_in_a_stretch_too_close_leave_it_open() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    let p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 12, "to": 28, "step": 16, "against": ["BA"], "gap_tolerance": 0.2});
+    let limit = pose_counts::MeasurementLimitGuard::set(3);
+    let r = run(&mut s, SWEEP, p.clone());
+    let pair = &r["pairs"][0];
+    assert_eq!((&pair["min_clearance"], &pair["too_close"]), (&json!(0.0), &json!([[12.0, 28.0]])), "{r}");
+    assert_eq!((&r["certain"], &pair["certain"]), (&json!(false), &json!(false)), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("may come free"), "{r}");
+    assert!(r["measurements"].as_u64().unwrap() <= 3, "{r}");
+    drop(limit);
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["pairs"][0]["too_close"]), (&json!(true), &json!([[12.0, 28.0]])), "with enough of them: {r}");
+}
+
+/// Measurements that run out before the first position of the least gap is found leave `at` open. A
+/// cube (x and y 0 to 10) slides 100 mm along x beside a rail that starts at x 11, y 11. At 0 they are
+/// √2 mm apart, corner to corner, and from 1 on 1 mm. Their boxes, some 0.00002 mm larger each than the
+/// bodies, show that they come no nearer, so only that place is left to look for: with nothing to spend
+/// on it, `at` is 100, the end of the step.
+#[test]
+fn measurements_that_run_out_before_the_first_position_of_the_least_gap_leave_it_open() {
+    let mut s = Session::default();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Bed"}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 10, "corner": [11, 11, 0], "body_name": "Rail"}));
+    let o = occurrence(&s, "Carriage");
+    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "gap_tolerance": 0.01});
+    let is = |v: &Value, want: f64, by: f64| (v.as_f64().unwrap() - want).abs() <= by;
+    let limit = pose_counts::MeasurementLimitGuard::set(0);
+    let r = run(&mut s, SWEEP, p.clone());
+    let pair = &r["pairs"][0];
+    assert!(is(&pair["min_clearance"], 1.0, 1e-6) && is(&pair["min_clearance_at_least"], 1.0, 1e-4), "{r}");
+    assert_eq!((&pair["at"], &r["certain"], &pair["certain"]), (&json!(100.0), &json!(false), &json!(false)), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("before `at`"), "{r}");
+    drop(limit);
+    let r = run(&mut s, SWEEP, p);
+    let pair = &r["pairs"][0];
+    assert!(is(&pair["min_clearance"], 1.0, 1e-6) && is(&pair["at"], 1.0, 0.01), "with enough of them: {r}");
+    assert_eq!((&r["certain"], &pair["certain"]), (&json!(true), &json!(true)), "with enough of them: {r}");
+}
+
+/// Two solids whose gap only their display triangles gave are not measured there, and never
+/// certain, though the positions beside it show that nothing was missed. A 10 mm cube slides along
+/// x past a post of radius 5 about (53, 18), 18 - 10 - 5 = 3 mm away. At 0 it is
+/// √(43² + 8²) - 5 = 38.7 mm away, the only gap measured past 38: at 15, halfway to the next
+/// position, it is √(28² + 8²) - 5 = 24.1, so it was no nearer than 24.1 - 15 = 9.1 before.
+#[test]
+fn a_gap_of_two_solids_on_their_display_triangles_is_not_measured() {
+    let mut s = Session::default();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Column"}));
+    run(&mut s, "solid.cylinder", json!({"base": [53, 18, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    let o = occurrence(&s, "Carriage");
+    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 60, "step": 30, "clearance": 4, "gap_tolerance": 0.01});
+    let whole = run(&mut s, SWEEP, p.clone());
+    assert_eq!((&whole["certain"], &whole["unchecked"]), (&json!(true), &json!([])), "{whole}");
+    let _display = pose_counts::DisplayGapGuard::past(38.0);
+    let r = run(&mut s, SWEEP, p);
+    let (pair, all) = (&r["pairs"][0], &whole["pairs"][0]);
+    assert_eq!((&pair["unchecked_steps"], &pair["certain"], &r["certain"]), (&json!(1), &json!(false), &json!(false)), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("could not be measured"), "{r}");
+    assert_eq!((&r["unchecked"][0]["a"], &r["unchecked"][0]["b"], pair.get("exact")), (&json!("Block"), &json!("Post"), None), "{r}");
+    assert_eq!((&pair["min_clearance"], &pair["too_close"]), (&all["min_clearance"], &all["too_close"]), "{r}");
+}
+
+/// A position that cannot be measured while the first contact is refined leaves the pair unsettled,
+/// like one the search between the positions meets. `BB` slides 12 mm toward `BA`, 10 mm away:
+/// they touch at 10 and overlap past it. Without `contact_tolerance` the search settles it, which
+/// takes one measurement a reply; those are all that are answered next.
+#[test]
+fn a_first_contact_that_cannot_be_refined_is_not_certain() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    let mut p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 12, "step": 12, "against": ["BA"], "gap_tolerance": 0.1});
+    let settled = run(&mut s, SWEEP, p.clone());
+    let answered = settled["measurements"].as_u64().unwrap() as usize;
+    assert_eq!((&settled["certain"], &settled["unchecked"]), (&json!(true), &json!([])), "{settled}");
+    p["contact_tolerance"] = json!(0.001);
+    let limit = pose_counts::NoReplyGuard::after(answered);
+    let r = run(&mut s, SWEEP, p.clone());
+    drop(limit);
+    let (pair, of) = (&r["pairs"][0], &r["unchecked"][0]);
+    assert_eq!((&r["certain"], &pair["certain"], &pair["unchecked_steps"]), (&json!(false), &json!(false), &json!(1)), "{r}");
+    assert_eq!((r["unchecked"].as_array().unwrap().len(), &of["a"], &of["b"]), (1, &json!("BB"), &json!("BA")), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("could not be measured"), "{r}");
+    assert_eq!(pair["too_close"], settled["pairs"][0]["too_close"], "{r}");
+    // The middle of the stretch of 0.1 mm that was left.
+    assert!((pair["first_contact"].as_f64().unwrap() - 10.0).abs() <= 0.1, "{r}");
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["unchecked"], &r["pairs"][0]["unchecked_steps"]), (&json!(true), &json!([]), &json!(0)), "{r}");
+    assert!((r["pairs"][0]["first_contact"].as_f64().unwrap() - 10.0).abs() <= 0.001, "{r}");
+}
+
+/// The cube of edge `size` with its least corner at `lo`, as a body of its triangles; the corner is
+/// the first one of the first triangle. `sides` of its six sides are there, the last one the top.
+fn mesh_sides(lo: [f64; 3], size: f64, sides: usize) -> solidcraft_kernel::Body {
+    // Corner `i` is on the far side in x, y and z where bit 0, 1 and 2 of it is set.
+    let side = |i: u32, bit: u32| if i & bit == 0 { 0.0 } else { size };
+    let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new(lo[0] + side(i, 1), lo[1] + side(i, 2), lo[2] + side(i, 4))).collect();
+    #[rustfmt::skip]
+    let triangles = [
+        [0, 2, 3], [0, 3, 1], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3],
+        [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5], [4, 5, 7], [4, 7, 6],
+    ];
+    solidcraft_kernel::mesh_body(&corners, &triangles[..2 * sides]).unwrap()
+}
+
+/// [`mesh_sides`] with all six.
+fn mesh_cube(lo: [f64; 3], size: f64) -> solidcraft_kernel::Body {
+    mesh_sides(lo, size, 6)
+}
+
+/// `Block`, a cube of 10 mm with a hole of 4 by 4 mm through it (x and y 3 to 7), known to 0.01 mm
+/// only, as a body read from a file may be.
+fn loose_frame() -> solidcraft_doc::ModelBody {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [3, 3, 0], "operation": "cut", "targets": ["Block"]}));
+    let mut frame = s.world_state().unwrap().body("Block").unwrap().clone();
+    let mut record = frame.body.try_record().unwrap().clone();
+    record.tolerance = 0.01;
+    record.edges.iter_mut().for_each(|e| e.tolerance = 0.01);
+    record.vertices.iter_mut().for_each(|v| v.tolerance = 0.01);
+    frame.body = solidcraft_kernel::Body::from_record(record).unwrap();
+    frame
+}
+
+/// A corner within the tolerance of a body's faces does not tell the side a mesh is on. A mesh cube
+/// of 2 mm that starts 0.005 mm behind the wall x = 0 of a body known to 0.01 mm is inside it, as
+/// its other corners show; one that starts 0.005 mm past the wall x = 3, in the hole, is 0.005 mm
+/// away. One of 0.004 mm that starts 0.003 behind the wall has every corner within 0.01 of it: not
+/// told.
+#[test]
+fn a_mesh_that_starts_at_a_loose_face_is_told_by_its_other_corners() {
+    use solidcraft_kernel::PointClass::OnBoundary;
+    let frame = loose_frame();
+    let seen = |lo: [f64; 3], size: f64| {
+        let first = frame.body.classify_point(Vec3::new(lo[0], lo[1], lo[2])).unwrap();
+        assert_eq!(first, OnBoundary, "{lo:?}");
+        let mut mesh = frame.clone();
+        (mesh.name, mesh.body) = ("Scan".into(), mesh_cube(lo, size));
+        [between::seen_on_triangles(&frame, &mesh, 0.1, None), between::seen_on_triangles(&mesh, &frame, 0.1, None)]
+    };
+    for inside in seen([0.005, 4.0, 4.0], 2.0) {
+        assert!(matches!(inside, Seen::MeshOverlap { .. }));
+    }
+    for beside in seen([3.005, 4.0, 4.0], 2.0) {
+        assert!(matches!(beside, Seen::Gap(g) if (g.distance - 0.005).abs() < 1e-9));
+    }
+    for near in seen([0.003, 5.0, 5.0], 0.004) {
+        assert!(matches!(near, Seen::Unchecked));
+    }
+}
+
+/// A part near a body's triangles may have a corner between them and the face they stand for: here
+/// the first one, in the hole, with the rest of the part in the material. It is not outside for
+/// that corner, unless it is farther from the triangles than they stand off the faces.
+#[test]
+fn a_part_near_the_triangles_is_not_told_by_one_corner_outside() {
+    use cad_geom::triangle_parts::TrianglePart;
+    let frame = loose_frame();
+    let (void, stock) = (Vec3::new(3.1, 5.0, 5.0), Vec3::new(1.0, 5.0, 5.0));
+    let part = |corners: [Vec3; 7]| TrianglePart { bounds: Aabb3 { min: stock, max: void }, corners };
+    let through = part([void, stock, void, void, void, void, void]);
+    let beside = part([void; 7]);
+    let held = |parts: &[TrianglePart], far: bool, corners: usize| {
+        let effort = between::Effort::new(10 * corners, || false);
+        between::holds_part(&frame, parts.iter(), far, 10, effort)
+    };
+    assert_eq!([held(&[through], false, 7), held(&[through], true, 7)], [Some(true), Some(false)]);
+    assert_eq!([held(&[beside], false, 7), held(&[beside], true, 7)], [Some(false), Some(false)]);
+    // Fifty parts far off take a corner each. With fewer than that to ask, it is not told.
+    assert_eq!([held(&[beside; 50], true, 50), held(&[beside; 50], true, 49)], [Some(false), None]);
+}
+
+/// A floor that looks up, from the origin 10 mm along x and y.
+const FLOOR: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+
+/// A component with a mesh body, the scan of [`FLOOR`].
+fn insert_floor(s: &mut Session, tag: &str) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-sweep-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("floor.stl");
+    let corners: String = FLOOR.iter().map(|[x, y, z]| format!("vertex {x} {y} {z}\n")).collect();
+    std::fs::write(&path, format!("solid floor\nfacet normal 0 0 1\nouter loop\n{corners}endloop\nendfacet\nendsolid floor\n")).unwrap();
+    run(s, "component.activate", json!({"component": 0}));
+    run(s, "component.create", json!({"name": "Scan"}));
+    run(s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+}
+
+/// The triangle of `corners` `n` times, each `apart` from the one before.
+fn sheets(corners: [[f64; 3]; 3], n: u32, apart: Vec3) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let of = |i: u32| corners.map(|[x, y, z]| Vec3::new(x, y, z) + apart * f64::from(i));
+    ((0..n).flat_map(of).collect(), (0..n).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect())
+}
+
+fn triangle_set((positions, triangles): (Vec<Vec3>, Vec<[u32; 3]>)) -> solidcraft_geom::mesh_distance::TriangleSet {
+    solidcraft_geom::mesh_distance::TriangleSet::new(&solidcraft_geom::Mesh { positions, triangles, ..Default::default() })
+}
+
+/// Two sheets of 10 000 triangles, each through all of the other's, make 100 million crossings. A
+/// limited number of the pairs is looked at, and the longest eight crossings are kept. The floors
+/// lie at z = 0, the walls stand on x = 2 from z = -3 to 3 and cut each floor from y = 1 to
+/// 3: 2 mm. All in one place they are one leaf of their set; 0.0000001 mm apart they are many.
+#[test]
+fn many_triangles_through_each_other_are_looked_at_in_part() {
+    for apart in [0.0, 1e-7] {
+        let floors = triangle_set(sheets(FLOOR, 10_000, Vec3::Z * apart));
+        let walls = triangle_set(sheets([[2.0, 1.0, -3.0], [2.0, 5.0, -3.0], [2.0, 1.0, 3.0]], 10_000, Vec3::X * apart));
+        let found = |looks: usize| {
+            let mut looked = 0;
+            let crossings = between::longest_crossings(&floors, &walls, || {
+                looked += 1;
+                looked > looks
+            });
+            assert!(crossings.windows(2).all(|two| two[0].length >= two[1].length));
+            assert!(crossings.iter().all(|c| (c.length - 2.0).abs() < 0.01), "{crossings:?}");
+            (looked, crossings.len())
+        };
+        // Told to end at the first look or the second, it has those of the pairs before.
+        assert_eq!((found(0), found(1)), ((1, 8), (2, 8)));
+        // Never told, it ends by itself after a million pairs, with a look between each 4096.
+        assert_eq!(found(usize::MAX), (between::TRIANGLE_PAIRS_TRIED / between::PAIRS_BETWEEN_LOOKS - 1, 8));
+    }
+}
+
+/// Two sheets of 100 triangles, all of one 5 mm over all of the other: 10 000 pairs, none nearer
+/// than another, and every one is looked at. With one pair fewer to look at, or told to end before
+/// the last, there is no distance.
+#[test]
+fn many_triangles_as_near_as_each_other_are_measured_to_the_end_or_not_at_all() {
+    let above = FLOOR.map(|[x, y, z]| [x, y, z + 5.0]);
+    for apart in [0.0, 1e-7] {
+        let [a, b] = [FLOOR, above].map(|corners| triangle_set(sheets(corners, 100, Vec3::X * apart)));
+        let measured = |most: usize, looks: usize| {
+            let mut looked = 0;
+            let effort = between::Effort::new(most, || {
+                looked += 1;
+                looked > looks
+            });
+            between::closest_triangles(&a, &b, effort).map(|d| d.distance)
+        };
+        assert_eq!([10_000, 9_999].map(|most| measured(most, usize::MAX)), [Some(5.0), None]);
+        // A look between each 4096 pairs: two.
+        assert_eq!([2, 1, 0].map(|looks| measured(10_000, looks)), [Some(5.0), None, None]);
+    }
+}
+
+/// A pair of meshes whose search is broken off is not measured, whether the time is over or the
+/// call is cancelled before there is a time: it has no distance.
+#[test]
+fn a_search_for_the_nearest_triangles_broken_off_is_no_distance() {
+    struct Stopped;
+    impl solidcraft_kernel::watch::Watch for Stopped {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let mut s = Session::default();
+    block(&mut s, "Scans", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let scan = |name: &str, z: f64| {
+        let mut b = block.clone();
+        let (corners, triangles) = sheets(FLOOR.map(|[x, y, _]| [x, y, z]), 100, Vec3::X * 0.01);
+        (b.name, b.body) = (name.into(), solidcraft_kernel::mesh_body(&corners, &triangles).unwrap());
+        b
+    };
+    let (a, b) = (scan("A", 0.0), scan("B", 5.0));
+    let seen = |deadline| between::seen_on_triangles(&a, &b, 0.1, deadline);
+    assert!(matches!(seen(None), Seen::Gap(g) if g.distance == 5.0));
+    assert!(matches!(seen(Some(web_time::Instant::now())), Seen::Unchecked));
+    let stopped = solidcraft_kernel::watch::watching(Arc::new(Stopped), || seen(None));
+    assert!(matches!(stopped, Seen::Unchecked));
+}
+
+/// The bodies a sweep takes in are counted with its meshes where it measures them, and its pairs
+/// are counted while they are gathered, those declared intended by themselves.
+#[test]
+fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    insert_floor(&mut s, "count");
+    // Three solids, and the mesh.
+    let sampled = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 60, "step": 30, "against": ["BA", "BC"]});
+    let mut followed = sampled.clone();
+    followed["gap_tolerance"] = json!(0.1);
+    let limit = pose_counts::SizeLimitGuard::set(Some(3), None);
+    run(&mut s, SWEEP, sampled.clone());
+    let refused = s.execute(SWEEP, &followed).unwrap_err().to_string();
+    assert!(refused.contains("at most 3 bodies"), "{refused}");
+    drop(limit);
+    let limit = pose_counts::SizeLimitGuard::set(Some(4), Some(1));
+    run(&mut s, SWEEP, sampled);
+    let refused = s.execute(SWEEP, &followed).unwrap_err().to_string();
+    assert!(refused.contains("more than 1 pairs to test"), "{refused}");
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "BB", "b": "BC", "reason": "a stop"}));
+    let r = run(&mut s, SWEEP, followed.clone());
+    assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (1, 1), "{r}");
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "BB", "b": "BA", "reason": "a stop"}));
+    let refused = s.execute(SWEEP, &followed).unwrap_err().to_string();
+    assert!(refused.contains("more than 1 pairs declared intended"), "{refused}");
+    drop(limit);
+    let r = run(&mut s, SWEEP, followed);
+    assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (0, 2), "{r}");
+}
+
+/// Three cubes (z 5 to 15) slide over the scan of a floor (z 0) and pass 5 mm above it. With no room for
+/// more than the triangles of the pair at hand, the others are let go and made again, and the answer is
+/// the same. A pair whose own triangles there is no room for, by one byte, is not measured, and neither
+/// is one for which there is no time at the positions named: it is told, and the sweep is not certain.
+#[test]
+fn a_sweep_over_a_mesh_stays_within_its_memory_and_time() {
+    let mut s = Session::default();
+    insert_floor(&mut s, "room");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Head"}));
+    for x in [20, 35, 50] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 5], "body_name": format!("H{x}")}));
+    }
+    let p = json!({"occurrence": occurrence(&s, "Head"), "direction": [-1, 0, 0], "from": 0, "to": 60, "step": 30, "gap_tolerance": 0.1});
+    let mut sweep = |room, time| {
+        let _limits = pose_counts::MeshLimitGuard::set(room, time);
+        pose_counts::take_mesh_bytes();
+        let mut r = run(&mut s, SWEEP, p.clone());
+        r.as_object_mut().unwrap().remove("elapsed_ms");
+        (r, pose_counts::take_mesh_bytes())
+    };
+    let (whole, (kept, pair)) = sweep(None, None);
+    assert_eq!((whole["pairs"].as_array().unwrap().len(), &whole["certain"]), (3, &json!(true)), "{whole}");
+    assert!(
+        whole["pairs"].as_array().unwrap().iter().all(|p| (p["min_clearance"].as_f64().unwrap() - 5.0).abs() < 1e-9 && p["exact"] == false),
+        "{whole}"
+    );
+    let (same, (least, _)) = sweep(Some((0, usize::MAX)), None);
+    assert_eq!(same, whole);
+    assert!(least == pair && pair < kept, "{least} {pair} {kept}");
+    for (room, time) in [(Some((usize::MAX, pair - 1)), None), (None, Some(std::time::Duration::ZERO))] {
+        let (r, _) = sweep(room, time);
+        assert_eq!((&r["certain"], &r["pairs_tested"], r["unchecked"].as_array().unwrap().len()), (&json!(false), &json!(3), 3), "{r}");
+        assert!(r["pairs"].as_array().unwrap().iter().all(|p| p["min_clearance"].is_null() && p["unchecked_steps"] == 3), "{r}");
+    }
+}
+
+/// A scan of 1000 loose triangles, half of them 2 mm past the side x = 10 of a cube and half as far past
+/// y = 10: its box meets the cube's, so its connected parts are asked for. Each triangle is one, of 6 +
+/// 7 * 3 = 27 numbers, and takes 8 bytes more while they are told apart: 224 bytes. The cube is one part.
+/// The pair is measured where there is that much room beside the triangles of both, and with less it is
+/// not, and never takes more than there is.
+#[test]
+fn loose_triangles_are_told_apart_in_the_room_of_their_pair() {
+    let mut s = Session::default();
+    block(&mut s, "Fixture", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let (mut corners, first) = sheets([[12.0, 5.0, 1.0], [12.0, 6.0, 1.0], [12.0, 5.0, 1.005]], 500, Vec3::Z * 0.01);
+    corners.extend(sheets([[5.0, 12.0, 1.0], [6.0, 12.0, 1.0], [5.0, 12.0, 1.005]], 500, Vec3::Z * 0.01).0);
+    let triangles: Vec<[u32; 3]> = first.iter().copied().chain(first.iter().map(|t| t.map(|corner| corner + 1500))).collect();
+    let mut scan = block.clone();
+    (scan.name, scan.body) = ("Scan".into(), solidcraft_kernel::mesh_body(&corners, &triangles).unwrap());
+    let measured = |room: usize| {
+        let _limits = pose_counts::MeshLimitGuard::set(Some((usize::MAX, room)), None);
+        pose_counts::take_mesh_bytes();
+        let seen = between::seen_on_triangles(&block, &scan, 0.1, None);
+        (seen, pose_counts::take_mesh_bytes().1)
+    };
+    let (seen, whole) = measured(usize::MAX);
+    assert!(matches!(seen, Seen::Gap(g) if (g.distance - 2.0).abs() < 1e-9));
+    let sets = whole - 1001 * 216;
+    for room in [sets, sets + 1000 * 224 - 1] {
+        let (seen, taken) = measured(room);
+        assert!(matches!(seen, Seen::Unchecked) && taken == sets, "{room}: {taken}");
+    }
+    let (seen, taken) = measured(sets + 1000 * 224);
+    assert!(matches!(seen, Seen::Gap(g) if (g.distance - 2.0).abs() < 1e-9) && taken == whole, "{taken} {whole}");
+}
+
+/// How much two scans of 1000 triangles, 5 mm apart, take is told by how many they are: with a byte less
+/// than that they are not measured and no memory is taken for either, though each alone would fit. With
+/// just that much they are. A solid's twelve triangles are counted once it is meshed: with a byte less
+/// than they take, only the one of the scan beside it is taken in. A scan gives the same ones in the same
+/// order whether read where they are or copied to be shown.
+#[test]
+fn a_mesh_too_large_for_its_pair_is_told_by_its_number_of_triangles() {
+    use solidcraft_geom::mesh_distance::TriangleSet;
+    let mut s = Session::default();
+    block(&mut s, "Fixture", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let scan = |name: &str, z: f64, n: u32| {
+        let mut b = block.clone();
+        let (corners, triangles) = sheets(FLOOR.map(|[x, y, _]| [x, y, z]), n, Vec3::X * 0.01);
+        (b.name, b.body) = (name.into(), solidcraft_kernel::mesh_body(&corners, &triangles).unwrap());
+        b
+    };
+    let measured = |a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody, room: usize| {
+        let _limits = pose_counts::MeshLimitGuard::set(Some((usize::MAX, room)), None);
+        (pose_counts::take_mesh_bytes(), pose_counts::take_triangles());
+        let seen = between::seen_on_triangles(a, b, 0.1, None);
+        let gap = if let Seen::Gap(g) = seen { Some(g.distance) } else { None };
+        assert_eq!(gap.is_none(), matches!(seen, Seen::Unchecked));
+        (gap, pose_counts::take_triangles(), pose_counts::take_mesh_bytes().1)
+    };
+    let (low, high) = (scan("Low", -5.0, 1000), scan("High", 0.0, 1000));
+    let both = 2 * TriangleSet::bytes_for(1000);
+    assert_eq!(measured(&low, &high, both - 1), (None, 0, 0));
+    assert_eq!(measured(&low, &high, both), (Some(5.0), 2000, both));
+
+    let (one, twelve) = (TriangleSet::bytes_for(1), TriangleSet::bytes_for(12));
+    let under = scan("Under", -5.0, 1);
+    assert_eq!(measured(&block, &under, twelve - 1), (None, 1, 0));
+    assert_eq!(measured(&block, &under, one + twelve), (Some(5.0), 13, one + twelve));
+
+    let cube = mesh_cube([0.0; 3], 10.0);
+    let (corners, triangles) = cube.triangle_mesh().unwrap();
+    let read = TriangleSet::try_from_indexed(corners, triangles, &[], None).unwrap();
+    let copied = TriangleSet::new(&cube.mesh(&solidcraft_kernel::MeshTolerance::chord(1.0)).unwrap());
+    assert!((0..13).all(|t| read.triangle(t) == copied.triangle(t)) && read.len() == 12 && read.triangle(11).is_some());
+}
+
+/// `Block` (x 20 to 30, y 0 to 10) slides 19.5 mm along -x, 2 mm beside a rail. The design mirrors it
+/// and the rail in x = 0, so its image (x -30 to -20) comes to meet it: 1 mm is left between them at
+/// the end. A part placed twice leaves the image to the design itself, whose frame stands still. One
+/// placed once takes it along in its own, and it goes over the stop (x -10 to -8) all the same. Where
+/// the image is between two positions is not known, and it is held against every body: with no room
+/// for those pairs the sweep is not refused, and says that they are missing. The rail's image is made
+/// anew with it each time and comes out as it was: it stands.
+#[test]
+fn a_body_whose_shape_follows_the_sweep_is_not_taken_to_stand() {
+    for twice in [true, false] {
+        let mut s = Session::default();
+        block(&mut s, "Carriage", "Block", 20.0);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Frame"}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 10, "corner": [-60, 12, 0], "body_name": "Rail"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 10, "height": 10, "corner": [-10, 0, 0], "body_name": "Stop"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let carriage = occurrence(&s, "Carriage");
+        if twice {
+            let component = s.doc.occurrences.iter().find(|o| o.id == carriage).unwrap().component;
+            run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 200, 0]}));
+        }
+        let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Block", "Rail"], "plane": "YZ"}));
+        let [image, rail_image] = [0, 1].map(|i| mirrored["created_bodies"][i].as_str().unwrap().to_string());
+        let p = json!({"occurrence": carriage, "direction": [-1, 0, 0], "from": 0, "to": 19.5, "step": 19.5, "gap_tolerance": 0.1});
+        let r = run(&mut s, SWEEP, p.clone());
+        let pair = |a: &str, b: &str| r["pairs"].as_array().unwrap().iter().find(|p| p["a"] == a && p["b"] == b).unwrap_or(&Value::Null);
+        let (met, least) = if twice { (pair("Block", &image), 1.0) } else { (pair(&image, "Stop"), 0.0) };
+        assert!(met["min_clearance"].as_f64().is_some_and(|d| (d - least).abs() < 1e-6), "twice {twice}: {r}");
+        assert_eq!((&met["at"], &met["certain"], &r["certain"]), (&json!(19.5), &json!(false), &json!(false)), "twice {twice}: {r}");
+        for rail in ["Rail", &rail_image] {
+            let beside = pair("Block", rail);
+            assert!(beside["min_clearance"].as_f64().is_some_and(|d| (d - 2.0).abs() < 1e-6), "twice {twice}, {rail}: {r}");
+            assert_eq!(beside["certain"], true, "twice {twice}, {rail}: {r}");
+        }
+        let _limit = pose_counts::SizeLimitGuard::set(None, Some(2));
+        let r = run(&mut s, SWEEP, p);
+        assert_eq!((&r["pairs_tested"], &r["certain"]), (&json!(2), &json!(false)), "twice {twice}: {r}");
+        assert!(r["pairs"].as_array().unwrap().iter().all(|p| p["a"] == "Block" && p["certain"] == true), "twice {twice}: {r}");
+        assert!(r["sampling"].as_str().unwrap().ends_with("some were left out."), "twice {twice}: {r}");
+    }
+}
+
+/// A body that another copy of the design makes again is in the same shape where it comes out the same:
+/// a solid by its faces, a mesh body by its triangles.
+#[test]
+fn a_body_made_again_is_told_by_what_it_is_made_of() {
+    use between::same_geometry;
+    let solid = |x: f64| {
+        let mut s = Session::default();
+        block(&mut s, "Part", "Block", x);
+        s.world_state().unwrap().body("Block").unwrap().body.clone()
+    };
+    assert!(same_geometry(&solid(0.0), &solid(0.0)) && !same_geometry(&solid(0.0), &solid(1.0)));
+    let (mesh, again) = (mesh_cube([0.0; 3], 10.0), mesh_cube([0.0; 3], 10.0));
+    assert!(!mesh.same_shape(&again) && same_geometry(&mesh, &again));
+    // Their triangles are read where they are: it takes no room.
+    let limits = pose_counts::MeshLimitGuard::set(Some((0, 0)), None);
+    assert!(same_geometry(&mesh, &again));
+    drop(limits);
+    for other in [mesh_cube([1.0, 0.0, 0.0], 10.0), mesh_sides([0.0; 3], 10.0, 5), solid(0.0)] {
+        assert!(!same_geometry(&mesh, &other) && !same_geometry(&other, &mesh));
+    }
+}
+
+/// The bar, turned level (y -√2 to √2), slides along beside `BA` (from y = 5): 5 - √2 mm apart all the
+/// way. The box its part's turns into holds more, and meets `BA`'s; the exact one, taken for the pairs
+/// that are left, does not. When the pair cannot be measured, neither box leaves it out, nor is it one
+/// too many for the limit. That comes first: once it is measured, the exact box is the one known.
+#[test]
+fn a_nearest_pair_that_cannot_be_measured_is_not_left_out() {
+    let mut s = tilted_bar_session(true);
+    let b = occurrence(&s, "B");
+    let p = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5, "against": ["BA"], "gap_tolerance": 0.1});
+    let guards = (pose_counts::SizeLimitGuard::set(None, Some(0)), pose_counts::NoReplyGuard::after(0));
+    let r = run(&mut s, SWEEP, p.clone());
+    drop(guards);
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"]), (&json!(false), &json!(1), &json!(0)), "{r}");
+    let (pair, of) = (&r["pairs"][0], &r["unchecked"][0]);
+    assert_eq!((&pair["min_clearance"], &pair["certain"], &pair["unchecked_steps"]), (&Value::Null, &json!(false), &json!(3)), "{r}");
+    assert_eq!((&of["a"], &of["b"]), (&json!("Bar"), &json!("BA")), "{r}");
+    let r = run(&mut s, SWEEP, p);
+    assert!((r["pairs"][0]["min_clearance"].as_f64().unwrap() - (5.0 - 2f64.sqrt())).abs() < 1e-6, "{r}");
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"]), (&json!(true), &json!(1), &json!(0)), "{r}");
+}
+
+/// Seventeen posts of 1 mm stand in a row, each 1 mm farther from the block than the one before. When
+/// none of the nearest sixteen can be measured, the last may still be the nearest of all: it is left
+/// out by its box, and the reply says so.
+#[test]
+fn pairs_left_out_without_a_gap_to_hold_them_against_are_told() {
+    let mut s = Session::default();
+    block(&mut s, "Slide", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Posts"}));
+    for i in 1..=17 {
+        run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [2 * i, 10 + i, 0], "body_name": format!("P{i}")}));
+    }
+    let o = occurrence(&s, "Slide");
+    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 40, "step": 20, "gap_tolerance": 0.1});
+    let told = |r: &Value| r["sampling"].as_str().unwrap().contains("may be nearer than every gap measured");
+    let r = run(&mut s, SWEEP, p.clone());
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"], told(&r)), (&json!(true), &json!(1), &json!(16), false), "{r}");
+    let _silent = pose_counts::NoReplyGuard::after(0);
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["pairs_tested"], &r["pairs_culled"], told(&r)), (&json!(false), &json!(16), &json!(1), true), "{r}");
+    assert_eq!(r["unchecked"].as_array().unwrap().len(), 16, "{r}");
+}
+
+/// Two mesh cubes of 10 mm, one 5 mm along x, y and z from the other, overlap for sure: a point
+/// inside both is found where their triangles cross. With the time over before it is looked for,
+/// that they meet is all that is known. Without its top the second has no inside to look in.
+#[test]
+fn meshes_that_meet_overlap_for_sure_only_where_a_shared_point_is_found() {
+    let mut s = Session::default();
+    block(&mut s, "Scans", "Block", 0.0);
+    let block = s.world_state().unwrap().body("Block").unwrap().clone();
+    let named = |name: &str, body: solidcraft_kernel::Body| {
+        let mut b = block.clone();
+        (b.name, b.body) = (name.into(), body);
+        b
+    };
+    let (a, b) = (named("A", mesh_cube([0.0; 3], 10.0)), named("B", mesh_cube([5.0; 3], 10.0)));
+    let sure = |b: &solidcraft_doc::ModelBody, deadline| match between::seen_on_triangles(&a, b, 0.1, deadline) {
+        Seen::MeshOverlap { sure, .. } => Some(sure),
+        _ => None,
+    };
+    assert_eq!(sure(&b, None), Some(true));
+    assert_eq!(sure(&b, Some(web_time::Instant::now())), Some(false));
+    let open = named("Open", mesh_sides([5.0; 3], 10.0, 5));
+    assert_eq!(sure(&open, None), Some(false));
+}
+
+/// How far triangles asked for 0.01 mm stand off the faces is what the mesher reports: that, or
+/// the 0.04 mm it reached on a face or an edge it could not bring nearer. Where the report does
+/// not say how far, it is not known, and the body is not measured.
+#[test]
+fn triangles_stand_off_the_faces_by_what_the_mesher_reports() {
+    use solidcraft_kernel::api::mesh_export::{Cap, CappedEdge, EdgeCap, OverTolerance, RefusedFace};
+    let of = |report: solidcraft_kernel::PlanStats| between::stands_off(&report, 0.01);
+    let whole = solidcraft_kernel::PlanStats { planar: 6, ..Default::default() };
+    assert_eq!(of(whole.clone()), Some(0.01));
+    let face = |sag: f64, unmeasured: usize| OverTolerance { face: 1, sag, unmeasured, tol: 0.01, within: sag <= 0.01, caps: vec![Cap::Refine] };
+    let faces = |list: &[OverTolerance]| solidcraft_kernel::PlanStats { over_tolerance: list.to_vec(), ..whole.clone() };
+    assert_eq!(of(faces(&[face(0.04, 0), face(0.002, 0)])), Some(0.04));
+    assert_eq!(of(faces(&[face(0.002, 0)])), Some(0.01));
+    assert_eq!(of(faces(&[face(0.04, 0), face(0.002, 3)])), None, "three places have no point of the surface");
+    assert_eq!(of(faces(&[face(f64::NAN, 0)])), None);
+    // An edge's chords are measured in a few places: within the tolerance they are as any edge's,
+    // past it they may lie farther off in between.
+    let edge = |sag: f64| CappedEdge { edge: 2, cap: EdgeCap::Nodes, sag, excess: 4.0, tol: 0.01, within: sag <= 0.01 };
+    let edges = |sag: f64| solidcraft_kernel::PlanStats { edges_capped: vec![edge(sag)], ..whole.clone() };
+    assert_eq!(of(edges(0.004)), Some(0.01));
+    assert_eq!(of(edges(0.04)), None);
+    // A face left out, and one filled in off its surface.
+    let refused = || vec![RefusedFace { face: 3, reason: "its loops cross".into() }];
+    assert_eq!(of(solidcraft_kernel::PlanStats { unmeshed: refused(), ..whole.clone() }), None);
+    assert_eq!(of(solidcraft_kernel::PlanStats { lenient: refused(), ..whole.clone() }), None);
+}
+
+/// Stopped at any point, a sweep followed between its positions is refused whole and leaves the
+/// design as it was.
+#[test]
+fn a_cancelled_search_between_the_positions_changes_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct After(AtomicUsize);
+    impl solidcraft_kernel::watch::Watch for After {
+        fn cancelled(&self) -> bool {
+            self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    let p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 40, "step": 20, "clearance": 1, "gap_tolerance": 0.01});
+    let before = s.doc.to_json();
+    for checks in [0, 1, 3, 10, 30] {
+        let r = solidcraft_kernel::watch::watching(Arc::new(After(AtomicUsize::new(checks))), || s.execute(SWEEP, &p));
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "after {checks} checks: {r:?}");
+        assert_eq!(before, s.doc.to_json(), "after {checks} checks");
+    }
+    assert_eq!(run(&mut s, SWEEP, p)["certain"], true);
+    assert_eq!(before, s.doc.to_json());
+}
+
 /// A component with one 10 mm cube, `body` named, its corner at `x`.
 fn block(s: &mut Session, component: &str, body: &str, x: f64) {
     run(s, "component.activate", json!({"component": 0}));
@@ -152,6 +799,8 @@ fn seen_list(m: &HashMap<(String, String), Seen>) -> Vec<String> {
         .iter()
         .map(|((a, b), seen)| match seen {
             Seen::Overlap => format!("{a} {b} overlap"),
+            Seen::MeshOverlap { off, sure } => format!("{a} {b} mesh overlap {:x} {sure}", off.to_bits()),
+            Seen::MaybeOverlap { off } => format!("{a} {b} maybe overlap {:x}", off.to_bits()),
             Seen::Gap(g) => format!("{a} {b} gap {:x}", g.distance.to_bits()),
             Seen::Unchecked => format!("{a} {b} unchecked"),
         })
@@ -1383,6 +2032,12 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
+            min_clearance_at_least: None,
+            min_clearance_at_most: None,
+            too_close: None,
+            certain: None,
+            uncertain: None,
+            exact: None,
         });
     }
     pairs.sort_by(|x, y| match (x.min_clearance, y.min_clearance) {
@@ -1401,6 +2056,8 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         sampling: String::new(),
+        certain: None,
+        unchecked: None,
         not_checked: Vec::new(),
         param_warnings: Vec::new(),
     };

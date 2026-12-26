@@ -108,7 +108,7 @@ fn groups_of_meeting(boxes: &[Aabb3]) -> Vec<usize> {
 }
 
 /// The root of `i` in the union-find `parent`, halving the path on the way.
-fn root(parent: &mut [usize], mut i: usize) -> usize {
+pub(crate) fn root(parent: &mut [usize], mut i: usize) -> usize {
     while let Some(&p) = parent.get(i) {
         if p == i {
             break;

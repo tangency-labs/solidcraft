@@ -4,7 +4,8 @@
 //! the design (the design is not changed). Pairs whose boxes, swept over the whole travel, stay
 //! apart are not tested at all; each pair that is tested says its least distance and where, the
 //! runs of positions where it overlaps (or is closer than `clearance`) and where it first
-//! touches, refined by bisection when asked.
+//! touches, refined by bisection when asked. With `gap_tolerance` the gap is followed between the
+//! positions too ([`between`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -22,9 +23,12 @@ use super::clearance::PairCache;
 use crate::params::{bad, direction3, num, string_list};
 use crate::schema::clearance::MAX_CLEARANCE;
 use crate::schema::motion_analysis::DeclaredPair;
-use crate::schema::sweep_clearance::{MAX_IGNORED, MAX_STEPS, SweepClearance, SweepClearanceParams, SweepPair};
+use crate::schema::sweep_clearance::{MAX_GAP_TOLERANCE, MAX_IGNORED, MAX_STEPS, MIN_GAP_TOLERANCE, SweepClearance, SweepClearanceParams, SweepPair};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
+
+#[path = "sweep_clearance_between.rs"]
+mod between;
 
 const CMD: &str = "inspect.sweep_clearance";
 const CONTRACT: TypedContract<SweepClearanceParams> = TypedContract::new();
@@ -40,10 +44,14 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          from: number; to: number; step: number above 0 (the positions tried are from, from ± step, … and to; at most 1000); \
          bodies?: [bodies of the occurrence, or occurrences inside it] (the moving bodies checked; the rest of it moves with them and is not checked; default: all of them); against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
          contact_tolerance?: above 0 (refine each pair's first contact by bisection between the last clear position and the first in contact until the interval is no longer than this); \
-         ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact) \
+         ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact); \
+         gap_tolerance?: mm, at least 0.00001 (follow every pair between the positions too, until its least gap over the whole sweep and every stretch closer than `clearance` are known to this: more positions are measured where a closer pass is not ruled out, so `step` may be coarse. The pair that comes nearest is then listed even when it stays farther apart than `clearance`, and mesh bodies are checked too, on their triangles. Without it, and for a joint that turns, only the positions tried are measured; the reply for such a joint is then not certain) \
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps, \
-         from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there)}] (the nearest first); \
+         from, to (where the two bodies are nearest at `at`: the point on a and on b, in world coordinates; absent when they overlap there); \
+         with gap_tolerance also min_clearance_at_least (nowhere on the sweep are they closer than this), min_clearance_at_most? (only with exact false: the least gap is no more than this; it may be more than min_clearance, which was measured on the triangles), too_close: [[first, last]…] (every stretch of the sweep where they overlap, by however small a volume, or are closer than `clearance`, in sweep order; a shared part shown to be no thicker than how exactly the two bodies are known, in each of its pieces, is a touch, not an overlap. Each end is at most gap_tolerance outside the true one; two with less than ten times gap_tolerance free between them may be given as one; one no longer than gap_tolerance that goes below `clearance` by less than half of it may be missing, min_clearance_at_least is then below `clearance`, or 0; with exact false an end may be off by twice gap_tolerance, and one of three times that length be missing), \
+         certain (false: the least gap lies between min_clearance_at_least and min_clearance, or min_clearance_at_most where that is given, and a stretch may be missing, too long or free somewhere within; also false where they may come as near before `at`, the measurements having run out before that was looked at; where a gap measured on triangles stays so near `clearance` for longer than gap_tolerance that it may be below it or not: without `clearance`, a touch; where the two share, for longer than gap_tolerance, a part that may be no thicker than that but is not shown to be, so that they overlap or only touch; and for a pair in unchecked), uncertain? (why), exact? (false: a pair with a mesh body, measured on triangles)}] (the nearest first); \
+         with gap_tolerance also certain (every pair is; false as soon as one is not or is unchecked, and for a joint that turns: then the sweep is not shown to be clear) and unchecked: [{a, b, reason}] (pairs that could not be measured at some position, two solids on their exact faces: never counted as clear); \
          not_checked?: [bodies of the moving occurrence that `bodies` left out: they move with it but none of their pairs was tested; omitted when none]; intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
     )];
@@ -109,6 +117,13 @@ enum Motion {
     Joint { id: u64 },
 }
 
+impl Motion {
+    /// Whether the positions are angles (degrees): of a joint whose first coordinate turns.
+    fn turns(&self, s: &Session) -> bool {
+        matches!(self, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0)))
+    }
+}
+
 /// A copy of the design with the occurrence at position `x` of its travel.
 fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> Result<Session> {
     #[cfg(test)]
@@ -169,6 +184,17 @@ fn unplace(t: &Session, s: &Session) {
 #[derive(Clone, Copy)]
 enum Seen {
     Overlap,
+    /// An overlap of triangles, a mesh body's among them, that stand up to `off` (mm) off the
+    /// faces. Unless it is `sure`, the bodies may only touch, or be that far apart.
+    MeshOverlap {
+        off: f64,
+        sure: bool,
+    },
+    /// A shared part that may be no thicker than how exactly the two bodies are known: whether they
+    /// overlap or only touch is open. They may be up to `off` (mm) apart. Only with `gap_tolerance`.
+    MaybeOverlap {
+        off: f64,
+    },
     Gap(Gap),
     Unchecked,
 }
@@ -181,13 +207,18 @@ struct Gap {
     /// The nearest point on each body, the one whose name sorts first (as [`key`] orders the
     /// pair) first.
     near: Option<[Vec3; 2]>,
+    /// The true distance may be this much more or less: how far the triangles stand off the faces
+    /// where it was measured on them. Infinite where that is not known.
+    off: f64,
+    /// Measured on the exact faces and edges.
+    exact: bool,
 }
 
 impl Seen {
     /// Whether the pair is in contact: overlapping, or closer than `threshold`.
     fn in_contact(self, threshold: f64) -> Option<bool> {
         match self {
-            Seen::Overlap => Some(true),
+            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::MaybeOverlap { .. } => Some(true),
             Seen::Gap(g) => Some(g.distance < threshold),
             Seen::Unchecked => None,
         }
@@ -216,31 +247,53 @@ fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &
 /// Every listed pair of bodies at `t`'s positions, measured by `inspect.clearance` (exact
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
+    Ok(seen_in(&clearances(t, pairs)?))
+}
+
+/// What `inspect.clearance` replies for the listed pairs at `t`'s positions, every distance,
+/// however far, among it.
+fn clearances(t: &mut Session, pairs: &[(String, String)]) -> Result<Value> {
     let list: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b])).collect();
-    let reply = super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
-    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))
+}
+
+/// The rows of a list in a reply of `inspect.clearance`.
+fn rows<'a>(reply: &'a Value, list: &str) -> impl Iterator<Item = &'a Value> {
+    reply.get(list).and_then(Value::as_array).into_iter().flatten()
+}
+
+fn text(row: &Value, k: &str) -> String {
+    row.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn point(v: Option<&Value>) -> Option<Vec3> {
+    let c = v?.as_array()?;
+    Some(Vec3::new(c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?))
+}
+
+/// What a reply of `inspect.clearance` says of each pair in it.
+fn seen_in(reply: &Value) -> HashMap<(String, String), Seen> {
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
-    let point = |v: Option<&Value>| -> Option<Vec3> {
-        let c = v?.as_array()?;
-        Some(Vec3::new(c.first()?.as_f64()?, c.get(1)?.as_f64()?, c.get(2)?.as_f64()?))
-    };
-    for o in reply.get("overlaps").and_then(Value::as_array).into_iter().flatten() {
+    for o in rows(reply, "overlaps") {
         seen.insert(key(&text(o, "a"), &text(o, "b")), Seen::Overlap);
     }
-    for n in reply.get("near").and_then(Value::as_array).into_iter().flatten() {
+    for n in rows(reply, "near") {
         if let Some(distance) = n.get("distance_mm").and_then(Value::as_f64) {
             let (a, b) = (text(n, "a"), text(n, "b"));
             // The row's points are on `a` and on `b` as it names them; kept in the order of the key.
             let near = point(n.get("from")).zip(point(n.get("to"))).map(|(p, q)| if a <= b { [p, q] } else { [q, p] });
-            seen.entry(key(&a, &b)).or_insert(Seen::Gap(Gap { distance, near }));
+            let exact = n.get("exact").and_then(Value::as_bool) != Some(false);
+            // The reply does not say how far the display triangles stand off the faces.
+            let off = if exact { 0.0 } else { f64::INFINITY };
+            seen.entry(key(&a, &b)).or_insert(Seen::Gap(Gap { distance, near, off, exact }));
         }
     }
-    for u in reply.get("unchecked").and_then(Value::as_array).into_iter().flatten() {
+    for u in rows(reply, "unchecked") {
         if u.get("b").is_some_and(Value::is_string) {
             seen.entry(key(&text(u, "a"), &text(u, "b"))).or_insert(Seen::Unchecked);
         }
     }
-    Ok(seen)
+    seen
 }
 
 /// One pair over the sweep.
@@ -279,7 +332,7 @@ impl PairState {
     /// Takes what was seen at position `x`; true when it is the first position in contact.
     fn observe(&mut self, x: f64, seen: Seen, threshold: f64) -> bool {
         let (distance, near) = match seen {
-            Seen::Overlap => (0.0, None),
+            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::MaybeOverlap { .. } => (0.0, None),
             Seen::Gap(g) => (g.distance, g.near),
             Seen::Unchecked => {
                 self.unchecked += 1;
@@ -458,26 +511,39 @@ fn state_row(
     row
 }
 
+/// Most bodies a sweep takes in.
+fn most_bodies() -> usize {
+    #[cfg(test)]
+    if let Some(most) = pose_counts::size_limits().0 {
+        return most;
+    }
+    MAX_BODIES
+}
+
 /// The design's solid bodies in world placement, and the occurrences each sits in: what a sweep
 /// moves and what it checks against.
 struct Scene {
     world: Arc<solidcraft_doc::ModelState>,
     paths: HashMap<String, Vec<u64>>,
+    /// Mesh bodies are taken too, not only solid ones.
+    meshes: bool,
 }
 
 impl Scene {
-    fn of(s: &Session, cmd: &str) -> Result<Self> {
+    /// `meshes`: with the mesh bodies.
+    fn of(s: &Session, cmd: &str, meshes: bool) -> Result<Self> {
         let world = s.world_state()?;
         let paths = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
-        let scene = Scene { world, paths };
-        if scene.solid().count() > MAX_BODIES {
-            return Err(bad(cmd, format!("at most {MAX_BODIES} bodies")));
+        let scene = Scene { world, paths, meshes };
+        let most = most_bodies();
+        if scene.solid().count() > most {
+            return Err(bad(cmd, format!("at most {most} bodies")));
         }
         Ok(scene)
     }
 
     fn solid(&self) -> impl Iterator<Item = &solidcraft_doc::ModelBody> {
-        self.world.bodies.iter().filter(|b| !b.body.is_mesh())
+        self.world.bodies.iter().filter(|b| self.meshes || !b.body.is_mesh())
     }
 
     /// The solid bodies under occurrence `id`.
@@ -523,6 +589,63 @@ impl Scene {
     }
 }
 
+/// One sweep as it was asked for: how the occurrence moves, the positions tried, and what is
+/// checked against what.
+struct Sweep {
+    motion: Motion,
+    positions: Vec<f64>,
+    step: f64,
+    /// A pair closer than this is in contact.
+    threshold: f64,
+    contact_tolerance: Option<f64>,
+    /// `gap_tolerance` was given for a motion that is not followed between its positions.
+    unfollowed: bool,
+    cache: Arc<Mutex<PairCache>>,
+    scene: Scene,
+    /// Every body of the occurrence, and those of them that are checked.
+    whole: Vec<String>,
+    moving: Vec<String>,
+    /// The bodies they are checked against.
+    candidates: Vec<String>,
+    ignore: Ignore,
+}
+
+impl Sweep {
+    /// Whether the positions go up.
+    fn forward(&self) -> bool {
+        self.positions.first().zip(self.positions.last()).is_none_or(|(from, to)| from <= to)
+    }
+}
+
+/// What the pairs came to, before the first contacts are refined.
+struct Tried {
+    states: Vec<PairState>,
+    intended: Vec<DeclaredPair>,
+    pairs_culled: usize,
+    /// The measurements made, and those counted against [`MAX_MEASUREMENTS`].
+    measurements: usize,
+    budget: usize,
+    /// With `gap_tolerance`, each pair's gap over the whole sweep.
+    gaps: Option<between::Gaps>,
+}
+
+/// Takes the pairs declared intended, for the session or saved in the design (#32248), out of
+/// `tested`: they are not tested but listed apart, with why. `Declared` indexes the declarations,
+/// so each pair costs a few hash probes however many are saved, and the pair limit still counts
+/// the rest.
+fn declared_apart(s: &Session, tested: &mut Vec<(String, String)>) -> Vec<DeclaredPair> {
+    let declared = super::interference::Declared::new(s);
+    let mut intended = Vec::new();
+    tested.retain(|(a, b)| match declared.reason(a, b) {
+        Some(reason) => {
+            intended.push(DeclaredPair { a: a.clone(), b: b.clone(), reason: reason.to_string() });
+            false
+        }
+        None => true,
+    });
+    intended
+}
+
 fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let started = web_time::Instant::now();
     let number = |k: &str| num(p, k).ok_or_else(|| bad(CMD, format!("`{k}` must be a finite number")));
@@ -541,7 +664,11 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let threshold = optional("clearance", false, MAX_CLEARANCE)?.unwrap_or(0.0);
-    let tolerance = optional("contact_tolerance", true, 1e6)?;
+    let contact_tolerance = optional("contact_tolerance", true, 1e6)?;
+    let gap_tolerance = optional("gap_tolerance", true, MAX_GAP_TOLERANCE)?;
+    if gap_tolerance.is_some_and(|t| t < MIN_GAP_TOLERANCE) {
+        return Err(bad(CMD, format!("`gap_tolerance` must be at least {MIN_GAP_TOLERANCE}: a gap is measured no finer")));
+    }
 
     // The positions: from, from ± step, …, and to.
     let intervals = ((to - from).abs() / step).floor();
@@ -556,9 +683,6 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     if positions.len() > MAX_STEPS {
         return Err(bad(CMD, format!("at most {MAX_STEPS} positions: raise `step` or bring `from` and `to` closer")));
     }
-    // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
-    let cache: Arc<Mutex<PairCache>> = Arc::new(Mutex::new(PairCache::keeping_sets()));
-    let cancelled = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
 
     let occurrence = super::joints::occurrence_id(s, p.get("occurrence"), CMD)?;
     if occurrence == 0 {
@@ -575,7 +699,13 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(CMD, "give exactly one of `direction` (a translation) and `joint` (a joint to drive)")),
     };
 
-    let scene = Scene::of(s, CMD)?;
+    // Only a slide is followed between its positions so far. A joint that turns is measured at them
+    // alone, as without `gap_tolerance`, and the reply says so and is not certain.
+    let unfollowed = gap_tolerance.is_some() && motion.turns(s);
+    let gap_tolerance = gap_tolerance.filter(|_| !unfollowed);
+
+    // Without `gap_tolerance` mesh bodies are left out, as they always were.
+    let scene = Scene::of(s, CMD, gap_tolerance.is_some())?;
     let whole = scene.under(occurrence);
     if whole.is_empty() {
         return Err(bad(CMD, "the occurrence holds no solid body to sweep"));
@@ -600,7 +730,6 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         whole.clone()
     };
-    let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
     let whole_set: HashSet<&str> = whole.iter().map(String::as_str).collect();
     let against = if given("against") { Some(string_list(CMD, p, "against")?) } else { None };
     let candidates = scene.against(s, against, &whole_set, CMD)?;
@@ -630,6 +759,23 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
+    // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
+    let cache = Arc::new(Mutex::new(PairCache::keeping_sets()));
+    let sweep = Sweep { motion, positions, step, threshold, contact_tolerance, unfollowed, cache, scene, whole, moving, candidates, ignore };
+    let tried = match gap_tolerance {
+        Some(tolerance) => between::tried(s, &sweep, tolerance)?,
+        None => sampled(s, &sweep)?,
+    };
+    answer(s, &sweep, tried, started)
+}
+
+/// The pairs of `sweep` measured at its positions, and only there.
+fn sampled(s: &Session, sweep: &Sweep) -> Result<Tried> {
+    let Sweep { motion, positions, threshold, cache, scene, whole, moving, candidates, ignore, .. } = sweep;
+    let threshold = *threshold;
+    let cancelled = solidcraft_kernel::watch::cancelled;
+    let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
+
     // For a slide, verify joints do not hold the occurrence in place before computing boxes or
     // measuring position 0 (#32749). Keep the posed copy so that position is not posed again.
     let mut slide_kept: Option<(usize, Session)> = None;
@@ -639,7 +785,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         if cancelled() {
             return Err(bad(CMD, "cancelled"));
         }
-        slide_kept = Some((idx, pose(s, &motion, x, &cache)?));
+        slide_kept = Some((idx, pose(s, motion, x, cache)?));
     }
 
     // Each body's box over the whole travel: bodies whose boxes stay apart are never tested.
@@ -650,9 +796,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // Each body's box at each position is kept as well, exact for every body of a tested pair: a
     // pair is skipped at the positions where it cannot be in contact nor beat the least distance
     // already measured for it.
-    let relevant: HashSet<&str> = moving.iter().chain(&candidates).map(String::as_str).collect();
+    let relevant: HashSet<&str> = moving.iter().chain(candidates).map(String::as_str).collect();
     let mut body_index: HashMap<String, usize> = HashMap::with_capacity(moving.len() + candidates.len());
-    for name in moving.iter().chain(&candidates) {
+    for name in moving.iter().chain(candidates) {
         let next = body_index.len();
         body_index.entry(name.clone()).or_insert(next);
     }
@@ -675,7 +821,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let box_limit = kept_box_limit();
     let is_slide = matches!(motion, Motion::Slide { .. });
-    let mut joint_rows: Vec<Vec<Aabb3>> = match &motion {
+    let mut joint_rows: Vec<Vec<Aabb3>> = match motion {
         Motion::Slide { direction, .. } => {
             let bodies: Vec<&solidcraft_doc::ModelBody> = scene.solid().filter(|b| relevant.contains(b.name.as_str())).collect();
             let boxes = sweep_boxes(&bodies);
@@ -697,7 +843,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
-                let t = pose(s, &motion, x, &cache)?;
+                let t = pose(s, motion, x, cache)?;
                 let at = t.world_state()?;
                 let bodies: Vec<&solidcraft_doc::ModelBody> =
                     at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())).collect();
@@ -741,7 +887,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // can be far more of them than the exact boxes leave.
     let mut refine: HashSet<String> = HashSet::new();
     if !inexact.is_empty() {
-        each_meeting(&swept, &moving, &candidates, threshold, |a, b| {
+        each_meeting(&swept, moving, candidates, threshold, |a, b| {
             for name in [a, b] {
                 if inexact.contains(name) && !refine.contains(name) {
                     refine.insert(name.to_string());
@@ -753,7 +899,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         for name in &refine {
             swept.remove(name);
         }
-        match &motion {
+        match motion {
             Motion::Slide { direction, .. } => {
                 for b in scene.solid().filter(|b| refine.contains(&b.name)) {
                     if cancelled() {
@@ -790,7 +936,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                             unplace(t, s);
                         }
                     } else {
-                        let t = pose(s, &motion, x, &cache)?;
+                        let t = pose(s, motion, x, cache)?;
                         let at = t.world_state()?;
                         accumulate(idx, &at)?;
                     }
@@ -799,20 +945,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut tested: Vec<(String, String)> = Vec::new();
-    each_meeting(&swept, &moving, &candidates, threshold, |a, b| tested.push((a.to_string(), b.to_string())));
+    each_meeting(&swept, moving, candidates, threshold, |a, b| tested.push((a.to_string(), b.to_string())));
     let pairs_culled = (moving.len() * candidates.len()).saturating_sub(tested.len());
-    // Pairs declared intended, for the session or saved in the design (#32248), are not tested:
-    // listed apart, with why. `Declared` indexes the declarations, so each pair costs a few hash
-    // probes however many are saved, and the pair limit below still counts the rest.
-    let declared = super::interference::Declared::new(s);
-    let mut intended = Vec::new();
-    tested.retain(|(a, b)| match declared.reason(a, b) {
-        Some(reason) => {
-            intended.push(DeclaredPair { a: a.clone(), b: b.clone(), reason: reason.to_string() });
-            false
-        }
-        None => true,
-    });
+    let intended = declared_apart(s, &mut tested);
     if tested.len() > MAX_PAIRS {
         return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against` or `bodies`", tested.len())));
     }
@@ -859,7 +994,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             // (#32749): it is not posed a second time.
             let t = match slide_kept.take_if(|(i, _)| *i == step) {
                 Some((_, t)) => t,
-                None => pose(s, &motion, x, &cache)?,
+                None => pose(s, motion, x, cache)?,
             };
             let row = if states.iter().any(|st| !st.frozen && st.min.is_some_and(|(d, _)| d.is_finite())) {
                 let at = t.world_state()?;
@@ -892,7 +1027,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let live: Vec<(String, String)> = to_measure.iter().map(|&p| (states[p].a.clone(), states[p].b.clone())).collect();
             let mut t = match slide_pose.or(kept_pose) {
                 Some(t) => t,
-                None => pose(s, &motion, x, &cache)?,
+                None => pose(s, motion, x, cache)?,
             };
             let seen = measure(&mut t, &live)?;
             measurements += live.len();
@@ -917,6 +1052,16 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // The copies of positions not measured (every pair stopped early) are let go before refining.
     drop(kept);
     drop(slide_kept);
+    Ok(Tried { states, intended, pairs_culled, measurements, budget, gaps: None })
+}
+
+/// The reply of `sweep` from what its pairs came to: refines the first contacts when asked, and
+/// lists the pairs, the nearest first.
+fn answer(s: &Session, sweep: &Sweep, tried: Tried, started: web_time::Instant) -> Result<Value> {
+    let Sweep { motion, positions, step, threshold, contact_tolerance: tolerance, cache, whole, moving, .. } = sweep;
+    let (threshold, tolerance) = (*threshold, *tolerance);
+    let cancelled = solidcraft_kernel::watch::cancelled;
+    let Tried { mut states, intended, pairs_culled, mut measurements, mut budget, mut gaps } = tried;
 
     // First contacts: the first position in contact, or with `contact_tolerance` the middle of
     // the interval, halved until it is that small, between it and the clear position before it.
@@ -926,10 +1071,13 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         st.close_run();
     }
     let mut first_contacts: Vec<Option<f64>> = states.iter().map(|st| st.first.map(|(first, _)| first)).collect();
+    // A pair measured on triangles keeps what `gap_tolerance` found: only exact faces are halved.
+    let on_triangles = |i: usize| gaps.as_ref().and_then(|g| g.pairs.get(i)).is_some_and(|b| !b.exact);
     let mut brackets: Vec<Option<(f64, f64)>> = states
         .iter()
-        .map(|st| match (st.first, tolerance) {
-            (Some((hi, Some(lo))), Some(_)) => Some((lo, hi)),
+        .enumerate()
+        .map(|(i, st)| match (st.first, tolerance) {
+            (Some((hi, Some(lo))), Some(_)) if !on_triangles(i) => Some((lo, hi)),
             _ => None,
         })
         .collect();
@@ -960,8 +1108,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let mid = f64::from_bits(bits);
                 let listed: Vec<(String, String)> = members.iter().filter_map(|&i| states.get(i)).map(|st| (st.a.clone(), st.b.clone())).collect();
-                let mut t = pose(s, &motion, mid, &cache)?;
-                let seen = measure(&mut t, &listed)?;
+                let mut t = pose(s, motion, mid, cache)?;
+                // With `gap_tolerance`, told apart as the search between the positions did.
+                let seen = if gaps.is_some() { between::measure_solids(&mut t, &listed)? } else { measure(&mut t, &listed)? };
                 measurements += listed.len();
                 budget += listed.len();
                 for (&i, (a, b)) in members.iter().zip(&listed) {
@@ -976,6 +1125,10 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                                     *first = Some((lo + hi) / 2.0);
                                 }
                                 *bracket = None;
+                                if let (Some(gaps), Some(st)) = (gaps.as_mut(), states.get_mut(i)) {
+                                    gaps.missed(i, [a, b], mid);
+                                    st.unchecked += 1;
+                                }
                             }
                         }
                     }
@@ -983,8 +1136,19 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    let (mut betweens, unchecked, whole_uncertain, left_out) = match gaps {
+        Some(gaps) => (gaps.pairs.into_iter().map(Some).collect(), Some(gaps.unchecked), gaps.uncertain, gaps.left_out),
+        None => (Vec::new(), None, None, Vec::new()),
+    };
+    betweens.resize_with(states.len(), || None);
+    let certain = unchecked.as_ref().map(|unchecked| {
+        unchecked.is_empty() && whole_uncertain.is_none() && left_out.is_empty() && betweens.iter().flatten().all(|b| b.uncertain.is_none())
+    });
     let mut pairs: Vec<SweepPair> = Vec::new();
-    for ((st, first), bracket) in states.into_iter().zip(first_contacts).zip(brackets) {
+    for (((mut st, first), bracket), between) in states.into_iter().zip(first_contacts).zip(brackets).zip(betweens) {
+        if let Some(between) = &between {
+            (st.min, st.near) = between.least.map_or((None, None), |(least, at, near)| (Some((least, at)), near));
+        }
         let first_contact = match bracket {
             Some((lo, hi)) => Some((lo + hi) / 2.0),
             None => first,
@@ -1005,6 +1169,12 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
+            min_clearance_at_least: between.as_ref().and_then(|b| b.at_least),
+            min_clearance_at_most: between.as_ref().and_then(|b| b.at_most),
+            exact: between.as_ref().and_then(|b| (!b.exact).then_some(false)),
+            certain: between.as_ref().map(|b| b.uncertain.is_none()),
+            uncertain: between.as_ref().and_then(|b| b.uncertain).map(str::to_string),
+            too_close: between.map(|b| b.too_close),
         });
     }
     pairs.sort_by(|x, y| match (x.min_clearance, y.min_clearance) {
@@ -1013,7 +1183,12 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => (&x.a, &x.b).cmp(&(&y.a, &y.b)),
     });
+    let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
     let not_checked: Vec<String> = whole.iter().filter(|b| !moving_set.contains(b.as_str())).cloned().collect();
+    let unit = if motion.turns(s) { "degrees" } else { "mm" };
+    let certain = certain.or(sweep.unfollowed.then_some(false));
+    let left_out: String = left_out.iter().flat_map(|why| [" ", *why]).collect();
+    let unfollowed = if sweep.unfollowed { " `gap_tolerance` follows a slide only: this joint turns." } else { "" };
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
         pairs,
@@ -1024,15 +1199,22 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         measurements,
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        sampling: format!(
-            "Measured only at the {} positions tried, at most {step} {} apart: a closer pass between two positions is not ruled out.",
-            positions.len(),
-            if matches!(&motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
-                "degrees"
-            } else {
-                "mm"
-            }
-        ),
+        sampling: match certain.filter(|_| !sweep.unfollowed) {
+            None => format!(
+                "Measured only at the {} positions tried, at most {step} {unit} apart: a closer pass between two positions is not ruled out.{unfollowed}",
+                positions.len()
+            ),
+            Some(true) => format!(
+                "Measured at the {} positions tried and between them wherever a closer pass was not ruled out: each `min_clearance` and each end of `too_close` is known to `gap_tolerance`.",
+                positions.len()
+            ),
+            Some(false) => format!(
+                "Measured at the {} positions tried and between them, but not every pair is settled: where `certain` is false the least gap lies between `min_clearance_at_least` and `min_clearance` (`min_clearance_at_most` where `exact` is false), and a pair in `unchecked` is not known to be clear.{left_out}",
+                positions.len()
+            ),
+        },
+        certain,
+        unchecked,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
@@ -1153,7 +1335,7 @@ pub(super) fn seat(
     tolerance: f64,
     cmd: &str,
 ) -> Result<Seat> {
-    let scene = Scene::of(s, cmd)?;
+    let scene = Scene::of(s, cmd, false)?;
     let at_path = |name: &str| scene.paths.get(name).is_some_and(|p| p.starts_with(path));
     let moving: Vec<&solidcraft_doc::ModelBody> = scene.solid().filter(|b| at_path(&b.name)).collect();
     if moving.is_empty() {
@@ -1322,7 +1504,14 @@ mod pose_counts {
         static POSES: Cell<usize> = const { Cell::new(0) };
         static BOX_LIMIT: Cell<usize> = const { Cell::new(0) };
         static KEPT_ROWS: Cell<usize> = const { Cell::new(0) };
+        static MEASUREMENT_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
         static DESIGN_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        static DISPLAY_PAST: Cell<Option<f64>> = const { Cell::new(None) };
+        static REPLIES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+        static SIZE_LIMITS: Cell<(Option<usize>, Option<usize>)> = const { Cell::new((None, None)) };
+        static MESH_LIMITS: Cell<MeshLimits> = const { Cell::new((None, None)) };
+        static MESH_BYTES: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static TRIANGLES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn record() {
@@ -1338,6 +1527,142 @@ mod pose_counts {
             let v = c.get();
             (v > 0).then_some(v)
         })
+    }
+
+    pub(super) fn measurement_limit() -> Option<usize> {
+        MEASUREMENT_LIMIT.with(Cell::get)
+    }
+
+    /// Most bodies, and most pairs of them followed between the positions of a sweep.
+    pub(super) fn size_limits() -> (Option<usize>, Option<usize>) {
+        SIZE_LIMITS.with(Cell::get)
+    }
+
+    /// Lowers [`size_limits`], until it is dropped.
+    pub(super) struct SizeLimitGuard((Option<usize>, Option<usize>));
+
+    impl SizeLimitGuard {
+        pub(super) fn set(bodies: Option<usize>, pairs: Option<usize>) -> Self {
+            Self(SIZE_LIMITS.with(|c| c.replace((bodies, pairs))))
+        }
+    }
+
+    impl Drop for SizeLimitGuard {
+        fn drop(&mut self) {
+            SIZE_LIMITS.with(|c| c.set(self.0));
+        }
+    }
+
+    /// The bytes that triangles may take, those kept and those of one pair, and the time that
+    /// measuring on them may at the positions a sweep names.
+    type MeshLimits = (Option<(usize, usize)>, Option<std::time::Duration>);
+
+    pub(super) fn mesh_room() -> Option<(usize, usize)> {
+        MESH_LIMITS.with(Cell::get).0
+    }
+
+    pub(super) fn mesh_time() -> Option<std::time::Duration> {
+        MESH_LIMITS.with(Cell::get).1
+    }
+
+    /// Sets the [`MeshLimits`], until it is dropped.
+    pub(super) struct MeshLimitGuard(MeshLimits);
+
+    impl MeshLimitGuard {
+        pub(super) fn set(room: Option<(usize, usize)>, time: Option<std::time::Duration>) -> Self {
+            Self(MESH_LIMITS.with(|c| c.replace((room, time))))
+        }
+    }
+
+    impl Drop for MeshLimitGuard {
+        fn drop(&mut self) {
+            MESH_LIMITS.with(|c| c.set(self.0));
+        }
+    }
+
+    /// What the triangles kept after a pair was measured take, and those of the pair (bytes).
+    pub(super) fn record_mesh_bytes(kept: usize, pair: usize) {
+        MESH_BYTES.with(|c| c.set((c.get().0.max(kept), c.get().1.max(pair))));
+    }
+
+    /// The most of each since it was last asked.
+    pub(super) fn take_mesh_bytes() -> (usize, usize) {
+        MESH_BYTES.with(|c| c.replace((0, 0)))
+    }
+
+    /// Triangles of a body that were taken in, to measure pairs on.
+    pub(super) fn record_triangles(count: usize) {
+        TRIANGLES.with(|c| c.set(c.get() + count));
+    }
+
+    /// How many since it was last asked.
+    pub(super) fn take_triangles() -> usize {
+        TRIANGLES.with(|c| c.replace(0))
+    }
+
+    /// Lowers the measurements a call may make between the positions of its sweep.
+    pub(super) struct MeasurementLimitGuard(Option<usize>);
+
+    impl MeasurementLimitGuard {
+        pub(super) fn set(limit: usize) -> Self {
+            Self(MEASUREMENT_LIMIT.with(|c| c.replace(Some(limit))))
+        }
+    }
+
+    impl Drop for MeasurementLimitGuard {
+        fn drop(&mut self) {
+            MEASUREMENT_LIMIT.with(|c| c.set(self.0));
+        }
+    }
+
+    /// A reply of `inspect.clearance` with every gap past the [`DisplayGapGuard`]'s as it is where
+    /// the search on the exact faces came to nothing: taken from the display triangles. Once the
+    /// [`NoReplyGuard`]'s have run out, one that says nothing of any pair.
+    pub(super) fn measured(mut reply: super::Value) -> super::Value {
+        let left = REPLIES_LEFT.with(|c| c.replace(c.get().map(|left| left.saturating_sub(1))));
+        if left == Some(0) {
+            return super::Value::Null;
+        }
+        let past = DISPLAY_PAST.with(Cell::get);
+        for n in reply.get_mut("near").and_then(super::Value::as_array_mut).into_iter().flatten() {
+            let gap = n.get("distance_mm").and_then(super::Value::as_f64);
+            if let (Some(row), Some(true)) = (n.as_object_mut(), gap.zip(past).map(|(gap, past)| gap > past)) {
+                row.insert("exact".into(), false.into());
+            }
+        }
+        reply
+    }
+
+    /// Leaves the gaps of solids wider than this (mm) to their display triangles, in a sweep
+    /// followed between its positions, until it is dropped.
+    pub(super) struct DisplayGapGuard(Option<f64>);
+
+    impl DisplayGapGuard {
+        pub(super) fn past(gap: f64) -> Self {
+            Self(DISPLAY_PAST.with(|c| c.replace(Some(gap))))
+        }
+    }
+
+    impl Drop for DisplayGapGuard {
+        fn drop(&mut self) {
+            DISPLAY_PAST.with(|c| c.set(self.0));
+        }
+    }
+
+    /// Leaves the solids unmeasured after so many replies, in a sweep followed between its
+    /// positions, until it is dropped.
+    pub(super) struct NoReplyGuard(Option<usize>);
+
+    impl NoReplyGuard {
+        pub(super) fn after(replies: usize) -> Self {
+            Self(REPLIES_LEFT.with(|c| c.replace(Some(replies))))
+        }
+    }
+
+    impl Drop for NoReplyGuard {
+        fn drop(&mut self) {
+            REPLIES_LEFT.with(|c| c.set(self.0));
+        }
     }
 
     pub(super) fn record_kept_rows(n: usize) {
