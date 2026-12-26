@@ -194,6 +194,12 @@ const NO_READ_BACK: &[&str] = &[];
 /// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
 /// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
 /// same text after that renumbering.
+/// On this branch, `ball_hole_by_the_pole_with_its_seam.step` moved first with `main` d1638ba19a,
+/// which brought #39353 (where a sphere's seam is put, #38757 and #39482): the sphere's frame is
+/// turned and its seam runs to a new vertex on the hole's rim. The ball still comes in closed with
+/// 5 faces and 3958.933362 mm³, and no longer needs repair (SMLib's check had failed it with
+/// partly coincident edges). With the change above, it and `ball_drilled_off_centre_rims_only.step`
+/// then move in 2 `DIRECTION` lines each, by at most 3.4e-16 a number.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -238,6 +244,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/tiny_pin.step", "d1f6bfc23f66e54d"),
     ("tests/step-conformance/torus_ring_nurbs.step", "07abc558d865feb7"),
     ("tests/step-conformance/washer.step", "3c03e85536ca0fb7"),
+    ("tests/step-regressions/ball_drilled_off_centre_rims_only.step", "709a729423007be9"),
+    ("tests/step-regressions/ball_hole_by_the_pole_with_its_seam.step", "234595908505d252"),
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
     ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "4e6b84db7b3a8dc4"),
     ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),

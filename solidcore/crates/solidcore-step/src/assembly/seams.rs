@@ -875,7 +875,10 @@ impl Assembly<'_> {
             let mut axis_turns = false;
             for (li, l) in face.loops.iter().enumerate() {
                 let Bound::Edges(es) = l else { continue };
-                let mut w = self.winding(&eval, es, periods, &poles)?;
+                let mut w = match found.as_ref().filter(|ax| matches!(ax.kind, Kind::Sphere(_))) {
+                    Some(ax) => self.sphere_winding(&eval, es, ax, &poles)?,
+                    None => self.winding(&eval, es, periods, &poles)?,
+                };
                 // A spline closed in both directions has two possible seam curves. The rims of
                 // the band tell us which parameter wraps. Both rims must wrap the same way.
                 if dom.iter().all(Option::is_some)
@@ -1475,6 +1478,23 @@ impl Assembly<'_> {
             turns.close();
         }
         Ok(turns.count())
+    }
+
+    /// The turns loop `es` makes round the axis `ax` of a sphere (`eval` its evaluator, `poles` its
+    /// poles), as [`Self::winding`] counts them in u, but proved by [`Self::sweep`] where it can be.
+    /// Sampled, a loop that passes close by a pole can step across most of a turn between two of
+    /// its points, and its turn is lost: the face was then taken for the outside of a patch, and
+    /// the ball came in wrong (#38773). A loop within the tolerance of the axis (through a pole)
+    /// has no such proof, and is counted as [`Self::winding`] counts it. So is a loop that runs an
+    /// edge both ways, the sphere's seam: [`Self::sweep`] passes over such an edge, so the loop's
+    /// count could change from what the face's seam was written for, and a ball written with its
+    /// seam and a hole close by a pole came in open.
+    fn sphere_winding(&self, eval: &SurfaceEval, es: &[(u32, bool)], ax: &Axis, poles: &[Vec3]) -> R<[i64; 2]> {
+        let seamed = es.iter().any(|&(e, forward)| es.contains(&(e, !forward)));
+        match (!seamed).then(|| self.sweep(es, &Perpendicular::new(ax))).flatten() {
+            Some(swept) => Ok([swept.turns, 0]),
+            None => self.winding(eval, es, [Some(TAU), None], poles),
+        }
     }
 
     /// A vertex of the loop is on one of the axis's poles (within its tolerance).
@@ -2652,8 +2672,11 @@ impl Assembly<'_> {
     /// they share as on a torus. Of several loops each bounds the side
     /// the others are on, since the face reaches them all (#34324): where that is the side it
     /// says, for every one ([`Self::beyond`]), the face is the sphere less their patches, whatever
-    /// lies beside it. A loop in another's patch is left as read: a zone between two rims, the
-    /// outer one written the wrong way round.
+    /// lies beside it. Each loop is judged by the first other loop that tells, the next one first:
+    /// about the axis through a point of a loop straight across the ball from it, as a hole's rim is
+    /// from the rim of a hole on the far side, the axis meets the loop itself, and tells nothing
+    /// (#38773). A loop in another's patch is left as read: a zone between two rims, the outer one
+    /// written the wrong way round.
     ///
     /// The face's sphere is turned (any frame about its centre is the same surface) to put the
     /// upper pole inside one loop's patch, towards the loop's mean point, and its x axis through
@@ -2916,9 +2939,14 @@ impl Assembly<'_> {
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
         let proved = |s: &Self| match loops {
-            _ if !inside.is_empty() => loops.iter().all(|l| inside.iter().any(|&e| s.beyond(l, &[(e, true)], o))),
+            _ if !inside.is_empty() => loops.iter().all(|l| inside.iter().any(|&e| s.beyond(l, &[(e, true)], o) == Some(true))),
             [_] => s.patch_beside(fi, loops, users, sides, same),
-            _ => loops.iter().zip(loops.iter().cycle().skip(1)).all(|(l, other)| s.beyond(l, other, o)),
+            // The first other loop that tells, the next one first, must be on the left: the face
+            // reaches it without crossing `l`.
+            _ => loops
+                .iter()
+                .enumerate()
+                .all(|(i, l)| loops.iter().skip(i + 1).chain(loops.iter().take(i)).find_map(|other| s.beyond(l, other, o)) == Some(true)),
         };
         let sweeps = |s: &Self, ax: &Axis| -> Option<Vec<Sweep>> {
             let about = Perpendicular::new(ax);
@@ -3016,18 +3044,21 @@ impl Assembly<'_> {
         Ok(completed)
     }
 
-    /// Loop `l` certainly has `other` on its left, both loops of one face on the sphere about `o`:
-    /// the face, which reaches `other` without crossing `l`, is on that side of it too. Decided
-    /// about the axis through a point of `other` ([`Self::sweep`]), the first of a few that tells:
-    /// a loop that runs round it counter-clockwise has the point on its left, and one that does not
-    /// go round has both ends of the axis on one side, on its left where it runs clockwise.
+    /// The side of loop `l` that `other` certainly is on, both loops of one face on the sphere about
+    /// `o`: `Some(true)` on its left, where the face, which reaches `other` without crossing `l`, is
+    /// too. Decided about the axis through a point of `other` ([`Self::sweep`]), the first of a few
+    /// that tells: a loop that runs round it counter-clockwise has the point on its left, and one
+    /// that does not go round has both ends of the axis on one side, on its left where it runs
+    /// clockwise.
     ///
     /// A loop on one circle ([`Self::circle_run`]) needs no axis: its left is the side of its plane
     /// the circle turns counter-clockwise about. The axis would fail for two openings facing
     /// each other, where the other end of every axis through one rim lies on the other rim.
-    fn beyond(&self, l: &[(u32, bool)], other: &[(u32, bool)], o: Vec3) -> bool {
-        let Some(edge) = other.first().and_then(|u| self.edges.get(u.0 as usize)) else { return false };
-        let Ok(c) = CurveEval::new(&edge.curve) else { return false };
+    /// `None` where none tells: for a loop on no one circle straight across the ball from
+    /// `other`, each such axis meets `l` too.
+    fn beyond(&self, l: &[(u32, bool)], other: &[(u32, bool)], o: Vec3) -> Option<bool> {
+        let edge = other.first().and_then(|u| self.edges.get(u.0 as usize))?;
+        let c = CurveEval::new(&edge.curve).ok()?;
         let [lo, hi] = edge.interval;
         let circle = self.circle_run(l);
         let reach = self.tol.max(edge.tolerance);
@@ -3047,7 +3078,7 @@ impl Assembly<'_> {
                 _ => None,
             }
         };
-        [0.5, 0.25, 0.75].into_iter().find_map(left) == Some(true)
+        [0.5, 0.25, 0.75].into_iter().find_map(left)
     }
 
     /// The centre of the circle all of loop `l`'s edges lie on, and the unit axis the loop runs
@@ -3275,7 +3306,7 @@ impl Assembly<'_> {
             let (mut round, mut settled) = (None, true);
             for (li, l) in &loops {
                 settled = settled
-                    && match self.winding(&eval, l, [Some(TAU), None], &poles)?[0] {
+                    && match self.sphere_winding(&eval, l, &ax, &poles)?[0] {
                         0 => self.sphere_patch(l, o, x, y, radius)?.is_some_and(|(_, twice)| twice.is_some_and(|a| a < 0.0)),
                         1 => round.replace(*li).is_none() && !self.through_pole(l, &ax),
                         _ => false,

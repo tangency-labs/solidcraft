@@ -1,0 +1,1 @@
+exchange: a ball whose sphere is bounded by its holes' rims alone comes in whole where two rims lie straight across from each other, or one passes close by the sphere's pole, where it could come in as a patch, open or refused (#38773)

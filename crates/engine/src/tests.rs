@@ -2531,6 +2531,7 @@ mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
 mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
+mod drilled_ball_rims_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
 mod extended_split_thicken_saved;

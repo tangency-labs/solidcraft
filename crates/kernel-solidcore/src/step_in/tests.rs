@@ -2087,6 +2087,139 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// #38773: balls written as in [`a_ball_with_holes_written_without_a_seam_imports_whole`], the
+/// sphere one face bounded by its holes' rims alone, where two rims lie straight across from each
+/// other, or one passes close by the sphere's pole. The ball of radius R = 10.5 loses, for a blind
+/// hole of radius r = 3 from the sphere at h = √(R² − r²) to a flat floor 6 from the centre, the cap
+/// π(R − h)²(2R + h)/3 and the cylinder πr²(h − 6); its surface loses the cap's 2πR(R − h) for the
+/// wall's 2πr(h − 6) and the floor's πr². A hole right through loses both caps and the cylinder 2h
+/// long between them, and for both caps' sphere has the wall 2πr·2h.
+///
+/// Which side of a rim the face is on was proved about the axis through a point of the next rim
+/// only. For the rim straight across the ball that axis meets the first rim too: nothing was
+/// proved, the face was taken for what its rims enclose, and the solid came in closed at a tenth
+/// of its volume. A rim that passes 0.02° inside the pole, between two of the points the reader
+/// samples it at, was taken not to go round the pole: the face had no seam to the pole, and with a
+/// hole round the other pole the ball came in open, with no volume.
+#[test]
+fn a_ball_whose_rims_lie_across_from_each_other_or_by_its_pole_imports_whole() {
+    use std::f64::consts::PI;
+    let (radius, r, floor) = (10.5_f64, 3.0_f64, 6.0_f64);
+    let h = (radius * radius - r * r).sqrt();
+    let cap = radius - h;
+    let blind =
+        (PI * cap * cap * (2.0 * radius + h) / 3.0 + PI * r * r * (h - floor), 2.0 * PI * r * (h - floor) + PI * r * r - 2.0 * PI * radius * cap);
+    let through = (2.0 * PI * cap * cap * (2.0 * radius + h) / 3.0 + 2.0 * PI * r * r * h, 4.0 * PI * r * h - 4.0 * PI * radius * cap);
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let minus = |a: [f64; 3]| a.map(|c| -c);
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let tilted = unit([-0.2, 1.0, 0.3]);
+    let across = unit([tilted[1], -tilted[0], 0.0]);
+    let third = unit([
+        tilted[1] * across[2] - tilted[2] * across[1],
+        tilted[2] * across[0] - tilted[0] * across[2],
+        tilted[0] * across[1] - tilted[1] * across[0],
+    ]);
+    // A hole whose rim passes 0.02° inside the north pole: its axis that much less than the rim's
+    // half angle from +z, towards +x. The rim starts 11.25° round from the pole's side, so the pole
+    // is half way between two of its sixteenths.
+    let (near_pole, rim_start) = {
+        let (t, f) = (((r / radius).det_asin().to_degrees() - 0.02).to_radians(), 78.75_f64.to_radians());
+        ([t.det_sin(), 0.0, t.det_cos()], [f.det_sin() * -t.det_cos(), f.det_cos(), f.det_sin() * t.det_sin()])
+    };
+    type Holes<'a> = &'a dyn Fn(&mut PoleLoopBall);
+    let cases: [(&str, Holes, usize, Vec<(f64, f64)>); 4] = [
+        (
+            "a hole right through and a blind hole beside it",
+            &|b| {
+                b.bore(y, z, r, None);
+                b.bore(x, z, r, Some(floor));
+            },
+            4,
+            vec![through, blind],
+        ),
+        (
+            "a hole right through and a blind hole on each side of it",
+            &|b| {
+                b.bore(y, z, r, None);
+                b.bore(x, z, r, Some(floor));
+                b.bore(minus(x), z, r, Some(floor));
+            },
+            6,
+            vec![through, blind, blind],
+        ),
+        (
+            "blind holes straight across from each other, and one beside them",
+            &|b| {
+                b.bore(tilted, across, r, Some(floor));
+                b.bore(minus(tilted), across, r, Some(floor));
+                b.bore(across, third, r, Some(floor));
+            },
+            7,
+            vec![blind; 3],
+        ),
+        (
+            "a blind hole whose rim passes close by the pole, and one round the other pole",
+            &|b| {
+                b.bore(near_pole, rim_start, r, Some(floor));
+                b.bore(minus(z), x, r, Some(floor));
+            },
+            5,
+            vec![blind; 2],
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (case, holes, faces, taken) in cases {
+        let mut file = PoleLoopBall::bounded_by_rims([0.0; 3], radius);
+        holes(&mut file);
+        let imp = match step_import(&file.file()) {
+            Ok(imp) => imp,
+            Err(e) => {
+                failed.push(format!("{case}: {e}"));
+                continue;
+            }
+        };
+        let body = imp.bodies.first();
+        let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
+        let m = body.and_then(|b| measure(&b.body).ok());
+        let volume = 4.0 / 3.0 * PI * radius * radius * radius - taken.iter().map(|t| t.0).sum::<f64>();
+        let area = 4.0 * PI * radius * radius + taken.iter().map(|t| t.1).sum::<f64>();
+        let fits = m.as_ref().is_some_and(|m| m.faces == faces && rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6);
+        let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
+        if !closed || !fits || !sound {
+            failed.push(format!(
+                "{case}: closed {closed}, {:?} against {faces} faces, volume {volume}, area {area}: {:?}",
+                m.map(|m| (m.faces, m.volume, m.area)),
+                imp.warnings
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #38773: `ball_drilled_off_centre_rims_only.step`, the issue's ball: radius 10, less two drills of
+/// radius 2 along y at z = 4 and z = −4, exported by SolidCraft 0.69.0, its sphere face then written
+/// with its holes' four rims alone. The rims are B-spline curves, so no circle's plane says which
+/// side of one the face is on; and about the axis through a point of one rim, the rim straight across
+/// the ball from it meets the axis too. The ball was refused ("a shell with contradictory edge
+/// orientations"). It is the ball 0.69.0 built: the ball's 4000π/3 less, for each drill, the chord
+/// 2√(100 − x² − z²) integrated over the drill's disc, 3734.179955170 mm³ by Gauss-Legendre (the
+/// drills don't meet), as 0.69.0 measured it; its area is 0.69.0's measure, 1649.372191 mm².
+#[test]
+fn a_ball_drilled_off_its_centre_written_with_its_spline_rims_alone_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_drilled_off_centre_rims_only.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && body.refused.is_none(), "{:?}", imp.warnings);
+    let m = measure(&body.body).unwrap();
+    assert_eq!(m.faces, 3, "{:?}", imp.warnings);
+    assert!(rel(m.volume, 3734.179955170) < 1e-6, "volume {}", m.volume);
+    assert!(rel(m.area, 1649.372191) < 1e-6, "area {}", m.area);
+}
+
 /// The ball written as a half circle turned about the line through its ends, with two flat cuts at
 /// a right angle to each other beside that line and no seam: it is the sphere less a cap at each
 /// cut, 4/3 π 6.5³ − 2 π 1.3² (3 · 6.5 − 1.3) / 3, whether the half circle starts at +x (the
@@ -2123,6 +2256,23 @@ fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports
         assert_eq!(m.faces, 3, "from {start}: {:?}", imp.warnings);
         assert!(rel(m.volume, volume) < 1e-6, "from {start}: volume {} against {volume}", m.volume);
     }
+}
+
+/// #38773: `ball_hole_by_the_pole_with_its_seam.step`, a ball of radius 10 less a hole of radius
+/// 2.652 tilted 15.3° from −z, whose rim passes about 0.03° from the sphere's south pole, and a hole
+/// of radius 2.862 along +z round the north pole, as SolidCraft 0.71.0 exports it: the sphere face
+/// with its seam. Its loops' turns round the axis are counted as written; counted from the proved
+/// sweep, which passes over seam edges, the face got no seam to the pole and the ball came in open,
+/// with no volume. It is the ball 0.71.0 built, 3958.933362 mm³ by its own measure, 5 faces.
+#[test]
+fn a_ball_with_a_hole_by_its_pole_written_with_its_seam_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_hole_by_the_pole_with_its_seam.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && body.refused.is_none(), "{:?}", imp.warnings);
+    let m = measure(&body.body).unwrap();
+    assert_eq!(m.faces, 5, "{:?}", imp.warnings);
+    assert!(rel(m.volume, 3958.933361820011) < 1e-6, "volume {}", m.volume);
 }
 
 /// #38757: a ball of radius 10 with a hole of radius 2.5 whose edge runs 0.00003 to 0.001 mm past its
