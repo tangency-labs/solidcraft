@@ -9,6 +9,7 @@ use std::f64::consts::{PI, TAU};
 
 pub mod bridge;
 pub mod extrusion;
+pub mod interpolate;
 pub mod projection;
 pub mod pull;
 pub mod smooth;
@@ -621,6 +622,26 @@ pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
         controls.push([moved.x, moved.y, moved.z, w]);
     }
     Ok(controls)
+}
+
+/// A flat grid of `columns` by `rows` points, 10 mm apart, numbered row by row from the
+/// origin, and its quads: the sheet the tests of Smooth and Interpolate work on.
+#[cfg(test)]
+fn grid(columns: usize, rows: usize) -> (Vec<Vec3>, Vec<Vec<usize>>) {
+    let points = (0..rows)
+        .flat_map(|row| {
+            (0..columns).map(move |column| Vec3::new(10.0 * column as f64, 10.0 * row as f64, 0.0))
+        })
+        .collect();
+    let faces = (0..rows - 1)
+        .flat_map(|row| {
+            (0..columns - 1).map(move |column| {
+                let first = row * columns + column;
+                vec![first, first + 1, first + columns + 1, first + columns]
+            })
+        })
+        .collect();
+    (points, faces)
 }
 
 #[cfg(test)]
