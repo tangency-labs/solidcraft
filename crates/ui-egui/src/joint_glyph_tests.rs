@@ -558,3 +558,64 @@ fn bench_joint_glyph_plan_during_open_meshing() {
         "BENCH_OPENREST parts={PARTS} samples={SAMPLES} plan_med_us={plan_med_us:.1} plan_p95_us={plan_p95_us:.1} plan_tess_med_ms={plan_tess_med:.3} plan_tess_p95_ms={plan_tess_p95:.3} plan_meshed={plan_meshed_total} occ_med_us={occ_med_us:.1} occ_p95_us={occ_p95_us:.1} occ_tess_med_ms={occ_tess_med:.3} occ_tess_p95_ms={occ_tess_p95:.3} occ_meshed={occ_meshed_total} masked100_med_us={masked100_med_us:.1} masked100_p95_us={masked100_p95_us:.1} masked100_meshed={masked100_meshed_total}"
     );
 }
+
+/// Reopening Edit Joint on a slider picked on a block corner (whose face normal is +X) draws the
+/// unchanged origin gizmo at the saved corner along X rather than recomputing the edge midpoint
+/// and edge direction from the lossy `Sel::Edge` pick (#32129).
+#[test]
+fn edit_joint_gizmo_keeps_saved_corner_origin_and_axis() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| h.app.run(id, p).unwrap());
+    let created = h
+        .app
+        .run(
+            "joint.create",
+            json!({
+                "type": "slider",
+                "name": "Slide",
+                "a": {"occurrence": "A:1", "edge": [20, 0, 5], "corner": [20, 0, 10], "on": [20, 10, 5]},
+                "b": {"occurrence": "B:1", "edge": [30, 0, 5], "corner": [30, 0, 10], "on": [30, 10, 5]}
+            }),
+        )
+        .unwrap();
+    let jid = created["joint"].as_u64().unwrap();
+    h.frames(2);
+    let mut d = crate::dialogs_assembly::edit_joint(&h.app, jid).expect("Edit Joint dialog");
+    let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(ref f)) = d.kind else { panic!("expected Joint form") };
+    // Side A was saved as a corner on the +X face; `side_pick` yields an edge whose own snap sits
+    // at the edge midpoint (z = 5) pointing along Z instead of the saved corner (z = 10) along X.
+    let saved_a = super::saved_joint_side_snap(&h.app, f, 0, &d.inputs[0]).expect("unchanged side A keeps saved snap");
+    assert!((saved_a.at.x - 20.0).abs() < 1e-6 && saved_a.at.y.abs() < 1e-6 && (saved_a.at.z - 10.0).abs() < 1e-6, "at={:?}", saved_a.at);
+    assert!(saved_a.z.x.abs() > 0.999 && saved_a.z.z.abs() < 1e-6, "z={:?}", saved_a.z);
+    assert_eq!(saved_a.kind, crate::dialogs_assembly::SnapKind::Vertex);
+    let lossy = super::snap_in(&h.app, &d.inputs[0], &d.inputs[0].items[0]).expect("lossy edge snap");
+    assert!(lossy.at.z < 6.0 && lossy.z.z.abs() > 0.999, "confirm side_pick alone loses corner and normal: {lossy:?}");
+    let saved_b = super::saved_joint_side_snap(&h.app, f, 1, &d.inputs[1]).expect("unchanged side B keeps saved snap");
+    assert!((saved_b.at.x - 20.0).abs() < 1e-6 && saved_b.at.y.abs() < 1e-6 && (saved_b.at.z - 10.0).abs() < 1e-6, "b.at={:?}", saved_b.at);
+    assert!(saved_b.z.x.abs() > 0.999 && saved_b.z.z.abs() < 1e-6, "b.z={:?}", saved_b.z);
+    assert_eq!(saved_b.kind, crate::dialogs_assembly::SnapKind::Vertex);
+    // A same-selection re-pick that carries `from_face` still matches `apply_commands` and keeps
+    // the saved origin gizmo.
+    let same = d.inputs[0].items[0].clone();
+    d.inputs[0].from_face.push((same, solidcraft_engine::snap::SnapKind::End, solidcraft_engine::snap::SnapSource::default()));
+    let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(ref f)) = d.kind else { panic!("expected Joint form") };
+    let re_picked = super::saved_joint_side_snap(&h.app, f, 0, &d.inputs[0]).expect("same pick with from_face keeps saved snap");
+    assert!((re_picked.at.x - 20.0).abs() < 1e-6 && (re_picked.at.z - 10.0).abs() < 1e-6, "re_picked.at={:?}", re_picked.at);
+    // An uncaptured occurrence move is reflected via `placed_document()` when no preview is active.
+    let occ_a = h.app.session.doc.assembly.joints.iter().find(|j| j.id == jid).unwrap().a.occurrence;
+    let mut moved = solidcraft_engine::doc::IDENTITY;
+    moved[3][0] = 10.0;
+    h.app.session.pending_moves.insert(occ_a, moved);
+    let shifted_a = super::saved_joint_side_snap(&h.app, f, 0, &d.inputs[0]).expect("pending move updates saved snap");
+    assert!(
+        (shifted_a.at.x - 30.0).abs() < 1e-6 && shifted_a.at.y.abs() < 1e-6 && (shifted_a.at.z - 10.0).abs() < 1e-6,
+        "shifted_a.at={:?}",
+        shifted_a.at
+    );
+    h.app.session.pending_moves.clear();
+    // Changing the input drops back to `snap_in` instead of keeping the saved origin.
+    d.inputs[0].items.clear();
+    let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(ref f)) = d.kind else { panic!("expected Joint form") };
+    assert!(super::saved_joint_side_snap(&h.app, f, 0, &d.inputs[0]).is_none());
+}
