@@ -1069,14 +1069,21 @@ fn note_lost_references(r: &Value, lost: &mut Vec<String>) {
 
 /// Step `step`'s warnings on stderr, one per line, named after the script at `path`: its
 /// `param_warnings`, what the command itself warns of (`warning`, `warnings`: a point on two
-/// touching parts and the one that was changed, #40867), and a plugin's.
+/// touching parts and the one that was changed, #40867; a feature that a changed parameter gives a
+/// warning, by its name), and a plugin's.
 fn print_step_warnings(path: &str, step: usize, r: &Value) {
     for w in r.get("param_warnings").and_then(Value::as_array).into_iter().flatten() {
         solidcraft_engine::note!("{path}: step {}: {}", step + 1, w.as_str().unwrap_or_default());
     }
     let own = r.get("warnings").and_then(Value::as_array).into_iter().flatten().chain(r.get("warning"));
-    for w in own.filter_map(Value::as_str).filter(|w| !w.is_empty()) {
-        solidcraft_engine::note!("{path}: step {}: warning: {w}", step + 1);
+    for w in own {
+        // `parameters.change` lists each feature it gives a warning as `{feature, warning}`.
+        let feature = w.get("feature").and_then(Value::as_str);
+        let text = w.as_str().or_else(|| feature.and(w.get("warning")).and_then(Value::as_str)).unwrap_or_default();
+        if !text.is_empty() {
+            let of = feature.map(|name| format!("{name}: ")).unwrap_or_default();
+            solidcraft_engine::note!("{path}: step {}: warning: {of}{text}", step + 1);
+        }
     }
     for m in r.get("messages").and_then(Value::as_array).into_iter().flatten() {
         let level = m.get("level").and_then(Value::as_str).unwrap_or("info");

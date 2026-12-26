@@ -1715,3 +1715,32 @@ fn run_prints_a_steps_warning_with_and_without_results() {
         }
     }
 }
+
+/// A parameter change that gives a feature a warning names the feature and its warning on stderr:
+/// here a notch grows past the bottom of its block, so the outline crosses itself.
+#[test]
+fn run_prints_the_warning_a_parameter_change_gives_a_feature() {
+    let scratch = Scratch::new();
+    let script = scratch.0.join("notched.json");
+    let outline = [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]];
+    let mut commands = vec![
+        json!({"command": "parameters.add", "params": {"name": "D", "expression": "20 mm"}}),
+        json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Profile"}}),
+        json!({"command": "sketch.line", "params": {"points": outline, "closed": true, "infer": true}}),
+    ];
+    for (line, value) in [("l1", "40 mm"), ("l2", "30 mm"), ("l3", "20 mm"), ("l4", "D")] {
+        commands.push(json!({"command": "sketch.dimension", "params": {"entities": [line], "value": value}}));
+    }
+    commands.push(json!({"command": "sketch.finish"}));
+    commands.push(json!({"command": "solid.extrude", "params": {"distance": 10, "name": "Block"}}));
+    let step = commands.len() + 1;
+    commands.push(json!({"command": "parameters.change", "params": {"name": "D", "expression": "35 mm"}}));
+    std::fs::write(&script, json!({"commands": commands}).to_string()).unwrap();
+    for extra in [&[][..], &["--results"]] {
+        let output = cli().arg("run").arg(&script).args(extra).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert_eq!(stderr.matches(&format!("notched.json: step {step}: warning: Block: ")).count(), 1, "{extra:?}: {stderr}");
+        assert!(stderr.contains("`l1` and `l4` cross"), "{extra:?}: {stderr}");
+    }
+}
