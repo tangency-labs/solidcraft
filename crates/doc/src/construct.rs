@@ -318,9 +318,9 @@ pub struct Construct {
     /// the one its component has first. None listed: each is read there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<Vec<u64>>,
-    /// For a center of mass, what each of `bodies` weighs, its density as a share of the densest
-    /// one's, with its own center in the frame of the construction: bodies placed differently don't
-    /// move alike, and the center is found again.
+    /// For a center of mass or a principal axis, what each of `bodies` weighs, its density as a
+    /// share of the densest one's, with its own center (and inertia, for an axis) in the frame of
+    /// the construction: bodies placed differently don't move alike, and it is found again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weights: Vec<Weight>,
 }

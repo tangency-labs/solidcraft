@@ -2288,6 +2288,126 @@ fn a_principal_axis_keeps_a_renamed_and_joined_placement_when_reopened() {
     assert_eq!(error, None);
     assert!(warning.as_ref().is_some_and(|w| w.contains("`Stud (Arm:2)` is part of `Block (Arm:2)` now")), "{warning:?}");
     check(&s, "joined");
+    // A slash in another name has every placed body named by its key, `Stud` too.
+    run(&mut s, "component.create", json!({"name": "Nut 1/2", "parent": "root", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (s, what) in [(&s, "beside a slash"), (&reopened(&s), "beside a slash, reopened")] {
+        assert_eq!(step_notes(s, "Spin").0, None, "{what}");
+        check(s, what);
+    }
+}
+
+/// #36623: a Move of bodies takes a principal axis along where they are weighed. In `Part`, whose
+/// second placement is a quarter turn about Z at (200, 0, 0), `Block` and `Peg` turn a quarter
+/// about Y: x, y, z goes to z, y, -x, so their long sides stand along -Z at either placement.
+#[test]
+fn a_principal_axis_goes_with_its_body_at_its_placement() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Peg", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [200, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "axis": [0, 0, 1], "angle": "90 deg", "origin": [200, 0, 0]}));
+    for (name, bodies) in [("Near", json!(["Peg"])), ("Far", json!(["Peg (Part:2)"])), ("Two", json!(["Block (Part:2)", "Peg (Part:2)"]))] {
+        run(&mut s, "construct.axis.principal", json!({"bodies": bodies, "which": 1, "name": name}));
+    }
+    let check = |s: &Session, what: &str, wanted: [(&str, Vec3, Vec3); 3]| {
+        for (s, what) in [(s, what.to_string()), (&reopened(s), format!("{what}, reopened"))] {
+            for (name, at, along) in wanted {
+                let (o, d) = axis(s, name);
+                assert!(exactly(o, at) && exactly(d, along), "{what}: {name} {o:?} {d:?}, not {at:?} {along:?}");
+            }
+            no_errors(s);
+        }
+    };
+    // 20 to 60 along the part's X, and 0 to 60 for the two together.
+    let made = [
+        ("Near", Vec3::new(40.0, 10.0, 10.0), Vec3::X),
+        ("Far", Vec3::new(190.0, 40.0, 10.0), Vec3::Y),
+        ("Two", Vec3::new(190.0, 30.0, 10.0), Vec3::Y),
+    ];
+    check(&s, "made", made);
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block", "Peg"], "axis": [0, 1, 0], "angle": "90 deg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let down = Vec3::ZERO - Vec3::Z;
+    let moved =
+        [("Near", Vec3::new(10.0, 10.0, -40.0), down), ("Far", Vec3::new(190.0, 10.0, -40.0), down), ("Two", Vec3::new(190.0, 10.0, -30.0), down)];
+    check(&s, "moved", moved);
+    let measured = mass_center(&mut s, json!(["Peg (Part:2)"]));
+    assert!(exactly(axis(&s, "Far").0, measured), "{measured:?}");
+}
+
+/// `Block` with the sides `size` around the origin of `Part`, which is placed at the origin and a
+/// quarter turn about Z at `at`, with the principal axes `Axis 1` to `Axis 3` of the two bodies
+/// together, and `Back`, the first of them reversed.
+fn two_blocks_a_quarter_turn_apart(size: [f64; 3], at: [f64; 3]) -> Session {
+    let mut s = crate::session();
+    let [length, width, height] = size;
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let corner = size.map(|side| -side / 2.0);
+    run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": at}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "axis": [0, 0, 1], "angle": "90 deg", "origin": at}));
+    let both = json!(["Block", "Block (Part:2)"]);
+    run(&mut s, "construct.axis.principal", json!({"bodies": both, "which": "all", "name": "Axis"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": both, "which": 1, "reverse": true, "name": "Back"}));
+    s
+}
+
+/// #36623: one Move takes the bodies of two placements turned apart two ways, so the axes of both
+/// together are found again from where each of them is then, as Properties finds them.
+///
+/// Two 20 mm cubes have axis 1 along the line between their centers, and the two across it free,
+/// which the Move says. Two 60 × 10 × 10 mm bars crossed 10 mm above each other have the moments
+/// 16.67 + 308.33 + 2 · 25 = 375 about X and Y, per unit of a bar's mass, and 616.67 about Z:
+/// axis 1 is free. Once both stand along Z it is Z, with 2 · 16.67 against 666.67.
+#[test]
+fn principal_axes_of_placements_that_a_move_takes_apart_are_found_again() {
+    let names = ["Axis 1", "Axis 2", "Axis 3"];
+    let check = |s: &mut Session, what: &str, at: Vec3, along: Vec3| {
+        as_properties(s, json!(["Block", "Block (Part:2)"]), names);
+        let along = along.normalized().unwrap();
+        for (s, what) in [(&*s, what.to_string()), (&reopened(s), format!("{what}, reopened"))] {
+            for (name, along) in [("Axis 1", along), ("Back", Vec3::ZERO - along)] {
+                let (o, d) = axis(s, name);
+                assert!(exactly(o, at) && exactly(d, along), "{what}: {name} {o:?} {d:?}, not {at:?} {along:?}");
+            }
+            no_errors(s);
+        }
+    };
+    let move_block = |s: &mut Session, params: Value| {
+        run(s, "component.activate", json!({"component": "Part"}));
+        run(s, "solid.move", params);
+        run(s, "component.activate", json!({"component": "root"}));
+    };
+    let mut s = two_blocks_a_quarter_turn_apart([20.0; 3], [100.0, 0.0, 0.0]);
+    check(&mut s, "cubes", Vec3::new(50.0, 0.0, 0.0), Vec3::X);
+    // 30 mm along the part's Y: to (0, 30, 0), and to (70, 0, 0) where the part is turned.
+    move_block(&mut s, json!({"bodies": ["Block"], "translate": [0, 30, 0], "name": "Shift"}));
+    check(&mut s, "cubes moved", Vec3::new(35.0, 15.0, 0.0), Vec3::new(70.0, -30.0, 0.0));
+    let said = step_notes(&s, "Shift").1.unwrap_or_default();
+    for (name, number) in [("Axis 2", 2), ("Axis 3", 3)] {
+        assert!(said.contains(&format!("`{name}`: the shape does not fix the direction of principal axis {number}")), "{said}");
+    }
+    assert!(!said.contains("`Axis 1`") && !said.contains("`Back`"), "{said}");
+    // The placement turned on about its cube as that was before the Move: only the Move sees it.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "axis": [0, 0, 1], "angle": "90 deg", "origin": [100, 0, 0]}));
+    check(&mut s, "placement turned", Vec3::new(50.0, 0.0, 0.0), Vec3::new(100.0, -60.0, 0.0));
+
+    let mut s = two_blocks_a_quarter_turn_apart([60.0, 10.0, 10.0], [0.0, 0.0, 10.0]);
+    check(&mut s, "bars", Vec3::new(0.0, 0.0, 5.0), Vec3::X);
+    move_block(&mut s, json!({"bodies": ["Block"], "axis": [0, 1, 0], "angle": "90 deg"}));
+    check(&mut s, "bars upright", Vec3::new(0.0, 0.0, 5.0), Vec3::Z);
+
+    // Turned by an angle that brings no two moments together: as Properties has them.
+    let mut s = two_blocks_a_quarter_turn_apart([60.0, 20.0, 10.0], [40.0, 15.0, 10.0]);
+    move_block(&mut s, json!({"bodies": ["Block"], "translate": [5, 0, 0], "axis": [0, 1, 0], "angle": "35 deg"}));
+    as_properties(&mut s, json!(["Block", "Block (Part:2)"]), names);
+    assert_eq!(names.map(|name| step_notes(&s, name)), names.map(|_| (None, None)));
+    no_errors(&s);
 }
 
 /// #36623: axes made in a turned component are those of the body in that component's frame and

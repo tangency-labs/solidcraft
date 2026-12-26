@@ -39768,16 +39768,16 @@ fn eval_feature_kind(
         }
         FeatureKind::ConstructionAxis { def, reverse } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ((origin, dir), bodies) = if let crate::construct::AxisDef::Principal { bodies, number } = def {
-                let weighed = crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?;
-                (weighed.principal_axis(*number, warning)?, weighed.bodies)
+            // Reverse direction (#30164): what reads the axis reads it pointing the other way.
+            let axis = if let crate::construct::AxisDef::Principal { bodies, number } = def {
+                crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?.axis(f, *number, *reverse, warning)?
             } else {
                 let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
-                (crate::construct::resolve_axis(&ctx, def)?, crate::construct::source_bodies(&ctx, &def.refs()))
+                let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
+                let geom = crate::construct::ConstructGeom::Axis { origin, dir: if *reverse { -dir } else { dir } };
+                crate::construct::Construct::on(f, geom, crate::construct::source_bodies(&ctx, &def.refs()))
             };
-            // Reverse direction (#30164): what reads the axis reads it pointing the other way.
-            let dir = if *reverse { -dir } else { dir };
-            st.construct.push(crate::construct::Construct::on(f, crate::construct::ConstructGeom::Axis { origin, dir }, bodies));
+            st.construct.push(axis);
             Ok(())
         }
         FeatureKind::ConstructionPoint { def } => {
@@ -41599,7 +41599,7 @@ fn eval_feature_kind(
                 return Err(e);
             }
             if !*copy {
-                move_constructions_with(doc, st, &resolved_bodies, &base_motion, carry, leave);
+                move_constructions_with(doc, st, &resolved_bodies, &base_motion, carry, leave, warning)?;
                 move_threads(st, &resolved_bodies, &base_motion);
             }
             Ok(())
@@ -42535,9 +42535,17 @@ fn move_threads(st: &mut ModelState, bodies: &[crate::BodyName], m: &Mat) {
 /// body stays. The Move's `carry` list takes others along too, and its `leave` list keeps
 /// some of those built on the bodies where they are. `m` is the move in the bodies' own frame; each construction is kept in its
 /// component's frame (`construction_state`), so the move is carried over into that frame. A center
-/// of mass is found again from its bodies, each moved where it is weighed: two placements of one
-/// body turned differently don't move alike.
-fn move_constructions_with(doc: &Document, st: &mut ModelState, moved: &[crate::BodyName], m: &Mat, carry: &[FeatureId], leave: &[FeatureId]) {
+/// of mass and a principal axis are found again from their bodies, each moved where it is weighed
+/// ([`crate::weigh::moved`]): two placements of one body turned differently don't move alike.
+fn move_constructions_with(
+    doc: &Document,
+    st: &mut ModelState,
+    moved: &[crate::BodyName],
+    m: &Mat,
+    carry: &[FeatureId],
+    leave: &[FeatureId],
+    warning: &mut Option<String>,
+) -> Result<()> {
     let frame_of = |feature: u64| {
         let comp = doc.feature(feature).map(|f| f.component).unwrap_or(0);
         if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) }
@@ -42561,10 +42569,10 @@ fn move_constructions_with(doc: &Document, st: &mut ModelState, moved: &[crate::
         };
         let on: Option<Vec<Mat>> = c.sources().map(placed_at).collect();
         if let Some(on) = on.as_ref().filter(|_| !c.weights.is_empty()) {
-            let weights: Option<Vec<_>> = c.weights.iter().zip(on).map(|(w, body)| Some(w.moved(&in_frame(body)?))).collect();
-            if let Some((weights, center)) = weights.and_then(|w| crate::weigh::center(&w).map(|center| (w, center))) {
-                placed.push((k, crate::construct::ConstructGeom::Point(center), weights));
-            }
+            let motions: Option<Vec<Mat>> = on.iter().map(in_frame).collect();
+            let found = motions.ok_or_else(|| DocError::Invalid("a body is placed where it cannot be moved".into()));
+            let found = found.and_then(|motions| crate::weigh::moved(doc, c, &motions, warning));
+            placed.push((k, found.map_err(|e| DocError::Invalid(format!("`{}` cannot be found again for the moved bodies: {e}", c.name)))?));
             continue;
         }
         // A carried construction moves in the frame of the first moved body.
@@ -42574,14 +42582,15 @@ fn move_constructions_with(doc: &Document, st: &mut ModelState, moved: &[crate::
             on.and_then(|on| on.first().copied())
         };
         let Some(in_frame) = body.and_then(|body| in_frame(&body)) else { continue };
-        placed.push((k, c.geom.placed(&in_frame), c.weights.iter().map(|w| w.moved(&in_frame)).collect()));
+        let weights = c.weights.iter().map(|w| w.moved(&in_frame)).collect();
+        placed.push((k, crate::construct::Construct { geom: c.geom.placed(&in_frame), weights, ..c.clone() }));
     }
-    for (k, geom, weights) in placed {
+    for (k, moved) in placed {
         if let Some(c) = st.construct.get_mut(k) {
-            c.geom = geom;
-            c.weights = weights;
+            *c = moved;
         }
     }
+    Ok(())
 }
 
 /// Whether a link needs nothing of other components moved into its sketch's frame: it reads an
