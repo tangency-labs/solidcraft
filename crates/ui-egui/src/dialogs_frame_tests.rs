@@ -1437,25 +1437,108 @@ fn a_placed_models_preview_keeps_the_ghost_colour() {
     assert_eq!(drawn.into_iter().collect::<Vec<_>>(), [colors.new_body], "in the ghost colour, its alpha {}", colors.new_body[3]);
 }
 
-/// A body an Amalgam Tag labels Remove is drawn in magenta at 20 %, and the Add body inside it as
-/// before. Its own look comes back when the tag is suppressed, and nothing is saved on the body.
+/// A Remove body is magenta at 20 % (0.2 * 255 = 51), while the Add body keeps its look.
+/// Suppression, role edits and deletion restore its appearance without changing the bodies.
 #[test]
 fn a_body_tagged_remove_is_a_see_through_ghost_until_the_tag_goes() {
     let mut app = app_with(&[
         ("solid.box", json!({"length": 20, "width": 20, "height": 6, "body_name": "Pocket"})),
         ("solid.box", json!({"length": 8, "width": 8, "height": 4, "corner": [6, 6, 1], "body_name": "Boss", "operation": "new"})),
     ]);
-    let (pocket, boss) = (drawn(&app, "Pocket"), drawn(&app, "Boss"));
+    // Read the palette handed to the renderer by the same scene builder as the viewport,
+    // rather than inferring alpha from the tag or the body's saved appearance.
+    let colors = |app: &SolveApp| {
+        let scene = crate::viewport::build_scene(app);
+        let arena = app.viewport.palette.lock().unwrap();
+        ["Pocket", "Boss"].map(|name| scene.palette.get(arena.slots(name).unwrap().face(0)).unwrap())
+    };
+    let key = |app: &SolveApp| crate::viewport::display_scene_keys(app, &model_proj(app)).0;
+    let [pocket, boss] = colors(&app);
     assert_eq!(pocket[3], 255, "solid before it is tagged");
+    let before = key(&app);
     let tag = app.run("solid.amalgam_tag", json!({"remove": "Pocket", "add": "Boss"})).unwrap()["feature"].clone();
-    let alpha = crate::viewport::glass_alpha(0.2, 1.0);
-    assert_eq!(drawn(&app, "Pocket"), [255, 0, 255, alpha]);
-    assert_eq!(drawn(&app, "Boss"), boss, "an Add body keeps its look");
+    assert_ne!(key(&app), before, "adding a tag invalidates the cached scene even though geometry is unchanged");
+    assert_eq!(colors(&app), [[255, 0, 255, 51], boss], "an Add body keeps its look");
     let st = crate::open_meshing::shown_world(&app);
-    assert!(crate::viewport::tool_ghosted(&app, &model_body(&st, "Pocket")));
     assert!(app.session.doc.model_body_opacity(&model_body(&st, "Pocket")) >= 1.0, "the look is not saved on the body");
-    app.run("timeline.suppress", json!({"feature": tag})).unwrap();
-    assert_eq!(drawn(&app, "Pocket"), pocket, "its own look is back");
+
+    let tagged = key(&app);
+    app.run("timeline.suppress", json!({"feature": tag, "suppressed": true})).unwrap();
+    assert_ne!(key(&app), tagged, "suppression invalidates the cached scene");
+    assert_eq!(colors(&app), [pocket, boss], "a suppressed tag draws a solid body again");
+    let suppressed = key(&app);
+    app.run("timeline.suppress", json!({"feature": tag, "suppressed": false})).unwrap();
+    assert_ne!(key(&app), suppressed, "unsuppression invalidates the cached scene");
+    assert_eq!(colors(&app), [[255, 0, 255, 51], boss]);
+
+    let tagged = key(&app);
+    app.run("timeline.edit", json!({"feature": tag, "set": {"remove": [], "add": ["Pocket", "Boss"]}})).unwrap();
+    assert_ne!(key(&app), tagged, "editing roles invalidates the cached scene");
+    assert_eq!(colors(&app), [pocket, boss], "a body now tagged Add is solid again");
+    app.run("timeline.edit", json!({"feature": tag, "set": {"remove": ["Pocket"], "add": ["Boss"]}})).unwrap();
+    assert_eq!(colors(&app), [[255, 0, 255, 51], boss]);
+    let tagged = key(&app);
+    app.run("timeline.delete", json!({"feature": tag})).unwrap();
+    assert_ne!(key(&app), tagged, "deleting a tag invalidates the cached scene");
+    assert_eq!(colors(&app), [pocket, boss], "deleting the tag restores both bodies' looks");
+}
+
+/// A theme-only change keeps the body and document but changes the ghost's palette and scene key.
+/// A solid two-colour token still ghosts at 20 %: 0.2 * 255 = 51.
+#[test]
+fn a_remove_ghost_follows_theme_only_changes() {
+    use egui::Color32;
+    use std::sync::Arc;
+
+    let mut tokens = solidcraft_theme::Tokens::base();
+    tokens.amalgam_remove = Color32::from_rgba_unmultiplied(255, 0, 255, 51);
+    let _theme = solidcraft_theme::scoped_tokens(tokens);
+    let mut app = app_with(&[("solid.cylinder", json!({"radius": 8, "height": 12, "body_name": "Bore"}))]);
+    app.run("solid.amalgam_tag", json!({"remove": "Bore"})).unwrap();
+    assert_eq!(drawn(&app, "Bore"), [255, 0, 255, 51]);
+    let before = crate::viewport::display_scene_keys(&app, &model_proj(&app)).0;
+    let doc = app.session.doc.clone();
+    let state = app.session.model.state();
+    // The same theme base, with just this one token different; the fallback opacity also
+    // covers the shipped two-colour themes, whose tokens are necessarily opaque.
+    tokens.amalgam_remove = Color32::BLACK;
+    let _changed = solidcraft_theme::scoped_tokens(tokens);
+    assert_ne!(crate::viewport::display_scene_keys(&app, &model_proj(&app)).0, before);
+    assert_eq!(drawn(&app, "Bore"), [0, 0, 0, 51]);
+    assert!(Arc::ptr_eq(&doc, &app.session.doc));
+    assert!(Arc::ptr_eq(&state, &app.session.model.state()));
+}
+
+/// Transparency changes no pick: a top view at x = 6 meets the radius-8 cylinder, outside the
+/// radius-3 post. Whole-body selection and hover still paint opaque feedback over the ghost.
+#[test]
+fn a_remove_ghost_keeps_its_picks_and_highlights() {
+    let mut app = app_with(&[
+        ("solid.cylinder", json!({"radius": 8, "height": 12, "body_name": "Bore"})),
+        ("solid.cylinder", json!({"radius": 3, "height": 18, "body_name": "Post", "operation": "new"})),
+    ]);
+    app.set_origin_shown(false);
+    app.ui.visual_style = 1; // Shaded: highlights fill the body rather than only its edges.
+    app.cam.target = Vec3::new(6.0, 0.0, 6.0);
+    app.cam.yaw = 0.0;
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = 0.0;
+    app.cam.distance = 40.0;
+    app.cam.fov = 0.0;
+    assert_eq!(face_under_centre(&app), "Bore");
+    app.run("solid.amalgam_tag", json!({"remove": "Bore", "add": "Post"})).unwrap();
+    assert_eq!(drawn(&app, "Bore")[3], 51);
+    assert_eq!(face_under_centre(&app), "Bore", "the ghost's faces still stop a pick");
+    let slot = app.viewport.palette.lock().unwrap().slots("Bore").unwrap().face(0);
+    for selected in [false, true] {
+        app.viewport.hover_bodies = if selected { Vec::new() } else { vec!["Bore".into()] };
+        app.session.selection = if selected { vec![Sel::Body { name: "Bore".into() }] } else { Vec::new() };
+        let feedback = crate::viewport::build_highlight(&app);
+        assert_eq!(feedback.recoloured.len(), 1, "selected {selected}: the ghost's vertices are lit");
+        assert!(!feedback.recoloured[0].vertices.is_empty());
+        assert_eq!(feedback.palette.get(slot).unwrap()[3], 255, "selected {selected}: feedback stays visible");
+    }
+    assert_eq!(drawn(&app, "Post")[3], 255, "the neighbouring Add body remains solid");
 }
 
 #[test]

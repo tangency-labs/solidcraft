@@ -1474,8 +1474,8 @@ fn scene_key_with_lod(base: u64, lod: u64) -> u64 {
 fn scene_key_base(app: &SolveApp) -> u64 {
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     // Not the session revision: selection and view-only commands bump it without changing the
-    // model. The document identity catches edits, including appearance-only ones (whose world
-    // state may be the same Arc).
+    // model. The document identity catches appearance and Amalgam Tag edits too: they can
+    // change the picture while leaving the world's geometry unchanged.
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
     let world = crate::open_meshing::shown_world(app);
     scene_key_for(app, doc, std::sync::Arc::as_ptr(&world) as usize, base_scene_key(app, &world))
@@ -2131,8 +2131,8 @@ pub(crate) fn assemble_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::Mo
 /// The bodies the active Amalgam Tags label Remove, by their names in the design. Holds the
 /// design and the model it was read from, so neither's address can be taken by another.
 struct ToolBodies {
-    doc: std::sync::Arc<solidcraft_engine::doc::Document>,
-    state: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    doc: Arc<solidcraft_engine::doc::Document>,
+    state: Arc<solidcraft_engine::doc::ModelState>,
     names: std::collections::HashSet<String>,
 }
 
@@ -2144,8 +2144,8 @@ pub(crate) fn tool_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelB
     let state = s.model.state();
     let Ok(mut cache) = app.viewport.tool_bodies.lock() else { return false };
     if let Some(c) = cache.as_ref()
-        && std::sync::Arc::ptr_eq(&c.doc, &s.doc)
-        && std::sync::Arc::ptr_eq(&c.state, &state)
+        && Arc::ptr_eq(&c.doc, &s.doc)
+        && Arc::ptr_eq(&c.state, &state)
     {
         return c.names.contains(body.definition_name());
     }
@@ -2168,7 +2168,6 @@ const TOOL_GHOST_OPACITY: f64 = 0.2;
 /// A look's key for a body drawn as a tool's ghost or not: copies of one part share palette slots
 /// only when all of them are.
 fn tool_ghost_key(key: u64, ghosted: bool) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
     if !ghosted {
         return key;
     }
