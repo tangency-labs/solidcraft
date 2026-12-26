@@ -11,15 +11,15 @@
     "prefs.legacy_max_file_size_step": "Irekitzeko fitxategi handienaren tamaina: STEP eta inportazioa",
     "prefs.open_import_settings": "Ireki inportazio-ezarpenak",
     "render.library_favorites_full": "Errenderizazio-liburutegiak gehienez {limit} gogoko gordetzen ditu. Kendu bat lehenbizi.",
-    "ui.animation_saved_contact": "{path} gorde da, baina mugimendua {frame}. fotogramaren aurretik gelditzen da: {a}(e)k {b} zeharkatuko luke",
-    "ui.animation_saved_loop": "{path} gorde da, baina mugimendua {frame}. fotogramaren aurretik gelditzen da: {joint} zeharkatzen duen begiztak ezin du gehiago itxi",
+    "ui.animation_saved_contact": "{path} gorde da, baina mugimendua {frame}. fotogramean gelditzen da: {a}(e)k {b} zeharkatuko luke",
+    "ui.animation_saved_loop": "{path} gorde da, baina mugimendua {frame}. fotogramean gelditzen da: {joint} zeharkatzen duen begiztak ezin du gehiago itxi",
     "ui.animation_saved_unmoved": "{path} gorde da, baina {joint}(e)k ez du ezer mugitzen: {reason}",
-    "ui.joints_none_move": "Oraindik ez dago mugi daitekeen loturarik. Gehitu bat lehenbizi Lotura erabiliz.",
+    "ui.joints_none_move": "Oraindik ez dago mugi daitekeen loturarik. Gehitu bat lehenbizi Juntura erabiliz.",
     "ui.midplane_other_bisector": "Beste erdikaria",
     "ui.reach_by_dragging": "Arrastatu pieza ikuspegian joan behar duen tokira. Bere loturek jarraitzen diote, mugen barruan.",
     "ui.reach_enable_drag": "Nabigazio-barran, aldatu Arrastatu aukera Ezer ez aukeratik piezak mugitzeko.",
     "ui.reach_finish_edit": "Amaitu edo utzi uneko edizioa piezarik arrastatu aurretik.",
     "ui.surface_chamfer_reference": "Erreferentzia-gainazala",
-    "ui.surface_chamfer_reference_up": "Gorenekoa"
+    "ui.surface_chamfer_reference_up": "Gorantz orientatuena"
   }
 }
