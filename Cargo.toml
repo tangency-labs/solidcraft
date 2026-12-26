@@ -42,6 +42,7 @@ solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
 solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
+solidcraft-feature-tolerance = { path = "crates/feature-tolerance" }
 solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
 # cadmpeg, doc, engine and mcp lines here), without their default `solidcore` feature: each app root
@@ -523,6 +524,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-plastic]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-shaft-spline]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-tolerance]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-weld]
 opt-level = 3

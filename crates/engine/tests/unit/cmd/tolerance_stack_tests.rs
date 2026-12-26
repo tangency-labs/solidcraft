@@ -703,8 +703,7 @@ fn a_refused_stack_names_the_row_and_the_reason() {
     }
 }
 
-/// What the command says about a request as a whole, and about a value of the wrong kind: that names
-/// the value, and its row where it stands in one.
+/// What the command says about a request as a whole, and about a value of the wrong type.
 #[test]
 fn a_refused_stack_request_gives_the_reason() {
     let mut s = crate::session();
@@ -716,6 +715,20 @@ fn a_refused_stack_request_gives_the_reason() {
         (json!({"contributors": rows(1), "trials": 0}), "`trials` must be between 1 and 500000"),
         (json!({"contributors": rows(1), "trials": 500001}), "`trials` must be between 1 and 500000"),
         (json!({"contributors": [{"nominal": 1e308}, {"nominal": 1e308}]}), "stackup values overflowed finite double precision"),
+        // A band too wide for a double, and one whose standard deviation is.
+        (json!({"contributors": [{"nominal": 1, "plus": 1e308, "minus": -1e308}]}), "stackup values overflowed finite double precision"),
+        (json!({"contributors": [{"nominal": 1, "tolerance": 1e308, "sigma_level": 0.1}]}), "stackup values overflowed finite double precision"),
+        // Every row is checked before the sums are.
+        (
+            json!({"contributors": [{"nominal": 1, "plus": 1e308, "minus": -1e308}, {"nominal": 1, "sigma_level": 0}]}),
+            "contributors[1] (`item_2`): `sigma_level` must be in (0, 12]",
+        ),
+    ] {
+        let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+        assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: {why}"), "{request}");
+    }
+    // The JSON reader's refusals, in the engine's words for every command (`schema::check::reword_raw_serde`).
+    for (request, why) in [
         (json!({"contributors": [{"nominal": 1}, {"nominal": "ten"}]}), "`contributors[1].nominal` must be a number"),
         (json!({"contributors": rows(1), "seed": -1}), "`seed` must be a whole number, 0 or more (got -1)"),
     ] {

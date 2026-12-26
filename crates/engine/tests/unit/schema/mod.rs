@@ -754,6 +754,13 @@ pub(crate) mod tolerance_stack {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_study {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::tolerance_study::*;
+    #[path = "tolerance_study_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod view_navigation {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::view_navigation::*;
