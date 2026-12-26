@@ -1,1 +1,0 @@
-sketch: a text in a font family is set in the face of that family, not in a narrow, light or black one that only gives the name as its wider family (#36607)

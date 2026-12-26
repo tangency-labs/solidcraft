@@ -64,7 +64,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 /// Paths for a complete and a partial import, and the exact warning for the missing box.
@@ -375,6 +375,72 @@ fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     assert!(report["timeline"].as_array().unwrap().iter().any(|f| f["error"].is_string()), "{}", report["timeline"]);
 }
 
+/// #39372: a picture can be useful even with a failed feature. Keep the successful write
+/// and tell both the person reading stderr and the script reading stdout what failed.
+#[test]
+fn snapshot_and_render_warn_about_failed_features_and_keep_the_picture() {
+    let dir = Scratch::new();
+    let broken = dir.0.join("broken.sc");
+    let healthy = dir.0.join("healthy.sc");
+    let script = dir.0.join("pictures.json");
+    std::fs::write(&script, json!({"commands": [
+        {"command": "parameters.add", "params": {"name": "r", "expression": "2 mm"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "First"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Second"}},
+        {"command": "solid.fillet", "params": {"edges": [[50, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]}).to_string()).unwrap();
+    let saved = cli().arg("run").arg(&script).args(["--allow-errors", "--save"]).arg(&broken).output().unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let repaired = cli().args(["run", "--in"]).arg(&broken).args(["--param", "r=2mm", "--save"]).arg(&healthy).output().unwrap();
+    assert!(repaired.status.success(), "{}", String::from_utf8_lossy(&repaired.stderr));
+
+    // Check the saved timeline independently of either picture command and use its exact error.
+    let eval = cli().arg("eval").arg(&broken).output().unwrap();
+    assert_eq!(eval.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&eval.stdout).unwrap();
+    let failures: Vec<_> = report["timeline"].as_array().unwrap().iter().filter(|f| f["error"].is_string()).collect();
+    assert_eq!(failures.iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Fillet1", "Fillet2"], "{report}");
+    let expected: Vec<_> = failures.iter().map(|f| json!({"id": f["id"], "name": f["name"], "error": f["error"]})).collect();
+    assert!(failures.iter().all(|f| !f["error"].as_str().unwrap().is_empty()));
+
+    for mode in ["snapshot", "render"] {
+        for design in [&broken, &healthy] {
+            let path = design.with_extension(format!("{mode}.png"));
+            let output = cli()
+                .env("SOLIDCRAFT_GPU", "cpu")
+                .arg(mode)
+                .arg(design)
+                .args(["--width", "64", "--height", "64", "--out"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(0), "{mode}: {stderr}");
+            assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if mode == "snapshot" {
+                assert_eq!(reply["renderer"], "cpu");
+                assert_eq!(reply["warning"], solidcraft_engine::capture::CPU_WARNING);
+            } else {
+                assert!(reply["preflight"].is_object() && reply["export"]["bytes"].as_u64().unwrap() > 0, "{reply}");
+            }
+            if design == &broken {
+                for feature in &failures {
+                    let name = feature["name"].as_str().unwrap();
+                    let error = feature["error"].as_str().unwrap();
+                    assert!(stderr.contains(&format!("warning: timeline feature failed: {name}: {error}")), "{mode}: {stderr}");
+                }
+                assert_eq!(reply["failed_features"], json!(expected), "{mode}");
+            } else {
+                assert!(!stderr.contains("timeline feature failed"), "{mode}: {stderr}");
+                assert!(reply.get("failed_features").is_none(), "{mode}: {reply}");
+            }
+        }
+    }
+}
+
 /// #11225: a parameter change that breaks a feature made `eval` exit 0 where `run` exits 1, so
 /// a script checking the status took the broken rebuild for a good one. `eval` (and its alias
 /// `inspect`) now fails too, after printing the whole report; `--allow-errors` exits 0.
@@ -515,6 +581,55 @@ fn run_update_links_saves_design_when_chamfer_loses_reference_but_refuses_step_e
     let expected_volume = std::f64::consts::PI * 100.0 * 30.0 + (1000.0 - std::f64::consts::PI * 4.0 * 10.0);
     let actual_volume = report["total"]["volume_mm3"].as_f64().unwrap();
     assert!((actual_volume - expected_volume).abs() < 1.0, "expected {expected_volume}, got {actual_volume}");
+}
+
+/// `component.update_links` goes on past a linked design it cannot read: the step succeeds, and that
+/// component keeps its old bodies. (With no link readable the step fails instead.) `run` and `eval` name it on stderr, `--quiet` included.
+#[test]
+fn a_link_update_links_could_not_update_is_named_on_stderr() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.sc");
+    let other = dir.0.join("other.sc");
+    let design = dir.0.join("asm.sc");
+    let script = |name: &str, commands: Value| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, json!({ "commands": commands }).to_string()).unwrap();
+        path
+    };
+
+    let make_part = script("part.json", json!([{"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}}]));
+    for path in [&part, &other] {
+        let output = cli().arg("run").arg(&make_part).arg("--save").arg(path).arg("--quiet").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let insert = script(
+        "asm.json",
+        json!([
+            {"command": "component.insert_design", "params": {"path": &part, "name": "Pin"}},
+            {"command": "component.insert_design", "params": {"path": &other, "name": "Cap"}},
+        ]),
+    );
+    let output = cli().arg("run").arg(&insert).arg("--save").arg(&design).arg("--quiet").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let update = script("update.json", json!([{"command": "component.update_links", "params": {}}]));
+    let note = "warning: component.update_links: Pin keeps its bodies: ";
+    let run = |extra: &[&str]| cli().arg("run").arg(&update).arg("--in").arg(&design).args(extra).output().unwrap();
+    let readable = run(&["--quiet"]);
+    assert!(readable.status.success(), "{}", String::from_utf8_lossy(&readable.stderr));
+    assert!(!String::from_utf8_lossy(&readable.stderr).contains("keeps its bodies"));
+
+    std::fs::remove_file(&part).unwrap();
+    for extra in [&["--quiet"][..], &["--results"][..]] {
+        let output = run(extra);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert!(stderr.contains(note), "{extra:?}: {stderr}");
+    }
+    let output = cli().arg("eval").arg(&update).arg("--in").arg(&design).arg("--quiet").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(note), "{stderr}");
 }
 
 /// #25680: a body the kernel cannot measure is left out of every total, so the measurement reads as
