@@ -722,8 +722,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Preferences; kept for the next time the tool runs.
     let arc_snap = app.preferences.sketch_arc_tangent_snap;
     let mut arc_snap_clicked = false;
-    // The Line tool's arcs by pointer direction (#41399), and with them what its next segment is:
-    // a mode of that tool, so it is here and not in Preferences; kept for the next time.
+    // The Line tool's arcs by pointer direction (#41399), a mode of that tool, so it is here and
+    // not in Preferences; kept for the next time. With it, whether the chain draws lines or arcs.
     let line_arcs = app.preferences.line_arc_by_direction;
     let next_is_arc = app.tool.as_ref().is_some_and(crate::sketch_line_arc::in_arc_mode);
     let next_offered = crate::sketch_line_arc::can_choose_next(app);
@@ -838,10 +838,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if line_arcs {
                         let options = [app.tr_command("sketch.line", "Line"), tr!(app, "ui.arc")];
                         let mut selected = usize::from(next_is_arc);
-                        crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.line_next_segment_tip"), |ui| {
-                            crate::ui_kit::row(ui, tr!(app, "ui.line_next_segment"), |ui| {
+                        crate::ui_kit::with_row_label_tooltip(ui, tr!(app, "ui.line_draw_tip"), |ui| {
+                            crate::ui_kit::row(ui, tr!(app, "ui.line_draw"), |ui| {
                                 let segments = crate::ui_kit::Segments {
-                                    targets: &["sketch_palette:next_segment:line", "sketch_palette:next_segment:arc"],
+                                    targets: &["sketch_palette:line_draw:line", "sketch_palette:line_draw:arc"],
                                     enabled: &[true, next_offered],
                                     small: true,
                                     ..Default::default()
@@ -1168,7 +1168,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::sketch_dims::restore_box_focus(app, &ctx);
     }
     if let Some(kind) = chosen_next.filter(|kind| (*kind == "arc") != next_is_arc) {
-        if let Err(error) = app.run("sketch.line.next_segment", json!({"kind": kind})) {
+        if let Err(error) = app.run("sketch.line.segment_kind", json!({"kind": kind})) {
             app.set_status(error, true);
         }
         crate::sketch_dims::restore_box_focus(app, &ctx);

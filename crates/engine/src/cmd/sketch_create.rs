@@ -35,7 +35,7 @@ use crate::params::{bad, num, req_vec2, str_, string_list, vec2_list};
 use crate::schema::sketch_create::{
     ArcDirection, ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
     ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
-    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, NextSegmentParams, NextSegmentResult, SegmentKind,
+    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams, SegmentKindResult,
     SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams,
     SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult,
     SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams,
@@ -50,7 +50,7 @@ mod text_move_tests;
 
 const MIDPOINT_LINE_CONTRACT: TypedContract<MidpointLineParams> = TypedContract::new();
 const ARC_TANGENT_CONTRACT: TypedContract<ArcTangentParams> = TypedContract::new();
-const NEXT_SEGMENT_CONTRACT: TypedContract<NextSegmentParams> = TypedContract::new();
+const SEGMENT_KIND_CONTRACT: TypedContract<SegmentKindParams> = TypedContract::new();
 const TWO_TANGENT_CONTRACT: TypedContract<TwoTangentCircleParams> = TypedContract::new();
 const THREE_TANGENT_CONTRACT: TypedContract<ThreeTangentCircleParams> = TypedContract::new();
 const SLOT_CENTER_POINT_CONTRACT: TypedContract<SlotCenterPointParams> = TypedContract::new();
@@ -96,15 +96,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         sketch_target_doc!(),
         created_doc!()
     )),
-    CommandSpec::new("sketch.line.next_segment", "Switch Line and Arc", crate::checked!("sketch.line.next_segment", next_segment))
+    CommandSpec::new("sketch.line.segment_kind", "Switch Line and Arc", crate::checked!("sketch.line.segment_kind", segment_kind))
         .in_sketch_part()
         .icon("arc_tangent")
         .enabled(in_sketch)
         .noundo()
         .doc_only()
-        .contract(&NEXT_SEGMENT_CONTRACT)
-        .output(output_schema_for::<NextSegmentResult>)
-        .params("kind?: line | arc (default: the other of the two) → kind?, switched? (whether the window's Line tool switched): while the window's Line tool draws a chain with its option for arcs by pointer direction on, the next segment is that; after an arc it is a line again. Never edits the design: to draw such an arc, sketch.arc.tangent with direction"),
+        .contract(&SEGMENT_KIND_CONTRACT)
+        .output(output_schema_for::<SegmentKindResult>)
+        .params("kind?: line | arc (default: the other of the two) → kind?, switched? (whether the window's Line tool switched): while the window's Line tool draws a chain with its option for arcs by pointer direction on, it draws that from here on, until switched again or the chain ends; a new chain starts with lines. Never edits the design: to draw such an arc, sketch.arc.tangent with direction"),
     CommandSpec::new("sketch.circle.two_tangent", "2-Tangent Circle", crate::checked!("sketch.circle.two_tangent", circle_tan_tan))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1704,9 +1704,9 @@ pub fn tangent_arc_starts_at(sk: &Sketch, start: &str) -> bool {
 }
 
 /// The window switches its Line tool; the engine only checks what was asked.
-fn next_segment(_s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = SegmentKind::read(p.get("kind")).map_err(|why| bad("sketch.line.next_segment", why))?;
-    reply(NextSegmentResult { kind, switched: None, param_warnings: Vec::new() })
+fn segment_kind(_s: &mut Session, p: &Value) -> Result<Value> {
+    let kind = SegmentKind::read(p.get("kind")).map_err(|why| bad("sketch.line.segment_kind", why))?;
+    reply(SegmentKindResult { kind, switched: None, param_warnings: Vec::new() })
 }
 
 fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {

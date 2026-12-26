@@ -750,13 +750,13 @@ fn arc_tangent_required(schema: &mut Schema) {
     }
 }
 
-/// What the Line tool draws next.
+/// What the Line tool draws with each click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SegmentKind {
     /// A straight line.
     Line,
-    /// One arc, by the way the pointer leaves the chain's last point; then lines again.
+    /// An arc, by the way the pointer leaves the chain's last point.
     Arc,
 }
 
@@ -781,26 +781,26 @@ impl<'de> Deserialize<'de> for SegmentKind {
     }
 }
 
-/// Switch the next segment of the window's Line tool between a line and an arc, while its chain
+/// Switch the window's Line tool between lines and arcs, until switched again, while its chain
 /// is being drawn and its option for arcs by pointer direction is on. Changes nothing in the
 /// design; to draw such an arc in a call, use `sketch.arc.tangent` with `direction`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct NextSegmentParams {
-    /// What the next segment is. Default: the other of the two.
+pub struct SegmentKindParams {
+    /// What to draw from here on. Default: the other of the two.
     #[serde(default)]
     pub kind: Option<SegmentKind>,
 }
 
-/// What `sketch.line.next_segment` returns. The window switches its Line tool; the design is not
+/// What `sketch.line.segment_kind` returns. The window switches its Line tool; the design is not
 /// changed and nothing is added to undo.
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct NextSegmentResult {
+pub struct SegmentKindResult {
     /// What was asked for; left out when the call asked for the other of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SegmentKind>,
     /// Whether the window's Line tool switched; left out where there is no window. False when the
-    /// next segment is that already, or when there is nothing to switch (the status line says why).
+    /// tool draws that already, or when there is nothing to switch (the status line says why).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switched: Option<bool>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

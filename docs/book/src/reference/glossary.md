@@ -978,20 +978,6 @@ from anywhere in the design. It does not change how the Browser lists them, as a
 - **Elsewhere:** saved selection, selection set.
 - **For translators:** a saved choice of items, not the act of selecting.
 
-### next segment
-
-What the Line tool draws from the last point of its chain: a line, or one arc and then lines again.
-
-With **Arc start follows the pointer** on, the arc is a *Tangent Arc* when the pointer leaves that
-point straight ahead, and a *Perpendicular Arc* when it leaves to one side: it starts at a right
-angle to the last line.
-
-- **In SolidCraft:** `sketch.line.next_segment` ("Switch Line and Arc"), `direction` in
-  `sketch.arc.tangent`, the `line_arc_by_direction` setting.
-- **Don't use:** normal arc, square arc (in the interface).
-- **Elsewhere:** line/arc toggle, polyline arc segment.
-- **For translators:** "perpendicular" is said of how the arc starts, not of the whole arc.
-
 ### note
 
 Text on a sheet or a view of a drawing, in its fields and its words, that may point at the model
@@ -1102,6 +1088,19 @@ The first instance is the original.
 - **Don't use:** instance for an occurrence; element, item.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
+
+### Perpendicular Arc
+
+An arc of the Line tool's chain that starts at a right angle to the line before it.
+
+With **Arc start follows the pointer** on and **Draw** set to **Arc**, the pointer leaving the
+chain's last point to one side starts one, and leaving it straight ahead starts a *Tangent Arc*.
+
+- **In SolidCraft:** `direction` (`left`, `right`) in `sketch.arc.tangent`,
+  `sketch.line.segment_kind` ("Switch Line and Arc"), the `line_arc_by_direction` setting.
+- **Don't use:** normal arc, square arc (in the interface).
+- **Elsewhere:** line/arc toggle, polyline arc segment.
+- **For translators:** "perpendicular" is said of how the arc starts, not of the whole arc.
 
 ### personal sheet metal rule
 

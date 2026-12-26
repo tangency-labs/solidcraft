@@ -9,8 +9,8 @@
 //! point says how an arc starts: straight on is tangent to the last line, sideways is square to
 //! it. Coming back onto the point drops that choice. Until the pointer has been on the point (a
 //! click snapped to the grid lands beside it, and the palette is far off), the start follows the
-//! pointer instead. `sketch.line.next_segment` and the Sketch Palette's Next segment row make the
-//! next segment an arc, or a line again.
+//! pointer instead. `sketch.line.segment_kind` and the Sketch Palette's Draw row switch between
+//! arcs and lines, until switched again or the chain ends.
 
 use cad_geom::arc_start::ArcStart;
 use cad_values::Vec2;
@@ -55,8 +55,6 @@ pub struct LineChain {
     leaving: Leaving,
     /// Where the pointer was when it last had a say in `leaving` (screen points).
     pointer: Option<Pos2>,
-    /// Only the next segment is an arc (`sketch.line.next_segment`): then lines again.
-    once: bool,
 }
 
 /// How the next arc leaves the chain's last point.
@@ -148,8 +146,8 @@ pub fn rejoin(app: &SolveApp, t: &mut Tool) {
     t.pts = pts;
     t.lined.clear();
     crate::sketch_dims::reset(t);
-    let (drag, once) = (t.chain.drag, t.chain.once);
-    t.chain = LineChain { curve, back, drag, once, ..LineChain::default() };
+    let drag = t.chain.drag;
+    t.chain = LineChain { curve, back, drag, ..LineChain::default() };
 }
 
 /// A drawing snap has no point id until the command materializes it. Keep its picked position
@@ -184,8 +182,8 @@ fn can_switch(t: &Tool) -> bool {
     (t.cmd == LINE || in_arc_mode(t)) && t.chain.curve.is_some() && t.pts.len() == 1 && !t.dims.iter().any(|b| b.locked)
 }
 
-/// Whether the next segment can be switched between a line and an arc now: the option is on, and
-/// a chain has a segment to go on from.
+/// Whether the chain can be switched between lines and arcs now: the option is on, and there is a
+/// segment to go on from.
 pub fn can_choose_next(app: &SolveApp) -> bool {
     app.preferences.line_arc_by_direction
         && app.session.active_sketch.is_some()
@@ -196,7 +194,7 @@ pub fn can_choose_next(app: &SolveApp) -> bool {
         && !crate::dim_view::editing()
 }
 
-/// `sketch.line.next_segment` has run: switches the tool, and its reply says whether it did.
+/// `sketch.line.segment_kind` has run: switches the tool, and its reply says whether it did.
 pub fn command_ran(app: &mut SolveApp, mut reply: Value) -> Value {
     let arc = reply.get("kind").and_then(Value::as_str).map(|kind| kind == "arc");
     let switched = choose_next(app, arc);
@@ -206,11 +204,11 @@ pub fn command_ran(app: &mut SolveApp, mut reply: Value) -> Value {
     reply
 }
 
-/// The next segment is an arc, a line, or (`None`) the other of the two. One arc, then lines
-/// again. Whether that changed anything.
+/// The chain goes on with arcs, lines, or (`None`) the other of the two, until switched again.
+/// Whether that changed anything.
 fn choose_next(app: &mut SolveApp, arc: Option<bool>) -> bool {
     if !can_choose_next(app) {
-        app.set_status(tr!(app, "ui.line_next_segment_none").to_string(), false);
+        app.set_status(tr!(app, "ui.line_draw_none").to_string(), false);
         return false;
     }
     let arcs = app.tool.as_ref().is_some_and(in_arc_mode);
@@ -219,7 +217,6 @@ fn choose_next(app: &mut SolveApp, arc: Option<bool>) -> bool {
     }
     switch(app);
     if let Some(t) = app.tool.as_mut() {
-        t.chain.once = !arcs;
         t.chain.back_to_lines = false;
     }
     true
@@ -396,20 +393,16 @@ fn arc_hint(app: &SolveApp) -> String {
 /// Lines to tangent arcs, or back. The chain's point and curve go across; the pointer has to leave
 /// the point before it can switch again.
 fn switch(app: &mut SolveApp) {
-    let Some(next) = app.tool.as_ref().and_then(switched) else { return };
-    let hint = if next.cmd == LINE { crate::tools::hint(LINE) } else { arc_hint(app) };
-    app.tool = Some(next);
-    app.set_tool_hint(hint);
-}
-
-/// The tool [`switch`] makes of `old`.
-fn switched(old: &Tool) -> Option<Tool> {
+    let Some(old) = app.tool.as_ref() else { return };
     let to_arc = old.cmd == LINE;
-    let mut next = if to_arc { crate::sketch_tools::tool_for(TANGENT_ARC) } else { Tool::for_command(LINE) }?;
+    let next = if to_arc { crate::sketch_tools::tool_for(TANGENT_ARC) } else { Tool::for_command(LINE) };
+    let Some(mut next) = next else { return };
     next.pts = old.pts.clone();
     next.hover = old.hover.clone();
     next.chain = LineChain { curve: old.chain.curve.clone(), back_to_lines: !to_arc, back: old.chain.back.clone(), ..LineChain::default() };
-    Some(next)
+    app.tool = Some(next);
+    let hint = if to_arc { arc_hint(app) } else { crate::tools::hint(LINE) };
+    app.set_tool_hint(hint);
 }
 
 /// Right-click or Esc while drawing tangent arcs: the chain ends as a line chain does, and the Line
@@ -422,14 +415,6 @@ pub fn finish(app: &mut SolveApp) -> bool {
     }
     if !app.tool.as_ref().is_some_and(in_arc_mode) {
         return false;
-    }
-    // One arc asked for: this drops that arc only, and the chain goes on as lines.
-    if app.tool.as_ref().is_some_and(|t| t.chain.once) {
-        switch(app);
-        if let Some(t) = app.tool.as_mut() {
-            t.chain.back_to_lines = false;
-        }
-        return true;
     }
     app.tool = Tool::for_command(LINE);
     app.set_tool_hint(crate::tools::hint(LINE));
@@ -465,7 +450,6 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
     let (Some(start), Some(curve)) = (tool.pts.first().and_then(|p| p.1.clone()), tool.chain.curve.clone()) else { return };
     // Still on the point: there is no arc yet, and the click draws nothing.
     let Some(leaves) = tool.chain.leaving.start() else { return };
-    let once = tool.chain.once;
     // On an existing point the arc ends on that point, so an outline closes. The other snaps
     // (a midpoint, a place on a curve) name no point: their coordinates.
     let on_point = |id: &&String| {
@@ -491,10 +475,6 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
         if closed(app, tool)
             && let Some(line) = Tool::for_command(LINE)
         {
-            *tool = line;
-            app.set_tool_hint(crate::tools::hint(LINE));
-        } else if once && let Some(mut line) = switched(tool) {
-            line.chain.back_to_lines = false;
             *tool = line;
             app.set_tool_hint(crate::tools::hint(LINE));
         }

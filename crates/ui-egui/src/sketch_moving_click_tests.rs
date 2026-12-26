@@ -910,8 +910,8 @@ fn chain_by_direction() -> Harness {
 }
 
 /// What a key bound to Switch Line and Arc runs.
-fn switch_next(h: &mut Harness) {
-    h.app.start("sketch.line.next_segment");
+fn switch_kind(h: &mut Harness) {
+    h.app.start("sketch.line.segment_kind");
     h.frames(2);
 }
 
@@ -938,7 +938,7 @@ fn the_way_the_pointer_leaves_the_last_point_starts_the_arc() {
     ] {
         let mut h = chain_by_direction();
         let undo = h.app.session.undo.len();
-        switch_next(&mut h);
+        switch_kind(&mut h);
         assert_eq!(tool(&h), Some("sketch.arc.tangent"), "{:?}", h.app.status);
         assert_eq!(h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label), Some("Arc"), "on the point nothing is chosen");
         move_to(&mut h, off);
@@ -954,7 +954,10 @@ fn the_way_the_pointer_leaves_the_last_point_starts_the_arc() {
         assert!(arc_leaves_along(&sk, &sk.curves[1].id, cad_values::Vec2::new(leaves[0], leaves[1])), "{off:?}");
         assert_eq!((square_between(&sk, 0, 1), tangent_between(&sk, 0, 1)), (square, !square), "{off:?}: {:?}", sk.constraints);
         assert_eq!(h.app.session.undo.len(), undo + 1, "the arc is one undo step");
-        // One arc, then lines again, from its end.
+        // The chain stays on arcs until switched back, and then goes on from the arc's end.
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.arc.tangent", 1)));
+        assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), Some(1.0));
+        switch_kind(&mut h);
         assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
         assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), None, "a line needs no label");
         click_at(&mut h, [30.0, end[1]]);
@@ -969,7 +972,7 @@ fn the_way_the_pointer_leaves_the_last_point_starts_the_arc() {
 #[test]
 fn coming_back_onto_the_last_point_chooses_the_arcs_start_again() {
     let mut h = chain_by_direction();
-    switch_next(&mut h);
+    switch_kind(&mut h);
     move_to(&mut h, [0.0, 5.0]);
     click_at(&mut h, [0.0, 0.0]);
     assert_eq!(curves(&h), 1, "no arc without a length: {:?}", h.app.status);
@@ -981,51 +984,52 @@ fn coming_back_onto_the_last_point_chooses_the_arcs_start_again() {
     assert!(tangent_between(&sk, 0, 1), "{:?}", sk.constraints);
 }
 
-/// After an arc there is no square start: nothing holds two curves square. The line, the quarter
-/// turn about (0, 10) to (10, 10), which arrives running +Y, and off its side the quarter turn
-/// about (20, 10) to (20, 20).
+/// Arc stays chosen: a line, three arcs in a row with nothing pressed between them, and a line
+/// after switching back. After an arc there is no square start, as nothing holds two curves
+/// square: each arc is tangent, also where the pointer leaves to one side. The quarter turns are
+/// about (0, 10) to (10, 10), arriving along +Y, about (20, 10) to (20, 20), arriving along +X,
+/// and about (20, 30) to (30, 30).
 #[test]
-fn after_an_arc_the_next_arc_is_tangent_however_the_pointer_leaves() {
+fn arcs_follow_one_another_until_switched_back_to_lines() {
     let mut h = chain_by_direction();
-    switch_next(&mut h);
-    move_to(&mut h, [5.0, 0.0]);
-    click_at(&mut h, [10.0, 10.0]);
-    switch_next(&mut h);
-    move_to(&mut h, [15.0, 10.0]);
-    click_at(&mut h, [20.0, 20.0]);
+    switch_kind(&mut h);
+    for (off, end, centre) in
+        [([5.0, 0.0], [10.0, 10.0], [0.0, 10.0]), ([15.0, 10.0], [20.0, 20.0], [20.0, 10.0]), ([20.0, 25.0], [30.0, 30.0], [20.0, 30.0])]
+    {
+        move_to(&mut h, off);
+        click_at(&mut h, end);
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"), "still arcs: {:?}", h.app.status);
+        assert!(last_arc(&sketch(&h)).0.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-6, "{:?}", last_arc(&sketch(&h)));
+    }
+    switch_kind(&mut h);
+    click_at(&mut h, [45.0, 30.0]);
     let sk = sketch(&h);
-    assert_eq!(sk.curves.len(), 3, "{:?}", h.app.status);
-    assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(20.0, 10.0)) < 1e-6, "{:?}", last_arc(&sk));
-    assert!(tangent_between(&sk, 0, 1) && tangent_between(&sk, 1, 2), "{:?}", sk.constraints);
+    assert_eq!(sk.curves.len(), 5, "{:?}", h.app.status);
+    assert!((0..3).all(|i| tangent_between(&sk, i, i + 1)), "{:?}", sk.constraints);
+    assert!(matches!(sk.curves[4].kind, CurveKind::Line { .. }));
+    assert_eq!(sk.resolve_point(&format!("{}.end", sk.curves[3].id)), sk.resolve_point(&format!("{}.start", sk.curves[4].id)));
+    assert_eq!(tool(&h), Some("sketch.line"), "and lines from here on");
 }
 
+/// Undo takes back one arc and stays on arcs; the line's end is again the point to leave, here
+/// square to the other side.
 #[test]
-fn esc_drops_only_the_next_arc_and_undo_takes_back_only_the_last() {
+fn undo_of_an_arc_by_direction_stays_on_arcs() {
     let mut h = chain_by_direction();
-    switch_next(&mut h);
-    move_to(&mut h, [0.0, 5.0]);
-    h.step(&json!({"key":"Escape"})).unwrap();
-    h.frames(2);
-    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)), "the chain goes on as lines");
-    assert_eq!(curves(&h), 1);
-
-    switch_next(&mut h);
-    move_to(&mut h, [0.0, 0.0]);
+    switch_kind(&mut h);
     move_to(&mut h, [0.0, 5.0]);
     click_at(&mut h, [20.0, 10.0]);
     assert_eq!(curves(&h), 2, "{:?}", h.app.status);
     h.app.run("edit.undo", json!({})).unwrap();
     h.frames(2);
     assert_eq!(curves(&h), 1, "only the arc goes");
-    click_at(&mut h, [0.0, 20.0]);
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.arc.tangent", 1)));
+    move_to(&mut h, [0.0, 0.0]);
+    move_to(&mut h, [0.0, -5.0]);
+    click_at(&mut h, [20.0, -10.0]);
     let sk = sketch(&h);
     assert_eq!(sk.curves.len(), 2, "{:?}", h.app.status);
-    assert!(matches!(sk.curves[1].kind, CurveKind::Line { .. }));
-    assert_eq!(sk.resolve_point(&format!("{}.start", sk.curves[1].id)), sk.resolve_point(&format!("{}.end", sk.curves[0].id)), "from the line's end");
-    // Esc on a line ends the chain, as ever.
-    h.step(&json!({"key":"Escape"})).unwrap();
-    h.frames(2);
-    assert_chain_ended(&h);
+    assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(12.5, 0.0)) < 1e-6 && square_between(&sk, 0, 1), "{:?}", last_arc(&sk));
 }
 
 /// Lines (-20, 0), (0, 0), (0, 20), then an arc that leaves the second square to its left, along
@@ -1035,7 +1039,7 @@ fn esc_drops_only_the_next_arc_and_undo_takes_back_only_the_last() {
 fn a_square_arc_onto_the_first_point_closes_a_profile() {
     let mut h = chain_by_direction();
     click_at(&mut h, [0.0, 20.0]);
-    switch_next(&mut h);
+    switch_kind(&mut h);
     move_to(&mut h, [-5.0, 20.0]);
     click_at(&mut h, [-20.0, 0.0]);
     let sk = sketch(&h);
@@ -1085,7 +1089,7 @@ fn a_click_snapped_to_the_grid_does_not_fix_the_arcs_start() {
     assert!(end.dist(cad_values::Vec2::new(3.0, 0.0)) < 1e-6, "snapped to the grid: {end:?}");
     let (point, pointer) = (screen(&mut h, [3.0, 0.0]), screen(&mut h, [3.0, 0.45]));
     assert!((point.1 - pointer.1).abs() > 8.0, "the pointer is off the point: {point:?} {pointer:?}");
-    switch_next(&mut h);
+    switch_kind(&mut h);
     assert_eq!(label(&h), Some("Perpendicular Arc"), "for now, from where the pointer is");
     move_to(&mut h, [6.0, 0.45]);
     assert_eq!(label(&h), Some("Tangent Arc"));
@@ -1104,7 +1108,7 @@ fn away_from_the_point_the_arcs_start_follows_the_pointer() {
     // The palette, then into the view from above, and on to (20, 10): nearer straight ahead.
     let mut h = chain_by_direction();
     h.settle();
-    let arc = crate::scenario::handle_at("sketch_palette:next_segment:arc").expect("the Next segment row");
+    let arc = crate::scenario::handle_at("sketch_palette:line_draw:arc").expect("the Draw row");
     h.call("ui.click", json!({"x": arc.x, "y": arc.y}));
     h.settle();
     move_to(&mut h, [0.0, 20.0]);
@@ -1117,7 +1121,7 @@ fn away_from_the_point_the_arcs_start_follows_the_pointer() {
     // the same way out stays square.
     let mut h = chain_by_direction();
     move_to(&mut h, [0.0, 5.0]);
-    switch_next(&mut h);
+    switch_kind(&mut h);
     assert_eq!(label(&h), Some("Perpendicular Arc"));
     move_to(&mut h, [20.0, 10.0]);
     assert_eq!(label(&h), Some("Tangent Arc"));
@@ -1139,7 +1143,7 @@ fn a_zoom_with_the_pointer_still_leaves_the_arcs_start_alone() {
         h.frames(3);
     }
     let mut h = chain_by_direction();
-    switch_next(&mut h);
+    switch_kind(&mut h);
     move_to(&mut h, [0.0, 5.0]);
     zoom(&mut h, 2400.0);
     assert_eq!(label(&h), Some("Perpendicular Arc"), "the point has come under the pointer");
@@ -1148,7 +1152,7 @@ fn a_zoom_with_the_pointer_still_leaves_the_arcs_start_alone() {
     assert!(square_between(&sketch(&h), 0, 1), "{:?}", h.app.status);
 
     let mut h = chain_by_direction();
-    switch_next(&mut h);
+    switch_kind(&mut h);
     move_to(&mut h, [0.3, 0.3]);
     assert_eq!(label(&h), Some("Arc"));
     zoom(&mut h, 12.0);
@@ -1159,58 +1163,65 @@ fn a_zoom_with_the_pointer_still_leaves_the_arcs_start_alone() {
     assert_eq!(label(&h), Some("Tangent Arc"), "the zoom was no way off the point, so nothing is chosen yet");
 }
 
-/// A right-click before the arc is placed drops only that arc, as Esc does; the next ends the
-/// chain.
+/// Esc or a right-click ends a chain on arcs as it ends one on lines, without the arc that was
+/// being drawn. The next chain starts with lines.
 #[test]
-fn a_right_click_drops_only_the_next_arc() {
-    fn right_click(h: &mut Harness) {
-        let (x, y) = screen(h, [20.0, 20.0]);
-        h.call("ui.click", json!({"x":x,"y":y,"button":"right"}));
+fn esc_or_a_right_click_ends_the_chain_and_the_next_starts_with_lines() {
+    for right_click in [false, true] {
+        let mut h = chain_by_direction();
+        switch_kind(&mut h);
+        move_to(&mut h, [0.0, 5.0]);
+        if right_click {
+            let (x, y) = screen(&mut h, [20.0, 20.0]);
+            h.call("ui.click", json!({"x":x,"y":y,"button":"right"}));
+        } else {
+            h.step(&json!({"key":"Escape"})).unwrap();
+        }
         h.frames(2);
+        assert_chain_ended(&h);
+        assert_eq!(curves(&h), 1, "right click: {right_click}");
+        click_at(&mut h, [30.0, 0.0]);
+        click_at(&mut h, [40.0, 0.0]);
+        let sk = sketch(&h);
+        assert_eq!(sk.curves.len(), 2, "{:?}", h.app.status);
+        assert!(matches!(sk.curves[1].kind, CurveKind::Line { .. }), "right click: {right_click}");
+        assert_eq!(tool(&h), Some("sketch.line"));
     }
-    let mut h = chain_by_direction();
-    switch_next(&mut h);
-    move_to(&mut h, [0.0, 5.0]);
-    right_click(&mut h);
-    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)), "the chain goes on as lines");
-    assert_eq!(curves(&h), 1);
-    right_click(&mut h);
-    assert_chain_ended(&h);
 }
 
 /// The reply says whether anything switched.
 #[test]
-fn the_next_segment_reply_says_whether_it_switched() {
+fn the_segment_kind_reply_says_whether_it_switched() {
     let mut h = chain_by_direction();
     for (kind, switched) in [("line", false), ("arc", true), ("arc", false), ("line", true)] {
-        let reply = h.app.run("sketch.line.next_segment", json!({"kind": kind})).unwrap();
+        let reply = h.app.run("sketch.line.segment_kind", json!({"kind": kind})).unwrap();
         assert_eq!(reply, json!({"kind": kind, "switched": switched}));
     }
-    assert_eq!(h.app.run("sketch.line.next_segment", json!({})).unwrap(), json!({"switched": true}));
+    assert_eq!(h.app.run("sketch.line.segment_kind", json!({})).unwrap(), json!({"switched": true}));
     h.app.preferences.line_arc_by_direction = false;
-    assert_eq!(h.app.run("sketch.line.next_segment", json!({})).unwrap(), json!({"switched": false}));
+    assert_eq!(h.app.run("sketch.line.segment_kind", json!({})).unwrap(), json!({"switched": false}));
 }
 
 /// With the option off, or no segment to go on from, the command says so and switches nothing.
 #[test]
-fn the_next_segment_command_needs_the_option_and_a_segment() {
+fn the_segment_kind_command_needs_the_option_and_a_segment() {
     let mut h = chain_with_a_line(false);
-    switch_next(&mut h);
+    switch_kind(&mut h);
     assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
     assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("Arc start follows the pointer")), "{:?}", h.app.status);
     let mut h = harness("sketch.line");
     h.app.preferences.line_arc_by_direction = true;
     click_at(&mut h, [-20.0, 0.0]);
-    switch_next(&mut h);
+    switch_kind(&mut h);
     assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
 }
 
 /// The command takes a key of the person's choice, which works while the length box shows the
 /// cursor's value, and a second press goes back to lines.
 #[test]
-fn a_key_given_to_the_next_segment_command_switches_there_and_back() {
+fn a_key_given_to_the_segment_kind_command_switches_there_and_back() {
     let mut h = chain_by_direction();
-    crate::keymap::bind(&mut h.app, "sketch.line.next_segment", "F9", false).unwrap();
+    crate::keymap::bind(&mut h.app, "sketch.line.segment_kind", "F9", false).unwrap();
     move_to(&mut h, [10.0, 5.0]);
     for next in ["sketch.arc.tangent", "sketch.line"] {
         h.step(&json!({"key":"F9"})).unwrap();
@@ -1228,10 +1239,10 @@ fn a_key_given_to_the_next_segment_command_switches_there_and_back() {
     assert_eq!(curves(&h), 1);
 }
 
-/// The palette's checkbox turns the option on and is saved; its Next segment row switches the
-/// segment and shows what is next.
+/// The palette's checkbox turns the option on and is saved; its Draw row switches between lines
+/// and arcs.
 #[test]
-fn the_palette_turns_the_option_on_and_switches_the_next_segment() {
+fn the_palette_turns_the_option_on_and_switches_line_and_arc() {
     fn press(h: &mut Harness, handle: &str) {
         let at = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is not shown"));
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
@@ -1239,17 +1250,17 @@ fn the_palette_turns_the_option_on_and_switches_the_next_segment() {
     }
     let mut h = chain_with_a_line(false);
     h.settle();
-    assert!(crate::scenario::handle_at("sketch_palette:next_segment:arc").is_none(), "no row until the option is on");
+    assert!(crate::scenario::handle_at("sketch_palette:line_draw:arc").is_none(), "no row until the option is on");
     press(&mut h, "sketch_palette:toggle:line_arc_by_direction");
     assert!(h.app.preferences.line_arc_by_direction);
     let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
     other.load_prefs(&h.app.prefs());
     assert!(other.preferences.line_arc_by_direction, "saved");
-    press(&mut h, "sketch_palette:next_segment:arc");
+    press(&mut h, "sketch_palette:line_draw:arc");
     assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.arc.tangent", 1)), "{:?}", h.app.status);
-    press(&mut h, "sketch_palette:next_segment:line");
+    press(&mut h, "sketch_palette:line_draw:line");
     assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)), "{:?}", h.app.status);
-    press(&mut h, "sketch_palette:next_segment:arc");
+    press(&mut h, "sketch_palette:line_draw:arc");
     move_to(&mut h, [0.0, 0.0]);
     move_to(&mut h, [0.0, 5.0]);
     click_at(&mut h, [20.0, 10.0]);

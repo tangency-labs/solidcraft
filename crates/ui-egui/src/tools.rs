@@ -15,8 +15,8 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 /// definition for its modes or a reason why it never starts a tool.
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[|| {
     Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-        command: "sketch.line.next_segment",
-        reason: "it switches what the Line tool that is already out draws next",
+        command: "sketch.line.segment_kind",
+        reason: "it switches the Line tool that is already out between lines and arcs",
     })
 }];
 

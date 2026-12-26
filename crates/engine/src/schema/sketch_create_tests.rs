@@ -4,7 +4,7 @@ use solidcraft_derive::json;
 use super::{
     ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
     ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams,
-    InfiniteLineParams, LineTypeResult, MidpointLineParams, NextSegmentParams, NextSegmentResult, SketchTextParams, SlotCenterPointParams,
+    InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKindParams, SegmentKindResult, SketchTextParams, SlotCenterPointParams,
     SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineReverseParams, SplineReverseResult,
     TextResult, ThreeTangentCircleParams, TwoTangentCircleParams,
 };
@@ -596,23 +596,23 @@ fn strict_keeps_todays_errors_in_a_sketch() {
     ]);
 }
 
-/// Switching the Line tool's next segment is the window's to do: the engine checks what was asked
-/// and echoes it, in a sketch only, and leaves the design and its undo as they were.
+/// Switching the Line tool between lines and arcs is the window's to do: the engine checks what
+/// was asked and echoes it, in a sketch only, and leaves the design and its undo as they were.
 #[test]
-fn the_next_segment_command_echoes_its_kind_without_editing_the_design() {
-    assert_keys(input_schema_for::<NextSegmentParams>(), &["kind"]);
-    let schema = output_schema_for::<NextSegmentResult>();
+fn the_segment_kind_command_echoes_its_kind_without_editing_the_design() {
+    assert_keys(input_schema_for::<SegmentKindParams>(), &["kind"]);
+    let schema = output_schema_for::<SegmentKindResult>();
     let schema = schema.as_value();
     let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
-    assert!(s.execute("sketch.line.next_segment", &json!({})).is_err(), "no sketch is open");
+    assert!(s.execute("sketch.line.segment_kind", &json!({})).is_err(), "no sketch is open");
     s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"));
     let (before, undo) = (s.doc.to_json(), s.undo.len());
     for (p, reply) in [(json!({}), json!({})), (json!({"kind": "line"}), json!({"kind": "line"})), (json!({"kind": "arc"}), json!({"kind": "arc"}))] {
-        let r = s.execute("sketch.line.next_segment", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let r = s.execute("sketch.line.segment_kind", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(r, reply);
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     }
-    let refused = s.execute("sketch.line.next_segment", &json!({"kind": "circle"})).err().map(|e| e.to_string()).unwrap_or_default();
+    let refused = s.execute("sketch.line.segment_kind", &json!({"kind": "circle"})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(refused.contains("`kind` must be line or arc"), "{refused}");
     assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "nothing in the design changes");
 }

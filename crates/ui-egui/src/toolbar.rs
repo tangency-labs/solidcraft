@@ -3802,10 +3802,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let plain = key.trim_start_matches("Shift+");
                 let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
                 let commands = crate::keymap::commands_for(app, &key);
-                let here = ["sketch.line.next_segment", "sketch.snap.next", "sketch.snap.previous"];
+                let here = ["sketch.line.segment_kind", "sketch.snap.next", "sketch.snap.previous"];
                 if let Some(id) = here.into_iter().find(|id| !types && commands.contains(id)) {
                     // Held down, the switch happens once; the snap steps on.
-                    if id != "sketch.line.next_segment" || !press.repeat {
+                    if id != "sketch.line.segment_kind" || !press.repeat {
                         drop(app.run(id, json!({})));
                     }
                     ran.push(index);
