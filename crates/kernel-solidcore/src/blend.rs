@@ -693,7 +693,7 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
 /// What a blend made with a face carried on does with the holes in the bosses beside its edge.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Beside {
-    /// Not read, for a chamfer.
+    /// Not read, for a chamfer (but where it is made without the holes in its faces, [`carried_on_round`]).
     Unread,
     /// Read in the finished body, for a round: one that lost a hole is refused, and none is made
     /// on another face instead. It would end where the round without the boss does not, with no
@@ -894,8 +894,8 @@ fn carried_on_round(
     };
     if let Some(rolled) = rolled {
         let lost = std::cell::Cell::new(None);
-        let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-        let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
+        // a chamfer's too: made without the holes in the faces, it may fill one in a boss
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some(BossesBeside { edge: e, reach, lost: &lost }) };
         match solidcore_ops::blend_over_holes(&steps, body, &rolled, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() }));

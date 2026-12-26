@@ -1051,6 +1051,31 @@ fn a_blend_over_a_hole_that_a_boss_covers_in_part_is_open_over_the_rest_alone() 
     }
 }
 
+/// #39580: a chamfer over such a hole doesn't fill a pocket in the boss without a word (0.2 to 3.1 mm³ too
+/// much on parts like this): it is right or refused.
+#[test]
+fn a_chamfer_over_a_hole_beside_a_boss_with_a_pocket_does_not_fill_the_pocket() {
+    let part = |pocket: bool| {
+        let mut steps = vec![
+            ("solid.box", json!({"corner": [0, -40, -20], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "B"})),
+            ("solid.box", json!({"corner": [0, 0, -20], "length": 60, "width": 20, "height": 26, "operation": "join", "targets": ["B"]})),
+            upright([30.0, -3.0, -30.0], 1.0, 70.0, "cut"),
+            upright([31.0, -3.0, -1.0], 1.0, 1.5, "join"),
+        ];
+        if pocket {
+            steps.push(upright([31.2, -3.0, 0.2], 0.4, 80.0, "cut"));
+        }
+        steps.push(("solid.chamfer", json!({"edges": [[2, 0, 0]], "distance": 9})));
+        built(&steps)
+    };
+    if let Ok(with) = part(true) {
+        // the chamfer is 6 high where the pocket is: the pocket, from 0.2 up, goes through it all
+        let less = part(false).unwrap() - with;
+        let least = std::f64::consts::PI * 0.16 * 0.3;
+        assert!(less > least, "{less} less with the pocket, at least {least}");
+    }
+}
+
 /// The steps of a block with a wall of the outline `section` `length` long, a slot in its floor (its
 /// middle, direction and lower end as `frame`, half its length and width), and a boss with a bore beside it.
 fn slot_beside_a_boss(
