@@ -3206,6 +3206,39 @@ fn a_check_without_review_names_the_contact_saved_first() {
     assert_eq!((check(&mut s, false), check(&mut s, true)), (Value::Null, Value::Null));
 }
 
+/// A setting given as `null` is one left out: the saved check's counts. `skip_within: null` alone
+/// says something, that no pair is skipped.
+#[test]
+fn a_review_takes_null_for_a_setting_left_out() {
+    let mut s = clash_on_a_plate();
+    cube(&mut s, "Lid", 10.0, [0.0, 0.0, 10.3]);
+    let settings = json!({"clearance": 0.5, "min_volume": 2, "tolerance": 0.001, "envelopes": true, "ignore_thread_engagement": true});
+    run(&mut s, "assembly.clash_review.save_check", settings.clone());
+    let left_out = reviewed_with(&mut s, json!({}));
+    assert_eq!(left_out["review"]["counts"]["open"], 2, "{left_out}");
+    let null: serde_json::Map<String, Value> = settings.as_object().unwrap().keys().map(|k| (k.clone(), Value::Null)).collect();
+    assert_eq!(reviewed_with(&mut s, Value::Object(null.clone())), left_out);
+    let saved = run(&mut s, "assembly.clash_review.save_check", Value::Object(null))["check"].clone();
+    for (key, value) in settings.as_object().unwrap() {
+        assert_eq!(saved[key].as_f64(), value.as_f64(), "{key}: {saved}");
+        assert_eq!(saved[key].as_bool(), value.as_bool(), "{key}: {saved}");
+    }
+
+    // Two bodies of one component.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "K"}));
+    cube(&mut s, "One", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Two", 10.0, [5.0, 0.0, 0.0]);
+    run(&mut s, "assembly.clash_review.save_check", json!({"skip_within": "occurrence"}));
+    assert_eq!(reviewed_with(&mut s, json!({}))["overlaps"], json!([]));
+    assert_eq!(reviewed_with(&mut s, json!({"skip_within": null}))["overlaps"].as_array().map(Vec::len), Some(1));
+}
+
+fn reviewed_with(s: &mut Session, mut p: Value) -> Value {
+    p["review"] = json!(true);
+    steady(run(s, "inspect.clearance", p))
+}
+
 /// Two copies of one part keep separate decisions, also when the first is deleted and its name
 /// goes to the second. A decision for the two bodies counts over one for the whole part.
 #[test]

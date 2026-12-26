@@ -364,7 +364,9 @@ fn with_saved_settings(s: &Session, p: &Value) -> Value {
             ("envelopes", Some(json!(saved.envelopes))),
             ("ignore_thread_engagement", Some(json!(saved.ignore_thread_engagement))),
         ] {
-            if let (Some(value), false) = (value, out.contains_key(key)) {
+            // `null` is a setting left out, but `skip_within: null` says that no pair is skipped.
+            let given = out.get(key).is_some_and(|v| !v.is_null() || key == "skip_within");
+            if let (Some(value), false) = (value, given) {
                 out.insert(key.into(), value);
             }
         }
