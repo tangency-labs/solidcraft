@@ -692,6 +692,7 @@ pub fn read(s: &str) -> Result<Document> {
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -707,6 +708,7 @@ pub fn read(s: &str) -> Result<Document> {
     let (version, applied) = DESIGN.take_version(&mut v)?;
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_piece_names(&mut d, version, applied.as_deref());
+    keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1028,6 +1030,24 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
+/// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
+/// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
+/// this change was converted the old way.
+const MESH_PARTS_UNITED: &str = "joins-saved-as-one";
+
+/// Have each Convert Mesh of `d`, just read from a design from before parts were united, keep them
+/// apart: its later features name the body's faces by the facets they were (#40036).
+fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, MESH_PARTS_UNITED) {
+        return;
+    }
+    for f in &mut d.features {
+        if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
+            *parts_apart = true;
+        }
+    }
+}
+
 /// The change since which a two-sided extrude's caps are named by the end they close: see
 /// [`crate::old_cap_names`].
 const CAPS_NAMED_BY_END: &str = "two-sided-cut-cap-names";
@@ -1068,7 +1088,7 @@ pub(crate) fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -
     Ok(Told::take(v))
 }
 
-/// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
+/// The upgrade, the validator, the typed record and its point clouds alone: what a piece of a design must pass by
 /// itself ([`crate::newer_file`]), with nothing else in the file for it to refer to.
 pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>) -> Result<()> {
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
@@ -1076,7 +1096,14 @@ pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>
     upgrade(&mut v, version, applied)?;
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    check_typed_numbers(&d)
+    check_typed_numbers(&d)?;
+    check_point_clouds(&d)
+}
+
+/// Every point cloud is whole, but for the numbers a container's reader still has to read
+/// ([`crate::render_resources::ContainerParts::defer_point_cloud_complex`]).
+fn check_point_clouds(d: &Document) -> Result<()> {
+    crate::point_cloud::check_all_for_read(&d.point_clouds, !crate::render_resources::defer_point_cloud_complex())
 }
 
 /// A design's JSON, its format taken out, as the document it holds.
@@ -1134,7 +1161,7 @@ fn finish_decode(
     {
         return Err(DocError::Invalid("document too large".into()));
     }
-    crate::point_cloud::check_all_for_read(&d.point_clouds, !crate::render_resources::defer_point_cloud_complex())?;
+    check_point_clouds(&d)?;
     let feature_ids: std::collections::BTreeSet<_> = d.features.iter().map(|feature| feature.id).collect();
     let mut group_ids = std::collections::BTreeSet::new();
     let mut grouped_features = std::collections::BTreeSet::new();

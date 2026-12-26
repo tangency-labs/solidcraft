@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::run_out::{bars, RunOut, RunOutKind};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p5::remove_topological_edges_and_vertices;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result};
@@ -129,6 +131,60 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         tolerance,
         outside: part * part * part * 1e-12,
     }))
+}
+
+/// Takes the slits out of the flat faces of `b`: the lines with one face on both sides that end within
+/// it. The heal leaves one of a line that split a neighbour of a swallowed face: the neighbour runs
+/// on past where the line stopped, at the edge that is gone, and its two pieces are one face.
+///
+/// # Errors
+/// The kernel's, reading the edges and taking them out.
+pub fn take_slits_out(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let mut keep = Vec::new();
+    let mut slits = false;
+    for e in b.edge_list().to_vec() {
+        if is_slit(b, e)? {
+            slits = true;
+        } else {
+            keep.push(e);
+        }
+    }
+    if !slits {
+        return Ok(());
+    }
+    let mut ends = Vec::new();
+    for &e in &keep {
+        ends.extend(edge::start_vertex(b, e)?);
+        ends.extend(edge::end_vertex(b, e)?);
+    }
+    remove_topological_edges_and_vertices(k, b, Some(&keep), Some(&ends))?;
+    b.refresh_cached_topology();
+    Ok(())
+}
+
+/// Whether `e` has one flat face on both sides and an end where no other edge is.
+fn is_slit(b: &mut Brep, e: EdgeId) -> Result<bool> {
+    let faces = edge::faces(b, e, None)?;
+    let Some(&face) = faces.first() else {
+        return Ok(false);
+    };
+    let flat = b
+        .face(face)?
+        .surface
+        .as_ref()
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    if !flat || faces.iter().any(|&f| f != face) {
+        return Ok(false);
+    }
+    for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?] {
+        let Some(v) = v else {
+            return Ok(false);
+        };
+        if vertex::edges(b, v, None)?.iter().all(|&x| x == e) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What the round of radius `size` of `e` takes off, from where the edge starts to where it ends;

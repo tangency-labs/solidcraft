@@ -8,7 +8,8 @@
 //! any drawing's do. The session remembers the drawing's file ([`Session::drawing_files`]): saving
 //! the design writes the drawing back there, its source the design's file again, and leaves it out
 //! of the design's own file. `drawing.save_file` puts a drawing of the design in a file of its own
-//! the same way.
+//! the same way. Saving the design to another file (Save As) leaves the drawing files with the
+//! design they draw: the new file holds the drawings itself ([`Session::writes_drawing_files`]).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -196,8 +197,12 @@ pub(crate) fn file_bytes(s: &Session, id: u64, design: &str, file: &str) -> std:
 
 /// Write each of the design's drawings kept in a file of its own ([`Session::drawing_files`]) to
 /// that file, for the design saved at `design`: before the design's own file, which leaves them
-/// out ([`Session::design_saved`]). A drawing deleted since is not written.
+/// out ([`Session::design_saved`]). A drawing deleted since is not written, and none is when
+/// `design` is another file than the one they draw ([`Session::writes_drawing_files`]).
 pub(crate) fn write_all(s: &Session, design: &str) -> Result<()> {
+    if !s.writes_drawing_files(design) {
+        return Ok(());
+    }
     for (&id, file) in &s.drawing_files {
         if s.doc.drawing(id).is_none() {
             continue;
@@ -212,4 +217,13 @@ pub(crate) fn write_all(s: &Session, design: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+impl Session {
+    /// Whether saving the design to `path` writes its drawing files ([`Session::drawing_files`]):
+    /// only its own file, however it is spelt, is the one they draw. A copy saved to another file
+    /// holds its drawings itself, and the drawing files stay the original's (#39388).
+    pub(crate) fn writes_drawing_files(&self, path: &str) -> bool {
+        !self.drawing_files.is_empty() && self.path.as_deref().is_none_or(|own| solidcraft_io::vfs::same_file(own, path))
+    }
 }

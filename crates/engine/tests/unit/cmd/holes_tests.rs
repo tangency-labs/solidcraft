@@ -791,13 +791,47 @@ fn a_counterbore_as_deep_as_a_through_hole_builds_the_wide_hole_at_every_size() 
             }
         }
     }
-    // The floor lies 2e-5 mm above the exit in both, clear of the bodies' tolerance.
-    for (scale, short) in [(0.01, 0.002), (1.0, 0.00002)] {
+    // The floor lies 2e-5 mm above the exit in each, clear of the bodies' tolerance, and the ring
+    // under it stays: at 1000 times the size it was cut through, the floor taken to lie on the
+    // exit face (#38449). Its volume is too small to tell there, its two faces are not.
+    for (scale, short) in [(0.01, 0.002), (1.0, 0.00002), (1000.0, 0.00000002)] {
         let (mut s, p) = scaled_block(scale, json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": (25.0 - short) * scale}));
         s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
-        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
         let want = (60_000.0 - 1600.0 * pi + (64.0 - 25.0) * pi * short) * scale * scale * scale;
         assert!((volume - want).abs() <= 1e-10 * want, "scale {scale}: {volume}, not {want}");
+        assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 7, "cylinder": 2}), "scale {scale}: {m}");
+        let area = m["total"]["area_mm2"].as_f64().unwrap();
+        let want = (9800.0 + 350.0 * pi - 6.0 * pi * short) * scale * scale;
+        assert!((area - want).abs() <= 1e-9 * want, "scale {scale}: area {area}, not {want}");
+    }
+}
+
+/// A blind hole keeps the floor it leaves above the far face, at every size of part: one 2e-5
+/// mm thick, clear of the bodies' tolerance, and one 0.01 mm thick under a block 25000 deep. A
+/// floor thinner than a millionth of the part was drilled through (#38450). A hole as deep as the
+/// block still comes out through it.
+#[test]
+fn a_blind_hole_keeps_a_thin_floor_at_every_size() {
+    let pi = std::f64::consts::PI;
+    for scale in [0.01, 1.0, 1000.0] {
+        for floor in [0.00002, 0.001, 0.01] {
+            let (mut s, p) = scaled_block(scale, json!({"type": "simple", "depth": 25.0 * scale - floor}));
+            s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}, floor {floor}: {e}"));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 7, "cylinder": 1}), "scale {scale}, floor {floor}: {m}");
+            let area = m["total"]["area_mm2"].as_f64().unwrap();
+            let want = (9800.0 + 250.0 * pi) * scale * scale - 10.0 * pi * scale * floor;
+            assert!((area - want).abs() <= 1e-9 * want, "scale {scale}, floor {floor}: area {area}, not {want}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            let want = 60_000.0 * scale * scale * scale - 25.0 * pi * scale * scale * (25.0 * scale - floor);
+            assert!((volume - want).abs() <= 1e-10 * want, "scale {scale}, floor {floor}: {volume}, not {want}");
+        }
+        let (mut s, p) = scaled_block(scale, json!({"type": "simple", "depth": 25.0 * scale}));
+        s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}, as deep as the block: {e}"));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 6, "cylinder": 1}), "scale {scale}, as deep as the block: {m}");
     }
 }
 

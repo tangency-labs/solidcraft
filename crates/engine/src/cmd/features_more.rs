@@ -830,8 +830,15 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let refs = p.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // The body first: a face flush with another body's is looked up on that body alone.
     let picked = super::face::faces_body(s, p, refs, &faces);
-    for f in &faces {
+    for (i, f) in faces.iter().enumerate() {
         if super::face::face_normal_in(s, *f, picked.lookup()).is_none() {
+            if super::face::no_face_at(s, *f, picked.lookup()) {
+                let on = picked.lookup().map_or_else(|| "a body".to_string(), |b| format!("`{b}`"));
+                // The point as the caller gave it: a pick on a placed part was mapped into its frame.
+                let nth = faces[..i].iter().filter(|q| **q == *f).count();
+                let at = crate::frames::picked_world(*f, nth).unwrap_or(*f);
+                return Err(bad(cmd, format!("no face of {on} at {at}")));
+            }
             return Err(bad(cmd, "not supported yet: replacing a face that is not planar"));
         }
     }

@@ -53,6 +53,20 @@ pub const MESSAGE_TOOLS: &[&str] = &[
     "version",
 ];
 
+/// What a script uses in place of a tool of [`MESSAGE_TOOLS`], where commands do the same: an
+/// agent that sends the tool's name as a command is told them (#38024).
+pub fn commands_instead(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "body_topology" => "`model.edges` {body} and `model.faces` {body}",
+        "check_parameters" => "`inspect.parameter_variants` {variants: [{name, set}]}",
+        "compare_picture" => "`inspect.compare_picture` {reference}",
+        "describe_command" => "`engine.describe` {command}",
+        "documents" => "`document.list`",
+        "find_commands" | "list_commands" => "`engine.commands`",
+        _ => return None,
+    })
+}
+
 /// The command a tool stands for, when it is one.
 pub fn tool_command(tool: &str) -> Option<&'static str> {
     TOOL_COMMANDS.iter().find(|(t, _)| *t == tool).map(|(_, command)| *command)

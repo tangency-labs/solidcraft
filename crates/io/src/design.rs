@@ -926,6 +926,24 @@ fn decode_cloud(bytes: &[u8], cloud: &mut solidcraft_doc::point_cloud::PointClou
     cloud.check().map_err(invalid)
 }
 
+/// Fills `cloud`, read from its record with empty points and numbers, from the parts its record
+/// names, and checks it whole. Every reader of a container reads its clouds here.
+fn hydrate_cloud<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    refs: Option<&PointCloudBlobRefs>,
+    cloud: &mut solidcraft_doc::point_cloud::PointCloud,
+) -> Result<()> {
+    if !cloud.points.is_empty() || !cloud.colors.is_empty() {
+        return Err(invalid("ambiguous embedded points and blob"));
+    }
+    if let Some(BlobField::Present(opt)) = refs.map(|r| &r.complex_blob) {
+        let complex_name = opt.as_deref().ok_or_else(|| invalid("missing `complex_blob` reference"))?;
+        decode_complex(reader.blob_named(complex_name, "complex")?, &mut cloud.complex)?;
+    }
+    let points_name = refs.and_then(|r| r.points_blob.as_deref()).ok_or_else(|| invalid("missing `points_blob` reference"))?;
+    decode_cloud(reader.blob_named(points_name, "points")?, cloud)
+}
+
 /// A design container being read, within [`LIMITS`].
 struct PackageReader<R: Read + Seek>(Reader<R>);
 
@@ -2120,10 +2138,13 @@ impl RecordsParts {
 }
 
 /// A newer build's container: a feature, picture or point cloud whose payload doesn't read here
-/// is kept as the file has it, and so is every part this build has no use for.
+/// is kept as the file has it, and so is every part this build has no use for. `clouds` are the
+/// records of the design's point clouds, each with its place in the file; those of the clouds left
+/// out here leave it too.
 fn hydrate_newer<R: Read + Seek>(
     doc: &mut Document,
     metadata: &Value,
+    clouds: &mut Vec<(usize, &Value)>,
     container: Value,
     reader: &mut PackageReader<R>,
     records: &mut RecordsParts,
@@ -2170,17 +2191,24 @@ fn hydrate_newer<R: Read + Seek>(
         doc.canvases.clear();
         file.keep_section("canvases", metadata.get("canvases").cloned().unwrap_or_default(), Some(json!([])), "pictures this version can't read");
     }
-    let clouds_read = doc.point_clouds.iter().enumerate().all(|(i, cloud)| {
-        let mut check = cloud.clone();
-        metadata.get("point_clouds").and_then(|v| v.get(i)).is_some_and(|v| match reader.blob(v, "points_blob", "points") {
-            Ok(bytes) => decode_cloud(bytes, &mut check).is_ok(),
-            Err(_) => false,
-        })
-    });
-    if !clouds_read {
-        doc.point_clouds.clear();
-        file.keep_section("point_clouds", metadata.get("point_clouds").cloned().unwrap_or_default(), None, "point clouds this version can't read");
+    // A cloud that doesn't read is left out by itself: the others open.
+    let mut read = Vec::with_capacity(doc.point_clouds.len());
+    let mut read_from = Vec::with_capacity(doc.point_clouds.len());
+    for (index, cloud) in std::mem::take(&mut doc.point_clouds).into_iter().enumerate() {
+        let &(at, record) = clouds.get(index).ok_or_else(|| invalid("missing point cloud metadata"))?;
+        match hydrate_cloud(reader, Some(&PointCloudBlobRefs::of(record)), &mut cloud.clone()) {
+            Ok(()) => {
+                read.push(cloud);
+                read_from.push((at, record));
+            }
+            Err(why) => {
+                let note = solidcraft_doc::newer_file::cloud_note(record, &why.to_string());
+                file.keep_record("point_clouds", at, record.clone(), note);
+            }
+        }
     }
+    doc.point_clouds = read;
+    *clouds = read_from;
     // The container's own note, when it says something this build doesn't know.
     if !is_known_container(&container) {
         file.container = Some(container);
@@ -2413,16 +2441,7 @@ fn read_known_document<R: Read + Seek>(
         canvas.data = bytes.into();
     }
     for (index, cloud) in doc.point_clouds.iter_mut().enumerate() {
-        if !cloud.points.is_empty() || !cloud.colors.is_empty() {
-            return Err(invalid("ambiguous embedded points and blob"));
-        }
-        let cref = refs.point_clouds.get(&index);
-        if let Some(BlobField::Present(opt)) = cref.map(|c| &c.complex_blob) {
-            let complex_name = opt.as_deref().ok_or_else(|| invalid("missing `complex_blob` reference"))?;
-            decode_complex(reader.blob_named(complex_name, "complex")?, &mut cloud.complex)?;
-        }
-        let points_name = cref.and_then(|c| c.points_blob.as_deref()).ok_or_else(|| invalid("missing `points_blob` reference"))?;
-        decode_cloud(reader.blob_named(points_name, "points")?, cloud)?;
+        hydrate_cloud(reader, refs.point_clouds.get(&index), cloud)?;
     }
     Ok(doc)
 }
@@ -2455,6 +2474,7 @@ fn read_newer_document<R: Read + Seek>(
     if done.is_ok() {
         parts = found;
     }
+    parts.defer_point_cloud_complex = true;
     let hydrated_text;
     let text = if named_drawing_parts {
         hydrated_text = serde_json::to_string(&metadata).map_err(invalid)?;
@@ -2478,9 +2498,13 @@ fn read_newer_document<R: Read + Seek>(
         });
         doc.newer_file = Some(Arc::new(file));
     }
+    // The record of each point cloud the design has: the file's, but for those already left out.
+    let left_out = doc.newer_file.as_ref().map(|file| file.left_out("point_clouds")).unwrap_or_default();
+    let records = metadata.get("point_clouds").and_then(Value::as_array).into_iter().flatten().enumerate();
+    let mut clouds: Vec<(usize, &Value)> = records.filter(|(at, _)| !left_out.contains(at)).collect();
     let mut records_parts = RecordsParts::new(doc.newer_file.is_some(), record_bodies);
     if doc.newer_file.is_some() {
-        hydrate_newer(&mut doc, &metadata, container, reader, &mut records_parts)?;
+        hydrate_newer(&mut doc, &metadata, &mut clouds, container, reader, &mut records_parts)?;
     }
     hydrate_plugin_data(&mut doc, reader);
     hydrate_markup_images(&mut doc, reader);
@@ -2521,11 +2545,8 @@ fn read_newer_document<R: Read + Seek>(
         canvas.data = bytes.into();
     }
     for (index, cloud) in doc.point_clouds.iter_mut().enumerate() {
-        if !cloud.points.is_empty() || !cloud.colors.is_empty() {
-            return Err(invalid("ambiguous embedded points and blob"));
-        }
-        let value = metadata.get("point_clouds").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing point cloud metadata"))?;
-        decode_cloud(reader.blob(value, "points_blob", "points")?, cloud)?;
+        let (_, record) = clouds.get(index).ok_or_else(|| invalid("missing point cloud metadata"))?;
+        hydrate_cloud(reader, Some(&PointCloudBlobRefs::of(record)), cloud)?;
     }
     Ok(doc)
 }
@@ -2557,6 +2578,15 @@ struct PointCloudBlobRefs {
 }
 
 impl PointCloudBlobRefs {
+    /// The parts the record `value` of a point cloud names.
+    fn of(value: &Value) -> Self {
+        let name = |value: &Value| value.as_str().map(str::to_owned);
+        Self {
+            points_blob: value.get("points_blob").and_then(name),
+            complex_blob: value.get("complex_blob").map_or(BlobField::Absent, |value| BlobField::Present(name(value))),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.points_blob.is_none() && matches!(self.complex_blob, BlobField::Absent)
     }
@@ -5327,7 +5357,7 @@ mod tests {
             .unwrap();
         let second = "b".repeat(64);
         cache.write(&second, &doc, &saved, &reply).unwrap();
-        assert!(cache.read(&key).is_some());
+        assert!(path.exists());
         let third = "c".repeat(64);
         cache.write(&third, &doc, &saved, &reply).unwrap();
         assert!(cache.read(&key).is_none(), "oldest entry evicted without touching recent ones");
@@ -5349,6 +5379,167 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"keep this design");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// #35637: entries written by earlier SolidCraft versions are dropped once they have gone
+    /// unused for the other-build grace period (7 days), while fresh entries of another version
+    /// used side by side stay intact and `read()` refreshes an entry's modified time.
+    #[test]
+    fn import_cache_drops_earlier_build_entries_before_budget_is_full() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let body = native_geometry().bodies.remove(0);
+        let text = solidcraft_kernel::step_export_bodies(
+            &[solidcraft_kernel::ExportBody { body: &body, name: "Box".into(), color: None }],
+            &solidcraft_kernel::StepHeader::default(),
+        )
+        .unwrap();
+        let mut doc = Document::new("Box");
+        doc.add_feature(crate::step_import_feature(text.as_bytes(), "box.step").unwrap().kind, None).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let reply = json!({"content_sha256": digest(text.as_bytes())});
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        let age_entry = |p: &std::path::Path| {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(old_time).unwrap();
+        };
+
+        // Write a real entry, then rewrite its manifest to look like an earlier SolidCraft version
+        // (0.66.0, different commit & evaluation source, no `identity` in cache/import.json).
+        let old_legacy_key = "1".repeat(64);
+        cache.write(&old_legacy_key, &doc, &saved, &reply).unwrap();
+        let old_legacy_path = dir.join(format!("{old_legacy_key}.sc"));
+        let make_stale_entry = |src: &std::path::Path, dst: &std::path::Path, version: &str, keep_binding_id: bool| {
+            let mut entries = parts(&std::fs::read(src).unwrap());
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            manifest["app"] = json!(version);
+            manifest["build"] = json!("0000000000000000000000000000000000000000/x86_64-linux");
+            manifest["evaluation"] = json!(format!("{}/x86_64-linux", "0".repeat(64)));
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let mut binding: Value = serde_json::from_slice(&entries["cache/import.json"]).unwrap();
+            if let Some(obj) = binding.as_object_mut() {
+                if keep_binding_id {
+                    obj.insert("identity".into(), json!(["solidcraft-model-cache/10", "solidcraft-truck-adapter/4", version, "old/x86_64-linux"]));
+                    obj.insert("evaluation".into(), json!(format!("{}/x86_64-linux", "0".repeat(64))));
+                } else {
+                    obj.remove("identity");
+                    obj.remove("evaluation");
+                }
+            }
+            entries.insert("cache/import.json".into(), serde_json::to_vec(&binding).unwrap());
+            std::fs::write(dst, package(&entries)).unwrap();
+        };
+        make_stale_entry(&old_legacy_path, &old_legacy_path, "0.66.0", false);
+        age_entry(&old_legacy_path);
+
+        // Also place an aged tagged earlier-version entry (with `"identity"` in `cache/import.json`).
+        let old_tagged_key = "2".repeat(64);
+        let old_tagged_path = dir.join(format!("{old_tagged_key}.sc"));
+        make_stale_entry(&old_legacy_path, &old_tagged_path, "0.67.0", true);
+        age_entry(&old_tagged_path);
+
+        // Also place an aged legacy unframed `.step-import` (as 0.55–0.71 wrote) and an aged
+        // framed `.step-import` from another build alongside a current one.
+        let old_legacy_step_path = dir.join(format!("{}.step-import", "7".repeat(64)));
+        std::fs::write(&old_legacy_step_path, b"raw-legacy-deflate-bytes").unwrap();
+        age_entry(&old_legacy_step_path);
+        let old_framed_step_path = dir.join(format!("{}.step-import", "8".repeat(64)));
+        let write_other_framed_step = |dst: &std::path::Path| {
+            let old_id = b"[\"solidcraft-model-cache/10\",\"solidcraft-truck-adapter/4\",\"solidcore\",\"0000/x86_64-linux\"]";
+            let mut framed = Vec::new();
+            framed.extend_from_slice(b"SCIMP01\0");
+            framed.extend_from_slice(&(old_id.len() as u32).to_le_bytes());
+            framed.extend_from_slice(old_id);
+            framed.extend_from_slice(b"payload");
+            std::fs::write(dst, framed).unwrap();
+        };
+        write_other_framed_step(&old_framed_step_path);
+        age_entry(&old_framed_step_path);
+
+        // Place fresh entries from another build used side by side (both `.sc` and `.step-import`):
+        // these must NOT be dropped while still within the 7-day grace period.
+        let fresh_other_sc_path = dir.join(format!("{}.sc", "a".repeat(64)));
+        make_stale_entry(&old_legacy_path, &fresh_other_sc_path, "0.71.0", true);
+        let fresh_other_step_path = dir.join(format!("{}.step-import", "b".repeat(64)));
+        write_other_framed_step(&fresh_other_step_path);
+        let fresh_unframed_step_path = dir.join(format!("{}.step-import", "c".repeat(64)));
+        std::fs::write(&fresh_unframed_step_path, b"fresh-0.71-deflate-bytes").unwrap();
+
+        // Keep an unrelated file and a current-build `.step-import` entry alongside the cache.
+        let unrelated = dir.join("my-design.sc");
+        std::fs::write(&unrelated, b"leave me").unwrap();
+        let store = cache.step_store().expect("test build trusts step import store");
+        let stored_key = "3".repeat(64);
+        store.write(&stored_key, b"converted-step-bytes");
+
+        // Write two current-build entries with plenty of budget left (default 512 MiB).
+        let current_key = ImportCache::key(text.as_bytes(), "box.step", &json!({}));
+        let second_current_key = "4".repeat(64);
+        cache.write(&current_key, &doc, &saved, &reply).unwrap();
+        cache.write(&second_current_key, &doc, &saved, &reply).unwrap();
+
+        assert!(!old_legacy_path.exists(), "aged legacy earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_tagged_path.exists(), "aged tagged earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_legacy_step_path.exists(), "aged legacy unframed .step-import entry must be dropped when a new entry is written");
+        assert!(!old_framed_step_path.exists(), "aged earlier-build framed .step-import entry must be dropped when a new entry is written");
+        assert!(fresh_other_sc_path.exists(), "fresh other-build .sc entry must stay while within grace period");
+        assert!(fresh_other_step_path.exists(), "fresh other-build framed .step-import entry must stay while within grace period");
+        assert!(fresh_unframed_step_path.exists(), "fresh other-build unframed .step-import entry must stay while within grace period");
+        assert!(cache.read(&current_key).is_some(), "first current-build entry must remain readable");
+        assert!(cache.read(&second_current_key).is_some(), "second current-build entry must remain readable");
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()), "current-build stored step import stays intact");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"leave me", "unrelated files must stay untouched");
+
+        // An aged current-build `.sc` entry stays intact on `prune_stale()`, and `read()` refreshes
+        // its modified time so another build sharing the folder sees it as recently used.
+        let current_path = dir.join(format!("{current_key}.sc"));
+        age_entry(&current_path);
+        assert_eq!(cache.prune_stale().unwrap(), 0, "fresh other-build and aged current-build entries stay on prune_stale");
+        assert!(current_path.exists(), "aged current-build .sc entry must stay");
+        assert!(cache.read(&current_key).is_some(), "aged current-build .sc entry remains readable");
+        let refreshed = std::fs::metadata(&current_path).unwrap().modified().unwrap();
+        assert!(
+            std::time::SystemTime::now().duration_since(refreshed).unwrap_or_default() < std::time::Duration::from_secs(60),
+            "read() must refresh modified time on .sc cache hit"
+        );
+
+        // `prune_stale()` drops aged other-build `.sc` and `.step-import` entries at startup
+        // without needing a new write, while keeping fresh other-build entries intact.
+        let startup_stale_sc = dir.join(format!("{}.sc", "5".repeat(64)));
+        make_stale_entry(&current_path, &startup_stale_sc, "0.55.0", false);
+        age_entry(&startup_stale_sc);
+        let startup_stale_step = dir.join(format!("{}.step-import", "9".repeat(64)));
+        std::fs::write(&startup_stale_step, b"legacy-step-import").unwrap();
+        age_entry(&startup_stale_step);
+        assert!(startup_stale_sc.exists() && startup_stale_step.exists());
+        assert_eq!(cache.prune_stale().unwrap(), 2, "prune_stale drops both aged dead entries");
+        assert!(!startup_stale_sc.exists() && !startup_stale_step.exists());
+        assert!(
+            fresh_other_sc_path.exists() && fresh_other_step_path.exists() && fresh_unframed_step_path.exists(),
+            "fresh other-build entries stay after prune_stale"
+        );
+        assert!(cache.read(&current_key).is_some());
+        assert!(cache.read(&second_current_key).is_some());
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()));
+        assert_eq!(cache.prune_stale().unwrap(), 0, "second prune_stale is a no-op");
+
+        // A `keep_other_builds()` sub-cache (like `opened-designs`) keeps older-build entries even
+        // past the grace period so `read_design` can still adopt them across updates.
+        let cross = cache.within("opened-designs").keep_other_builds();
+        let cross_key = ImportCache::design_key(&doc.to_json(), "/designs/box.sc");
+        cross.write(&cross_key, &doc, &saved, &json!({})).unwrap();
+        let cross_path = dir.join("opened-designs").join(format!("{cross_key}.sc"));
+        make_stale_entry(&cross_path, &cross_path, "0.66.0", false);
+        age_entry(&cross_path);
+        assert_eq!(cross.prune_stale().unwrap(), 0, "keep_other_builds must not prune older-build entries");
+        let cross_other_key = "6".repeat(64);
+        cross.write(&cross_other_key, &doc, &saved, &json!({})).unwrap();
+        assert!(cross_path.exists(), "keep_other_builds must retain older-build entry across writes");
+        let (_, is_current) = cross.read_design(&cross_key).expect("older-build opened-design entry remains readable");
+        assert!(!is_current, "older-build opened-design entry is reported as stale");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #17697 review: a pending import-cache write stays visible to every reader until it is
@@ -5963,8 +6154,7 @@ mod tests {
         // blobs/4. Typed reading drops both, so they are kept as fields.
         metadata["features"][0]["future_field"] = json!({"refs": every(5)});
         metadata["future_top_field"] = json!([[{"part": "blobs/4"}]]);
-        // A point cloud this build can't read leaves its section out whole, and only it names
-        // blobs/7.
+        // A point cloud this build can't read is left out of the list, and only it names blobs/7.
         metadata["point_clouds"] = json!([{"id": 9001, "name": "Scan", "points_blob": "blobs/7", "complex": {"columns": {"nz": "packed"}}}]);
         // A parameter this build can't read is left out of the list, and only it names blobs/8.
         metadata["params"].as_array_mut().unwrap().push(json!({"name": "Lookup", "expression": {"kind": "table", "rows": ["blobs/8"]}}));
@@ -5976,7 +6166,7 @@ mod tests {
         let opened = crate::read_design(&package(&entries)).unwrap();
         let file = opened.newer_file.as_ref().unwrap();
         let unread = &file.not_understood;
-        assert!(unread.iter().any(|what| what.starts_with("section `point_clouds`")), "{unread:?}");
+        assert!(unread.iter().any(|what| what.starts_with("point cloud `Scan`")), "{unread:?}");
         assert!(unread.iter().any(|what| what.starts_with("parameter `Lookup`")), "{unread:?}");
         let kept: BTreeSet<&str> = file.parts.iter().map(|(name, _)| name.as_str()).collect();
         let named: BTreeSet<&str> =
@@ -6027,6 +6217,13 @@ mod tests {
         let old = import["records_blob"].as_str().unwrap().to_string();
         let ours: Value = serde_json::from_slice(&entries[&old]).unwrap();
         assert!(records_read_whole(&entries[&old]).is_ok(), "this build's own records");
+        // Read from their part, whose name in the feature is then nothing unknown.
+        let mut unchanged = entries.clone();
+        unchanged.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let opened = crate::read_design(&package(&unchanged)).unwrap();
+        assert!(opened.features.iter().any(|f| matches!(f.kind, FeatureKind::Import { records: Some(_), .. })));
+        let said = &opened.newer_file.as_ref().unwrap().not_understood;
+        assert!(!said.iter().any(|what| what.contains("records_blob")), "{said:?}");
         let mut top = ours.clone();
         top["future_metadata"] = json!({"keep": true});
         let mut within = ours.clone();
@@ -6570,18 +6767,16 @@ mod tests {
         assert!(damaged.canvases[0].bytes().is_empty(), "a damaged image reads as none; the design still opens");
     }
 
-    /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build
-    /// doesn't know inside them, or numbers it can't read at all, still open and save back.
-    #[test]
-    fn a_newer_builds_point_cloud_numbers_open_and_save_back_whole() {
+    /// A scan of three points, `size` apart along X and Y, with an edge, a face and a number on
+    /// each point.
+    fn triangle_scan(id: u64, size: f32) -> solidcraft_doc::point_cloud::PointCloud {
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, Indices, On, PointCloud, Points};
-        let mut doc = Document::new("Scan");
-        doc.point_clouds.push(PointCloud {
-            id: solidcraft_doc::ids::ObjectId::numbered(7),
+        PointCloud {
+            id: solidcraft_doc::ids::ObjectId::numbered(id),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
-            points: Points::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into()),
+            points: Points::new(vec![0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, size, 0.0].into()),
             colors: Colors::default(),
             source_points: 3,
             units: "mm".into(),
@@ -6602,7 +6797,15 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
-        });
+        }
+    }
+
+    /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build
+    /// doesn't know inside them, or numbers it can't read at all, still open and save back.
+    #[test]
+    fn a_newer_builds_point_cloud_numbers_open_and_save_back_whole() {
+        let mut doc = Document::new("Scan");
+        doc.point_clouds.push(triangle_scan(7, 1.0));
         // This build reads its own file whole.
         let file = write_design_container(&doc).unwrap();
         assert_eq!(crate::read_design(&file).unwrap().point_clouds, doc.point_clouds);
@@ -6640,11 +6843,193 @@ mod tests {
             entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
 
             let opened = crate::read_design(&package(&entries)).unwrap_or_else(|e| panic!("{complex}: {e}"));
+            // What this build can read of the cloud is there, its numbers with it (#39386), and only
+            // what it can't read is named.
+            let said = &opened.newer_file.as_ref().unwrap().not_understood;
+            if complex == json!("future curvature") {
+                assert_eq!(opened.point_clouds, doc.point_clouds);
+                assert_eq!(*said, ["field `point_clouds[Scan].complex.curvature`"]);
+            } else {
+                assert!(opened.point_clouds.is_empty());
+                assert!(said.len() == 1 && said[0].starts_with("point cloud `Scan` ("), "{said:?}");
+            }
             let resaved = parts(&write_design_container(&opened).unwrap());
             let again: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
             assert_eq!(again["point_clouds"][0]["complex"], original, "{complex}");
             let blob = metadata["point_clouds"][0]["points_blob"].as_str().unwrap();
             assert_eq!(resaved[blob], entries[blob], "{complex}");
+        }
+    }
+
+    /// Whatever a newer build's point cloud holds (numbers, names, segments, triangles, none or all
+    /// of them), nothing this build reads is named, each field it doesn't know is named where it is,
+    /// and saving puts each back there once, also after an edit that empties the cloud's `complex`.
+    /// Numbers of one name on the points and on the triangles stay apart, as the PLY reader makes
+    /// them of a file with a `quality` on both.
+    #[test]
+    fn a_newer_builds_point_cloud_of_any_shape_saves_back_whole() {
+        use solidcraft_doc::point_cloud::{Column, Complex, Filter, Floats, Keep, Names, On};
+        let newer = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+        let record_of = |file: &[u8]| -> Value {
+            let saved: Value = serde_json::from_slice(&parts(file)["document.json"]).unwrap();
+            assert_eq!(saved["point_clouds"].as_array().unwrap().len(), 1);
+            saved["point_clouds"][0].clone()
+        };
+        let said = |doc: &Document| {
+            let mut said = doc.newer_file.as_ref().unwrap().not_understood.clone();
+            said.sort();
+            said
+        };
+        let Complex { segments, triangles, .. } = triangle_scan(7, 1.0).complex;
+        let quality = |on: On, count: usize| Column { name: "quality".into(), on, integer: false, values: Floats(vec![2.0; count].into()) };
+        let names = vec![Names { property: "role".into(), values: vec![(0, "wall".into())] }];
+        let on_all = vec![quality(On::Point, 3), quality(On::Segment, 1), quality(On::Triangle, 1), quality(On::Triangle, 1)];
+        for (shape, complex, columns) in [
+            ("nothing", Complex::default(), vec![]),
+            ("segments", Complex { segments: segments.clone(), ..Default::default() }, vec![]),
+            ("triangles", Complex { triangles: triangles.clone(), ..Default::default() }, vec![]),
+            ("numbers", Complex { columns: vec![quality(On::Point, 3)], ..Default::default() }, vec!["point"]),
+            ("names", Complex { names: names.clone(), ..Default::default() }, vec![]),
+            ("all", Complex { segments, triangles, columns: on_all, names }, vec!["point", "segment", "triangle", "triangle, 2"]),
+        ] {
+            let mut doc = Document::new("Scan");
+            let mut cloud = triangle_scan(7, 1.0);
+            cloud.complex = complex;
+            cloud.filters = vec![Filter { property: "x".into(), keep: Keep::Range { range: [0.0, 5.0] } }];
+            doc.point_clouds.push(cloud);
+            let mut entries = parts(&write_design_container(&doc).unwrap());
+            let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+            metadata["format"] = json!(newer);
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            // Nothing unknown: nothing is named, and it saves back as it was.
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert!(said(&opened).is_empty(), "{shape}: {:?}", said(&opened));
+            assert_eq!(record_of(&write_design_container(&opened).unwrap()), metadata["point_clouds"][0], "{shape}");
+
+            // A field this build doesn't know at every level.
+            let record = &mut metadata["point_clouds"][0];
+            record["license"] = json!("free");
+            record["filters"][0]["invert"] = json!(true);
+            record["complex"]["curvature"] = json!([0.5, 0.25]);
+            let mut named = vec!["license".to_string(), "filters[0].invert".into(), "complex.curvature".into()];
+            for (i, on) in columns.iter().enumerate() {
+                record["complex"]["columns"][i]["unit"] = json!(format!("unit {i}"));
+                named.push(format!("complex.columns[quality ({on})].unit"));
+            }
+            if record["complex"].get("names").is_some() {
+                record["complex"]["names"][0]["language"] = json!("en");
+                named.push("complex.names[0].language".into());
+            }
+            let mut named: Vec<String> = named.iter().map(|path| format!("field `point_clouds[Scan].{path}`")).collect();
+            named.sort();
+            let mut record = record.clone();
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            let mut opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert_eq!(said(&opened), named, "{shape}");
+            opened.point_clouds[0].visible = false;
+            record["visible"] = json!(false);
+            assert!(solidcraft_doc::newer_file::not_kept(&opened).is_empty(), "{shape}");
+            let resaved = write_design_container(&opened).unwrap();
+            assert_eq!(record_of(&resaved), record, "{shape}");
+            // Again from the saved file.
+            let mut twice = crate::read_design(&resaved).unwrap();
+            assert_eq!(twice.point_clouds, opened.point_clouds, "{shape}");
+            assert_eq!(said(&twice), named, "{shape}");
+            assert_eq!(record_of(&write_design_container(&twice).unwrap()), record, "{shape}");
+
+            // Read again from a file that has only points: the cloud's own unknown fields stay.
+            twice.point_clouds[0].complex = Complex::default();
+            assert!(solidcraft_doc::newer_file::not_kept(&twice).is_empty(), "{shape}");
+            let emptied = write_design_container(&twice).unwrap();
+            assert_eq!(record_of(&emptied)["complex"]["curvature"], record["complex"]["curvature"], "{shape}");
+            assert_eq!(crate::read_design(&emptied).unwrap().point_clouds, twice.point_clouds, "{shape}");
+        }
+    }
+
+    /// The numbers' names go back as they were, brackets and all, on a cloud this build reads and
+    /// on one it leaves out.
+    #[test]
+    fn a_newer_builds_point_cloud_numbers_keep_names_with_brackets() {
+        let mut doc = Document::new("Scans");
+        for id in [7, 8] {
+            let mut cloud = triangle_scan(id, 1.0);
+            cloud.complex.columns[0].name = "speed (mm/s)".into();
+            doc.point_clouds.push(cloud);
+        }
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        metadata["point_clouds"][1]["units"] = json!("a later unit");
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let opened = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(opened.point_clouds, doc.point_clouds[..1]);
+        let again: Value = serde_json::from_slice(&parts(&write_design_container(&opened).unwrap())["document.json"]).unwrap();
+        assert_eq!(again["point_clouds"], metadata["point_clouds"]);
+    }
+
+    /// A cloud of a newer build's design that this build can't read is left out by itself (#39386),
+    /// whether its record or one of its parts doesn't read. The others open, each with its own
+    /// points, and saving keeps the one left out even after another cloud was added, though all of
+    /// them share a name.
+    #[test]
+    fn a_newer_builds_unreadable_point_cloud_leaves_the_others_open() {
+        let mut doc = Document::new("Scans");
+        doc.point_clouds.extend([triangle_scan(7, 1.0), triangle_scan(8, 2.0), triangle_scan(9, 3.0)]);
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        // The same file with nothing unknown in it opens whole, with nothing to say.
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let whole = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(whole.point_clouds, doc.point_clouds);
+        assert!(whole.newer_file.as_ref().unwrap().not_understood.is_empty());
+
+        // Parts in encodings this build doesn't have.
+        let [points, complex] = ["points", "complex"].map(|extension| {
+            let bytes = format!("a later encoding of {extension}").into_bytes();
+            let name = format!("blobs/{}.{extension}", digest(&bytes));
+            entries.insert(name.clone(), bytes);
+            name
+        });
+        for (field, value) in [
+            ("points_blob", json!(points)),
+            ("complex_blob", json!(complex)),
+            ("complex_blob", json!({"parts": [complex]})),
+            ("color_by", json!("a later colouring")),
+            ("units", json!("a later unit")),
+        ] {
+            // The first and the last cloud in turn: those after one left out keep their own parts.
+            for unread in [0usize, 2] {
+                let mut metadata = metadata.clone();
+                metadata["point_clouds"][unread][field] = value.clone();
+                let record = metadata["point_clouds"][unread].clone();
+                let mut entries = entries.clone();
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+                let mut opened = crate::read_design(&package(&entries)).unwrap_or_else(|e| panic!("{field}: {e}"));
+                let mut others = doc.point_clouds.clone();
+                others.remove(unread);
+                assert_eq!(opened.point_clouds, others, "{field}");
+                let said = &opened.newer_file.as_ref().unwrap().not_understood;
+                assert!(said.len() == 1 && said[0].starts_with("point cloud `Scan` ("), "{field}: {said:?}");
+
+                opened.point_clouds.push(triangle_scan(10, 4.0));
+                assert!(solidcraft_doc::newer_file::not_kept(&opened).is_empty(), "{field}");
+                let resaved = parts(&write_design_container(&opened).unwrap());
+                let again: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
+                let clouds = again["point_clouds"].as_array().unwrap();
+                assert_eq!(clouds.len(), 4, "{field}");
+                assert!(clouds.contains(&record), "{field}: {clouds:?}");
+                for name in ["points_blob", "complex_blob"].into_iter().filter_map(|key| record[key].as_str()) {
+                    assert_eq!(resaved[name], entries[name], "{field}");
+                }
+                let twice = crate::read_design(&package(&resaved)).unwrap();
+                assert_eq!(twice.point_clouds, opened.point_clouds, "{field}");
+            }
         }
     }
 

@@ -47,18 +47,25 @@
 //! it pass (`split_at_rail_creases`): a round it takes whole stays whole, as does one the split
 //! cannot take. Not the fork's
 //! (#22021): a dip's zone is made through its circles' points taken onto the corner ball's
-//! sphere, so that it lies on the sphere its definition names. No recursion.
+//! sphere, so that it lies on the sphere its definition names. Not the fork's
+//! (tangency-labs/solidcraft#29652): a round past its faces (a cliff overflow) whose law dips or
+//! peaks is split and built the same way on the intermediate body, before the trim at the creases
+//! ([`FilletSession::build_law_corners_in_sheet`]): the trim then cuts the exact round, and may
+//! cut it across a corner, where the corner's edge would not be whole after it. No recursion.
 
-use super::trim_at_creases::with_target_env_of;
-use super::{FilletSession, SolverObject};
+use super::trim_at_creases::{own_sheet_geometry, with_body_env_of};
+use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::definition_check::{BlendFaceKind, CornerKind};
 use crate::blend::fillet_corner::p1::nurbs_curve;
+use crate::blend::fillet_executive::p3::FaceStitchAccess;
+use crate::blend::fillet_geom::p1::{FilletGeomId, FilletSurfaceStorage};
 use crate::blend::law_corners::{
     curve_between, find_law_corner_pieces, sphere_zone, LawCornerKind, LawCornerPieces,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, LawCornerSearch};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::geom::attribute::AttributeStore;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::ObjectRef;
@@ -79,9 +86,10 @@ use crate::topology::brep::p7::{make_face_with_curves, unstitch, FaceCurvesInput
 use crate::topology::brep::{outward_solid_failure, solid_allowing_kinks_failure, SolidTest};
 use crate::topology::edge::{self, NotificationStores};
 use crate::topology::face::p1::{calculate_uv_domain_from_uv_trim_curves, shrink_geometry};
+use crate::topology::topology::NotifyRecords;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::vertex;
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, BrepId, EdgeId, FaceId};
 
 const OP: &str = "blend::fillet_executive::session::law_corners";
 
@@ -104,9 +112,72 @@ fn not_found(corner: usize, what: LawCornerSearch) -> SolidError {
 const SPLIT_FACE_SURFACE: &str = "a face split from a round at its law corners has no surface: \
      the split gives each face a piece of the round's surface";
 
+/// The body a round's faces are split and built in at its law's corners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RoundBody {
+    /// The target, once the round is in it.
+    Target,
+    /// The intermediate body, before the trim at the creases: an open sheet.
+    Sheet,
+}
+
+/// Why the session's intermediate body is there when a round is built in it.
+const SHEET: &str = "the session has no intermediate body, or one without an issued identity, \
+     when a round past its faces is built at its law's corners: the executive has just made it, \
+     and the trim takes it only after";
+
+impl SessionObjects<'_> {
+    /// The body `on` names.
+    ///
+    /// # Errors
+    ///
+    /// A [`BlendFailure::Defect`] for an intermediate body that is not there.
+    fn round_body(&mut self, on: RoundBody) -> Result<&mut Brep> {
+        self.round_body_parts(on).map(|(body, ..)| body)
+    }
+
+    /// The body `on` names, with the session's notification records and attributes, which
+    /// hold those of both bodies.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::round_body`].
+    pub(super) fn round_body_parts(
+        &mut self,
+        on: RoundBody,
+    ) -> Result<(&mut Brep, &mut NotifyRecords, &mut AttributeStore)> {
+        let body = match on {
+            RoundBody::Target => &mut *self.target,
+            RoundBody::Sheet => self
+                .intermediate
+                .as_mut()
+                .ok_or_else(|| defect(SHEET, SM_ERR_NULL_POINTER))?,
+        };
+        Ok((body, &mut self.notification_records, &mut self.attributes))
+    }
+
+    /// The serial of the issued identities of the body `on` names.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::round_body`], also for an intermediate body without one.
+    pub(super) fn round_body_serial(&self, on: RoundBody) -> Result<u64> {
+        match on {
+            RoundBody::Target => Ok(self.target_serial),
+            RoundBody::Sheet => self
+                .intermediate
+                .as_ref()
+                .and_then(Brep::notify_serial)
+                .ok_or_else(|| defect(SHEET, SM_ERR_NULL_POINTER)),
+        }
+    }
+}
+
 /// A fillet surface noted before the merge to be split where it turns.
 #[derive(Debug)]
 pub(super) struct RadiusCornerSurface {
+    /// The fillet geometry it is the surface of.
+    geom: FilletGeomId,
     /// A copy of the surface, to find its faces again after the merge.
     surface: Surface,
     /// Its kept pieces where a law corner dips or peaks: the faces are rebuilt there.
@@ -180,6 +251,7 @@ impl FilletSession<'_> {
                     continue;
                 };
                 noted.push(RadiusCornerSurface {
+                    geom,
                     surface: copy,
                     knots: (kept.corner_knots(), Vec::new()),
                     // the exact round where a law corner dips or peaks
@@ -220,6 +292,7 @@ impl FilletSession<'_> {
                     continue;
                 }
                 noted.push(RadiusCornerSurface {
+                    geom,
                     surface: surface.clone(),
                     pieces: None,
                     knots: creases,
@@ -228,6 +301,74 @@ impl FilletSession<'_> {
             }
         }
         self.objects.radius_corner_surfaces.extend(noted);
+        Ok(())
+    }
+
+    /// Not the fork's (tangency-labs/solidcraft#29652): the rounds noted by
+    /// [`Self::note_radius_corner_surfaces`] whose law dips or peaks, split and built exactly
+    /// there ([`Self::build_law_corners`]) in the intermediate body, for a round past its faces
+    /// before the trim at its creases. The trim cuts the exact round then: the joined surface
+    /// is off it beside a corner (its row there is the mean of the two sides' touch circles),
+    /// and where a crease crosses the corner, the edge there would end on the crease, not on
+    /// the rail points it is built between. Those rounds leave the noted list, and
+    /// [`SessionObjects::fillet_faces`] gives the faces each was built into.
+    ///
+    /// # Errors
+    ///
+    /// Those of the split and of [`Self::build_law_corners`]; a [`BlendFailure::Defect`] for a
+    /// noted round without its face in the intermediate body.
+    pub(super) fn build_law_corners_in_sheet(&mut self, k: &mut Kernel) -> Result<()> {
+        crate::profile::profile_scope!(k, "blend::session::build_law_corners_in_sheet");
+        let (rounds, others): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.objects.radius_corner_surfaces)
+                .into_iter()
+                .partition(|noted| noted.pieces.is_some());
+        self.objects.radius_corner_surfaces = others;
+        if rounds.is_empty() {
+            return Ok(());
+        }
+        let sheet = self.objects.round_body(RoundBody::Sheet)?;
+        let editing = sheet.editing_enabled();
+        sheet.set_editing_enabled(true);
+        let built = self.build_noted_rounds_in_sheet(k, &rounds);
+        // (the unstitch binds geometry under the body's own naming: the session's, as the
+        // bound of the open ends leaves it, also after an error)
+        let sheet = self.objects.round_body(RoundBody::Sheet)?;
+        sheet.set_editing_enabled(editing);
+        let owned = own_sheet_geometry(sheet);
+        built.and(owned)
+    }
+
+    /// The body of [`Self::build_law_corners_in_sheet`] on the noted `rounds`.
+    fn build_noted_rounds_in_sheet(
+        &mut self,
+        k: &mut Kernel,
+        rounds: &[RadiusCornerSurface],
+    ) -> Result<()> {
+        let body = self
+            .objects
+            .intermediate_identity(EntityRef::Brep(BrepId::from_index(0)))?;
+        for round in rounds {
+            let face = match self.objects.pseudo.geom(round.geom)?.fillet_surface {
+                Some(FilletSurfaceStorage::ManagedFace { body: owner, face }) if owner == body => {
+                    face
+                }
+                _ => {
+                    return Err(defect(
+                        "a round noted at its law's corners has no face in the intermediate \
+                         body: its surface was noted from that face just before",
+                        SM_ERR_NULL_POINTER,
+                    ))
+                }
+            };
+            let faces = self.split_noted_face(k, RoundBody::Sheet, face, round)?;
+            if let Some(&face) = faces.first() {
+                self.objects.pseudo.geom_mut(round.geom)?.fillet_surface =
+                    Some(FilletSurfaceStorage::ManagedFace { body, face });
+            }
+            let built = faces.into_iter().map(|face| (round.geom, face));
+            self.objects.round_faces.extend(built);
+        }
         Ok(())
     }
 
@@ -304,9 +445,7 @@ impl FilletSession<'_> {
 
     /// The body of [`Self::split_fillet_faces_at_radius_corners`] on the noted surfaces.
     fn split_noted_faces(&mut self, k: &mut Kernel, noted: &[RadiusCornerSurface]) -> Result<()> {
-        let serial = self.objects.target_serial;
         let mut found = vec![false; noted.len()];
-        let key_of = move |entity| p3::topology_ref(serial, entity);
         for face in brep_faces(self.objects.target, None)? {
             // (a face of a round rebuilt at its law's corners below is gone)
             if !self.objects.target.face_list().contains(&face) {
@@ -338,94 +477,7 @@ impl FilletSession<'_> {
             let Some(entry) = noted.get(index) else {
                 continue;
             };
-            let (u_knots, v_knots) = &entry.knots;
-            let mut pieces = with_target_env_of(&mut self.objects, k, |k, b, env, _| {
-                let key_of = env.key_of;
-                let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
-                    key: key_of(EntityRef::Edge(e)).key,
-                    type_code: kind,
-                };
-                crate::topology::brep::p10::subdivide_face_at_knots(
-                    k, b, env, &curve_ref, face, u_knots, v_knots,
-                )
-            })?;
-            if !pieces.contains(&face) {
-                pieces.push(face);
-            }
-            // Each face's surface is cut at the turns to the side the face lies on, so the
-            // turn is its boundary, then back to the face (whose trims end within tolerance
-            // of the turn).
-            let target = &mut *self.objects.target;
-            for &piece in &pieces {
-                let bx =
-                    calculate_uv_domain_from_uv_trim_curves(k, target, piece, true, false, false)?
-                        .domain;
-                let mid = bx.mid();
-                let surface = crate::topology::face::p2::surface(target, piece)?
-                    .ok_or_else(|| defect(SPLIT_FACE_SURFACE, SM_ERR_NULL_POINTER))?;
-                let domain = surface.natural_uv_domain_with_nurb(k)?;
-                let (mut lo, mut hi) = (domain.min(), domain.max());
-                for &knot in u_knots {
-                    if knot <= lo.x || knot >= hi.x {
-                        continue;
-                    }
-                    if knot < mid.x {
-                        lo.x = knot;
-                    } else {
-                        hi.x = knot;
-                    }
-                }
-                for &knot in v_knots {
-                    if knot <= lo.y || knot >= hi.y {
-                        continue;
-                    }
-                    if knot < mid.y {
-                        lo.y = knot;
-                    } else {
-                        hi.y = knot;
-                    }
-                }
-                let mut side = Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y);
-                if side != domain {
-                    target
-                        .face_mut(piece)?
-                        .surface
-                        .as_mut()
-                        .ok_or_else(|| defect(SPLIT_FACE_SURFACE, SM_ERR_NULL_POINTER))?
-                        .trim_with_domain(k, &mut side)?;
-                }
-                shrink_geometry(k, target, piece, &key_of)?;
-            }
-
-            // The split's edges lie along iso lines of the surface as it was, as curves on
-            // that surface (with its turn inside); each becomes that iso curve itself.
-            let mut edges = Vec::new();
-            for &piece in &pieces {
-                for e in crate::topology::face::p4::edges(target, piece, None, false, None)? {
-                    if !edges.contains(&e) {
-                        edges.push(e);
-                    }
-                }
-            }
-            let super::SessionObjects {
-                target,
-                notification_records,
-                attributes,
-                ..
-            } = &mut self.objects;
-            let mut stores = NotificationStores {
-                records: notification_records,
-                attributes,
-                key_of: &key_of,
-            };
-            for e in edges {
-                replace_iso_crv_on_surf(k, target, &mut stores, e)?;
-            }
-
-            // where the law dips or peaks, the exact round there (the faces are rebuilt)
-            if let Some(kept) = entry.pieces.as_ref() {
-                self.build_law_corners(k, &pieces, kept)?;
-            }
+            self.split_noted_face(k, RoundBody::Target, face, entry)?;
         }
         // (#16651) a chamfer noted at its creases whose face is not found again would keep
         // its crease inside one face: the split stage failed (a typed cause), not left for
@@ -443,10 +495,111 @@ impl FilletSession<'_> {
         Ok(())
     }
 
+    /// The face `face` of the body `on` names, on the surface noted as `entry`, split at the
+    /// noted knots, and built exactly at its law's corners where they dip or peak
+    /// ([`Self::build_law_corners`]): the faces it is now.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::split_fillet_faces_at_radius_corners`]'s steps on one face.
+    fn split_noted_face(
+        &mut self,
+        k: &mut Kernel,
+        on: RoundBody,
+        face: FaceId,
+        entry: &RadiusCornerSurface,
+    ) -> Result<Vec<FaceId>> {
+        let serial = self.objects.round_body_serial(on)?;
+        let key_of = move |entity| p3::topology_ref(serial, entity);
+        let (u_knots, v_knots) = &entry.knots;
+        let mut pieces = with_body_env_of(&mut self.objects, k, on, |k, b, env, _| {
+            let key_of = env.key_of;
+            let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
+                key: key_of(EntityRef::Edge(e)).key,
+                type_code: kind,
+            };
+            crate::topology::brep::p10::subdivide_face_at_knots(
+                k, b, env, &curve_ref, face, u_knots, v_knots,
+            )
+        })?;
+        if !pieces.contains(&face) {
+            pieces.push(face);
+        }
+        // Each face's surface is cut at the turns to the side the face lies on, so the
+        // turn is its boundary, then back to the face (whose trims end within tolerance
+        // of the turn).
+        let target = self.objects.round_body(on)?;
+        for &piece in &pieces {
+            let bx = calculate_uv_domain_from_uv_trim_curves(k, target, piece, true, false, false)?
+                .domain;
+            let mid = bx.mid();
+            let surface = crate::topology::face::p2::surface(target, piece)?
+                .ok_or_else(|| defect(SPLIT_FACE_SURFACE, SM_ERR_NULL_POINTER))?;
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let (mut lo, mut hi) = (domain.min(), domain.max());
+            for &knot in u_knots {
+                if knot <= lo.x || knot >= hi.x {
+                    continue;
+                }
+                if knot < mid.x {
+                    lo.x = knot;
+                } else {
+                    hi.x = knot;
+                }
+            }
+            for &knot in v_knots {
+                if knot <= lo.y || knot >= hi.y {
+                    continue;
+                }
+                if knot < mid.y {
+                    lo.y = knot;
+                } else {
+                    hi.y = knot;
+                }
+            }
+            let mut side = Extent2d::from_bounds(lo.x, lo.y, hi.x, hi.y);
+            if side != domain {
+                target
+                    .face_mut(piece)?
+                    .surface
+                    .as_mut()
+                    .ok_or_else(|| defect(SPLIT_FACE_SURFACE, SM_ERR_NULL_POINTER))?
+                    .trim_with_domain(k, &mut side)?;
+            }
+            shrink_geometry(k, target, piece, &key_of)?;
+        }
+
+        // The split's edges lie along iso lines of the surface as it was, as curves on
+        // that surface (with its turn inside); each becomes that iso curve itself.
+        let mut edges = Vec::new();
+        for &piece in &pieces {
+            for e in crate::topology::face::p4::edges(target, piece, None, false, None)? {
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+        }
+        let (target, records, attributes) = self.objects.round_body_parts(on)?;
+        let mut stores = NotificationStores {
+            records,
+            attributes,
+            key_of: &key_of,
+        };
+        for e in edges {
+            replace_iso_crv_on_surf(k, target, &mut stores, e)?;
+        }
+
+        // where the law dips or peaks, the exact round there (the faces are rebuilt)
+        if let Some(kept) = entry.pieces.as_ref() {
+            return self.build_law_corners(k, on, &pieces, kept);
+        }
+        Ok(pieces)
+    }
+
     /// `BuildLawCorners` (the fork's 7babe17, with 62fcc82's new faces after the unstitch
     /// and 58d03ef's corner edge tolerances): the exact round at the corners of a radius
-    /// law where it dips or peaks, on `faces`, the faces of one round split there, with
-    /// `kept` its exact pieces and corners.
+    /// law where it dips or peaks, on `faces`, the faces of one round split there in the body
+    /// `on` names, with `kept` its exact pieces and corners. Returns the round's faces.
     ///
     /// The round is the union of its balls. Each side of a corner is its own piece; the
     /// joined surface the faces were made on took one boundary row at each corner, while
@@ -461,7 +614,8 @@ impl FilletSession<'_> {
     ///
     /// A [`BlendFailure::Defect`] (`SM_ERR`) for pieces, corners and joined ends that do not
     /// match, for a face that is no piece's or a piece with two faces, and for lamina edges
-    /// left by the stitch, and (`SM_ERR_NULL_POINTER`, the fork's `NER`) for a piece without
+    /// left by the stitch (in a sheet, more or fewer than before), and (`SM_ERR_NULL_POINTER`,
+    /// the fork's `NER`) for a piece without
     /// a face or a zone face not made; [`BlendFailure::LawCornerNotFound`] for a corner whose
     /// faces share no edge or have no edge between its rail points, a peak whose pieces have
     /// no crossing between them, or a corner curve that does not run between its edge's
@@ -470,9 +624,10 @@ impl FilletSession<'_> {
     fn build_law_corners(
         &mut self,
         k: &mut Kernel,
+        on: RoundBody,
         faces: &[FaceId],
         kept: &LawCornerPieces,
-    ) -> Result<()> {
+    ) -> Result<Vec<FaceId>> {
         let count = kept.pieces.len();
         if count < 2 || kept.corners.len() + 1 != count || kept.joined_ends.len() != count {
             return Err(defect(
@@ -482,13 +637,13 @@ impl FilletSession<'_> {
             ));
         }
         if !kept.has_dip_or_peak() {
-            return Ok(());
+            return Ok(faces.to_vec());
         }
-        let serial = self.objects.target_serial;
+        let serial = self.objects.round_body_serial(on)?;
         let key_of = move |entity| p3::topology_ref(serial, entity);
 
         // each piece's face
-        let target = &mut *self.objects.target;
+        let target = self.objects.round_body(on)?;
         let of = faces_of_pieces(k, target, faces.iter().copied(), kept)?;
 
         // each corner's rail points: the ends of the edge its two faces share
@@ -514,6 +669,13 @@ impl FilletSession<'_> {
             rails.push(ends);
         }
 
+        // the edges the body leaves free around the round: none in the target, a solid's; the
+        // rails and open ends of the intermediate body's sheet
+        let free = match on {
+            RoundBody::Target => 0,
+            RoundBody::Sheet => free_edges(target)?,
+        };
+
         // the faces around the round, which it is stitched back to
         let mut stitch: Vec<FaceId> = Vec::new();
         for &f in &of {
@@ -536,9 +698,9 @@ impl FilletSession<'_> {
         // face's mark, which the session's store holds by the old face)
         let kinds = of
             .iter()
-            .map(|&f| self.target_blend_face_kind(k, f))
+            .map(|&f| self.blend_face_kind(k, key_of(EntityRef::Face(f)).key))
             .collect::<Result<Vec<_>>>()?;
-        let target = &mut *self.objects.target;
+        let target = self.objects.round_body(on)?;
         unstitch(k, target, Some(&of))?;
         let after: Vec<FaceId> = brep_faces(target, None)?
             .into_iter()
@@ -547,7 +709,7 @@ impl FilletSession<'_> {
         let of = faces_of_pieces(k, target, after.into_iter(), kept)?;
         for (&f, kind) in of.iter().zip(kinds) {
             if let Some(kind) = kind {
-                self.mark_target_blend_face(k, f, kind)?;
+                self.mark_blend_face(k, key_of(EntityRef::Face(f)).key, kind)?;
             }
         }
         stitch.extend_from_slice(&of);
@@ -568,7 +730,7 @@ impl FilletSession<'_> {
             if corner.kind == LawCornerKind::Matching {
                 continue;
             }
-            let target = &mut *self.objects.target;
+            let target = self.objects.round_body(on)?;
             let corner_edge = || not_found(i, LawCornerSearch::CornerEdge);
             let edges = [
                 edge_between(target, before, start, end, tol)?.ok_or_else(corner_edge)?,
@@ -615,14 +777,9 @@ impl FilletSession<'_> {
 
             // each runs from its edge's start vertex to its end vertex
             {
-                let super::SessionObjects {
-                    target,
-                    notification_records,
-                    attributes,
-                    ..
-                } = &mut self.objects;
+                let (target, records, attributes) = self.objects.round_body_parts(on)?;
                 let mut stores = NotificationStores {
-                    records: notification_records,
+                    records,
                     attributes,
                     key_of: &key_of,
                 };
@@ -719,7 +876,7 @@ impl FilletSession<'_> {
                 loop_points: Vec::new(),
             };
             let domain = zone.natural_uv_domain_with_nurb(k)?;
-            let made = with_target_env_of(&mut self.objects, k, |k, b, env, _| {
+            let made = with_body_env_of(&mut self.objects, k, on, |k, b, env, _| {
                 let key_of = env.key_of;
                 let face_ref = |f| key_of(EntityRef::Face(f));
                 make_face_with_curves(
@@ -744,7 +901,8 @@ impl FilletSession<'_> {
             })?;
             // (not the fork's, #2489) with the blend face log on, the zone is marked as a
             // corner ball's patch, as the session marks the faces it made before the merge
-            self.mark_target_blend_face(k, zone_face, BlendFaceKind::Corner(CornerKind::Ball))?;
+            let zone_key = key_of(EntityRef::Face(zone_face)).key;
+            self.mark_blend_face(k, zone_key, BlendFaceKind::Corner(CornerKind::Ball))?;
             zones.push(zone_face);
             stitch.push(zone_face);
         }
@@ -752,7 +910,7 @@ impl FilletSession<'_> {
         // each side its exact piece, cut down to the face (as the split cut the joined
         // surface: a piece runs on past the edge's ends, where its law carries on)
         for (piece, &f) in kept.pieces.iter().zip(&of) {
-            with_target_env_of(&mut self.objects, k, |k, b, env, _| {
+            with_body_env_of(&mut self.objects, k, on, |k, b, env, _| {
                 let face_ref = (env.key_of)(EntityRef::Face(f));
                 crate::topology::brep::p2::replace_surface(
                     k,
@@ -765,28 +923,45 @@ impl FilletSession<'_> {
                     true,
                 )
             })?;
-            shrink_geometry(k, self.objects.target, f, &key_of)?;
+            shrink_geometry(k, self.objects.round_body(on)?, f, &key_of)?;
         }
 
-        // stitched back into the solid, and oriented
-        let list: Vec<Option<FaceId>> = stitch.iter().copied().map(Some).collect();
-        let stitched = stitch_faces(k, self.objects.target, tol, Some(&list), false)?;
-        if stitched.lamina_edges != 0 {
+        // stitched back into the body
+        let left = match on {
+            RoundBody::Target => {
+                let list: Vec<Option<FaceId>> = stitch.iter().copied().map(Some).collect();
+                stitch_faces(k, self.objects.target, tol, Some(&list), false)?.lamina_edges
+            }
+            // as the executive stitched the sheet: its narrow end caps stay
+            RoundBody::Sheet => {
+                let stitched = self
+                    .objects
+                    .stitch_body(k, FilletObject::IntermediateBrep, tol)?;
+                if let Some(failed) = stitched.status {
+                    return Err(failed);
+                }
+                free_edges(self.objects.round_body(on)?)?
+            }
+        };
+        if left != free {
             return Err(defect(
-                "the law corner pieces leave lamina edges when stitched back into the solid: \
+                "the law corner pieces leave lamina edges when stitched back into the body: \
                  each side's corner edge was given the curve the next side's shares, within \
                  the stitch tolerance",
                 SM_ERR,
             ));
         }
-        with_target_env_of(&mut self.objects, k, |k, b, env, _| {
-            orient_trimmed_surfaces(k, b, env, &mut Marks::default(), true, false, None)
-        })?;
+        // the solid is oriented; the trim orients the body the sheet is sewn into
+        if on == RoundBody::Target {
+            with_body_env_of(&mut self.objects, k, on, |k, b, env, _| {
+                orient_trimmed_surfaces(k, b, env, &mut Marks::default(), true, false, None)
+            })?;
+        }
 
         // the corners' edges, and their ends, are as near their faces as the pieces'
         // sections are to the balls' circles (the zone itself is exact, a crossing is traced
         // within a quarter of that)
-        let target = &mut *self.objects.target;
+        let target = self.objects.round_body(on)?;
         for (i, ((corner, &(start, end)), &before)) in
             kept.corners.iter().zip(&rails).zip(&of).enumerate()
         {
@@ -802,7 +977,7 @@ impl FilletSession<'_> {
                 edge::set_tolerance(target, e, tol, true, true)?;
             }
         }
-        Ok(())
+        Ok(of.into_iter().chain(zones).collect())
     }
 }
 
@@ -899,6 +1074,17 @@ fn passes_solid_check(k: &mut Kernel, target: &Brep) -> Result<bool> {
 /// The edges of face `f`, in the face's order (`SmFace::GetEdges`).
 fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
+}
+
+/// How many edges of `b` are free, on one face only.
+fn free_edges(b: &Brep) -> Result<u32> {
+    let mut free = 0;
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        if edge::is_lamina(b, e)? {
+            free += 1;
+        }
+    }
+    Ok(free)
 }
 
 /// The points of edge `e`'s start and end vertices.

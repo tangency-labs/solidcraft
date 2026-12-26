@@ -1669,6 +1669,62 @@ mod tests {
         assert_eq!(slab.counts().unwrap()[0], 6);
     }
 
+    /// Extrude To Next stops on a revolved B-spline vase, while refusing a boss that runs past
+    /// the vase's silhouette.
+    #[test]
+    fn a_prism_to_next_stops_on_a_revolved_spline() {
+        use crate::sweep::{revolve, Curve};
+        use std::f64::consts::PI;
+        all_fixes();
+
+        // The vase: a quadratic Bezier r(t) from 10 at z = 0, peaking at r = 12 at z = 10, back
+        // to 10 at z = 20.
+        let vase_profile = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [10.0, 0.0, 0.0, 1.0],
+                    [14.0, 0.0, 10.0, 1.0],
+                    [10.0, 0.0, 20.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            Curve::Line {
+                start: [10.0, 0.0, 20.0],
+                end: [0.0, 0.0, 20.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 20.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let vase = revolve(&vase_profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        let vase_boss = make_box([-20.0, -3.0, 6.0], [40.0, 6.0, 8.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&vase_boss, &[&vase], [1.0, 0.0, 0.0]));
+        // On z in [6, 14], r in [11.68, 12.0]; on y in [-3, 3], x in [-12.0, -sqrt(11.68^2 - 9)]
+        // (~ -11.29), so length in [8.0, 8.71], area = 48 -> volume in [384, 419].
+        assert!(
+            (384.0..=419.0).contains(&v) && hit == [0] && !inside,
+            "vase side boss: {v}"
+        );
+
+        // A boss running past the vase's silhouette to a backstop slab is refused as
+        // RunsOnPast (the revolved wall turns past 90°).
+        let backstop = make_box([16.0, -20.0, 0.0], [4.0, 40.0, 20.0]).unwrap();
+        let past_boss = make_box([-20.0, 8.0, 7.0], [50.0, 6.0, 6.0]).unwrap();
+        assert!(
+            matches!(
+                next_of(&past_boss, &[&vase, &backstop], [1.0, 0.0, 0.0]),
+                ToNext::RunsOnPast { body: 0, .. }
+            ),
+            "boss grazing past vase silhouette should be refused as RunsOnPast"
+        );
+    }
+
     /// A profile that starts inside a body runs on to the face it leaves by; one that starts
     /// partly inside, or that meets no body somewhere, or that runs on past a body's side, is
     /// refused.

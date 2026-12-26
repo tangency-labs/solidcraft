@@ -1650,10 +1650,126 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(None)
     }
 
+    /// Not upstream: the edge of B-rep `which` that the face-sourced definition `ed` stands
+    /// for because its edge in the other B-rep stands for that edge already.
+    ///
+    /// `ed` runs along the edge `own_edge` of the other B-rep, across the face `face` of B-rep
+    /// `which`. Where another definition between the same two proto vertices is sourced on
+    /// that same `own_edge` and on an edge of `face` between `start` and `end`, the two edges
+    /// are one, and `own_edge` can stand for no second edge of B-rep `which`. This happens at a
+    /// tolerant edge: the rim of a hole, written as a spline up to 2e-3 off the hole's
+    /// cylinder, and the rim of a prism raised from the face round the hole are one curve, and
+    /// where the rim runs inside the cylinder, the circle the cylinder cuts in the prism's end
+    /// face lies in that face, within the hole rim's tolerance but not within the prism rim's.
+    /// Imprinted beside the prism's rim, the circle was a second edge for the hole's rim:
+    /// "another entity is already related to the other one".
+    ///
+    /// The edge is taken only where the definition's curve is proved within the tolerances the
+    /// entities have of it over the whole of both ([`Curve::proved_together`], an enclosure,
+    /// never samples): `along_tol` (the face's or the definition's, the larger) plus the larger
+    /// tolerance of the two edges, which `Relate` gives them both. A definition on another edge
+    /// of the other B-rep is a curve of its own, however near (the two rims of a sheet shelled
+    /// to `2 * tolerance`).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology walks and of the proof; [`SolidError::InvalidInput`] for a deleted
+    /// definition, proto edge or proto vertex, or a missing curve; the kernel's cancellation.
+    #[allow(clippy::too_many_arguments)] // the definition, its side, face, vertices and tolerance
+    fn mate_of_own_edge_in_face(
+        &self,
+        k: &Kernel,
+        brep: &impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        which: i32,
+        face: O,
+        (start, end): (O, O),
+        along_tol: f64,
+    ) -> Result<Option<O>> {
+        if start == end {
+            return Ok(None);
+        }
+        let across = 3 - which;
+        let d = self.ed_ref(ed)?;
+        // the edge this definition has in the other B-rep: the one imprinted there already
+        // (a face's own edge proved to be the curve), else its source
+        let own_edge = as_kind(d.final_edge(across), ClassObjectKind::Edge).or_else(|| {
+            (d.src_topo_type(across) == PointClassType::Edge)
+                .then(|| as_kind(d.src_topo(across), ClassObjectKind::Edge))
+                .flatten()
+        });
+        let Some(own_edge) = own_edge else {
+            return Ok(None);
+        };
+        let ends = (
+            self.pv_live(self.edge_def_start_proto_vertex(ed)?)?,
+            self.pv_live(self.edge_def_end_proto_vertex(ed)?)?,
+        );
+        let tolerance = |e: O| {
+            brep.topology_tolerance(e)
+                .ok_or(dangling("edge handle is unknown"))
+        };
+        let proto_edges = self
+            .proto_vertex(ends.0)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .proto_edges()
+            .to_vec();
+        for pe in proto_edges {
+            k.check_cancelled(OP_IMPRINT_ED)?;
+            let siblings = self
+                .proto_edge(pe)
+                .ok_or(dangling("proto edge is deleted"))?
+                .edge_definitions()
+                .to_vec();
+            for other in siblings.into_iter().filter(|&o| o != ed) {
+                let o = self.ed_ref(other)?;
+                if o.src_topo_type(which) != PointClassType::Edge
+                    || o.src_topo_type(across) != PointClassType::Edge
+                    || o.src_topo(across) != Some(own_edge)
+                {
+                    continue;
+                }
+                let Some(edge) = as_kind(o.src_topo(which), ClassObjectKind::Edge) else {
+                    continue;
+                };
+                let other_ends = (
+                    self.pv_live(self.edge_def_start_proto_vertex(other)?)?,
+                    self.pv_live(self.edge_def_end_proto_vertex(other)?)?,
+                );
+                if other_ends != ends && other_ends != (ends.1, ends.0) {
+                    continue;
+                }
+                let s = brep.edge_start_vertex(edge)?;
+                let e = brep.edge_other_vertex(edge, s)?;
+                let between =
+                    (s, e) == (Some(start), Some(end)) || (s, e) == (Some(end), Some(start));
+                if !between || !brep.edge_is_connected_to_face(edge, face)? {
+                    continue;
+                }
+                let edge_curve = curve_of(brep, Some(edge_curve_of(brep, edge)?))?;
+                let edge_interval = brep
+                    .edge_interval(edge)
+                    .ok_or(dangling("edge handle is unknown"))?;
+                let radius = along_tol + max2(tolerance(own_edge)?, tolerance(edge)?);
+                if curve_of(brep, d.xsect_curve_3d())?.proved_together(
+                    k,
+                    &d.xsect_interval(),
+                    edge_curve,
+                    &edge_interval,
+                    radius,
+                    &[],
+                )? {
+                    return Ok(Some(edge));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The existing edge of B-rep `which`'s face for a face-sourced definition `ed` between
     /// `start` and `end`, before checking mirror-pair agreement (`face_edge_proved_to_be`,
-    /// WR-580's `along_face_edge` on B-rep 2, and `#17098`'s `sibling_edge_in_face`), with
-    /// any tolerance bound that WR-580 proved.
+    /// WR-580's `along_face_edge` on B-rep 2, `#17098`'s `sibling_edge_in_face`, and
+    /// `mate_of_own_edge_in_face`), with any tolerance bound that WR-580 proved.
     fn existing_edge_for_face_def(
         &self,
         k: &Kernel,
@@ -1682,6 +1798,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 found = self
                     .sibling_edge_in_face(k, brep, ed, which, face, (start, end), along_tol)?
                     .map(|edge| (edge, None));
+                if found.is_none() {
+                    found = self
+                        .mate_of_own_edge_in_face(
+                            k,
+                            brep,
+                            ed,
+                            which,
+                            face,
+                            (start, end),
+                            along_tol,
+                        )?
+                        .map(|edge| (edge, None));
+                }
             }
         }
         Ok(found)
@@ -1946,6 +2075,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
             self.ed_mut(ed)?.set_final_edge(1, new_e1);
+            if let Some(e) = new_e1 {
+                self.note_imprinted_edge(1, e);
+            }
             if type2 == PointClassType::Edge {
                 if let Some(target) = new_e1 {
                     constructed_target = Some((1, target));
@@ -1969,7 +2101,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // the other over its whole length, `face_edge_proved_to_be`), which keeps its tolerance;
         // else WR-580's control-point bound (`along_face_edge`), whose edge then carries the
         // bound it proved, as the edge it stands for would have (`this_tol` below); else a
-        // sibling edge (`sibling_edge_in_face`); reconciled with any mirror edge-vs-face
+        // sibling edge (`sibling_edge_in_face`); else the edge that Brep1's edge stands for
+        // already (`mate_of_own_edge_in_face`); reconciled with any mirror edge-vs-face
         // definition so both sides agree on one edge or two.
         let along_edge2 =
             self.existing_edge_for_face_def(k, &*brep, ed, 2, (start_vtx2, end_vtx2))?;
@@ -2030,6 +2163,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             };
             self.ed_mut(ed)?.set_final_edge(2, new_e2);
+            if let Some(e) = new_e2 {
+                self.note_imprinted_edge(2, e);
+            }
             if type1 == PointClassType::Edge {
                 if let Some(target) = new_e2 {
                     constructed_target = Some((2, target));
@@ -4220,6 +4356,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 TopologyFailure::OldEdgeNotAmongSplit,
             ));
         };
+        if self.is_imprinted_edge(which, old_edge) {
+            self.note_imprinted_edge(which, new_edge);
+        }
         let unknown = || dangling("edge handle is unknown");
         let old_ivl = brep.edge_interval(old_edge).ok_or_else(unknown)?;
         let new_ivl = brep.edge_interval(new_edge).ok_or_else(unknown)?;

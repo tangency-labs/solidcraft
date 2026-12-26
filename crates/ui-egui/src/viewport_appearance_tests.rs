@@ -79,6 +79,25 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
     solidcraft_theme::set_vision(original_vision);
 }
 
+/// W131: a weld's bead made while a component is active is drawn as solid as that component's parts,
+/// and fades with them once another component is active.
+#[test]
+fn a_weld_s_bead_fades_only_with_the_parts_it_joins() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    assert_eq!(app.session.active_component, a);
+    crate::dialogs_weld::tests::tee_weld(&mut app, 0);
+    let faded = |app: &SolveApp| {
+        let world = crate::open_meshing::shown_world(app);
+        let bead = world.bodies.iter().find(|b| app.session.weld_of_body(&b.name).is_some()).expect("the weld's bead");
+        super::body_faded(app, bead, &super::active_body_names(app))
+    };
+    assert!(!faded(&app), "its parts are in the active component");
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    app.run("component.create", json!({"name": "B"})).unwrap();
+    assert!(faded(&app), "its parts lie outside B");
+}
+
 /// With a component active, a finished sketch of another component is drawn faded, in the colour
 /// its bodies fade to; the active component's own sketch keeps its colour. With the design itself
 /// active, or with the preference off (the old look), nothing fades (#12896).

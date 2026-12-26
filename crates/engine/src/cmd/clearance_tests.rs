@@ -248,6 +248,25 @@ fn bad_parameters_are_refused() {
     assert_eq!(r["nearest"]["A"].as_array().map(Vec::len), Some(0), "{r}");
 }
 
+/// A refused `min_volume` names the limit the command really has: a number is refused from 1e9 up,
+/// as every number is, so it says "below 1e9" and not the largest float. A `min_volume` just under
+/// 1e9 is still taken, and the other limits are named as before.
+#[test]
+fn a_refused_min_volume_names_its_real_limit() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    for value in [json!(1e9), json!(1e300), json!(-0.1)] {
+        let e = s.execute("inspect.clearance", &json!({"min_volume": value})).unwrap_err().to_string();
+        assert!(e.contains("`min_volume` must be a number from 0 to below 1e9"), "{value}: {e}");
+        assert!(!e.contains("1797693134862315"), "{value}: {e}");
+    }
+    run(&mut s, "inspect.clearance", json!({"min_volume": 999_999_999}));
+    for (key, value, limit) in [("clearance", 2e6, "1000000"), ("tolerance", 2.0, "1"), ("nearest", 5000.0, "1000")] {
+        let e = s.execute("inspect.clearance", &json!({ key: value })).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be a number from 0 to {limit}")), "{key}: {e}");
+    }
+}
+
 /// A pin sunk 0.01 mm into a plate 1.7 m long: the shared ring holds π (4.43² − 2.5²) × 0.01 mm³
 /// wherever the plate stands, as on a plate of 100 mm (the boolean of the whole plate gave 0.31).
 #[test]

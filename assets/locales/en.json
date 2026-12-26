@@ -7446,7 +7446,7 @@
   "ui.ai_remove": "Remove",
   "ui.ai_request_timed_out": "The model took longer than {seconds} s. You can raise the request timeout for this endpoint in Preferences › Assistant.",
   "ui.ai_request_timeout": "Request timeout",
-  "ui.ai_request_timeout_hint": "How long one model request to this endpoint may take, from 30 s to an hour. Raise it for a slow local model.",
+  "ui.ai_request_timeout_hint": "How long one model request to this endpoint may take, from 30 s to a day. Raise it for a slow local model.",
   "ui.ai_request_too_big": "The pictures and PDFs on this message come to {size} MB, and one request takes at most {max} MB. Remove some, or send them over several messages.",
   "ui.ai_reset": "Reset",
   "ui.ai_responses_reasoning_effort_hint": "Optional. Use an effort the model supports, such as medium. Leave empty to use the provider’s default.",
