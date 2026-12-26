@@ -117,6 +117,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
         "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
     ),
+    (
+        "crates/engine/src/version_compare.rs:display_triangles",
+        "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",
+    ),
     ("crates/kernel-solidcore/src/body.rs:Body::classify_point", "mesh bodies: its mesh-body branch (a B-rep is classified by SMLib)"),
     ("crates/kernel-solidcore/src/body.rs:Body::display_plan", "the display plan the viewport draws, the router's or the held kernel's"),
     ("crates/kernel-solidcore/src/body.rs:Body::mesh_with_plan", "the display mesh of a display plan made already"),

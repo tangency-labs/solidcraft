@@ -1255,6 +1255,53 @@ fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
     ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
 }
 
+/// A cylinder's two end discs, each written as a radius revolved about the axis with the disc's own
+/// plane as its net, are flat faces (#36626). The ends of a cylinder of radius 5 from z 0 to z 8 have
+/// their middles on the axis there, and face out of the material: down at z 0 and up at z 8,
+/// whichever way the revolution runs (`forward`).
+#[test]
+fn a_disc_written_as_a_flat_revolution_is_a_flat_face_that_faces_out() {
+    use solidcraft_kernel::api::record::brep::Surface;
+    for (frame, forward) in dimension_frames().into_iter().flat_map(|frame| [(frame, true), (frame, false)]) {
+        let (doc, _, mut b) = dimension_cylinder(false, frame);
+        let mut record = b.body.try_record().unwrap().clone();
+        let mut discs = Vec::new();
+        for (index, face) in record.faces.iter_mut().enumerate() {
+            let Surface::Plane { origin, u_axis, v_axis } = &face.surface else { continue };
+            let (origin, u_axis, v_axis) = (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis));
+            let [[u0, u1], [v0, v1]] = face.domain;
+            // The plane as a net over the face's domain, in the same (u, v): its trims stay as they are.
+            let at = |u: f64, v: f64| -> [f64; 3] { (origin + u_axis * u + v_axis * v).into() };
+            face.nurbs = Some(Surface::Spline {
+                u_knots: vec![u0, u0, u1, u1],
+                v_knots: vec![v0, v0, v1, v1],
+                points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+            });
+            let centre = [0.0, 0.0, origin.z];
+            face.surface = Surface::PlacedRevolution {
+                profile: Box::new(Curve::Line { start: centre, end: [5.0, 0.0, origin.z] }),
+                origin: centre,
+                axis: [0.0, 0.0, 1.0],
+                matrix: crate::IDENTITY,
+                forward,
+            };
+            discs.push((index, origin.z));
+        }
+        assert_eq!(discs.len(), 2, "a cylinder has two flat ends");
+        b.body = solidcraft_kernel::Body::from_record(record).unwrap();
+        let model = Model::showing(&doc, Arc::new(crate::ModelState::default().with_bodies(vec![b.clone()])));
+        for &(index, z) in &discs {
+            let out = if z < 4.0 { -Vec3::Z } else { Vec3::Z };
+            let flat = doc.flat_face(&model, &dimension_face(&b, index)).unwrap().expect("a disc is flat");
+            assert!(flat.normal.dist(apply_vector(&frame, out)) < 1e-9, "z {z}, forward {forward}: {flat:?}");
+            assert!(flat.middle.dist(apply_point(&frame, Vec3::new(0.0, 0.0, z))) < 1e-5, "z {z}, forward {forward}: {flat:?}");
+        }
+        // The round side isn't flat.
+        let side = (0..b.body.face_count()).find(|i| discs.iter().all(|(disc, _)| disc != i)).unwrap();
+        assert_eq!(doc.flat_face(&model, &dimension_face(&b, side)).unwrap(), None);
+    }
+}
+
 fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
     assert!((found.measured.value - value).abs() < 1e-8, "value: {:?}", found.measured);
     assert_eq!(found.points.len(), expected.len());
@@ -1611,6 +1658,14 @@ fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
     assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
     assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
 
+    let slot = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::SlotCentre), ..point });
+    let ends = slot(body_corner(&["F1:a|F1:top", "F1:b|F1:top"]));
+    let saved = serde_json::to_value(&ends).unwrap();
+    assert_eq!(saved["end_of_first"], "slot_centre", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), ends);
+    check_point(&ends).unwrap();
+    assert!(check_point(&slot(body_corner(&["a"]))).is_err(), "a slot's centre is of its two round ends");
+
     let (mut d, [linear, length, angle]) = measured();
     let i = d.dimension_index(linear).unwrap();
     if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[i]).kind {
@@ -1865,6 +1920,181 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
         .collect();
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
+}
+
+/// Regression for #34767: a slot-shaped plate (280 x 35 x 4) chamfered through its full 4 mm
+/// thickness turns both round ends into cones whose bottom circular edges bound the 280 mm overall
+/// width. `overall_kind` must measure 280 mm on both the top and front views, as well as when one
+/// end is flat and the other is a full-depth chamfered cone.
+#[test]
+fn overall_dimension_measures_full_depth_chamfered_cone_ends() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let region = cad_values::Region2 { outer: slot, holes: vec![] };
+    let plate = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 4.0).unwrap().pop().unwrap();
+    let picks = [Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.0, 17.5, 4.0)];
+    let chamfered = solidcraft_kernel::chamfer(&plate, &picks, 4.0).unwrap();
+
+    for frame in dimension_frames() {
+        let mut doc = Document::new("test");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), chamfered.clone(), feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        doc.body_offsets.insert(BODY.into(), frame);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+
+        let top = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Y)).unwrap();
+        let front = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        for (name, basis) in [("top", top), ("front", front)] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("{name}: {e}"))
+            else {
+                panic!("{name}: expected a face-to-face overall dimension");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "{name}: measured {:?}", got.measured);
+        }
+    }
+
+    // One flat end at x = 0 and one full-depth chamfered cone end reaching x = 280.
+    let d_shape = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(0.0, 35.0) },
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(0.0, 0.0) },
+        ],
+    };
+    let d_plate = solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: d_shape, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let d_chamfered = solidcraft_kernel::chamfer(&d_plate, &[Vec3::new(280.0, 17.5, 4.0)], 4.0).unwrap();
+    {
+        let mut doc = Document::new("d_shape");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), d_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("d_shape {name}: {e}"))
+            else {
+                panic!("d_shape {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "d_shape {name}: {:?}", got.measured);
+        }
+    }
+
+    // Kinked right end arc through (262.5, 0), (280.178, 17.5), (262.5, 35) meeting the straight
+    // sides at a slight kink.
+    let kink_r = (17.5 * 17.5 + 17.678 * 17.678) / (2.0 * 17.678);
+    let kink_cx = 280.178 - kink_r;
+    let kink_start = (-17.5_f64).det_atan2(262.5 - kink_cx);
+    let kink_end = 17.5_f64.det_atan2(262.5 - kink_cx);
+    let kink_slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(kink_cx, 17.5), radius: kink_r, start: kink_start, sweep: kink_end - kink_start },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let kink_plate =
+        solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: kink_slot, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let kink_chamfered = solidcraft_kernel::chamfer(
+        &kink_plate,
+        &[Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.178, 17.5, 4.0)],
+        4.0,
+    )
+    .unwrap();
+    {
+        let mut doc = Document::new("kink");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), kink_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("kink {name}: {e}"))
+            else {
+                panic!("kink {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.178).abs() < 1e-6, "kink {name}: {:?}", got.measured);
+        }
+    }
+
+    // An internal countersink cone (cavity) must be refused as a face bound.
+    let block = solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let countersink = less(block, cone_solid(2.0, 8.0, 10.0));
+    {
+        let mut doc = Document::new("cavity");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "8".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), countersink, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let cone_idx = curved_of(&b).iter().position(|c| matches!(c, Some(Curved::Cone(_)))).unwrap();
+        let cone_face = dimension_face(&b, cone_idx);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        assert!(matches!(Lookup::new(&doc, &model).bound(&cone_face), Err(Status::Unmeasurable(_))));
+    }
 }
 
 /// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`
