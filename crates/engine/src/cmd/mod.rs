@@ -59,6 +59,8 @@ pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+pub(crate) mod annotation_rules;
+mod annotation_zone;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
@@ -76,6 +78,7 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
+pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
@@ -83,10 +86,12 @@ mod construct;
 mod construct_auto;
 mod control_net;
 pub(crate) mod delete;
+mod design_notes;
 pub(crate) mod diagnostics;
 mod dogbone;
 mod drag_scope;
 mod drawing;
+pub(crate) use drawing::resolve_view_label;
 mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
@@ -101,6 +106,7 @@ mod drawing_fill;
 pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
 mod drawing_image;
+mod drawing_manual_weld;
 mod drawing_model_dimensions;
 mod drawing_note;
 mod drawing_object;
@@ -115,6 +121,7 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 pub use edit::convert_blend_refusal;
+pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_stamp;
@@ -132,6 +139,7 @@ mod join_pieces;
 mod living_hinge;
 mod loft_handles;
 mod tab_slot;
+mod terminals;
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -143,6 +151,7 @@ pub(crate) use browser::find_kinds;
 pub(crate) use browser::find_text;
 pub use canvas_sketch::PreparedTrace;
 pub use canvas_sketch::TracePlacement;
+pub(crate) use compare::{caller_cancelled, within_time};
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
@@ -172,13 +181,17 @@ pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
+pub use drawing_dimension::picked_extreme as drawing_picked_extreme;
+pub use drawing_dimension::picked_face_across as drawing_picked_face_across;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
+pub use drawing_dimension::traced_edge as drawing_traced_edge;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
-pub(crate) use edit::pick_mode;
+pub(crate) use edit::{built_to, pick_mode};
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
@@ -219,6 +232,7 @@ pub(crate) use features::mixed_picks as mixed_profile_picks;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
+pub use features::root_placements;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
 pub use features::sketch_join_target;
@@ -234,6 +248,7 @@ pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
 pub(crate) use features_more::coil_placed_edge;
+pub use features_more::coil_sizing_holds;
 pub(crate) use features_more::side_point;
 pub(crate) use features_more::sketch_frame_id;
 pub(crate) use file::GEOMETRY_MESSAGE;
@@ -244,6 +259,7 @@ pub(crate) use file::import::realign_imports;
 pub(crate) use file::mesh_crease_angle;
 pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
+pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
 pub use file::runs_plugin_importer;
 pub use file::staged_step_body_index;
@@ -253,6 +269,7 @@ pub use file::use_import_cache_dir;
 pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
+pub use frame_rotate_member::{lines_to_touch, member_touching};
 pub use gears::gear_diameters;
 #[doc(hidden)]
 pub use inspect::color_param;
@@ -260,7 +277,10 @@ pub use join_pieces::Addition;
 pub use join_pieces::addition;
 pub use joints::FRAME_BUDGET;
 pub use joints::MAX_REACH_JOINTS;
+pub use joints::automatic_joint_name;
+pub use joints::automatic_joint_suffix;
 pub use joints::drive_preview;
+pub use joints::joint_name_for_kind;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
@@ -268,7 +288,7 @@ pub use joints::reach_preview;
 #[doc(hidden)]
 pub use motion::drives_solved;
 pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
-pub use parts::part_length_label;
+pub use parts::{part_diameter_mm, part_length_label};
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
 pub use shaft_spline::SplineMaster;
@@ -293,6 +313,9 @@ pub use sketch_create::tangent_arc_starts_at;
 pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
 pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
+pub use sketch_modify::BREAK_NEEDS_A_PLACE;
+pub use sketch_modify::BREAK_NEEDS_TWO_PLACES;
+pub use sketch_modify::BREAK_OR_POINTS;
 pub use sketch_modify::TrimHover;
 pub use sketch_modify::break_shared_end;
 pub use sketch_modify::extend_arc_preview;
@@ -309,7 +332,7 @@ mod component_link;
 pub(crate) use component_link::kept_changed;
 pub use component_link::resolve_design_links;
 pub use design_link::resolve as resolve_design_link_path;
-mod config;
+pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
@@ -335,6 +358,7 @@ pub(crate) mod inspect;
 mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
+pub mod kept_body;
 mod libraries;
 mod library_copy;
 mod limit_warnings;
@@ -345,10 +369,13 @@ pub mod mass_properties;
 mod material_properties;
 mod materials;
 mod measure_exact;
+mod measure_loop;
+mod measure_moments;
 pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
+pub(crate) mod cap_names;
 mod metadata;
 pub mod mode;
 mod model_select;
@@ -366,6 +393,9 @@ pub(crate) mod open_saved_model;
 mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
+pub(crate) mod piece_names;
+mod round_names;
+pub use piece_names::{KEPT_AS_ONE, STEPS_TO_CHECK};
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
@@ -381,6 +411,7 @@ mod section;
 mod selection;
 pub mod settings;
 mod shaft_spline;
+pub(crate) use clipboard::CopiedProfile;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
 pub(crate) use component::base_transform;
@@ -392,6 +423,7 @@ pub(crate) use measure_sel::measure_items;
 pub(crate) use measure_sel::{face_surface_of, shape_of};
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
+pub(crate) use script::recorded_step_params;
 pub(crate) use script::step_params;
 mod package_flatten;
 mod panels;
@@ -431,6 +463,7 @@ pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
 pub(crate) use sheet::flange_type;
 pub(crate) use sheet::flat_hardware;
+pub(crate) use sheet::flat_perforation;
 pub(crate) use sheet::flat_reply;
 #[cfg(test)]
 pub(crate) use sheet::flats_worked_out;
@@ -455,6 +488,7 @@ pub(crate) use sketch::collapse_reason;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
+pub(crate) use sketch::fixed_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
 mod canvas_sketch;
@@ -505,7 +539,10 @@ pub mod state;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
-pub use surface_tspline::net as tspline_net;
+pub use surface_tspline::{
+    feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
+    whole as tspline_whole,
+};
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
@@ -950,10 +987,7 @@ fn family(key: &str) -> &'static [CommandSpec] {
     match FAMILIES.get() {
         Some(families) => families.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(&[]),
         None if cfg!(test) => &[],
-        None => panic!(
-            "solidcraft_engine_app::install() was not called before the first command lookup \
-             (a test binary gets it by listing solidcraft-engine-app under [dev-dependencies] with the `test-support` feature)"
-        ),
+        None => panic!("no command families installed: add `solidcraft_engine_app::install();` as the first line of `main`, or of the test"),
     }
 }
 
@@ -1034,6 +1068,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
+    v.extend(terminals::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
@@ -1051,14 +1086,17 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
     v.extend(bend_notes::COMMANDS.iter());
+    v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_zone::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
+    v.extend(kept_body::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
     v.extend(named_selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());
@@ -1100,6 +1138,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
     v.extend(drawing_gdt::COMMANDS.iter());
+    v.extend(drawing_manual_weld::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
     v.extend(drawing_hardware_callout::COMMANDS.iter());
     v.extend(drawing_note::COMMANDS.iter());
@@ -1183,8 +1222,8 @@ pub fn normalize_command_id(id: &str) -> Option<&str> {
 ///
 /// An id that is the start of real ids (`sketch.rectangle`, of `sketch.rectangle.center`) names
 /// those first, the shortest first: nothing is a few letters from it, and it ends in another word
-/// (#31963). An MCP tool that is no command (`body_topology`) says so, with the commands a script
-/// uses in its place where there are some.
+/// (#31963). An MCP tool that is no command (`body_topology`) says so and to call the tool itself,
+/// with the commands a script uses in its place where there are some (#38024).
 pub(crate) fn did_you_mean(id: &str) -> String {
     let id = id.to_ascii_lowercase();
     if id.len() > 64 {
@@ -1193,10 +1232,8 @@ pub(crate) fn did_you_mean(id: &str) -> String {
     let tool_name = id.replace(['-', ' '], "_");
     let tool = crate::agent_tools::tool_command(&tool_name);
     if tool.is_none() && crate::agent_tools::MESSAGE_TOOLS.contains(&tool_name.as_str()) {
-        return match tool_name.as_str() {
-            "body_topology" => " (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})".to_string(),
-            _ => format!(" (`{tool_name}` is an MCP tool, not a command)"),
-        };
+        let instead = crate::agent_tools::commands_instead(&tool_name).map(|c| format!(", or use {c} in a script")).unwrap_or_default();
+        return format!(" (`{tool_name}` is an MCP tool, not a command: call the tool itself{instead})");
     }
     let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
     let near = (id.chars().count() / 4).max(2);

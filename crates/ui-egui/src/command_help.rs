@@ -430,6 +430,7 @@ pub const DOCUMENTED: &[&str] = &[
     "view.navigate",
     "view.navigation_bar",
     "view.parts_library",
+    "view.quick_measure",
     "view.rename",
     "view.review",
     "view.ribbon_tabs_only",

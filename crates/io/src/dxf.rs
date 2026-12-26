@@ -48,7 +48,7 @@ impl ParsedDxf {
 fn parse_pairs(text: &str) -> ParsedDxf {
     let mut out = Vec::new();
     let mut malformed_groups = false;
-    let mut lines = text.lines();
+    let mut lines = crate::text_lines(text);
     while let Some(c) = lines.next() {
         let Some(v) = lines.next() else {
             malformed_groups = true;
@@ -107,6 +107,26 @@ pub(crate) fn units_scale(p: &[(i32, String)]) -> f64 {
     // $INSUNITS; a missing or unlisted code is taken as millimetres.
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS");
     i.and_then(|i| p.get(i + 1)).and_then(|(_, v)| v.parse::<i32>().ok()).and_then(insunits_mm).unwrap_or(1.0)
+}
+
+/// The note for a drawing whose header gives `$INSUNITS` as a code the DXF reference does not list
+/// (or as no number): [`read_dxf`] reads those lengths as millimetres, and this says so. A missing
+/// `$INSUNITS` and every listed code, 0 (unitless) included, have no note.
+pub fn dxf_unit_note(text: &str) -> Option<String> {
+    let parsed = ParsedDxf::read(text).ok()?;
+    let p = &parsed.pairs;
+    let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS")?;
+    // The value is group code 70; a header variable cut short has the next pair here instead, and
+    // that pair's text is no unit.
+    let (code, value) = p.get(i + 1)?;
+    if *code != 70 {
+        return None;
+    }
+    if value.parse::<i32>().ok().and_then(insunits_mm).is_some() {
+        return None;
+    }
+    let shown: String = value.chars().filter(|c| !c.is_control()).take(20).collect();
+    Some(format!("$INSUNITS {shown} is not a unit the DXF reference lists, so lengths are read as 1 mm per unit"))
 }
 
 #[derive(Default)]
@@ -1480,14 +1500,27 @@ pub fn read_dxf(text: &str) -> Result<Vec<Geom2>> {
 /// counted, not those inside a block.
 pub fn read_dxf_counting(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)> {
     let file = read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?;
-    let geometry = file.sketch_geometry()?;
+    Ok((file.sketch_geometry()?, left_out(&file)))
+}
+
+/// [`read_dxf_counting`], with a SPLINE past the sketch's point cap thinned to the cap instead of
+/// split (how Insert DXF read it before #10875): what a drawing falls back to when its split
+/// splines would not fit the sketch's size limit.
+pub fn read_dxf_thinned(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)> {
+    let file = read_dxf_file_with_profile(text, DxfReadProfile::SketchImport)?;
+    Ok((file.sketch_geometry_thinned()?, left_out(&file)))
+}
+
+/// The entities at the top of `file` that a sketch does not take, by DXF type name, with how many
+/// of each.
+fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
     let mut left_out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for entity in file.entities() {
         if let DxfShape::SourceOmitted { kind } = entity.geometry() {
             *left_out.entry(kind.clone()).or_insert(0) += 1;
         }
     }
-    Ok((geometry, left_out.into_iter().collect()))
+    left_out.into_iter().collect()
 }
 
 /// The DXF file's bytes as text for [`read_dxf`] and [`read_dxf_file`]: a binary DXF read into
@@ -1989,6 +2022,20 @@ mod tests {
         assert!(read_dxf("AutoCAD Binary DXF\r\n").is_err());
     }
 
+    /// The attributes of an inserted block (a title block's values) are named as left out. The
+    /// SEQEND record that closes them is not an entity, and is not.
+    #[test]
+    fn a_blocks_attributes_are_left_out_without_the_mark_that_ends_them() {
+        let read = |entities: &str| {
+            let blocks = "0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~0~LINE~10~0~20~0~11~1~21~0~0~ENDBLK~0~ENDSEC~";
+            read_dxf_counting(&format!("{blocks}0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap()
+        };
+        let attribute = "0~ATTRIB~10~0~20~0~40~1~1~X~2~TAG~";
+        let (geometry, left_out) = read(&format!("0~INSERT~2~B~66~1~10~0~20~0~{attribute}{attribute}0~SEQEND~8~0~0~POINT~10~5~20~5~"));
+        assert_eq!(geometry, [Geom2::Line(Vec2::ZERO, Vec2::new(1.0, 0.0)), Geom2::Point(Vec2::new(5.0, 5.0))]);
+        assert_eq!(left_out, [("ATTRIB".to_string(), 2)]);
+    }
+
     /// A DWG handed to Insert DXF says it is a DWG, not that it lacks an ENTITIES section (#19131).
     #[test]
     fn dwg_says_it_is_a_dwg() {
@@ -2332,6 +2379,31 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_code_the_reference_does_not_list_is_noted_and_read_as_before() {
+        let line = "0\nLINE\n10\n0\n20\n0\n11\n2\n21\n0\n";
+        let file = |header: &str| format!("0\nSECTION\n2\nHEADER\n{header}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{line}0\nENDSEC\n0\nEOF\n");
+        let units = |code: &str| file(&format!("9\n$INSUNITS\n70\n{code}\n"));
+        // What the import reads for a code it does not list is what it always read: millimetres.
+        let plain = read_dxf(&file("")).unwrap();
+        for code in ["25", "-1", "1.0", "nan", "32768", "x"] {
+            assert_eq!(read_dxf(&units(code)).unwrap(), plain, "{code}");
+            let note = format!("$INSUNITS {code} is not a unit the DXF reference lists, so lengths are read as 1 mm per unit");
+            assert_eq!(dxf_unit_note(&units(code)), Some(note), "{code}");
+        }
+        // Listed codes, and a header with no unit, say nothing; inches are still 25.4 mm.
+        for code in ["0", "1", "4", "6", "24"] {
+            assert_eq!(dxf_unit_note(&units(code)), None, "{code}");
+        }
+        assert_eq!(dxf_unit_note(&file("")), None);
+        assert_eq!(read_dxf(&units("1")).unwrap(), vec![Geom2::Line(Vec2::ZERO, Vec2::new(50.8, 0.0))]);
+        // A long value is shown short; text that is no DXF has no note.
+        let long = dxf_unit_note(&units(&"7".repeat(60))).unwrap();
+        assert!(long.len() < 120, "{long}");
+        assert_eq!(dxf_unit_note("not a drawing"), None);
+        assert_eq!(dxf_unit_note(""), None);
+    }
+
+    #[test]
     fn layered_read_validates_actual_dashed_and_hidden_definitions() {
         let text = concat!(
             "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n",
@@ -2366,7 +2438,8 @@ mod tests {
         for field in ["6\nByLayer\n", "6\nByBlock\n", "6\nContinuous\n", "6\nCUSTOM\n", "62\n7\n", "48\n1\n", "60\n1\n", "420\n123\n"] {
             let text = format!("0\nSECTION\n2\nENTITIES\n0\nLINE\n{field}10\n0\n20\n0\n11\n1\n21\n0\n0\nENDSEC\n0\nEOF\n");
             assert!(read_dxf_file(&text).unwrap_err().to_string().contains("not supported yet"), "{field}");
-            assert_eq!(read_dxf(&text).unwrap().len(), 1, "legacy importer unchanged");
+            // Insert DXF draws the line whatever its style is, except where group 60 hides it.
+            assert_eq!(read_dxf(&text).unwrap().len(), usize::from(field != "60\n1\n"), "{field}");
         }
     }
 
@@ -2738,6 +2811,8 @@ mod tests {
             texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
             vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
         );
+        assert_eq!(texts(r"%%c6 %%C8 \U+2300 Ø ∅"), ["⌀6 ⌀8 ⌀ Ø ∅", "⌀6 ⌀8 ⌀ Ø ∅"]);
+        assert_eq!(texts(r"%%%c %%d\P%%c6")[1], "%%%c %%d\n⌀6");
         // A code the decoder does not take is left as it was read before.
         assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
         // The layered reader reads the same text.
@@ -2778,6 +2853,23 @@ mod tests {
                 if near(*c, 2.0, 0.0) && near(*a, 3.0, 0.0) && near(*b, 1.0, 0.0) && near(*p, 3.0, 0.0) && near(*q, 3.0, 5.0)),
             "{polyline:?}"
         );
+    }
+
+    /// An entity whose group 60 is 1 is hidden: it is not drawn, in the drawing or in a block, and
+    /// not counted as left out. A hidden polyline takes its vertices with it.
+    #[test]
+    fn hidden_entities_are_not_drawn() {
+        let read = |blocks: &str, entities: &str| {
+            read_dxf_counting(&format!("{blocks}0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap()
+        };
+        let line = |hidden: u8, y: u8| format!("0~LINE~8~0~60~{hidden}~10~0~20~{y}~11~10~21~{y}~");
+        let polyline = |hidden: u8| format!("0~POLYLINE~60~{hidden}~66~1~70~0~0~VERTEX~10~5~20~5~0~VERTEX~10~6~20~5~0~SEQEND~");
+        let shown = (vec![Geom2::Line(Vec2::ZERO, Vec2::new(10.0, 0.0))], Vec::new());
+        assert_eq!(read("", &format!("{}{}{}", line(1, 3), polyline(1), line(0, 0))), shown);
+        assert_eq!(read("", &format!("{}{}", polyline(0), line(0, 0))).0.len(), 2, "group 60 of 0 is shown");
+        let block = format!("0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~{}{}0~ENDBLK~0~ENDSEC~", line(0, 0), line(1, 3));
+        assert_eq!(read(&block, "0~INSERT~2~B~10~0~20~0~"), shown);
+        assert_eq!(read(&block, "0~INSERT~2~B~60~1~10~0~20~0~").0, []);
     }
 
     /// The same reversed Z axis on the other entities that have one. An old-style polyline's
@@ -3606,7 +3698,7 @@ mod tests {
                 at: Vec2::new(2., 3.),
                 height: 1.,
                 angle_deg: 0.,
-                text: "  ° ± ∅ 中  ".into(),
+                text: "  ° ± ⌀ 中  ".into(),
                 horizontal: crate::DxfTextHorizontalAlignment::Left,
                 vertical: crate::DxfTextVerticalAlignment::Baseline,
             }
@@ -4678,5 +4770,26 @@ mod tests {
             assert!(read_dxf_file(&text).is_err(), "{text}");
             assert_eq!(read_dxf(&text).unwrap(), expected);
         }
+    }
+
+    /// An old Mac program ends each line with a carriage return alone.
+    #[test]
+    fn lines_that_end_in_a_carriage_return_alone_read_like_line_feeds() {
+        let lf =
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n10\n1\n20\n2\n40\n2\n0\nENDSEC\n0\nEOF\n";
+        let circle = vec![Geom2::Circle(Vec2::new(25.4, 50.8), 50.8)];
+        assert_eq!(read_dxf(lf).unwrap(), circle);
+        let mac = lf.replace('\n', "\r");
+        assert_eq!(read_dxf(&mac).unwrap(), circle);
+        // Some tools add a line feed at the end of a file they copy.
+        assert_eq!(read_dxf(&format!("{mac}\n")).unwrap(), circle);
+        assert_eq!(read_dxf(&lf.replace('\n', "\r\n")).unwrap(), circle);
+        // In a classic Mac file, a later CR and LF is one line end, and an empty value before one
+        // is still a value.
+        let mixed = pairs("0\rTEXT\r\n1\r\r\n0\rEOF\r");
+        assert_eq!(mixed, [(0, "TEXT".into()), (1, "".into()), (0, "EOF".into())]);
+        // In a file with line feeds, a carriage return inside a value is part of the value.
+        let stray = pairs("0\nTEXT\n1\na\rb\n0\nEOF\n");
+        assert_eq!(stray, [(0, "TEXT".into()), (1, "a\rb".into()), (0, "EOF".into())]);
     }
 }

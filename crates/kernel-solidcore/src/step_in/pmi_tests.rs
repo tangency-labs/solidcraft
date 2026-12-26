@@ -156,6 +156,52 @@ fn the_pmi_the_writer_writes_reads_back_as_given() {
     assert_eq!(read, ids);
 }
 
+/// Files written up to 0.71.0 give a circular runout a sixth, unset value (`$`, also in the record
+/// of a complex one) and leave the `applies_to` of a size on a datum feature as `*`. They read the
+/// same as today's files, where the runout has its five inherited values and the size names itself.
+#[test]
+fn runouts_and_datum_sizes_of_older_exports_read_as_todays_do() {
+    let (bodies, mut pmi) = every_kind();
+    let simple = pmi.tolerances.iter().find(|t| t.kind == PmiToleranceKind::CircularRunout).unwrap().clone();
+    pmi.tolerances.push(PmiTolerance { name: "F7".into(), material: Some(PmiMaterial::Maximum), ..simple });
+    let today = export(&bodies, &pmi).text;
+    let mut changed = Vec::new();
+    let older: String = today
+        .lines()
+        .map(|line| {
+            let id = line.split('=').next().unwrap();
+            let was = if line.contains("=CIRCULAR_RUNOUT_TOLERANCE(") {
+                line.replace("));", "),$);")
+            } else if line.contains("CIRCULAR_RUNOUT_TOLERANCE()") {
+                line.replace("CIRCULAR_RUNOUT_TOLERANCE()", "CIRCULAR_RUNOUT_TOLERANCE($)")
+            } else if line.contains("=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE(") {
+                line.replace(&format!(",.T.,{id},"), ",.T.,*,")
+            } else {
+                line.to_owned()
+            };
+            if was != line {
+                changed.push(id);
+            }
+            was + "\n"
+        })
+        .collect();
+    assert_eq!(changed.len(), 3, "the simple runout, the complex one and the size: {changed:?}");
+    let read = |text: &str| {
+        let imported = crate::step_import(text).unwrap();
+        (read_ids(&p21::parse(text).unwrap()), step_read_pmi(text, &imported.bodies).unwrap())
+    };
+    let ((ids, unread), on_bodies) = read(&today);
+    assert_eq!((unread, &on_bodies.not_read), (vec![], &vec![]));
+    let runouts: Vec<_> = ids.tolerances.iter().filter(|t| t.kind == PmiToleranceKind::CircularRunout).collect();
+    assert_eq!(
+        runouts.iter().map(|t| (t.name.as_str(), t.value_mm, t.material)).collect::<Vec<_>>(),
+        [("F4", 0.02, None), ("F7", 0.02, Some(PmiMaterial::Maximum))]
+    );
+    assert!(runouts.iter().all(|t| t.datums == [PmiDatumRef { label: "C".into(), material: None }]), "{runouts:?}");
+    assert_eq!(ids.dimensions.iter().filter_map(|d| d.datum.as_deref()).collect::<Vec<_>>(), ["C"]);
+    assert_eq!(read(&older), ((ids, vec![]), on_bodies));
+}
+
 /// RFC 0025 S4: export, import, read: every annotation comes back on the imported faces, edges
 /// and vertices that came from the ones it was written on (faces by the file face they came from,
 /// edges by the faces they bound, a vertex by where it is).
@@ -193,6 +239,31 @@ fn the_pmi_of_an_export_reads_back_on_the_imported_bodies() {
     let expected = renamed(&pmi, |item| key(&written_faces, bodies[item_body(item)].record(), item));
     let got = renamed(&read.pmi, |item| key(&read_faces, imported.bodies[item_body(item)].body.record(), item));
     assert_eq!(got, expected);
+}
+
+/// #36562: the file reads back the same whichever AP242 edition it declares, its bodies and every
+/// kind of PMI.
+#[test]
+fn bodies_and_pmi_read_back_the_same_from_every_edition() {
+    let (bodies, pmi) = every_kind();
+    let exported: Vec<ExportBody> = bodies.iter().map(|body| ExportBody { name: "Part".into(), body, color: None }).collect();
+    let read = |edition| {
+        let header = StepHeader { edition, ..Default::default() };
+        let text = step_export_bodies_with_pmi(&exported, &header, |_, _| String::new(), &pmi).unwrap().text;
+        let imported = crate::step_import(&text).unwrap();
+        assert!(imported.warnings.is_empty(), "{edition:?}: {:?}", imported.warnings);
+        let pmi = step_read_pmi(&text, &imported.bodies).unwrap();
+        assert_eq!(pmi.not_read, Vec::<String>::new(), "{edition:?}");
+        let geometry: Vec<_> = imported.bodies.iter().map(|b| (b.face_origin.clone(), crate::measure(&b.body).unwrap().volume)).collect();
+        (text, geometry, pmi)
+    };
+    let (first, geometry, annotations) = read(crate::Ap242Edition::First);
+    assert_eq!((geometry.len(), annotations.pmi.datums.is_empty()), (3, false));
+    for edition in [crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
+        let (text, bodies, pmi) = read(edition);
+        assert!(text.contains(&edition.schema()) && !first.contains(&edition.schema()));
+        assert_eq!((bodies, pmi), (geometry.clone(), annotations.clone()), "{edition:?}");
+    }
 }
 
 /// A file with no PMI reads as none; a record whose face is not in the file is left out and said.

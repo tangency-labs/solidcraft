@@ -2067,6 +2067,61 @@ fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
     assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
 }
 
+/// ISO 68-1 external grooves, M3 to M20: the section inside the major radius.
+/// This keeps the geometric oracle in the kernel; command tests check the reply.
+#[test]
+fn modelled_external_threads_m3_to_m20_volume() {
+    let sizes = [
+        (3.0, 0.5),
+        (4.0, 0.7),
+        (5.0, 0.8),
+        (6.0, 1.0),
+        (8.0, 1.25),
+        (10.0, 1.5),
+        (12.0, 1.75),
+        (16.0, 2.0),
+        (20.0, 2.5),
+    ];
+    for (d, p) in sizes {
+        let mut k = Kernel::default();
+        let major = d / 2.0;
+        let depth = 5.0 * (p * 3f64.sqrt() / 2.0) / 8.0;
+        let root = major - depth;
+        let slope = det::tan(PI / 6.0);
+        let half_root = p / 8.0;
+        let half_crest = half_root + depth * slope;
+        let section = Meridian::Polygon(vec![
+            (root, -half_root),
+            (major, -half_crest),
+            (major, half_crest),
+            (root, half_root),
+        ]);
+        let mut groove = screw_sweep(
+            &mut k,
+            &section.curves(),
+            O,
+            Z,
+            p,
+            4.0,
+            (p * 1e-6).max(1e-6),
+        )
+        .unwrap();
+        // H = sqrt(3) P/2, root = d/2 - 5H/8. The groove width is
+        // w(r) = P/4 + 2(r-root)tan(30 degrees). With t = r-root,
+        // integral r*w(r) dr = P/4*(root*depth + depth^2/2)
+        // + 2*slope*(root*depth^2/2 + depth^3/3). A screw's Jacobian
+        // gives 2*pi times this integral per turn; the run is four turns.
+        let integral = p / 4.0 * (root * depth + depth * depth / 2.0)
+            + 2.0 * slope * (root * depth * depth / 2.0 + depth * depth * depth / 3.0);
+        let want = 2.0 * PI * integral * 4.0;
+        let got = volume(&k, &mut groove);
+        assert!(
+            (got - want).abs() < want * 1e-4,
+            "M{d}: removed {got}, ISO profile {want}"
+        );
+    }
+}
+
 /// An oblique circle keeps main's seam and circular-wall exemption. Half-turn
 /// pieces provide the same cut with the original seam and never reach the long
 /// screw-wall refusal; joining those pieces must preserve the solid and volume.

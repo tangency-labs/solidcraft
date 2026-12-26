@@ -17,6 +17,9 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use cad_geom::aabb2::Aabb2;
+use cad_geom::half_spaces::{kept_in_plane, Kept};
+use cad_geom::profile::Region2Geom as _;
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
 use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
@@ -26,7 +29,7 @@ use solidcore::kernel::{Kernel, Tolerances};
 use solidcore::primitive::api_trim_ops::{create_planar_faces, create_planar_faces_with_edges};
 use solidcore::primitive::primitive_creation::Boolean2d;
 use solidcore::prism::{
-    bridge, extrude, fill, measure, profile as kp, reach, read, section, sheet,
+    bridge, extrude, fill, measure, profile as kp, reach, read, section, section_measure, sheet,
 };
 use solidcore::topology::EdgeId;
 use solidcore::Brep;
@@ -573,6 +576,7 @@ fn sheet_of_working(
     tol: f64,
     origins: Option<&[sheet::RegionWithData<usize>]>,
     history: &mut BoundaryHistory,
+    span: &mut sheet::AreaSpan,
 ) -> solidcore::Result<std::result::Result<WorkingSheet, Error>> {
     let tracked = origins.is_some();
     let mut all_loops = Vec::with_capacity(regions.len());
@@ -594,7 +598,12 @@ fn sheet_of_working(
                 .map(|h| h.segs.iter().map(|_| None).collect())
                 .collect(),
         };
-        all_loops.push(sheet::region_loops_with_data(region, &outer, &holes, tol)?);
+        let mut loops = sheet::region_loops_with_data(region, &outer, &holes, tol)?;
+        for lp in loops.material.iter_mut().chain(&mut loops.holes) {
+            sheet::close_short_steps(lp, Tolerances::default().zone_tol_3d);
+        }
+        span.add(&loops)?;
+        all_loops.push(loops);
     }
     let mut sheets = Vec::new();
     let rest: Vec<usize> = match apart_regions_working(k, &all_loops, tracked, history) {
@@ -643,7 +652,9 @@ fn sheet_of(
     regions: &[kp::Region2],
     tol: f64,
 ) -> solidcore::Result<std::result::Result<Brep, Error>> {
-    Ok(sheet_of_working(k, regions, tol, None, &mut BoundaryHistory::untracked())?.map(|s| s.body))
+    let mut history = BoundaryHistory::untracked();
+    let mut span = sheet::AreaSpan::default();
+    Ok(sheet_of_working(k, regions, tol, None, &mut history, &mut span)?.map(|s| s.body))
 }
 
 /// The profile check's refusal as the call's, at the zone tolerance of the session's kernel,
@@ -664,8 +675,8 @@ fn checked<'a>(
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance out of range; [`Error::Profile`] for a profile the kernel
-/// refuses; [`Error::Unsupported`] for a sheet the kernel cannot read back exactly; the kernel's
-/// error.
+/// refuses; [`Error::Unsupported`] for a sheet the kernel cannot read back exactly, or a result
+/// whose area no boolean of these regions can have; the kernel's error.
 pub fn planar_regions_boolean(
     a: &[Region2],
     b: &[Region2],
@@ -799,15 +810,20 @@ fn planar_regions_boolean_impl(
         BoundaryHistory::untracked()
     };
     let out = run("planar_regions_boolean", |k| {
-        let sa = match sheet_of_working(k, &ka, tolerance, oa.as_deref(), &mut history)? {
+        let (mut la, mut lb) = (sheet::AreaSpan::default(), sheet::AreaSpan::default());
+        let lost = Error::Unsupported("a planar boolean that lost a face or kept one whole");
+        let sa = match sheet_of_working(k, &ka, tolerance, oa.as_deref(), &mut history, &mut la)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
-        let sb = match sheet_of_working(k, &kb, tolerance, ob.as_deref(), &mut history)? {
+        let sb = match sheet_of_working(k, &kb, tolerance, ob.as_deref(), &mut history, &mut lb)? {
             Ok(s) => s,
             Err(e) => return Ok(Out(Err(e))),
         };
         let Some(r) = combine_working(k, sa, sb, op, &mut history)? else {
+            if !sheet::AreaSpan::allows(&la, &lb, op2(op), 0.0) {
+                return Ok(Out(Err(lost)));
+            }
             return Ok(Out(Ok((Vec::new(), None))));
         };
         // Carry only actual edge IDs through loop splits and ordering. Expand
@@ -819,6 +835,14 @@ fn planar_regions_boolean_impl(
             tolerance,
             |edge, whole| (edge, whole),
         )?;
+        let area = read
+            .regions
+            .iter()
+            .map(|r| Ok(r.region.signed_area()?.value))
+            .sum::<solidcore::Result<f64>>()?;
+        if !sheet::AreaSpan::allows(&la, &lb, op2(op), area) {
+            return Ok(Out(Err(lost)));
+        }
         Ok(Out(Ok((read.regions, r.sources))))
     })?;
     let (regions, sources) = out.0?;
@@ -911,6 +935,45 @@ pub fn extrude_planar_regions(
     )
 }
 
+/// The solid of the kernel's `region` in `frame`'s coordinates between the levels `[lo, hi]`
+/// ([`extrude::extrude_region`]).
+///
+/// # Errors
+/// The kernel's errors from the extrusion; [`Error::Empty`], [`Error::NotSolid`].
+pub(crate) fn extrude_in_frame(
+    frame: &Frame,
+    region: &kp::Region2,
+    [lo, hi]: [f64; 2],
+) -> Result<Body> {
+    let made = run("extrude_in_frame", |k| {
+        let b = extrude::extrude_region(k, frame, region, lo, hi)?;
+        Ok(Out(finish(k, b, Expect::SOLID)?))
+    })?;
+    made.0.map(Body::new)
+}
+
+/// [`extrude_in_frame`] of the record's `region` on `plane`, as it is: it is one simple region
+/// already, so it is not united or read back first.
+///
+/// # Errors
+/// As [`extrude_in_frame`].
+pub(crate) fn extrude_section(plane: &Plane, region: &Region2, levels: [f64; 2]) -> Result<Body> {
+    extrude_in_frame(&convert::plane(plane), &convert::region2(region), levels)
+}
+
+/// The region that `region`, without holes, passes through as it turns counter-clockwise by
+/// `angle` about its plane's origin ([`solidcore::sweep::swept_volume::turned::outline`]);
+/// `None` where the kernel does not show its outline.
+pub(crate) fn outline_turned(region: &Region2, angle: f64, tolerance: f64) -> Option<Region2> {
+    let mut turned = convert::region2(region);
+    turned.outer.segs = solidcore::sweep::swept_volume::turned::outline(
+        &turned.outer.segs,
+        angle,
+        tolerance.max(EXTRUDE_TOLERANCE),
+    )?;
+    Some(convert::record_region2(&turned))
+}
+
 /// A uniform prism along a plane's normal, as [`prism_section`] proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrismSection {
@@ -936,13 +999,30 @@ impl Answer for PrismSection {}
 pub fn prism_section(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
     let f = convert::plane(plane);
     let s = read_body("prism_section", body, |k, b| Ok(measure::section(k, b, &f)))?;
-    Ok(s.map(|s| PrismSection {
+    Ok(s.as_ref().map(record_section))
+}
+
+/// [`prism_section`], a drawn profile's arcs extruded read as walls too
+/// ([`measure::section_extruded`]).
+///
+/// # Errors
+/// Those of the session.
+pub(crate) fn prism_section_extruded(body: &Body, plane: &Plane) -> Result<Option<PrismSection>> {
+    let f = convert::plane(plane);
+    let s = read_body("prism_section_extruded", body, |k, b| {
+        Ok(measure::section_extruded(k, b, &f))
+    })?;
+    Ok(s.as_ref().map(record_section))
+}
+
+fn record_section(s: &measure::PrismSection) -> PrismSection {
+    PrismSection {
         lo: s.lo,
         hi: s.hi,
         region: convert::record_region2(&s.region),
         tolerance: s.tolerance,
         volume: s.volume,
-    }))
+    }
 }
 
 /// Whether `a` and `b` are proved the same uniform prism ([`measure::equivalent`]): `None` when
@@ -1119,6 +1199,14 @@ pub fn region_reach_lower_projected(
 #[must_use]
 pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)> {
     convert::region2(region).extent_along(convert::vec2(d), eps)
+}
+
+/// How far `region` reaches behind the point `p` against the unit `d`: `d · p` less its least
+/// coordinate along `d` ([`region_extent_along`], within `eps`; [`kp::Region2::reach_behind`]).
+/// `None` where [`region_extent_along`] is, or for a `p` that is not finite.
+#[must_use]
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    convert::region2(region).reach_behind(convert::vec2(p), convert::vec2(d), eps)
 }
 
 /// Where a point lies against a planar region ([`region_place`]).
@@ -1605,6 +1693,7 @@ pub struct PlanarFaceOn {
 }
 
 impl Answer for Vec<PlanarFaceOn> {}
+impl Answer for Vec<SectionRegion> {}
 impl Answer for Vec<Region2> {}
 
 /// Every planar face of `body` lying in `plane` (every vertex within `tolerance` of it), with its
@@ -1756,6 +1845,87 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+/// [`plane_section_regions`], kept to what every one of `half_spaces` keeps. Each is a point of its
+/// own plane and that plane's normal, which points away from what is kept. A strip no deeper than
+/// `tolerance` is neither cut off nor kept, so a half-space whose plane is `plane` keeps the whole
+/// section. The boundary of a region stays the section's own, cut where a half-space ends it.
+///
+/// # Errors
+/// Those of [`plane_section_regions`] and of [`planar_regions_boolean`]; [`Error::Argument`] also
+/// for a half-space whose point is not finite or whose normal has no direction.
+pub fn plane_section_regions_within(
+    body: &Body,
+    plane: &Plane,
+    half_spaces: &[(Vec3, Vec3)],
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let regions = plane_section_regions(body, plane, tolerance)?;
+    let reach = regions
+        .iter()
+        .fold(Aabb2::EMPTY, |all, r| all.union(&r.bounds()));
+    match kept_in_plane(plane, &reach, half_spaces, tolerance).ok_or(Error::Argument)? {
+        Kept::All => Ok(regions),
+        Kept::Nothing => Ok(Vec::new()),
+        Kept::Within(outer) => {
+            let kept = Region2 {
+                outer,
+                holes: Vec::new(),
+            };
+            planar_regions_boolean(&regions, &[kept], BooleanOp::Intersect, tolerance)
+        }
+    }
+}
+
+/// One region of a body's section, measured ([`section_measure`]): each value with the bound the
+/// kernel proves on its measuring of the region as [`plane_section_regions`] reads it. A section
+/// curve within the tolerance of a line is read as that line, and what that moves is in no bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionRegion {
+    /// Its area, its holes taken away.
+    pub area: f64,
+    /// The bound on [`SectionRegion::area`].
+    pub area_bound: f64,
+    /// The length of its loops, the outer one and every hole's.
+    pub perimeter: f64,
+    /// The bound on [`SectionRegion::perimeter`].
+    pub perimeter_bound: f64,
+    /// Its centroid, in the world.
+    pub centroid: Vec3,
+    /// How far from [`SectionRegion::centroid`] the exact centroid may lie in the plane, before the
+    /// rounding of placing it in the world, which grows with the plane's distance from the origin.
+    pub centroid_bound: f64,
+    /// How many holes it has.
+    pub holes: usize,
+}
+
+/// `body`'s section by `plane`, each region's area, perimeter and centroid measured on its exact
+/// boundary ([`section_measure::section_measure`]), in [`plane_section_regions`]'s order; none
+/// where the plane does not cut the body. Nothing is changed.
+///
+/// # Errors
+/// Those of [`plane_section_regions`]; the kernel's refusal for a region it does not measure.
+pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<SectionRegion>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Error::Argument);
+    }
+    let frame = convert::plane(plane);
+    read_body("section_measure", body, |k, b| {
+        let regions = section_measure::section_measure(k, b, &frame, tolerance)?;
+        Ok(regions
+            .iter()
+            .map(|r| SectionRegion {
+                area: r.measure.area.value,
+                area_bound: r.measure.area.bound,
+                perimeter: r.measure.perimeter.value,
+                perimeter_bound: r.measure.perimeter.bound,
+                centroid: convert::record_vec3(r.centroid),
+                centroid_bound: r.measure.centroid_bound,
+                holes: r.holes,
+            })
+            .collect::<Vec<_>>())
+    })
+}
+
 /// Whether `a` and `b` share area, by `eps` ([`kp::regions_overlap`]); `None` where that is not
 /// decided.
 #[must_use]
@@ -1814,7 +1984,7 @@ fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
 }
 
 /// The root of `i` in the union-find `parent`, halving the path on the way.
-fn root(parent: &mut [usize], mut i: usize) -> usize {
+pub(crate) fn root(parent: &mut [usize], mut i: usize) -> usize {
     while let Some(&p) = parent.get(i) {
         if p == i {
             break;

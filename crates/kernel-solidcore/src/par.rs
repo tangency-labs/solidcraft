@@ -79,7 +79,8 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
 pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
     // The threads run under the caller's validation mode (`crate::validation`), rigor
     // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference and
-    // traced run (`solidcraft_smlib::trace`), and inside its certified-retry scope
+    // traced run (`solidcraft_smlib::trace`), as a second try where it is one
+    // (`crate::rigor::second_try`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
     // caller's thread once all items are done.
     let scope = crate::validation::current();
@@ -89,6 +90,7 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let held_heal = crate::tolerance_heal::held_current();
     let rigor = crate::rigor::rigor();
     let retried = crate::rigor::retry_follows();
+    let second = crate::rigor::is_second_try();
     let worded = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
         let (r, w) = crate::rigor::within_retry(retried, || {
@@ -97,7 +99,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
                     crate::watch::scoped(watch.clone(), || {
                         solidcraft_smlib::trace::scoped(traced.clone(), || {
                             solidcraft_smlib::stop::scoped(stop.clone(), || {
-                                crate::validation::within(scope.clone(), || guard("parallel item", || Ok(f(item))).ok())
+                                crate::validation::within(scope.clone(), || {
+                                    crate::rigor::second_try(second, || guard("parallel item", || Ok(f(item))).ok())
+                                })
                             })
                         })
                     })
@@ -116,6 +120,27 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
         crate::rigor::worded_by_rigor();
     }
     out
+}
+
+/// What `f` makes of the first of `items` it makes anything of, as `items.iter().find_map(f)`
+/// answers: for items that are each a whole piece of kernel work sharing nothing. They are made
+/// beside each other ([`map_on_threads`]), and one that is made stops those after it, never one
+/// before. In turn where the kernel counts its work ([`solidcraft_smlib::stop::within_polls`]),
+/// so that the count stays the same.
+pub(crate) fn first_beside<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + Sync) -> Option<R> {
+    use solidcraft_smlib::stop::{Stop, token};
+    if token().is_some_and(|t| t.counts_polls()) {
+        return items.iter().find_map(f);
+    }
+    let tries: Vec<(usize, &T, Stop)> = items.iter().enumerate().map(|(i, item)| (i, item, Stop::new())).collect();
+    let made = map_on_threads(&tries, tries.len(), |(i, item, stop)| {
+        let made = if stop.is_stopped() { None } else { stop.within(|| f(item)) };
+        if made.is_some() {
+            tries.iter().skip(i + 1).for_each(|(_, _, later)| later.stop());
+        }
+        made
+    });
+    made.into_iter().flatten().flatten().next()
 }
 
 #[cfg(test)]
@@ -216,6 +241,18 @@ mod tests {
         assert!(active.iter().all(|r| *r == Some(false)));
         let cancelled = crate::watch::watching(std::sync::Arc::new(Flag(true)), || map_on_threads(&items, 4, |_| crate::watch::cancelled()));
         assert!(cancelled.iter().all(|r| *r == Some(true)));
+    }
+
+    /// Work tried again because the check refused its first result hands that to its worker threads,
+    /// and a worker thread keeps nothing of it (#35484).
+    #[test]
+    fn map_on_threads_carries_a_second_try() {
+        use crate::rigor::{is_second_try, second_try};
+        let items: Vec<u32> = (0..64).collect();
+        let seen = || map_on_threads(&items, 4, |_| is_second_try());
+        assert!(second_try(true, seen).iter().all(|r| *r == Some(true)));
+        assert!(!is_second_try());
+        assert!(seen().iter().all(|r| *r == Some(false)));
     }
 
     /// A fast feature whose failure is run again certified hands that to its worker threads, and a

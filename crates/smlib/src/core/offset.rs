@@ -13,7 +13,7 @@
 use super::Body;
 use super::blend::{pick_miss, points_ok, tolerance_ok};
 use super::call::ops_as;
-use crate::{Error, Result};
+use crate::{Error, Result, ShellRules};
 
 /// Application errors for ops' offset refusals: specialised wall answers keep
 /// their fields; other typed refusals keep the kernel diagnostic alongside them.
@@ -33,6 +33,8 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
                 solidcore_ops::OffsetRefusal::Phrase { .. }
                 | solidcore_ops::OffsetRefusal::DraftConeCloses
                 | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex
+                | solidcore_ops::OffsetRefusal::DraftBeyondHinge { .. }
+                | solidcore_ops::OffsetRefusal::DraftLeansPastSquare { .. }
                 | solidcore_ops::OffsetRefusal::SectionOrderLost { .. },
             ..
         } => Error::Refused(error),
@@ -49,11 +51,14 @@ fn distance_ok(x: f64) -> bool {
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
 /// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
 /// why), and the rest as [`refused`] words them.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     if e.not_solid_test().is_some() && detail.is_none() {
         return Error::NotSolid;
+    }
+    // (a kernel failure ops names by where it stopped is still the generic failure it was)
+    if let Some(code) = e.generic_status() {
+        return Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}")));
     }
     match e {
         Ops::Argument => Error::Argument,
@@ -67,7 +72,6 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::Internal(what) => Error::Internal(what),
         Ops::BlendsNotFollowed { exact, why } => Error::BlendsNotFollowed { exact, why },
         Ops::DraftCutsThrough { at, depth } => Error::DraftCutsThrough { at, depth },
-        Ops::Status(code) => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}"))),
         e => refused(e, detail.unwrap_or_default()),
     }
 }
@@ -121,20 +125,21 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
         return Err(Error::Argument);
     }
     let open = picked_faces("smlib_shell", body, points, tolerance)?;
-    shell_faces(body, &open, thickness)
+    shell_faces(body, &open, thickness, ShellRules::Usual).map(|(made, _)| made)
 }
 
-/// Open faces identified in the operand's own order, carrying that order through the copy.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<Body> {
+/// Open faces identified in the operand's own order, carrying that order through the copy. With
+/// the shell, made by `rules`, the walls it left thicker than asked.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64, rules: ShellRules) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed, rules)
     }) {
-        Ok(()) => Ok(w),
+        Ok(walls) => Ok((w, walls)),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
         // came in, so its faces are the body's
         Err(e) if is_bare_failure(&e) => match ops_as(CALL, &[], offset_error, || w.outline_touch())? {
@@ -143,6 +148,14 @@ pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result
         },
         Err(e) => Err(e),
     }
+}
+
+/// Whether four faces or more meet at a corner of `body`, one of them curved
+/// ([`solidcore_ops::Body::curved_wall_at_four_face_corner`]).
+pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
+    const CALL: &str = "curved_wall_at_four_face_corner";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
@@ -162,12 +175,19 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
         return Err(Error::Argument);
     }
     let picked = picked_faces("smlib_offset_faces", body, points, tolerance)?;
-    offset_faces_by_index(body, &picked, distance)
+    offset_faces_by_index(body, &picked, &[], distance).map(|(moved, _)| moved)
 }
 
 /// [`offset_faces`] of `faces`, indices in the body's own order carried through the copy, for an
-/// application that already knows which faces it means: no point is picked again.
-pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64) -> Result<Body> {
+/// application that already knows which faces it means: no point is picked again. Also the
+/// axes of the cylinders, cones, spheres and tori beside them that were extended and are on their
+/// own surface again.
+pub(crate) fn offset_faces_by_index(
+    body: &Body,
+    faces: &[usize],
+    rounds: &[usize],
+    distance: f64,
+) -> Result<(Body, Vec<solidcore_ops::offset::RoundAxis>)> {
     if faces.len() > crate::MAX_POINTS || !distance_ok(distance) {
         return Err(Error::Argument);
     }
@@ -175,10 +195,10 @@ pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64)
     let (w, order) = ordered_copy(CALL, body)?;
     // Closed: the input's orientation taken as given and the result tested by topology alone;
     // SolidCraft checks the feature's body itself, so neither is proved here as well
-    ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::offset_faces_with(&w, &order, faces, distance, solidcore_ops::Contract::Closed)
+    let rounds_kept = ops_as(CALL, &[("brep", body)], offset_error, || {
+        solidcore_ops::offset::offset_faces_keeping(&w, &order, faces, rounds, distance, solidcore_ops::Contract::Closed)
     })?;
-    Ok(w)
+    Ok((w, rounds_kept))
 }
 
 /// Retrim the face numbered `face` in the tagged operand, carrying that order through the copy.
@@ -204,6 +224,25 @@ pub(crate) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Bo
     let w = working_copy(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken(&w, thickness, symmetric))?;
     Ok(w)
+}
+
+/// [`thicken`] with the sheet's rim edges cut at their joints first
+/// ([`solidcore_ops::offset::thicken_by_joints`]).
+pub(crate) fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_by_joints";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_by_joints(&w, thickness, symmetric))?;
+    Ok(w)
+}
+
+/// Whether a rim edge of `body` has a joint inside it ([`solidcore_ops::offset::has_rim_joints`]).
+pub(crate) fn has_rim_joints(body: &Body) -> Result<bool> {
+    const CALL: &str = "smlib_has_rim_joints";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::has_rim_joints(body))
 }
 
 /// Thickens a closed single-shell sheet into a hollow two-shell solid by `thickness` along its
@@ -282,10 +321,10 @@ fn direction_ok(v: [f64; 3]) -> bool {
 /// `smlib_draft`: the faces nearest `points` (each within `tolerance`) of a solid drafted by
 /// `angle` radians about the neutral plane through `neutral_origin` with normal
 /// `neutral_normal`, leaning in going along `pull` ([`solidcore_ops::offset::draft`]: a plane
-/// parallel to the pull turned about its line on the neutral plane, a cone or cylinder about the
-/// pull about its circle on it, the side of an extrusion along the pull its ruled wall; the faces
-/// around them extended or trimmed to meet them, the tangent blends on them following); a face it
-/// cannot draft refused with what it is.
+/// not square to the pull turned about its line on the neutral plane, the angle added to its
+/// lean, a cone or cylinder about the pull about its circle on it, the side of an extrusion
+/// along the pull its ruled wall; the faces around them extended or trimmed to meet them, the
+/// tangent blends on them following); a face it cannot draft refused with what it is.
 pub(crate) fn draft(
     body: &Body,
     points: &[[f64; 3]],

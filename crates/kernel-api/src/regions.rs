@@ -67,6 +67,29 @@ pub struct ParallelFaces {
     pub tolerance: f64,
 }
 
+/// One region of a body's section, measured ([`Regions::section_measure`]): each value with the
+/// bound the kernel proves on its measuring of the region as [`Regions::plane_section_regions`]
+/// reads it. A section curve within the tolerance of a line is read as that line, and what that
+/// moves is in no bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SectionRegion {
+    /// Its area, its holes taken away (mm²).
+    pub area: f64,
+    /// The bound on [`SectionRegion::area`].
+    pub area_bound: f64,
+    /// The length of its loops, the outer one and every hole's (mm).
+    pub perimeter: f64,
+    /// The bound on [`SectionRegion::perimeter`].
+    pub perimeter_bound: f64,
+    /// Its centroid, in the world.
+    pub centroid: Vec3,
+    /// How far from [`SectionRegion::centroid`] the exact centroid may lie in the plane (mm), before
+    /// the rounding of placing it in the world, which grows with the plane's distance from the origin.
+    pub centroid_bound: f64,
+    /// How many holes it has.
+    pub holes: usize,
+}
+
 /// A kernel's planar region operations.
 pub trait Regions: Backend {
     /// `a` combined with `b` by `op`, exactly: every boundary of the result is a piece of a
@@ -104,12 +127,29 @@ pub trait Regions: Backend {
     /// read exactly, does not close or whose loops' places are not decided.
     fn plane_section_regions(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
 
+    /// [`Regions::plane_section_regions`], kept to what every one of `half_spaces` keeps: each is a
+    /// point of its own plane and that plane's normal, which points away from what is kept. A
+    /// half-space whose plane is `plane` keeps the whole section. Errors as there, and for a
+    /// half-space whose point is not finite or whose normal has no direction.
+    fn plane_section_regions_within(
+        &self,
+        body: &Self::Form,
+        plane: &Plane,
+        half_spaces: &[(Vec3, Vec3)],
+        tolerance: f64,
+    ) -> Result<Vec<Region2>, Self::Error>;
+
     /// `body`'s faces seen along `plane`'s normal: every planar face parallel to the plane read
     /// exactly as regions in the plane's coordinates, with its level along the normal and whether
     /// it faces along it, and the counts of the walls along the normal and of the other faces,
     /// read to the body's own tolerance. An error for a mesh body, a body without edges and a
     /// parallel face that is not read exactly or whose outward side is not decided.
     fn parallel_faces(&self, body: &Self::Form, plane: &Plane) -> Result<ParallelFaces, Self::Error>;
+
+    /// `body`'s section by `plane`, each region's area, perimeter and centroid measured on its
+    /// exact boundary, in [`Regions::plane_section_regions`]'s order: none where the plane does
+    /// not cut the body. Errors as there, and for a region that is not measured.
+    fn section_measure(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<SectionRegion>, Self::Error>;
 
     /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided.
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool>;

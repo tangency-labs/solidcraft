@@ -1,0 +1,38 @@
+{
+  "en": {
+    "forms.insert.symmetry_off": "Turn Symmetry Off",
+    "forms.insert.symmetry_on": "Insert Point doesn't work while circular symmetry is on."
+  },
+  "de": {
+    "forms.insert.symmetry_off": "Symmetrie ausschalten",
+    "forms.insert.symmetry_on": "„Punkt einfügen“ ist nicht möglich, solange die Kreissymmetrie eingeschaltet ist."
+  },
+  "ko": {
+    "forms.insert.symmetry_off": "대칭 끄기",
+    "forms.insert.symmetry_on": "원형 대칭이 켜져 있으면 점 삽입을 사용할 수 없습니다."
+  },
+  "ar": {
+    "forms.insert.symmetry_off": "إيقاف التناظر",
+    "forms.insert.symmetry_on": "لا يعمل إدراج نقطة أثناء تشغيل التناظر الدائري."
+  },
+  "he": {
+    "forms.insert.symmetry_off": "כיבוי הסימטריה",
+    "forms.insert.symmetry_on": "אי אפשר להוסיף נקודה כשהסימטריה המעגלית פועלת."
+  },
+  "ja": {
+    "forms.insert.symmetry_off": "対称をオフにする",
+    "forms.insert.symmetry_on": "円形対称がオンの間は「点を挿入」を使用できません。"
+  },
+  "vi": {
+    "forms.insert.symmetry_off": "Tắt đối xứng",
+    "forms.insert.symmetry_on": "Không thể dùng Chèn điểm khi đối xứng tròn đang bật."
+  },
+  "zh": {
+    "forms.insert.symmetry_off": "关闭对称",
+    "forms.insert.symmetry_on": "圆周对称开启时无法使用“插入点”。"
+  },
+  "fr": {
+    "forms.insert.symmetry_off": "Désactiver la symétrie",
+    "forms.insert.symmetry_on": "« Insérer un point » n’est pas possible tant que la symétrie circulaire est activée."
+  }
+}

@@ -423,6 +423,10 @@ pub fn iges_export_bodies(bodies: &[ExportBody], header: &StepHeader) -> Result<
             let params = shell(&mut w, b, si, &paint)?;
             top_level(&mut w, 514, 2, params, &eb.name, eb.color);
         }
+        for &si in &items.closed_sheets {
+            let params = shell(&mut w, b, si, &paint)?;
+            top_level(&mut w, 514, 1, params, &eb.name, eb.color);
+        }
     }
     if w.ents.is_empty() {
         return Err(KernelError::Invalid("nothing to export".into()));

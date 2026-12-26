@@ -91,13 +91,14 @@
 //!   a deeper one is a surface of no kind.
 
 use crate::blend::fillet_exact::class::{
-    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric, curves_cross,
-    inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
+    across, circle_offset_meridian, classify_faces, coaxial, coaxial_reach, curve_crosses_quadric,
+    curves_cross, inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form,
+    point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
-    arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
-    classify_ball_on_collapsed_offset, classify_blend_spine, classify_supports, BlendQuadric,
-    BlendSpine, ClassInputs, ExactBlend, QuadricKind,
+    arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit,
+    circle_chord_wedge, class_surface, classify_ball_on_collapsed_offset, classify_blend_spine,
+    classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend, QuadricKind,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
@@ -602,6 +603,11 @@ pub enum CollapsedBallZone {
 /// notch's axis, is that (before, judged by the plane square to the edge, which holds the
 /// axis, it was built and the intersection of the round with the side failed). Where the side
 /// face misses the touch point the end is judged by the plane square to the edge, as before.
+/// So it is where the side is flat and holds the ball's centre too (half a rod's end rounded or
+/// chamfered at the rod's radius, its flat side through the axis): that plane is the one square
+/// to the edge, it cuts the ball in the blend's own section, and the blend ends on it in that
+/// section. A round is judged so only where every edge at that end is convex
+/// (`edges_at_end_convex`).
 ///
 /// An end at a vertex of one of `joined` (the session's other blended edges) is where the
 /// chain runs on into the next round: the Join places that
@@ -629,7 +635,7 @@ pub enum CollapsedBallZone {
 pub fn ball_zone_open_at_an_end(
     ops: &mut dyn FilletSolverOps,
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
     contacts: &[Option<[Point2; 2]>],
@@ -651,7 +657,7 @@ pub fn ball_zone_open_at_an_end(
 pub fn ball_zone_state(
     ops: &mut dyn FilletSolverOps,
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
     contacts: &[Option<[Point2; 2]>],
@@ -685,6 +691,7 @@ pub fn ball_zone_state(
     let ivl = edge::interval(b, e)?;
     let tol = b.tolerance();
     let approx = ops.solver().approx_tol_3d;
+    let chamfer = ops.solver().chamfer.is_some();
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
 
     // each face's quadric there and its offset by the ball; (solidcore #2652) a face of no
@@ -835,16 +842,24 @@ pub fn ball_zone_state(
         // point on the other face: the round ends in that face, its end running down to the
         // touch point on the other face's edge with it, so its rail on the other face is that
         // one point on the face's boundary and it takes the whole of the face there
-        // (a face not judged, its drop failing, is not taken to hold it)
+        // (a face not judged, its drop failing, is not taken to hold it). A flat side
+        // that holds the ball's centre too is not that: it cuts the ball in the blend's own
+        // section, so the blend ends on it in that section, whole, down to the touch point,
+        // and the end is judged by the plane square to the edge, as any other. (Not for a
+        // round with a concave edge at that end, a wall's foot or a notch's floor: there the
+        // two ends' arcs are made one across the touch point, a pole of the ball's face,
+        // which must keep a vertex)
         let side_holds_touch = match (touches_at_one_point(&other), faces.get(usize::from(c == 0)))
         {
             (true, Some(other_face)) => {
                 let crossed = side_faces_crossed(k, b, e, v, along, tol)?.unwrap_or_default();
-                match fixed_centre(&here, &other, v, approx)
-                    .and_then(|centre| other_face.foot(centre))
-                {
-                    Some(touch) if !crossed.is_empty() => {
+                let centre = fixed_centre(&here, &other, v, approx);
+                match centre.and_then(|c| Some((c, other_face.foot(c)?))) {
+                    Some((centre, touch)) if !crossed.is_empty() => {
                         faces_hold(k, b, &crossed, touch, approx)? == Some(true)
+                            && !(faces_hold(k, b, &crossed, centre, approx)? == Some(true)
+                                && all_flat(k, b, &crossed)?
+                                && (chamfer || edges_at_end_convex(k, b, e, v, tol)?))
                     }
                     _ => false,
                 }
@@ -1106,6 +1121,46 @@ fn faces_hold(
         }
     }
     Ok(Some(true))
+}
+
+/// Not the fork's: whether every face of `faces` is flat.
+///
+/// # Errors
+///
+/// Those of the topology lookups and the evaluations.
+fn all_flat(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &f in faces {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        if !surface.is_planar(k, EFF_ZERO)?.is_planar {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not the fork's: whether every edge at the edge `e`'s end `at` (its vertex), `e` among them,
+/// is convex: the material turns less than half a turn about each.
+///
+/// # Errors
+///
+/// Those of the topology lookups and the sector tests.
+fn edges_at_end_convex(k: &Kernel, b: &mut Brep, e: EdgeId, at: Point3, tol: f64) -> Result<bool> {
+    use crate::blend::fillet_solver::p5::is_concave_edge;
+    use crate::topology::{edge, vertex};
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    for v in [start, end].into_iter().flatten() {
+        if vertex::point(b, v)?.distance(at) > tol {
+            continue;
+        }
+        for x in vertex::edges(b, v, None)? {
+            if is_concave_edge(k, b, x)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Not the fork's (#16768): whether a round's definition is a rolling ball's of one radius
@@ -1722,13 +1777,27 @@ fn meridian_line(
         QuadricKind::Line => Some(([off.abs(), 0.0], [0.0, 1.0])),
         QuadricKind::Cone => {
             let s = if q.dir.dot(axis) < 0.0 { -1.0 } else { 1.0 };
+            let along = [det::sin(q.angle), s * det::cos(q.angle)];
+            // through its radius level with where it was read (#39425), else from its apex
+            if let Some((at, r)) = q.level {
+                let r = r + q.side * off / det::cos(q.angle);
+                return Some(([r, (at - axis_point).dot(axis)], along));
+            }
             let h = (q.point - axis_point).dot(axis)
                 - q.dir.dot(axis) * (q.side * off / det::sin(q.angle));
-            Some(([0.0, h], [det::sin(q.angle), s * det::cos(q.angle)]))
+            Some(([0.0, h], along))
         }
         _ => None,
     }
 }
+
+/// How far, in units of the unit roundoff times the largest coordinate of a coaxial
+/// round's edge, a face's radius may lie from the one it was made with
+/// ([`rail_below_resolution`]): a cylinder worked back out of a quarter circle's NURBS form
+/// 2.2e5 from the origin came back 1.5e-11 and 5.8e-11 (about `u` times the coordinates)
+/// off (#35336); 1024 leaves room for arcs a few times shorter and is still 5e-8 there, and
+/// 1.4e-11 60 from the origin: no modelling size.
+const PLACEMENT_ROUNDING_ULPS: f64 = 1024.0;
 
 /// The foot of `m` on a meridian line (its direction a unit vector).
 fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
@@ -1753,8 +1822,11 @@ fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
 /// `r_i(t) = R_e + t (r_i - R_e) / d` for the solver's radius `d`, and the rail closes
 /// to a point at `t0 = -R_e / g` (`g` that slope) and leaves the resolution at
 /// `r_i(t) = 2 tol R_e / C_e`. A rail at a point to rounding (`|r_i| <= EFF_ZERO (1 +
-/// R_e)`: the ball's centre on the axis, a chamfer as wide as the round it runs round)
-/// is not refused: it builds as the cone's apex. Nor is the rail of a round of circular
+/// R_e) + PLACEMENT_ROUNDING_ULPS u S`, `u` the unit roundoff and `S` the largest
+/// coordinate of the edge's ends, middle and the axis point: the ball's centre on the
+/// axis, a chamfer as wide as the round it runs round, an equal round meeting a cylinder
+/// whose radius carries the rounding of coordinates far from the origin) is not refused:
+/// it builds as the cone's apex. Nor is the rail of a round of circular
 /// section whose ends the part's own tolerance `t_p` makes one vertex (`C_e |r_i| / R_e <=
 /// 2 t_p`) and which the generator puts on the axis (`|r_i| < tol`): it builds as that point,
 /// the ball's pole (#31946). A rail on the far side of the axis from
@@ -1855,10 +1927,8 @@ pub fn rail_below_resolution(
     }
 
     // the common axis, and the meridian half-plane through the edge's middle
-    let reach = tol
-        .max(d)
-        .max(mid.distance(fa.point))
-        .max(mid.distance(fb.point));
+    // (a plane's point is the foot of `mid`, on it)
+    let reach = coaxial_reach(&fa, &fb, mid, d, tol);
     let Some((axis_point, axis)) = coaxial(&fa, &fb, tol, reach) else {
         return Ok(None);
     };
@@ -1881,7 +1951,16 @@ pub fn rail_below_resolution(
         return Ok(None);
     };
 
-    let point_zero = EFF_ZERO * (1.0 + edge_radius);
+    // `r` is a face's radius less the ball's, and a face's radius is known only to the
+    // rounding of the world coordinates it was placed or found in: a round's cylinder read
+    // back from its NURBS form 2.2e5 from the origin came back up to 5.8e-11 off the radius it
+    // was written with (two units in the last place of those coordinates), so an equal round's
+    // rail there was a 1e-11 arc or past the axis and refused (#35336). Below that rounding
+    // the sign and length of `r` are not resolved: the rail is a point.
+    let size = [start, mid, end, axis_point]
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let point_zero = EFF_ZERO * (1.0 + edge_radius) + PLACEMENT_ROUNDING_ULPS * f64::EPSILON * size;
     let mut worst: Option<RailBelowResolution> = None;
     for face in [face_a, face_b] {
         let r = foot_on(face, centre)[0];
@@ -2191,7 +2270,7 @@ fn keep_circle_chord(
     inputs: ClassInputs,
     fillet_geom: Option<FilletGeomId>,
 ) -> Result<()> {
-    use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+    use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
     let refused = |why| SolidError::invalid_input(OP_CIRCLE_CHORD, why);
     let (spine, feet) =
         circle_chord_feet(blend).ok_or_else(|| refused("the class gives the chamfer no feet"))?;
@@ -2213,14 +2292,21 @@ fn keep_circle_chord(
     };
     let s = ops.solver();
     let chamfer = match s.chamfer {
-        Some(c) if c.station_setbacks().is_some() => {
+        Some(c) if c.station_size().is_some() => {
             // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
-            let local = ChamferDefinition::new(c.size, feet_wedge()?)?.at_every_station()?;
+            let wedge = if matches!(c.station_size(), Some(StationSize::Angle(_))) {
+                circle_chord_wedge(blend)
+                    .ok_or_else(|| refused("the class gives the chamfer's feet no wedge"))?
+            } else {
+                feet_wedge()?
+            };
+            let local = c.at_wedge(wedge)?;
             if !local.holds(offsets) {
-                let own = local.offsets()?;
+                // (lengths: the offset an angle's own face has is 0 or negative at a low angle)
+                let own = local.offsets()?.map(f64::abs);
                 if own.iter().zip(offsets).any(|(a, b)| {
                     !matches!(
                         (a - b).abs().partial_cmp(&inputs.tol),
@@ -2872,6 +2958,127 @@ mod tests {
         let n = Vec3::new(1.0, 0.0, 1.0).unitize().unwrap();
         let e = classify(plane(Point3::ZERO, n), c, 1.0, Point3::new(3.0, 0.0, -3.0));
         assert_eq!(e.spine, BlendSpine::Conic);
+    }
+
+    /// The class of a round of radius 1 between the wall of a rod, `foot` wide at its foot and 90
+    /// high along `axis`, leaning out by `lean`, and its top, off square by `off`, read from the two
+    /// surfaces; and the ball's centre and circle for a square top, in closed form: the centre
+    /// `1` under the top and `(1 + sin a) / cos a` in from the rim.
+    fn rod_rim(foot: f64, axis: Vec3, lean: f64, off: f64) -> (ExactBlend, Point3, f64) {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let (height, ball, tol) = (90.0, 1.0, 1e-5);
+        let x = Vec3::new(0.0, 1.0, 0.0);
+        let y = axis.cross(x);
+        let wall = Surface::from(
+            Cone::create_canonical_with_semi_angle(
+                &k,
+                &Axis2Placement::new(Point3::ZERO, x, y),
+                foot,
+                lean.to_degrees(),
+                Some(height),
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        let up = (axis + x * off).unitize().unwrap();
+        let across = y.cross(up).unitize().unwrap();
+        let top = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                axis * height,
+                across,
+                up.cross(across),
+            ))
+            .unwrap(),
+        );
+        let uv = [&top, &wall].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap().mid());
+        let faces = [
+            BlendQuadric::from_surface(&k, &top, uv[0], tol).unwrap(),
+            BlendQuadric::from_surface(&k, &wall, uv[1], tol).unwrap(),
+        ];
+        assert_eq!(faces[0].kind, QuadricKind::Plane);
+        assert_eq!(faces[1].kind, QuadricKind::Cone, "lean {lean:e}");
+        let (sin, cos) = det::sin_cos(lean);
+        let major = foot + height * sin / cos - ball * (1.0 + sin) / cos;
+        let middle = axis * (height - ball);
+        let inputs = ClassInputs {
+            uv,
+            offsets: [
+                -ball * faces[0].dir.dot(axis).signum(),
+                -ball * faces[1].side,
+            ],
+            centre: middle + x * major,
+            tol,
+            ball_on_collapsed: true,
+            radii_can_change: false,
+        };
+        (classify_faces(faces, &inputs), middle, major)
+    }
+
+    /// #39425: a revolved rod's wall that leans by 1e-9 is a cone whose apex is 2.5e10 mm away.
+    /// Whether its flat end is square to it was judged over that distance, where the tolerance is
+    /// less than the rounding of two directions, and the circle's torus was worked out from that
+    /// apex. Judged over the round, it is a circle's, its torus the closed form's to rounding,
+    /// or as far off as the end leans over the rim. An end leaning past the tolerance is not, and
+    /// a wider cone is judged as before.
+    #[test]
+    fn a_wall_leaning_a_hair_has_a_circle_at_its_square_end() {
+        use crate::blend::fillet_exact::class::circle_as_conic;
+        use crate::surface::implicit::{ClassSurface, Implicit, LeaderMap};
+        for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.0, 0.8)] {
+            for lean in [1.1e-9, 1.4e-9, 5e-9, 3e-8, 1.5e-7] {
+                for off in [0.0, 5e-16, 3e-9, 1.5e-7] {
+                    let (blend, middle, want) = rod_rim(25.0, axis, lean, off);
+                    let what = format!("axis {axis:?}, lean {lean:e}, end off {off:e}");
+                    assert_eq!(blend.spine, BlendSpine::Circle, "{what}");
+                    let Some(ClassSurface::Implicit(Implicit::Torus { centre, major, .. })) =
+                        class_surface(&blend, None, &LeaderMap::default())
+                    else {
+                        panic!("{what}: no torus");
+                    };
+                    assert!((major - want).abs() < 1e-9, "{what}: {major} for {want}");
+                    let apart = centre.distance(middle);
+                    assert!(apart < 1e-9 + 30.0 * off, "{what}: {apart:e} off");
+                    // the same faces hold a conic built and saved before
+                    assert_eq!(circle_as_conic(blend).spine, BlendSpine::Conic, "{what}");
+                }
+                let (blend, ..) = rod_rim(25.0, axis, lean, 1e-6);
+                assert_eq!(blend.spine, BlendSpine::Conic, "{axis:?}, lean {lean:e}");
+            }
+            for lean in [1e-4, 0.0175, 0.35] {
+                let (blend, ..) = rod_rim(25.0, axis, lean, 0.0);
+                assert_eq!(blend.spine, BlendSpine::Circle, "{axis:?}, lean {lean:e}");
+                // the tolerance over the way to the apex, (24 + 90 lean) / sin(lean)
+                let from_apex = 1e-5 * lean / (25.0 + 90.0 * lean);
+                let (blend, ..) = rod_rim(25.0, axis, lean, 2.0 * from_apex);
+                assert_eq!(blend.spine, BlendSpine::Conic, "{axis:?}, lean {lean:e}");
+            }
+            // a disc 1 m in radius: its wall leans by more than the tolerance over the round, and
+            // over the way to its apex the tolerance is less than two directions round to
+            for lean in [1.2e-8, 3e-8, 1e-7] {
+                for off in [0.0, 5e-16] {
+                    let (blend, middle, want) = rod_rim(1000.0, axis, lean, off);
+                    let what = format!("disc, axis {axis:?}, lean {lean:e}, end off {off:e}");
+                    assert_eq!(blend.spine, BlendSpine::Circle, "{what}");
+                    let Some(ClassSurface::Implicit(Implicit::Torus { centre, major, .. })) =
+                        class_surface(&blend, None, &LeaderMap::default())
+                    else {
+                        panic!("{what}: no torus");
+                    };
+                    assert!((major - want).abs() < 1e-9, "{what}: {major} for {want}");
+                    assert!(centre.distance(middle) < 1e-9, "{what}");
+                }
+                let (blend, ..) = rod_rim(1000.0, axis, lean, 1e-12);
+                assert_eq!(
+                    blend.spine,
+                    BlendSpine::Conic,
+                    "disc, {axis:?}, lean {lean:e}"
+                );
+            }
+        }
     }
 
     #[test]

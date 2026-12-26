@@ -1,0 +1,1 @@
+offset: Offset Face: a plate's side moved beside a boss whose foot chamfer runs over the rounded corner has the chamfer cut by the corner again, which hung over it whole; a side whose rounded corner can't follow it is refused, where the corner was left behind (#41009)

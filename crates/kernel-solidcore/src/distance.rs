@@ -18,7 +18,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use cad_geom::facing::{Core, same_way_round};
 use solidcore_ops::eval_curve::ExactCurve;
@@ -29,7 +29,7 @@ use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::api::BackendError;
-use crate::api::body_values::Penetration;
+use crate::api::body_values::{BodyGap, Penetration};
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
@@ -45,7 +45,8 @@ pub struct DistanceShape<'a> {
     /// Optional column-major rigid transform mapping `mesh` into `body`'s world frame (`None`:
     /// identity), so placed occurrences share one definition mesh without cloning it.
     mesh_transform: Option<[[f64; 4]; 4]>,
-    set: TriangleSet,
+    /// Read only once built, so shapes of one mesh where it stands may share it.
+    set: Arc<TriangleSet>,
     chord: f64,
     faces: OnceLock<Vec<OnceLock<Option<ExactSurface>>>>,
     edges: OnceLock<Vec<OnceLock<Option<(ExactCurve, [f64; 2])>>>>,
@@ -86,6 +87,18 @@ impl<'a> DistanceShape<'a> {
         mesh: &'a Mesh,
         mesh_transform: Option<[[f64; 4]; 4]>,
         set: TriangleSet,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_shared_triangle_set(body, mesh, mesh_transform, Arc::new(set), chord)
+    }
+
+    /// [`DistanceShape::with_triangle_set`] with a set another shape may hold too: one built
+    /// before from the same mesh and placement, so it is not built again.
+    pub fn with_shared_triangle_set(
+        body: &'a Body,
+        mesh: &'a Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: Arc<TriangleSet>,
         chord: f64,
     ) -> DistanceShape<'a> {
         let chord = if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
@@ -712,7 +725,8 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 
 impl Body {
     /// Whether any pair of exact trimmed faces lies within `tol`.
-    /// Face boxes reject faces with no partner within `tol`; the faces left are solved in one
+    /// Face boxes and analytic cylinder radius bands reject faces with no possible partner
+    /// within `tol`; the faces left are solved in one
     /// exact closest-face query. `None` means bounds are unavailable and the caller must use
     /// the full exact closest-face query.
     ///
@@ -723,13 +737,26 @@ impl Body {
             return Ok(None);
         }
         let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
+        let cylinders = |body: &Body, count: usize| {
+            (0..count)
+                .map(|i| {
+                    let form = body.ops_body()?;
+                    let (ops, order) = &*form;
+                    ops.face_cylinder_band(order, i, tol).ok()?
+                })
+                .collect::<Vec<_>>()
+        };
+        let (cylinders_a, cylinders_b) = (cylinders(self, boxes_a.len()), cylinders(other, boxes_b.len()));
+        let rejects = |cylinder: Option<&Option<cad_geom::cylinder::RadiusBand>>, bounds: &Aabb3| {
+            cylinder.and_then(Option::as_ref).is_some_and(|band| band.excludes_box(bounds.min.into(), bounds.max.into()))
+        };
         // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
         // is a lower bound on the exact face gap. Those faces go to one exact solve, which
         // copies both bodies once and searches the selections together.
         let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
         for (a, ba) in boxes_a.iter().enumerate() {
             for (b, bb) in boxes_b.iter().enumerate() {
-                if ba.distance_to_box(bb) <= tol {
+                if ba.distance_to_box(bb) <= tol && !rejects(cylinders_a.get(a), bb) && !rejects(cylinders_b.get(b), ba) {
                     if let Some(x) = near_a.get_mut(a) {
                         *x = true;
                     }
@@ -773,6 +800,28 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
 }
 
+/// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
+/// measures them one by one. All of it is one kernel call, so the body is copied once and not for
+/// each face and point (#38879). `None` for a mesh body.
+///
+/// # Errors
+///
+/// As [`point_closest`]'s, for any of the faces.
+pub(crate) fn points_to_every_face(points: &[Vec3], b: &Body) -> Result<Option<Vec<Vec<f64>>>> {
+    if b.held_body().is_some() {
+        // Another kernel answers face by face, and copies no record to do it.
+        let to = |p: &Vec3, face: usize| point_closest(*p, b, Members::Faces(&[face])).map(|found| found.map(|c| c.distance));
+        return points.iter().map(|p| (0..b.face_count()).map(|face| to(p, face)).collect()).collect();
+    }
+    let Some(form) = exact_body(b)? else { return Ok(None) };
+    let (ops, order) = &*form;
+    let at: Vec<_> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    // The reach only leaves out faces further than it: none here.
+    let rows = ops.face_distances_within(order, &at, f64::MAX).map_err(|e| failed(&e))?;
+    let none = || KernelError::Failed("measure: the kernel found no closest point".into());
+    (0..points.len()).map(|j| rows.iter().map(|row| row.get(j).copied().flatten().ok_or_else(none)).collect()).collect::<Result<_>>().map(Some)
+}
+
 /// The closest points of a bounded line segment and the selected faces or edges of a body.
 /// `from` lies on the segment, including its ends. A mesh body gives `None`.
 ///
@@ -811,6 +860,51 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
     ops_a.interiors_disjoint(ops_b).ok().flatten()
+}
+
+/// Find the gap between two placed solids to an absolute precision in millimetres.
+/// The returned points are in world coordinates. A gap within the precision of zero
+/// can be reported as zero, including when the two solids overlap.
+pub fn solid_gap_at(
+    (a, frame_a): (&Body, &[[f64; 4]; 4]),
+    (b, frame_b): (&Body, &[[f64; 4]; 4]),
+    precision: f64,
+    cutoff: f64,
+    remaining: &mut usize,
+) -> Result<BodyGap> {
+    guard("solid_gap_at", || {
+        if a.is_mesh() || b.is_mesh() {
+            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
+        }
+        let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
+            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?;
+        if cutoff.is_finite()
+            && placement
+                .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
+                .map_err(|e| KernelError::Failed(format!("measure: {e}")))?
+        {
+            return Ok(BodyGap::Apart);
+        }
+        if *remaining == 0 || !placement.can_measure() {
+            return Ok(BodyGap::WorkLimit);
+        }
+        let [local_a, local_b] = placement.frames();
+        let a = crate::transform_matrix(a, local_a)?;
+        let b = crate::transform_matrix(b, local_b)?;
+        let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
+            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
+        };
+        match a.0.solid_gap(&b.0, &placement, remaining) {
+            Ok(Some(gap)) => {
+                let (distance, error, witness) = gap.into_parts();
+                Ok(BodyGap::Within { distance, error, at: witness.map(Vec3::from) })
+            }
+            Ok(None) => Ok(BodyGap::Apart),
+            Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => Ok(BodyGap::WorkLimit),
+            Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("gap measurement cancelled".into())),
+            Err(e) => Err(failed(&e)),
+        }
+    })
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes
