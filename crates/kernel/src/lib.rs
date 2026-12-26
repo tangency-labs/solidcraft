@@ -431,30 +431,28 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
         FilletOverflowScope
     }
 }
-/// What [`kept_rounds_scope`] holds: the rounds it named, until it is dropped.
+/// What [`fillet_faces_scope`] holds: the faces it named, until it is dropped.
 #[cfg(feature = "solidcore")]
-pub type KeptRoundsScope = solidcraft_kernel_solidcore::KeptRounds;
-/// What [`kept_rounds_scope`] holds (the stub build rolls no round again).
+pub type FilletFacesScope = solidcraft_kernel_solidcore::FilletFaces;
+/// What [`fillet_faces_scope`] holds (the stub build moves no face beside a round).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]
-pub struct KeptRoundsScope;
+pub struct FilletFacesScope;
 
-/// Every Offset Face this thread makes until the returned scope is dropped is told that the
-/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
-/// faces they are bigger than ([`FilletOverflow::KeepEdges`]): one the move rolls again keeps
-/// them where it can (#30685). With none held, the rounds it rolls again roll past. `fillets` are
-/// the faces of the body a Fillet made, as the design's history says: a move whose edge passes such a
-/// round at a square boss's foot is refused, where a rib drawn with the same arc stays whole (#39445).
-#[must_use = "the rounds are named only while the scope is kept"]
-pub fn kept_rounds_scope(faces: Vec<usize>, fillets: Vec<usize>) -> KeptRoundsScope {
+/// Every Offset Face this thread makes until the returned scope is dropped is told that a Fillet
+/// made the faces `faces` of its body (in the body's face order), as the design's history says: a
+/// move whose edge passes such a round at a square boss's foot is refused, where a rib drawn with the
+/// same arc stays whole (#39445). With none held, every round counts as drawn.
+#[must_use = "the faces are named only while the scope is kept"]
+pub fn fillet_faces_scope(faces: Vec<usize>) -> FilletFacesScope {
     #[cfg(feature = "solidcore")]
     {
-        solidcraft_kernel_solidcore::kept_rounds_scope(faces, fillets)
+        solidcraft_kernel_solidcore::fillet_faces_scope(faces)
     }
     #[cfg(not(feature = "solidcore"))]
     {
-        let _ = (faces, fillets);
-        KeptRoundsScope
+        let _ = faces;
+        FilletFacesScope
     }
 }
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};

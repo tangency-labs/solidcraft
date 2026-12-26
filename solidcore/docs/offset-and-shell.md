@@ -839,7 +839,7 @@ have to run on and cut it, which the unmerged operation does not do, and the mov
 (`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A boss whose sharp sides the
 edge crosses is refused in the same way where the part past the edge has such a rail (one foot edge
 of a square boss rounded, `round_over_region`): the underside would run out to it. Only a round the
-caller names a fillet's is asked about there (`offset_faces_keeping`, `MARK_FILLET`): a rib whose
+caller names a fillet's is asked about there (`offset_faces_beside_fillets`, `MARK_FILLET`): a rib whose
 profile is drawn with the same arc is the same body, and stays whole past the edge; so does every
 round where the caller names none. A boss whose own
 bottom edge is rounded is tangent to the face too, but its round leaves the foot outwards, so the

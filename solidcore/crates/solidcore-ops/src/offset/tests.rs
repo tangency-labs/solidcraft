@@ -10,7 +10,7 @@ use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
-    offset_faces, offset_faces_keeping, offset_faces_with, offset_sheet, offset_sheet_with,
+    offset_faces, offset_faces_beside_fillets, offset_faces_with, offset_sheet, offset_sheet_with,
     offset_solid, shell, shell_with, thicken, thicken_closed, transform_face, transform_face_with,
     Motion,
 };
@@ -66,7 +66,7 @@ fn a_round_past_the_moved_edge_is_refused_where_it_is_named_a_fillet() {
         } else {
             Vec::new()
         };
-        let r = offset_faces_keeping(&b, &o, &[side], &[], &told, -by, Contract::Proved);
+        let r = offset_faces_beside_fillets(&b, &o, &[side], &told, -by, Contract::Proved);
         assert_eq!(r.is_err(), refused, "named {named}, by {by}: {r:?}");
         let length = if refused { 40.3 } else { 40.3 - by };
         let (got, want) = (volume(&b), length * 740.0 + round);
@@ -81,7 +81,7 @@ fn a_round_past_the_moved_edge_is_refused_where_it_is_named_a_fillet() {
     let o = order(&b);
     let side = through(&b, &o, [40.3, 3.0, 3.0]);
     for told in [vec![o.faces.len()], vec![0, 0]] {
-        let r = offset_faces_keeping(&b, &o, &[side], &[], &told, -1.0, Contract::Proved);
+        let r = offset_faces_beside_fillets(&b, &o, &[side], &told, -1.0, Contract::Proved);
         assert!(matches!(r, Err(Error::Argument)), "{told:?}: {r:?}");
     }
 }
