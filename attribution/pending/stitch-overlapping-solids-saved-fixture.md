@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/stitch-overlapping-solids-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a block and a bar that overlap, stitched, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

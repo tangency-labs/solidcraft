@@ -20,6 +20,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use cad_geom::det::DetMath;
 use cad_geom::facing::{Core, same_way_round};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -847,6 +848,361 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
     ops_a.interiors_disjoint(ops_b).ok().flatten()
+}
+
+/// The first two of `bodies` (their positions, the lower first) that are solids sharing material.
+/// `None` where no two do, or where it could not be worked out: only an overlap found counts.
+/// Surface and mesh bodies are passed over, and only solids whose exact boxes meet are compared.
+///
+/// A body in several pieces is compared piece by piece, as the boolean often
+/// fails on pieces that touch; where its pieces can't be told, it is compared whole. The pieces of
+/// one body are not compared with each other.
+///
+/// Bodies that touch share no material, nor do ones into each other by so little that sewing them at
+/// `tol` (0: none given) still gives a body of the right volume ([`only_touch`]).
+///
+/// # Errors
+///
+/// The watch's or the caller's stop.
+pub fn first_overlap(bodies: &[&Body], tol: f64) -> Result<Option<[usize; 2]>> {
+    let (mut pieces, mut of) = (Vec::new(), Vec::new());
+    for (at, body) in bodies.iter().enumerate().filter(|(_, b)| !b.is_mesh() && !b.is_surface()) {
+        let own = solid_pieces(body)?.unwrap_or_else(|| vec![(*body).clone()]);
+        of.resize(of.len() + own.len(), at);
+        pieces.extend(own);
+    }
+    let mut pairs: Vec<_> = crate::ops::overlapping_piece_pairs(&pieces)
+        .into_iter()
+        .filter_map(|[i, j]| Some(([*of.get(i)?, *of.get(j)?], pieces.get(i)?, pieces.get(j)?)))
+        .filter(|([a, b], ..)| a != b)
+        .collect();
+    pairs.sort_by_key(|&(at, ..)| at);
+    for (at, a, b) in pairs {
+        if share_material(a, b, tol)? {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether two pieces of `body` share material: a solid closed inside another's by a stitch of
+/// loose faces at `tol`. `false` too where they only touch or it could not be worked out, as for
+/// [`first_overlap`].
+///
+/// # Errors
+///
+/// The watch's or the caller's stop.
+pub fn pieces_overlap(body: &Body, tol: f64) -> Result<bool> {
+    let Some(pieces) = solid_pieces(body)? else { return Ok(false) };
+    for [i, j] in crate::ops::overlapping_piece_pairs(&pieces) {
+        if let (Some(a), Some(b)) = (pieces.get(i), pieces.get(j))
+            && share_material(a, b, tol)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The solids `body` is made of, each with its voids, or `None` where they can't be told. Errors
+/// only on a stop.
+fn solid_pieces(body: &Body) -> Result<Option<Vec<Body>>> {
+    match pieces_with_voids(body) {
+        Err(e) if stop(&e) => Err(e),
+        Err(e) => {
+            log::debug!("overlap: a body could not be cut into its solids: {e}");
+            Ok(None)
+        }
+        Ok(pieces) => Ok(Some(pieces)),
+    }
+}
+
+/// [`solid_pieces`], an error where they can't be told.
+///
+/// The record of a stitched hollow solid can list a void's shell as a material region of its own,
+/// so [`Body::lumps`] gives the solid without its void and the shell alone, facing inward (a
+/// negative volume). Such a shell is put back with the smallest solid around it.
+fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
+    let lumps = body.lumps()?;
+    if lumps.len() < 2 {
+        return Ok(lumps);
+    }
+    let volumes = lumps.iter().map(signed_volume).collect::<Result<Vec<f64>>>()?;
+    let (sum, size) = volumes.iter().fold((0.0f64, 0.0f64), |(sum, size), v| (sum + v, size + v.abs()));
+    // A piece missing, or one measured the wrong way round.
+    let whole = body.validated_volume()?;
+    let astray = (sum - whole).abs();
+    if !astray.is_finite() || astray > 1e-6 * size {
+        return Err(KernelError::Failed(format!("the pieces' volumes {volumes:?} do not add up to the body's, {whole}")));
+    }
+    if volumes.iter().all(|v| *v > 0.0) {
+        return Ok(lumps);
+    }
+    let (mut solids, voids): (Vec<_>, Vec<_>) = volumes.into_iter().zip(&lumps).enumerate().partition(|(_, (volume, _))| *volume > 0.0);
+    solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
+    let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
+    for (k, (_, void)) in voids {
+        let points: Vec<Vec3> = void.area_samples(void.size().max(1e-6) / 4.0, 64)?.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let mut around = None;
+        for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
+            if surrounds(solid, void, &points)? {
+                around = Some(group);
+                break;
+            }
+        }
+        let Some(group) = around else { return Err(KernelError::Failed("no solid lies around a void".into())) };
+        group.push(k);
+    }
+    body.parts(&groups)
+}
+
+/// The volume `piece` encloses, negative where its shell faces inward: the integration of a curved
+/// one refuses that, so it is measured turned over.
+fn signed_volume(piece: &Body) -> Result<f64> {
+    match piece.validated_volume() {
+        Err(e) if !stop(&e) => Ok(-crate::repair::turned_over(piece)?.validated_volume()?),
+        volume => volume,
+    }
+}
+
+/// Whether the shell of `void`, on which `points` lie, is in the material of `solid`: it may touch
+/// the solid's skin.
+fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
+    let (inner, outer) = (void.exact_bounds()?, solid.exact_bounds()?.inflated(solid.tolerance().max(void.tolerance())));
+    if !outer.contains(inner.min) || !outer.contains(inner.max) {
+        return Ok(false);
+    }
+    let classes = solid.classify_points(points)?;
+    Ok(classes.contains(&PointClass::Inside) && !classes.contains(&PointClass::Outside))
+}
+
+/// Whether `e`, or the watch, says to stop.
+fn stop(e: &KernelError) -> bool {
+    crate::watch::stopped() || matches!(e, KernelError::Stopped(_))
+}
+
+/// The most material two solids that touch share, as a share of their volumes together: a stitch
+/// counts it twice, so its volume is wrong by as much.
+const TOUCH_SHARE: f64 = 1e-5;
+
+/// How far (mm) two solids that touch may be into each other whatever the tolerance.
+const TOUCH_DEPTH: f64 = 0.01;
+
+/// Whether two solids sharing the material `shared`, measured as `part`, only touch: they are into
+/// each other by no more than a stitch takes for one place anyway (a millionth of their size, or
+/// their own tolerance where that is wider), or by no more than [`TOUCH_DEPTH`] or `tol` and so
+/// little that the sewn body has the right volume. Parts of an import are often that far off.
+///
+/// The volume alone can't tell: a thin wire right through a plate shares little with it. Nor can how
+/// thick the shared part is: that wire's is as thin as the wire. So no point taken on it may be
+/// deeper under the skin of either solid, nor, for a tolerance as wide as a plate is thick, deeper
+/// than a quarter of that solid's mean thickness: a pin right through is half the plate deep. Where
+/// the depth can't be measured they are taken to overlap.
+fn only_touch(part: &crate::MassMeasure, shared: &Body, (a, b): (&Body, &Body), tol: f64) -> Result<bool> {
+    let one_place = (1e-6 * a.size().max(b.size()) + 1e-6).max(a.tolerance()).max(b.tolerance());
+    // A thin part's area is twice its face's, so it is `2 volume / area` thick.
+    if 2.0 * part.volume <= one_place * part.area {
+        return Ok(true);
+    }
+    let depth = if tol.is_finite() { tol.max(TOUCH_DEPTH) } else { TOUCH_DEPTH };
+    let (Ok(ma), Ok(mb)) = (crate::measure_mass(a), crate::measure_mass(b)) else { return Ok(false) };
+    if part.volume > TOUCH_SHARE * (ma.volume.abs() + mb.volume.abs()) {
+        return Ok(false);
+    }
+    for (solid, m) in [(a, &ma), (b, &mb)] {
+        // Its mean thickness is `2 volume / area`, as a thin part's.
+        let depth = depth.min(0.5 * m.volume.abs() / m.area);
+        match deepest(shared, solid) {
+            // As deep as that, to rounding, is within it.
+            Ok(d) if d <= depth * (1.0 + 1e-6) + 1e-9 => {}
+            Ok(_) => return Ok(false),
+            Err(e) if stop(&e) => return Err(e),
+            Err(e) => {
+                log::debug!("overlap: how deep two solids are into each other could not be measured: {e}");
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// How deep `shared`, material of `solid`, lies under its skin: the greatest exact distance to its
+/// faces from a corner of `shared` or a point taken on its faces. An error where a face gives no
+/// point or a point no distance.
+fn deepest(shared: &Body, solid: &Body) -> Result<f64> {
+    let mut points: Vec<[f64; 3]> = shared.record().vertices.iter().map(|v| Vec3::from(v.point).into()).collect();
+    let samples = shared.area_samples(shared.size().max(1e-6) / 8.0, 64)?;
+    points.extend(samples.points.iter().map(|p| p.point));
+    let faces: Vec<usize> = (0..solid.face_count()).collect();
+    let found: Option<Vec<f64>> = solid.closest_to_points(&faces, &points)?.into_iter().map(|c| c.map(|c| c.distance)).collect();
+    found
+        .filter(|_| samples.unsampled.is_empty())
+        .and_then(|d| d.into_iter().reduce(f64::max))
+        .ok_or_else(|| KernelError::Failed("a face of the shared part gave no point, or a point no distance".into()))
+}
+
+/// Whether two solids share material when sewn at `tol` ([`first_overlap`]).
+fn share_material(a: &Body, b: &Body, tol: f64) -> Result<bool> {
+    let disjoint = interiors_disjoint(a, b);
+    if disjoint == Some(true) {
+        return Ok(false);
+    }
+    // The certificate leaves most curved overlaps open: the part the two share decides. The boolean
+    // can fail or misread a pair in one order of the two only (#31908), so the other is tried too.
+    for (first, second) in [(a, b), (b, a)] {
+        let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(first, second, crate::BoolOp::Intersect)).0;
+        match shared.and_then(|part| part.map(|p| crate::measure_mass(&p).map(|m| (m, p))).transpose()) {
+            Ok(Some((part, body))) if !only_touch(&part, &body, (a, b), tol)? => match misread(&part, &body, a, b) {
+                None => return Ok(true),
+                Some(why) => log::debug!("overlap: {why}"),
+            },
+            Ok(_) => return Ok(false),
+            Err(e) if stop(&e) => return Err(e),
+            Err(e) => log::debug!("overlap: the part two solids share could not be made: {e}"),
+        }
+    }
+    Ok(disjoint == Some(false))
+}
+
+/// Why `shared`, measured as `part`, can't be what `a` and `b` share, or can't be checked. One as
+/// big as the smaller of them is looked at itself: what they share has all its material in both.
+fn misread(part: &crate::MassMeasure, shared: &Body, a: &Body, b: &Body) -> Option<String> {
+    let (Ok(ma), Ok(mb)) = (crate::measure_mass(a), crate::measure_mass(b)) else {
+        return Some("not checked: one of the two solids could not be measured".into());
+    };
+    if let Some(why) = overlap_out_of_bounds(part.volume, &part.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox)) {
+        return Some(why);
+    }
+    let whole = part.volume >= ma.volume.abs().min(mb.volume.abs()) * WHOLE_BODY_SHARE;
+    match whole.then(|| material_in_both(shared, a, b)).flatten() {
+        Some(true) => None,
+        Some(false) => Some("not checked: the shared part has material outside one of the two bodies; the boolean misread this pair".into()),
+        None => whole_body_overlap_contradicted(part.volume, part.centroid, (ma.volume, mb.volume), a, b),
+    }
+}
+
+/// Whether the points taken in the material of `shared` all lie inside both `a` and `b` (`true`),
+/// or one lies outside either (`false`). `None` when they can't tell: there are none, one lies on
+/// a face, or the kernel fails.
+fn material_in_both(shared: &Body, a: &Body, b: &Body) -> Option<bool> {
+    let points = shared.material_points(WHOLE_BODY_PROBE_FACES).ok()?;
+    let mut classes = a.classify_points(&points).ok()?;
+    classes.extend(b.classify_points(&points).ok()?);
+    if classes.contains(&PointClass::Outside) {
+        return Some(false);
+    }
+    (!classes.is_empty() && classes.iter().all(|&c| c == PointClass::Inside)).then_some(true)
+}
+
+/// Why a shared part of this volume and box can't be that of two bodies of these volumes and
+/// boxes: it is no bigger than the smaller body and lies inside both boxes. A boolean that
+/// misreads a pair can hand back a whole body (#21553). `None`: the part fits.
+pub fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
+    let smaller = va.abs().min(vb.abs());
+    let size = ba.diagonal().max(bb.diagonal()).max(1.0);
+    if volume > smaller * (1.0 + 1e-6) + 1e-9 * size.det_powi(3) {
+        return Some(format!(
+            "not checked: the shared part measured {volume:.3} mm³, more than the smaller body's {smaller:.3} mm³; the boolean misread this pair"
+        ));
+    }
+    let tol = 1e-6 * size;
+    let axes = [
+        (bbox.min.x, bbox.max.x, ba.min.x.max(bb.min.x), ba.max.x.min(bb.max.x)),
+        (bbox.min.y, bbox.max.y, ba.min.y.max(bb.min.y), ba.max.y.min(bb.max.y)),
+        (bbox.min.z, bbox.max.z, ba.min.z.max(bb.min.z), ba.max.z.min(bb.max.z)),
+    ];
+    if !axes.iter().all(|&(min, max, low, high)| min >= low - tol && max <= high + tol) {
+        return Some("not checked: the shared part reaches outside where the two bodies' boxes overlap; the boolean misread this pair".into());
+    }
+    None
+}
+
+/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
+pub const WHOLE_BODY_PROBE_FACES: usize = 64;
+
+/// The share of the smaller body's volume from which an overlap claims the whole of it.
+const WHOLE_BODY_SHARE: f64 = 1.0 - 1e-3;
+
+/// Verifies a claimed whole-body overlap (`volume >= 0.999 * min(va, vb)`) via exact point
+/// classification: if the boolean claims that essentially all of the smaller body sits inside the
+/// other body, at least one point in the smaller body's material must not classify strictly
+/// [`PointClass::Outside`] the enclosing body.
+///
+/// The points are the kernel's, one just under each face of the smaller body
+/// ([`Body::material_points`]), so they lie in its material whatever its
+/// shape: in the walls of a hollow tube, whose centre and box quarter points all fall in the hole.
+/// For these input-body probes only `all_outside` refuses the overlap, because a single outside
+/// probe under a tiny protrusion (such as a stem or chamfer tip clearing a plate) does not
+/// contradict a genuine 99.99%+ overlap. When the overlap claims 99.99%+ of the smaller body, the
+/// measured overlap's own `centroid` is also checked: it speaks against the claim if it lies
+/// strictly inside the smaller body yet strictly outside the other body.
+///
+/// Such points do not refuse an overlap that is short of the whole smaller body when they may lie
+/// in just the part it leaves out, such as a thin bore of the other body through a ball's centre
+/// ([`centre_left_out`]).
+///
+/// When no material point can be sampled (or `material_points` fails), the pair is reported as not
+/// checked rather than silently accepted.
+pub fn whole_body_overlap_contradicted(volume: f64, centroid: Vec3, (va, vb): (f64, f64), a: &Body, b: &Body) -> Option<String> {
+    let smaller_vol = va.abs().min(vb.abs());
+    if !smaller_vol.is_finite() || smaller_vol <= 0.0 || volume < smaller_vol * WHOLE_BODY_SHARE {
+        return None;
+    }
+    let (inner, outer) = if va.abs() <= vb.abs() { (a, b) } else { (b, a) };
+    if inner.is_mesh() || outer.is_mesh() || inner.is_surface() || outer.is_surface() {
+        return None;
+    }
+    let interior = match inner.material_points(WHOLE_BODY_PROBE_FACES) {
+        Ok(points) if !points.is_empty() => points,
+        Ok(_) => {
+            return Some(
+                "not checked: the shared part equals the whole smaller body, yet no material point of the smaller body could be sampled to verify it"
+                    .into(),
+            );
+        }
+        Err(e) => {
+            return Some(format!("not checked: the shared part equals the whole smaller body, and sampling its material points failed ({e})"));
+        }
+    };
+    // A failed or cancelled classification leaves the claim unverified, like failed sampling above; no
+    // exact body reaches this error in a test without a stub kernel.
+    let outer_classes = match outer.classify_points(&interior) {
+        Ok(classes) => classes,
+        Err(e) => {
+            return Some(format!(
+                "not checked: the shared part equals the whole smaller body, and classifying its material points against the other body failed ({e})"
+            ));
+        }
+    };
+    let all_outside = outer_classes.iter().all(|&c| c == PointClass::Outside);
+    let centroid_outside = (all_outside || volume >= smaller_vol * (1.0 - 1e-4))
+        && centroid.is_finite()
+        && inner.classify_point(centroid).ok() == Some(PointClass::Inside)
+        && outer.classify_point(centroid).ok() == Some(PointClass::Outside);
+    let may_be_left_out = centroid_outside && centre_left_out(centroid, smaller_vol - volume, inner, outer);
+    if (all_outside || centroid_outside) && !may_be_left_out {
+        return Some(
+            "not checked: the shared part equals the whole smaller body, yet its interior points classify outside the other body; the boolean misread this pair"
+                .into(),
+        );
+    }
+    None
+}
+
+/// Whether `centre`, inside `inner` and outside `outer`, may lie in just the volume `left_out` of
+/// `inner` that their overlap leaves out. A face of `outer` must then lie in the material of
+/// `inner`, so nearer than any of `inner` (none does for a pin in its bore), and the ball up to
+/// it, which they surely do not share, must fit in `left_out`: twice as much, for rounding, as a
+/// closed ball-shaped void is just such a ball. `false` too when nothing is left out, to the
+/// accuracy of measured volumes, or a distance can't be found.
+fn centre_left_out(centre: Vec3, left_out: f64, inner: &Body, outer: &Body) -> bool {
+    let to_faces = |body: &Body| {
+        let faces: Vec<usize> = (0..body.face_count()).collect();
+        point_closest(centre, body, Members::Faces(&faces)).ok().flatten().map(|d| d.distance)
+    };
+    let (Some(to_inner), Some(to_outer)) = (to_faces(inner), to_faces(outer)) else { return false };
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * to_outer.det_powi(3);
+    to_outer < to_inner * (1.0 - 1e-6) && ball <= 2.0 * left_out
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes
