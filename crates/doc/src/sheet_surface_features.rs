@@ -4525,10 +4525,16 @@ pub(crate) fn close_corners_on(
         let bridged = match bridged {
             Some(m) => {
                 let Some(Joint { a: ma, b: mb, kind: JointKind::Bend(mbend) }) = sheet.joints.get(m) else { continue };
-                let on = if ma.panel == p { ma } else { mb };
-                let at = (c1 - on.origin).dot(on.dir);
+                let (on, beyond) = if ma.panel == p { (ma, mb) } else { (mb, ma) };
+                let along = |c: Vec2, an: &Anchor| (c - an.origin).dot(an.dir);
+                let at = along(c1, on);
                 let end = nearer(at, mbend.length);
-                if (at - end).abs() > reach {
+                // Each of the two bends runs into that bend's line at that end. One that runs along
+                // it stands on the wall's far edge (a return on a low wall, beside a wall on the
+                // base): however near the corner that edge passes, the two don't meet there.
+                let into =
+                    |an: &Anchor, m: &Anchor| cross_lines((an.origin, an.dir), (m.origin, m.dir)).is_some_and(|c| (along(c, m) - end).abs() <= reach);
+                if (at - end).abs() > reach || !into(&on_p, on) || !into(&on_q, beyond) {
                     continue;
                 }
                 Some((m, at, end))

@@ -9715,6 +9715,54 @@ fn no_errors_or_warnings(s: &Session) -> bool {
     s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none())
 }
 
+/// A return on a wall whose edge runs along the wall's own bend meets the next wall nowhere, however
+/// low its wall is. Under 5 T high (12.5 mm here), a return bent less than 75 degrees was taken for
+/// a flange at the corner of the wall beside, and refused: "a rip's edge is not on its panel's
+/// outline".
+///
+/// The return adds the same metal to a low wall as to one 16 high, which 0.69.1 built. That is less
+/// by a fixed amount where the wall beside is there already, as the return then keeps clear of it.
+#[test]
+fn a_return_on_a_low_wall_beside_another_builds_as_on_a_high_one() {
+    for angle in [45, 60, 90] {
+        for wall_beside_first in [true, false] {
+            // The volume, folded and flat, of a 100 x 60 base with walls `height` high on two edges
+            // that meet, and a return on one of them if asked.
+            let tray = |height: f64, returned: bool| {
+                let mut s = Session::default();
+                run(
+                    &mut s,
+                    "sheet.manage_rules",
+                    json!({"name": "G", "thickness": "2.5 mm", "k_factor": 0.5, "bend_radius": "2.5 mm", "active": true}),
+                );
+                base(&mut s, 100.0, 60.0);
+                let beside = json!({"edges": [[50, 60, 2.5]], "height": height});
+                if wall_beside_first {
+                    run(&mut s, "sheet.flange", beside.clone());
+                }
+                run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2.5]], "height": height}));
+                if returned {
+                    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, height]], "height": 12, "angle": format!("{angle} deg")}));
+                }
+                if !wall_beside_first {
+                    run(&mut s, "sheet.flange", beside);
+                }
+                assert!(no_errors_or_warnings(&s), "{angle}, {height}: {:?}", s.model.results);
+                let folded = exact_volume(&s);
+                run(&mut s, "sheet.unfold", json!({}));
+                assert!(rel(exact_volume(&s), folded) < 1e-9, "{angle}, {height}: {} laid flat, not {folded}", exact_volume(&s));
+                folded
+            };
+            let adds = |height: f64| tray(height, true) - tray(height, false);
+            let high = adds(16.0);
+            // The lowest the wall's two bends leave room for is 5 + 5 at 90 degrees.
+            for height in [10.0, 12.4] {
+                assert!(rel(adds(height), high) < 1e-9, "{angle}, {height}: {} and {high}", adds(height));
+            }
+        }
+    }
+}
+
 /// The flanges of [`four_angles_in_one_feature`] (bottom, right, top, left): angles in degrees
 /// and heights.
 const FOUR_ANGLES: [f64; 4] = [75.0, 90.0, 105.0, 120.0];
