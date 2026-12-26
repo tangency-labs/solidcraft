@@ -685,8 +685,7 @@ impl SurfaceSheet {
             None => sketch_line(&self.sheet, &self.sketch_curves, r, a, b),
             Some((an, span)) => {
                 let outline_lines: Vec<(Vec2, Vec2)> = outline.iter().map(|(_, line)| *line).collect();
-                sketch_line(&self.sheet, &self.sketch_curves, r, a, b)
-                    .or_else(|| edge_of_bend(&self.sheet, &outline_lines, an, span, a, b))
+                sketch_line(&self.sheet, &self.sketch_curves, r, a, b).or_else(|| edge_of_bend(&self.sheet, &outline_lines, an, span, a, b))
             }
         };
         let edge = match made {
