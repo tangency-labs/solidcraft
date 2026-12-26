@@ -56,6 +56,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, holds_clear};
+use crate::sheet_surface_convert::{COUNTERSINK_IN_BEND, reaches_bend};
 use crate::sheet_surface_fold::face_to_face;
 use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
@@ -426,6 +427,17 @@ fn lean(b: &Body, f: usize, frame: &Rigid3, t: f64, tol: f64) -> Lean {
         Some(_) => Lean::Leaning,
         None => Lean::Unclassified,
     }
+}
+
+/// Whether the walls `group` of a cut are those of a flared hole with the conical faces `cone`, in
+/// a flat panel's `frame`: they hold the cone, and no wall but cones leans. A tapered slot's round
+/// ends are cones too, between flat walls that lean: it is no countersink, and is cut as its shadow.
+fn flares_from(b: &Body, group: &[usize], cone: &[usize], frame: &Rigid3, t: f64, tol: f64) -> bool {
+    group.iter().any(|f| cone.contains(f))
+        && group.iter().all(|f| {
+            matches!(face_surface(b, *f), Some(FaceSurface::Cone { .. }))
+                || matches!(lean(b, *f, frame, t, tol), Lean::Square | Lean::Parallel(_) | Lean::Slight | Lean::Unclassified)
+        })
 }
 
 /// A round that gives a flat panel material back can grow both broad faces. The face comparison
@@ -2643,6 +2655,13 @@ fn onto_panels(
             }
             taken.claimed.extend(crossing.iter().copied());
         }
+        // Unfolded, the countersinks of the whole flat, read as a panel's are: a panel's reading
+        // sees only those within its own chart, which one lying in a bend can be outside of.
+        let sunk = if sk.unfolded && flat.is_none() && walls.iter().any(|f| matches!(face_surface(now, *f), Some(FaceSurface::Cone { .. }))) {
+            on_panel(now, &qb, &sk.flat, t, &sk.regions, tol, level, None).map_err(|e| e.to_string())?.countersinks
+        } else {
+            Vec::new()
+        };
         let folded = Folded::new(carriers(sk, &dev, fold.as_ref(), &pieces)?, fold.as_ref(), t);
         let laps = match &fold {
             Some(fold) => face_to_face(&sk.sheet, fold, &dev, &pieces, t, &mut FlatWork::new()).map_err(|e| e.to_string())?,
@@ -2658,6 +2677,11 @@ fn onto_panels(
             let first = panels.next().flatten();
             if first.is_some() && panels.all(|i| i == first) {
                 continue;
+            }
+            // The shadow of a flared hole is a plain one as wide as its wide end: in a bend, which
+            // has no place for the cone, the hole is refused instead (#37943).
+            if sunk.iter().any(|(c, cone)| flares_from(now, &group, cone, &sk.flat, t, tol) && reaches_bend(&c.outer_loop(), &pieces)) {
+                return Err(COUNTERSINK_IN_BEND.into());
             }
             // A round can grow the two panel faces whose outlines meet the bend. Let the
             // panel's own reader keep the round when its walls run between those faces.

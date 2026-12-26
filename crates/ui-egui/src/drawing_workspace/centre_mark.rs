@@ -75,7 +75,7 @@ fn shaded(app: &SolveApp, view: u64) -> bool {
 pub(super) fn markable(app: &SolveApp, view: u64, edge: &Picked) -> bool {
     let Of::Edge(index) = edge.of else { return false };
     if matches!(edge.shape, Shape::Round(_)) {
-        return edge.has_centre(app);
+        return edge.has_centre(app, None);
     }
     let Ok(drawing) = app.session.drawing("drawing.inspect") else { return false };
     let Ok(resolved) = drawing.resolve_view(view) else { return false };
