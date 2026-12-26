@@ -171,10 +171,12 @@ impl<'a> Query<'a> {
     ///
     /// # Errors
     /// [`crate::Error::Refused`] for a `limit` that is not finite and above 0, a face the record
-    /// does not have, or one whose surface or trims cannot be read.
+    /// does not have, one whose surface or trims cannot be read, or one not known to lie closely
+    /// enough to the surface it is measured on; [`crate::Error::Cancelled`] when the token over
+    /// this thread's calls fires ([`crate::cancel`]).
     pub fn face_narrower_than(&self, f: usize, limit: f64) -> crate::Result<Option<FaceWidth>> {
         self.inner
-            .face_narrower_than(f, limit)
+            .face_narrower_than(f, limit, crate::cancel::current().as_ref())
             .map_err(crate::error::status)
             .map(|w| {
                 w.map(|w| FaceWidth {

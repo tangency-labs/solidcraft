@@ -99,9 +99,9 @@ pub trait BodyChecks: crate::Backend {
         let _ = body;
         Ok(None)
     }
-    /// The faces of `body` narrower than `limit` mm: where the largest circle that fits on the
-    /// face, measured straight through space, is smaller than that. A face the kernel cannot
-    /// measure is in [`Measured::failed`], never taken for a wide one.
+    /// The faces of `body` narrower than `limit` mm: where the largest circle found that fits on
+    /// the face, measured straight through space, is smaller than that ([`NarrowFace::width`]). A
+    /// face the kernel cannot measure is in [`Measured::failed`], never taken for a wide one.
     ///
     /// # Errors
     /// The record cannot be made, or the work was cancelled.

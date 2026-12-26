@@ -41,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Body", crat
          → verdict: sound (nothing found) | usable (notes only) | errors | null (no error found, but not everything was checked), \
          complete (every check ran on every body), bodies: [{body, closed (every edge has faces on both sides), errors, notes, findings: [{kind: invalid (the kernel's \
          check refuses the body) | crossing (an edge runs through the inside of a face; the first one found) | open_edge (a face on one side only: an error on a body \
-         that should be closed, a note on a surface body) | crowded_edge (used more than twice) | short_edge | narrow_face (the largest circle that fits on the face is \
+         that should be closed, a note on a surface body) | crowded_edge (used more than twice) | short_edge | narrow_face (the largest circle found that fits on the face is \
          smaller) | loose_edge (sampled along the edge), severity: error | note, edge?, face?, length_mm? (exact; of a narrow face its area over its width), width_mm? (of \
          a narrow face), gap_mm? (of a loose edge, to the exact face), at?: [x,y,z], why}] (errors first, at most 200), findings_total? (when the list is cut)}], \
          sampled: [kinds looked for at samples only], not_checked?: [{body, why}] (a mesh body, or a check that could not run). Exact geometry only (reads only: nothing is repaired or changed)",
