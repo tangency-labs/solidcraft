@@ -8551,7 +8551,8 @@ fn a_tilted_ball_is_cut_out_of_a_block_with_a_corner_beside_its_centre() {
         // with a corner 3 mm from its centre.
         assert_eq!(body.face_count(), 8, "{case}");
         let pi = std::f64::consts::PI;
-        let want = 16.0 * r.powi(3) - (pi * r.powi(3) / 3.0 - (h + k) * pi * r * r / 2.0 + 2.0 * r * h * k);
+        let r3 = r * r * r;
+        let want = 16.0 * r3 - (pi * r3 / 3.0 - (h + k) * pi * r * r / 2.0 + 2.0 * r * h * k);
         let got = volume(&s, "Block");
         assert!((got - want).abs() < 1e-9 * want, "{case}: {got} expected {want}");
     }
