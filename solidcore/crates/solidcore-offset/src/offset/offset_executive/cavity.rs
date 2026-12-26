@@ -27,13 +27,14 @@ use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{live_owned_surface_global_point_solve, PointClassType};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{
-    closest_to_points, face_classify_uv, face_normal_at_uv, face_parameters_at_point,
+    closest_to_members, closest_to_points, face_classify_uv, face_normal_at_uv,
+    face_parameters_at_point, Probe,
 };
-use crate::query::brep::BrepClassifier;
+use crate::query::brep::{evaluate_surface_normal, BrepClassifier};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
@@ -41,6 +42,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face;
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::{Brep, BrepId, EdgeId, EdgeuseId, FaceId, RegionId};
 
 const OP: &str = "offset::offset_executive::cavity::is_cavity_region";
@@ -188,6 +190,18 @@ const SAMPLED_WALLS: usize = 32;
 /// edge's gap and a solve's slack together stay well inside it.
 const CLEAR: f64 = 10.0;
 
+/// (not upstream, solidcraft#37404) The grid each open face gives points from in
+/// [`points_under_openings`].
+const OPEN_GRID: u32 = 9;
+
+/// (not upstream, solidcraft#37404) How far, in walls, the points of [`points_under_openings`] lie
+/// from the edges of an open face.
+const FROM_EDGE: [f64; 5] = [1.0, 1.02, 1.08, 1.25, 1.6];
+
+/// (not upstream, solidcraft#37404) How far, in walls, the points of [`points_under_openings`] lie
+/// under their face: just under it, and clear of a boundary there made loosely.
+const UNDER: [f64; 2] = [0.002, 0.25];
+
 const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 
 /// (not upstream, solidcraft#32440) A point that `cavity`, the regions an inset of `body` by
@@ -198,9 +212,9 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// wall (a face of `body` not in `open`), or, where two walls meet at a concave edge or vertex,
 /// in the mitre the cavity's sharp corner leaves there beyond the arc a ball would roll. A
 /// point in such a mitre has its nearest point on each of the two walls on that edge or vertex,
-/// so the two nearest points are one. A point of `body` farther than `wall` from every wall,
-/// whose nearest points on two walls are never one, is therefore hollow in every correct
-/// shell. The points kept here pass both rules by a margin of [`CLEAR`] times the largest
+/// so the two nearest points are one, and between two planes it lies less than `wall` behind
+/// both. A point of `body` farther than `wall` from every wall, that is in no such mitre, is
+/// therefore hollow in every correct shell. The points kept here pass both rules by a margin of [`CLEAR`] times the largest
 /// tolerance at stake (`fit`, to which the offsets are made, and the tolerances of both bodies),
 /// and they count only where the classification puts them in material of `body` and in a void
 /// region of `cavity`, never on a boundary. A correct cavity has none, so it is never refused;
@@ -218,8 +232,11 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// stepped `wall` and two margins into `body` along the face's normal. Every wall's nearest
 /// point to each is solved on the exact trimmed face (`closest_to_points`), and a point within
 /// `wall` and a margin of a wall, or whose nearest points on two walls lie within a margin of
-/// each other, is dropped. The queries run on a copy of `body`, so the trims they make lazily
-/// stay off the input.
+/// each other in what can be a mitre, is dropped. The queries run on a copy of `body`, so the
+/// trims they make lazily stay off the input.
+///
+/// `tried`, where the caller knows the places to look at, takes the place of the points of the
+/// walls; they pass the same rules.
 ///
 /// # Errors
 ///
@@ -232,6 +249,7 @@ pub(super) fn solid_where_hollow(
     wall: f64,
     fit: f64,
     cavity: &Brep,
+    tried: Option<Vec<Point3>>,
 ) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
@@ -245,7 +263,10 @@ pub(super) fn solid_where_hollow(
     if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
         return Ok(None);
     }
-    let points = stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
+    let points = match tried {
+        Some(points) => points,
+        None => stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?,
+    };
     let pairs = concave_pairs(kernel, &mut body, &walls)?;
     let points = clear_of_walls(
         kernel,
@@ -256,6 +277,10 @@ pub(super) fn solid_where_hollow(
         wall + margin,
         margin,
     )?;
+    // copies the second look at a point runs on, as the classifiers hold these
+    let mut asked = body.clone_standing_for_self()?;
+    let rims = open_rims(&body, &walls, open)?;
+    let mut apart_from_cavity: Option<Brep> = None;
     let mut in_body = BrepClassifier::of_brep(&body);
     let mut in_cavity = BrepClassifier::of_brep(cavity);
     let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
@@ -265,10 +290,238 @@ pub(super) fn solid_where_hollow(
         if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
             && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
         {
-            return Ok(Some(p));
+            let copy = match apart_from_cavity.as_mut() {
+                Some(copy) => copy,
+                None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),
+            };
+            let explained = beside_nearest(kernel, copy, p, margin)? == Some(true)
+                || in_sharp_corner(kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin)?;
+            if !explained {
+                return Ok(Some(p));
+            }
         }
     }
     Ok(None)
+}
+
+/// (not upstream, solidcraft#37404) Whether `p` lies on the material side of the face of `b`
+/// nearest to it: `None` where its nearest point is on an edge or cannot be read, or where the
+/// nearest faces disagree.
+///
+/// It is asked beside the classification, whose rays run along the axes: one that grazes a long
+/// curved wall can come out on the wrong side of it.
+fn beside_nearest(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    p: Point3,
+    within: f64,
+) -> Result<Option<bool>> {
+    let mut near = Vec::new();
+    for f in bp1::faces(b, None)? {
+        kernel.check_cancelled(OP_SOLID)?;
+        near.extend(nearest(kernel, b, f, p)?.map(|(distance, foot)| (f, distance, foot)));
+    }
+    let least = near.iter().map(|n| n.1).fold(f64::INFINITY, f64::min);
+    let mut inside = None;
+    for (f, distance, foot) in near.into_iter().filter(|n| n.1 <= least + within) {
+        let Some((uv, normal)) = normal_at(kernel, b, f, foot, within)? else {
+            return Ok(None);
+        };
+        if ignored(face_classify_uv(kernel, b, f, uv))? != Some(PointClassType::Face) {
+            return Ok(None);
+        }
+        let depth = (foot - p).dot(normal);
+        // the nearest point of a face away from its edges lies along its normal
+        if depth.abs() < 0.5 * distance {
+            return Ok(None);
+        }
+        let here = depth > 0.0;
+        if inside.is_some_and(|there| there != here) {
+            return Ok(None);
+        }
+        inside = Some(here);
+    }
+    Ok(inside)
+}
+
+/// The distance from `p` to face `f` of `b` as it is trimmed, and its nearest point there; `None`
+/// where the solve fails.
+fn nearest(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    p: Point3,
+) -> Result<Option<(f64, Point3)>> {
+    let id = BrepId::from_index(0);
+    let found = ignored(closest_to_points(kernel, b, id, &[f], &[p]))?.unwrap_or_default();
+    for one in found {
+        if let Some(near) = ignored(one)? {
+            return Ok(Some((near.distance, near.on_members)));
+        }
+    }
+    Ok(None)
+}
+
+/// The parameters of `foot`, a point of face `f` of `b` to `within`, and the normal out of the
+/// body there; `None` where either cannot be read.
+///
+/// The normal is the surface's as it evaluates, not the enclosed one of [`face_normal_at_uv`]:
+/// that has none on the knot lines of an offset surface, and the walls of a cavity in a curved
+/// body are such surfaces.
+fn normal_at(
+    kernel: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    foot: Point3,
+    within: f64,
+) -> Result<Option<(Point2, Vec3)>> {
+    let Some(uv) = ignored(face_parameters_at_point(kernel, b, f, foot, within))?.flatten() else {
+        return Ok(None);
+    };
+    let Some(out) = face::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let sign = match b.faceuse(out)?.orientation {
+        OrientType::Same => 1.0,
+        OrientType::Opposite => -1.0,
+        OrientType::Unknown => return Ok(None),
+    };
+    let found = ignored(evaluate_surface_normal(
+        kernel,
+        b.face(f)?.surface.as_ref(),
+        uv,
+    ))?;
+    let Some(normal) = found.map(Vec3::unitize).transpose().ok().flatten() else {
+        return Ok(None);
+    };
+    Ok(Some((uv, normal * sign)))
+}
+
+/// The edges the walls share with the faces `open`, each with its wall and that wall's use of it
+/// on the outer side of `body`.
+fn open_rims(
+    body: &Brep,
+    walls: &[FaceId],
+    open: &[FaceId],
+) -> Result<Vec<(FaceId, EdgeId, EdgeuseId)>> {
+    let mut rims = Vec::new();
+    for e in bp1::edges(body, None)? {
+        let mut opens = false;
+        let mut uses = Vec::new();
+        for u in edge::edgeuses(body, e, None, None)? {
+            let (Some(f), on) = (eu::face(body, u)?, eu::faceuse(body, u)?) else {
+                continue;
+            };
+            opens |= open.contains(&f);
+            if walls.contains(&f) && on.is_some() && on == face::outer_faceuse(body, f)? {
+                uses.push((f, e, u));
+            }
+        }
+        if opens {
+            rims.extend(uses);
+        }
+    }
+    Ok(rims)
+}
+
+/// Whether `p` lies past the edge `e` of a wall, which uses it as `u`: `foot`, the wall's nearest
+/// point to `p`, is on the edge, and at an end of the edge `p` lies on the side of it the wall is
+/// not on.
+fn past_edge(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    (e, u): (EdgeId, EdgeuseId),
+    foot: Point3,
+    p: Point3,
+    within: f64,
+) -> Result<bool> {
+    let id = BrepId::from_index(0);
+    let probe = Probe::Point(foot);
+    let on = ignored(closest_to_members(kernel, body, id, &[], &[e], probe))?;
+    if on.is_none_or(|on| on.distance > within) {
+        return Ok(false);
+    }
+    let span = edge::interval(body, e)?;
+    for part in [0.0, 1.0] {
+        let t = span.evaluate(part);
+        let options = BinormalOptions::default();
+        let Some(end) = ignored(evaluate_binormal(kernel, body, u, t, false, &options))? else {
+            continue;
+        };
+        if end.point.distance(foot) <= within {
+            return Ok((p - foot).dot(end.binormal) < 0.0);
+        }
+    }
+    Ok(true)
+}
+
+/// (not upstream, solidcraft#37404) Whether a correct shell of `body` can leave `p` solid though
+/// it lies farther than `wall` from every one of `walls`. The offset of a wall runs on past the
+/// wall's edges, so there are two such places:
+///
+/// - where two walls of `pairs` meet at a concave edge, all that lies less than `wall` behind
+///   both of them. Where they cross at a small angle this corner reaches many walls past the edge,
+///   and the edge can end before it does: then only one of the two nearest points is on both;
+/// - past the edge of a wall with an open face, one of `rims`, all that lies less than `wall`
+///   behind the wall, up to the open face.
+///
+/// How far `p` lies behind a wall is read along the normal at the wall's nearest point. A curved
+/// wall bends away from that plane, so there what the depth lacks of the distance must fit in
+/// once more. A wall whose normal cannot be read counts as one `p` is not deep behind, and where a
+/// nearest point cannot be solved, nothing is said against the shell.
+#[allow(clippy::too_many_arguments)]
+fn in_sharp_corner(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    walls: &[FaceId],
+    rims: &[(FaceId, EdgeId, EdgeuseId)],
+    pairs: &[(FaceId, FaceId)],
+    p: Point3,
+    wall: f64,
+    margin: f64,
+) -> Result<bool> {
+    let clear = wall + margin;
+    // the walls `p` is not a full wall behind, their nearest points, and whether `p` lies in
+    // front of their plane
+    let mut shallow: Vec<(FaceId, Point3, bool)> = Vec::new();
+    for &f in walls {
+        kernel.check_cancelled(OP_SOLID)?;
+        let Some((distance, foot)) = nearest(kernel, body, f, p)? else {
+            return Ok(true);
+        };
+        let flat = plane_normal(kernel, body, f)?;
+        let normal = match flat {
+            Some(normal) => Some(normal),
+            None => normal_at(kernel, body, f, foot, margin)?.map(|(_, normal)| normal),
+        };
+        let depth = normal.map(|n| (foot - p).dot(n));
+        let deep = depth.is_some_and(|depth| {
+            depth >= clear && (flat.is_some() || 2.0 * depth >= clear + distance)
+        });
+        if deep {
+            continue;
+        }
+        let in_front = flat.is_some() && depth.is_some_and(|depth| depth <= 0.0);
+        if !in_front {
+            for &(_, e, u) in rims.iter().filter(|rim| rim.0 == f) {
+                if past_edge(kernel, body, (e, u), foot, p, margin)? {
+                    return Ok(true);
+                }
+            }
+        }
+        for &(g, other, before) in &shallow {
+            if !pairs.contains(&(f, g)) || in_front && before {
+                continue;
+            }
+            for (on, point) in [(g, foot), (f, other)] {
+                if nearest(kernel, body, on, point)?.is_some_and(|(gap, _)| gap <= margin) {
+                    return Ok(true);
+                }
+            }
+        }
+        shallow.push((f, foot, in_front));
+    }
+    Ok(false)
 }
 
 /// The largest of `b`'s tolerance and its faces', edges' and vertices'.
@@ -344,6 +597,99 @@ fn stepped_points(
             };
             if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
                 points.push(on - normal.value * step);
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// (not upstream, solidcraft#37404) Points of `body` just under the faces `open`, for
+/// [`solid_where_hollow`]: every correct shell hollows those that lie clear of the walls. A hole
+/// whose wall just reaches an opening parts the hollow there into pockets, and one in the corner
+/// between that wall and a side can be too small for the walls' own points to meet.
+///
+/// They are the points of an [`OPEN_GRID`] by [`OPEN_GRID`] grid over each open face, and, from
+/// three places on each of its edges, those [`FROM_EDGE`] walls in from it. At most
+/// [`SAMPLED_WALLS`] faces and as many edges of each give points.
+///
+/// # Errors
+///
+/// Those of the copy, the topology queries and the cancel token; a point whose evaluation fails
+/// is left out.
+pub(super) fn points_under_openings(
+    kernel: &Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<Point3>> {
+    let mut body = body.clone_standing_for_self()?;
+    let margin = CLEAR * largest_tolerance(&body)?;
+    let depths = UNDER.map(|share| (share * wall).max(4.0 * margin));
+    let mut points = Vec::new();
+    for &f in open.iter().take(SAMPLED_WALLS) {
+        kernel.check_cancelled(OP_SOLID)?;
+        let Some(out) = face::outer_faceuse(&body, f)? else {
+            continue;
+        };
+        let domain = body.face(f)?.uv_domain;
+        let (lo, hi) = (domain.min(), domain.max());
+        let at = |a: f64, b: f64, k: u32| a + (b - a) * f64::from(k) / f64::from(OPEN_GRID + 1);
+        let mut uvs = Vec::new();
+        for i in 1..=OPEN_GRID {
+            for j in 1..=OPEN_GRID {
+                uvs.push(Point2::new(at(lo.x, hi.x, i), at(lo.y, hi.y, j)));
+            }
+        }
+        // a point of each edge at three places, with the way the edge runs there
+        let mut on_edges = Vec::new();
+        for e in face_edges(&body, f)?.into_iter().take(SAMPLED_WALLS) {
+            let Some(curve) = edge::curve(&body, e)? else {
+                continue;
+            };
+            let along = edge::interval(&body, e)?;
+            for share in [0.25, 0.5, 0.75] {
+                let ends = (
+                    ignored(curve.evaluate_point(kernel, along.evaluate(share - 0.01)))?,
+                    ignored(curve.evaluate_point(kernel, along.evaluate(share + 0.01)))?,
+                );
+                if let (Some(before), Some(after)) = ends {
+                    let way = after - before;
+                    on_edges.push((before + way * 0.5, way));
+                }
+            }
+        }
+        for (on, way) in on_edges {
+            let Some(uv) =
+                ignored(face_parameters_at_point(kernel, &mut body, f, on, wall))?.flatten()
+            else {
+                continue;
+            };
+            let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
+                continue;
+            };
+            let Ok(across) = normal.value.cross(way).unitize() else {
+                continue;
+            };
+            for step in FROM_EDGE {
+                for side in [across, -across] {
+                    let p = on + side * (step * wall + 2.0 * margin);
+                    let uv = ignored(face_parameters_at_point(kernel, &mut body, f, p, wall))?;
+                    uvs.extend(uv.flatten());
+                }
+            }
+        }
+        for uv in uvs {
+            if ignored(face_classify_uv(kernel, &mut body, f, uv))? != Some(PointClassType::Face) {
+                continue;
+            }
+            let Some(normal) = ignored(face_normal_at_uv(kernel, &body, f, uv, out))? else {
+                continue;
+            };
+            let Some(surface) = body.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if let Some(on) = ignored(surface.evaluate_point(kernel, uv))? {
+                points.extend(depths.map(|down| on - normal.value * down));
             }
         }
     }
@@ -445,9 +791,33 @@ pub(super) fn has_ball_zone(body: &Brep) -> Result<bool> {
     Ok(false)
 }
 
+/// A wall, its nearest point to a point, and how far behind the wall's plane that point lies, where
+/// the wall is a plane.
+type Foot = (FaceId, Point3, Option<f64>);
+
+/// The normal of the planar face `f` of `body`, out of the body; `None` for another surface or
+/// where it has none.
+fn plane_normal(kernel: &Kernel, body: &Brep, f: FaceId) -> Result<Option<Vec3>> {
+    let planar = matches!(
+        body.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    );
+    let Some(out) = face::outer_faceuse(body, f)?.filter(|_| planar) else {
+        return Ok(None);
+    };
+    let uv = body.face(f)?.uv_domain.mid();
+    Ok(ignored(face_normal_at_uv(kernel, body, f, uv, out))?.map(|n| n.value))
+}
+
 /// The `points` whose nearest point on every one of `walls` is at least `clear` away, and whose
-/// nearest points on no two walls of `pairs` lie within `margin` of each other: each wall's nearest
-/// point solved on the exact trimmed face. A point whose solve fails is dropped.
+/// nearest points on no two walls of `pairs` lie within `margin` of each other in what can be a
+/// mitre: each wall's nearest point solved on the exact trimmed face. A point whose solve fails is
+/// dropped.
+///
+/// Two walls whose nearest point is one, on their common edge, leave a mitre beyond the arc about
+/// it. Between two planes the mitre ends on their offsets, so a point `clear` or more behind
+/// either plane is past it and is kept: over a slot, most of the hollow has its nearest point on
+/// an edge of the slot.
 fn clear_of_walls(
     kernel: &mut Kernel,
     body: &mut Brep,
@@ -458,10 +828,10 @@ fn clear_of_walls(
     margin: f64,
 ) -> Result<Vec<Point3>> {
     let id = BrepId::from_index(0);
-    let mut tried: Vec<(Point3, Vec<(FaceId, Point3)>)> =
-        points.into_iter().map(|p| (p, Vec::new())).collect();
+    let mut tried: Vec<(Point3, Vec<Foot>)> = points.into_iter().map(|p| (p, Vec::new())).collect();
     for &g in walls {
         kernel.check_cancelled(OP_SOLID)?;
+        let normal = plane_normal(kernel, body, g)?;
         let live: Vec<Point3> = tried.iter().map(|(p, _)| *p).collect();
         if live.is_empty() {
             break;
@@ -472,11 +842,17 @@ fn clear_of_walls(
             let Some(near) = ignored(one)? else {
                 continue;
             };
-            let apart = |&(f, foot): &(FaceId, Point3)| {
-                !pairs.contains(&(f, g)) || foot.distance(near.on_members) > margin
+            let foot = near.on_members;
+            let depth = normal.map(|n| (foot - p).dot(n));
+            let apart = |&(f, other, other_depth): &Foot| {
+                !pairs.contains(&(f, g))
+                    || other.distance(foot) > margin
+                    || depth
+                        .zip(other_depth)
+                        .is_some_and(|(a, b)| a.max(b) >= clear)
             };
             if near.distance >= clear && feet.iter().all(apart) {
-                feet.push((g, near.on_members));
+                feet.push((g, foot, depth));
                 kept.push((p, feet));
             }
         }

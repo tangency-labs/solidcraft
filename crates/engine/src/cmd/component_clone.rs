@@ -29,6 +29,21 @@ fn proof_work(members_a: usize, members_b: usize) -> Result<()> {
     Ok(())
 }
 
+/// Whether the copy's body is the original's own shape where the original's was: the same record
+/// (and, for a mesh body, the same mesh) under the same body offset. Nothing was rebuilt, so there
+/// is nothing to measure. A body made again (from STEP, an imported mesh, whose copy gets a mesh of
+/// its own, or by features that came out differently) is not, and is measured.
+fn copied_exactly(original: &solidcraft_kernel::Body, from: Option<&Mat>, copy: &solidcraft_kernel::Body, to: Option<&Mat>) -> bool {
+    from.unwrap_or(&solidcraft_doc::IDENTITY) == to.unwrap_or(&solidcraft_doc::IDENTITY)
+        && (original.same_shape(copy) || (!original.is_mesh() && !copy.is_mesh() && original.same_content(copy)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Copied bodies this thread has measured against their originals.
+    static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn closest_boundary(body: &Body, point: Vec3) -> Result<Option<BodyDistance>> {
     let faces: Vec<_> = (0..body.face_count()).collect();
     Ok(solidcraft_kernel::point_closest(point, body, Members::Faces(&faces))?)
@@ -1981,7 +1996,7 @@ fn build_to(
                 }
             }
         }
-        for id in feature.kind.feature_body_ids() {
+        for id in feature.feature_body_ids() {
             if !features.contains_key(&id.0) {
                 notices.push(format!("{} retains external feature reference {id}", feature.name));
             }
@@ -2175,8 +2190,13 @@ fn build_to(
     for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b))) {
         let new = bodies.get(&body.name).ok_or_else(|| bad(CMD, format!("body {} has no clone identity", body.name)))?;
         let cloned = copied_bodies.get(new.as_str()).ok_or_else(|| bad(CMD, format!("copy did not reproduce body {}", body.name)))?;
-        let a = solidcraft_kernel::transform_matrix(&body.body, *source.model_body_offset(body).unwrap_or(&solidcraft_doc::IDENTITY))?;
-        let b = solidcraft_kernel::transform_matrix(&cloned.body, *scratch.doc.model_body_offset(cloned).unwrap_or(&solidcraft_doc::IDENTITY))?;
+        let (from, to) = (source.model_body_offset(body), scratch.doc.model_body_offset(cloned));
+        // Measuring and meshing both bodies takes most of a large paste (#35940).
+        if copied_exactly(&body.body, from, &cloned.body, to) {
+            continue;
+        }
+        let a = solidcraft_kernel::transform_matrix(&body.body, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
+        let b = solidcraft_kernel::transform_matrix(&cloned.body, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
         // The copy holds the very record the source has where it stands: every measure below would
         // agree, and measuring takes most of a large paste. `cloned`, not `b`: moving a body by
         // nothing can still round its record.
@@ -2184,6 +2204,8 @@ fn build_to(
         if in_place && !a.is_mesh() && !cloned.body.is_mesh() && a.same_content(&cloned.body) {
             continue;
         }
+        #[cfg(test)]
+        MEASURED.set(MEASURED.get() + 1);
         let ma = solidcraft_kernel::measure(&a)?;
         let mb = solidcraft_kernel::measure(&b)?;
         let tolerance = 1e-5 * (1.0 + ma.bbox.diagonal()) + ma.bbox.scaled_corner_lengths(64. * f64::EPSILON);
@@ -2221,12 +2243,13 @@ fn build_to(
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
     }
-    // What marks the source placement's bodies (hidden, locked, see-through), marks its copy's (#25107).
-    let marks = crate::occurrences::BodyMarks::of(&s.visibility);
-    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none())
-        && (!marks.is_empty() || !s.visibility.hidden_sketch_copies.is_empty())
-    {
+    // What marks the source placement's bodies (hidden, locked, see-through), marks its copy's
+    // (#25107), and the parts and folders hidden inside it are hidden in the copy (#37526).
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
         let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
+        // (the copy's components have no browser groups)
+        scratch.hide_copied_placements((&from, &clone_path), false, |o| occurrences.get(&o).copied());
+        let marks = crate::occurrences::BodyMarks::of(&s.visibility);
         if !marks.is_empty() {
             let before = s.placed_body_names();
             scratch.mark_copied_bodies(&before, &marks, (&from, &clone_path), |b| bodies.get(b).cloned(), |o| occurrences.get(&o).copied());

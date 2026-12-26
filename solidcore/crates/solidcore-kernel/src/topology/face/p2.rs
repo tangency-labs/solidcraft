@@ -4890,6 +4890,82 @@ mod tests {
     }
 
     #[test]
+    fn straight_piece_handles_subnormal_and_degenerate_v_spans() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+
+        let p = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        // A linear-in-v ruled surface whose width changes linearly with `v`.
+        let ruled = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &[
+                    Point3::new(0.0, 0.0, 2.0),
+                    Point3::new(0.0, 1.0, 2.0),
+                    Point3::new(1.0, 0.0, 2.0),
+                    Point3::new(3.0, 1.0, 2.0),
+                ],
+                form: BSplineSurfaceForm::default(),
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::default(),
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let lay = PrecisePropertyLayout::new(PPF_ALL);
+        let k = Kernel::default();
+        for (name, surface) in [("plane", &p), ("ruled", &ruled)] {
+            for v1 in [7.863_850_628_6e-314, f64::from_bits(1)] {
+                let v0 = 0.0;
+                let plain = OdeIsoCurveLength::new(&k, surface, 0.5, Vec3::ZERO, 0.0, &lay);
+                let straight = OdeIsoCurveLength::new(&k, surface, 0.5, Vec3::ZERO, 0.0, &lay)
+                    .with_straight_piece(v0, v1)
+                    .unwrap();
+                for v in [v0, 0.5 * (v0 + v1), v1] {
+                    let mut want = vec![0.0; lay.num_components + 1];
+                    let mut got = vec![0.0; lay.num_components + 1];
+                    plain.evaluate(v, &mut want).unwrap();
+                    straight.evaluate(v, &mut got).unwrap();
+                    assert!(
+                        got.iter().all(|x| x.is_finite()),
+                        "{name} v1={v1:e} v={v:e}: non-finite {got:?}"
+                    );
+                    for (g, w) in got.iter().zip(&want) {
+                        let scale = w.abs().max(1.0);
+                        assert!(
+                            (g - w).abs() <= 1e-12 * scale,
+                            "{name} v1={v1:e} v={v:e}: {g} vs {w}"
+                        );
+                    }
+                }
+            }
+            let deg = OdeIsoCurveLength::new(&k, surface, 0.5, Vec3::ZERO, 0.0, &lay)
+                .with_straight_piece(1.0, 1.0)
+                .unwrap();
+            assert!(!deg.is_polynomial(), "{name} (1.0, 1.0)");
+            let mut got = vec![0.0; lay.num_components + 1];
+            deg.evaluate(1.0, &mut got).unwrap();
+            assert!(
+                got.iter().all(|x| x.is_finite()),
+                "{name} (1.0, 1.0): {got:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rescue_surface_owner_restores() {
         let mut s = plane();
         let owner = ObjectRef {

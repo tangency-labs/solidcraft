@@ -1,0 +1,1 @@
+make: a loft whose only side wall folds or crosses itself is refused (#33629)
