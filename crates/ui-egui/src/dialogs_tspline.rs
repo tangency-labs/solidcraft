@@ -135,6 +135,12 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == "surface.tspline").then(|| (Kind::Tspline(Tspline::default()), inputs(0)))
 }
 
+/// The marks stand on the picked rim, and go with it.
+fn forget_marks(k: &mut Tspline) {
+    k.marks.clear();
+    (k.hover, k.menu, k.drag, k.dropped) = (None, None, None, None);
+}
+
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &mut Vec<SelInput>) -> bool {
     let doc = &app.session.doc;
     let eval = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
@@ -144,9 +150,10 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &m
     // Another start picks other things: a plane, or the rim's edges.
     if k.start != was {
         *picks = inputs(k.start);
-        // The marks stood on the rim that was picked.
-        k.marks.clear();
-        (k.hover, k.menu, k.drag, k.dropped) = (None, None, None, None);
+        forget_marks(k);
+    }
+    if k.start == OPENING && !k.marks.is_empty() && picks.first().is_none_or(|i| i.items.is_empty()) {
+        forget_marks(k);
     }
     if k.start == OPENING {
         let rim_picked = picks.first().is_some_and(|i| !i.items.is_empty());
@@ -464,6 +471,19 @@ pub(crate) fn open_menu(app: &mut SolveApp, at: egui::Pos2) -> bool {
     k.menu = Some(m);
     crate::context_menu::open_for(app, at, crate::context_menu::Target::TsplineRimMark);
     true
+}
+
+/// A right-click on a marker a drag moves: the drag's handle takes the press before the view does, so
+/// the marker's menu opens from here ([`open_menu`]), as in the fill's cage editor.
+pub(crate) fn marks_menu(app: &mut SolveApp, ui: &egui::Ui) {
+    let Some(at) = ui.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None }) else { return };
+    if crate::mouse_gesture::took_press(app) || crate::select_other::holding(app) {
+        return;
+    }
+    // Not through a menu or a window that lies over the marker.
+    if ui.rect_contains_pointer(egui::Rect::from_center_size(at, egui::Vec2::splat(1.0))) {
+        open_menu(app, at);
+    }
 }
 
 /// The marker menu's row for an Opening: `corner` or `straight` makes the place a mark of that
