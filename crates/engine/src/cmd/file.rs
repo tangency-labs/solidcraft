@@ -5658,7 +5658,7 @@ struct UsdChoices {
 
 fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool) -> Result<UsdChoices> {
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let physics_keys = ["floating_base", "physics_scene", "couplings", "follower_margin"];
+    let physics_keys = ["floating_base", "physics_scene", "couplings", "follower_margin", "self_collision"];
     for key in physics_keys.iter().chain(&["link_names"]) {
         if given(key) && !format.takes(key) {
             return Err(bad(cmd, format!("`{key}` is for OpenUSD")));
@@ -5690,6 +5690,11 @@ fn usd_choices(p: &Value, cmd: &str, format: Format, physics: bool) -> Result<Us
         },
     };
     simulation.follower_margin = margin;
+    simulation.self_collision = match p.get("self_collision") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`self_collision` must be true or false")),
+    };
     let component_names = match p.get("link_names") {
         None | Some(Value::Null) => false,
         Some(Value::String(n)) if n == "occurrence" => false,
