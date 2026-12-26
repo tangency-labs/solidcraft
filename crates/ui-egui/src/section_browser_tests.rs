@@ -1749,7 +1749,7 @@ fn early_clicks_on_one_cut_face_toggle_it_once_it_is_found() {
 /// The box in view with its front half cut away: the cut at y = 15 faces the front.
 fn front_cut() -> Harness {
     let mut h = box_in_view();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.app.run("inspect.section", json!({"plane": "XZ", "at": 15, "flip": true})).unwrap();
     h.frames(3);
     h

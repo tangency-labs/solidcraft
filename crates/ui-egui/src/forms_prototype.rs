@@ -1927,7 +1927,7 @@ mod tests {
     #[test]
     fn forms_viewport_axis_click_switches_to_top() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.home.open = false;
         h.frames(3);
         assert!(!h.app.shell.cards.is_empty());
