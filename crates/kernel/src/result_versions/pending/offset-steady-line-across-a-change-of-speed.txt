@@ -1,0 +1,1 @@
+offset: two chamfers or rounds that run on into each other where the face changes its speed meet along an edge with no bend, and a chamfer refused for that bend builds (#40416)
