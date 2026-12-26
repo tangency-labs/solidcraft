@@ -286,7 +286,11 @@ fn sizes_searched() -> bool {
 fn note_folded_chamfer(at_size: bool) {
     FOLDED_CHAMFERS.with(|c| {
         let mut n = c.get();
-        let count = if at_size { &mut n.at_size } else { &mut n.just_above };
+        let count = if at_size {
+            &mut n.at_size
+        } else {
+            &mut n.just_above
+        };
         *count = count.wrapping_add(1);
         c.set(n);
     });

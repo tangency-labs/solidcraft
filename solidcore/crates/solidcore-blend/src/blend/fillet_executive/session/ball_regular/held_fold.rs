@@ -67,7 +67,8 @@ fn within(x: f64, interval: Extent1d, period: Option<Extent1d>) -> Option<f64> {
         return Some(lo + (x - lo).rem_euclid(length));
     }
     let slack = 1.0e-9 * length;
-    (x >= lo - slack && x <= interval.max() + slack).then(|| smos_max(lo, smos_min(interval.max(), x)))
+    (x >= lo - slack && x <= interval.max() + slack)
+        .then(|| smos_max(lo, smos_min(interval.max(), x)))
 }
 
 impl Faces {
@@ -152,8 +153,7 @@ impl Faces {
             };
             let row = |i: usize| columns.map(|c| c.component(i));
             let matrix = [row(0), row(1), row(2), along];
-            let Some([u0, v0, u1, v1]) =
-                solve4(&matrix, &[-apart.x, -apart.y, -apart.z, -off])
+            let Some([u0, v0, u1, v1]) = solve4(&matrix, &[-apart.x, -apart.y, -apart.z, -off])
             else {
                 return Ok(None);
             };

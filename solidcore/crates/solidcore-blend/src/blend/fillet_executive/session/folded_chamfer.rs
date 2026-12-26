@@ -119,7 +119,8 @@ impl FilletSession<'_> {
         if fold.fits.is_none() {
             return room;
         }
-        if matches!(&room, SolidError::FilletRefused { fit, .. } if fold.is_over(fit.size, fit.kind)) {
+        if matches!(&room, SolidError::FilletRefused { fit, .. } if fold.is_over(fit.size, fit.kind))
+        {
             super::note_folded_chamfer(fold.at_size);
             return room;
         }

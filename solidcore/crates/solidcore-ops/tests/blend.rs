@@ -43425,7 +43425,10 @@ fn slanted_half_shaft(r: f64, tilt: f64) -> (Body, Vec<usize>) {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
     let (shaft, _) = slanted_shaft(r, tilt);
-    let side = make_box([-10.0 * r, -10.0 * r, -10.0 * r], [20.0 * r, 10.0 * r, 40.0 * r]);
+    let side = make_box(
+        [-10.0 * r, -10.0 * r, -10.0 * r],
+        [20.0 * r, 10.0 * r, 40.0 * r],
+    );
     let body = boolean(shaft, side.unwrap(), BooleanOp::Subtract);
     let body = body.unwrap().unwrap();
     let rim = slanted_rim(&body, r, tilt);
@@ -43513,7 +43516,10 @@ fn a_chamfer_round_a_shaft_s_slanted_end_builds_up_to_its_fold_limit() {
         let (made, off) = asked(tilt, d);
         made.unwrap_or_else(|e| panic!("{d} at {tilt} degrees: {e:?}"));
         let want = slanted_shaft_chamfer_volume(r, tilt, [d; 2]);
-        assert!(rel(off, want) < 1e-6, "{d} at {tilt} degrees: {off}, not {want}");
+        assert!(
+            rel(off, want) < 1e-6,
+            "{d} at {tilt} degrees: {off}, not {want}"
+        );
     };
     // the issue's own numbers, 3 mm at 38.5 degrees
     let three = slanted_shaft_chamfer_volume(r, 38.5, [3.0; 2]);
@@ -43565,7 +43571,10 @@ fn a_chamfer_along_half_a_shaft_s_slanted_end_builds_up_to_its_fold_limit() {
         let (made, off) = asked(tilt, d);
         made.unwrap_or_else(|e| panic!("{d} at {tilt} degrees: {e:?}"));
         let want = 0.5 * slanted_shaft_chamfer_volume(r, tilt, [d; 2]);
-        assert!(rel(off, want) < 1e-6, "{d} at {tilt} degrees: {off}, not {want}");
+        assert!(
+            rel(off, want) < 1e-6,
+            "{d} at {tilt} degrees: {off}, not {want}"
+        );
     };
     builds(38.5, 3.0);
     let limit_at = |tilt: f64| r / f64::to_radians(0.5 * (90.0 + tilt)).tan();

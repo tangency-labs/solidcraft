@@ -1173,17 +1173,17 @@ impl FilletSession<'_> {
         // (not upstream) an End's refusal for its size, held back while its round was carried
         // on to the one facing it: returned as it was made where the blend then failed and
         // names no size that builds, so the caller still learns one
-        let failed =
-            (status.is_err() || split.is_err()) && !stopped(&status) && !stopped(&split);
+        let failed = (status.is_err() || split.is_err()) && !stopped(&status) && !stopped(&split);
         let unsized_failure = failed
             && !(self.executive.error.code == FilletErrorType::NoRoom as i32
                 && self.executive.fit_size().is_some_and(|fit| fit.size > 0.0));
         // (#40576) likewise a chamfer held at every station a little short of the size it folds at:
         // the size that fits is named, unless the refusal names a smaller one
         let sized = self.executive.fit_size().filter(|_| !unsized_failure);
-        let near_fold = self.objects.near_fold.take().filter(|fold| {
-            failed && !sized.is_some_and(|fit| fold.is_over(fit.size, fit.kind))
-        });
+        let near_fold =
+            self.objects.near_fold.take().filter(|fold| {
+                failed && !sized.is_some_and(|fit| fold.is_over(fit.size, fit.kind))
+            });
         let status = match (
             self.executive.held_end.take_if(|_| unsized_failure),
             near_fold,
