@@ -1713,8 +1713,8 @@ The component updates cells with `ui.set-data`, for example `/jobs/0/id` = `text
 `/jobs/0/name` = `text("Pocket")`. Values are typed scalars, with lengths in mm and angles in
 degrees. Slash paths identify cells; no JSON arrays cross the UI WIT interface. A table row may
 carry an optional `indent` integer (0, 1, 2, …, capped at 8), for example `/jobs/0/indent` =
-`integer(1)`. The host indents the row's first cell to display nested data before dedicated tree
-widgets. Rows without an `indent` entry remain un-indented. Successful calls merge into the
+`integer(1)`. The host indents the row's first cell to display nested data in a table (an `item-tree`
+widget draws the same rows as a tree). Rows without an `indent` entry remain un-indented. Successful calls merge into the
 panel once per frame. A failing entry discards its updates. `clear-data` replaces the panel data
 with an empty set; `show-panel` requests visibility in the current workspace. Calling
 `show-panel(true)` again reopens a panel the user closed. Closing a panel keeps the other
@@ -1732,8 +1732,19 @@ height above 1200 opens at 1200. The value must be a positive number, or the man
 Once the user resizes the panel, their height wins. Without the key a panel opens 320 points tall.
 Changing the height keeps the panel's remembered placement.
 
-The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
-progress and empty states. Trees, charts and newer widget versions show a placeholder.
+An `item-tree` widget (`{"item-tree": {"bind": "/tree", "on_select": "choose"}}`) draws its rows with the
+Browser's own tree rows: a fold arrow on a row that has rows under it, the nesting by `indent`, and one selected row.
+A row is a set of cells under the bound path: `/tree/<key>/label` (or `name`) is the text, `/tree/<key>/indent`
+(0, 1, 2, …, capped at 8) is the nesting level, and `/tree/<key>/expanded` = `flag(false)` makes a row start folded
+(rows start open). A row is the child of the nearest row above it with a smaller `indent`. Rows are in key order,
+numeric keys first and in number order, then the others as text, so give the rows keys that sort in tree order
+(`0`, `1`, `2`, … or zero-padded). The host keeps which rows are folded and which one is selected across
+`set-data`. A press on a row selects it and calls `on_select` with `row` set to its key, as for lists and tables.
+A tree's pick goes only to its own `on_select`: a button's `row` stays the selection of the table or item list picked in last.
+A row that leaves the data is no longer selected.
+
+The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, trees, text,
+progress and empty states. Charts and newer widget versions show a placeholder.
 A panel can keep its layout in a separate JSON file in the package:
 `"layout": {"file": "layouts/operations.json"}`. The file contains the same
 `{"root": 0, "nodes": [...]}` object as an inline layout. Inline layouts keep working.

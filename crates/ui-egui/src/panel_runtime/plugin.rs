@@ -528,7 +528,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
     }
 }
 
-fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
+pub(super) fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
     egui::Id::unique((&panel.plugin, &panel.panel.id, "active-selection"))
 }
 
@@ -706,7 +706,8 @@ fn draw_above(
             ui.label(format!("{:.0} %", fraction * 100.0));
         }),
         model::Widget::Controls(controls) => inset(ui, |ui| kit_controls(ui, panel, controls, actions)),
-        model::Widget::ItemTree(_) | model::Widget::Chart(_) | model::Widget::Unknown => inset(ui, |ui| {
+        model::Widget::ItemTree(spec) => inset(ui, |ui| above(ui, below, |ui| item_tree(ui, panel, spec, actions))),
+        model::Widget::Chart(_) | model::Widget::Unknown => inset(ui, |ui| {
             ui.label(tr!("ui.plugin_panel_newer"));
         }),
     });
@@ -896,6 +897,97 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
         }
         data.insert_temp(selected_id, selected);
     });
+}
+
+/// A tree of rows drawn with the Browser's own rows (`ui_kit::tree_row`): a fold arrow on a row that has rows under
+/// it, the nesting by each row's `indent`, one selected row. A row's data is `label` (or `name`), `indent` (0, 1, ...;
+/// a row is a child of the nearest row above it with a smaller indent) and, optionally, `expanded` (false: starts
+/// folded). Rows are in key order, so keys that sort in tree order (`0`, `1`, ... or zero-padded) keep each child
+/// under its parent. Folding is the host's and survives `set-data`; a press on a row selects it and sends the
+/// panel's `on_select` the row's key.
+fn item_tree(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TreeSpec, actions: &mut Actions) {
+    let rows = panel.data.rows(&spec.bind);
+    let folds_id = ui.scope_id().with("plugin-tree-folds");
+    let selected_id = ui.scope_id().with("plugin-tree-selection");
+    let mut folds = ui.ctx().data_mut(|data| data.get_temp::<BTreeMap<String, bool>>(folds_id).unwrap_or_default());
+    let mut selected = ui.ctx().data_mut(|data| data.get_temp::<String>(selected_id));
+    // A row that left the data cannot stay selected, and folds of rows that left the data are dropped, so the map
+    // cannot grow without a limit. Both are also done for empty data.
+    let present: std::collections::BTreeSet<&str> = rows.iter().map(|(key, _)| key.as_str()).collect();
+    folds.retain(|key, _| present.contains(key.as_str()));
+    if selected.as_deref().is_some_and(|key| !present.contains(key)) {
+        selected = None;
+        ui.ctx().data_mut(|data| data.remove::<String>(selected_id));
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(folds_id, folds.clone()));
+    if rows.is_empty() {
+        ui.label(tr!("ui.plugin_panel_empty"));
+        return;
+    }
+    let depths: Vec<usize> = rows.iter().map(|(_, fields)| tree_depth(fields)).collect();
+    // A folded row hides the rows after it that are nested deeper than it.
+    let mut hidden_below: Option<usize> = None;
+    egui::ScrollArea::vertical().id_salt("plugin-tree").show(ui, |ui| {
+        for (index, (key, fields)) in rows.iter().enumerate() {
+            let depth = depths[index];
+            if let Some(limit) = hidden_below {
+                if depth > limit {
+                    continue;
+                }
+                hidden_below = None;
+            }
+            let has_children = depths.get(index + 1).is_some_and(|next| *next > depth);
+            let open = *folds.entry(key.clone()).or_insert_with(|| !matches!(fields.get("expanded"), Some(model::UiValue::Flag(false))));
+            let label = value_text(fields.get("label").or_else(|| fields.get("name")), None, "mm");
+            let response = crate::ui_kit::tree_row(
+                ui,
+                ui.scope_id().with(("plugin-tree-row", key)),
+                &crate::ui_kit::Row {
+                    depth,
+                    fold: has_children.then_some(open),
+                    label: &label,
+                    name: true,
+                    handle: Some(key),
+                    selected: selected.as_deref() == Some(key.as_str()),
+                    ..Default::default()
+                },
+            );
+            if let Some(rect) = response.rect {
+                crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:tree-row:{key}", panel.plugin, panel.panel.id), rect);
+            }
+            if response.fold {
+                folds.insert(key.clone(), !open);
+            }
+            if response.clicked && !response.fold {
+                selected = Some(key.clone());
+                if let Some(entry) = &spec.on_select {
+                    actions.push((entry.clone(), event(panel, model::EventKind::Select, &spec.bind, Some(key.clone()), None)));
+                }
+            }
+            if has_children && !folds.get(key).copied().unwrap_or(true) {
+                hidden_below = Some(depth);
+            }
+        }
+    });
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(folds_id, folds);
+        // The tree's pick goes to its own `on_select` only: a button's `row` stays the selection of the table or item
+        // list picked in last, as documented.
+        // Nothing selected stores nothing: an empty row id would have every press of the panel's buttons refused (#23395).
+        if let Some(selected) = selected {
+            data.insert_temp(selected_id, selected);
+        }
+    });
+}
+
+/// A tree row's nesting level: its `indent`, as a table row's.
+fn tree_depth(fields: &BTreeMap<String, model::UiValue>) -> usize {
+    match fields.get("indent") {
+        Some(model::UiValue::Integer(level)) => (*level).clamp(0, model::MAX_TABLE_ROW_INDENT as i64) as usize,
+        Some(model::UiValue::Number(level)) => (*level as i64).clamp(0, model::MAX_TABLE_ROW_INDENT as i64) as usize,
+        Some(model::UiValue::Text(text)) => text.parse::<i64>().unwrap_or(0).clamp(0, model::MAX_TABLE_ROW_INDENT as i64) as usize,
+        _ => 0,
+    }
 }
 
 fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, actions: &mut Actions, units: &str) {

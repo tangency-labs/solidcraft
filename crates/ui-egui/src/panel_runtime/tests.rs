@@ -15533,6 +15533,103 @@ fn plugin_panels_choice_field_emits_change_when_option_is_picked() {
     assert_eq!(event.value, Some(UiValue::Text("B".into())));
 }
 
+/// A panel that is one tree: two setups, each with operations under it (rows in key order, nested by `indent`).
+fn plugin_tree_snapshot(first_expanded: bool) -> solidcraft_engine::plugin::PanelSnapshot {
+    plugin_tree_snapshot_of(first_expanded, 5)
+}
+
+/// The same tree cut to its first `rows` rows.
+fn plugin_tree_snapshot_of(first_expanded: bool, rows: usize) -> solidcraft_engine::plugin::PanelSnapshot {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout =
+        Layout { root: 0, nodes: vec![Node { widget: Widget::ItemTree(TreeSpec { bind: "/tree".into(), on_select: Some("choose".into()) }) }] };
+    let mut data = PanelData::default();
+    let row = |key: &str, label: &str, indent: i64| {
+        [
+            Datum { path: format!("/tree/{key}/label"), value: UiValue::Text(label.into()) },
+            Datum { path: format!("/tree/{key}/indent"), value: UiValue::Integer(indent) },
+        ]
+    };
+    let mut updates: Vec<Datum> =
+        [row("0", "Setup One", 0), row("1", "Rough One", 1), row("2", "Finish One", 1), row("3", "Setup Two", 0), row("4", "Rough Two", 1)]
+            .into_iter()
+            .take(rows)
+            .flatten()
+            .collect();
+    if !first_expanded {
+        updates.push(Datum { path: "/tree/0/expanded".into(), value: UiValue::Flag(false) });
+    }
+    data.set_data(&updates).unwrap();
+    data.merge_frame();
+    panel.data = data;
+    panel
+}
+
+#[test]
+fn plugin_panels_item_tree_nests_rows_and_selects_one() {
+    use solidcraft_engine::plugin::ui::*;
+    let panel = plugin_tree_snapshot(true);
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |events: Vec<egui::Event>, actions: &mut Vec<(String, UiEvent)>| {
+        crate::test_support::frame(
+            &ctx,
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() },
+            |ui| super::plugin::draw(ui, &panel, 0, actions, "in", 0),
+        )
+    };
+    let output = frame(Vec::new(), &mut actions);
+    let x = |text: &str| crate::test_support::text_shapes(&output).find(|shape| shape.galley.job.text == text).map(|shape| shape.pos.x);
+    let (setup, rough, setup_two) = (x("Setup One").unwrap(), x("Rough One").unwrap(), x("Setup Two").unwrap());
+    assert!(rough > setup, "an operation sits further right than its setup");
+    assert!((setup_two - setup).abs() < 1e-3, "the second setup is on the first one's level");
+    assert!(x("Finish One").is_some() && x("Rough Two").is_some(), "an open setup shows its operations");
+    let at = crate::scenario::rect_of("plugin-panel:machining:tools:tree-row:2").unwrap().center();
+    frame(crate::test_support::pointer(at, true), &mut actions);
+    frame(crate::test_support::pointer(at, false), &mut actions);
+    assert_eq!(
+        actions,
+        vec![(
+            "choose".into(),
+            UiEvent { panel: "tools".into(), event: EventKind::Select, path: "/tree".into(), row: Some("2".into()), value: None }
+        )]
+    );
+}
+
+#[test]
+fn plugin_panels_item_tree_pick_does_not_become_the_row_a_button_sends() {
+    use solidcraft_engine::plugin::ui::*;
+    let panel = plugin_tree_snapshot_of(true, 5);
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let frame = |events: Vec<egui::Event>, actions: &mut Vec<(String, UiEvent)>| {
+        crate::test_support::frame(
+            &ctx,
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() },
+            |ui| super::plugin::draw(ui, &panel, 0, actions, "in", 0),
+        )
+    };
+    frame(Vec::new(), &mut actions);
+    let at = crate::scenario::rect_of("plugin-panel:machining:tools:tree-row:4").unwrap().center();
+    frame(crate::test_support::pointer(at, true), &mut actions);
+    frame(crate::test_support::pointer(at, false), &mut actions);
+    assert_eq!(actions.len(), 1, "the press reaches the tree's own entry");
+    let slot = ctx.data_mut(|data| data.get_temp::<Option<String>>(super::plugin::panel_selection_id(&panel))).flatten();
+    assert_eq!(slot, None, "a button's row stays the selection of the table or list picked in last, never a tree's");
+}
+
+#[test]
+fn plugin_panels_item_tree_row_marked_not_expanded_hides_what_is_under_it() {
+    let panel = plugin_tree_snapshot(false);
+    let ctx = crate::fonts::test_context();
+    let output = crate::test_support::frame(&ctx, Default::default(), |ui| super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0));
+    let shown = |text: &str| crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == text);
+    assert!(shown("Setup One") && shown("Setup Two"), "both setups are drawn");
+    assert!(!shown("Rough One") && !shown("Finish One"), "what is under a folded setup is not drawn");
+    assert!(shown("Rough Two"), "the other setup stays open");
+}
+
 #[test]
 fn plugin_panels_unknown_widgets_draw_a_newer_host_placeholder() {
     let mut panel = plugin_table_snapshot();

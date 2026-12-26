@@ -554,6 +554,7 @@ impl Declarations {
                 form.fields.iter().find(|field| event.path == format!("{}/{}", form.bind, field.key)).and_then(|field| field.on_change.as_deref())
             }
             (Widget::ItemList(list), EventKind::Select) if event.path == list.bind => list.on_select.as_deref(),
+            (Widget::ItemTree(tree), EventKind::Select) if event.path == tree.bind => tree.on_select.as_deref(),
             (Widget::Table(table), EventKind::Select) if event.path == table.bind && table.select != SelectionMode::None => {
                 table.on_select.as_deref()
             }
