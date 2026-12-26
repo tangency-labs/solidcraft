@@ -1083,7 +1083,7 @@ fn a_point_past_the_range_of_a_sketch_is_refused_with_the_range() {
     // A point a long way off, such as the centre of a nearly straight arc, names where it is and
     // how far a sketch reaches, not just the numbers.
     let e = sk.add_point(v(5.0, 2.5e9), None).unwrap_err().to_string();
-    assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (+-1000000000 mm)"), "{e}");
+    assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (±1000000000 mm)"), "{e}");
     let e = sk.add_point(v(f64::NAN, 0.0), None).unwrap_err().to_string();
     assert!(e.contains("finite"), "{e}");
     assert_eq!(sk.points.len(), before);
@@ -6347,10 +6347,14 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     // Each deviation is written with its own sign; both may lie above (or below) the nominal.
     let mm = |v: f64| v;
     assert_eq!(pm(0.05, 0.05).suffix(mm), " ±0.05");
-    assert_eq!(pm(0.1, 0.05).suffix(mm), " +0.1/-0.05");
+    assert_eq!(pm(0.1, 0.05).suffix(mm), " +0.1/−0.05");
     assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
-    assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
+    assert_eq!(pm(-0.05, 0.1).suffix(mm), " −0.05/−0.1");
     assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
+    assert_eq!(pm(0.1, 0.00004).suffix(mm), " +0.1/0", "no sign where the rounded number is zero");
+    let limits = |upper, lower| DimensionTolerance::Limits { upper, lower }.suffix(mm);
+    assert_eq!(limits(20.1, 19.9), " (20.1/19.9)");
+    assert_eq!(limits(0.1, -0.1), " (0.1/−0.1)", "a limit below zero has the same minus sign");
 }
 
 /// `Sketch::chain` follows each curve to the curves at its ends' roots (#28657).

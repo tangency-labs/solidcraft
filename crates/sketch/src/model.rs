@@ -1487,7 +1487,7 @@ impl Sketch {
         if in_range(p) {
             Ok(p)
         } else if p.is_finite() {
-            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (+-{MAX_COORD} mm)", [p.x, p.y])))
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (±{MAX_COORD} mm)", [p.x, p.y])))
         } else {
             Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
         }
@@ -3204,7 +3204,7 @@ impl Sketch {
     /// sketch before that check, and a whole number such as `18446744073709551615` passes it.
     pub fn validate_point_positions(&self) -> Result<()> {
         match self.points.iter().find(|p| !in_range(p.pos)) {
-            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (+-{MAX_COORD} mm)", p.id))),
+            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (±{MAX_COORD} mm)", p.id))),
             None => Ok(()),
         }
     }
