@@ -9689,6 +9689,101 @@ fn a_ball_dipped_twice_the_tolerance_into_a_swept_block_face_joins_it() {
     }
 }
 
+/// tangency-labs/solidcraft#40411: a square bar from z = 0 up to h, its corners d from the axis,
+/// and a ball about the origin a hair larger than d. Each side face, a from the axis (d = a√2),
+/// meets the ball in a circle that the face's upright edges lie inside by (r² − d²) / 2a, 1.4e-6
+/// at d = 8 and r = 8.000001: an edge crosses it at z = √(r² − d²), 0.004 above the bottom
+/// corner, and stays within that hair of it below. The arc that runs from that crossing up the
+/// face starts there, on the edge. The contact rule read the edge and the arc as touching at the
+/// bottom corner, the edge's own end, which lies off that arc: the arc met the edge nowhere,
+/// the side faces were not split, and the intersection kept the whole bar (SolidCraft 0.72.1)
+/// or was refused, as were the union and the cut. The square as the issue draws it, corners
+/// (±5.656854249, ±5.656854249), 7e-10 inside 8; the same square turned 45° about the axis,
+/// its corners on the axes; and one with its corners 10 from the axis.
+///
+/// The common part is the ball's slab 0 ≤ z ≤ h less, beyond each of the four sides, the
+/// disc's segment there: π (r² h − h³ / 3) − 4 ∫ seg(√(r² − z²)) dz over z from 0 to the lower
+/// of h and `z_a` = √(r² − a²), where the disc of radius ρ leaves the sides,
+/// seg(ρ) = ρ² acos(a / ρ) − a √(ρ² − a²). What lies beyond two sides at once (beyond a corner,
+/// below z = √(r² − d²)) counts twice and is not added back: it lies within
+/// ε = (r² − d²) / 2a of the corner across and below √(r² − d²), at most 4 ε² √(r² − d²), under
+/// 1e-12 for every radius here (ε 4.3e-6 and √(r² − d²) 0.007 at the largest).
+/// The integral is taken on z = `z_a` − u², on which the segment's (`z_a` − z)^(3/2) end is smooth
+/// (2u seg is of order u⁴ at u = 0), by Simpson's rule on 2000 panels. The union and the cut are
+/// the bar, 2d²h, and the ball with that common part.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_ball_a_hair_past_a_square_bars_corners_rounds_them_off() {
+    all_fixes();
+    let common = |a: f64, r: f64, h: f64| {
+        let seg = |z: f64| {
+            let rho = (r * r - z * z).sqrt();
+            rho * rho * det::acos(a / rho) - a * (rho * rho - a * a).max(0.0).sqrt()
+        };
+        let za = (r * r - a * a).sqrt();
+        let (u0, u1) = ((za - h.min(za)).sqrt(), za.sqrt());
+        let step = (u1 - u0) / 2000.0;
+        let f = |u: f64| 2.0 * u * seg(za - u * u);
+        let mut sum = f(u0) + f(u1);
+        for i in 1..2000_u32 {
+            let weight = if i & 1 == 1 { 4.0 } else { 2.0 };
+            sum += weight * f(u0 + f64::from(i) * step);
+        }
+        PI * (r * r * h - h * h * h / 3.0) - 4.0 * sum * step / 3.0
+    };
+    let s = 5.656_854_249;
+    let issue = [[s, s], [-s, s], [-s, -s], [s, -s]];
+    let turned = [[8.0, 0.0], [0.0, 8.0], [-8.0, 0.0], [0.0, -8.0]];
+    let t = 7.071_067_8;
+    let ten = [[t, t], [-t, t], [-t, -t], [t, -t]];
+    let cases = [
+        ("issue", issue, s, &[8.000_000_1, 8.000_001, 8.000_003][..]),
+        ("turned", turned, 8.0 / 2_f64.sqrt(), &[8.000_001][..]),
+        ("ten", ten, t, &[10.000_001][..]),
+    ];
+    for (name, corners, a, radii) in cases {
+        let square: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: [corners[i][0], corners[i][1], 0.0],
+                end: [corners[(i + 1) % 4][0], corners[(i + 1) % 4][1], 0.0],
+            })
+            .collect();
+        for h in [5.0, 7.4] {
+            for &r in radii {
+                let both = common(a, r, h);
+                let bar = 4.0 * a * a * h;
+                let ball = 4.0 / 3.0 * PI * r * r * r;
+                for (op, want) in [
+                    (BooleanOp::Intersect, both),
+                    (BooleanOp::Union, bar + ball - both),
+                    (BooleanOp::Subtract, bar - both),
+                ] {
+                    let case = format!("{name}, h {h}, r {r}, {op:?}");
+                    let block = extrude(
+                        &square,
+                        [0.0, 0.0, 1.0],
+                        h,
+                        0.0,
+                        DraftCorner::default(),
+                        true,
+                    )
+                    .unwrap();
+                    let ball = make_sphere([0.0; 3], r).unwrap();
+                    let got = boolean(block, ball, op)
+                        .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                        .unwrap_or_else(|| panic!("{case}: empty"));
+                    assert!(got.is_manifold_solid().unwrap(), "{case}: not a solid");
+                    assert!(
+                        near(volume(&got), want),
+                        "{case}: {} vs {want}",
+                        volume(&got)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A 40 × 30 × 10 box and an r 5 cylinder lying along its top face, 50 long so that it runs
 /// past both ends, sunk d into it just past the zone tolerance (1e-5 per edge, so t = 2e-5 for
 /// two edges), its seam at five angles from its lowest line (solidcraft#21194's sweep). The

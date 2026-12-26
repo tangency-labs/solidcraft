@@ -1387,7 +1387,16 @@ What the port does today:
   its contact tolerance as one touching point at the chord's midpoint, unless the whole circle
   lies within that tolerance of the line. `Ellipse::intersect_with_line` (`curve/ellipse/p2.rs`)
   moves that point to an end of the arc or the line that lies on the stretch between the two
-  crossings, so an arc that starts on the line there touches it at its start. The two sites
+  crossings, so an arc that starts on the line there touches it at its start. The end must lie
+  on the other curve too (`touch_at_an_end`): an arc end within the line's own piece, a line end
+  within the stretch's band of the arc. A bar's side face meets a ball a hair larger than the
+  bar's corners in a circle that its upright edge lies just inside: the surface intersection cuts
+  the circle where it crosses that edge, 0.004 above the bar's bottom corner for a ball 1e-6 mm
+  past it, and the arc from that crossing up the face has its start there, the one point it
+  shares with the edge. The edge's own end, the bottom corner, also lies on the stretch and is
+  nearer its middle, but lies off that arc: the touch went there, the arc's drop found no point
+  of it, and the arc ended inside the face, beside the edge it starts on. The side faces were
+  not split, and an Intersect kept the whole bar or was refused. The two sites
   above that pass `contact_tol_3d` for circles pass it when one of the two is a line: an edge
   against a face's intersection curve
   (`curve/ellipse/p2.rs` through `intersect/curve_class/p9.rs`), and the curve/surface
