@@ -229,6 +229,16 @@ fn space(b: &u8) -> bool {
     b.is_ascii_whitespace()
 }
 
+/// Whether `s` is "not a number" as a C library prints it: `nan`, `-nan(ind)`, `1.#QNAN`, or `-1.#IND00`
+/// with zeros up to the asked precision. A word that only starts like one of them is not.
+fn is_printed_nan(s: &str) -> bool {
+    let bare = s.strip_prefix(['+', '-']).unwrap_or(s).to_ascii_lowercase();
+    if let Some(payload) = bare.strip_prefix("nan") {
+        return payload.is_empty() || (payload.starts_with('(') && payload.ends_with(')'));
+    }
+    ["1.#qnan", "1.#snan", "1.#ind"].iter().any(|name| bare.strip_prefix(name).is_some_and(|rest| rest.bytes().all(|b| b == b'0')))
+}
+
 impl<'a> Rows<'a> {
     pub(crate) fn new(h: &Header, bytes: &'a [u8]) -> Rows<'a> {
         let b = bytes.get(h.body..).unwrap_or_default();
@@ -251,8 +261,12 @@ impl<'a> Rows<'a> {
                     continue;
                 }
                 let s = std::str::from_utf8(tok).map_err(|_| invalid("a value is not a number"))?;
-                // Integers written as decimals (`255.0`) are taken too.
-                return s.parse::<f64>().map_err(|_| invalid(format!("`{}` is not a number", s.chars().take(32).collect::<String>())));
+                // Integers written as decimals (`255.0`) are taken too, and "not a number" however a
+                // C library prints it: programs write it for a normal or a quality they don't have.
+                return match s.parse::<f64>() {
+                    Err(_) if is_printed_nan(s) => Ok(f64::NAN),
+                    value => value.map_err(|_| invalid(format!("`{}` is not a number", s.chars().take(32).collect::<String>()))),
+                };
             },
         }
     }
@@ -612,6 +626,29 @@ mod tests {
         let (v, _, _) = vertices(points.as_bytes(), 1).unwrap();
         assert_eq!(v, [([1.0, 2.0, 3.0], None)]);
         assert!(read_ply_mesh(points.as_bytes(), "x").is_err(), "a point cloud is not a mesh");
+    }
+
+    /// "Not a number" in a property that is not used, a missing normal say, does not refuse the file,
+    /// however the program's C library prints it. In a position it is still refused.
+    #[test]
+    fn an_unused_value_that_is_not_a_number_does_not_refuse_the_file() {
+        let src = |x: &str, nx: &str| {
+            format!(
+                "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\n\
+                 element face 1\nproperty list uchar int vertex_indices\nend_header\n{x} 0 0 {nx}\n1 0 0 0\n0 1 0 0\n3 0 1 2\n"
+            )
+        };
+        for nan in ["nan", "-nan", "-nan(ind)", "nan(0x8000000000000)", "1.#QNAN", "-1.#IND", "1.#QNAN0", "-1.#IND00"] {
+            let (mesh, warnings) = read_ply_mesh(src("0", nan).as_bytes(), "Tri").unwrap();
+            assert!(warnings.is_empty(), "{nan}: {warnings:?}");
+            assert_eq!((mesh[0].positions.len(), &mesh[0].triangles[..]), (3, &[[0, 1, 2]][..]), "{nan}");
+            assert_eq!(vertices(src("0", nan).as_bytes(), 3).unwrap().0.len(), 3, "{nan}");
+            assert!(read_ply_mesh(src(nan, "0").as_bytes(), "Tri").is_err(), "{nan} as a position");
+        }
+        for word in ["north", "nanobot", "nan(ind", "1.#one", "1.#QNANs"] {
+            let refused = read_ply_mesh(src("0", word).as_bytes(), "Tri").unwrap_err().to_string();
+            assert!(refused.contains(&format!("`{word}` is not a number")), "{refused}");
+        }
     }
 
     #[test]

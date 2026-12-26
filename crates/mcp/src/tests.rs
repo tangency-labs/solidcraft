@@ -9046,6 +9046,71 @@ fn notifications_cancelled_aborts_local_headless_batch_and_rolls_back() {
     assert_eq!(doc["params"], json!([]), "rolled back parameter `a`: {doc}");
 }
 
+/// #39579: the cancel that ends a call can reach the app late and take the call's way back, which
+/// waits its turn there. It is asked once more; any other refusal is not.
+#[test]
+fn a_way_back_taken_by_the_cancel_is_asked_again() {
+    let cancelled = "cancelled: `engine.execute` was cancelled (control.cancel) before it ran; nothing was applied";
+    let stopped = "stopped: `edit.restore_checkpoint` was cancelled (control.cancel) while it computed; nothing was applied";
+    for (first, asked, back) in [(cancelled, 2, (true, 3)), (stopped, 2, (true, 3)), ("no checkpoint 5", 1, (false, 0))] {
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let (addr, seen) = scripted_app(move |req| {
+            if req["method"] == "engine.execute" && tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                json!({"ok": false, "error": first})
+            } else {
+                json!({"ok": true, "result": {"checkpoint": 5, "restored": true}})
+            }
+        });
+        let mut remote = crate::Remote::connect(&addr).unwrap();
+        assert_eq!(crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3), back, "{first}");
+        assert_eq!(seen.lock().unwrap().1.iter().filter(|m| *m == "engine.execute edit.restore_checkpoint").count(), asked, "{first}");
+    }
+}
+
+/// #39579: `notifications/cancelled` ends a script that would never end, also while it computes
+/// between two commands, and undoes the steps it ran.
+#[test]
+fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
+    use std::io::{BufRead, Write};
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(Headless::new(app_session())));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut answer = |id: u64| loop {
+        let mut line = String::new();
+        assert!(replies.read_line(&mut line).unwrap() > 0, "the server ended without answering {id}");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] == "notifications/progress" || message["id"] == id {
+            return message;
+        }
+    };
+    let source = "solid.box({ length: 10, width: 10, height: 10 });\nwhile (true) {}";
+    let call = json!({"name": "run_script", "arguments": {"source": source}, "_meta": {"progressToken": "p"}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})).unwrap();
+    // The box is in the design once its progress is reported; then the script only loops.
+    assert_eq!(answer(1)["method"], "notifications/progress");
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).unwrap();
+    let mut reply = answer(1);
+    while reply["method"] == "notifications/progress" {
+        reply = answer(1);
+    }
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["ok"], &body["rolled_back"]), (&json!(false), &json!(true)), "{body}");
+
+    let measure = json!({"name": "measure", "arguments": {}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": measure})).unwrap();
+    let measured = answer(2);
+    drop(to_server);
+    server_thread.join().unwrap();
+    let measured: Value = serde_json::from_str(measured["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
+}
+
 /// `--structured`: every result also carries its reply as data, built from the text every tool
 /// already returns, so a program (the Python client) reads the same tools an agent does, and a
 /// new tool needs no change. Off by default: chat clients get exactly what they got before.
@@ -9394,6 +9459,46 @@ fn resource_subscribe_and_unsubscribe_validate_uris_and_enforce_limit() {
     assert!(s.subscribed_resources().is_empty());
     assert_eq!(call(&mut s, 8, "resources/subscribe", json!({"uri": "solidcraft://commands"}))["result"], json!({}));
     assert_eq!(s.subscribed_resources(), ["solidcraft://commands"]);
+}
+
+/// Every URI `resources/read` serves can be subscribed to, the ones made from templates included.
+#[test]
+fn resource_templates_can_be_subscribed_to() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "My Box"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.finish", "params": {}}));
+    let design_uris = ["solidcraft://body/My%20Box", "solidcraft://feature/1", "solidcraft://sketch/Sketch1"];
+    let fixed_uris = ["solidcraft://command/solid.box", "solidcraft://skill/solidcraft-modeling/SKILL.md"];
+    for uri in design_uris.iter().chain(&fixed_uris) {
+        let sub = call(&mut s, 1, "resources/subscribe", json!({"uri": uri}));
+        assert_eq!(sub["result"], json!({}), "{uri}: {sub}");
+    }
+    for uri in [
+        "solidcraft://body/Nothing",
+        "solidcraft://sketch/Nothing",
+        "solidcraft://feature/999",
+        "solidcraft://command/no.such",
+        "solidcraft://skill/x/y",
+    ] {
+        for method in ["resources/subscribe", "resources/unsubscribe"] {
+            let refused = call(&mut s, 2, method, json!({"uri": uri}));
+            assert_eq!(refused["error"]["code"], -32002, "{method} {uri}: {refused}");
+        }
+    }
+    let _ = s.take_notifications();
+
+    // An edit updates what reflects the design, not the command or skill documents.
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": 20}));
+    let updated: Vec<Value> = s.take_notifications().iter().map(|n| n["params"]["uri"].clone()).collect();
+    assert_eq!(updated, design_uris);
+
+    // Deleting the body keeps its subscription valid: subscribing again and unsubscribing succeed.
+    tool(&mut s, "new_design", json!({"name": "Fresh"}));
+    for method in ["resources/subscribe", "resources/unsubscribe"] {
+        let reply = call(&mut s, 3, method, json!({"uri": "solidcraft://body/My%20Box"}));
+        assert_eq!(reply["result"], json!({}), "{method}: {reply}");
+    }
 }
 
 #[test]
@@ -11409,6 +11514,18 @@ fn failed_script(s: &mut Server, args: Value) -> Value {
     let r = raw_tool(s, "run_script", args);
     assert_eq!(r["result"]["isError"], json!(true), "{r}");
     serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+/// A run that fails keeps what it had printed: the results of the checks made before the stop are
+/// not lost with the design's rollback.
+#[test]
+fn run_script_that_fails_keeps_what_it_printed() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let r = failed_script(&mut s, json!({"source": "console.log('pairs checked', 12);\nthrow new Error('stop here');"}));
+    assert_eq!(r["output"], "pairs checked 12", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("stop here")), "{r}");
+    let r = failed_script(&mut s, json!({"source": "throw new Error('nothing printed');"}));
+    assert!(r.get("output").is_none(), "{r}");
 }
 
 /// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
