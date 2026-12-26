@@ -112,6 +112,8 @@ pub(super) struct Resources {
     pub layout: wgpu::BindGroupLayout,
     pub maps: Maps,
     size: [u32; 2],
+    #[cfg(test)]
+    recreations: u64,
     prepass: OpaquePipelines,
     term: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
@@ -303,7 +305,21 @@ impl Resources {
         let term = screen("sc_ao_term", "fs_ao_term_screen");
         let blur = screen("sc_ao_blur", "fs_ao_blur");
         let maps = maps(device, &layout, [1, 1]);
-        Self { layout, maps, size: [1, 1], prepass, term, blur }
+        Self {
+            layout,
+            maps,
+            size: [1, 1],
+            #[cfg(test)]
+            recreations: 0,
+            prepass,
+            term,
+            blur,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn size(&self) -> [u32; 2] {
+        self.size
     }
 
     pub fn prepare(
@@ -317,11 +333,16 @@ impl Resources {
         timer: Option<&super::pass_times::PassTimer>,
     ) {
         let enabled = radius.is_finite() && radius > 0.0;
-        // Bound memory at large window sizes; normalized coordinates also handle downsampling.
+        // Run the AO prepass, term and blur at half viewport resolution (capped at 1024 per side);
+        // normalized coordinates and bilateral upsampling align them with the full-res lit pass.
         let size = target_size(enabled, size_px, device.limits().max_texture_dimension_2d);
         if size != self.size {
             self.maps = maps(device, &self.layout, size);
             self.size = size;
+            #[cfg(test)]
+            {
+                self.recreations += 1;
+            }
         }
         // The blur reads the frame's uniform through the first scene's bind (the model's).
         let Some(&(first, _)) = layers.first().filter(|_| enabled) else {
@@ -399,8 +420,8 @@ fn target_size(enabled: bool, pixels: [f32; 2], device_limit: u32) -> [u32; 2] {
     if !enabled {
         return [1, 1];
     }
-    let limit = device_limit.clamp(1, 2048);
-    let pixels = pixels.map(|s| if s.is_finite() { s.max(1.0) } else { 1.0 });
+    let limit = device_limit.clamp(1, 1024);
+    let pixels = pixels.map(|s| if s.is_finite() { (s.max(1.0) * 0.5).ceil().max(1.0) } else { 1.0 });
     let scale = (limit as f32 / pixels[0].max(pixels[1])).min(1.0);
     pixels.map(|s| (s * scale).ceil().clamp(1.0, limit as f32) as u32)
 }
@@ -453,10 +474,208 @@ mod tests {
     }
     #[test]
     fn depth_map_is_bounded_and_released_when_disabled() {
-        assert_eq!(target_size(true, [6000.0, 3000.0], 8192), [2048, 1024]);
+        assert_eq!(target_size(true, [6000.0, 3000.0], 8192), [1024, 512]);
         assert_eq!(target_size(true, [6000.0, 3000.0], 1024), [1024, 512]);
+        assert_eq!(target_size(true, [6000.0, 3000.0], 512), [512, 256]);
         assert_eq!(target_size(false, [6000.0, 3000.0], 8192), [1, 1]);
         assert_eq!(target_size(true, [f32::NAN, f32::INFINITY], 8192), [1, 1]);
         assert_eq!(target_size(true, [0.0, -1.0], 8192), [1, 1]);
+    }
+
+    #[test]
+    fn half_res_size_handles_odd_dimensions_and_aspect_ratios() {
+        assert_eq!(target_size(true, [1920.0, 1080.0], 8192), [960, 540]);
+        assert_eq!(target_size(true, [1921.0, 1081.0], 8192), [961, 541]);
+        assert_eq!(target_size(true, [3.0, 5.0], 8192), [2, 3]);
+        assert_eq!(target_size(true, [1.0, 1.0], 8192), [1, 1]);
+        assert_eq!(target_size(true, [2048.0, 1024.0], 8192), [1024, 512]);
+        assert_eq!(target_size(true, [3840.0, 2160.0], 8192), [1024, 576]);
+        assert_eq!(target_size(true, [2560.0, 1440.0], 8192), [1024, 576]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prepare_recreates_maps_on_resize_and_releases_when_disabled() {
+        let Some((adapter, _)) = crate::select::pick(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let mut renderer = crate::view::Renderer::new(
+            &device,
+            crate::view::GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false },
+            None,
+        );
+        assert_eq!(renderer.ao.size(), [1, 1]);
+        assert_eq!(renderer.ao.recreations, 0);
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.ao.prepare(&device, &mut encoder, 4.0, [1920.0, 1080.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [960, 540]);
+        assert_eq!(renderer.ao.recreations, 1);
+
+        renderer.ao.prepare(&device, &mut encoder, 4.0, [1921.0, 1081.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [961, 541]);
+        assert_eq!(renderer.ao.recreations, 2);
+
+        renderer.ao.prepare(&device, &mut encoder, 4.0, [1921.0, 1081.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [961, 541]);
+        assert_eq!(renderer.ao.recreations, 2);
+
+        renderer.ao.prepare(&device, &mut encoder, 0.0, [1921.0, 1081.0], false, &[], None);
+        assert_eq!(renderer.ao.size(), [1, 1]);
+        assert_eq!(renderer.ao.recreations, 3);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ao_tap_rejects_foreground_taps_over_a_distant_background_gap() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let make = |label, format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let depth = make("test_ao_depth", wgpu::TextureFormat::R32Uint, usage);
+        let map = make("test_ao_map", super::TERM_FORMAT, usage);
+        let normal = make("test_ao_normal", super::NORMAL_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);
+        let fg_d = 0.2_f32.to_bits();
+        let bg_d = 0.8005_f32.to_bits();
+        let mut depth_bytes = Vec::with_capacity(16);
+        for d in [fg_d, fg_d, fg_d, bg_d] {
+            depth_bytes.extend_from_slice(&d.to_le_bytes());
+        }
+        queue.write_texture(
+            depth.as_image_copy(),
+            &depth_bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(2) },
+            wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        );
+        queue.write_texture(
+            map.as_image_copy(),
+            &[128u8, 128, 128, 255],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2), rows_per_image: Some(2) },
+            wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        );
+        let layout = super::Resources::layout(&device);
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view(&depth)) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view(&map)) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view(&normal)) },
+            ],
+        });
+        let source = format!(
+            "{}\n\
+            @fragment\n\
+            fn fs_test_ao_tap() -> @location(0) vec4<f32> {{\n\
+                let all_fg = ao_tap(vec2<i32>(0, 0), 0.25, 0.8, 0.001, false)\n\
+                    + ao_tap(vec2<i32>(1, 0), 0.25, 0.8, 0.001, false)\n\
+                    + ao_tap(vec2<i32>(0, 1), 0.25, 0.8, 0.001, false)\n\
+                    + ao_tap(vec2<i32>(0, 0), 0.25, 0.8, 0.001, false);\n\
+                let o_fg = select(1.0, all_fg.x / all_fg.y, all_fg.y > 1e-6);\n\
+                let mixed = ao_tap(vec2<i32>(0, 0), 0.25, 0.8, 0.001, false)\n\
+                    + ao_tap(vec2<i32>(1, 0), 0.25, 0.8, 0.001, false)\n\
+                    + ao_tap(vec2<i32>(0, 1), 0.25, 0.8, 0.001, false)\n\
+                    + ao_tap(vec2<i32>(1, 1), 0.25, 0.8, 0.001, false);\n\
+                let o_mixed = select(1.0, mixed.x / mixed.y, mixed.y > 1e-6);\n\
+                return vec4<f32>(o_fg, o_mixed, 0.0, 1.0);\n\
+            }}\n",
+            crate::view::SHADER
+        );
+        let module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("test_ao_tap"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[None, None, Some(&layout)],
+            immediate_size: 0,
+        });
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_ao_tap_out"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = view(&target_tex);
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_ao_blur"), buffers: &[], compilation_options: Default::default() },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_test_ao_tap"),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(2, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &read,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) },
+            },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let px = read.slice(..).get_mapped_range().map(|m| m[..4].to_vec()).unwrap_or_default();
+        assert_eq!(px[0], 255, "all-foreground taps across a distant gap must fall back to unoccluded (1.0), got {px:?}");
+        assert_eq!(px[1], 255, "matching background tap must be preserved while foreground taps are rejected, got {px:?}");
     }
 }
