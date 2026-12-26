@@ -54,12 +54,14 @@ pub(super) struct EdgePick {
     whole_loop: bool,
 }
 
-/// Insert Point is on, and the Form's symmetry keeps it from inserting anything.
+/// Insert Point is on, and the Form's circular symmetry keeps it from inserting anything. With
+/// mirror symmetry it inserts the mirrored chain too.
 fn needs_symmetry_off(app: &SolveApp) -> bool {
-    app.forms_prototype.tools.mode == Mode::Points && app.session.forms_prototype.as_ref().is_some_and(|form| form.symmetry.is_some())
+    app.forms_prototype.tools.mode == Mode::Points
+        && app.session.forms_prototype.as_ref().and_then(|form| form.symmetry.as_ref()).is_some_and(|symmetry| symmetry.circular.is_some())
 }
 
-/// Says that Insert Point needs symmetry off, and scrolls the card to the button that does it: the
+/// Says that Insert Point needs circular symmetry off, and scrolls the card to the button that does it: the
 /// message there pushes it below the fold.
 fn refuse_symmetry(app: &mut SolveApp) {
     app.set_status(tr!(app, "forms.insert.symmetry_on").to_owned(), true);
@@ -990,10 +992,12 @@ mod tests {
         assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), recovery);
     }
     #[test]
-    fn insert_point_on_a_symmetric_form_offers_to_turn_symmetry_off_before_any_pick() {
+    fn insert_point_on_a_circular_form_offers_to_turn_symmetry_off_before_any_pick() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
-        h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
+        // A half turn about Z carries the sheet onto itself.
+        h.app.run("form.prototype.make_circular", json!({"axis":2,"sectors":2})).unwrap();
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().unwrap().circular.is_some());
         look_down(&mut h);
         settled_click(&mut h, "forms_insert_points");
         let handle = crate::scenario::handle_at;
@@ -1017,7 +1021,39 @@ mod tests {
         assert!(handle("forms_commit_chain").is_some());
         // One undo step, like the row under More.
         h.app.run("edit.undo", json!({})).unwrap();
-        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.is_some());
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().unwrap().circular.is_some());
+    }
+    /// A chain across the left face of a 40 x 20 mm sheet mirrored about YZ: its image crosses the right face.
+    #[test]
+    fn insert_point_with_mirror_symmetry_picks_and_inserts_the_mirrored_chain_without_the_symmetry_button() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+        h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
+        look_down(&mut h);
+        settled_click(&mut h, "forms_insert_points");
+        let handle = crate::scenario::handle_at;
+        assert!(handle("forms_symmetry_off").is_none(), "mirror symmetry stays on");
+        assert!(handle("forms_commit_chain").is_some());
+        assert!(!h.app.forms_prototype.tools.reveal_options);
+        settled_until(&mut h, "the edge curves", curves::current);
+        let undo = h.app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        // The middles of the left face's top and bottom edges.
+        let prepared = curves::ready(&h.app).unwrap().unwrap().to_vec();
+        let middles: Vec<_> = prepared.iter().map(|c| c.at(0.5).unwrap()).filter(|p| p.x < -1.0 && p.y.abs() > 5.0).collect();
+        assert_eq!(middles.len(), 2, "{middles:?}");
+        for middle in middles {
+            curve::point(&mut h.app, &egui::Context::default(), &proj, proj.to_screen(middle).unwrap(), true);
+        }
+        assert_eq!(h.app.forms_prototype.tools.chain.len(), 2, "both picks are collected: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|(message, _, _)| message != tr!("forms.insert.symmetry_on")));
+        commit_chain(&mut h.app, &egui::Context::default());
+        settled_until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert!(form.symmetry.as_ref().is_some_and(|symmetry| symmetry.circular.is_none()), "the mirror stays on");
+        // Both faces are split, the left one by the chain and the right one by its image: 4 leaves of 2.
+        let leaves = form.hierarchy.as_ref().unwrap().leaves.iter().filter(|leaf| leaf.active).count();
+        assert_eq!(leaves, 4);
     }
     #[test]
     fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {
