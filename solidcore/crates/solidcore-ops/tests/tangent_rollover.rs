@@ -4405,30 +4405,16 @@ fn a_seam_turned_off_the_chain_and_back_leaves_the_body_as_it_was() {
     assert_seam(&back, FIN_TOP, "turned and back");
 }
 
-/// #19505: the same part at 0.93 stays refused as on main. The seam's vertex on the chain has
-/// no whole section at this size either, but the round's rail leaves the fin's top at the
-/// seam's section (the decision's trigger, see `docs/generic-blend.md`), so the body is
-/// untouched and the refusal stands.
+/// #19505, #38843: the same part a little smaller. The seam's vertex on the chain has no whole
+/// section at these sizes either, and the round's rail leaves the fin's top at the seam's section.
+/// 0.93 was refused: a short side of the round's cap that stands upright on a face was taken as
+/// lying in it. The round is the same closed form as at 1 ([`fin_top_round_volume`]).
 #[test]
-fn a_fin_top_round_whose_seam_lies_in_the_fin_s_side_stays_refused_at_0_93() {
+fn a_fin_top_round_whose_seam_lies_in_the_fin_s_side_builds_below_1_too() {
     fixes();
-    let b = tube_with_fin(-0.62);
-    let before = b.volume(1e-9).unwrap();
-    match blend(
-        &b,
-        Blend::Round,
-        &[fin_top_edge(&b, -0.62)],
-        &[0.93],
-        &[],
-        Corners::Filled,
-    ) {
-        Err(Error::TooLarge {
-            why: Some(RoomReason::RailLeavesFace),
-            ..
-        }) => {}
-        other => panic!("{other:?}"),
+    for r in [0.92, 0.93, 0.94, 0.97] {
+        assert_fin_top_round_rolls_over(-0.62, r);
     }
-    assert_eq!(b.volume(1e-9).unwrap().to_bits(), before.to_bits());
 }
 
 /// SolidCraft #15767 (j4py's repro): a bar 32 long along y whose section in the xz plane is the
