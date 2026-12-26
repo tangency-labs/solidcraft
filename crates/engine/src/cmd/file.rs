@@ -1817,15 +1817,18 @@ fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, ou
 /// healed: a design whose file kept no model reads its STEP files again as it opens, and a command
 /// right after would otherwise work on the parts as read, where the next open, which finds the
 /// checked import kept, works on them healed (#38276). Whether the checks ended: a stop, polled as
-/// [`add_import_check_warnings`] does, leaves them running.
+/// [`add_import_check_warnings`] does, leaves them running. Only the model takes them, as an open
+/// that finds the checked import evaluates it: the design stays as its file has it, for the model
+/// kept for that file (#38967), and what follows the healed parts (joints, mirrored occurrences)
+/// is placed by the refresh that ends the open.
 fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
     let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
     let ended = running.iter().all(|checks| {
         let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
         !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
     });
-    if ended {
-        opened.settle_import_checks();
+    if ended && opened.model.settle_import_checks() {
+        opened.model.evaluate_shared(&opened.doc);
     }
     ended
 }
@@ -2796,14 +2799,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             Session::opened_validating(doc, saved, s.validation())
         }
         (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
-    }
-    .located_with(Some(path), checked.chain.clone());
+    };
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
-    if !kept_taken {
-        read_stale(&mut file.stale, &mut unread);
-    }
     // As for a STEP file above, before the design is replaced, kept or compared.
     if s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
         linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
@@ -2811,6 +2810,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
     let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    let opened = opened.located_with(Some(path), checked.chain.clone());
+    if !kept_taken {
+        read_stale(&mut file.stale, &mut unread);
+    }
     // The pieces a join of an older design split a body into, named as that design has them. One
     // taken as saved is looked at when its rebuild ends.
     let mut opened = opened;
@@ -2922,9 +2925,23 @@ impl OpenedEvaluation {
 
     /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor
     /// another build's: the caller does not ask for one), taken before anything changes it. Not one whose evaluation was cancelled: it may have been cut
-    /// short.
+    /// short. `opened` is not [`Session::located_with`] yet: that stores body names an older
+    /// design lacks in the design, and a model kept for the design with them is not taken for the
+    /// one its file has, so every open rebuilt it (#38967). The next open stores them again.
     pub(super) fn prepare(self, opened: &Session) -> Option<KeepOpened> {
         if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
+            return None;
+        }
+        // Which piece of a body a cut first split here kept its name, and which one has it after a
+        // join that stores no record yet, is stored from this evaluation alone: a kept model does
+        // not say it.
+        let decides_piece = |r: &solidcraft_doc::FeatureResult| {
+            r.state.name_kept_by(r.id).is_some()
+                && opened.doc.feature(r.id).is_some_and(|f| {
+                    f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || super::piece_names::first_record(&opened.doc, f, &r.state).is_some()
+                })
+        };
+        if opened.model.results.iter().any(decides_piece) {
             return None;
         }
         let (saved, pending) = saved_geometry_now(opened, &opened.doc)?;
@@ -3747,7 +3764,7 @@ fn temp_folder_save_warning(temp: &std::path::Path) -> String {
 fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String> {
     let limit = solidcraft_io::limits::max_design_bytes();
     let reason = if bytes > limit {
-        format!("Saved, but the design is {} MB, over the {} MB \"Largest file to open\" limit:", bytes >> 20, limit >> 20)
+        format!("Saved, but the design is {} MB, over the {} MB design file limit.", bytes >> 20, limit >> 20)
     } else if over_expanded_limit {
         "Design saved. Reopening it requires a higher file-size limit for its unpacked contents.".to_owned()
     } else {
@@ -4210,18 +4227,24 @@ impl Session {
         reuse: bool,
     ) -> solidcraft_io::Result<(Self, Vec<String>)> {
         let reuse = reuse && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none();
-        let (doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
+        let (mut doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
         let mut warnings: Vec<String> = super::design_link::component_link_open_warning(&doc, path)
             .into_iter()
             .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
             .collect();
         let kept = key.as_deref().and_then(|key| OpenedEvaluation::find(path, Some(key), false, false));
         let model = saved.as_ref().filter(|_| reuse).or_else(|| kept.as_ref()?.model.as_ref());
-        let opened = Self::opened_at_validating(doc, model, Some(path), validation);
-        if let Some(keep) = kept.and_then(|k| k.prepare(&opened)) {
+        // As [`Self::opened_at_validating`], the model to keep taken before the names are stored.
+        super::component_link::resolve_design_links(&mut doc, Some(path));
+        for warning in super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, super::component_link::LinkedRead::All) {
+            log::warn!("{path}: {warning}");
+        }
+        let opened = Self::opened_validating(doc, model, validation);
+        let keep = kept.and_then(|k| k.prepare(&opened));
+        let mut opened = opened.located(Some(path));
+        if let Some(keep) = keep {
             keep.write(&opened);
         }
-        let mut opened = opened;
         if opened.doc.has_names_to_settle() {
             // Only its pieces' names are taken from an older build's model (#37253).
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
@@ -4357,7 +4380,7 @@ impl Session {
         // found on, before a change can move it (#17229).
         session.pin_dropped_link_names();
         let dropped = session.has_dropped_link_names();
-        if unpinned || dropped || !std::sync::Arc::ptr_eq(&before, &session.doc) || session.needs_rolled_back_body_name_pinning() {
+        if unpinned || dropped || session.pinned_more_than_places(before.clone()) || session.needs_rolled_back_body_name_pinning() {
             session.pin_rolled_back_body_names();
         }
         if !std::sync::Arc::ptr_eq(&before, &session.doc) && session.kept_as_saved().iter().any(|k| k.remove.is_none()) {
@@ -4368,6 +4391,32 @@ impl Session {
         // With the names just pinned: opening is no change.
         session.assume_rows_checked();
         session
+    }
+
+    /// Whether opening changed `before`, the design as its file has it, in a way the features past
+    /// the timeline marker need their names pinned for ([`Self::pin_rolled_back_body_names`]). The
+    /// mark that a joined pattern stores its names by place (`Feature::pattern_names_by_place`)
+    /// changes no name, so on its own it is no reason to evaluate the rolled-back features
+    /// (#38967). It is one while a joined pattern past the marker has stored names without the
+    /// mark: if an edit makes its copies touch before the marker passes it, only the mark keeps
+    /// each name in its place.
+    fn pinned_more_than_places(&self, mut before: std::sync::Arc<Document>) -> bool {
+        let Some(marker) = self.doc.marker.filter(|_| !std::sync::Arc::ptr_eq(&before, &self.doc)) else {
+            return false;
+        };
+        let unmarked = |f: &solidcraft_doc::Feature| {
+            matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { join: true, .. })
+                && !f.suppressed
+                && !f.pattern_names_by_place
+                && f.body_names.iter().any(|n| !n.trim().is_empty())
+        };
+        if self.doc.features.iter().skip(marker).any(unmarked) {
+            return true;
+        }
+        for (was, now) in std::sync::Arc::make_mut(&mut before).features.iter_mut().zip(&self.doc.features) {
+            was.pattern_names_by_place |= now.pattern_names_by_place;
+        }
+        *before != *self.doc
     }
 
     /// Whether a rolled-back design has unpinned or colliding body names past the marker (e.g.
@@ -5444,6 +5493,12 @@ fn write_export_reply(
 /// authorized as a new destination ([`solidcraft_io::vfs::create_new_dir_all`]), so a folder
 /// outside the folders an agent may use is refused, as a file there is.
 fn make_export_folder(path: &str) -> Result<()> {
+    // A file that is already there, and a destination the scope allows (a link to an allowed file
+    // included, which the writer replaces in place), has its folder: that folder is not one
+    // the export has to make or authorize.
+    if solidcraft_io::vfs::check_new(path).is_ok() && std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
     let Some(folder) = std::path::Path::new(path).parent().filter(|folder| !folder.as_os_str().is_empty()) else {
         return Ok(());
     };
@@ -6333,7 +6388,8 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
 /// gives an image texture is refused: the file has no place for it, and writing the body without
 /// it would show it wrongly.
 fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, hierarchy: bool) -> Result<Value> {
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // As a destination whose folder may be missing: `write_export_file` makes it.
+    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let world = s.world_state()?;
     let textured = super::render::textured_bodies(s, cmd)?;
@@ -6372,7 +6428,7 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         &name,
         &solidcraft_io::GlbOptions { quality: quality.quality, hierarchy, glass },
     )?;
-    solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::GLB)}))
 }
 
@@ -6741,7 +6797,8 @@ fn export_cadmpeg(
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
     let CadmpegChoices { physics, setup, images, meshes_only, viewer, omit_instance_suffix } = choices;
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // As a destination whose folder may be missing: `write_export_file` makes it.
+    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
     // the design shows it, as chosen bodies are; with physics written, as URDF has them, a
@@ -6787,7 +6844,7 @@ fn export_cadmpeg(
             }
         }
     }
-    solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     let reply = ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -7458,15 +7515,95 @@ mod tests {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
         s.execute("appearance.assign", &json!({"bodies": ["Box"], "color": "#ff0000", "opacity": 1.0})).unwrap();
-        for (cmd, path) in
-            [("file.export", at("one/two/part.step")), ("file.export_stl", at("three/four/part.stl")), ("file.export_obj", at("five/six/part.obj"))]
-        {
+        let mut failed = Vec::new();
+        for (cmd, path) in [
+            ("file.export", at("one/two/part.step")),
+            ("file.export_stl", at("three/four/part.stl")),
+            ("file.export_obj", at("five/six/part.obj")),
+            ("file.export", at("seven/part.glb")),
+            ("file.export", at("eight/part.usda")),
+            ("file.export", at("nine/part.3dm")),
+        ] {
             let folder = std::path::Path::new(&path).parent().unwrap();
             assert!(!folder.exists(), "{cmd}: the folder is not there yet");
-            let reply = s.execute(cmd, &json!({"path": path})).unwrap();
-            assert!(folder.is_dir() && std::path::Path::new(&path).is_file(), "{cmd} makes the folder and writes the file: {reply}");
+            match s.execute(cmd, &json!({"path": path})) {
+                Ok(reply) if folder.is_dir() && std::path::Path::new(&path).is_file() => drop(reply),
+                other => failed.push(format!("{path}: {other:?}")),
+            }
         }
+        assert!(failed.is_empty(), "each export makes the folder and writes the file: {failed:#?}");
         assert!(std::path::Path::new(&at("five/six/part.mtl")).is_file(), "the OBJ's material library is beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent confined to a folder still gets the folder an export needs made inside it, for the
+    /// formats that check their file first (GLB, OpenUSD, Rhino), and an export to a link in a
+    /// folder it cannot reach, which points at a file it can, still replaces that file and keeps
+    /// the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_export_makes_its_folder_and_writes_through_an_allowed_link() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+        let base = std::env::temp_dir().join(format!("solidcraft-export-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (allowed, aliases) = (base.join("allowed"), base.join("aliases"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&aliases).unwrap();
+        let scope = PathScope::new([allowed.clone()]);
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut failed = Vec::new();
+        scoped(Some(scope), || {
+            for name in ["new/part.glb", "newer/part.usda", "newest/part.3dm", "newer_still/part.step"] {
+                let path = allowed.join(name).to_string_lossy().to_string();
+                match s.execute("file.export", &json!({"path": path})) {
+                    Ok(_) if std::path::Path::new(&path).is_file() => {}
+                    other => failed.push(format!("{name}: {other:?}")),
+                }
+            }
+            for name in ["part.glb", "part.step"] {
+                let target = allowed.join(name);
+                std::fs::write(&target, b"old").unwrap();
+                let link = aliases.join(name);
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                let path = link.to_string_lossy().to_string();
+                let linked = std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink());
+                match s.execute("file.export", &json!({"path": path})) {
+                    Ok(_)
+                        if linked
+                            && std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink())
+                            && std::fs::read(&target).unwrap() != b"old" => {}
+                    other => failed.push(format!("{name} through a link: {other:?}")),
+                }
+            }
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A GLB or Rhino export that the folder refuses names the file once, as the other formats do.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_glb_export_names_its_file_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("solidcraft-export-denied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut twice = Vec::new();
+        for name in ["part.glb", "part.3dm", "part.step"] {
+            let path = dir.join(name).to_string_lossy().to_string();
+            match s.execute("file.export", &json!({"path": path})) {
+                Err(e) if e.to_string().matches(&path).count() != 1 => twice.push(format!("{name}: {e}")),
+                Err(_) => {}
+                // a user that may write there anyway (root): nothing to refuse
+                Ok(_) => assert!(std::fs::metadata(&path).is_ok()),
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(twice.is_empty(), "{twice:#?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11248,6 +11385,136 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(volumes(&changed).len(), 1);
     }
 
+    /// A design saved before its joined patterns were marked (#36370), or before its bodies' names
+    /// were stored (#6403), gets both as it opens. Its file has neither, and the next open still
+    /// takes the model kept for it, whichever way either opens it, with the same names (#38967).
+    /// Only where the open stores which piece of a body a cut or a join split keeps the name is it
+    /// rebuilt each time: a kept model does not say that.
+    #[test]
+    fn a_design_named_as_it_opens_opens_from_the_kept_model_the_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"length": 40, "width": 40, "height": 5, "name": "PlateBox", "body_name": "Plate"})),
+            (
+                "solid.pattern.rectangular",
+                json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 100, "join": true, "skip": [2], "name": "Row"}),
+            ),
+            ("solid.box", json!({"corner": [0, 100, 0], "length": 100, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar"})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let mut unmarked = (*s.doc).clone();
+        assert!(unmarked.find_feature("Row").unwrap().pattern_names_by_place);
+        unmarked.features.iter_mut().for_each(|f| f.pattern_names_by_place = false);
+        let mut rolled_back = unmarked.clone();
+        rolled_back.marker = Some(2);
+        let mut unnamed = unmarked.clone();
+        unnamed.features.iter_mut().for_each(|f| f.body_names.clear());
+        unnamed.reserved_body_names.clear();
+        let slot = json!({"corner": [30, 95, -5], "length": 10, "width": 20, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"});
+        s.execute("solid.box", &slot).unwrap();
+        let mut undecided = (*s.doc).clone();
+        let cut = undecided.features.last_mut().unwrap();
+        assert!(cut.name_kept_by.as_ref().is_some_and(|kept_by| !kept_by.is_empty()), "{:?}", cut.name_kept_by);
+        cut.name_kept_by = Some(Vec::new());
+        // A join that splits a body and has no record, in a design whose joins are settled.
+        let tab = json!({"corner": [100, 110, 0], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Bar"], "name": "Tab"});
+        s.execute("solid.box", &tab).unwrap();
+        let mut unrecorded = (*s.doc).clone();
+        unrecorded.features.last_mut().unwrap().name_kept_by = None;
+        assert!(!unrecorded.pieces_named_before);
+
+        let open: fn(&str) -> Session = |path| {
+            let mut opened = Session::default();
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            opened
+        };
+        let in_steps: fn(&str) -> Session = |path| {
+            let steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
+            let mut opened = Session::default();
+            steps.finish(&mut opened).unwrap();
+            opened
+        };
+        let headless: fn(&str) -> Session =
+            |path| Session::opened_container_at(&std::fs::read(path).unwrap(), path, solidcraft_kernel::Validation::default(), true).unwrap().0;
+        let ways = [("open", open), ("in steps", in_steps), ("headless", headless)];
+        let longer = |s: &mut Session| {
+            let before = s.model.recomputed;
+            s.execute("timeline.edit", &json!({"feature": "Bar", "set": {"length": 120}})).unwrap();
+            s.model.recomputed - before
+        };
+        for (design, doc, taken) in [
+            ("unmarked", &unmarked, true),
+            ("rolled back", &rolled_back, true),
+            ("unnamed", &unnamed, true),
+            ("undecided", &undecided, false),
+            ("unrecorded", &unrecorded, false),
+        ] {
+            let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, None).unwrap();
+            for (i, (first_way, first_open)) in ways.iter().enumerate() {
+                let path = dir.path().join(format!("{design} {i}.sc"));
+                std::fs::write(&path, &bytes).unwrap();
+                let path = path.to_str().unwrap();
+                let mut first = first_open(path);
+                assert!(first.model.recomputed > 0 && !first.is_dirty(), "{design}, {first_way}");
+                assert!(first.doc.find_feature("Row").unwrap().pattern_names_by_place, "{design}, {first_way}");
+                assert_ne!(first.doc.features, doc.features, "{design}, {first_way}: opening it stores something");
+                let recorded = |f: &solidcraft_doc::Feature| f.name_kept_by.as_ref().is_some_and(|kept_by| !kept_by.is_empty());
+                assert!(first.doc.find_feature("Tab").is_none_or(recorded), "{design}, {first_way}: which piece is Bar");
+                let mut last = None;
+                for (way, open) in ways {
+                    let again = open(path);
+                    assert_eq!(again.model.recomputed == 0, taken, "{design}, {first_way}, then {way}: {}", again.model.recomputed);
+                    assert!(!again.is_dirty(), "{design}, {first_way}, then {way}");
+                    assert_eq!(again.doc.features, first.doc.features, "{design}, {first_way}, then {way}");
+                    assert_eq!(again.doc.reserved_body_names, first.doc.reserved_body_names, "{design}, {first_way}, then {way}");
+                    assert_eq!(volumes(&again), volumes(&first), "{design}, {first_way}, then {way}");
+                    last = Some(again);
+                }
+                // A change after it evaluates the changed feature, not the whole design again.
+                if doc.marker.is_none() && taken {
+                    let mut again = last.unwrap();
+                    let evaluated = longer(&mut again);
+                    assert!(evaluated < doc.features.len(), "{design}, {first_way}: {evaluated}");
+                    assert_eq!(evaluated, longer(&mut first), "{design}, {first_way}");
+                    assert_eq!(volumes(&again), volumes(&first), "{design}, {first_way}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// Nor is an older design rebuilt each time when the check of its STEP file heals the part as
+    /// it opens (#38276, whose test works out the healed part's 8707 mm3): the kept model holds it.
+    #[test]
+    fn a_design_whose_step_part_is_healed_as_it_opens_opens_from_the_kept_model_the_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let mut doc = Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        let path = dir.path().join("holder.sc");
+        std::fs::write(&path, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        // The check is the first open's own, not that of this process's last read.
+        solidcraft_kernel::forget_recent_step_imports();
+        let open = || {
+            let mut s = Session::default();
+            s.execute("doc.open", &json!({"path": path})).unwrap();
+            wait_for_kept_designs();
+            s
+        };
+        let (first, again) = (open(), open());
+        assert!(doc.features[0].body_names.is_empty() && !first.doc.features[0].body_names.is_empty(), "opening it names the part");
+        assert!(first.model.recomputed > 0);
+        assert_eq!(again.model.recomputed, 0);
+        assert_eq!(again.doc.features, first.doc.features);
+        for s in [&first, &again] {
+            assert!(!s.is_dirty());
+            let volume = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().volume;
+            assert!((volume - 8707.0).abs() < 0.55, "{volume}");
+        }
+    }
+
     /// A window opening a design another day's build saved (another source digest, commit and
     /// version: nothing the model is taken by): the saved model is the design's model at once,
     /// ready to edit (not a view-only picture while it rebuilds), with nothing evaluated first
@@ -12794,7 +13061,7 @@ Shape { geometry Box { size 2 2 2 } }",
             "{expanded}"
         );
         let on_disk = save_limit_warning(limit + 1, false).unwrap();
-        assert!(on_disk.contains("Largest file to open") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
+        assert!(on_disk.contains("File size limits") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
     }
 
     #[test]
@@ -14208,9 +14475,10 @@ Shape { geometry Box { size 2 2 2 } }",
             path
         };
         let store = std::sync::Arc::new(Kept::default());
+        // Not from the model kept for the whole design, which needs no import.
         let open = |path: &std::path::Path| {
             let mut s = Session::default();
-            solidcraft_kernel::with_import_store(store.clone(), || s.execute("doc.open", &json!({"path": path}))).unwrap();
+            solidcraft_kernel::with_import_store(store.clone(), || s.execute("doc.open", &json!({"path": path, "reuse_import": false}))).unwrap();
             s
         };
         let bodies = |s: &Session| -> Vec<(String, String, Vec<String>)> {

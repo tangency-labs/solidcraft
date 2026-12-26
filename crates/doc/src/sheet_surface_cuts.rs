@@ -2627,7 +2627,10 @@ fn onto_panels(
         let flat = if sk.unfolded { flat_gone(sk, (was, &qa), (now, &qb), walls, tol)? } else { None };
         if let Some(gone) = &flat {
             for g in gone {
-                if !spans_joint(&pieces, g, tol)? {
+                // A region within one flat panel is that panel's own, read below. One that lies
+                // on a roll alone is kept here too: laid flat, the roll's surface has no slab
+                // for a reading of its own.
+                if !spans_joint(&pieces, g, tol)? && !holder(&pieces, g).is_some_and(|p| rolled(sk, p)) {
                     continue;
                 }
                 let anchor = holder(&pieces, g).ok_or("leaves no panel of the sheet any material: not supported yet")?;
@@ -3234,6 +3237,11 @@ fn spans_joint(pieces: &[(Piece, Region2)], g: &Region2, tol: f64) -> std::resul
         }
     }
     Ok(panels.len() > 1)
+}
+
+/// Whether panel `p` of `sk` is a roll: a panel of a curved surface.
+fn rolled(sk: &SurfaceSheet, p: usize) -> bool {
+    sk.sheet.panels.get(p).is_some_and(|panel| !matches!(panel.surface, Surface::Plane))
 }
 
 /// Unfolded, what went through the sheet, read over the whole flat at once in its chart (see

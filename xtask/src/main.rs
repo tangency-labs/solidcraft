@@ -77,7 +77,8 @@ commands:
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
                   and no app crate names a kernel module inside an open maths crate
-                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs)
+                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs);
+                  and every app that has the window turns on all default features of solidcraft-ui-egui
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -560,7 +561,9 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
-    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
+    let manifests = layers::read_all_manifests(&root())?;
+    violations.extend(layers::cadmpeg_check(&manifests, &cadmpeg));
+    violations.extend(layers::window_features_check(&manifests));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
