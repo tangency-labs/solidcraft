@@ -3316,6 +3316,43 @@ mod tests {
         assert!(saved.records["features"][1]["results"].get("offset").is_none());
     }
 
+    #[test]
+    fn opening_a_saved_cut_with_an_old_boolean_tag_rechecks_only_the_cut() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("saved cut validation");
+        for (corner, size, operation) in [("0", "20", Operation::NewBody), ("15", "10", Operation::Cut)] {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: std::array::from_fn(|_| crate::Expr::from(corner)),
+                    length: size.into(),
+                    width: size.into(),
+                    height: size.into(),
+                    centred: false,
+                    operation,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let mut saved = model.saved(&doc).unwrap();
+        let current = version(Family::Boolean);
+        assert_eq!(saved.records["features"][1]["results"]["boolean"], json!(current));
+        saved.records["features"][1]["results"]["boolean"] = json!(current - 1);
+        let kept = saved.up_to_first_changed(&doc).unwrap();
+        assert!(kept.records["features"][0].get("state").is_some());
+        assert!(kept.records["features"][1].get("state").is_none());
+        let rebuilt = Model::adopt(&doc, &kept).unwrap();
+        assert_eq!(rebuilt.last_recomputed, 1);
+        assert!(rebuilt.results.iter().all(|r| r.error.is_none()));
+        let fresh = rebuilt.saved(&doc).unwrap();
+        assert_eq!(fresh.records["features"][1]["results"]["boolean"], json!(current));
+        assert_eq!(Model::adopt(&doc, &fresh.up_to_first_changed(&doc).unwrap()).unwrap().last_recomputed, 0);
+    }
+
     /// A box, then a 20 x 20 square sketched beside it and extruded: the sketch's id.
     fn box_and_extruded_sketch(doc: &mut Document) -> u64 {
         doc.add_feature(
