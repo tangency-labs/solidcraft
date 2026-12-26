@@ -1255,15 +1255,20 @@ fn part_with_points(h: &mut Harness, name: &str, dims: [f64; 3]) -> (u64, [Hit; 
     h.app.run("solid.box", json!({"length": length, "width": width, "height": height, "body_name": name})).unwrap();
     let pin = json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0], "body_name": format!("{name} pin")});
     h.app.run("solid.box", pin).unwrap();
+    let hits = points_on(h, name);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    (h.app.session.doc.occurrences.last().unwrap().id, hits)
+}
+
+/// The sketch point `p` at (3, 4) and the construction point `<name> point` at (3, 4, 5) in the
+/// active component, as the pointer finds them.
+fn points_on(h: &mut Harness, name: &str) -> [Hit; 2] {
     let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.point", json!({"point": [3, 4], "id": "p"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let point = json!({"point": {"point": [3, 4, 5]}, "name": format!("{name} point")});
     let feature = h.app.run("construct.point.vertex", point).unwrap()["feature"].as_u64();
-    h.app.run("component.activate", json!({"component": "root"})).unwrap();
-    let hits =
-        [Hit::SketchPoint { sketch, id: "p".into(), at: cad_values::Vec2::ZERO }, Hit::ConstructionPoint { name: format!("{name} point"), feature }];
-    (h.app.session.doc.occurrences.last().unwrap().id, hits)
+    [Hit::SketchPoint { sketch, id: "p".into(), at: cad_values::Vec2::ZERO }, Hit::ConstructionPoint { name: format!("{name} point"), feature }]
 }
 
 /// Turns placement `id` a quarter about X and moves it by (50, 20, 10): it carries (x, y, z) to
@@ -1388,5 +1393,110 @@ fn components_align_by_sketch_and_construction_points() {
             let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
             assert_eq!(refused, solidcraft_ui_text::tr_by_id("ui.align_faces_same_part"));
         }
+    }
+}
+
+/// A sketch point selected before Align opens is its From pick, on the part itself and on a copy of
+/// it, as a click on it in the field is, and a second one is the To pick. So also on the Assemble
+/// Mode tab, whose fields take no snap points (#39319).
+#[test]
+fn align_starts_with_the_sketch_points_selected_before_it() {
+    let mut h = Harness::new();
+    // The part stands at the origin and its copy 40 further along X, and so do their points.
+    let (foot, [point, _]) = part_with_points(&mut h, "Foot", [4.0, 4.0, 4.0]);
+    let copy = h.app.run("occurrence.copy", json!({"occurrence": foot, "translate": [40, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.settle();
+    let Hit::SketchPoint { sketch, .. } = point else { unreachable!() };
+    let placed = Hit::PlacedSketchPoint { sketch, id: "p".into(), path: vec![copy], at: Vec3::ZERO };
+    for command in ["solid.align", "occurrence.align"] {
+        for (from, to, moves, at) in [(&placed, &point, copy, 0.0), (&point, &placed, foot, 40.0)] {
+            let [first, second] = [from, to].map(|hit| crate::viewport::candidate(&h.app, std::slice::from_ref(hit)).unwrap().1);
+            h.app.session.selection = vec![first.clone()];
+            h.app.start(command);
+            h.frames(2);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.active, 2, "{command} {from:?}: To is next");
+            assert!(d.inputs[0].items.is_empty() && d.inputs[2].items.is_empty(), "{command} {from:?}");
+            let opened = d.inputs[1].items.clone();
+            pick_hit(&mut h, 1, from);
+            assert_eq!(opened, h.app.dialog.as_ref().unwrap().inputs[1].items, "{command} {from:?}: as a click there");
+            h.app.dialog = None;
+            if command == "solid.align" {
+                continue;
+            }
+            h.app.session.selection = vec![first, second];
+            h.app.start(command);
+            h.frames(2);
+            let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+            assert_eq!((cmd.as_str(), &p["paths"]), ("occurrence.align", &json!([[moves]])), "{p}");
+            h.app.dialog = None;
+            h.app.run(&cmd, p).unwrap();
+            assert!((h.app.session.occurrence_placement(&[moves]).unwrap().world[3][0] - at).abs() < 1e-9, "{from:?}");
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+    }
+}
+
+/// A subassembly's own sketch point or construction point moves the subassembly, though its only
+/// bodies are in the part inside it: from the model, and in Assemble mode under every Drag choice,
+/// where a point of the part itself moves what a face of it moves (#39319). With the subassembly
+/// active its own points are on nothing that can move from the model, as a face of a body of its own
+/// is. Assemble mode does not go by the active component.
+#[test]
+fn a_subassemblys_own_point_moves_it_and_not_the_part_inside() {
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name": "Unit", "grounded": false})).unwrap();
+    let [component, unit] = ["component", "occurrence"].map(|key| made[key].as_u64().unwrap());
+    let own = points_on(&mut h, "Unit");
+    let (arm, inside) = part_with_points(&mut h, "Arm", [10.0, 8.0, 6.0]);
+    let (foot, [_, target]) = part_with_points(&mut h, "Foot", [4.0, 4.0, 4.0]);
+    // Unit stands 30 higher, its points and Arm's at (3, 4, 30) and (3, 4, 35), and Foot 50 along
+    // X, its construction point at (53, 4, 5).
+    h.app.run("occurrence.move", json!({"occurrence": unit, "translate": [0, 0, 30]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": foot, "translate": [50, 0, 0]})).unwrap();
+    assert_eq!(h.app.session.doc.first_placed_path(h.app.session.doc.occurrences.iter().find(|o| o.id == arm).unwrap().component), [unit, arm]);
+    h.settle();
+    let align = |h: &mut Harness, from: &Hit| {
+        h.app.session.selection.clear();
+        h.app.start("occurrence.align");
+        h.frames(2);
+        pick_hit(h, 1, from);
+        pick_hit(h, 2, &target);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        h.app.dialog = None;
+        commands.map(|mut commands| commands.remove(0).1)
+    };
+    let at = |h: &Harness, path: &[u64]| {
+        let [x, y, z, _] = h.app.session.occurrence_placement(path).unwrap().world[3];
+        Vec3::new(x, y, z)
+    };
+    for scope in [None, Some("assembly"), Some("subassembly"), Some("joint")] {
+        if let Some(scope) = scope {
+            if !h.app.session.assembling() {
+                h.app.run("assemble.begin", json!({})).unwrap();
+            }
+            h.app.run("assembly.drag_scope", json!({"scope": scope})).unwrap();
+        }
+        let part_alone = matches!(scope, Some("subassembly" | "joint"));
+        for (hits, path) in [(&own, vec![unit]), (&inside, if part_alone { vec![unit, arm] } else { vec![unit] })] {
+            for (from, end) in hits.iter().zip([Vec3::new(50.0, 0.0, 5.0), Vec3::new(50.0, 0.0, 0.0)]) {
+                let p = align(&mut h, from).unwrap();
+                assert_eq!(p["paths"], json!([path]), "{scope:?} {from:?}: {p}");
+                h.app.run("occurrence.align", p).unwrap();
+                assert!(at(&h, &[unit, arm]).dist(end) < 1e-9, "{scope:?} {from:?}: {:?}", at(&h, &[unit, arm]));
+                let stands = if path.len() == 1 { end } else { Vec3::new(0.0, 0.0, 30.0) };
+                assert!(at(&h, &[unit]).dist(stands) < 1e-9, "{scope:?} {from:?}: {:?}", at(&h, &[unit]));
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+        }
+        h.app.run("component.activate", json!({"component": component, "occurrence": unit, "path": [unit]})).unwrap();
+        for from in &own {
+            let p = align(&mut h, from);
+            match scope {
+                None => assert_eq!(p.unwrap_err(), solidcraft_ui_text::tr_by_id("ui.align_faces_not_a_part"), "{from:?}"),
+                Some(_) => assert_eq!(p.unwrap()["paths"], json!([[unit]]), "{scope:?} {from:?}"),
+            }
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
     }
 }

@@ -31,7 +31,7 @@ use serde_json::{Map, Value, json};
 use super::check::whole;
 use super::config::NameList;
 use super::joints::JointOriginArg;
-use super::types::{AngleExpr, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, feature_common};
+use super::types::{AngleExpr, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, feature_common, not_blank_pattern};
 use crate::cmd::{CONSTRUCT_FRAME, MAX_SKETCH_ID, SNAP_KINDS, SidePoint, SketchFrameId, axes_mask, construct_frame_key, sketch_frame_id, sketch_key};
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -113,7 +113,7 @@ impl JsonSchema for FrameSchema {
                 },
                 {
                     "type": "object",
-                    "properties": {"construct_point": {"description": "A construction point's id or name.", "type": "string", "minLength": 1}},
+                    "properties": {"construct_point": {"description": "A construction point's id or name.", "type": "string", "minLength": 1, "pattern": not_blank_pattern()}},
                     "required": ["construct_point"],
                     "not": {"required": ["sketch"]}
                 },

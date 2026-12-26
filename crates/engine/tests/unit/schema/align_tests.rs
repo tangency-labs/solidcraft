@@ -270,6 +270,7 @@ fn the_schema_takes_what_the_handler_takes() {
         call(json!({"from_frame": 5, "to": [0, 0, 0]})),
         call(json!({"from": [50, 0, 20], "to_frame": {"construct_point": "C"}})),
         call(json!({"from": [50, 0, 20], "to_frame": {"construct_point": 5}})),
+        call(json!({"from": [50, 0, 20], "to_frame": {"construct_point": ""}})),
         call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "axes": [true]})),
         call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "flip": "yes"})),
     ];
@@ -346,4 +347,13 @@ fn the_schema_text_is_pinned() {
     // `origin` in any case is what the handler reads, and nothing around it.
     let origin = |t: &str| scene(ParamCheck::Off).execute("solid.align", &call(json!({"from": t, "to": [0, 0, 0]}))).is_ok();
     assert!(origin("origin") && origin("OrIgIn") && !origin(" origin") && !origin("origin\n"));
+    // A construction point's key that is blank once trimmed names no point, in the schema, in the
+    // check and for the handler. Spaces around a name are taken off.
+    let key = &schema.as_value()["$defs"]["AlignFrame"]["anyOf"][1]["properties"]["construct_point"];
+    assert_eq!(key["pattern"], crate::schema::types::not_blank_pattern(), "{all}");
+    for (name, takes) in [("C", true), (" C ", true), (" ", false), ("\t\n", false), ("\u{85}", false)] {
+        let p = call(json!({"from": [50, 0, 20], "to_frame": {"construct_point": name}}));
+        assert_eq!(scene(ParamCheck::Off).execute("solid.align", &p).is_ok(), takes, "{p}");
+        assert_eq!(messages(&p).is_empty(), takes, "{p}: {:?}", messages(&p));
+    }
 }

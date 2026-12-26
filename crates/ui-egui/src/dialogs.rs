@@ -2288,6 +2288,17 @@ impl Dialog {
                 }
                 continue;
             }
+            // A sketch point selected in the view goes there as a click on it does, on a copy of its
+            // part too: From and To take sketch points on the Assemble tab, which has no snap points.
+            if matches!(d.kind, Kind::Align { .. })
+                && let Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } = sel
+            {
+                let point = Sel::SketchPoint { id: format!("{sketch}:{id}") };
+                if let Some(inp) = d.inputs.iter_mut().skip(1).find(|i| i.items.is_empty() && fits(i.accept, &point)) {
+                    inp.items.push(if matches!(sel, Sel::PlacedSketchPoint { .. }) { sel.clone() } else { point });
+                }
+                continue;
+            }
             if matches!(d.kind, Kind::Align { components: true, .. }) || matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_none()) {
                 let occ = match sel {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path: path.clone() }),
@@ -6119,26 +6130,24 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         let point = matches!(pick, Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } | Sel::ConstructionPoint { feature: Some(_), .. });
         crate::pick_frame::owner(s, pick).filter(|_| matching || point)
     };
-    let mut on_point = None;
-    if paths.is_empty()
-        && let Some(path) = owner(1)
-        && !path.is_empty()
-    {
-        if matching {
-            paths.push(path);
-        } else {
-            // A point moves what a face of its part moves.
-            on_point = s.doc.body_frames(&s.model.state()).into_iter().find(|(_, _, at, _)| *at == path).map(|(body, ..)| body);
-        }
-    }
     if paths.is_empty() {
-        let body = body_of(1).or(on_point).ok_or("select components first")?;
-        // In Assemble mode the placement a drag on it moves, under the Drag choice: on
-        // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
-        let path = if s.assembling() {
-            crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
+        let placed = owner(1).filter(|path| !path.is_empty());
+        let path = if matching && placed.is_some() {
+            placed
         } else {
-            crate::occurrence_drag::placement_of(app, &body)
+            // A point moves what a face of its own part moves. A subassembly's own point is on the
+            // subassembly, also when only the parts inside it have bodies.
+            let own = match body_of(1) {
+                Some(body) => crate::occurrence_drag::own_path(s, &body),
+                None => placed.ok_or("select components first")?,
+            };
+            // In Assemble mode the placement a drag on it moves, under the Drag choice: on
+            // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
+            if s.assembling() {
+                crate::occurrence_drag::scoped_placement_on(app, &own).ok().map(|(path, _)| path)
+            } else {
+                crate::occurrence_drag::placement_on(app, &own)
+            }
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
