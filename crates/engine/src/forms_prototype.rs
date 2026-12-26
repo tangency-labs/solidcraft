@@ -1012,7 +1012,13 @@ impl Form {
     pub(crate) fn delete_logical_faces_at_tolerance(&mut self, faces: &[usize], tolerance: f64) -> Result<()> {
         let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         let deleting_cap = faces.iter().any(|&id| h.is_quad_cap_face(id));
-        let next = h.delete_faces(faces).map_err(error)?;
+        let next = if deleting_cap && faces.iter().all(|&id| h.is_quad_cap_face(id)) {
+            // A cap and its copies go one after the other: each retires its own slot.
+            faces.iter().try_fold(h, |h, &cap| h.delete_faces(&[cap]))
+        } else {
+            h.delete_faces(faces)
+        }
+        .map_err(error)?;
         if !deleting_cap {
             return self.adopt_hierarchy(next, true);
         }
@@ -1435,9 +1441,6 @@ impl Form {
             "levels":self.levels,"triangles":self.surface.mesh.triangles.len(),"undo":self.undo.len(),"redo":self.redo.len(),"revision":self.revision})
     }
     pub fn set_symmetry(&mut self, axis: Option<usize>) -> Result<()> {
-        if axis.is_some() && self.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) {
-            return Err(error("symmetry on a Form with a derived cap is not supported yet"));
-        }
         if axis.is_some() && self.hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
             return Err(error("remove the derived trim wall before enabling symmetry"));
         }

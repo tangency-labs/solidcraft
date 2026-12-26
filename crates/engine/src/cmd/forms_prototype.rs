@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
     CommandSpec::new("form.prototype.topology", "Edit Form Topology", crate::checked!("form.prototype.topology", topology)).icon("edit")
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
-        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices on a base cage without local refinement or dissolved seams: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Atomic validated topology edit."),
+        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices on a base cage without local refinement or dissolved seams: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its face ID; with symmetry on its copies go too. On a refined Form, erase_and_fill caps each four-sided region of `faces`, at most eight caps in all. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
         .params("tolerance?: mm (default: the staged Finish tolerance, else the saved one, else 0.05 mm as the app uses); operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
@@ -1162,16 +1162,18 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(form.inspect());
     }
     if let Some(cap) = deleting_cap {
-        if args.faces != [cap] || !args.edges.is_empty() || !args.vertices.is_empty() {
+        // With symmetry on, the cap's copies go with it.
+        let caps = form.mirror_face_selection(&[cap])?;
+        if !args.faces.iter().all(|face| caps.contains(face)) || !args.edges.is_empty() || !args.vertices.is_empty() {
             return Err(EngineError::Other("select only the quad cap face to delete it".into()));
         }
         let tolerance = qualified_tolerance.ok_or_else(|| EngineError::Other("missing quad cap removal tolerance".into()))?;
-        form.delete_logical_faces_at_tolerance(&[cap], tolerance)?;
+        form.delete_logical_faces_at_tolerance(&caps, tolerance)?;
         return Ok(form.inspect());
     }
     if refined_erase {
         if !args.edges.is_empty() || !args.vertices.is_empty() {
-            return Err(EngineError::Other("select only faces of one four-sided interior region to erase and fill".into()));
+            return Err(EngineError::Other("select only faces of four-sided interior regions to erase and fill".into()));
         }
         let tolerance = qualified_tolerance.ok_or_else(|| EngineError::Other("missing refined Erase and Fill tolerance".into()))?;
         form.erase_and_fill_logical(&args.faces, tolerance)?;
@@ -6232,6 +6234,247 @@ mod tests {
         assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), replacement);
         let restored = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&s).unwrap(), None).unwrap();
         assert_eq!(restored.forms_prototype.as_ref().unwrap().definition(), replacement);
+    }
+
+    /// A box of 20 mm with every edge creased, so that its faces are flat and its corners stay where
+    /// they are. The two faces across X are refined, and their middles pushed 3 mm out.
+    #[cfg(feature = "solidcore")]
+    fn creased_box_with_two_domes(symmetry: (&str, Value)) -> (Session, [Vec<usize>; 2]) {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":1})).unwrap();
+        let edges = s.forms_prototype.as_ref().unwrap().cage.edges().unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"crease","edges":edges,"distance":10})).unwrap();
+        let base = s.forms_prototype.as_ref().unwrap().cage.clone();
+        s.execute(symmetry.0, &symmetry.1).unwrap();
+        let sides = [1.0, -1.0].map(|x| base.faces.iter().position(|f| f.iter().all(|&v| base.points[v].x == 10.0 * x)).unwrap());
+        // Refining one side refines its copy.
+        s.execute("form.prototype.refine", &json!({"faces":[sides[0]],"counts":[2,2]})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let middle = nearest_point(&form.cage.points, Vec3::X * 10.0);
+        let leaves = &form.hierarchy.as_ref().unwrap().leaves;
+        let quarters = sides.map(|root| (0..leaves.len()).filter(|&id| leaves[id].active && leaves[id].root == root).collect::<Vec<_>>());
+        assert!(quarters.iter().all(|side| side.len() == 4));
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":[[13,0,0]]})).unwrap();
+        (s, quarters)
+    }
+    #[cfg(feature = "solidcore")]
+    fn solid_volume(form: &crate::forms_prototype::Form) -> f64 {
+        let (body, report) = crate::doc::forms::convert(&form.definition(), 0.05).unwrap();
+        assert!(report.solid && body.validity().is_empty(), "{:?}", body.validity());
+        crate::kernel::measure(&body).unwrap().volume
+    }
+
+    /// One picked side is erased and capped with its copy, mirrored or turned by half a turn. The
+    /// caps are flat, so 20 x 20 x 20 = 8000 mm³ are left. A corner moved 2 mm out takes its copy
+    /// along: over each side a bilinear patch rises from 0 at three corners to 2 mm at one, which
+    /// adds 2 / 4 x 400 = 200 mm³ a side.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn refined_erase_and_fill_caps_the_copies_too_and_the_caps_move_and_go_together() {
+        for (command, given) in [("form.prototype.symmetry", json!({"axis":0})), ("form.prototype.make_circular", json!({"axis":2,"sectors":2}))] {
+            let (mut s, [right, left]) = creased_box_with_two_domes((command, given));
+            let form = s.forms_prototype.as_ref().unwrap();
+            let before = form.definition();
+            let undo = form.inspect()["undo"].as_u64().unwrap();
+            assert!(solid_volume(form) > 8100.0, "the domes stand out");
+            let caps = [0, 1].map(|n| before.hierarchy.as_ref().unwrap().leaves.len() + n);
+
+            s.execute("form.prototype.topology", &json!({"tool":"erase_and_fill","faces":right,"tolerance":0.05})).unwrap();
+            let form = s.forms_prototype.as_ref().unwrap();
+            let capped = form.definition();
+            assert_eq!(capped.hierarchy.as_ref().unwrap().quad_cap_faces().collect::<Vec<_>>(), caps);
+            assert!(right.iter().chain(&left).all(|&id| form.logical.faces[id].is_empty()));
+            assert_eq!((&capped.cage, &capped.symmetry, &capped.frozen), (&before.cage, &before.symmetry, &before.frozen));
+            assert_eq!(form.inspect()["undo"], undo + 1);
+            let volume = solid_volume(form);
+            assert!((volume - 8000.0).abs() < 1e-6, "{volume}");
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), before);
+            s.execute("form.prototype.redo", &json!({})).unwrap();
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), capped);
+            let restored = crate::recovery::restore_bytes(&crate::recovery::capture_bytes(&s).unwrap(), None).unwrap();
+            assert_eq!(restored.forms_prototype.as_ref().unwrap().definition(), capped);
+
+            // Finished, saved and opened again, it is the same Form with its symmetry.
+            let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+            let saved = solidcraft_io::write_design(s.doc.as_ref()).unwrap();
+            let mut s = Session::new(solidcraft_io::read_design(&saved).unwrap());
+            assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+            let body = s.model.state();
+            assert!((crate::kernel::measure(&body.bodies[0].body).unwrap().volume - 8000.0).abs() < 1e-6);
+            s.execute("form.edit", &json!({"feature":id})).unwrap();
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), capped);
+
+            let form = s.forms_prototype.as_ref().unwrap();
+            let corner = nearest_point(&form.cage.points, Vec3::new(10.0, 10.0, 10.0));
+            s.execute("form.prototype.set_vertices", &json!({"vertices":[corner],"positions":[[12,10,10]]})).unwrap();
+            let form = s.forms_prototype.as_ref().unwrap();
+            let volume = solid_volume(form);
+            assert!((volume - 8400.0).abs() < 1e-6, "{volume}");
+
+            // Deleting one cap deletes its copy, in one step. Nothing else may be picked with it.
+            let recovery = crate::recovery::capture_bytes(&s).unwrap();
+            let kept = s.forms_prototype.as_ref().unwrap().logical.faces.iter().position(|face| !face.is_empty()).unwrap();
+            let refused = s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[caps[1],kept]})).unwrap_err().to_string();
+            assert!(refused.contains("select only the quad cap face"), "{refused}");
+            assert_eq!(crate::recovery::capture_bytes(&s).unwrap(), recovery);
+            let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[caps[1]],"tolerance":0.05})).unwrap();
+            let form = s.forms_prototype.as_ref().unwrap();
+            assert!(!form.hierarchy.as_ref().unwrap().has_quad_cap() && caps.iter().all(|&id| form.logical.faces[id].is_empty()));
+            assert_eq!(form.inspect()["undo"], undo + 1);
+        }
+    }
+
+    /// Without symmetry two separate regions picked together get a cap each: the same 8000 mm³.
+    /// Symmetry can then be turned on, because each cap has a cap as its copy.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn refined_erase_and_fill_caps_two_regions_in_one_step() {
+        let (mut s, [right, left]) = creased_box_with_two_domes(("form.prototype.symmetry", json!({"axis":0})));
+        s.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let faces: Vec<_> = right.iter().chain(&left).copied().collect();
+        s.execute("form.prototype.topology", &json!({"tool":"erase_and_fill","faces":faces,"tolerance":0.05})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.hierarchy.as_ref().unwrap().quad_cap_faces().count(), 2);
+        assert_eq!(form.inspect()["undo"], undo + 1);
+        let volume = solid_volume(form);
+        assert!((volume - 8000.0).abs() < 1e-6, "{volume}");
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        assert!(s.forms_prototype.as_ref().unwrap().symmetry.is_some());
+
+        // With bumps of different height the same caps are left, but the points under them do not match.
+        for _ in 0..2 {
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+        }
+        let middle = nearest_point(&s.forms_prototype.as_ref().unwrap().cage.points, Vec3::X * 13.0);
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":[[15,0,0]]})).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"erase_and_fill","faces":faces,"tolerance":0.05})).unwrap();
+        assert!((solid_volume(s.forms_prototype.as_ref().unwrap()) - 8000.0).abs() < 1e-6);
+        let refusal = s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap_err().to_string();
+        assert!(refusal.contains("no matching symmetry partner"), "{refusal}");
+    }
+
+    /// A bent sheet of one face, 4 of a 3 x 3 sheet, closed by a cap over the same four points. Both
+    /// lie across the mirror plane, so each is its own copy, not the other's.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_cap_is_not_the_copy_of_the_skin_face_over_the_same_points() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[12,12,1],"segments":[3,3,1],"levels":0})).unwrap();
+        let points = &s.forms_prototype.as_ref().unwrap().cage.points;
+        let rim: Vec<_> = (0..points.len()).filter(|&v| points[v].x.abs() > 5.0 || points[v].y.abs() > 5.0).collect();
+        let down: Vec<_> = rim.iter().map(|&v| [points[v].x, points[v].y, -6.0]).collect();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":rim,"positions":down})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        let logical = &s.forms_prototype.as_ref().unwrap().logical.faces;
+        let others: Vec<_> = (0..logical.len()).filter(|&id| id != 4 && !logical[id].is_empty()).collect();
+        let edge = [logical[4][0], logical[4][1]];
+        let topology = "form.prototype.topology";
+        s.execute(topology, &json!({"tool":"delete_faces","faces":others})).unwrap();
+        s.execute(topology, &json!({"tool":"fill_hole","fill_mode":"new_cap","edges":[edge],"tolerance":0.05})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let cap = form.hierarchy.as_ref().unwrap().quad_cap_face().unwrap();
+        assert_eq!(form.mirror_face_selection(&[4]).unwrap(), [4]);
+        assert_eq!(form.mirror_face_selection(&[cap]).unwrap(), [cap]);
+        assert_eq!(form.mirror_face_selection(&[4, cap]).unwrap(), [4, cap]);
+        // Deleting the cap leaves the face.
+        s.execute(topology, &json!({"tool":"delete_faces","faces":[cap],"tolerance":0.05})).unwrap();
+        let faces = &s.forms_prototype.as_ref().unwrap().logical.faces;
+        assert!(faces[cap].is_empty() && !faces[4].is_empty());
+    }
+
+    /// A flat sheet of 6 x 6 faces of 2 mm, numbered in rows, repeated four times about its middle.
+    /// Face 7, one in from a corner, has a copy at each corner. The caps are flat, so the sheet keeps
+    /// its area: 12 x 12 less what its rim, a cubic B-spline, rounds off. Along the last 2 mm to a
+    /// corner that is x = 2 - 2t + t³/3, y = t³/3, up to (1/3, 1/3) on the diagonal: it cuts off a
+    /// square of 1/9 and twice the 1/9 under the curve, 1/3 mm² a corner.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn refined_erase_and_fill_caps_every_turned_copy() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[12,12,1],"segments":[6,6,1],"levels":0})).unwrap();
+        s.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":4})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"erase_and_fill","faces":[7],"tolerance":0.05})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.hierarchy.as_ref().unwrap().quad_cap_faces().count(), 4);
+        assert!([7, 10, 25, 28].iter().all(|&face: &usize| form.logical.faces[face].is_empty()));
+        let (body, _) = crate::doc::forms::convert(&form.definition(), 0.05).unwrap();
+        let area = crate::kernel::measure(&body).unwrap().area;
+        assert!(body.is_surface() && (area - (144.0 - 4.0 / 3.0)).abs() < 1e-6, "{area}");
+    }
+
+    /// Each refusal says why and leaves the Form, its history and the recovery bytes as they were.
+    #[test]
+    fn refined_erase_and_fill_with_symmetry_refuses_by_reason_and_changes_nothing() {
+        // 4 x 4 faces mirrored about X: faces 5 and 6 are partners side by side.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[4,4,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[12],"counts":[2,2]})).unwrap();
+        let refused = |s: &mut Session, command: &str, given: Value, reason: &str| {
+            let (definition, recovery) = (s.forms_prototype.as_ref().unwrap().definition(), crate::recovery::capture_bytes(s).unwrap());
+            let refusal = s.execute(command, &given).unwrap_err().to_string();
+            assert!(refusal.contains(reason), "{refusal}");
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), definition);
+            assert_eq!(crate::recovery::capture_bytes(s).unwrap(), recovery);
+        };
+        let erase = |faces: &[usize]| json!({"tool":"erase_and_fill","faces":faces,"tolerance":0.05});
+        let topology = "form.prototype.topology";
+        refused(
+            &mut s,
+            topology,
+            erase(&[5]),
+            "this one has 6; select faces that four whole edges surround, or open the region with Delete Faces (with symmetry on, the copies of the selected faces are erased too)",
+        );
+        refused(&mut s, topology, erase(&[4]), "must stay clear of existing openings (with symmetry on");
+
+        // A sheet 3 x 3: the middle face is its own copy and gets one cap. Its corners stay.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[6,6,1],"segments":[3,3,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[4],"counts":[2,2]})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let hierarchy = form.hierarchy.as_ref().unwrap();
+        let quarters: Vec<_> = (0..hierarchy.leaves.len()).filter(|&id| hierarchy.leaves[id].active && hierarchy.leaves[id].root == 4).collect();
+        let (middle, corner) = (nearest_point(&form.cage.points, Vec3::ZERO), form.logical.faces[0][2]);
+        // Erasing the region takes its middle point away, so a frozen one refuses.
+        s.execute("form.prototype.freeze", &json!({"vertices":[middle],"freeze":true})).unwrap();
+        refused(&mut s, topology, erase(&quarters), "frozen");
+        s.execute("form.prototype.freeze", &json!({"vertices":[middle],"freeze":false})).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[corner],"freeze":true})).unwrap();
+        let frozen = s.forms_prototype.as_ref().unwrap().definition().frozen;
+        assert_eq!(frozen.len(), 2, "the point and its partner");
+        s.execute(topology, &erase(&quarters)).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.definition().frozen, frozen);
+        assert_eq!(form.hierarchy.as_ref().unwrap().quad_cap_faces().count(), 1);
+
+        // What the later checks refuse names the copies too: here a frozen point under the region.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[10,6,1],"segments":[5,3,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[6],"counts":[2,2]})).unwrap();
+        let form = s.forms_prototype.as_ref().unwrap();
+        let leaves = &form.hierarchy.as_ref().unwrap().leaves;
+        let quarters: Vec<_> = (0..leaves.len()).filter(|&id| leaves[id].active && leaves[id].root == 6).collect();
+        let middle = nearest_point(&form.cage.points, Vec3::X * -2.0);
+        s.execute("form.prototype.freeze", &json!({"vertices":[middle],"freeze":true})).unwrap();
+        refused(&mut s, topology, erase(&quarters), "(with symmetry on, the copies of the selected faces are erased too)");
+
+        // One side capped without symmetry: over the same corners lies a cap here and a face there.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[10,6,1],"segments":[5,3,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[2],"counts":[2,2]})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":null})).unwrap();
+        s.execute(topology, &erase(&[6])).unwrap();
+        refused(&mut s, "form.prototype.symmetry", json!({"axis":0}), "a cap needs a cap as its copy");
+        s.execute(topology, &erase(&[8])).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
     }
 
     #[cfg(feature = "solidcore")]

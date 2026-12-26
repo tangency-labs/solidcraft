@@ -168,8 +168,8 @@ fn validate_definition(definition: &Definition) -> Result<()> {
         if hierarchy.has_boundary_collapse() && (definition.matching.is_some() || definition.symmetry.is_some() || definition.pipe.is_some()) {
             return Err(DocError::Invalid("a retained Collapse requires an independent Form without symmetry".into()));
         }
-        if hierarchy.has_quad_cap() && (definition.matching.is_some() || definition.symmetry.is_some()) {
-            return Err(DocError::Invalid("a derived quad cap requires an independent Form without symmetry".into()));
+        if hierarchy.has_quad_cap() && definition.matching.is_some() {
+            return Err(DocError::Invalid("a derived quad cap requires an independent Form".into()));
         }
         let evaluated = hierarchy.evaluate().map_err(|e| DocError::Invalid(e.to_string()))?;
         if evaluated.faces != definition.cage.faces

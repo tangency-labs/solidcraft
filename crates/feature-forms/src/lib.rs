@@ -728,9 +728,17 @@ mod tests {
         assert_eq!(old_openings.len(), 2, "the sheet perimeter and an earlier hole are both free");
         let mut disconnected = selected.clone();
         disconnected.push(10);
-        for invalid in [vec![0], vec![8], vec![15, 16], vec![usize::MAX], vec![selected[0]; 2], disconnected] {
+        for invalid in [vec![0], vec![8], vec![15, 16], vec![usize::MAX], vec![selected[0]; 2]] {
             assert!(source.erase_and_cap(&invalid).is_err(), "{invalid:?}");
         }
+        // A second region apart from the first gets its own cap in the same step.
+        let both = source.erase_and_cap(&disconnected).unwrap();
+        assert_eq!(both.quad_cap_faces().collect::<Vec<_>>(), [source.leaves.len(), source.leaves.len() + 1]);
+        assert_eq!(both.evaluate().unwrap(), old_skin);
+        let faces = both.layout().unwrap().faces;
+        let corners = |id: usize| faces[id].iter().copied().collect::<std::collections::BTreeSet<_>>();
+        let capped = [source.leaves.len(), source.leaves.len() + 1].map(corners);
+        assert!([10, 28].iter().all(|&root| capped.contains(&source.base.faces[root].iter().copied().collect())));
         let replaced = source.erase_and_cap(&selected).unwrap();
         let (cap, rim) = replaced.validated_quad_cap().unwrap().unwrap();
         assert_eq!(cap, source.leaves.len());
@@ -754,6 +762,53 @@ mod tests {
         assert_eq!(restored.evaluate().unwrap(), old_skin);
         assert_eq!(restored.layout().unwrap().owners, layout.owners);
         assert!(restored.layout().unwrap().faces[cap].is_empty());
+    }
+
+    /// A sheet of 8 x 8 faces, numbered in rows. Three rows and three columns of single faces with a
+    /// face between them are nine regions, one more than a Form holds caps.
+    #[test]
+    fn refined_erase_and_cap_names_the_reason_for_each_region_it_cannot_cap() {
+        use hierarchy::Hierarchy;
+        let parameters = primitives::Parameters { kind: "face".into(), dimensions: [16.0; 3], segments: [8, 8, 1], ..Default::default() };
+        let sheet = Hierarchy::new(parameters.build().unwrap()).unwrap();
+        let at = |row: usize, column: usize| row * 8 + column;
+        let spaced: Vec<_> = [1, 3, 5].into_iter().flat_map(|row| [1, 3, 5].map(|column| at(row, column))).collect();
+        let capped = sheet.erase_and_cap(&spaced[..8]).unwrap();
+        assert_eq!(capped.validated_quad_caps().unwrap().len(), 8);
+        let one = sheet.erase_and_cap(&spaced[..1]).unwrap();
+        let ring: Vec<_> = (1..4).flat_map(|row| (1..4).map(move |column| at(row, column))).filter(|&face| face != at(2, 2)).collect();
+        // The four faces of a refined neighbour put a corner in the middle of the shared side.
+        let split = sheet.subdivide(&[at(1, 2)], [2, 2]).unwrap();
+        // Two openings that touch at a point stop a region elsewhere too.
+        let pinched = sheet.delete_faces(&[at(1, 1), at(2, 2)]).unwrap();
+        let apart = "two openings touch at a single point; keep a face between them";
+        let full = "at most 8 caps, and this would make more; delete a cap or cap fewer openings at once";
+        let cases = [
+            (&sheet, vec![at(1, 1), at(1, 2)], "exactly four edges, and this one has 6; select faces that four whole edges surround"),
+            (&sheet, vec![at(1, 1), at(1, 2), at(2, 1)], "this one has 8;"),
+            (&split, vec![at(1, 1)], "this one has 5;"),
+            (&sheet, vec![at(1, 1), at(2, 2)], apart),
+            (&one, vec![at(2, 2)], apart),
+            (&pinched, vec![at(5, 5)], apart),
+            (&sheet, ring, "one patch with a single rim, not a ring"),
+            (&sheet, vec![at(3, 3), at(0, 0)], "must stay clear of existing openings"),
+            (&one, vec![at(1, 2)], "must stay clear of existing openings"),
+            (&capped, vec![at(5, 5)], full),
+            (&sheet, spaced, full),
+        ];
+        for (form, faces, reason) in cases {
+            let refusal = form.erase_and_cap(&faces).unwrap_err().to_string();
+            assert!(refusal.contains(reason), "{faces:?}: {refusal}");
+        }
+        // A closed box beside the sheet: all of it is a region without a rim.
+        let mut cage = parameters.build().unwrap();
+        let cube = primitives::Parameters { dimensions: [2.0; 3], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let (points, first) = (cage.points.len(), cage.faces.len());
+        cage.points.extend(cube.points.iter().map(|&point| point + Vec3::Z * 9.0));
+        cage.faces.extend(cube.faces.iter().map(|face| face.iter().map(|v| v + points).collect::<Vec<_>>()));
+        let two = Hierarchy::new(cage).unwrap();
+        let whole: Vec<_> = (first..first + 6).chain([at(3, 3)]).collect();
+        assert!(two.erase_and_cap(&whole).unwrap_err().to_string().contains("each erased region must border retained faces"));
     }
 
     #[test]
