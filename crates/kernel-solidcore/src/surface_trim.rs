@@ -1247,7 +1247,7 @@ fn other_short_sides<'a>(x: &Body, grown: &Grown, target: &Target<'a>, other: &B
         return Ok(None);
     }
     let rim = boundary(x)?;
-    let record = crate::native::brep_record(x)?;
+    let record = crate::native::shared_brep_record(x)?;
     let gap = target.gap(x)?;
     let mut at = Vec::new();
     let (mut first, mut count) = (None, 0);
@@ -1324,7 +1324,7 @@ fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<(Vec<Vec<usize>>
     let touch = touch_of(other).max(touch_of(grown));
     let sides = boundary(other)?.ids;
     let inside: Vec<usize> = (0..other.face_count()).collect();
-    let record = crate::native::brep_record(cut)?;
+    let record = crate::native::shared_brep_record(cut)?;
     let mut lines: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
     for (k, e) in record.edges.iter().enumerate() {
         if e.uses.len() != 1 {
