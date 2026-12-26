@@ -6687,12 +6687,24 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
 /// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    app.session.has_uncaptured_positions() && changes_or_writes(what) && app.tree.capture_prompt.is_none()
+}
+
+/// [`needs_capture`] with a dragged part's release still computing applied first: the design does
+/// not have its move yet, and a file saved without the question would not hold it.
+pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
+    if changes_or_writes(what) {
+        crate::joint_drag::land(app);
+    }
+    needs_capture(app, what)
+}
+
+fn changes_or_writes(what: &str) -> bool {
     let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
-    app.session.has_uncaptured_positions()
-        && !reads
+    !reads
         && !matches!(
             what,
             "component.capture_position"
@@ -6716,7 +6728,6 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "edit.undo"
                 | "edit.redo"
         )
-        && app.tree.capture_prompt.is_none()
 }
 
 /// Answer the Capture Position question: `capture`, `revert` or `cancel`. The waiting command
