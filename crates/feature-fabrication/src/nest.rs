@@ -275,6 +275,11 @@ pub fn parse_dxf_part(
     }
 
     let role_for = |layer: &str| overrides.get(&layer.to_ascii_uppercase()).copied().unwrap_or_else(|| infer_layer_role(layer));
+    let within_tol = |a: [f64; 2], b: [f64; 2], tol: f64| {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        dx * dx + dy * dy <= tol * tol
+    };
 
     let mut cut_loops: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
     let mut attached: Vec<AttachedPath> = Vec::new();
@@ -315,9 +320,9 @@ pub fn parse_dxf_part(
                 continue;
             }
             // Treat polylines whose first and last vertex coincide as closed even if flag 70 is 0.
-            let is_closed = closed || (pts.len() >= 3 && pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 0.05));
+            let is_closed = closed || (pts.len() >= 3 && pts.first().zip(pts.last()).is_some_and(|(&a, &b)| within_tol(a, b, 0.05)));
             if role == LayerRole::Cut && is_closed && pts.len() >= 3 {
-                if pts.first().zip(pts.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= 1e-4) {
+                if pts.first().zip(pts.last()).is_some_and(|(&a, &b)| within_tol(a, b, 1e-4)) {
                     pts.pop();
                 }
                 if pts.len() >= 3 {
@@ -441,19 +446,19 @@ pub fn parse_dxf_part(
             loop {
                 let Some(&end) = chain.last() else { break };
                 let Some(&start) = chain.first() else { break };
-                if chain.len() >= 3 && (end[0] - start[0]).hypot(end[1] - start[1]) <= tol {
+                if chain.len() >= 3 && within_tol(end, start, tol) {
                     break;
                 }
                 let mut found: Option<(usize, bool)> = None;
                 for (idx, (_, seg)) in remaining.iter().enumerate() {
                     if let Some(&s0) = seg.first()
-                        && (end[0] - s0[0]).hypot(end[1] - s0[1]) <= tol
+                        && within_tol(end, s0, tol)
                     {
                         found = Some((idx, false));
                         break;
                     }
                     if let Some(&s1) = seg.last()
-                        && (end[0] - s1[0]).hypot(end[1] - s1[1]) <= tol
+                        && within_tol(end, s1, tol)
                     {
                         found = Some((idx, true));
                         break;
@@ -466,7 +471,7 @@ pub fn parse_dxf_part(
                 }
                 chain.extend(seg.into_iter().skip(1));
             }
-            let closed = chain.len() >= 3 && chain.first().zip(chain.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= tol);
+            let closed = chain.len() >= 3 && chain.first().zip(chain.last()).is_some_and(|(&a, &b)| within_tol(a, b, tol));
             if closed {
                 chain.pop();
                 if chain.len() >= 3 {
