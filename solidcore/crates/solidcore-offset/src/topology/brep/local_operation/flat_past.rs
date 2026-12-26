@@ -1307,7 +1307,8 @@ fn ends_at_a_level(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId) -> Result<boo
 ///
 /// The hole gives such a wall free from an end, or between two holes, and by as little as the move
 /// goes past that place. So its foot is told whole, not at some points of it: in stretches, each
-/// halved until it lies to one side of every tool.
+/// halved until it lies to one side of every tool. Only the face the wall ends on tells that it
+/// closes: what else the way passes there (the slanted side of a head, beside its shaft) does not.
 ///
 /// Of a hole that also opens on another level of the body, the walls below a level are left out:
 /// what is over them is outside at any height. One that rises from it (a pocket's, of which the
@@ -1316,6 +1317,7 @@ fn passes_a_wall(
     k: &Kernel,
     b: &Brep,
     m: &Moved<'_>,
+    supports: &[AnalyticSupport],
     tools: &[(Brep, Bound)],
     cells: &mut [(Brep, Vec<bool>)],
     depth: f64,
@@ -1331,9 +1333,10 @@ fn passes_a_wall(
             .collect()
     };
     for &g in &m.beside {
-        if support(g)?.is_none_or(|s| runs_along(&s, m.n)) {
+        let Some(of) = support(g)?.filter(|s| !runs_along(s, m.n)) else {
             continue;
-        }
+        };
+        let own = supports.iter().position(|s| same_surface(s, &of, m.tol));
         let mut feet = Vec::new();
         let mut open = false;
         for e in face4::edges(b, g, None, false, None)? {
@@ -1386,6 +1389,9 @@ fn passes_a_wall(
                 let Some(old) = sides(over - m.way * depth) else {
                     continue;
                 };
+                if own.is_some_and(|x| old.get(x) == new.get(x)) {
+                    continue;
+                }
                 for (cell, _) in cells
                     .iter_mut()
                     .filter(|(_, sides)| old != new && *sides == new)
@@ -1723,7 +1729,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, depth: f64
             return Ok(Found::Answer(None));
         }
     }
-    if m.adds && passes_a_wall(k, b, m, &tools, &mut cells, depth)? {
+    if m.adds && passes_a_wall(k, b, m, &supports, &tools, &mut cells, depth)? {
         return Ok(Found::Answer(None));
     }
     let mut standing: Vec<(Brep, FaceId)> = Vec::new();
