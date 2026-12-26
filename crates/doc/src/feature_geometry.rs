@@ -66,8 +66,9 @@ impl FeatureKind {
         v
     }
 
-    /// The fields of the picks a feature that names no body finds its body by.
-    pub const BODY_PICKS: [&'static str; 5] = ["faces", "face", "edges", "position", "points"];
+    /// The fields of the picks a feature that names no body finds its body by. A patch's `points` are
+    /// not: they only guide its surface.
+    pub const BODY_PICKS: [&'static str; 4] = ["faces", "face", "edges", "position"];
 
     /// Whether `edited` names no body either and has the same picks to find it by: a saved feature
     /// edited so stays on the body it was made on ([`crate::Feature::exact_box_pick`]).

@@ -99,7 +99,7 @@ fn a_pick_made_now_takes_its_own_body_and_so_does_a_saved_step_picked_again() {
 
 /// A patch over the open top of `Part`, 20 x 10 mm, saved before with picks a rounding error above it:
 /// `Around`, 0.001 mm larger on every side, was taken. It stays so when only its
-/// continuity or the whole step with the same edges is sent, and goes to `Part` once its edges are picked again.
+/// other values or the whole step with the same edges is sent, and goes to `Part` once its edges are picked again.
 #[test]
 fn a_saved_patch_keeps_its_body_until_its_edges_are_picked_again() {
     let (of_part, of_around) = (20.0 * 10.0, 20.002 * 10.002);
@@ -122,7 +122,7 @@ fn a_saved_patch_keeps_its_body_until_its_edges_are_picked_again() {
     step.exact_box_pick = true;
     let old = Session::opened(doc, None);
     let edits = [
-        ("only the continuity", "timeline.edit", json!({"feature": "Close", "set": {"continuity": "g0"}}), of_around),
+        ("only its other values", "timeline.edit", json!({"feature": "Close", "set": {"continuity": {"all": "g0"}, "points": []}}), of_around),
         ("sent again whole", "timeline.redefine", json!({"feature": "Close", "command": "surface.patch", "params": {"edges": above}}), of_around),
         ("picked again", "timeline.edit", json!({"feature": "Close", "set": {"edges": above}}), of_part),
     ];
