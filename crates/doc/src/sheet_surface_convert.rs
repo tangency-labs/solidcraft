@@ -4611,6 +4611,10 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// Whether that feature moved a panel's face across the sheet's thickness, which a flat
+    /// pattern can't show: the refusal says so. Read only beside `altered_by`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub altered_thickness: bool,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
     /// in the body's frame, column-major. The perforation holes, which are not in the body, are
     /// scaled by it (see [`crate::sheet_surface_perforation`]).
@@ -4666,6 +4670,10 @@ pub struct SurfaceSheet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beads: Vec<crate::SurfaceBead>,
 }
+
+/// How to get what moving a panel's face across the sheet was for, with a flat pattern.
+pub(crate) const THICKNESS_WAYS: &str =
+    "cut a pocket with Extrude to make part of a panel thinner, or change the thickness in the sheet metal rule for the whole sheet";
 
 /// What a face of a sheet's body was made for, by its builder: the sheet's own structure, never a
 /// name (#6748, #7990). The model names the face from it, by what made it (see
@@ -5162,6 +5170,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            altered_thickness: false,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5402,6 +5411,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            altered_thickness: false,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5441,6 +5451,10 @@ impl SurfaceSheet {
     pub fn flat_matches_body(&self) -> Result<()> {
         match &self.altered_by {
             None => Ok(()),
+            Some(feature) if self.altered_thickness => Err(DocError::Invalid(format!(
+                "not supported yet: the flat pattern of `{}` can't include {feature}, which moved a face across the sheet: a flat pattern has one thickness, so it, the DXF and the bend table would not match the part; remove or suppress {feature}, then {THICKNESS_WAYS}",
+                self.body
+            ))),
             Some(feature) => Err(DocError::Invalid(format!(
                 "not supported yet: the flat pattern of `{}` can't include {feature}, which changed the body after its sheet metal features, so the flat pattern, DXF and bend table would not match the part; remove or suppress {feature}, or make that shape with sheet metal features",
                 self.body

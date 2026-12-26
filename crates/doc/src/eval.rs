@@ -16268,18 +16268,28 @@ fn absorb_sheet_cuts(
             }
             crate::sheet_surface_cuts::Absorbed::Refused(why) if cuts => return Err(DocError::Invalid(why)),
             crate::sheet_surface_cuts::Absorbed::Refused(_) => {
+                let thickness = after.surface_sheets.get(i).is_some_and(|sk| moved_across_sheet(before, &sk.body, f));
                 // Its body is no longer as it built it: what it said of the body's faces is gone.
                 if let Some(sk) = after.surface_sheets.get_mut(i) {
                     sk.parts.clear();
                 }
                 if let Some(sk) = after.surface_sheets.get_mut(i).filter(|sk| sk.altered_by.is_none()) {
                     sk.altered_by = Some(f.name.clone());
+                    sk.altered_thickness = thickness;
                     append_warning(
                         warning,
-                        format!(
-                            "`{}` is sheet metal: its flat pattern, DXF and bend table can't include this change yet and are refused; a later sheet metal feature rebuilds the body without it",
-                            sk.body
-                        ),
+                        if thickness {
+                            format!(
+                                "`{}` is sheet metal: this moves a face across the sheet, and a flat pattern has one thickness, so its flat pattern, DXF and bend table can't include this change yet and are refused; {} instead; a later sheet metal feature rebuilds the body without this change",
+                                sk.body,
+                                crate::sheet_surface_convert::THICKNESS_WAYS
+                            )
+                        } else {
+                            format!(
+                                "`{}` is sheet metal: its flat pattern, DXF and bend table can't include this change yet and are refused; a later sheet metal feature rebuilds the body without it",
+                                sk.body
+                            )
+                        },
                     );
                 }
                 continue;
@@ -16382,6 +16392,20 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `f` is an Offset Face (Press Pull makes one too) of a face of a flat panel of the sheet
+/// metal body `body`, which moves the face across the sheet's thickness. `before` is the design
+/// `f` found, whose sheet says what each of its body's faces was made for.
+fn moved_across_sheet(before: &ModelState, body: &str, f: &Feature) -> bool {
+    use crate::sheet_surface_convert::SheetPart;
+    let FeatureKind::OffsetFace { faces, .. } = &f.kind else { return false };
+    let (Some(mb), Some(sk)) = (before.body(body), before.surface_sheets.iter().find(|s| s.body == body)) else { return false };
+    sk.parts.len() == mb.body.face_count()
+        && faces.iter().any(|p| {
+            let face = mb.body.face_at_point(p.0).ok().flatten();
+            face.and_then(|at| sk.parts.get(at)?.as_ref()).is_some_and(|made| matches!(made.part, SheetPart::Cap { .. }))
+        })
 }
 
 /// Keeps each sheet metal body's flat pattern true to the body (see `SurfaceSheet::altered_by`,

@@ -3510,6 +3510,62 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
     }
 }
 
+/// #39085: the top or bottom of a flanged plate moved across the sheet, in or out, leaves the plate
+/// not as thick as its flange, which no flat pattern shows. The feature's warning and the refused
+/// flat pattern say why, and what to do instead; a pocket cut with Extrude, one of those ways, does
+/// keep the flat pattern. A plate with no flange, moved out, is refused too, though it still has one
+/// thickness: neither text says it has not. Any other change (a block joined on) keeps the plain
+/// refusal.
+#[test]
+fn a_face_moved_across_the_sheet_says_why_it_has_no_flat_pattern() {
+    let flanged = || {
+        let mut s = session();
+        rule(&mut s, "R", 3.0, 0.44, 3.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[80, 25, 3]], "height": 15}));
+        s
+    };
+    let ways = "cut a pocket with Extrude to make part of a panel thinner, or change the thickness in the sheet metal rule";
+    let said = |s: &Session| s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+    for (z, by) in [(3, -1.0), (0, -1.0), (3, 1.0), (0, 1.0)] {
+        let mut s = flanged();
+        run(&mut s, "solid.offset_face", json!({"faces": [[30, 25, z]], "distance": by, "name": "Moved"}));
+        let warning = said(&s);
+        assert!(warning.contains("a flat pattern has one thickness") && warning.contains(ways), "z {z} by {by}: {warning:?}");
+        let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("can't include Moved, which moved a face across the sheet") && e.contains(ways), "z {z} by {by}: {e}");
+    }
+
+    let mut s = session();
+    rule(&mut s, "R", 3.0, 0.44, 3.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[30, 25, 3]], "distance": 1, "name": "Moved"}));
+    let (warning, e) = (said(&s), s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string());
+    assert!(warning.contains(ways) && e.contains(ways), "{warning:?} {e}");
+    assert!(!warning.contains("no longer") && !e.contains("no longer"), "{warning:?} {e}");
+
+    let mut s = flanged();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [40, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "operation": "cut", "distance": 1, "direction": "negative"}));
+    let f = run(&mut s, "sheet.flat_pattern", json!({}));
+    let depth = f["pockets"][0]["depth_mm"].as_f64().unwrap_or(f64::NAN);
+    assert!((depth - 1.0).abs() < 1e-6, "{f}");
+
+    let mut s = flanged();
+    run(&mut s, "solid.box", json!({"corner": [20, 20, 3], "length": 10, "width": 10, "height": 5, "operation": "join", "name": "Block"}));
+    let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("can't include Block, which changed the body after its sheet metal features"), "{e}");
+    assert!(!e.contains(ways) && !said(&s).contains(ways), "{e} {:?}", said(&s));
+}
+
 /// #38758: two holes inside a bend of radius 10, whose outlines are right but which lost the whole
 /// bend as they were cut from the flat, in 0.70.0 too. Refused, or cut right, at 8319.935 mm³
 /// (integrated apart from the kernel). `sheet-cut-loses-a-bend-0.70.0.sc` is that part saved by the
