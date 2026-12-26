@@ -875,8 +875,9 @@ impl SurfaceSheet {
 
     /// The free edge of the sheet nearest the point `p` (the body's coordinates), on a face of a
     /// planar panel or its rim: one no joint runs along. `None` when no such edge is within twice
-    /// the thickness of `p`; refused where a bend's edge is nearer than any free one. The edges are
-    /// the panels' material's. A panel's outline runs to its rips' edges, and each rip's lap cuts
+    /// the thickness of `p`; refused where a bend's edge is nearer than any free one (as the
+    /// corner's where that is past the end of the bend's zone, in a corner the sheet closes). The
+    /// edges are the panels' material's. A panel's outline runs to its rips' edges, and each rip's lap cuts
     /// the material back from there when the sheet is built: an edge of the outline in that band
     /// has no material beside it and is no edge (a cut that took the material beside the band
     /// leaves the band in the outline). A rip's edge joins its panel to the one across it; where a
@@ -889,7 +890,8 @@ impl SurfaceSheet {
         let t = self.sheet.thickness;
         let reach = t * 2.0 + 1e-3;
         let mut best: Option<(f64, FreeEdge)> = None;
-        let mut bent = f64::INFINITY;
+        // The nearest bend's edge the pick lies beside the bend's zone on, and past its end.
+        let (mut bent, mut past) = (f64::INFINITY, f64::INFINITY);
         for (i, (panel, place)) in self.sheet.panels.iter().zip(&folded.places).enumerate() {
             let (Surface::Plane, Some(place)) = (&panel.surface, place) else { continue };
             let q = place.inverse().point(p);
@@ -916,8 +918,13 @@ impl SurfaceSheet {
                 // A free stretch lies along its own rip, at the rip's lap: there only a bend or
                 // a seam stands on it.
                 if let Some(j) = self.joint_along(i, a, b, own) {
-                    if matches!(j.kind, JointKind::Bend(_)) {
-                        bent = bent.min(dist);
+                    // A bend's line runs as far as its zone does, which a corner the bend closes
+                    // ends short of the edge's end.
+                    if let JointKind::Bend(bend) = &j.kind {
+                        let zones = [(&j.a, bend.ends.near), (&j.b, bend.ends.far)];
+                        let beside = zones.into_iter().any(|(on, zone)| on.panel == i && beside_zone(&s, at, (on, zone)));
+                        let nearest = if beside { &mut bent } else { &mut past };
+                        *nearest = nearest.min(dist);
                     }
                     continue;
                 }
@@ -929,7 +936,14 @@ impl SurfaceSheet {
                 }
             }
         }
-        if bent <= reach && best.as_ref().is_none_or(|(x, _)| bent < *x) {
+        let nearer = |d: f64| d <= reach && best.as_ref().is_none_or(|(x, _)| d < *x);
+        // Past the end of a bend's zone in a corner the sheet closes there, the edge is the
+        // corner's (see [`SurfaceSheet::closes_corner_at`]), not the bend's line (#25042). It is
+        // refused all the same, so the pick stays this sheet's and takes no other edge.
+        if nearer(past) && !nearer(bent) && self.closes_corner_at(p) {
+            return Err(no_room_in_corner(p));
+        }
+        if nearer(bent) || nearer(past) {
             return err("that edge is the bend line of a flange; pick a free edge of the sheet");
         }
         Ok(best.map(|(_, e)| e))
@@ -5544,6 +5558,27 @@ pub(crate) fn reaches(region: &Region2, band: &LapBand) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+/// Why nothing bends on the sheet's edge at `p` (the body's coordinates) where the sheet closes a
+/// corner: the edge is there to see, but the wall beside it takes the room (#24682).
+pub(crate) fn no_room_in_corner(p: Vec3) -> DocError {
+    let why = "closes a corner with the wall beside it, so there is no room to bend it: set that wall back from the corner first";
+    DocError::Invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) {why}", p.x, p.y, p.z))
+}
+
+/// Whether the point `at` lies beside the bend zone that runs from `lo` to `hi` along the anchor
+/// `on`, read on the straight edge `edge` along that anchor: its foot on the edge lies between
+/// the zone's ends there, within a rounding. A zone with no length says nothing: the whole edge
+/// is beside it.
+fn beside_zone(edge: &Seg2, at: Vec2, (on, (lo, hi)): (&Anchor, (f64, f64))) -> bool {
+    if !(hi > lo) {
+        return true;
+    }
+    let len = edge.point_at(0.0).dist(edge.point_at(1.0));
+    let along = |p: Vec2| edge.closest_param(p) * len;
+    let (s0, s1, s) = (along(on.origin + on.dir * lo), along(on.origin + on.dir * hi), along(at));
+    s >= s0.min(s1) - ON_LAP && s <= s0.max(s1) + ON_LAP
 }
 
 /// The stretches `a` less the stretches `b` (each in order and apart): what is left of them,
