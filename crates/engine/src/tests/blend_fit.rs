@@ -4258,7 +4258,7 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
 }
 
 /// #41804: a chamfer on the edge between a cylinder and a leaning flat, the cylinder's seam on the edge.
-/// 0.73.0 built each at its size; then those with the seam near the foot were refused as made at every
+/// 0.73.0 built each at its size; in 0.74.0 those with the seam near the foot were refused as made at every
 /// point and came out by one offset for the whole edge, 2.5 mm about 400 mm³ too much off, with no
 /// message. The first is the report's part, at its five sizes; the others have the seam 2, 7, 15, 50
 /// and 90 mm up (`turn` moves it). The volumes are integrated apart from the kernel: at each height the
@@ -4299,4 +4299,26 @@ fn a_chamfer_across_a_cylinders_seam_has_its_size_wherever_the_seam_is() {
             assert!((got - want).abs() < 0.01, "turned {turn}, chamfer {size}: {got} against {want}");
         }
     }
+}
+
+/// #41804: `chamfer-across-a-seam-0.74.0.sc` was saved by the 0.74.0 release CLI from the report's
+/// part above with a chamfer of 2.5 mm, made far too wide there: 18691.876 mm³ left instead of
+/// 19086.897. Opened, it is shown and kept as saved, the rebuild says it came out differently, and Undo
+/// shows the chamfer at its size.
+#[test]
+fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-across-a-seam-0.74.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 18_691.876_262;
+    let shown = volume(&mut s);
+    assert!((shown - saved).abs() < 1e-3, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    let kept = volume(&mut s);
+    assert!((kept - saved).abs() < 1e-3, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 19_086.896_773).abs() < 0.01, "rebuilt: {rebuilt}");
 }
