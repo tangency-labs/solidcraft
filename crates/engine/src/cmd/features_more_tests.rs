@@ -3604,6 +3604,83 @@ fn replace_face_align_remove() {
     assert_eq!(measure(&mut s)["body_count"], 1);
 }
 
+/// A picked point that lies on no face is said to lie on no face, in a millimetre and an inch
+/// design. Before, it was refused as "not supported yet: replacing a face that is not planar",
+/// which blamed a face the pick never found. A point on a curved face still says that.
+#[test]
+fn replace_face_says_a_point_on_no_face_is_on_no_face() {
+    let mut wrong = Vec::new();
+    for inch in [false, true] {
+        let mut s = Session::default();
+        if inch {
+            run(&mut s, "document.units", json!({"units": "in"}));
+        }
+        run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "A"}));
+        run(&mut s, "solid.cylinder", json!({"radius": "3 mm", "height": "10 mm", "base": [30, 0, 0], "axis": "Z", "body_name": "C"}));
+        let before = s.doc.to_json();
+        for (point, want) in [
+            // Inside the box, 5 mm from every face; far off the box; on the cylinder's curved side.
+            ([5, 5, 5], "no face of `A` at [5, 5, 5]"),
+            ([50, 5, 10], "no face of `A` at [50, 5, 10]"),
+            ([33, 0, 5], "not planar"),
+        ] {
+            let body = if want == "not planar" { "C" } else { "A" };
+            let said = s
+                .execute("solid.replace_face", &json!({"faces": [point], "target": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "body": body}))
+                .map_or_else(|e| e.to_string(), |_| "accepted".to_string());
+            if !said.contains(want) {
+                wrong.push(format!("{point:?} (inch: {inch}): {said}"));
+            }
+            assert_eq!(s.doc.to_json(), before, "a refusal leaves the design as it was");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same refusal holds where the pick lies equally far from the faces of two bodies (which the
+/// face lookup reports as a tie, not as a face): boxes 10 mm wide at x 0 and x 30, a pick between
+/// them at x 20, 10 mm from each, with no `body` named. And the point is said as the caller gave
+/// it: a box in a component moved 100 along x, picked at [105, 5, 5], off every face, is read in the
+/// component's frame as [5, 5, 5], but the refusal names [105, 5, 5].
+#[test]
+fn replace_face_no_face_covers_a_tie_between_bodies_and_names_the_callers_point() {
+    let mut wrong = Vec::new();
+    let target = json!({"origin": [0, 0, 15], "normal": [0, 0, 1]});
+    for inch in [false, true] {
+        let mut s = Session::default();
+        if inch {
+            run(&mut s, "document.units", json!({"units": "in"}));
+        }
+        run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "B"}));
+        let before = s.doc.to_json();
+        let said = s
+            .execute("solid.replace_face", &json!({"faces": [[20, 5, 5]], "target": target.clone()}))
+            .map_or_else(|e| e.to_string(), |_| "accepted".to_string());
+        if !said.contains("no face of a body at [20, 5, 5]") {
+            wrong.push(format!("tie (inch: {inch}): {said}"));
+        }
+        assert_eq!(s.doc.to_json(), before, "a refusal leaves the design as it was");
+
+        let mut s = Session::default();
+        if inch {
+            run(&mut s, "document.units", json!({"units": "in"}));
+        }
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "A"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        let before = s.doc.to_json();
+        let said = s
+            .execute("solid.replace_face", &json!({"faces": [[105, 5, 5]], "target": target.clone()}))
+            .map_or_else(|e| e.to_string(), |_| "accepted".to_string());
+        if !said.contains("no face of a body at [105, 5, 5]") {
+            wrong.push(format!("placed (inch: {inch}): {said}"));
+        }
+        assert_eq!(s.doc.to_json(), before, "a refusal leaves the design as it was");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Replace Face with a target plane at an angle (roadmap item DM-1.4): the top of a
 /// 10 × 10 × 15 box goes onto the plane x + z = 15 (z falls from 15 to 5 across the box), so the
 /// volume is 10 · ∫₀¹⁰ (15 − x) dx = 1000, whichever way the target's normal points. Tilted the

@@ -196,7 +196,7 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::ThickWall;
+pub use solidcore_ops::offset::{ShellRules, ThickWall};
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
@@ -362,7 +362,7 @@ impl std::fmt::Display for Error {
                 let at = format!("({:.4}, {:.4}, {:.4})", at[0], at[1], at[2]);
                 match why {
                     sweeps::CornerRefusal::Apart => write!(f, "the draft's continued curves do not meet at the corner at {at}"),
-                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes the wall at {at} before the far end"),
+                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes a wall at {at}, before or at the far end"),
                     sweeps::CornerRefusal::NotExact => {
                         write!(f, "the draft cannot continue the walls exactly: the curve from {at} is neither a line nor an arc")
                     }
