@@ -661,6 +661,121 @@ fn hole_centres(s: &mut Session) -> Vec<[f64; 2]> {
     out
 }
 
+fn aligned_plate(dy: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "direction": [0, 0, -1], "diameter": 8, "depth": 10, "targets": ["A"], "name": "H"}));
+    run(&mut s, "solid.align", json!({"bodies": ["A"], "from": [0, 0, 0], "to": [0, dy, 0]}));
+    s
+}
+
+/// #40529. Each bore removes π·4²·10. A copy at the original y can remove exactly
+/// that much too, so check both named cylinders at their exact face centroids.
+fn check_aligned_holes(s: &mut Session, y: f64, copy_x: f64) {
+    let v = total_volume(s);
+    assert!((v - (24000.0 - 320.0 * std::f64::consts::PI)).abs() < 1e-6, "{v}");
+    let report = run(s, "model.faces", json!({"body": "A"}));
+    let bores: Vec<_> = report["faces"].as_array().unwrap().iter().filter(|f| f["surface_type"] == "cylinder").collect();
+    assert_eq!(bores.len(), 2, "{report}");
+    for (name, x) in [("F2:bore:side:0", 10.0), ("F2:bore:side:0@F4.1", copy_x)] {
+        let face = bores.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("missing {name} in {report}"));
+        assert_eq!(face["exact"], json!(true), "{face}");
+        for (i, want) in [x, y, 5.0].into_iter().enumerate() {
+            assert!((face["centroid"][i].as_f64().unwrap() - want).abs() < 1e-6, "{face}");
+        }
+    }
+}
+
+fn pattern_aligned_hole(dy: f64) {
+    let mut s = aligned_plate(dy);
+    let copy = run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25}));
+    assert!(copy["warning"].is_null(), "{copy}");
+    check_aligned_holes(&mut s, 15.0 + dy, 35.0);
+}
+
+#[test]
+fn align_before_a_hole_pattern_keeps_the_bores_in_line() {
+    pattern_aligned_hole(6.0);
+}
+
+#[test]
+fn align_before_a_hole_pattern_carries_a_copy_that_would_miss() {
+    pattern_aligned_hole(20.0);
+}
+
+#[test]
+fn align_before_a_hole_mirror_carries_the_copy() {
+    let mut s = aligned_plate(6.0);
+    let copy = run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}}));
+    assert!(copy["warning"].is_null(), "{copy}");
+    check_aligned_holes(&mut s, 21.0, 70.0);
+}
+
+/// SolidCraft 0.72.0 saved the +20 mm case with only the seed. Opening keeps that
+/// body and reports the difference. Undo exposes the two holes rebuilt from the timeline.
+#[test]
+fn align_before_a_hole_pattern_saved_by_0_72_0_keeps_one_hole_until_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-pattern-after-align-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
+    assert_eq!(hole_centres(&mut s), [[10.0, 35.0]]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((total_volume(&mut s) - (24000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    check_aligned_holes(&mut s, 35.0, 35.0);
+}
+
+#[test]
+fn align_before_a_mirror_appended_to_an_adopted_model_rebuilds_its_record() {
+    let mut s = aligned_plate(6.0);
+    let saved = s.model.saved(&s.doc).unwrap();
+    assert!(saved.records.get("move_records").is_none());
+    assert_eq!(saved_moves(&saved), 0);
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+    run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}}));
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    assert_eq!(saved.records["move_records"], 2);
+    assert!(saved_moves(&saved) > 0);
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+    saved.records.as_object_mut().unwrap().remove("move_records");
+    assert!(solidcraft_doc::Model::adopt(&s.doc, &saved).is_err());
+    check_aligned_holes(&mut s, 21.0, 70.0);
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Plate"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25}));
+    assert_eq!(hole_centres(&mut s), [[10.0, 21.0], [35.0, 21.0], [70.0, 21.0]]);
+}
+
+fn plate_for_quarter_turn(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [-50, -20, 0], "length": 100, "width": 40, "height": 10}));
+    run(s, "solid.hole", json!({"position": [20, 10, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
+}
+
+#[test]
+fn align_before_a_mirror_turns_the_previous_move_too() {
+    let mut s = Session::default();
+    plate_for_quarter_turn(&mut s);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [5, 0, 0]}));
+    run(&mut s, "solid.align", json!({"bodies": ["Body1"], "from": [0, 0, 0], "to_plane": "XY", "angle": "90 deg"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    // (20, 10) translates to (25, 10), then turns to (-10, 25) before reflection.
+    assert_eq!(hole_centres(&mut s), [[-10.0, 25.0], [10.0, 25.0]]);
+}
+
+#[test]
+fn align_before_a_root_mirror_in_a_turned_component_uses_the_local_motion() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    let occ = made["occurrence"].as_u64().unwrap();
+    plate_for_quarter_turn(&mut s);
+    run(&mut s, "solid.align", json!({"bodies": ["Body1"], "from": [0, 0, 0], "to": [10, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    // The component's local (30, 10) is world (-10, 30).
+    assert_eq!(hole_centres(&mut s), [[-10.0, 30.0], [10.0, 30.0]]);
+}
+
 /// #32379: a feature Mirror after the body was moved copies the feature where it is now. The
 /// hole is drawn at x = 20 on a 100 mm plate, the plate moved by -50 (hole at x = -30), and the
 /// hole mirrored over YZ: the copy is at x = +30. Before, it was mirrored where it was drawn and
@@ -1205,6 +1320,32 @@ fn a_nested_mirror_after_a_seed_move_saved_by_0_65_0_says_it_came_out_differentl
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = outer_centres(&opened);
     assert!((rebuilt[0] - 10.0).abs() < 1e-6 && (rebuilt[1] - 30.0).abs() < 1e-6, "after Undo, outer copies sit at [10, 30]: {rebuilt:?}");
+}
+
+/// The two plates from #39643 share a Move. Aligning just Top to its current position
+/// leaves the bore at 20 - 50 = -30 in both, so both copies belong at +30.
+#[test]
+fn align_before_a_mirror_on_one_plate_keeps_the_shared_move_when_already_aligned() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Top"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, -10], "length": 100, "width": 40, "height": 10, "body_name": "Bottom", "operation": "new_body"}),
+    );
+    run(&mut s, "solid.box", json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Third", "operation": "new_body"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 20, "name": "Through"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Top", "Bottom"], "translate": [-50, 0, 0]}));
+    run(&mut s, "solid.align", json!({"bodies": ["Top"], "from": [0, 0, 0], "to": [0, 0, 0]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Through"], "plane": "YZ"}));
+    for body in ["Top", "Bottom"] {
+        let report = run(&mut s, "inspect.holes", json!({"body": body}));
+        let holes = report["holes"].as_array().unwrap();
+        assert_eq!(holes.len(), 2, "{report}");
+        for x in [-30.0, 30.0] {
+            assert!(holes.iter().any(|h| (h["center"][0].as_f64().unwrap() - x).abs() < 1e-6), "{report}");
+        }
+    }
 }
 
 /// #39643: an untargeted hole or cut carries its Pattern and Mirror copies by the body it

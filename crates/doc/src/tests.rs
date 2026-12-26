@@ -2362,6 +2362,114 @@ fn boxed(doc: &mut Document, component: u64, name: &str, x: f64, body_names: &[&
     id
 }
 
+#[test]
+fn align_before_a_feature_mirror_omits_only_exact_identity_align_records() {
+    let mut doc = Document::new("Identity Align");
+    let seed = boxed(&mut doc, 0, "Box", 10.0, &["A"]);
+    let align = |dy: f64| serde_json::json!({"type": "align", "bodies": ["A"], "from": [0, 0, 0], "to": [0, dy, 0]});
+    add_in(&mut doc, 0, "Already there", align(0.0));
+    let id = doc.find_feature("Already there").unwrap().id;
+    // Keep Move after Align so its own fingerprint change cannot invalidate Align.
+    add_in(&mut doc, 0, "Move", serde_json::json!({"type": "move", "bodies": ["A"], "translate": ["0", "0", "0"]}));
+    let moved = doc.find_feature("Move").unwrap().id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    no_errors(&model);
+    let before = model.result(id).unwrap().fingerprint();
+    add_in(&mut doc, 0, "Mirror", serde_json::json!({"type": "mirror", "features": [seed], "plane": {"type": "origin", "name": "YZ"}}));
+    model.evaluate(&doc);
+    no_errors(&model);
+    assert_ne!(model.result(id).unwrap().fingerprint(), before);
+    let saved = model.saved(&doc).unwrap();
+    assert_eq!(saved.records["move_records"], 2);
+    let adopted = Model::adopt(&doc, &saved).unwrap();
+    for state in [model.state(), adopted.state()] {
+        assert!(!state.moved.contains_key(&id));
+        assert_eq!(state.moved[&moved].motion, IDENTITY);
+    }
+
+    // Below the tolerance of is_identity, but still a real translation.
+    let dy = 1e-13;
+    add_in(&mut doc, 0, "Nudge", align(dy));
+    model.evaluate(&doc);
+    no_errors(&model);
+    let nudge = doc.find_feature("Nudge").unwrap().id;
+    assert_eq!(apply_point(&model.state().moved[&nudge].motion, Vec3::ZERO), Vec3::new(0.0, dy, 0.0));
+}
+
+#[test]
+fn align_before_a_body_mirror_records_only_resolved_bodies_and_needs_no_saved_records() {
+    let mut doc = Document::new("Align by feature");
+    let seed = boxed(&mut doc, 0, "Box", 10.0, &["A"]);
+    let skipped = boxed(&mut doc, 0, "Other", 30.0, &["B"]);
+    doc.feature_mut(skipped).unwrap().suppressed = true;
+    add_in(&mut doc, 0, "Copy", serde_json::json!({"type": "move", "bodies": ["A"], "translate": ["50", "0", "0"], "copy": true}));
+    add_in(
+        &mut doc,
+        0,
+        "Align",
+        serde_json::json!({
+            "type": "align", "bodies": ["missing"], "body_features": [seed, skipped], "from": [0, 0, 0], "to": [0, 6, 0]
+        }),
+    );
+    let align = doc.find_feature("Align").unwrap().id;
+    add_in(&mut doc, 0, "Mirror", serde_json::json!({"type": "mirror", "features": [], "bodies": ["A"], "plane": {"type": "origin", "name": "YZ"}}));
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    no_errors(&model);
+    let state = model.state();
+    assert_eq!(state.moved.len(), 1, "Move with Copy leaves the seed in place");
+    assert_eq!(state.moved[&align].bodies, ["A"]);
+    assert_eq!(apply_point(&state.moved[&align].motion, Vec3::ZERO), Vec3::new(0.0, 6.0, 0.0));
+    let saved = model.saved(&doc).unwrap();
+    assert!(saved.records.get("move_records").is_none());
+    assert!(Model::adopt(&doc, &saved).unwrap().state().moved.is_empty());
+}
+
+#[test]
+fn align_before_a_feature_mirror_requires_more_than_legacy_move_records() {
+    let mut doc = Document::new("Move and Align");
+    let seed = boxed(&mut doc, 0, "Box", 10.0, &["A"]);
+    add_in(&mut doc, 0, "Move", serde_json::json!({"type": "move", "bodies": ["A"], "translate": ["5", "0", "0"]}));
+    let mirror = |plane: &str| serde_json::json!({"type": "mirror", "features": [seed], "plane": {"type": "origin", "name": plane}});
+    add_in(&mut doc, 0, "Across X", mirror("YZ"));
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    no_errors(&model);
+    let saved = model.saved(&doc).unwrap();
+    assert_eq!(saved.records["move_records"], 1);
+    model = Model::adopt(&doc, &saved).unwrap();
+
+    add_in(&mut doc, 0, "Align", serde_json::json!({"type": "align", "bodies": ["A"], "from": [0, 0, 0], "to": [0, 6, 0]}));
+    let align = doc.find_feature("Align").unwrap().id;
+    model.evaluate(&doc);
+    no_errors(&model);
+    assert_eq!(model.saved(&doc).unwrap().records["move_records"], 1, "the only copier precedes Align");
+    let before = model.result(align).unwrap().fingerprint();
+    add_in(&mut doc, 0, "Across Y", mirror("XZ"));
+    model.evaluate(&doc);
+    no_errors(&model);
+    assert_ne!(model.result(align).unwrap().fingerprint(), before);
+    let mut saved = model.saved(&doc).unwrap();
+    assert_eq!(saved.records["move_records"], 2);
+    let adopted = Model::adopt(&doc, &saved).unwrap();
+    assert_eq!(adopted.last_recomputed, 0);
+    assert_eq!(adopted.state().moved, model.state().moved);
+
+    // A version 1 cache kept the Move alone. Even with current fingerprints it must
+    // only be shown as saved while the timeline rebuilds.
+    saved.records["move_records"] = serde_json::json!(1);
+    for state in saved.records["states"].as_array_mut().unwrap() {
+        if let Some(records) = state.get_mut("moved").and_then(serde_json::Value::as_object_mut) {
+            records.remove(&align.to_string());
+        }
+    }
+    assert!(Model::adopt(&doc, &saved).is_err());
+    let shown = Model::adopt_from_another_build(&doc, &saved).unwrap();
+    assert_eq!(shown.state().moved.len(), 1);
+    assert!(shown.state().moved.contains_key(&doc.find_feature("Move").unwrap().id));
+}
+
 /// A cut that names another component's body is refused once a body of its own component was asked
 /// to be called that (#12141): the cut that ran before that body was there is not kept.
 #[test]

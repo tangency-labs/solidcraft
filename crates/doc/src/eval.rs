@@ -2254,7 +2254,7 @@ impl OriginFrames {
     }
 }
 
-/// What an in-place Move did (#32379): the bodies it moved and the motion it gave them, so a
+/// What an in-place Move or Align did (#32379, #40529): the bodies and their motion, so a
 /// Mirror or Pattern of a feature made before it carries that feature's copies the same way
 /// ([`moves_since`]), whatever rebuilt those bodies since.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2356,7 +2356,7 @@ pub struct ModelState {
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
     /// empty ([`crate::Feature::body_name_slots_left_out`]).
     pub(crate) pattern_left_out: BTreeMap<u64, Vec<usize>>,
-    /// The in-place Moves so far, by feature id ([`MoveRecord`]).
+    /// The in-place Moves and Aligns so far, by feature id ([`MoveRecord`]).
     pub(crate) moved: BTreeMap<u64, MoveRecord>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
@@ -5204,14 +5204,13 @@ fn param_names(f: &Feature) -> Vec<String> {
     names
 }
 
-/// Hash a feature definition, its referenced values and the timeline prefix it evaluates against.
-/// Whether a Mirror or Pattern of features comes after the feature at `at` in `doc`'s timeline:
-/// such a copier reads the in-place Moves before it (#32379).
-pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
-    doc.features
-        .iter()
-        .skip(at + 1)
-        .any(|g| matches!(&g.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()))
+/// Only a Mirror or Pattern of features reads earlier motion records to place its copies.
+fn copies_features(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty())
+}
+
+fn copier_after(doc: &Document, at: usize) -> bool {
+    doc.features.iter().skip(at + 1).any(copies_features)
 }
 
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
@@ -5232,6 +5231,7 @@ fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
     false
 }
 
+/// Hash a feature definition, its referenced values and the timeline prefix it evaluates against.
 fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, Value>, rolled_back: bool, steps: &ImportDigests) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prev.hash(&mut h);
@@ -5727,16 +5727,18 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // straight chain far from the sketch origin got the other way, rebuild once.
         "thin-chain-side-local".hash(&mut h);
     }
-    if matches!(f.kind, FeatureKind::Move { copy: false, .. })
+    if matches!(f.kind, FeatureKind::Move { copy: false, .. } | FeatureKind::Align { .. })
         && doc.features.iter().position(|g| g.id == f.id).is_some_and(|at| copier_after(doc, at))
     {
-        // Saved in-place Moves predating their record (`ModelState::moved`) rebuild once where a
-        // later Mirror or Pattern of features reads it (#32379), and so does a Move such a copier
-        // is added after: from that Move on, the model is evaluated again with the record. A Move
-        // no copier follows keeps its saved state.
-        "move-records-its-motion-32379".hash(&mut h);
+        // Rebuild from the motion when a copier first needs its record, including a copier
+        // appended to an adopted model. Older models can already record Moves but omit Aligns.
+        if matches!(f.kind, FeatureKind::Align { .. }) {
+            "align-records-its-motion-40529".hash(&mut h);
+        } else {
+            "move-records-its-motion-32379".hash(&mut h);
+        }
     }
-    if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
+    if copies_features(f) {
         // Saved Mirrors and Patterns of features predating copies carried by the Moves made
         // since their sources (#32379) rebuild once.
         "feature-copy-carried-by-moves-32379".hash(&mut h);
@@ -33281,8 +33283,16 @@ struct ReplayCutBatch<'a> {
 fn earlier_bodies(history: &ReplayHistory<'_>, st: &ModelState, mb: &ModelBody) -> Vec<Option<(usize, Body)>> {
     let names = crate::naming::face_names(mb);
     let position = |id: u64| history.results.iter().position(|r| r.id == id);
-    // the timeline positions of the Moves that moved `mb` in place
-    let moves: Vec<usize> = st.moved.iter().filter(|(_, m)| m.bodies.contains(&mb.name)).filter_map(|(&id, _)| position(id)).collect();
+    // Only in-place Moves cut off healing history. Align records are for feature copies
+    // and can be absent from an adopted prefix with no such copier.
+    let moves: Vec<usize> = st
+        .moved
+        .iter()
+        .filter(|(_, m)| m.bodies.contains(&mb.name))
+        .filter_map(|(&id, _)| history.doc.feature(id))
+        .filter(|f| matches!(f.kind, FeatureKind::Move { copy: false, .. }))
+        .filter_map(|f| position(f.id))
+        .collect();
     let mut by_feature: BTreeMap<u64, Option<(usize, Body)>> = BTreeMap::new();
     names
         .iter()
@@ -33484,7 +33494,7 @@ fn replay(
     replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)
 }
 
-/// The motion the in-place Moves recorded in `st` after `src`, and before timeline index
+/// The motion the in-place Moves and Aligns recorded in `st` after `src`, and before timeline index
 /// `within` when given, gave the bodies `src` works on, composed in timeline order (#32379). A
 /// feature's tools are rebuilt where it was drawn, while a Move after it carried its result (a
 /// hole, a cut) along with the body: so a copy of it is first carried the same way, then placed.

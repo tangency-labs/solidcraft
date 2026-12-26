@@ -13723,6 +13723,155 @@ fn circular_pattern_sheet_fold_folds_every_petal_and_keeps_distinct_panel_names(
     assert_eq!(flat["bends"].as_array().unwrap().len(), 4, "four bends in flat pattern: {flat}");
 }
 
+/// Two 90° centreline bends in default steel. Each consumes B = (r + Kt)π/2 of the blank,
+/// but contributes a quarter circle at the mid-thickness radius to the volume. The upright
+/// spans the distance between bend lines less B, plus the two outer radii (5 mm each).
+fn check_aligned_fold(s: &Session, dx: f64, dz: f64, spacing: f64) {
+    let state = s.model.state();
+    let body = state.body("P").unwrap();
+    assert!(body.is_closed());
+    let m = body.measure().unwrap();
+    let allowance = (2.5 + 0.44 * 2.5) * PI / 2.0;
+    let volume = 60.0 * 2.5 * (100.0 - 2.0 * allowance + 3.75 * PI);
+    assert!((m.volume - volume).abs() < 1e-6, "volume {}", m.volume);
+    let x_min = dx + 35.0 + spacing + allowance / 2.0 - 5.0;
+    let z_max = dz + spacing - allowance + 10.0;
+    let (lo, hi) = (m.bbox.min, m.bbox.max);
+    for (got, want) in [(lo.x, x_min), (lo.y, 0.0), (lo.z, dz), (hi.x, dx + 100.0), (hi.y, 60.0), (hi.z, z_max)] {
+        assert!((got - want).abs() < 1e-6, "{got} vs {want} in {:?}", m.bbox);
+    }
+}
+
+/// #40529. The sheet moves once and its recorded bend line follows once, through the
+/// pattern's copy transform.
+fn pattern_aligned_fold(dx: f64, dz: f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "sheet.fold", json!({"points": [[35, 0, 0], [35, 60, 0]], "angle": 90, "position": "centerline", "fixed": [70, 30, 0], "name": "F"}));
+    run(&mut s, "solid.align", json!({"bodies": ["P"], "from": [0, 0, 0], "to": [dx, 0, dz]}));
+    let pat = run(&mut s, "solid.pattern.rectangular", json!({"features": ["F"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+    assert!(pat["warning"].is_null(), "{pat}");
+    check_aligned_fold(&s, dx, dz, 20.0);
+    assert_eq!(s.model.state().surface_sheets[0].sheet.panels.len(), 3);
+    let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+    assert_eq!(flat["bends"].as_array().unwrap().len(), 2, "{flat}");
+}
+
+#[test]
+fn align_before_a_fold_pattern_in_x_keeps_the_full_height() {
+    pattern_aligned_fold(10.0, 0.0);
+}
+
+#[test]
+fn align_before_a_fold_pattern_in_z_keeps_the_copy_on_the_sheet() {
+    pattern_aligned_fold(0.0, 50.0);
+}
+
+fn copy_on_translated_part(s: &mut Session, align_first: bool, command: &str, params: Value) {
+    let align = |s: &mut Session| run(s, "solid.align", json!({"bodies": ["Part"], "from": [0, 0, 0], "to": [10, 0, 0]}));
+    if align_first {
+        align(s);
+    }
+    let copy = run(s, command, params);
+    assert!(copy["warning"].is_null(), "{copy}");
+    if !align_first {
+        align(s);
+    }
+}
+
+/// Compare the same part with Align before and after the feature copy. A misplaced
+/// bend or through cut can leave the volume unchanged.
+fn check_copy_after_align(build: impl Fn(bool) -> Session) -> solidcraft_kernel::BodyMeasure {
+    let measure = |align_first| {
+        let s = build(align_first);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let part = state.body("Part").unwrap();
+        assert!(part.is_closed());
+        part.measure().unwrap()
+    };
+    let control = measure(false);
+    let aligned = measure(true);
+    assert!((aligned.volume - control.volume).abs() < 1e-6, "{} vs {}", aligned.volume, control.volume);
+    for (got, want) in [(aligned.bbox.min, control.bbox.min), (aligned.bbox.max, control.bbox.max), (aligned.centroid, control.centroid)] {
+        assert!(got.dist(want) < 1e-6, "{got:?} vs {want:?}");
+    }
+    aligned
+}
+
+/// #40529. Mirror the fold at x=30 across YZ, or translate both the fold and
+/// the mirror plane by 10 mm first. Either way the bends end up at x=-20 and 40.
+#[test]
+fn align_before_a_fold_mirror_keeps_the_bends_symmetric() {
+    let m = check_copy_after_align(|align_first| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Part"}));
+        run(
+            &mut s,
+            "sheet.fold",
+            json!({"points": [[30, -30, 0], [30, 30, 0]], "angle": 90, "position": "centerline", "fixed": [0, 0, 0], "name": "Fold1"}),
+        );
+        let plane = if align_first { json!({"origin": [10, 0, 0], "normal": [1, 0, 0]}) } else { json!("YZ") };
+        copy_on_translated_part(&mut s, align_first, "solid.mirror", json!({"features": ["Fold1"], "plane": plane}));
+        let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+        assert_eq!(flat["bends"].as_array().unwrap().len(), 2, "{flat}");
+        s
+    });
+    assert!((m.centroid.x - 10.0).abs() < 1e-6, "{:?}", m.centroid);
+}
+
+/// Adapted from #40601. The translated cuts belong at x=30 and 50. Drill a
+/// separate hole at x=95 after both operations in either order.
+#[test]
+fn align_before_a_cylinder_cut_pattern_keeps_the_copy_in_place_after_drilling() {
+    let m = check_copy_after_align(|align_first| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Blank", "distance": 10, "body_name": "Part"}));
+        let cut = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 6, "height": 10, "base": [20, 20, 0], "axis": "Z", "operation": "cut", "targets": ["Part"], "name": "Source"}),
+        );
+        assert!(cut["warning"].is_null(), "{cut}");
+        let pattern = json!({"features": ["Source"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20});
+        copy_on_translated_part(&mut s, align_first, "solid.pattern.rectangular", pattern);
+        let drill = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 5, "height": 30, "base": [95, 30, -10], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+        );
+        assert!(drill["warning"].is_null(), "{drill}");
+        s
+    });
+    // Two R3 cuts and one R2.5 drill through 10 mm of stock.
+    let expected = 60_000.0 - PI * 10.0 * (2.0 * 3.0 * 3.0 + 2.5 * 2.5);
+    assert!((m.volume - expected).abs() < 1e-6, "{} vs {expected}", m.volume);
+}
+
+/// The 0.72.0 CLI left the copy at x=55 while the seed moved to x=45. Both parts have
+/// the same volume, so the opening comparison must notice their different shapes.
+#[test]
+fn align_before_a_fold_pattern_saved_by_0_72_0_keeps_the_short_fold_until_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fold-pattern-after-align-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
+    check_aligned_fold(&s, 10.0, 0.0, 10.0);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    check_aligned_fold(&s, 10.0, 0.0, 10.0);
+    run(&mut s, "edit.undo", json!({}));
+    check_aligned_fold(&s, 10.0, 0.0, 20.0);
+}
+
 /// Rectangularly patterning a sheet-metal Fold replays copies in pattern order against the sheet
 /// left by earlier folds, and a copy whose bend line lands off the sheet reports a clean geometric
 /// error rather than refusing the feature type (#25429).
