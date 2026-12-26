@@ -6,8 +6,8 @@
 //! changed under a moved side.
 
 use super::*;
-use crate::{EditFaceBase, EditField, NetCounts};
-use kernel::nets::{FaceField, NetEditRefused, NetRefused};
+use crate::{DrivenMove, EditFaceBase, EditField, NetCounts};
+use kernel::nets::{FaceField, NetEditRefused, NetRefused, WeightedMove};
 
 /// The most control points an Edit Face's field holds along u or v, as Rebuild Surface's nets.
 pub(crate) const MAX_FIELD_POINTS: u32 = super::net_edit::MAX_REBUILD_POINTS;
@@ -52,6 +52,23 @@ pub(crate) fn kernel_field(field: &EditField) -> FaceField {
         knots: [field.knots.u.clone(), field.knots.v.clone()],
         vectors: field.vectors.clone(),
     }
+}
+
+/// The moves given as expressions with the values their expressions have now.
+fn driven_moves(vals: &BTreeMap<String, Value>, driven: &[DrivenMove]) -> Result<Vec<WeightedMove>> {
+    driven
+        .iter()
+        .map(|d| {
+            let mut by = [0.0; 3];
+            for (value, expr) in by.iter_mut().zip(&d.by) {
+                *value = val(vals, expr, Kind::Length)?;
+                if !(value.is_finite() && value.abs() < 1e9) {
+                    return Err(DocError::Invalid(format!("Edit Face: the offset `{expr}` is out of range")));
+                }
+            }
+            Ok(WeightedMove { points: d.points.iter().map(|p| ([p.at[0] as usize, p.at[1] as usize], p.weight)).collect(), by })
+        })
+        .collect()
 }
 
 /// A net's point counts as words: `7 x 7`.
@@ -140,14 +157,16 @@ fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: 
     }
 }
 
-/// `EditFace`: the face of `body` at the feature's pick displaced by its field.
-pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::EditFace { body, face, field, made_on, freeform } = &f.kind else {
+/// `EditFace`: the face of `body` at the feature's pick displaced by its field and its moves
+/// given as expressions.
+pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    let FeatureKind::EditFace { body, face, field, made_on, freeform, driven } = &f.kind else {
         return Err(DocError::Invalid("Edit Face: not an Edit Face".into()));
     };
     if let Some(why) = field_problem(field) {
         return Err(DocError::Invalid(format!("Edit Face: {why}")));
     }
+    let moves = driven_moves(vals, driven)?;
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let fi = followed_face(body, &mb, face.0)?;
@@ -169,7 +188,7 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
     }
     let as_counts = |c: [usize; 2]| NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) };
     let now = NetNow { degree: as_counts(net.degree), count: as_counts(net.count), knots: None, rational: net.rational };
-    let edited = kernel::nets::field_face(&mb.body, fi, &kernel_field(field)).map_err(|why| {
+    let refusal = |why: NetEditRefused| {
         // Only a changed net's message names the knots. A field that moves nothing is on the
         // face's net as it is now, its knots mapped as the saved field's were.
         let knots = match why {
@@ -179,7 +198,9 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
             _ => None,
         };
         refused(why, made_on, field, &NetNow { knots, ..now.clone() })
-    })?;
+    };
+    let whole = kernel::nets::field_plus(&kernel_field(field), &moves).map_err(refusal)?;
+    let edited = kernel::nets::field_face(&mb.body, fi, &whole).map_err(refusal)?;
     if now.count != made_on.count || now.degree != made_on.degree {
         let note = format!(
             "Edit Face followed a changed face: its control net {}; the edit's shape is kept over the new net",
@@ -280,13 +301,15 @@ mod tests {
     /// A sheet from a 2 x 5 net, one of its corners moved by an Edit Face, then its inner knot along
     /// v moved from 0.5 to 0.6 of the way: the counts stay 2 x 5, and the refusal names the knots
     /// along v (#36721). The knots along both run three times as far as before, which moves none.
+    /// The sheet is rational, so its edit is taken only on the net it was made on: on a sheet that
+    /// is not, the edit follows, its moved edges being this face's alone.
     #[test]
     fn a_moved_knot_under_a_moved_side_is_named() {
         let net = |inner: f64, end: f64| crate::NetData {
             degree: NetCounts { u: 1, v: 3 },
             knots: Some(crate::NetKnots { u: vec![0.0, 0.0, end, end], v: vec![0.0, 0.0, 0.0, 0.0, inner * end, end, end, end, end] }),
             control_points: [0.0, 10.0].map(|x| [0.0, 5.0, 10.0, 15.0, 20.0].map(|y| Vec3::new(x, y, 0.1 * y * y)).to_vec()).to_vec(),
-            weights: None,
+            weights: Some(vec![vec![1.0, 1.0, 2.0, 1.0, 1.0]; 2]),
         };
         let mut doc = crate::Document::default();
         let sheet = doc.add_feature(FeatureKind::SurfaceFromNet { net: std::sync::Arc::new(net(0.5, 1.0)) }, Some("Net")).unwrap();
@@ -310,6 +333,7 @@ mod tests {
             },
             made_on: EditFaceBase { degree: as_counts(face.degree), count: as_counts(face.count), same_sense: face.same_sense },
             freeform: false,
+            driven: Vec::new(),
         };
         doc.add_feature(edit, Some("Edit")).unwrap();
         model.evaluate(&doc);

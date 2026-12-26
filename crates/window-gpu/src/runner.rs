@@ -264,6 +264,15 @@ struct Viewport {
     pointer: Pointer,
 }
 
+impl Drop for Viewport {
+    /// The app is quitting, or the window handed them on ([`Viewport::hand_textures_to`]): texture
+    /// changes still waiting for a paint are dropped on purpose (egui's development check stops
+    /// the app over unhandled ones).
+    fn drop(&mut self) {
+        self.pending_delta.clear();
+    }
+}
+
 /// The pointer a window's widgets asked for: an icon, or a picture of its own.
 #[derive(Clone, Default)]
 struct Pointer {
@@ -290,6 +299,14 @@ fn keep_pointer(mut output: egui::PlatformOutput, pointer: &Pointer) -> egui::Pl
 }
 
 impl Viewport {
+    /// A window that closes before its next paint passes the texture changes waiting for it to
+    /// `other`: all windows share their textures, and egui sends each change only once. They are
+    /// older than what `other` waits to paint, so they go first.
+    fn hand_textures_to(&mut self, other: &mut Viewport) {
+        let newer = std::mem::replace(&mut other.pending_delta, std::mem::take(&mut self.pending_delta));
+        other.pending_delta.append(newer);
+    }
+
     fn new(ids: ViewportIdPair, class: ViewportClass, builder: ViewportBuilder, ui_cb: Option<Arc<DeferredViewportUiCallback>>) -> Self {
         Self {
             ids,
@@ -325,6 +342,13 @@ impl Viewport {
     }
 }
 
+/// Which of the `pending` viewports opens its window next: the first whose owner's window
+/// (`owner_of`) isn't itself still to be opened, since a window is made with a live owner; the
+/// first one when each waits for another. `pending` is not empty.
+fn next_to_open(pending: &[ViewportId], owner_of: impl Fn(ViewportId) -> Option<ViewportId>) -> usize {
+    pending.iter().position(|id| owner_of(*id).is_none_or(|owner| !pending.contains(&owner))).unwrap_or(0)
+}
+
 /// What the loop and the immediate viewport renderer share.
 struct Shared {
     ctx: egui::Context,
@@ -349,7 +373,10 @@ impl Shared {
     fn open_pending(&mut self, event_loop: &ActiveEventLoop) -> Result<(), RunError> {
         let mut pending: Vec<ViewportId> = self.viewports.iter().filter(|(_, v)| v.window.is_none()).map(|(id, _)| *id).collect();
         pending.sort_by_key(|id| *id != ViewportId::ROOT);
-        for id in pending {
+        while !pending.is_empty() {
+            let owner_of = |id: ViewportId| self.viewports.get(&id).and_then(|v| v.builder.native_owner).filter(|owner| *owner != id);
+            let id = pending.remove(next_to_open(&pending, owner_of));
+            let owner = owner_of(id).and_then(|owner| self.viewports.get(&owner)?.window.clone());
             let Some(viewport) = self.viewports.get_mut(&id) else { continue };
             let restore = if id == ViewportId::ROOT { self.restore.take() } else { None };
             if let Some(mut settings) = restore {
@@ -371,7 +398,7 @@ impl Shared {
             // Hidden until its first frame is painted (`show_after_paint`) unless it asked to stay hidden.
             let shows = viewport.builder.visible.unwrap_or(true);
             let hidden = viewport.builder.clone().with_visible(false);
-            let window = match egui_winit::create_window(&self.ctx, event_loop, &hidden) {
+            let window = match egui_winit::create_window_with_owner(&self.ctx, event_loop, &hidden, owner.as_ref()) {
                 Ok(window) => Arc::new(window),
                 Err(error) if id == ViewportId::ROOT => return Err(error.into()),
                 Err(error) => {
@@ -587,7 +614,11 @@ impl Shared {
         // A pass only lists the viewports it showed; the main window always stays.
         let gone: Vec<ViewportId> = self.viewports.keys().copied().filter(|id| *id != ViewportId::ROOT && !shown.contains(id)).collect();
         for id in gone {
-            if let Some(window) = self.viewports.remove(&id).and_then(|v| v.window) {
+            let Some(mut closed) = self.viewports.remove(&id) else { continue };
+            if let Some(root) = self.viewports.get_mut(&ViewportId::ROOT) {
+                closed.hand_textures_to(root);
+            }
+            if let Some(window) = closed.window.take() {
                 self.by_window.remove(&window.id());
             }
         }
@@ -1191,7 +1222,24 @@ mod tests {
 
     use web_time::Instant;
 
-    use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+    use super::{DueRepaint, NewSurface, due_repaint, new_surface, next_to_open, paints_without_redraw_request, throttled_repaint_at};
+
+    /// #20963: a pop-out is made with its owner's live window, so the owner's opens first, whatever
+    /// order the viewports are listed in. An owner that isn't waiting for a window holds nothing up.
+    #[test]
+    fn an_owner_opens_before_the_windows_it_owns() {
+        use egui::ViewportId;
+        let [view, panel] = ["view", "panel"].map(ViewportId::from_hash_of);
+        let owner_of = |id| match id {
+            id if id == panel => Some(view),
+            id if id == view => Some(ViewportId::ROOT),
+            _ => None,
+        };
+        assert_eq!(next_to_open(&[panel, view, ViewportId::ROOT], owner_of), 2, "the main window first");
+        assert_eq!(next_to_open(&[panel, view], owner_of), 1, "then the view it owns");
+        assert_eq!(next_to_open(&[panel], owner_of), 0);
+        assert_eq!(next_to_open(&[panel, view], |id| Some(if id == panel { view } else { panel })), 0, "a loop still opens");
+    }
 
     /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;
     /// egui still lists it as deferred, without a callback. It must stay immediate, drawn by the
@@ -1225,6 +1273,37 @@ mod tests {
         pending.clear();
         let again = ctx.run_ui(super::windowless_input(id), |_| {});
         super::set_aside(again, None);
+    }
+
+    /// A window closed before its next paint (quitting, or closing a pop-out) still holds the
+    /// texture changes set aside for that paint. Dropping it must not trip egui's development
+    /// check for texture changes nobody handled, which ended the app with a crash report.
+    #[test]
+    fn a_window_closes_with_texture_changes_it_never_painted() {
+        use egui::{ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair};
+        let mut viewport = super::Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, ViewportBuilder::default(), None);
+        let output = egui::Context::default().run_ui(super::windowless_input(ViewportId::ROOT), |_| {});
+        super::set_aside(output, Some(&mut viewport.pending_delta));
+        assert!(!viewport.pending_delta.is_empty(), "the first pass makes the font texture");
+        drop(viewport);
+    }
+
+    /// A pop-out closed before its next paint passes its texture changes to the main window, which
+    /// draws from the same textures; egui does not send them again.
+    #[test]
+    fn a_closed_pop_out_hands_its_unpainted_textures_to_the_main_window() {
+        use egui::{ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair};
+        let id = ViewportId::from_hash_of("pop-out view");
+        let ids = ViewportIdPair { this: id, parent: ViewportId::ROOT };
+        let mut root = super::Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, ViewportBuilder::default(), None);
+        let mut pop_out = super::Viewport::new(ids, ViewportClass::Immediate, ViewportBuilder::default(), None);
+        let output = egui::Context::default().run_ui(super::windowless_input(id), |_| {});
+        super::set_aside(output, Some(&mut pop_out.pending_delta));
+        let made: Vec<_> = pop_out.pending_delta.set.keys().copied().collect();
+        assert!(!made.is_empty(), "the first pass makes the font texture");
+        pop_out.hand_textures_to(&mut root);
+        assert!(pop_out.pending_delta.is_empty());
+        assert!(made.iter().all(|id| root.pending_delta.set.contains_key(id)), "the main window uploads them at its next paint");
     }
 
     /// #25444: exercise the runner callback, not just the input constructor. Before #24651's

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Let Cargo reuse a target directory that a Blacksmith sticky disk carries from main.
 
-    python3 -I scripts/ci/warm_target.py prepare --target DIR [--writer]
+    python3 -I scripts/ci/warm_target.py prepare --target DIR [--writer] [--incremental-limit GIB]
     python3 -I scripts/ci/warm_target.py seal --target DIR
 
 A fresh checkout gives every file the checkout's time, so Cargo, which compares a source's mtime
@@ -21,7 +21,10 @@ fails half-way needs no care: what it did not build is older than the files that
 Only a writer (main) records times. With no .warm-times it can trust on the disk (see read_times)
 nothing is touched: the files keep their checkout times and the workspace crates are rebuilt, as
 without the disk.
-A writer whose disk is more than USAGE_LIMIT full empties it first (one cold build).
+A writer whose disk is more than USAGE_LIMIT full empties it first (one cold build). With
+--incremental-limit it first drops rustc's incremental state once that is bigger: Cargo never removes
+what it kept for an older version number or toolchain. Nothing is built again for that; the next
+change of a crate checks it in full once.
 
 `prepare` writes `warm=true` to $GITHUB_OUTPUT when the disk held a tree to compare against, and
 `warm=false` otherwise, so a job can build less on a cold disk.
@@ -35,6 +38,9 @@ import sys
 import time
 
 TIMES = ".warm-times"
+# The main commit whose run built this disk last and passed, for a job that wants to compile only what
+# differs from it (merge-main's try-base-sha). Written by `seal`, taken away while a writer builds.
+BASE = ".warm-base"
 # What this script wrote before .warm-times: one tree for the whole disk (see above). A disk that has
 # only these still holds good dependencies, but no workspace artefact on it can be trusted.
 LEGACY = (".warm-index", ".warm-pending")
@@ -85,6 +91,21 @@ def empty_dir(target):
             os.unlink(p)
 
 
+def drop_incremental(target, limit_gib):
+    """Removes DIR/<profile>/incremental of every profile once they hold more than `limit_gib` together."""
+    dirs = [os.path.join(target, name, "incremental") for name in os.listdir(target)]
+    dirs = [d for d in dirs if os.path.isdir(d) and not os.path.islink(d)]
+    size = 0
+    for d in dirs:
+        for at, _, files in os.walk(d):
+            size += sum(os.lstat(os.path.join(at, f)).st_blocks * 512 for f in files)
+    print(f"warm-target: {size / 2**30:.1f} GiB of incremental state in {target} (limit {limit_gib:g})")
+    if size > limit_gib * 2**30:
+        print("warm-target: over the limit; dropping it")
+        for d in dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def output(warm):
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
@@ -92,7 +113,7 @@ def output(warm):
             f.write(f"warm={'true' if warm else 'false'}\n")
 
 
-def prepare(target, writer):
+def prepare(target, writer, incremental_limit=None):
     os.makedirs(target, exist_ok=True)
     try:
         u = shutil.disk_usage(target)
@@ -102,12 +123,20 @@ def prepare(target, writer):
     if writer and disk_full(target):
         print(f"warm-target: {target} is over {USAGE_LIMIT:.0%} full; emptying it for a cold build")
         empty_dir(target)
+    elif writer and incremental_limit is not None:
+        drop_incremental(target, incremental_limit)
     now = index_entries(git("ls-files", "-s", "-z"))
     t = time.time()
     seen = read_times(target)
+    # A disk with any of these files was saved by main, so its dependencies can still be used.
+    saved = any(os.path.exists(os.path.join(target, name)) for name in (TIMES, *LEGACY))
+    if writer and os.path.exists(os.path.join(target, BASE)):
+        os.unlink(os.path.join(target, BASE))
+    if writer and os.path.exists(os.path.join(target, TIMES)):
+        # This run builds whether or not it gets to record its times. With the last record still there,
+        # what it builds could later pass for the content recorded before.
+        os.unlink(os.path.join(target, TIMES))
     if seen is None:
-        # A disk with any of these files was saved by main, so its dependencies can still be used.
-        saved = any(os.path.exists(os.path.join(target, name)) for name in (TIMES, *LEGACY))
         print(f"warm-target: no {TIMES} to trust in {target}: the workspace crates build from scratch")
         if writer:
             write_times(target, {p: [e, t] for p, e in now.items()}, {})
@@ -149,6 +178,11 @@ def prepare(target, writer):
     output(True)
 
 
+def possible(at):
+    """Whether `at` is a time a run can have recorded (before the year 2242, so a file can carry it)."""
+    return isinstance(at, (int, float)) and 0 < at < 1 << 33
+
+
 def read_times(target):
     """What .warm-times holds, or None when it is missing, damaged or not the disk's last word.
 
@@ -160,8 +194,8 @@ def read_times(target):
     try:
         with open(os.path.join(target, TIMES), encoding="utf-8") as f:
             seen = json.load(f)
-        ok = all(isinstance(entry, str) and isinstance(at, (int, float)) for entry, at in seen["files"].values())
-        ok = ok and all(isinstance(at, (int, float)) for at in seen["dirs"].values())
+        ok = all(isinstance(entry, str) and possible(at) for entry, at in seen["files"].values())
+        ok = ok and all(possible(at) for at in seen["dirs"].values())
     except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         return None
     return seen if ok else None
@@ -179,8 +213,13 @@ def write_times(target, files, dirs):
 
 
 def seal(target):
-    """Only a line for the log: this commit's build passed and its disk is about to be saved."""
-    print(f"warm-target: {target} sealed at {git('rev-parse', 'HEAD').decode().strip()}")
+    """This commit's build passed and its disk is about to be saved: leave the commit on it."""
+    sha = git("rev-parse", "HEAD").decode().strip()
+    path = os.path.join(target, BASE)
+    with open(f"{path}.new", "w", encoding="utf-8") as f:
+        f.write(sha + "\n")
+    os.replace(f"{path}.new", path)
+    print(f"warm-target: {target} sealed at {sha}")
 
 
 def main():
@@ -188,10 +227,11 @@ def main():
     ap.add_argument("action", choices=["prepare", "seal"])
     ap.add_argument("--target", required=True)
     ap.add_argument("--writer", action="store_true")
+    ap.add_argument("--incremental-limit", type=float, metavar="GIB")
     a = ap.parse_args()
     try:
         if a.action == "prepare":
-            prepare(a.target, a.writer)
+            prepare(a.target, a.writer, a.incremental_limit)
         else:
             seal(a.target)
     except (subprocess.CalledProcessError, OSError, ValueError) as e:

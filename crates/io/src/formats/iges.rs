@@ -1,7 +1,10 @@
 //! IGES, restated as STEP by SolidCraft's own reader or, when asked, read by cadmpeg's.
 
+use std::collections::{HashMap, HashSet};
+
 use super::{
-    BREP_IMPORT, BrepRead, ExportScope, ExportSpec, FormatReader, FormatSpec, ImportSpec, ImportTarget, Imported, ReadOptions, Role, SourceFile,
+    BREP_IMPORT, BrepRead, ExportScope, ExportSpec, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, ReadOptions, Role,
+    SourceFile, WriteKind, WriteRequest, write::Cadmpeg,
 };
 use crate::{IoError, Result, StepReader};
 
@@ -10,6 +13,7 @@ pub static FORMAT: FormatSpec = FormatSpec {
     label: "IGES",
     extensions: &["igs", "iges"],
     role: Role::Artifact,
+    writes: &[&KIND],
     import: Some(ImportSpec {
         target: ImportTarget::Brep,
         options: BREP_IMPORT,
@@ -19,6 +23,17 @@ pub static FORMAT: FormatSpec = FormatSpec {
         reader: Some(&Reader),
     }),
     export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
+};
+
+pub(super) static KIND: WriteKind = WriteKind {
+    names: &["igs", "iges"],
+    reply: "Iges",
+    label: "IGES",
+    extension: "igs",
+    takes: &["visible_only", "writer"],
+    thumbnail: false,
+    writer: &Writer,
+    cadmpeg: Some(Cadmpeg::As(solidcraft_cadmpeg::Format::Iges)),
 };
 
 struct Reader;
@@ -35,4 +50,84 @@ impl FormatReader for Reader {
         };
         Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
     }
+}
+
+struct Writer;
+
+impl FormatWriter for Writer {
+    fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
+        what.exact_only()?;
+        let (exact, mut notes) = crate::exact_bodies(&what.selected()?, "IGES")?;
+        let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
+            exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
+        let names: Vec<&str> = exact.iter().map(|b| b.name.as_str()).collect();
+        let renamed = ascii_names(&names);
+        notes.extend(renamed_notes(&names, &renamed));
+        let bodies: Vec<solidcraft_kernel::ExportBody> = exact
+            .iter()
+            .zip(&exchange)
+            .map(|(b, body)| solidcraft_kernel::ExportBody {
+                name: renamed.get(b.name.as_str()).unwrap_or(&b.name).clone(),
+                body: body.as_ref(),
+                color: b.body.color(),
+            })
+            .collect();
+        let header = crate::step_header(format!("{}.igs", what.name), what.meta);
+        Ok((solidcraft_kernel::iges_export_bodies(&bodies, &header)?.into_bytes(), notes))
+    }
+}
+
+/// The names among `names` that an IGES file can't hold, each with the name written instead. An
+/// IGES string is ASCII without control characters (IGES 5.3, 2.2.2.3), and a name property (406
+/// form 15) has no field for another encoding, so every other character becomes `_`. A name that
+/// another body already has in the file gets a number: `__ (2)`. The names the file can hold are
+/// taken first, so those bodies keep theirs (#39408).
+fn ascii_names<'a>(names: &[&'a str]) -> HashMap<&'a str, String> {
+    let fits = |c: char| c.is_ascii() && !c.is_ascii_control();
+    let (kept, changed): (Vec<&str>, Vec<&'a str>) = names.iter().copied().partition(|name| name.chars().all(fits));
+    let mut taken: HashSet<String> = kept.into_iter().map(str::to_string).collect();
+    // The next number to try after each plain name, so many alike don't each count from 2.
+    let mut next: HashMap<String, usize> = HashMap::new();
+    let mut out = HashMap::new();
+    for name in changed {
+        if out.contains_key(name) {
+            continue;
+        }
+        let plain: String = name.chars().map(|c| if fits(c) { c } else { '_' }).collect();
+        let mut candidate = plain.clone();
+        let n = next.entry(plain.clone()).or_insert(2);
+        while !taken.insert(candidate.clone()) {
+            candidate = format!("{plain} ({n})");
+            *n += 1;
+        }
+        out.insert(name, candidate);
+    }
+    out
+}
+
+/// How many renamed bodies the first of [`renamed_notes`] names. The window's status line shows an
+/// export's first note only, so that one stays short; Messages lists every note.
+const NAMED_FIRST: usize = 3;
+
+/// What the export says of the names it changed: a count with the first [`NAMED_FIRST`], then a
+/// note for each name after those. The engine takes `: skipped: ` in a note for a body left out of
+/// the file (as in the notes of [`crate::exact_bodies`]), so a name that holds those words is
+/// quoted with a no-break space after them, which reads the same.
+fn renamed_notes(names: &[&str], renamed: &HashMap<&str, String>) -> Vec<String> {
+    let quoted = |name: &str| format!("`{}`", name.replace(": skipped: ", ": skipped:\u{a0}"));
+    let mut said = HashSet::new();
+    let pairs: Vec<String> = names
+        .iter()
+        .filter(|name| said.insert(**name))
+        .filter_map(|name| renamed.get(name).map(|written| format!("{} as {}", quoted(name), quoted(written))))
+        .collect();
+    let (first, rest) = pairs.split_at(pairs.len().min(NAMED_FIRST));
+    if first.is_empty() {
+        return Vec::new();
+    }
+    let what = if pairs.len() == 1 { "1 body name is".to_string() } else { format!("{} body names are", pairs.len()) };
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    let mut notes = vec![format!("IGES holds only ASCII characters in names, so {what} changed in the file: {}{more}", first.join(", "))];
+    notes.extend(rest.iter().map(|pair| format!("IGES body name changed in the file: {pair}")));
+    notes
 }

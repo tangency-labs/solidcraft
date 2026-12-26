@@ -1,6 +1,6 @@
 use super::*;
 use cad_geom::det::DetMath;
-use cad_values::Vec3;
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -135,6 +135,155 @@ fn centre_mark_follows_a_rim_split_into_pieces_on_the_same_circle() {
     assert_eq!(measured["status"], "ok", "{measured}");
     assert_eq!(resolved["status"], "ok", "{resolved}");
     assert!((resolved["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-6);
+}
+
+/// The slot removes the middle of the left semicircle. Each remaining arc still belongs to
+/// the cylinder at (30, 0, 20), even when its projection is only part of an ellipse.
+fn split_arc_plate() -> (Session, [usize; 2], usize, usize) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"}));
+    for x in [30, 50, 70] {
+        let cut = json!({"radius": 6, "height": 52, "base": [x, -1, 20], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.cylinder", cut);
+    }
+    let slot = json!({"corner": [29, -1, 12], "length": 2, "width": 52, "height": 10, "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.box", slot);
+    let state = s.model.state();
+    let plate = &state.body("Plate").unwrap().body;
+    let centre = |x| Vec3::new(x, 0.0, 20.0);
+    let rims = |x| {
+        (0..plate.edge_count())
+            .filter(|&i| solidcraft_kernel::edge_circle(plate, i).is_some_and(|arc| arc.center.dist(centre(x)) < 1e-7))
+            .collect::<Vec<_>>()
+    };
+    let split = rims(30.0).try_into().unwrap();
+    let (middle, right) = (rims(50.0)[0], rims(70.0)[0]);
+    run(&mut s, "drawing.create", json!({}));
+    (s, split, middle, right)
+}
+
+#[test]
+fn coincident_split_arc_centres_keep_distinct_picks_and_explain_the_refusal() {
+    use solidcraft_doc::drawing::centre_circle::HoleFit;
+    let (mut s, split, _, _) = split_arc_plate();
+    for name in ["front", "iso"] {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+        let edges = split.map(|index| {
+            let pick = solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index };
+            s.doc.edge_reference(&s.model, &pick, &[]).unwrap()
+        });
+        let fit = s.doc.hole_centres_fit(&s.model, s.drawing("test").unwrap(), view, &edges);
+        let Some(HoleFit::Line(ends)) = fit else { panic!("{name}: {fit:?}") };
+        // The projection may put the second point first. Either direction
+        // must carry both distinct references all the way to the command.
+        assert!(matches!(ends, [0, 1] | [1, 0]), "{name}: lost a picked edge: {ends:?}");
+        for order in [ends, [ends[1], ends[0]]] {
+            let params = circle_params(view, &order.map(|i| split[i]));
+            refused_without_change(&mut s, FROM_HOLES, params, "the centre-line endpoints coincide in the view");
+        }
+    }
+}
+
+#[test]
+fn oblique_centre_marks_extend_from_the_projected_rim_after_rotation_and_scale() {
+    let (mut s, split, middle, right) = split_arc_plate();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1", "view":"iso", "scale":"1:2"}))["view"].clone();
+    let id = ids::decode(view.as_str().unwrap()).unwrap();
+    let single = run(&mut s, ADD, json!({"view":view,"edge":{"body":"Plate","index":split[0]},"overshoot_mm":2.0}));
+    let pair = run(&mut s, FROM_HOLES, circle_params(id, &[middle, right]));
+    let marks = [&single["mark"], &pair["marks"][0], &pair["marks"][1]].map(|m| ids::decode(m.as_str().unwrap()).unwrap());
+    // A Y-axis circle in this isometric view has squared direction cosines
+    // (1/2, 1/6, 1/3). Its unscaled 6 mm radius is 3 mm at half scale.
+    let (x, y) = (3.0 * cad_geom::det::sqrt(2.0 / 5.0), 3.0 * cad_geom::det::sqrt(2.0 / 3.0));
+    for (rotation, radii) in [(0, [x, y]), (90, [y, x])] {
+        if rotation != 0 {
+            run(&mut s, "drawing.view.edit", json!({"view":view,"set":{"rotation":rotation}}));
+        }
+        let drawing = s.drawing("test").unwrap().clone();
+        let sheet = drawing.sheets[0].id;
+        let once = crate::drawing_scene::build(&s, &drawing, sheet).unwrap();
+        crate::drawing_scene::extract(&mut s, sheet).unwrap();
+        crate::drawing_scene::settle(&mut s, &drawing);
+        let cached = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+        for object in marks {
+            let mark = once.centres.iter().find(|m| m.object == object).unwrap();
+            assert_eq!(Some(mark), cached.centres.iter().find(|m| m.object == object));
+            assert_eq!(mark.ends.len(), 4);
+            for (end, radius) in mark.ends.iter().zip(radii.into_iter().cycle()) {
+                let half = end.end_mm.dist(end.from_mm) / 2.0;
+                assert!((half - radius - 2.0).abs() < 1e-7, "{rotation}: {end:?} has half-length {half}");
+            }
+        }
+    }
+}
+
+#[test]
+fn centre_marks_and_lines_use_split_arc_centres_but_radial_dimensions_stay_face_on() {
+    let (mut s, split, middle, right) = split_arc_plate();
+    let centre = |x| Vec3::new(x, 0.0, 20.0);
+    let mut view = |name: &str| {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        ids::decode(reply["view"].as_str().unwrap()).unwrap()
+    };
+    let (front, iso, top) = (view("front"), view("iso"), view("top"));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(iso), "set": {"rotation": 37}}));
+    let point = |p: &Value| Vec3::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap());
+    for left in split {
+        let picked = json!({"body": "Plate", "index": left});
+        let pair = run(&mut s, FROM_HOLES, circle_params(iso, &[left, right]));
+        let mark = run(&mut s, INSPECT, json!({"mark": pair["marks"][0]}));
+        assert!(point(&mark["centre"]).dist(centre(30.0)) < 1e-7, "{mark}");
+        assert!((mark["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{mark}");
+        let line = run(&mut s, "drawing.center_line.inspect", json!({"line": pair["lines"][0]}));
+        for (i, x) in [30.0, 70.0].into_iter().enumerate() {
+            assert!(point(&line["points"][i]).dist(centre(x)) < 1e-7, "{line}");
+        }
+        let drawing = s.drawing("test").unwrap();
+        let markable = |id| s.doc.can_mark_open_arc(&s.model, "Plate", left, &[], &drawing.resolve_view(id).unwrap().basis);
+        assert!(markable(front) && markable(iso) && !markable(top));
+        let edges = [left, middle, right].map(|index| {
+            let pick = solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index };
+            s.doc.edge_reference(&s.model, &pick, &[]).unwrap()
+        });
+        let fit = s.doc.hole_centres_fit(&s.model, drawing, iso, &edges);
+        assert!(matches!(fit, Some(solidcraft_doc::drawing::centre_circle::HoleFit::Line([0, 2] | [2, 0]))));
+        let radial = |id| json!({"view": ids::encode(id), "kind": {"radial": {"edge": picked, "diameter": false}}});
+        let measured = run(&mut s, "drawing.dimension.add", radial(front));
+        assert!((measured["value"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{measured}");
+        let before = s.undo.len();
+        assert!(s.execute("drawing.dimension.add", &radial(iso)).is_err());
+        assert!(s.execute(ADD, &json!({"view": ids::encode(top), "edge": picked, "overshoot_mm": 2.0})).is_err());
+        assert_eq!(s.undo.len(), before);
+    }
+}
+
+/// The outline of a round face traces the face's rim only where the view draws that rim as a circle.
+/// The plate's split hole, Ø12 along Y, has open rims: in the front view a point 6 mm right of their
+/// centre is on them. In the isometric view they are ellipses, so the point 6 mm right of the centre
+/// is on no rim, though a center mark can still be put on such an arc.
+#[test]
+fn an_outline_traces_a_rim_only_where_the_view_draws_a_circle() {
+    let (mut s, [left, _], ..) = split_arc_plate();
+    let mut view = |name: &str| {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        ids::decode(reply["view"].as_str().unwrap()).unwrap()
+    };
+    let (front, iso) = (view("front"), view("iso"));
+    let bounds = |face: usize| {
+        s.doc.face_round_edges(&s.model, &solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index: face }, &[])
+    };
+    let faces = s.model.state().body("Plate").unwrap().body.face_count();
+    let face = (0..faces).find(|&face| bounds(face).contains(&left)).expect("the split hole's wall");
+    let rim = |id: u64| {
+        let drawing = s.drawing("test").unwrap();
+        let on = crate::drawing_view::view_on_sheet(&s, drawing, id, true, ADD).unwrap();
+        let centre = on.centre + on.frame.to_paper(Vec3::new(30.0, 0.0, 20.0));
+        let stroke = [Seg2::Arc { center: centre, radius: 6.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 }];
+        crate::cmd::drawing_traced_edge(&s, id, "Plate", face, &[], &stroke, centre + Vec2::new(6.0, 0.0), true)
+    };
+    assert!(rim(front).is_some_and(|edge| bounds(face).contains(&edge)));
+    assert_eq!(rim(iso), None);
 }
 
 #[test]
