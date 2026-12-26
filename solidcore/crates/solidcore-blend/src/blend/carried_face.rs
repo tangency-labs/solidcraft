@@ -1750,8 +1750,7 @@ pub fn carried_loop(
         return Ok(None);
     };
     // A loop: each vertex at two of the edges (an edge closed on itself has none).
-    let mut at_vertex: std::collections::BTreeMap<crate::topology::VertexId, usize> =
-        std::collections::BTreeMap::new();
+    let mut at_vertex: BTreeMap<crate::topology::VertexId, usize> = BTreeMap::new();
     for &e in &edges {
         let (Some(v0), Some(v1)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
             return Ok(None);
