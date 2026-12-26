@@ -8863,6 +8863,10 @@ mod app_bar_tests {
         assert!(!crate::workspace::visible_tabs(&h.app).contains(&"PLUGINS"), "there is no separate Plugins tab");
         assert_eq!(crate::plugin_slots::ribbon_name("sHeEt MeTaL"), Some("SHEET METAL"));
         assert_eq!(crate::plugin_slots::ribbon_name("Sketch"), Some("SKETCH"));
+        assert_eq!(crate::plugin_slots::ribbon_name("Layout"), Some("DRAWING LAYOUT"));
+        assert_eq!(crate::plugin_slots::ribbon_name("Annotate"), Some("DRAWING ANNOTATE"));
+        assert_eq!(crate::plugin_slots::ribbon_name("Parts & Tables"), Some("DRAWING PARTS"));
+        assert_eq!(crate::plugin_slots::ribbon_name("Review"), Some("DRAWING REVIEW"));
         assert_eq!(crate::plugin_slots::ribbon_name("Model"), None, "Model's Plugins group already lists every command");
         let mut inspect = false;
         crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {

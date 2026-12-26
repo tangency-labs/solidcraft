@@ -107,9 +107,22 @@ pub(crate) fn set_context(app: &mut SolveApp, ctx: &egui::Context) {
 }
 /// The ribbon tab a manifest's `ribbon` slot names, when it is one besides Model. Model's Plugins
 /// group already holds every plugin command (and labels it with the slot's name), so a slot that
-/// names Model or no tab is not drawn a second time.
+/// names Model or no tab is not drawn a second time. A drawing tab is named as the ribbon labels
+/// it (`Layout`, `Annotate`, `Parts & Tables`, `Review`), or by its own tab key, and its group
+/// shows on that tab while a drawing is open.
 pub(crate) fn ribbon_name(name: &str) -> Option<&'static str> {
-    crate::workspace::choosable_tabs().chain(["SKETCH"]).find(|tab| tab.eq_ignore_ascii_case(name.trim())).filter(|tab| *tab != "MODEL")
+    let trimmed = name.trim();
+    let drawing = match trimmed.to_ascii_lowercase().as_str() {
+        "layout" => Some("DRAWING LAYOUT"),
+        "annotate" => Some("DRAWING ANNOTATE"),
+        "parts & tables" | "parts and tables" | "parts" => Some("DRAWING PARTS"),
+        "review" => Some("DRAWING REVIEW"),
+        _ => None,
+    };
+    if drawing.is_some() {
+        return drawing;
+    }
+    crate::workspace::choosable_tabs().chain(["SKETCH"]).find(|tab| tab.eq_ignore_ascii_case(trimmed)).filter(|tab| *tab != "MODEL")
 }
 pub(crate) fn menu_name(name: &str) -> Option<&'static str> {
     match name.trim().to_ascii_lowercase().as_str() {

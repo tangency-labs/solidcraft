@@ -3542,6 +3542,45 @@ fn plugin_slots_display_custom_label_on_ribbon_tab() {
     assert!(crate::plugin_menu::ribbon_buttons(&h.app).is_empty());
 }
 
+/// A plugin's ribbon slot may name a drawing tab, as the ribbon labels it ("Layout"); the group
+/// shows on that tab while a drawing is open, and not on the model's tabs (#33448).
+#[test]
+fn plugin_slots_show_on_a_named_drawing_tab() {
+    let mut h = crate::scenario::Harness::new();
+    let root = h.dir.join("plugins-slots-drawing");
+    let package = root.join("title-helper");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("entry.wasm"), []).unwrap();
+    std::fs::write(
+        package.join("plugin.json"),
+        json!({
+            "id": "title-helper", "name": "Title helper", "version": "1.0", "capabilities": ["commands@0.1"],
+            "runtime": {
+                "module": "entry.wasm",
+                "commands": [],
+                "entries": [
+                    {"name": "fill", "effect": "edit", "slots": [{"kind": "ribbon", "name": "Layout", "label": "Fill title block"}]}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    h.app.session.plugin_state.plugins_dir = Some(root);
+    crate::plugin_slots::invalidate(&mut h.app);
+    crate::plugin_slots::refresh(&mut h.app);
+    crate::plugin_slots::wait_for_discovery(&mut h.app);
+    crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
+        let groups = crate::plugin_slots::ribbon_groups(&h.app, ui, "DRAWING LAYOUT");
+        assert_eq!(groups.len(), 1, "the plugin has a group on the Layout tab");
+        let group = groups[0].group(ui);
+        assert_eq!(group.label, "Title helper");
+        assert_eq!(group.buttons[0].label, "Fill title block");
+        assert!(crate::plugin_slots::ribbon_groups(&h.app, ui, "MODEL").is_empty(), "no group on the model's Model tab");
+        assert!(crate::plugin_slots::ribbon_groups(&h.app, ui, "DRAWING REVIEW").is_empty(), "only on the tab it names");
+    });
+}
+
 #[test]
 fn plugin_dialog_titles_are_the_command_alone_and_plugin_text_has_no_long_dashes() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
