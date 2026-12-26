@@ -57,7 +57,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Mirror => Some("solid.mirror"),
         Kind::Loft { .. } => Some("solid.loft"),
         Kind::Sweep { .. } => Some("solid.sweep"),
-        Kind::Midplane => Some("construct.plane.midplane"),
+        Kind::Midplane { .. } => Some("construct.plane.midplane"),
         Kind::MeshConvert { .. } => Some("mesh.convert"),
         Kind::MeshReduce { .. } => Some("mesh.reduce"),
         Kind::MeshSectionStack { .. } => Some("mesh.section_stack"),
@@ -1770,7 +1770,7 @@ fn names_construction(d: &Dialog) -> bool {
             | Kind::AnglePlane { .. }
             | Kind::TangentPlane { .. }
             | Kind::PathPlane { .. }
-            | Kind::Midplane
+            | Kind::Midplane { .. }
             | Kind::Construct { .. }
     )
 }
@@ -3003,6 +3003,60 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
     render(host, [Field::content("spacing_results", crate::tool_form::Content::Report(&rows))]);
 }
 
+/// A flat face's second moments of area, folded away at first: the three moments with their copy
+/// buttons, then the centroid and the two axes they are about.
+fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, dual: bool) {
+    if !moments.is_object() || !host.expanded("measure_area_moments", tr!("measure.area_moments"), false) {
+        return;
+    }
+    let rows = [("Ixx", "ixx_mm4"), ("Iyy", "iyy_mm4"), ("Ixy", "ixy_mm4")]
+        .into_iter()
+        .filter_map(|(name, key)| {
+            let value = moments[key].as_f64()?;
+            Some(solidcraft_ui_intent::form::Readout {
+                key: key.to_owned(),
+                name: name.to_owned(),
+                value: crate::prefs::show_mm(app, value, 4),
+                secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
+                copy_text: crate::prefs::show_measure(app, value, 4, dual),
+                selected: None,
+                copy: true,
+                flagged: false,
+            })
+        })
+        .collect();
+    let (mut chosen, mut hovered) = (None, None);
+    render(
+        host,
+        [Field::accessory(
+            "measure_area_moment_values",
+            crate::tool_form::Accessory::Readouts {
+                namespace: "measure_moment",
+                secondary_label: dual.then(|| match crate::prefs::dual_measure_unit(app) {
+                    "mm" => tr!("unit.mm.short"),
+                    _ => tr!("unit.inch.short"),
+                }),
+                wrapped: false,
+                rows,
+                chosen: &mut chosen,
+                hovered: &mut hovered,
+            },
+        )],
+    );
+    let triple = |key: &str, show: &dyn Fn(f64) -> String| {
+        moments[key].as_array().into_iter().flatten().filter_map(Value::as_f64).map(show).collect::<Vec<_>>().join(", ")
+    };
+    // A direction's part that is only rounding reads as 0, never as -0.
+    let direction = |v: f64| format!("{:.4}", if v.abs() < 5e-5 { 0.0 } else { v });
+    let lines = [
+        ("centroid", tr!("measure.area_centroid"), triple("centroid", &|v| crate::prefs::show_mm(app, v, 1))),
+        ("x_axis", tr!("measure.area_x_axis"), triple("x_axis", &direction)),
+        ("y_axis", tr!("measure.area_y_axis"), triple("y_axis", &direction)),
+    ]
+    .map(|(key, name, value)| crate::tool_form::Report::line(&format!("measure_area_{key}"), format!("{name}  {value}")));
+    render(host, [Field::content("measure_area_axes", crate::tool_form::Content::Report(&lines))]);
+}
+
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]).
@@ -3062,6 +3116,7 @@ fn measure_rows(
         }
     }
     render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+    area_moment_rows(app, host, &r["area_moments"], *dual);
     let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
@@ -3176,7 +3231,7 @@ mod tests {
         let session = solidcraft_engine::Session::default();
         let mut d = Dialog::new(
             Kind::PatternCirc { count: "11".into(), angle: "75 deg".into() },
-            vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
+            vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")],
         );
         d.extra.insert("alignment".into(), json!("center"));
         switch_pattern_type(&mut d, &session, 1, 0);
@@ -3918,6 +3973,21 @@ mod tests {
         h.app.run("solid.fillet", shared).unwrap();
         let f = h.app.session.doc.features.last().unwrap();
         assert!(matches!(&f.kind, FeatureKind::Fillet { edges, faces, .. } if edges.len() == 1 && faces.is_empty()));
+    }
+
+    #[test]
+    fn between_faces_edit_shows_only_the_two_support_faces_of_a_chamfer() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        sample(&mut h);
+        h.app.run("solid.chamfer", json!({"edges":[[5,0,5]],"distance":1})).unwrap();
+        h.app.run("solid.fillet", json!({"between_faces":[[5,5,5],[5,0,2]],"radius":2})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        let params = redefined(&h);
+        assert_eq!(params["between_faces"].as_array().unwrap().len(), 2);
+        assert!(params.get("faces").is_none());
+        assert!(params.get("edges").is_none());
     }
 
     /// #10863: a round's joins are smooth and Fillet refuses them, so picking the top face of a

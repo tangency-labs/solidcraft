@@ -3296,7 +3296,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if a.contains_key("commands") {
         return Err("give `commands` or `path`, not both".into());
     }
-    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
+    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {}", vfs::reason(path, &e)))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
@@ -3485,6 +3485,11 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "drawing.template.save"
             | "frame.export_cope_dxf"
             | "library.export"
+            | "library.entry.favorite"
+            | "library.places.add"
+            | "library.places.remove"
+            | "library.places.set"
+            | "appearance.favorite"
             | "motion.export"
             | "motion.export_animation"
             | "render.export"
@@ -4970,6 +4975,35 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
     }
 }
 
+/// Reading back a file the app writes for this server. An app a server follows without
+/// `--allow-path` judges the write with its open design's folder, which this server does not know
+/// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
+/// folder does not, and a server with `--allow-path` keeps to its own folders.
+///
+/// Where the path leads is taken before the app is asked to write, and only a file there counts: a
+/// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
+pub(crate) struct ReadBack(Option<std::path::PathBuf>);
+
+impl ReadBack {
+    pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
+    }
+
+    /// Whether the file is read only because the app wrote it: this server's own folders did not
+    /// hold it before the app was asked. Never judged again, as the path may lead elsewhere since.
+    pub(crate) fn needed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> T {
+        match (vfs::current_scope(), &self.0) {
+            (Some(scope), Some(file)) => vfs::scoped(Some(scope.with_file_to_read(file)), read),
+            _ => read(),
+        }
+    }
+}
+
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
     // Reject degree-valued FOV upfront with a clear radians suggestion instead of a generic camera failure.
     if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
@@ -5040,6 +5074,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
         dir.join(format!("shot-{n}.png")).to_string_lossy().to_string()
     });
+    let back = ReadBack::before_writing(b, &path);
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -5076,7 +5111,19 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     } else {
         (render(b)?, "model")
     };
-    let read = vfs::read(&path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"));
+    let read = back
+        .run(|| vfs::read(&path, MAX_IMAGE_BYTES))
+        .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
+        // The path may name another file here than it does for an app on another machine, so
+        // outside this server's folders only a picture is handed over. In them the app may have
+        // written another format, by the file's extension.
+        .and_then(|picture| {
+            if picture.starts_with(b"\x89PNG") || !back.needed() {
+                Ok(picture)
+            } else {
+                Err(format!("{path}: not a PNG picture (is the app on another machine?)"))
+            }
+        });
     if keep.is_none() {
         let _ = vfs::remove(&path);
     }
