@@ -43,6 +43,45 @@ fn a_chamfer_beside_a_flat_on_a_shaft_is_built_at_the_size_asked() {
     }
 }
 
+/// A step after such a chamfer finds it again when the part is built anew: a round of 0.2 on the
+/// chamfer's edge on the flat, with the shaft made longer and the chamfer wider after it. The round
+/// takes off, over the whole length, what lies between its arc and the corner of the two flats.
+#[test]
+fn a_round_on_the_edge_of_a_chamfer_beside_a_round_face_is_kept_through_a_rebuild() {
+    let (r, c, first) = (2.182f64, -0.973f64, 0.359f64);
+    let x = (r * r - c * c).sqrt();
+    let part = |second: f64, length: f64| {
+        let between = (c / r).det_acos() - (second / (2.0 * r)).det_asin();
+        let across = (first * first + second * second - 2.0 * first * second * between.det_cos()).sqrt();
+        let turn = (second * between.det_sin() / across).det_asin();
+        let chamfer = first * second * between.det_sin() / 2.0 + sliver(r, second);
+        let round = 0.2 * 0.2 * ((turn / 2.0).det_tan() - turn / 2.0);
+        let shaft = PI * r * r - (r * r * (-c / r).det_acos() + c * x);
+        length * (shaft - chamfer - round)
+    };
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "5 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "wide", "expression": "0.4 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": "long", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, 0, -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[x, 0, 2.5]], "distance": first, "distance2": "wide"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[x - first, 0, 2.5]], "radius": 0.2}));
+    let check = |s: &mut Session, second: f64, length: f64| {
+        assert!(
+            s.model.results.iter().all(|r| r.error.is_none()),
+            "{:?}",
+            s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>()
+        );
+        let (made, want) = (volume(s), part(second, length));
+        assert!((made - want).abs() < 1e-4, "{second}, {length}: {made} against {want}");
+    };
+    check(&mut s, 0.4, 5.0);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "8 mm"}));
+    check(&mut s, 0.4, 8.0);
+    run(&mut s, "parameters.change", json!({"name": "wide", "expression": "0.45 mm"}));
+    check(&mut s, 0.45, 8.0);
+}
+
 /// The same on the edge of a round bite of radius `q`, `d` from the middle of a bar of radius `r`:
 /// there the bite's hollow is missing from the triangle. The bar's wall is in two faces, split
 /// beside the edge.
