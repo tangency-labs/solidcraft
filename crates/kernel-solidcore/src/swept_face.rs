@@ -63,7 +63,8 @@ fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// The body that `moved` should be, `None` where `moved` is right as it is: [`trimmed`] for flat
 /// faces that are not turned (`along`, how far they moved along their outward normals), and where
 /// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another and
-/// it has every piece of `body`.
+/// it has every piece of `body`. Solids of `body` that touch stay the solids they are where `moved`
+/// has them right.
 ///
 /// # Errors
 /// A face ran through another face of `body`, or a piece of `body` is lost in `moved`
@@ -94,11 +95,15 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
     if !lost && met.iter().all(BTreeSet::is_empty) {
         return Ok(None);
     }
+    // What only a boolean of touching solids taken a few at a time could tell (#39345).
+    let mut told = None;
     if let Some(along) = along {
+        let apart = solidcore_ops::boolean::kept_so_far();
         // (a body that lost a piece says nothing of the move, however small the piece)
         match trimmed(op, body, &flat, along, (!lost).then_some(moved))? {
             Swept::Right => return Ok(None),
-            Swept::Trimmed(body) => return Ok(Some(*body)),
+            Swept::Trimmed(made) if lost || solidcore_ops::boolean::kept_so_far() == apart => return Ok(Some(*made)),
+            Swept::Trimmed(made) => told = Some(*made),
             Swept::Untold => {}
         }
     }
@@ -119,6 +124,16 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         };
         let near: BTreeSet<usize> = swept.iter().zip(&met).filter(|(other, _)| beside(other)).flat_map(|(_, met)| met).copied().collect();
         through = ran_through(body, *f, plane, moved)? || overlaps(body, *f, plane, &near, swept_by_it.as_ref(), moved)?;
+    }
+    if let Some(made) = told {
+        // It has the solids that touched before the move joined into one. Where the kernel's own
+        // body holds as much and no face ran through another, that one stays, with their faces.
+        let volume = |b: &Body| unless_stopped(b.measured_volume());
+        let as_much = match (volume(body)?, volume(&made)?, volume(moved)?) {
+            (Some(before), Some(made), Some(moved)) => (made - moved).abs() <= SWEPT_SHARE * (made - before).abs() + BODY_SHARE * before,
+            _ => false,
+        };
+        return Ok((through || !as_much).then_some(made));
     }
     if through {
         return Err(KernelError::Invalid(format!("{op}: the face would pass through another face of the body; try a smaller distance or angle")));
