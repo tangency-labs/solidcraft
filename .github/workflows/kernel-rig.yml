@@ -379,7 +379,11 @@ jobs:
       - name: Pack the binaries
         if: needs.plan.outputs.shards != '[]'
         run: |
-          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli debug/xtask
+          # What the CLI was built from, beside it: the commit, then the binary's SHA-256. On a pull
+          # request the commit is the merge onto main (merge-main), not the pull request's head.
+          git rev-parse HEAD > target/profiling/solidcraft-cli.commit
+          sha256sum target/profiling/solidcraft-cli | cut -d' ' -f1 >> target/profiling/solidcraft-cli.commit
+          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli profiling/solidcraft-cli.commit debug/xtask
           # Main's recorded results for the result-number check, when fetched: target/base/.
           if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
