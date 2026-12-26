@@ -104,14 +104,19 @@ pub(crate) fn borders(app: &SolveApp, proj: &Proj, pos: Pos2, reach: f32) -> Vec
                 out.push((seg_dist(pos, at, at), Hit::CutVertex { body: body.into(), plane, point }));
             }
         }
+        let across = mesh.bounds().diagonal();
         for (i, line) in mesh.edges.iter().enumerate() {
             let near = line.windows(2).filter_map(|w| {
                 let (a, b) = (proj.to_screen(w[0])?, proj.to_screen(w[1])?);
                 Some((seg_dist(pos, a, b), ray_segment_closest(o, d, w[0], w[1])))
             });
-            if let Some((dd, point)) = near.min_by(|a, b| a.0.total_cmp(&b.0)).filter(|(dd, _)| *dd < reach) {
-                out.push((dd, Hit::CutEdge { body: body.into(), plane, mid: middle(&mesh, i), point }));
-            }
+            let Some(drawn) = near.min_by(|a, b| a.0.total_cmp(&b.0)).filter(|(dd, _)| *dd < reach) else { continue };
+            // A curved edge's lines can run further off it than the other rim of a thin ring is
+            // away: how near the edge is to the pointer is measured on its exact curve.
+            let exact = face.edge_beside(i, drawn.1 - d * across, drawn.1 + d * across);
+            let exact = exact.and_then(|p| proj.to_screen(p).map(|at| (seg_dist(pos, at, at), p)));
+            let (dd, point) = exact.unwrap_or(drawn);
+            out.push((dd, Hit::CutEdge { body: body.into(), plane, mid: middle(&mesh, i), point }));
         }
     }
     out

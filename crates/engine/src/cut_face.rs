@@ -91,6 +91,12 @@ impl CutFace {
         nearest(self.corners().map(|c| (c, c.dist(p))))
     }
 
+    /// The point of the sheet's edge `edge` nearest the line from `a` to `b`, on the exact curve.
+    pub fn edge_beside(&self, edge: usize, a: Vec3, b: Vec3) -> Option<Vec3> {
+        let sheet = &self.sheet().ok()?.body;
+        kernel::segment_closest(a, b, sheet, kernel::Members::Edges(&[edge])).ok()?.map(|found| found.to)
+    }
+
     /// The edge of the face's sheet nearest `p`, and how far it is (mm).
     pub fn edge_at(&self, p: Vec3) -> Option<(usize, f64)> {
         let sheet = &self.sheet().ok()?.body;

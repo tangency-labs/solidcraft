@@ -1612,6 +1612,48 @@ fn a_picked_edge_of_a_thin_ring_is_kept_on_its_own_rim() {
     }
 }
 
+/// A click between the two rims of a thin ring takes the one under the pointer (#40194): half-way
+/// along a drawn line, which runs further off its rim than the wall of the same tube is thick.
+#[test]
+fn a_click_on_a_thin_rings_rim_takes_that_rim() {
+    use cad_geom::det::DetMath;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 50, "height": 20, "body_name": "Tube"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 49.99, "height": 20, "operation": "cut", "targets": ["Tube"]})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 10})).unwrap();
+    // Aslant from the front: there the tube's lower rims lie well below the cut on screen.
+    h.app.cam = h.app.cam.looking_from(cad_values::Vec3::new(0.0, -1.0, 1.0));
+    (h.app.cam.target, h.app.cam.distance, h.app.cam.fov) = (cad_values::Vec3::new(0.0, 0.0, 10.0), 200.0, 0.0);
+    h.frames(3);
+    // In the wall where the drawn lines of both rims have a corner, the frontmost: between their
+    // corners the lines are off the wall.
+    let radius = |p: cad_values::Vec3| p.x.det_hypot(p.y);
+    let body = h.app.session.world_state().unwrap().bodies[0].mesh();
+    let outer = body.positions.iter().copied().filter(|p| (radius(*p) - 50.0).abs() < 1e-9);
+    let corner = outer.min_by(|a, b| a.y.total_cmp(&b.y)).expect("the outer wall");
+    let on = |p: cad_values::Vec3, r: f64| [p.x * r / radius(p), p.y * r / radius(p), 10.0];
+    h.step(&json!({"move": {"world": on(corner, 49.995)}})).unwrap();
+    wait(&mut h, "the ring offers its rims", |h| h.app.cut_faces.offered() == 1);
+    let picked = Sel::CutEdge { body: "Tube".into(), plane: 1, point: on(corner, 50.0).into() };
+    let mesh = h.app.session.cut_face(&picked).expect("the ring").sheet().expect("its sheet").mesh();
+    let front = |ends: &&[cad_values::Vec3]| ends[0].y < -40.0 && ends[1].y < -40.0;
+    let outer = mesh.edges.iter().filter(|line| radius(line[0]) > 49.995);
+    let halves: Vec<_> = outer.flat_map(|line| line.windows(2)).filter(front).map(|ends| (ends[0] + ends[1]) * 0.5).collect();
+    let runs_off = halves.iter().map(|half| 50.0 - radius(*half)).fold(0.0, f64::max);
+    assert!(halves.len() >= 10 && runs_off > 0.01, "the drawn lines run {runs_off} mm off their rim, less than the wall is thick");
+    // One rim after the other: two clicks in one place would be a double-click.
+    for r in [50.0, 49.99] {
+        for half in &halves {
+            let at = on(*half, r);
+            h.step(&json!({"click": {"world": at}})).unwrap();
+            let [Sel::CutEdge { point, .. }] = &h.app.session.selection[..] else { panic!("{at:?}: {:?}", h.app.session.selection) };
+            assert!((radius(*point) - r).abs() < 1e-6, "at {at:?}: the rim of radius {}", radius(*point));
+        }
+    }
+}
+
 /// While a preview shows a part somewhere else, its cut face is measured there (#6620), by the
 /// readout and by Measure, and back in its place after. A 60 x 40 x 25 mm block cut through its
 /// ⌀16 mm hole has a face of 22 x 25 mm; shown 12 mm further back the cut misses the hole and is
