@@ -1060,6 +1060,35 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#38794): whether the strips that carry an inset's walls
+/// on past a region of a face are widened until they meet the walls across it, and whether any
+/// strip was made. Only a shell asks for it: one that was refused with strips as wide as its wall
+/// is made again with them widened.
+#[derive(Debug, Default)]
+pub struct WallStrips {
+    widened: Cell<bool>,
+    made: Cell<bool>,
+}
+
+impl WallStrips {
+    /// Whether they are widened.
+    #[must_use]
+    pub fn widened(&self) -> bool {
+        self.widened.get()
+    }
+
+    /// Notes that one was made.
+    pub fn note(&self) {
+        self.made.set(true);
+    }
+
+    /// Widens them from here on, or not. Whether one was made since this was last called.
+    pub fn widen(&self, widen: bool) -> bool {
+        self.widened.set(widen);
+        self.made.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#35983): whether an inset cuts a ball's zone, at a dip in
 /// a round's radius, with every face through the zone's end that is not tangent to the ball, and
 /// whether it met any that it took for one that only touches. Only a shell asks for it: one that
@@ -3610,6 +3639,8 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// How wide the strips are that carry an inset's walls on ([`WallStrips`]).
+    pub wall_strips: WallStrips,
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
@@ -3835,6 +3866,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            wall_strips: WallStrips::default(),
             zone_crossings: ZoneCrossings::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -3983,6 +4015,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            wall_strips: WallStrips::default(),
             zone_crossings: ZoneCrossings::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),

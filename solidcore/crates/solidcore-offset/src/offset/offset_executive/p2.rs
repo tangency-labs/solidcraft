@@ -6126,6 +6126,13 @@ pub struct SimpleShell {
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#38794) An inward shell refused where its walls were carried on by
+/// strips as wide as the wall (`extend_walls_across`) is made again with the strips widened until
+/// they meet the walls across. That shell too is kept only where it lost no hollow and its wall
+/// is nowhere thinner than asked. It comes last, once and with those faces
+/// left as they were, so a shell that builds without it is unchanged:
+/// a wider strip can also reach a wall that it should not.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6139,15 +6146,28 @@ pub fn shell_brep_simple_reporting(
         return shell_trying_splits(kernel, original, options, faces);
     }
     kernel.zone_crossings.set_cut(false);
+    kernel.wall_strips.widen(false);
     let first = shell_leaving_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);
+    let carried_on = kernel.wall_strips.widen(false);
     let refused = match first {
-        Err(e) if met && !e.is_cancelled() => e,
+        Err(e) if (met || carried_on) && !e.is_cancelled() => e,
         r => return r,
     };
-    kernel.zone_crossings.set_cut(true);
+    let refused = if met {
+        kernel.zone_crossings.set_cut(true);
+        let again = shell_leaving_short_walls(kernel, original, options, faces);
+        kernel.zone_crossings.set_cut(false);
+        match whole_or_refused(kernel, original, options, faces, again, refused) {
+            Err(e) if carried_on && !e.is_cancelled() => e,
+            r => return r,
+        }
+    } else {
+        refused
+    };
+    kernel.wall_strips.widen(true);
     let again = shell_leaving_short_walls(kernel, original, options, faces);
-    kernel.zone_crossings.set_cut(false);
+    kernel.wall_strips.widen(false);
     whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
