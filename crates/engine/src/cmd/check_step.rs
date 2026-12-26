@@ -129,10 +129,12 @@ fn readable(import: &StepImport, edition: Option<&str>) -> StepCheckRow {
     let of = |wanted: fn(&ImportIssue) -> bool| -> Vec<&str> {
         import.report.issues.iter().filter(|i| wanted(i) && edition != Some(i.detail.as_str())).map(|i| i.detail.as_str()).collect()
     };
-    let missing = of(|i| {
-        matches!(i.kind, IssueKind::NotImported | IssueKind::Refused | IssueKind::ImportedAsSurfaces | IssueKind::FaceLeftOut | IssueKind::OpenBody)
-    });
-    let doubtful = of(|i| matches!(i.kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed));
+    let unread = of(|i| matches!(i.kind, IssueKind::NotImported | IssueKind::Refused));
+    let mut missing = of(|i| matches!(i.kind, IssueKind::ImportedAsSurfaces | IssueKind::FaceLeftOut | IssueKind::OpenBody));
+    let mut doubtful = of(|i| matches!(i.kind, IssueKind::File | IssueKind::UnitAssumed | IssueKind::PositionUnitAssumed));
+    // What was not read may be no body: an annotation, say, which the reader does not take.
+    let lost = import.report.stated.as_ref().is_some_and(|s| s.parts.missing_bodies > 0);
+    if lost { &mut missing } else { &mut doubtful }.splice(0..0, unread);
     let list = |issues: &[&str]| {
         let more = issues.len().saturating_sub(1);
         let first = issues.first().map(|i| shown(i)).unwrap_or_default();
@@ -212,7 +214,13 @@ impl Measure {
             deviation,
             limit,
         });
-        let not_whole = rows.iter().any(|r| matches!(r.reason, Some(StatedReason::BodyOpen | StatedReason::PartNotImported)));
+        // A part the reader stopped before is no fault of the file.
+        let missing = stated.parts.missing_bodies > 0;
+        let not_whole = rows.iter().any(|r| match r.reason {
+            Some(StatedReason::BodyOpen) => true,
+            Some(StatedReason::PartNotImported) => missing,
+            _ => false,
+        });
         // Values the reader had no room for may have been this figure's.
         let too_many = stated.rows.iter().any(|r| r.reason == Some(StatedReason::TooMany));
         let status = if rows.is_empty() && parts == 0 && stated.parts.all > 0 && stated.parts.loose_bodies == 0 {

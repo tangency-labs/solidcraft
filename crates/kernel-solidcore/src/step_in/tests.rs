@@ -12495,6 +12495,15 @@ fn the_report_counts_the_parts_a_file_states_each_value_for() {
     let bare =
         format!("{HEAD}{}{}#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n{TAIL}", block_entities((1, 2, 3)), context(20, MILLIMETRES));
     assert_eq!(parts(&bare), StatedParts { loose_bodies: 1, ..StatedParts::default() });
+
+    // An annotation listed with the block is no body, so its part is whole without it; a solid that
+    // can't be read is missing at both places of the part.
+    let listed = |item: &str, entity: &str| stating(&of(54).replace("(#101,#65)", &format!("(#101,#65,{item})")), entity);
+    let annotated = listed("#930", "#930=TESSELLATED_ANNOTATION_OCCURRENCE('',(),#931);\n");
+    let whole = StatedParts { volume: 1, area: 1, centre: 1, ..one_solid };
+    assert!(step_import(&annotated).unwrap().warnings.iter().any(|w| w.contains("TESSELLATED_ANNOTATION_OCCURRENCE")));
+    assert_eq!(parts(&annotated), whole);
+    assert_eq!(parts(&listed("#940", "#940=MANIFOLD_SOLID_BREP('',#941);\n")), StatedParts { missing_bodies: 2, ..whole });
 }
 
 /// An import kept for the next time has its rows, and a report saved before there were any reads as

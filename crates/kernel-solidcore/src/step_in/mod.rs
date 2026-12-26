@@ -1934,10 +1934,12 @@ impl Reader {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }
         self.walk_owner = None;
-        if self.stated.is_some() && !bodies.is_empty() && !self.shaped.contains_key(&pd) {
-            let solid = |i: &usize| self.plan.get(*i).and_then(|p| self.ex.get(p.item)).is_some_and(solidcore_step::validation::is_solid);
-            let solid = bodies.iter().any(solid);
-            self.shaped.insert(pd, solid);
+        if self.stated.is_some() && !self.shaped.contains_key(&pd) {
+            let items = || bodies.iter().filter_map(|i| self.ex.get(self.plan.get(*i)?.item)).filter(|e| !tessellated::is_no_body(e));
+            if items().next().is_some() {
+                let solid = items().any(solidcore_step::validation::is_solid);
+                self.shaped.insert(pd, solid);
+            }
         }
         let children = self.children.get(&pd).cloned().unwrap_or_default();
         if self.stated.as_ref().is_some_and(|values| !values.stated.is_empty()) {

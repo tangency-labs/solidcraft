@@ -301,6 +301,9 @@ pub struct StatedParts {
     pub centre: usize,
     /// Bodies the file lists outside every product: it can state no value for them.
     pub loose_bodies: usize,
+    /// Bodies, at each place the file puts them, that did not come in. An annotation drawn as
+    /// triangles is none.
+    pub missing_bodies: usize,
 }
 
 impl StatedChecks {

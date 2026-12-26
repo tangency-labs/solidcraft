@@ -14,7 +14,7 @@ use solidcraft_kernel_api::import::{
 };
 
 use super::p21::Param;
-use super::{IDENTITY, M4, Reader, placement_inverse};
+use super::{IDENTITY, M4, Reader, placement_inverse, tessellated};
 use crate::body::Body;
 
 /// The most warnings that name a part whose value was not checked, and the most kinds of value a
@@ -66,6 +66,8 @@ impl Reader {
     /// for an assembly is a total over the parts it places, so it is none for the bodies the
     /// assembly has itself.
     fn stated_parts(&self, rows: &[Row]) -> StatedParts {
+        // A solid planned again stands for one planned before it, which holds what became of it.
+        let bodies = || self.plan.iter().enumerate().filter(|(i, p)| !self.again.contains_key(i) && self.is_body(p.item));
         let (mut volume, mut area, mut centre) = (HashSet::new(), HashSet::new(), HashSet::new());
         for row in rows {
             let Subject::Product(pd) = row.subject else { continue };
@@ -83,8 +85,15 @@ impl Reader {
             volume: volume.len(),
             area: area.len(),
             centre: centre.len(),
-            loose_bodies: self.plan.iter().filter(|p| self.batches.get(p.batch).is_some_and(|b| b.owner.is_none())).count(),
+            loose_bodies: bodies().filter(|(_, p)| self.batches.get(p.batch).is_some_and(|b| b.owner.is_none())).count(),
+            missing_bodies: bodies().filter(|(i, _)| self.made.get(*i).copied().flatten().is_none()).count(),
         }
+    }
+
+    /// Whether the file's item is a body its part is not whole without: neither triangles that only
+    /// show an exact body of the file, nor an annotation or curves drawn as triangles.
+    fn is_body(&self, item: u64) -> bool {
+        !self.shown_exactly.contains_key(&item) && !self.ex.get(item).is_some_and(tessellated::is_no_body)
     }
 
     /// What came of the figures `stated`. Only the bodies they cover are measured, each taken back
@@ -106,7 +115,7 @@ impl Reader {
                     .zip(items)
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
-                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item));
+                let left_out = left_out.iter().filter(|l| self.is_body(l.item));
                 let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
                 Part { definition: *pd, assembly: *assembly, items }
             })
