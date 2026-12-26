@@ -297,8 +297,9 @@ fn sides_there(op: BooleanOp, of: &[Side]) -> Option<[bool; 2]> {
 }
 
 /// Whether `result` is what `op` makes of `bodies` (a difference: the first less the others), to
-/// within [`crest_reach_3d`], asked at points of the whole boundaries of them all
-/// ([`boundary_points`]), as [`refuting_point`] is at given ones. An intersection of the boundaries
+/// within [`crest_reach_3d`], asked at points of the operands' whole boundaries
+/// ([`boundary_points`]), as [`refuting_point`] is at given ones. Only those the result does not have
+/// on its own boundary are looked for in the other operands. An intersection of the boundaries
 /// that was missed shows so: a wave's crest left out of a union, or a groove left in a difference, is
 /// a closed valid solid all the same, and has no vertex of an operand on it. Of two bodies only the
 /// edges and faces in reach of both are asked. Points that cannot be made are no such proof, and a
@@ -324,10 +325,14 @@ pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result
             }
             of.push(b);
         }
-        let mut points: Vec<([f64; 3], f64)> = Vec::new();
-        for (b, against) in of.iter().flat_map(|b| [(b, &made), (&made, b)]) {
-            match boundary_points(k, b, against, skin_reach_3d(skin), &near) {
-                Ok(more) => points.extend(more.iter().map(|p| ([p.x, p.y, p.z], reach))),
+        // the points of the operands' boundaries, each with the operand it is of
+        let (mut points, mut owners) = (Vec::new(), Vec::new());
+        for (owner, b) in of.iter().enumerate() {
+            match boundary_points(k, b, &made, skin_reach_3d(skin), &near) {
+                Ok(more) => {
+                    points.extend(more.iter().map(|p| ([p.x, p.y, p.z], reach)));
+                    owners.resize(points.len(), owner);
+                }
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(_) => return Ok(false),
             }
@@ -337,27 +342,32 @@ pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result
             Ok(Located::InRegion { material, .. }) => material.map(Some),
             Err(_) => None,
         };
-        let sides = |b: &Brep| -> Vec<Option<Side>> {
-            locate_points_with_tolerances(k, b, &points)
-                .into_iter()
-                .map(side)
-                .collect()
-        };
-        let in_result = sides(&made);
-        let in_operands: Vec<Vec<Option<Side>>> = of.iter().map(sides).collect();
+        // one on the result's boundary tells nothing, and one on its own operand's is known to be
+        let in_result = locate_points_with_tolerances(k, &made, &points);
         k.check_cancelled("SmApiBoolean")?;
+        let judged: Vec<(([f64; 3], f64), usize, bool)> = points
+            .iter()
+            .zip(&owners)
+            .zip(in_result)
+            .filter_map(|((&p, &owner), l)| Some((p, owner, side(l)??)))
+            .collect();
+        let mut at: Vec<Vec<Option<Side>>> = vec![vec![Some(None); of.len()]; judged.len()];
+        for (i, b) in of.iter().enumerate() {
+            let others: Vec<_> = judged.iter().filter(|j| j.1 != i).map(|j| j.0).collect();
+            let rows = judged.iter().zip(&mut at).filter(|(j, _)| j.1 != i);
+            for ((_, row), l) in rows.zip(locate_points_with_tolerances(k, b, &others)) {
+                if let Some(found) = row.get_mut(i) {
+                    *found = side(l);
+                }
+            }
+            k.check_cancelled("SmApiBoolean")?;
+        }
         let holds =
             |at: &[Side], material: bool| sides_there(op, at).is_none_or(|s| s == [material; 2]);
         let mut made_along = AlongAxis::of(k, &made);
         let mut of_along: Vec<_> = of.iter().map(|b| AlongAxis::of(k, b)).collect();
-        for (i, (&(p, _), found)) in points.iter().zip(&in_result).enumerate() {
-            let &Some(Some(material)) = found else {
-                continue;
-            };
-            let at: Option<Vec<Side>> = in_operands
-                .iter()
-                .map(|located| located.get(i).copied().flatten())
-                .collect();
+        for (&((p, _), _, material), at) in judged.iter().zip(at) {
+            let at: Option<Vec<Side>> = at.into_iter().collect();
             let Some(at) = at.filter(|at| !holds(at, material)) else {
                 continue;
             };
