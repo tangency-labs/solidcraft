@@ -3350,17 +3350,22 @@ fn keeps_far_edge(body: &Body, long: &Body, grown: Option<&[usize]>, cut: &Body,
         }
         far.entry(u.face as usize).or_default().push(edge);
     }
-    // A split can misattribute a surviving piece to the near edge. Check each
-    // free piece against the original far boundary, including its middle so
-    // that isolated contacts with the target do not count as a surviving edge.
+    // A split can misattribute a surviving piece to another edge of `long` (or
+    // drop all edge origins). When edge origins are present, an edge with empty
+    // origins is newly created by the target cut and must not be mistaken for a
+    // surviving far edge when the target sits just inside the search cap.
+    let on_far_tol = on_tolerance(long, cut).min(tol);
     let vertex = |v: u32| cut.record().vertices.get(v as usize).map(|w| w.point).ok_or_else(|| failed("cut back", "missing boundary vertex"));
     for (i, piece) in cut.record().edges.iter().enumerate() {
         let [u] = piece.uses.as_slice() else { continue };
+        if !surviving.is_empty() && history.edges.get(i).is_none_or(|e| e.origins.is_empty()) {
+            continue;
+        }
         let Some(face) = history.faces.get(u.face as usize) else { continue };
         for origin in &face.origins {
             let FaceOrigin::Face { operand: 0, face } = origin else { continue };
             let Some(edges) = far.get(face) else { continue };
-            let on_far = |p| -> Result<bool> { Ok(long.closest_to_point(&[], edges, p)?.is_some_and(|c| c.distance <= tol)) };
+            let on_far = |p| -> Result<bool> { Ok(long.closest_to_point(&[], edges, p)?.is_some_and(|c| c.distance <= on_far_tol)) };
             let [a, b] = piece.vertices;
             if on_far(vertex(a)?)? && on_far(vertex(b)?)? && on_far(edge_middle(cut.record(), i)?.into())? {
                 return Ok(true);
@@ -5032,6 +5037,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_target_just_inside_the_search_cap_is_not_mistaken_for_the_far_edge() {
+        let sheet = flat(0.0, 0.0, 40.0, 0.0, 20.0);
+        let at = [Vec3::new(20.0, 20.0, 0.0)];
+        let y = 20.0 + 50.0 * 40.0_f64.det_hypot(20.0) - 0.005;
+        let target = Plane::from_normal(Vec3::new(0.0, y, 0.0), Vec3::Y).unwrap();
+        let tool = SplitTool::Plane(target);
+        let out = extend_surface(&sheet, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), false)).unwrap();
+        assert!((area(&out) - 40.0 * y).abs() < 1e-2, "area={} want={}", area(&out), 40.0 * y);
     }
 
     #[test]
