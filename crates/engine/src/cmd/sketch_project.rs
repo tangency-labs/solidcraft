@@ -1020,7 +1020,9 @@ pub(super) fn placed_candidate<'a>(s: &Session, doc: &'a Document) -> std::borro
     std::borrow::Cow::Owned(placed)
 }
 
-fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_doc::Mat {
+/// The frame a sketch of `comp` reads the model in: the active placement of the active component, and
+/// the first of any other.
+pub(super) fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_doc::Mat {
     if comp == s.active_component { s.active_component_frame() } else { doc.component_transform(comp) }
 }
 
@@ -1046,13 +1048,26 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
 /// it was stored beside a line that has moved past it, a dimensioned point would give the
 /// edit's solve the other side to keep. A sketch that does not solve that way keeps its stored
 /// geometry, with the links moved.
+///
+/// A dimension on an annotation plane stays until it is deleted: one whose geometry the model
+/// doesn't have now is kept with that geometry as it was ([`Sketch::keep_dimensions`]).
 pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> Vec<String> {
-    refresh_detail(s, doc, id, sk, &mut Vec::new())
+    refresh_for_edit(s, doc, id, sk, &mut Vec::new())
 }
 
-/// [`refresh`], also saying in `lost` which links the sketch fails for because the name of their
-/// face, edge or vertex finds nothing any more (the sketch is then not solved further, and the
-/// warning says so).
+/// [`refresh`], saying in `lost` what [`refresh_detail`] does.
+pub(super) fn refresh_for_edit(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
+    let saved = sketch_store::is_annotation(s, id).then(|| sk.clone());
+    let warnings = refresh_detail(s, doc, id, sk, lost);
+    if let Some(saved) = saved {
+        sk.keep_dimensions(&saved);
+    }
+    warnings
+}
+
+/// [`refresh`] of what the model has now, without a dimension whose geometry it doesn't have, also
+/// saying in `lost` which links the sketch fails for because the name of their face, edge or vertex
+/// finds nothing any more (the sketch is then not solved further, and the warning says so).
 pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
@@ -1093,7 +1108,17 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let Ok(plane) = sketch_plane_with(&doc, &vals, id, &st) else { return Vec::new() };
     let frame = sketch_frame(s, &doc, id);
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
+    let saved = sketch_store::is_annotation(s, id).then(|| sk.clone());
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
+    if let Some(saved) = saved {
+        // The reading drops a dimension on an edge that is another kind of curve now, as the rim of a
+        // hole with a slot cut into it. By the name of its edge it is still found.
+        sk.keep_dimensions(&saved);
+        // A placed copy has a name of its own in the frame of the sketch, and a projection of an exact
+        // placement names the body as it is in its component.
+        let name_now = solidcraft_doc::project::saved_name_now;
+        sk.find_kept_dimensions(|link, name| name_now(&st, link, name).or_else(|| name_now(&raw, link, name)));
+    }
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
     let warnings = match refreshed {

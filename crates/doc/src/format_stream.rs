@@ -3945,7 +3945,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         made_component: Option<u64>,
         #[serde(default)]
-        link_faces: Vec<Vec<String>>,
+        link_faces: std::sync::Arc<Vec<Vec<String>>>,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
@@ -4051,7 +4051,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         made_component: Option<u64>,
         #[serde(default)]
-        link_faces: Vec<Vec<String>>,
+        link_faces: std::sync::Arc<Vec<Vec<String>>>,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
@@ -4170,7 +4170,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         made_component: Option<u64>,
         #[serde(default)]
-        link_faces: Vec<Vec<String>>,
+        link_faces: std::sync::Arc<Vec<Vec<String>>>,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
