@@ -994,7 +994,7 @@ impl SeamIso {
 
 /// Replacing geometry invalidates the face's edge uses. The extension kept the old
 /// parameters, so each existing pcurve, including either side of a seam, still applies.
-fn install_extended_surface(
+pub(super) fn install_extended_surface(
     k: &mut Kernel,
     b: &mut Brep,
     f: FaceId,

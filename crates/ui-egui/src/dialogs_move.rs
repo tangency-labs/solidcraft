@@ -363,6 +363,9 @@ fn chain(d: &Dialog) -> Option<Mat> {
 /// current type's as far as it is made), while a Move dialog moves any: the picker finds them,
 /// and their highlights and centres show, where the preview draws them, also mid-drag.
 pub(crate) fn chained(app: &SolveApp) -> Option<(Vec<String>, Mat)> {
+    if let Some(d) = app.dialog.as_ref().filter(|d| d.align_matches.is_some()) {
+        return crate::dialogs_align::cumulative::shown(app, d);
+    }
     let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }))?;
     let m = match (made(app, d), chain(d)) {
         (Some(s), Some(c)) => mat_mul(&s, &c),
@@ -398,10 +401,19 @@ fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
 /// Where a point a pick keeps on moved body `body` (see [`from_shown`]) shows: moved on by the
 /// current type's own move.
 pub(crate) fn shown_point(app: &SolveApp, body: &str, p: Vec3) -> Vec3 {
-    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }) && bodies_of(app, d).iter().any(|n| n == body)) else {
-        return p;
-    };
-    made(app, d).map_or(p, |m| apply_point(&m, p))
+    current_move(app, body).map_or(p, |m| apply_point(&m, p))
+}
+
+fn current_move(app: &SolveApp, body: &str) -> Option<Mat> {
+    let d = app.dialog.as_ref()?;
+    if d.align_matches.is_some() {
+        let (moved, pose) = crate::dialogs_align::cumulative::shown(app, d)?;
+        return moved.iter().any(|n| n == body).then_some(pose);
+    }
+    if !matches!(d.kind, Kind::Move { .. }) || !bodies_of(app, d).iter().any(|n| n == body) {
+        return None;
+    }
+    made(app, d)
 }
 
 /// A pick on a moved body is made where the move so far shows it; the current type measures
@@ -409,8 +421,8 @@ pub(crate) fn shown_point(app: &SolveApp, body: &str, p: Vec3) -> Vec3 {
 /// own move. Kept there, a pivot or From point picked mid-move doesn't move with the move it
 /// sets.
 pub(crate) fn from_shown(app: &SolveApp, sel: Sel) -> Sel {
-    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }) && on_moved(&bodies_of(app, d), &sel)) else { return sel };
-    let Some(back) = made(app, d).and_then(|m| mat_inverse(&m)) else { return sel };
+    let (Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Vertex { body, .. }) = &sel else { return sel };
+    let Some(back) = current_move(app, body).and_then(|m| mat_inverse(&m)) else { return sel };
     match sel {
         Sel::Edge { body, index, point } => Sel::Edge { body, index, point: apply_point(&back, point) },
         Sel::Face { body, index, point } => Sel::Face { body, index, point: apply_point(&back, point) },
@@ -1301,7 +1313,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &Mov
 /// Where a point pick is: a round edge stands for its centre, where the model is before this
 /// move, in the world (a body of a placed component where its occurrence puts it, as it was
 /// picked); any other pick is where it was picked.
-fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
+pub(crate) fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
     let s = s?;
     match s {
         Sel::Edge { body, index, point } => {

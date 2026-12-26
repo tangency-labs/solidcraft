@@ -949,6 +949,11 @@ pub struct SurfaceSweepParams {
     /// span, as surface sweeps saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not swept as a profile. The path and the rails are
+    /// followed either way. False sweeps a construction profile curve, as surface sweeps saved
+    /// before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1480,7 +1485,9 @@ pub struct FilletParams {
     /// edges, found again on replay.
     #[serde(default)]
     pub faces: Option<FaceRefs>,
-    /// Round only the edges shared by two adjacent faces on one solid. Saves the edges.
+    /// Round only the edges shared by two faces on one solid, saving those edges. If a
+    /// single straight Chamfer separates two planar faces, replace its bevel with a
+    /// constant, exact round instead. This saves both faces and the bevel.
     /// Omit `faces`, `edges`, `vertices` and `edge_radii`. Tangent propagation must be off.
     #[serde(default)]
     pub between_faces: Option<[FaceRef; 2]>,
@@ -1505,7 +1512,7 @@ pub struct FilletParams {
     #[serde(default)]
     pub body: Option<String>,
     /// Round each picked edge's tangent chain with it. Defaults to true except with `between_faces`,
-    /// which rounds exactly the shared edges.
+    /// which requires tangent propagation off.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
     /// Each picked edge's own radius, one per edge in the order of `edges`, all rounded in one
