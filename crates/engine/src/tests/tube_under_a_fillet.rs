@@ -284,6 +284,43 @@ fn a_chamfer_over_a_blind_hole_with_a_ledge_at_its_mouth_leaves_no_space() {
     }
 }
 
+/// A blind hole 3 deep in the floor under a wall that leans over it, wholly under the chamfer. Straight
+/// up from its mouth it meets the wall inside the chamfer, so it has no way out: the part is the
+/// chamfered one without the hole, in one shell, as before #36808. Kept, it was left as a closed space.
+/// A hole through the floor in the same place stays open below, and is kept.
+#[test]
+fn a_chamfer_over_a_blind_hole_in_the_floor_under_a_leaning_wall_leaves_no_space() {
+    for (angle, off, distance) in [(30.0, 0.54, 2.5), (45.0, 0.9, 3.0)] {
+        for square in [false, true] {
+            let part = |deep: Option<f64>| {
+                let mut s = Session::default();
+                leaning(&mut s, angle);
+                if let Some(deep) = deep {
+                    if square {
+                        let hole = json!({"corner": [11.6, -off - 0.4, -deep], "length": 0.8, "width": 0.8, "height": deep, "operation": "cut"});
+                        run(&mut s, "solid.box", hole);
+                    } else {
+                        run(
+                            &mut s,
+                            "solid.cylinder",
+                            json!({"radius": 0.4, "height": deep, "base": [12, -off, -deep], "axis": [0, 0, 1], "operation": "cut"}),
+                        );
+                    }
+                }
+                run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": distance}));
+                let m = s.execute("inspect.measure", &json!({})).unwrap();
+                assert_eq!(m["bodies"][0]["kernel"]["shells"].as_u64(), Some(1), "{angle}, {deep:?}, square {square}");
+                volume(&mut s)
+            };
+            let (alone, blind, through) = (part(None), part(Some(3.0)), part(Some(14.0)));
+            assert!((blind - alone).abs() < 1e-6, "{angle}, square {square}: {blind} against {alone}");
+            let across = if square { 0.64 } else { PI * 0.16 };
+            let kept = across * (12.0 + off * f64::to_radians(angle).det_tan());
+            assert!((alone - through - kept).abs() < 1e-6, "{angle}, square {square}: {through}, less {kept}");
+        }
+    }
+}
+
 /// A blind hole of radius 0.25 straight up into a wall that leans over the floor at 45 degrees, 1.75
 /// from the foot and closed at height 3, beside a chamfer of 2. The chamfer ends 2 up the wall and the
 /// hole's mouth starts at 2.12, so it stays clear, though straight down from it the chamfer is in the

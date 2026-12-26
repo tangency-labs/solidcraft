@@ -189,8 +189,8 @@ const RUN_SHARE: usize = 6;
 struct Watch {
     probes: Vec<Watched>,
     /// By island, the points clear of the body over its top ([`BandIsland::over`]) or, for a nick a
-    /// tube stands under, over that tube ([`BandIsland::below`]): none for a plain hole, and none
-    /// outside a fill.
+    /// tube stands under, over that tube ([`BandIsland::below`]), or on the run of a hole that ends on
+    /// a bare face: none for any other plain hole, and none outside a fill.
     tops: Vec<Vec<Point3>>,
     /// By island, the points clear of the body before a hole's mouth ([`BandIsland::mouth`]).
     rims: Vec<Vec<Point3>>,
@@ -302,6 +302,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
             .into_iter()
             .filter(|_| read.next().flatten() == Some(PointClass::Outside))
             .collect();
+        let leans = island.below.iter().any(|run| run.leans);
         let mut standing = !island.below.is_empty();
         let mut ends = true;
         let (mut feet, mut above, mut runs) = (Vec::new(), Vec::new(), Vec::new());
@@ -334,10 +335,14 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
                 .collect(),
         );
         if first == Some(PointClass::Outside) && (standing || (bare && ends)) {
-            top.extend(above);
+            if standing || !leans {
+                top.extend(above);
+            }
             // (no tube there: the hole ends on the bare face)
             if !standing {
-                top.extend(feet);
+                // one that ends on a face leaning over it is closed where the blend holds all of its
+                // run, and comes out through the blend where it does not
+                top.extend(if leans { &runs } else { &feet });
             }
         }
         tops.push(if fills { top } else { Vec::new() });
@@ -363,7 +368,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>) -> Result<Watch> {
             });
         }
         for probe in runs {
-            if fills && bare && ends && matches!(kind, BandFeatureKind::Hole) {
+            if fills && bare && ends && !leans && matches!(kind, BandFeatureKind::Hole) {
                 probes.push(Watched {
                     kind,
                     at,

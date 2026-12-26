@@ -328,6 +328,9 @@ pub struct RunOn {
     /// Beside those, just behind that face: material there means that the hole ends on the face,
     /// void that it runs on through it.
     pub past: Option<Point3>,
+    /// Whether that face leans to the cut. The hole can then come out of the blend on one side of it
+    /// or meet the face first, all round.
+    pub leans: bool,
 }
 
 /// How far from its far face an island's probe lies: a twentieth of the far face's depth
@@ -485,11 +488,30 @@ fn below(
             let short = (far * FOOT_STEP).max(4.0 * zone);
             let foot = p + out * (far - short);
             let up = [at(PROBE_STEP), at(0.5)];
+            let leans = fall.abs() < SQUARE_TO;
+            // (a face that leans is nearer the hole's mouth, or further from it, on the hole's side)
+            let nearer = if leans {
+                within.dot(normal) / fall
+            } else {
+                0.0
+            };
+            let run = far - nearer;
+            if faces_in && run <= 8.0 * zone {
+                continue;
+            }
+            let on = |along: f64| p + within + out * along;
             points.push(RunOn {
                 foot,
                 up,
-                inside: faces_in.then(|| [up[0] + within, up[1] + within, foot + within]),
-                past: faces_in.then(|| p + out * (far + short) + within),
+                inside: faces_in.then(|| {
+                    if leans {
+                        [on(run * PROBE_STEP), on(run * 0.5), on(run - short)]
+                    } else {
+                        [up[0] + within, up[1] + within, foot + within]
+                    }
+                }),
+                past: faces_in.then(|| on(run + short)),
+                leans,
             });
         }
     }
@@ -588,6 +610,9 @@ const ALONG_WALL: f64 = 1e-6;
 
 /// The least part of a cut's direction along the normal of a face for the cut to run to it.
 const RUNS_TO: f64 = 0.1;
+
+/// The least part of a cut's direction along the normal of a face that is square to the cut.
+const SQUARE_TO: f64 = 1.0 - 1e-9;
 
 /// How many steps along each edge of a hole's rim [`below`] reads.
 const BELOW_SAMPLES: usize = 4;
