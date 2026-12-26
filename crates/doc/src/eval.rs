@@ -39854,6 +39854,7 @@ fn eval_feature_kind(
             drawn_polylines,
             whole_curves,
             swept_through,
+            open_on_side,
         } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
@@ -39891,7 +39892,8 @@ fn eval_feature_kind(
                     crate::mat_inverse(&body_world(doc, &mb))
                         .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))
                 };
-                let mut on_faces = None;
+                // 3D curves held to where they lie: tried before `split_tool`, the first that divides the faces taken.
+                let mut on_faces: Vec<kernel::SplitTool<'static>> = Vec::new();
                 let split_tool = match (tool, sketch) {
                     (Some(t), _) => {
                         let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
@@ -39927,10 +39929,15 @@ fn eval_feature_kind(
                         let picked_wires = split_wires(&ss, wires)?;
                         let unit = split_face_direction(direction)?;
                         let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
-                        // With no direction given, a closed curve on the faces cuts along itself
-                        // only; a given direction sweeps it through all of them.
-                        if unit.is_none() && !*swept_through {
-                            on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
+                        // With no direction given, a curve on the faces cuts along itself (an open
+                        // one along its continuation too) only; a given direction sweeps it through
+                        // all of them.
+                        if unit.is_none() {
+                            let closed = if *swept_through { None } else { kernel::curves3d_on_faces(&mb.body, &picked, &swept)? };
+                            if *open_on_side {
+                                on_faces.extend(kernel::open_curves3d_on_faces(&mb.body, &picked, closed.as_ref().unwrap_or(&swept))?);
+                            }
+                            on_faces.extend(closed);
                         }
                         swept
                     }
@@ -39984,12 +39991,18 @@ fn eval_feature_kind(
                 // A picked face the tool misses is left whole, with a warning, as long as the tool
                 // crosses one of them (#15583).
                 // Where that divides nothing the curve is swept through, so no split that worked is refused.
-                let near = match on_faces.map(|t| (kernel::split_faces_where_crossed(&mb.body, &picked, &t), t)) {
-                    Some((Ok(split), t)) => Some((t, split)),
-                    // Stopped work is no answer: it is passed on, not started again.
-                    Some((Err(e @ kernel::KernelError::Stopped(_)), _)) => return Err(e.into()),
-                    Some((Err(_), _)) | None => None,
-                };
+                let mut near = None;
+                for t in on_faces {
+                    match kernel::split_faces_where_crossed(&mb.body, &picked, &t) {
+                        Ok(split) => {
+                            near = Some((t, split));
+                            break;
+                        }
+                        // Stopped work is no answer: it is passed on, not started again.
+                        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                        Err(_) => {}
+                    }
+                }
                 let (split_tool, (nb, from, missed)) = match near {
                     Some(near) => near,
                     None => {
@@ -47301,6 +47314,7 @@ mod blend_failing_edge_diagnostic_tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    open_on_side: false,
                 },
                 Some("SplitFace1"),
             )

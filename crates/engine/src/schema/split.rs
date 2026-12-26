@@ -137,9 +137,9 @@ pub struct SplitFaceParams {
     pub wires: Option<StringList>,
     /// With `sketch`: a non-zero direction `[x, y, z]` to sweep the curves along. Default: a
     /// planar curve along the sketch's normal, a 3D curve along the mean normal of the faces at
-    /// it, a closed one that lies on the faces cutting them along itself only. A direction given
-    /// sweeps it through all of `faces`: a loop on the front of a cylinder cuts the back too. A
-    /// direction lying along the face all the way along a 3D curve is refused.
+    /// it, one that lies on the faces cutting them along itself (an open one along its
+    /// continuation too) only. A direction given sweeps it through all of `faces`: a loop on the
+    /// front of a cylinder cuts the back too. A direction lying along the face all the way along a 3D curve is refused.
     #[serde(default)]
     pub direction: Option<Direction3>,
     /// The plane to split along. Read when neither `tool` nor `sketch` is given; then it is

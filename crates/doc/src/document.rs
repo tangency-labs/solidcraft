@@ -2607,6 +2607,12 @@ pub enum FeatureKind {
         /// splits leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         swept_through: bool,
+        /// With 3D curves and no `direction`: an open curve lying on the faces cuts them along
+        /// itself and its continuation only, not everywhere its sweep meets them. Off in designs
+        /// saved before this, so that what is built on the pieces of the far side still finds
+        /// them; new splits turn it on, and an edit keeps what the split had.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        open_on_side: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {

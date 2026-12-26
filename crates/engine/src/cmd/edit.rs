@@ -6931,6 +6931,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *whole_curves = *was;
         }
+        // And whether an open 3D curve cuts only its own side of the faces: a split saved with the
+        // far side cut too keeps those pieces.
+        if let (FeatureKind::SplitFace { sketch: Some(_), open_on_side: was, .. }, FeatureKind::SplitFace { sketch: Some(_), open_on_side, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *open_on_side = *was;
+        }
         if let (FeatureKind::SurfaceTrim { curves: Some(was), .. }, FeatureKind::SurfaceTrim { curves: Some(now), .. }) = (&old.kind, &mut kind) {
             now.whole_curves = was.whole_curves;
         }

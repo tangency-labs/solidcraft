@@ -1175,3 +1175,85 @@ fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
     redefine(&mut s, Value::Null);
     assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
 }
+
+/// The steps of #40052: a wall of radius 10 and height 40 from 0 to `turn` degrees (a cylinder for
+/// 360), and a 3D line on it at 60 degrees from z = 10 to 30 that splits it.
+fn wall_split_by_a_line(turn: f64) -> Session {
+    let at = |degrees: f64| {
+        let t = degrees.to_radians();
+        [10.0 * t.det_cos(), 10.0 * t.det_sin()]
+    };
+    let mut s = crate::session();
+    if turn < 360.0 {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": at(0.0), "through": at(turn / 2.0), "end": at(turn)}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["a1"], "distance": 40, "body_name": "A"}));
+    } else {
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 40, "body_name": "A"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let [x, y] = at(60.0);
+    run(&mut s, "sketch.line3d", json!({"points": [[x, y, 10], [x, y, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let [x, y] = at(100.0);
+    run(&mut s, "solid.split_face", json!({"faces": [[x, y, 20]], "body": "A", "sketch": "L"}));
+    s
+}
+
+/// The split of the wall above, sent again as it is, as an edit does.
+fn redefine_wall_split(s: &mut Session, direction: Value) {
+    let f = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+    let params = json!({"faces": [[-10, 0, 20]], "body": "A", "sketch": "L", "direction": direction});
+    run(s, "timeline.redefine", json!({"feature": f, "command": "solid.split_face", "params": params}));
+}
+
+/// A 3D line that ends inside a wall splits it along itself and on to the rims, and leaves the
+/// far side whole (#40052): 400 · π/3 = 418.879 mm² and the rest, 1466.077 on a 270 degree wall
+/// and 418.879 on a 120 degree one, which has no far side and was right before. On a whole
+/// cylinder nothing is cut at 240 degrees. A direction given still sweeps through both sides.
+#[test]
+fn a_3d_line_on_a_wall_does_not_split_its_far_side() {
+    let near = 400.0 * std::f64::consts::FRAC_PI_3;
+    for turn in [120.0, 270.0] {
+        let mut s = wall_split_by_a_line(turn);
+        let a = body_faces(&mut s, "A");
+        assert_eq!(a.len(), 2, "{turn}: {a:?}");
+        assert!(close(a[0], near) && close(a[1], 400.0 * f64::to_radians(turn) - near), "{turn}: {a:?}");
+    }
+    let mut s = wall_split_by_a_line(360.0);
+    let at = |s: &Session, degrees: f64| {
+        let t = degrees.to_radians();
+        face_at(s, "A", [10.0 * t.det_cos(), 10.0 * t.det_sin(), 20.0]).1
+    };
+    assert_eq!(at(&s, 235.0), at(&s, 245.0));
+    assert_ne!(at(&s, 59.0), at(&s, 61.0));
+    let (x, y) = (0.5, 0.75f64.sqrt());
+    redefine_wall_split(&mut s, json!([x, y, 0]));
+    assert_ne!(at(&s, 235.0), at(&s, 245.0), "a direction sweeps the line through the back");
+}
+
+/// `split-face-3d-line-far-side-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the
+/// 270 degree wall above, its far side cut at 240 degrees. Built again, and edited, it keeps its
+/// three faces: 60, 180 and 30 degrees of the wall.
+#[test]
+fn a_wall_saved_by_0_72_0_with_its_far_side_split_keeps_its_faces() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-face-3d-line-far-side-0.72.0.sc");
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let mut rebuilt = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let kept = |s: &mut Session| {
+        let a = body_faces(s, "A");
+        let degrees = 400.0 * f64::to_radians(1.0);
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert!(close(a[0], 30.0 * degrees) && close(a[1], 60.0 * degrees) && close(a[2], 180.0 * degrees), "{a:?}");
+    };
+    kept(&mut opened);
+    kept(&mut rebuilt);
+    redefine_wall_split(&mut rebuilt, Value::Null);
+    kept(&mut rebuilt);
+    let mut new = wall_split_by_a_line(270.0);
+    redefine_wall_split(&mut new, Value::Null);
+    assert_eq!(body_faces(&mut new, "A").len(), 2, "a new split stays on its side when edited");
+}

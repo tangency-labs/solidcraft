@@ -541,7 +541,7 @@ pub struct SweptCurve {
     pub segs: Vec<SpaceSeg>,
     /// The unit direction the sheet is swept along.
     pub along: Vec3,
-    /// The heights along `along`, below and above the curve, that its sheet spans: a closed curve
+    /// The heights along `along`, below and above the curve, that its sheet spans: a curve
     /// lying on the faces cuts them there only, not where its sweep meets them again (the far
     /// side of a cylinder). `None`: the sheet runs on without end.
     pub span: Option<[f64; 2]>,
