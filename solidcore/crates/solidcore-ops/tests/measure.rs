@@ -5,6 +5,7 @@
 use std::f64::consts::PI;
 
 use solidcore_ops::face_surface::FaceSurface;
+use solidcore_ops::measure::AreaPart;
 use solidcore_ops::session;
 use solidcore_ops::surface::ruled;
 use solidcore_ops::sweep::{planar_faces, Curve as SweepCurve};
@@ -570,6 +571,289 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
         b.face_distances_within(&order, &[], 1.0).unwrap().len(),
         record.faces.len()
     );
+}
+
+/// `surface_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps from 7.5°: a point at radius
+/// r and height z beside its wall is |r - 6| away (inside, unless an end is nearer), one over an
+/// end within its disc |z| or |z - 4|, and one past both the root of the two squares. Each knows
+/// its side, also those off the rim, but the points on the wall. A stop ends
+/// the call as one, and an argument that is no length or point is refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
+fn surface_distances_to_a_cylinder_are_its_closed_form() {
+    all_fixes();
+    let b = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let mut points = Vec::new();
+    let mut want = Vec::new();
+    for (r, z, d) in [
+        (6.0, 1.0, 0.0),
+        (9.0, 2.0, 3.0),
+        (5.0, 2.0, 1.0),
+        (5.0, 3.5, 0.5),
+        (3.0, 7.0, 3.0),
+        (2.0, -5.0, 5.0),
+        (9.0, 8.0, 5.0),
+        (906.0, 2.0, 900.0),
+    ] {
+        for i in 0..24 {
+            let (s, c) = ((f64::from(i) + 0.5) * PI / 12.0).sin_cos();
+            points.push([r * c, r * s, z]);
+            want.push(d);
+        }
+    }
+    let got = b.surface_distances(&order, &points, 0.0).unwrap();
+    assert_eq!(got.len(), points.len());
+    for ((p, d), want) in points.iter().zip(&got).zip(&want) {
+        let (d, material) = d.unwrap();
+        assert!(
+            (d - want).abs() < 1e-9 * want.max(1.0),
+            "{p:?}: {d}, not {want}"
+        );
+        let (r, over) = (p[0].hypot(p[1]), !(0.0..=4.0).contains(&p[2]));
+        let told = d > 1e-6;
+        assert_eq!(material, told.then_some(r < 6.0 && !over), "{p:?}");
+    }
+    // off the wall's seam (y = 0, x > 0), an edge between the wall and itself
+    let off_seam = [[9.0, 0.0, 2.0], [5.0, 0.0, 2.0]];
+    let seam = b.surface_distances(&order, &off_seam, 0.0).unwrap();
+    let sides: Vec<Option<bool>> = seam.iter().map(|n| n.unwrap().1).collect();
+    assert_eq!(sides, [Some(false), Some(true)], "{seam:?}");
+    // with a slack, points along a face are followed from one to the next: across the top end and
+    // off it past its round edge, still over the square its plane is made on
+    let mut points: Vec<[f64; 3]> = (0..12).map(|i| [f64::from(i) * 0.5, 0.0, 4.0]).collect();
+    points.extend([[5.0, 5.0, 4.0], [4.0, 4.0, 4.0], [4.0, 4.0, 4.5]]);
+    let got = b.surface_distances(&order, &points, 1e-6).unwrap();
+    for (p, d) in points.iter().zip(&got) {
+        let past = (p[0].hypot(p[1]) - 6.0).max(0.0);
+        let want = past.hypot(p[2] - 4.0);
+        let (d, _) = d.unwrap();
+        assert!(
+            (-1e-9..=1e-6).contains(&(d - want)),
+            "{p:?}: {d}, not {want}"
+        );
+    }
+    assert!(b.surface_distances(&order, &[], 0.0).unwrap().is_empty());
+    let argument = |r: Result<Vec<_>, Error>| matches!(r, Err(Error::Argument));
+    for slack in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            argument(b.surface_distances(&order, &points, slack)),
+            "{slack}"
+        );
+    }
+    assert!(argument(b.surface_distances(
+        &order,
+        &[[f64::NAN, 0.0, 0.0]],
+        0.0
+    )));
+    let token = solidcore_ops::cancel::CancelToken::after_polls(20);
+    let stopped =
+        solidcore_ops::cancel::within(&token, || b.surface_distances(&order, &points, 0.0));
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+}
+
+/// `surface_distances` off the edges of an L: a 10 mm cube less its quarter x > 5, y > 5. In the
+/// material, (4.7, 4.6) is 0.5 from the reentrant edge at (5, 5) and nearer to nothing else;
+/// outside, (10.3, -0.4) is 0.5 from the edge at (10, 0). Both know their side, by the two faces
+/// there; a point 0.6 off the corner (0, 0, 10) alone does not.
+#[test]
+fn surface_distances_tell_the_side_off_an_edge() {
+    all_fixes();
+    let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let quarter = make_box([5.0, 5.0, -1.0], [6.0, 6.0, 12.0]).unwrap();
+    let l =
+        solidcore_ops::boolean::boolean(cube, quarter, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    let (_, order) = l.to_record().unwrap();
+    let points = [[4.7, 4.6, 5.0], [10.3, -0.4, 5.0], [-0.2, -0.4, 10.4]];
+    let got = l.surface_distances(&order, &points, 1e-6).unwrap();
+    for (n, (d, side)) in got
+        .iter()
+        .zip([(0.5, Some(true)), (0.5, Some(false)), (0.6, None)])
+    {
+        let (distance, material) = n.unwrap();
+        assert!(
+            (distance - d).abs() < 1e-9 && material == side,
+            "{n:?}, not {d} and {side:?}"
+        );
+    }
+}
+
+/// `surface_distances` along the top of a 40 x 30 x 10 plate across its bore of radius 5 at
+/// (20, 15): 0 on the plate, and over the bore the way back to its rim, 5 - |x - 20|. Most of the
+/// way each point follows the last inside the face without its trims being walked, which must
+/// end at the rim, an edge of an inner loop.
+#[test]
+fn surface_distances_across_a_bore_end_at_its_rim() {
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    let bore = make_cylinder([20.0, 15.0, -1.0], 5.0, 12.0).unwrap();
+    let bored =
+        solidcore_ops::boolean::boolean(plate, bore, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    let (_, order) = bored.to_record().unwrap();
+    let points: Vec<[f64; 3]> = (0..=144)
+        .map(|i| [2.0 + 0.25 * f64::from(i), 15.0, 10.0])
+        .collect();
+    let got = bored.surface_distances(&order, &points, 1e-6).unwrap();
+    for (p, n) in points.iter().zip(&got) {
+        let want = (5.0 - (p[0] - 20.0).abs()).max(0.0);
+        let (d, _) = n.unwrap();
+        assert!((d - want).abs() < 2e-6, "{p:?}: {d}, not {want}");
+    }
+}
+
+/// A body read from a record does not say which of its faces are rectangles; `area_samples` finds
+/// that out, and gives the points it gives on the body the record was made from: a cylinder's of
+/// radius 6 and height 4, whose wall's areas add up to 48 pi by the midpoint rule, whose error on
+/// strips of 0.5 is far below a thousandth.
+#[test]
+fn area_samples_of_a_read_body_are_those_of_the_made_one() {
+    all_fixes();
+    let made = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+    let (record, order) = made.to_record().unwrap();
+    let (read, read_order) = Body::from_record(&record, true).unwrap();
+    let of_made = made
+        .area_samples(&order, 0.5, 100_000, AreaPart::ALL)
+        .unwrap()
+        .points;
+    let of_read = read
+        .area_samples(&read_order, 0.5, 100_000, AreaPart::ALL)
+        .unwrap()
+        .points;
+    assert_eq!(of_made.len(), of_read.len());
+    for (x, y) in of_made.iter().zip(&of_read) {
+        let same = (0..3).all(|i| (x.point[i] - y.point[i]).abs() < 1e-9);
+        assert!(
+            same && x.face == y.face && (x.area - y.area).abs() < 1e-9,
+            "{x:?}, {y:?}"
+        );
+    }
+    let wall: f64 = of_read
+        .iter()
+        .filter(|p| (p.point[0] * p.point[0] + p.point[1] * p.point[1] - 36.0).abs() < 1e-9)
+        .map(|p| p.area)
+        .sum();
+    assert!((wall / (48.0 * PI) - 1.0).abs() < 1e-3, "{wall}");
+}
+
+/// `surface_distances` to a cone from radius 6 at z = 0 to 2 at z = 4: in the half plane through a
+/// point and the axis, the distance to the nearest of the section's three sides, near it, inside
+/// it, off its rims and 100 away, all round the axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
+fn surface_distances_to_a_cone_are_those_to_its_section() {
+    all_fixes();
+    let b = solidcore_ops::make_cone([0.0; 3], 6.0, 2.0, 4.0).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let side = |p: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        let (d, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+        let t = ((q[0] * d[0] + q[1] * d[1]) / (d[0] * d[0] + d[1] * d[1])).clamp(0.0, 1.0);
+        (q[0] - t * d[0]).hypot(q[1] - t * d[1])
+    };
+    let mut points = Vec::new();
+    let mut want = Vec::new();
+    for (r, z) in [
+        (5.0, 3.0),
+        (4.5, 1.0),
+        (3.0, 2.0),
+        (1.0, 3.5),
+        (7.0, -1.0),
+        (3.0, 5.0),
+        (100.0, 2.0),
+        (4.0, 60.0),
+    ] {
+        for i in 0..16 {
+            let (s, c) = ((f64::from(i) + 0.5) * PI / 8.0).sin_cos();
+            points.push([r * c, r * s, z]);
+            let at = [r, z];
+            want.push(
+                side(at, [0.0, 0.0], [6.0, 0.0])
+                    .min(side(at, [6.0, 0.0], [2.0, 4.0]))
+                    .min(side(at, [2.0, 4.0], [0.0, 4.0])),
+            );
+        }
+    }
+    let got = b.surface_distances(&order, &points, 0.0).unwrap();
+    for ((p, n), want) in points.iter().zip(&got).zip(&want) {
+        let (d, _) = n.unwrap();
+        assert!(
+            (d - want).abs() < 1e-8 * want.max(1.0),
+            "{p:?}: {d}, not {want}"
+        );
+    }
+}
+
+/// The side a point past a cone's apex is on, whose nearest point is the apex, the end of the
+/// wall's seam: above it and beside it outside, and never told to be in the material.
+#[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
+fn surface_distances_past_an_apex_do_not_read_the_end_of_an_edge() {
+    all_fixes();
+    let b = solidcore_ops::make_cone([0.0; 3], 6.0, 0.0, 4.0).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let mut points = vec![[0.0, 0.0, 9.0]];
+    for (x, y) in [(0.3, 0.0), (0.0, 0.3), (-0.3, 0.0), (0.2, -0.2)] {
+        points.push([x, y, 5.0]);
+    }
+    let got = b.surface_distances(&order, &points, 1e-6).unwrap();
+    for (p, n) in points.iter().zip(&got) {
+        let (d, material) = n.unwrap();
+        let up = p[2] - 4.0;
+        let want = (p[0] * p[0] + p[1] * p[1] + up * up).sqrt();
+        assert!(
+            (d - want).abs() < 1e-6 && material != Some(true),
+            "{p:?}: {n:?}, not {want}"
+        );
+    }
+}
+
+/// `material_at_points` along a line at mid height through a cylinder of radius 6 from z = 0 to 4,
+/// in steps of 0.25: inside where |x| < 6, untold on the wall. The same with each point's own
+/// distance to the surface given as clear of faces, where most take their neighbour's side. That
+/// the side is taken and not measured shows where the clear distance is not true: with 100 for a
+/// point outside, the one on the axis after it is on its side. A stop ends the call, and a missing or negative
+/// distance is refused.
+#[test]
+fn material_at_points_shares_a_side_within_the_clear_distance() {
+    all_fixes();
+    let b = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+    let points: Vec<[f64; 3]> = (-32..=32)
+        .map(|i| [f64::from(i) * 0.25, 0.0, 2.0])
+        .collect();
+    let want: Vec<Option<bool>> = points
+        .iter()
+        .map(|p| (p[0].abs() != 6.0).then_some(p[0].abs() < 6.0))
+        .collect();
+    let none = vec![0.0; points.len()];
+    assert_eq!(b.material_at_points(&points, &none).unwrap(), want);
+    let own: Vec<f64> = points
+        .iter()
+        .map(|p| {
+            let wall = (p[0].abs() - 6.0).abs();
+            if p[0].abs() < 6.0 {
+                wall.min(2.0)
+            } else {
+                wall
+            }
+        })
+        .collect();
+    assert_eq!(b.material_at_points(&points, &own).unwrap(), want);
+    let through = [points[0], [0.0, 0.0, 2.0]];
+    let told = b.material_at_points(&through, &[100.0, 0.0]).unwrap();
+    assert_eq!(told, [Some(false); 2]);
+    assert!(b.material_at_points(&[], &[]).unwrap().is_empty());
+    let argument = |r: Result<Vec<Option<bool>>, Error>| matches!(r, Err(Error::Argument));
+    assert!(argument(b.material_at_points(&points, &none[1..])));
+    assert!(argument(b.material_at_points(&through, &[0.0, -1.0])));
+    assert!(argument(
+        b.material_at_points(&[[f64::NAN, 0.0, 0.0]], &[0.0])
+    ));
+    let token = solidcore_ops::cancel::CancelToken::after_polls(5);
+    let stopped = solidcore_ops::cancel::within(&token, || b.material_at_points(&points, &none));
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
 }
 
 /// A ray down the line x = 5, y = -3 from z = 4, beside a 10 mm box at the origin: of the box's

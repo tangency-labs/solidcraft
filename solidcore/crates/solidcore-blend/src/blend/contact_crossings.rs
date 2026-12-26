@@ -61,8 +61,7 @@ use crate::geom::object::ObjectRef;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
-use crate::query::api_queries::{face_normal_at_uv, face_reach_box};
-use crate::query::face::p1::linear_face_surface_box;
+use crate::query::api_queries::{face_normal_at_uv, whole_face_box};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
@@ -199,23 +198,6 @@ impl Side {
         }
         Ok(())
     }
-}
-
-/// A box no point of face `f` is outside: its reach box ([`face_reach_box`]), with the surface's
-/// own box where the surface is linear in one direction ([`linear_face_surface_box`]). The reach
-/// box holds such a face by its edges alone, and misses it where it bulges between interior knots.
-///
-/// # Errors
-/// Those of the two boxes.
-fn whole_face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Extent3d> {
-    let reach = face_reach_box(k, b, f)?;
-    Ok(match linear_face_surface_box(k, b, f)? {
-        Some(mut surface) => {
-            surface.expand_absolute(crate::geom::tol::ZONE_TOL_3D);
-            reach.union(&surface)
-        }
-        None => reach,
-    })
 }
 
 /// Takes from each side the faces the other reaches across fewer edges ([`Side::steps`]; its own
@@ -1141,7 +1123,7 @@ mod tests {
         let face =
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
         let top = Extent3d::from_point(Point3::new(0.5, 0.5, 1.0));
-        let reach = face_reach_box(&k, &b, face).unwrap();
+        let reach = crate::query::api_queries::face_reach_box(&k, &b, face).unwrap();
         assert!(reach.min_distance(&top) > 0.5, "{reach:?}");
         let mut side = Side {
             faces: vec![face],

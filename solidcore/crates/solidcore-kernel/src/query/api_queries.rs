@@ -26,7 +26,7 @@
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
 //! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
-//! | [`area_samples`], [`AreaSamples`] | not upstream: points on every trimmed face about a spacing apart, each with the area it stands for |
+//! | [`area_samples`], [`AreaSamples`], [`AreaPart`] | not upstream: points on every trimmed face about a spacing apart, each with the area it stands for, all at once or in parts |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
 //! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
 //! | [`mirrored_vertex_off_boundary`] | not upstream: rules a mirror plane out without mirroring the body |
@@ -81,6 +81,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::MODEL_TOL;
 use crate::query::brep::BrepClassifier;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
@@ -945,6 +946,82 @@ pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
     Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
 }
 
+/// A box no point of face `face` is outside (not upstream): its reach box ([`face_reach_box`]),
+/// with the surface's own box where the surface is linear in one direction
+/// ([`crate::query::face::p1::linear_face_surface_box`]). The reach box holds such a face by its
+/// edges alone, and misses it where it bulges between interior knots. Not proved for a face on an
+/// offset surface, whose own box moves its base's by the corners of the normals' cone alone.
+///
+/// # Errors
+///
+/// Those of the two boxes.
+pub fn whole_face_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
+    let reach = face_reach_box(k, brep, face)?;
+    let surface = crate::query::face::p1::linear_face_surface_box(k, brep, face)?;
+    Ok(match surface {
+        Some(mut surface) => {
+            surface.expand_absolute(crate::geom::tol::ZONE_TOL_3D);
+            reach.union(&surface)
+        }
+        None => reach,
+    })
+}
+
+/// Whether `point` lies in the material (`Some(true)`) or in a void or outside (`Some(false)`),
+/// classified within `tolerance`; `None` for a point on a face, an edge or a vertex, or a
+/// classification that fails (not upstream).
+pub fn classified_material(
+    k: &Kernel,
+    classifier: &mut BrepClassifier<'_, '_>,
+    point: Point3,
+    tolerance: f64,
+) -> Option<bool> {
+    let pc = classifier
+        .point_3d_classify(k, point, tolerance, true)
+        .ok()?;
+    let Some(EntityRef::Region(region)) = pc.object() else {
+        return None;
+    };
+    crate::mass::integrator::properties::region_material(classifier.brep(), region).ok()
+}
+
+/// [`classified_material`] of each of `points` within the B-rep's own zone tolerance (not
+/// upstream), neighbours one after the other. `clear` holds for each a distance no face is nearer
+/// than: where two points are nearer to each other than their clear distances together, the balls
+/// of those round them overlap and hold no face, so the points are on the same side, and the
+/// second is not classified.
+///
+/// # Errors
+///
+/// A cancellation.
+pub fn material_at_points(
+    k: &Kernel,
+    brep: &Brep,
+    points: &[Point3],
+    clear: &[f64],
+) -> Result<Vec<Option<bool>>> {
+    let tolerance = brep_zone_tol_3d(k, brep, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(brep);
+    // The last point whose side is known, its clear distance and its side.
+    let mut last: Option<(Point3, f64, bool)> = None;
+    let mut out = Vec::new();
+    for (&at, &clear) in points.iter().zip(clear) {
+        k.check_cancelled(OP)?;
+        let near = last.filter(|(q, d, _)| at.distance(*q) < d + clear);
+        let side = match near {
+            Some((_, _, side)) => Some(side),
+            None => classified_material(k, &mut classifier, at, tolerance),
+        };
+        if let Some(side) = side {
+            last = Some((at, clear, side));
+        }
+        out.push(side);
+    }
+    // (a stop inside the last classification reads as no answer about its point)
+    k.check_cancelled(OP)?;
+    Ok(out)
+}
+
 /// A cylinder band from the built surface, enclosing its boundary witnesses too.
 /// Unproved curves or nonanalytic surfaces supply no bound.
 ///
@@ -1095,6 +1172,35 @@ pub struct AreaSamples {
     /// The faces that gave no point: a face without an oriented use or a finite parameter box,
     /// or one a line or a point of which the kernel could not classify or evaluate.
     pub unsampled: Vec<FaceId>,
+    /// Where the next part starts; `None` after the last one.
+    pub next: Option<AreaPlace>,
+}
+
+/// A place among the points of [`area_samples`]: a strip of a face.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AreaPlace {
+    /// The face, by its place in the body's face order.
+    pub face: usize,
+    /// The strip of the face.
+    pub strip: u32,
+}
+
+/// The part of a body's points [`area_samples`] gives in one call, so that a caller need not hold
+/// millions of them at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AreaPart {
+    /// Where it starts: at the first face, or at the last part's [`AreaSamples::next`].
+    pub from: AreaPlace,
+    /// It ends at the first strip after this many points (at least one).
+    pub about: usize,
+}
+
+impl AreaPart {
+    /// All the points in one part.
+    pub const ALL: Self = Self {
+        from: AreaPlace { face: 0, strip: 0 },
+        about: usize::MAX,
+    };
 }
 
 /// The most times [`area_samples`] coarsens its spacing to keep within the points asked for.
@@ -1117,13 +1223,23 @@ const AREA_SPACING_ROUNDS: usize = 40;
 /// evaluated at its parameters, not a point of a mesh. A face that cannot be opened, cut or
 /// evaluated gives none and is listed in [`AreaSamples::unsampled`].
 ///
+/// The points of `part` of the body, with where the next part starts: the parts of one `spacing`
+/// and `max` together give the points [`AreaPart::ALL`] gives, in the same order. (A face that
+/// fails in a later part than its first is listed there, its points of the parts before given.)
+///
 /// # Errors
 ///
 /// [`QueryFailure::BrepWithoutFaces`]; unported dependencies, cancellation, preparation requests
 /// and port defects ([`crate::error::native_failure`]). A spacing that is not a length above zero
 /// is read as the longest face's length, and a `max` of zero as room for one piece a face: the
 /// callers refuse both first (solidcore-ops' `Body::area_samples`).
-pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Result<AreaSamples> {
+pub fn area_samples(
+    k: &Kernel,
+    brep: &mut Brep,
+    spacing: f64,
+    max: usize,
+    part: AreaPart,
+) -> Result<AreaSamples> {
     use crate::topology::face::p4::TrimmedFace;
     let faces = get_faces(brep)?;
     // Each face's lengths across u and v, none for a face that cannot be opened or evaluated.
@@ -1132,7 +1248,9 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
         k.check_cancelled(OP)?;
         let measured = match face::upward_faceuse(brep, f)? {
             Some(fu) => unsampled_or(
-                TrimmedFace::new(k, brep, f, fu).and_then(|face| face.parameter_lengths()),
+                TrimmedFace::new(k, brep, f, fu)
+                    .and_then(TrimmedFace::with_rectangle)
+                    .and_then(|face| face.parameter_lengths()),
             )?,
             None => None,
         };
@@ -1171,30 +1289,48 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
         }
         h = (h * (n / most).sqrt() * 1.02).min(longest);
     }
-    let mut points = Vec::new();
-    let mut unsampled = Vec::new();
-    for (&f, measured) in faces.iter().zip(&lengths) {
+    let (mut points, mut unsampled, mut next) = (Vec::new(), Vec::new(), None);
+    let about = part.about.max(1);
+    for (at, (&f, measured)) in faces.iter().zip(&lengths).enumerate().skip(part.from.face) {
         k.check_cancelled(OP)?;
+        if points.len() >= about {
+            next = Some(AreaPlace { face: at, strip: 0 });
+            break;
+        }
+        let first = if at == part.from.face {
+            part.from.strip
+        } else {
+            0
+        };
+        let room = about - points.len();
         let made = match (measured, face::upward_faceuse(brep, f)?) {
             (Some([lu, lv]), Some(fu)) => {
                 let counts = [pieces(*lu, h) as u32, pieces(*lv, h) as u32];
                 unsampled_or(
-                    TrimmedFace::new(k, brep, f, fu).and_then(|mut face| face.area_samples(counts)),
+                    TrimmedFace::new(k, brep, f, fu)
+                        .and_then(TrimmedFace::with_rectangle)
+                        .and_then(|mut face| face.area_samples(counts, first, room)),
                 )?
             }
             _ => None,
         };
         match made {
-            Some(made) if !made.is_empty() => {
+            // (past its first strip the face has given points in the part before)
+            Some((made, strip)) if first > 0 || !made.is_empty() => {
                 points.extend(made.into_iter().map(|(p, area)| (f, p, area)));
+                next = strip.map(|strip| AreaPlace { face: at, strip });
             }
             _ => unsampled.push(f),
+        }
+        if next.is_some() {
+            break;
         }
     }
     Ok(AreaSamples {
         spacing: h,
         points,
         unsampled,
+        next,
     })
 }
 
@@ -1306,18 +1442,142 @@ pub fn face_closest_point_in_shape<O: SolutionObject>(
     face: FaceKey,
     point: Point3,
 ) -> Result<ClosestPoint> {
+    let solution = face_point_solution(k, shape, objects, face, point, None)?
+        .ok_or_else(|| SolidError::query(OP, QueryFailure::NoClosestPoint))?;
+    Ok(ClosestPoint {
+        point: solution_point(k, objects, &solution, 0)?,
+        distance: solution.start.solution_value,
+    })
+}
+
+/// The solution [`face_closest_point_in_shape`] reads its point and distance from. With `known`,
+/// a distance the face is known to come within, the solve passes over what is further than that
+/// (by more than its tolerance) from the start: `None` then says the face holds nothing nearer.
+fn face_point_solution<O: SolutionObject>(
+    k: &Kernel,
+    shape: &Shape,
+    objects: &dyn TopologyObjects<O>,
+    face: FaceKey,
+    point: Point3,
+    known: Option<f64>,
+) -> Result<Option<Solution<O>>> {
     let mut options = solve_options(k, SolutionRequested::Single);
     options.tolerance_3d =
         objects.face_tolerance(objects.shape_member_object(ShapeMember::Face(face))?)?;
+    if let Some(d) = known {
+        options.best_answer_so_far_sq = d * d;
+    }
     let solutions = TopologySolver::shape_point_solve(k, objects, shape, point, options)?;
-    let solution = solutions
-        .as_slice()
-        .first()
-        .ok_or_else(|| SolidError::query(OP, QueryFailure::NoClosestPoint))?;
-    Ok(ClosestPoint {
-        point: solution_point(k, objects, solution, 0)?,
-        distance: solution.start.solution_value,
-    })
+    Ok(solutions.as_slice().first().copied())
+}
+
+/// The parameters of `surface` in `domain` where it comes within `within` of `point`, with the
+/// distance, by a few steps along its tangent planes from `start` (not upstream): for a point on
+/// the surface near one there, for which [`Surface::local_point_solve`]'s full minimum is not
+/// needed. `None` where the steps do not get there.
+fn point_on_surface_near(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    point: Point3,
+    start: Point2,
+    within: f64,
+) -> Result<Option<(f64, Point2)>> {
+    /// Steps taken at most: from a neighbour each squares the error, so more do not help.
+    const STEPS: usize = 8;
+    let mut uv = domain.clamp_point(start);
+    for _ in 0..STEPS {
+        let (at, du, dv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
+        let off = point - at;
+        if off.length() <= within {
+            return Ok(Some((off.length(), uv)));
+        }
+        let (a, b, c) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let det = a * c - b * b;
+        // (a singular point, or a derivative that is no number)
+        if det.is_nan() || det <= 0.0 {
+            return Ok(None);
+        }
+        let (x, y) = (off.dot(du), off.dot(dv));
+        let step = Vec2::new((c * x - b * y) / det, (a * y - b * x) / det);
+        uv = domain.clamp_point(uv + step);
+    }
+    Ok(None)
+}
+
+/// The distance from `point` to a point of face `n` and that point's parameters, by a local solve
+/// from `start` (not upstream): `Some` only for a point of the face, so the face comes at least
+/// that near, though it may come nearer elsewhere. That is a point in its rectangle, for a face
+/// trimmed to a rectangle of its parameters, else one inside its trims, away from its edges: on a
+/// plane also one nearer to a point known to be inside than any edge is (`at.clear`, kept for the
+/// next point). `None` says nothing about the face. Where the last point lay on the face, `point`
+/// is looked for on it first, within `slack` ([`point_on_surface_near`]).
+fn face_point_near<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    id: BrepId,
+    n: &NearFace,
+    point: Point3,
+    slack: f64,
+    at: &mut Follow,
+) -> Result<Option<(f64, Point2)>> {
+    let Some(start) = at.start else {
+        return Ok(None);
+    };
+    let face = objects.shape_member_object(ShapeMember::Face((id, n.face)))?;
+    let surface = objects.surface(objects.face_surface(face)?)?;
+    let domain = n
+        .rectangle
+        .map_or_else(|| objects.face_uv_domain(face), Ok)?;
+    let there = if at.on {
+        point_on_surface_near(k, surface, &domain, point, start, slack)?
+    } else {
+        None
+    };
+    let (distance, uv) = if let Some(there) = there {
+        there
+    } else {
+        let op = SolverOperation::Minimize;
+        let solved = surface.local_point_solve::<NoObject>(k, &domain, op, point, start)?;
+        if !solved.found {
+            return Ok(None);
+        }
+        let end = &solved.solution.start;
+        let uv = Point2::new(end.param(0)?, end.param(1)?);
+        (point.distance(surface.evaluate_point(k, uv)?), uv)
+    };
+    if !(distance.is_finite() && domain.contains_point(uv, 0.0)) {
+        return Ok(None);
+    }
+    if n.rectangle.is_some() {
+        return Ok(Some((distance, uv)));
+    }
+    let foot = match n.edges {
+        Some(_) => surface.evaluate_point(k, uv)?,
+        None => Point3::UNDEF,
+    };
+    if at
+        .clear
+        .is_some_and(|(inside, by)| foot.distance(inside) < by)
+    {
+        return Ok(Some((distance, uv)));
+    }
+    let tol = crate::geom::tol::ZONE_TOL_3D;
+    let class = objects
+        .classify_face_point(k, face, uv, tol, true, false)
+        .transpose()?;
+    if class != Some(PointClassType::Face.code()) {
+        return Ok(None);
+    }
+    if let Some(edges) = &n.edges {
+        let foot_box = Extent3d::from_point(foot);
+        let by = edges
+            .iter()
+            .map(|x| foot_box.min_distance(x))
+            .fold(f64::INFINITY, f64::min);
+        at.clear = Some((foot, by));
+    }
+    Ok(Some((distance, uv)))
 }
 
 /// A copy of edge `id`'s curve with the edge's own interval of it (not upstream): the curve to
@@ -1747,6 +2007,13 @@ pub(crate) mod forced {
         static SHAPE: RefCell<Option<(usize, SolidError)>> = const { RefCell::new(None) };
         /// Fail the solve of this (face index, point index) pair.
         static SOLVE: RefCell<Option<(usize, usize, SolidError)>> = const { RefCell::new(None) };
+        /// The solves [`on_solve`] has seen on this thread.
+        static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The solves counted since the last ask.
+    pub(crate) fn take_solves() -> usize {
+        SOLVES.with(|c| c.replace(0))
     }
 
     /// Clears both forced failures when it is dropped, so one test cannot leak into another.
@@ -1786,6 +2053,7 @@ pub(crate) mod forced {
 
     /// `r`, or the forced failure of pair (`face`, `point`)'s solve.
     pub(crate) fn on_solve<T>(face: usize, point: usize, r: Result<T>) -> Result<T> {
+        SOLVES.with(|c| c.set(c.get() + 1));
         match SOLVE.with(|c| {
             c.borrow()
                 .as_ref()
@@ -1886,6 +2154,476 @@ pub fn faces_closest_distances_within(
             }
         }
         out.push(row);
+    }
+    Ok(out)
+}
+
+/// A face as [`nearest_face_distances`] asks it.
+struct NearFace {
+    face: FaceId,
+    /// `None` where it cannot be made: the face never answers.
+    shape: Option<Shape>,
+    /// A box that holds whatever a solve on the face answers, as far as its edges and vertices
+    /// lie within their recorded tolerance; `None` where there is none: the face is never ruled
+    /// out.
+    held: Option<Extent3d>,
+    /// Whether the loose box the solver looks the face up by holds the whole of it. Where it does
+    /// not (a bulge between interior knots, [`whole_face_box`]), a solve with a known distance
+    /// would pass the face over by that box, so it is asked without one.
+    bounded: bool,
+    /// The rectangle of its parameters the face is trimmed to, where it is one.
+    rectangle: Option<Extent2d>,
+    /// Whether the side its surface's normal points to and the other one are material.
+    sides: [Option<bool>; 2],
+    /// Boxes that hold its edges, piece by piece, for a face on a plane that is no rectangle
+    /// ([`edge_pieces`]).
+    edges: Option<Vec<Extent3d>>,
+    /// The ring round an axis it lies in, for a rectangle of a cylinder or a cone.
+    band: Option<Band>,
+}
+
+impl NearFace {
+    /// A distance no point a solve on the face can answer is nearer to `point` than: to its box,
+    /// or to its band, whose section holds it where the box's corners stand clear of a round face.
+    fn at_least(&self, point: Point3) -> f64 {
+        let to_box = self
+            .held
+            .as_ref()
+            .map_or(0.0, |x| Extent3d::from_point(point).min_distance(x));
+        to_box.max(self.band.as_ref().map_or(0.0, |b| b.at_least(point)))
+    }
+}
+
+/// The ring a piece of a cylinder or a cone sweeps round its axis: the segment `ends` of
+/// (radius, height) turned about it, and `tolerance` for what lies off the surface.
+struct Band {
+    origin: Point3,
+    axis: Vec3,
+    ends: [cad_values::Vec2; 2],
+    tolerance: f64,
+}
+
+impl Band {
+    /// The band of `rectangle` of `surface`; `None` for another surface, and for a rectangle that
+    /// reaches over a cone's apex.
+    fn of(
+        k: &Kernel,
+        surface: &Surface,
+        rectangle: &Extent2d,
+        tolerance: f64,
+    ) -> Result<Option<Self>> {
+        use crate::surface::implicit::{AnalyticSupport, Implicit};
+        let support = AnalyticSupport::of(surface).map(|s| s.implicit());
+        let Some(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        }) = support
+        else {
+            return Ok(None);
+        };
+        let (lo, hi) = (rectangle.min(), rectangle.max());
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for uv in [lo, hi, Point2::new(lo.x, hi.y), Point2::new(hi.x, lo.y)] {
+            let height = (surface.evaluate_point(k, uv)? - origin).dot(axis);
+            low = low.min(height);
+            high = high.max(height);
+        }
+        let end = |height: f64| cad_values::Vec2::new(radius + tan_angle * height, height);
+        let ends = [end(low), end(high)];
+        Ok(ends.iter().all(|e| e.x >= 0.0).then_some(Self {
+            origin,
+            axis,
+            ends,
+            tolerance,
+        }))
+    }
+
+    /// The distance from `point` to the ring, less the tolerance: in the half plane through
+    /// `point` and the axis, to the segment.
+    fn at_least(&self, point: Point3) -> f64 {
+        let off = point - self.origin;
+        let height = off.dot(self.axis);
+        let radius = (off - self.axis * height).length();
+        let at = cad_values::Vec2::new(radius, height);
+        let [a, b] = self.ends;
+        (cad_geom::polyline::point_segment_distance(at, a, b) - self.tolerance).max(0.0)
+    }
+}
+
+/// Where the points of [`nearest_face_distances`] have got to.
+#[derive(Default)]
+struct Follow {
+    /// The index of the face nearest the last point.
+    last: usize,
+    /// The parameters there, where they are known.
+    start: Option<Point2>,
+    /// Whether that point lay on the face.
+    on: bool,
+    /// A point inside the face, for one on a plane, and a distance no edge of it is nearer than.
+    clear: Option<(Point3, f64)>,
+}
+
+/// Boxes that hold the edges of `face`, each cut into pieces, for a face on a plane: a point of
+/// the plane nearer to a point inside the face than any of them is inside the face too. `None`
+/// for a face on another surface, or with an edge whose curve has no box by its own form (its
+/// control points, or a line's or a conic's).
+///
+/// # Errors
+///
+/// Those of the topology queries and the curves' boxes.
+fn edge_pieces(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Option<Vec<Extent3d>>> {
+    use crate::curve::curve::CurveKind;
+    /// Pieces an edge is cut into: enough that a circle's boxes leave the inside of it free.
+    const PIECES: u32 = 32;
+    let on = crate::topology::face::p2::surface(brep, face)?;
+    if !on.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+        return Ok(None);
+    }
+    let request = BoundingBoxRequest {
+        normal: true,
+        pseudo: false,
+        polar: false,
+    };
+    let mut pieces = Vec::new();
+    for e in crate::topology::topology_traverser::face_edges(brep, face)? {
+        let Some(curve) = edge::curve(brep, e)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            curve.kind(),
+            CurveKind::Line(_) | CurveKind::BSpline(_) | CurveKind::Ellipse(_)
+        ) {
+            return Ok(None);
+        }
+        let (whole, tolerance) = (edge::interval(brep, e)?, edge::tolerance(brep, e)?);
+        let at =
+            |i: u32| whole.min() + (whole.max() - whole.min()) * (f64::from(i) / f64::from(PIECES));
+        for i in 0..PIECES {
+            let piece = Extent1d::from_min_max(at(i), at(i + 1));
+            let made = curve
+                .calculate_bounding_box(k, &piece, request, true)?
+                .normal;
+            let Some(mut made) = made else {
+                return Ok(None);
+            };
+            made.expand_absolute(tolerance);
+            pieces.push(made);
+        }
+    }
+    Ok(Some(pieces))
+}
+
+/// A point's nearest face ([`nearest_face_distances`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearestFace {
+    /// The distance to it.
+    pub distance: f64,
+    /// Whether the point lies in the material, where the face, or the faces beside the edge it is
+    /// nearest to, tell: `None` for a point nearest to a vertex, or no further off than the zone
+    /// tolerance.
+    pub material: Option<bool>,
+}
+
+impl NearFace {
+    /// Whether `uv` is on the border of the face's rectangle, where it has one.
+    fn on_border(&self, uv: Point2) -> bool {
+        /// The share of the rectangle's sides that counts as its border.
+        const BORDER: f64 = 1e-9;
+        let Some(rectangle) = self.rectangle else {
+            return false;
+        };
+        let (lo, hi, by) = (rectangle.min(), rectangle.max(), rectangle.size() * BORDER);
+        let inside = |x: f64, lo: f64, hi: f64, by: f64| lo + by < x && x < hi - by;
+        !(inside(uv.x, lo.x, hi.x, by.x) && inside(uv.y, lo.y, hi.y, by.y))
+    }
+}
+
+/// The edge of face `face` its point at `uv` lies on, with the parameter there; `None` for a
+/// point inside the face or at a vertex.
+fn edge_at(k: &Kernel, brep: &mut Brep, face: FaceId, uv: Point2) -> Result<Option<(EdgeId, f64)>> {
+    let tol = crate::geom::tol::ZONE_TOL_3D;
+    let mut pc = PointClassification::<EntityRef>::new(tol);
+    let options = crate::query::face::p2::PointClassifyOptions {
+        src_zone_tol_3d: tol,
+        do_boundary_intersections: true,
+        ..crate::query::face::p2::PointClassifyOptions::default()
+    };
+    crate::query::face::p2::point_classify(k, brep, face, uv, &mut pc, options)?;
+    Ok(match (pc.point_class(), pc.object()) {
+        (PointClassType::Edge, Some(EntityRef::Edge(e))) => Some((e, pc.t_param())),
+        _ => None,
+    })
+}
+
+/// Whether `point`, whose nearest point of the B-rep is that of face `n` at `uv`, lies in the
+/// material (not upstream). No face lies between the two, so it is on the side of the face it
+/// stands off from. `None` where it does not stand along the face's normal there, as off an
+/// edge, or `uv` is on the border of the face's rectangle, where the face across it counts too.
+fn material_beside<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    id: BrepId,
+    n: &NearFace,
+    uv: Point2,
+    point: Point3,
+) -> Result<Option<bool>> {
+    /// The cosine of the widest angle to the normal (0.08°): off the inside of a face it is 1 to
+    /// the solve's rounding, while an edge's nearest points spread over the whole wedge.
+    const ALONG: f64 = 1.0 - 1e-6;
+    if n.on_border(uv) {
+        return Ok(None);
+    }
+    let face = objects.shape_member_object(ShapeMember::Face((id, n.face)))?;
+    let surface = objects.surface(objects.face_surface(face)?)?;
+    let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let off = point - surface.evaluate_point(k, uv)?;
+    let along = off.dot(normal) / (off.length() * normal.length());
+    let [up, down] = n.sides;
+    Ok(match along {
+        a if a >= ALONG => up,
+        a if a <= -ALONG => down,
+        _ => None,
+    })
+}
+
+/// What a solve over a whole face answers in [`nearest_face_distances`].
+enum FaceAnswer {
+    /// Its least distance, and where that is.
+    At(f64, Foot),
+    /// Nothing nearer than the distance known already.
+    NotNearer,
+    /// No answer: the face's shape or the solve failed.
+    Missing,
+}
+
+/// Where a face comes nearest to a point.
+#[derive(Clone, Copy)]
+enum Foot {
+    /// At these parameters of the face.
+    Face(Point2),
+    /// On an edge of it, at this parameter.
+    Edge(EdgeId, f64),
+    /// At a vertex.
+    Vertex,
+}
+
+/// The least distance found so far in [`nearest_face_distances`], the index of its face, and
+/// where on it that is.
+type Nearest = Option<(f64, usize, Foot)>;
+
+/// The distance from each of `points` to the nearest of `faces` as it is trimmed, at most `slack`
+/// more than the least distance [`face_closest_point_in_shape`] measures to any of them. `None`
+/// for a point whose nearest face is not known: no face answers, or one that gives no answer (its
+/// shape or the solve fails) may be nearer than the least distance found. With each distance comes the point's side of the B-rep, where its nearest face tells
+/// it and `slack` is at most the zone tolerance. A cancellation fails the whole call.
+///
+/// Not upstream. For many points, given so that neighbours follow each other (a face's samples):
+/// each point starts on the face nearest the point before it, with a local solve from that
+/// point's parameters. What it finds inside the face is a distance the face comes within. The
+/// solves over whole faces then look for a nearer point only, and only on the faces whose box is
+/// nearer than the least distance found so far by more than `slack`, nearest box first. The box
+/// holds everything a solve on the face can answer: the whole face ([`whole_face_box`]) grown by
+/// the widest tolerance of its edges and vertices, whose curves and points the solve reads too.
+/// So does the ring a rectangle of a cylinder or a cone sweeps round its axis, which is nearer to
+/// the face than the box's corners.
+/// So the faces left out hold nothing nearer by more than `slack`, and a point on a face takes no
+/// solve over a whole face at all. [`faces_closest_distances_within`] solves on every face within
+/// its reach.
+///
+/// # Errors
+///
+/// [`QueryFailure::InvalidReach`] for a `slack` that is not finite and at least zero; those of the
+/// solver's objects; a cancellation.
+pub fn nearest_face_distances(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+    slack: f64,
+) -> Result<Vec<Option<NearestFace>>> {
+    use crate::mass::integrator::properties::region_material;
+    use crate::query::face::p1::{probe, widest_tolerance};
+    use crate::topology::face::p4::trimmed_rectangle;
+    if !slack.is_finite() || slack < 0.0 {
+        return Err(SolidError::query(OP, QueryFailure::InvalidReach));
+    }
+    // The boxes and shapes while the B-rep is still readable, as above.
+    let mut near = Vec::new();
+    for &face in faces {
+        k.check_cancelled(OP)?;
+        let rectangle = probe(trimmed_rectangle(k, brep, face))?.flatten();
+        let [up, down] = probe(crate::topology::face::p2::face_side_regions(brep, face))?
+            .unwrap_or_default()
+            .map(|r| r.and_then(|r| region_material(brep, r).ok()));
+        let made = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[]);
+        #[cfg(test)]
+        let made = forced::on_shape(near.len(), made);
+        let loose = probe(face_reach_box(k, brep, face))?;
+        let on = crate::topology::face::p2::surface(brep, face);
+        let offset = matches!(on, Ok(Some(s)) if matches!(s.kind(), SurfaceKind::OffsetSurface(_)));
+        let held = probe(whole_face_box(k, brep, face))?.filter(|x| x.is_defined() && !offset);
+        // (to the face's tolerance, which the solve looks past the box by)
+        let past = probe(crate::topology::face::tolerance(brep, face))?.unwrap_or_default();
+        let bounded = match (&loose, &held) {
+            (Some(loose), Some(held)) => held.is_contained_by(loose, past),
+            _ => false,
+        };
+        let widest = probe(widest_tolerance(brep, face))?;
+        let held = match (held, widest) {
+            (Some(mut held), Some(tol)) => {
+                held.expand_absolute(tol);
+                Some(held)
+            }
+            _ => None,
+        };
+        let surface = probe(crate::topology::face::p2::surface(brep, face))?.flatten();
+        let band = match (surface, &rectangle, widest) {
+            (Some(surface), Some(rectangle), Some(tol)) => {
+                // (the solve reads a point within the zone tolerance of the face as on it)
+                let tol = tol.max(crate::geom::tol::ZONE_TOL_3D);
+                probe(Band::of(k, surface, rectangle, tol))?.flatten()
+            }
+            _ => None,
+        };
+        near.push(NearFace {
+            face,
+            shape: probe(made)?,
+            held,
+            bounded,
+            rectangle,
+            sides: [up, down],
+            edges: match rectangle {
+                Some(_) => None,
+                None => probe(edge_pieces(k, brep, face))?.flatten(),
+            },
+            band,
+        });
+    }
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    // `known`: a distance found already.
+    let solve = |at: usize, j: usize, p: Point3, known: Option<f64>| -> Result<FaceAnswer> {
+        // the index only names the pair for a forced failure in this module's tests
+        #[cfg(not(test))]
+        let _ = j;
+        let Some((n, shape)) = near.get(at).and_then(|n| Some((n, n.shape.as_ref()?))) else {
+            return Ok(FaceAnswer::Missing);
+        };
+        let known = known.filter(|_| n.bounded);
+        let solved = face_point_solution(k, shape, &objects, (id, n.face), p, known);
+        #[cfg(test)]
+        let solved = forced::on_solve(at, j, solved);
+        let found = match probe(solved)? {
+            Some(Some(found)) => found,
+            // (a solve without a known distance answers for every face with an edge)
+            Some(None) if known.is_some() => return Ok(FaceAnswer::NotNearer),
+            _ => return Ok(FaceAnswer::Missing),
+        };
+        let on = found.objects.first().copied().flatten();
+        let foot = match on.map(|o| (o.kind(), objects.shape_member(o))) {
+            Some((ObjectKind::Face | ObjectKind::Surface, _)) => {
+                Foot::Face(Point2::new(found.start.param(0)?, found.start.param(1)?))
+            }
+            Some((ObjectKind::Edge, ShapeMember::Edge((_, e)))) => {
+                Foot::Edge(e, found.start.param(0)?)
+            }
+            _ => Foot::Vertex,
+        };
+        Ok(FaceAnswer::At(found.start.solution_value, foot))
+    };
+    let mut out: Vec<Option<NearestFace>> = Vec::new();
+    // The points no face tells the side of, nearest to an edge perhaps: their place in `out`,
+    // the face and where on it their nearest point is.
+    let mut open: Vec<(usize, FaceId, Foot, Point3)> = Vec::new();
+    let mut follow = Follow::default();
+    for (j, &p) in points.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        let mut best: Nearest = None;
+        let last = follow.last;
+        if let Some(n) = near.get(last) {
+            let found = face_point_near(k, &objects, id, n, p, slack, &mut follow);
+            if let Some((d, uv)) = probe(found)?.flatten() {
+                best = Some((d, last, Foot::Face(uv)));
+            }
+        }
+        let to_face = |at: usize| near.get(at).map_or(0.0, |n| n.at_least(p));
+        let least = |best: Nearest| best.map_or(f64::INFINITY, |(d, _, _)| d);
+        // The least a face that gave no answer can be from the point.
+        let mut unanswered = f64::INFINITY;
+        // (nothing is nearer than 0: a point on the first face looks at no other)
+        if least(best) > slack {
+            let mut ask = |at: usize, gap: f64, best: &mut Nearest| -> Result<()> {
+                let known = Some(least(*best)).filter(|d| d.is_finite());
+                match solve(at, j, p, known)? {
+                    FaceAnswer::At(d, foot) if d < least(*best) => *best = Some((d, at, foot)),
+                    FaceAnswer::At(..) | FaceAnswer::NotNearer => {}
+                    FaceAnswer::Missing => unanswered = unanswered.min(gap),
+                }
+                Ok(())
+            };
+            let gap = to_face(last);
+            if gap < least(best) - slack {
+                ask(last, gap, &mut best)?;
+            }
+            let mut rest: Vec<(f64, usize)> = (0..near.len())
+                .filter(|at| *at != last)
+                .map(|at| (to_face(at), at))
+                .filter(|(gap, _)| *gap < least(best) - slack)
+                .collect();
+            rest.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (gap, at) in rest {
+                if gap >= least(best) - slack {
+                    break;
+                }
+                ask(at, gap, &mut best)?;
+            }
+        }
+        let zone = crate::geom::tol::ZONE_TOL_3D;
+        let mut material = None;
+        // (a point on an edge has no parameters of its own: the face's last ones stay near)
+        if let Some((d, at, foot)) = best {
+            if let (Some(n), true) = (near.get(at), d > zone && slack <= zone) {
+                if let Foot::Face(uv) = foot {
+                    material = probe(material_beside(k, &objects, id, n, uv, p))?.flatten();
+                }
+                if material.is_none() {
+                    open.push((out.len(), n.face, foot, p));
+                }
+            }
+            follow = Follow {
+                last: at,
+                start: match foot {
+                    Foot::Face(uv) => Some(uv),
+                    _ => follow.start.filter(|_| at == last),
+                },
+                on: d <= slack,
+                clear: follow.clear.filter(|_| at == last),
+            };
+        }
+        let known = unanswered >= least(best) - slack;
+        out.push(
+            best.filter(|_| known)
+                .map(|(distance, _, _)| NearestFace { distance, material }),
+        );
+    }
+    for (at, face, foot, p) in open {
+        k.check_cancelled(OP)?;
+        let edge = match foot {
+            Foot::Edge(e, t) => Some((e, t)),
+            Foot::Face(uv) => probe(edge_at(k, brep, face, uv))?.flatten(),
+            Foot::Vertex => None,
+        };
+        let Some((e, t)) = edge else {
+            continue;
+        };
+        let side = probe(crate::query::edge_turn::material_off(k, brep, e, t, p))?.flatten();
+        if let Some(Some(nearest)) = out.get_mut(at) {
+            nearest.material = side;
+        }
     }
     Ok(out)
 }
@@ -3875,6 +4613,212 @@ mod tests {
             faces_closest_distances_within(&mut k, &mut b, id, &faces, &points, 1e3).unwrap(),
             base
         );
+    }
+
+    /// [`nearest_face_distances`] on a 10 × 20 × 30 box: outside it, a point's distance is the
+    /// length of what its coordinates pass the box by; inside, the least of its distances to the
+    /// six planes. Of a hundred points on one face the first finds that face, with six solves over
+    /// a whole face at most, and the others take none. With a slack of 1, a point answers up to 1
+    /// more than the least distance, never less than it: one 0.3 from the front, after one on the
+    /// top, answers its 0.5 to the top, with one solve at most, and 0.3 with no slack.
+    #[test]
+    fn nearest_face_distances_of_a_box_take_no_solve_after_a_point_on_the_face() {
+        let size = [10.0, 20.0, 30.0];
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::ZERO,
+            size[0],
+            size[1],
+            size[2],
+        )
+        .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let exact = |p: Point3| -> f64 {
+            let at = [p.x, p.y, p.z];
+            let past = |i: usize| (-at[i]).max(at[i] - size[i]);
+            let squared = |i: usize| past(i).max(0.0) * past(i).max(0.0);
+            let out = (0..3).map(squared).sum::<f64>().sqrt();
+            let within = (0..3).map(|i| -past(i)).fold(f64::INFINITY, f64::min);
+            if out > 0.0 {
+                out
+            } else {
+                within
+            }
+        };
+        let points = [
+            Point3::new(5.0, 10.0, 40.0),
+            Point3::new(13.0, 24.0, 15.0),
+            Point3::new(-1.0, -2.0, -2.0),
+            Point3::new(5.0, 10.0, 28.0),
+            Point3::new(1.0, 10.0, 15.0),
+            Point3::new(4000.0, 10.0, 15.0),
+            Point3::new(10.0, 20.0, 30.0),
+        ];
+        let got = nearest_face_distances(&mut k, &mut b, id, &faces, &points, 0.0).unwrap();
+        for (p, d) in points.iter().zip(&got) {
+            let (d, want) = (d.unwrap().distance, exact(*p));
+            assert!(
+                (d - want).abs() < 1e-9 * want.max(1.0),
+                "{p:?}: {d}, not {want}"
+            );
+        }
+        // in the box or not, but for the point off its corner and the one on a corner
+        let told: Vec<Option<bool>> = got.iter().map(|d| d.unwrap().material).collect();
+        let (out, within) = (Some(false), Some(true));
+        assert_eq!(told, [out, out, None, within, within, out, None]);
+        let loose = nearest_face_distances(&mut k, &mut b, id, &faces, &points, 1.0).unwrap();
+        for (p, d) in points.iter().zip(&loose) {
+            let (d, want) = (d.unwrap().distance, exact(*p));
+            assert!(
+                (want - 1e-9..=want + 1.0 + 1e-9).contains(&d),
+                "{p:?}: {d}, not {want}"
+            );
+        }
+        let top: Vec<Point3> = (0..100)
+            .map(|i| Point3::new(0.5 + f64::from(i % 10), 1.0 + f64::from(i / 10), 30.0))
+            .collect();
+        forced::take_solves();
+        let on = nearest_face_distances(&mut k, &mut b, id, &faces, &top, 1e-6).unwrap();
+        let solves = forced::take_solves();
+        assert!(
+            on.iter().all(|d| d.is_some_and(|d| d.distance < 1e-9)),
+            "{on:?}"
+        );
+        assert!(
+            (1..=6).contains(&solves),
+            "{solves} solves of 100 points on one face"
+        );
+        let by_front = [Point3::new(5.0, 10.0, 30.0), Point3::new(5.0, 0.3, 29.5)];
+        for (slack, want) in [(0.0, 0.3), (1.0, 0.5)] {
+            nearest_face_distances(&mut k, &mut b, id, &faces, &by_front[..1], slack).unwrap();
+            let first = forced::take_solves();
+            let got = nearest_face_distances(&mut k, &mut b, id, &faces, &by_front, slack).unwrap();
+            let second = forced::take_solves() - first;
+            assert!(
+                (got[1].unwrap().distance - want).abs() < 1e-9,
+                "{slack}: {got:?}"
+            );
+            assert_eq!(second <= 1, slack == 1.0, "{slack}: {second} solves");
+        }
+        for slack in [-1.0, f64::NAN, f64::INFINITY] {
+            let e = nearest_face_distances(&mut k, &mut b, id, &faces, &points, slack).unwrap_err();
+            assert_eq!(
+                e.query_failure(),
+                Some(&QueryFailure::InvalidReach),
+                "{slack}"
+            );
+        }
+    }
+
+    /// [`nearest_face_distances`] where a face of a 10 mm cube gives no answer, by its shape or by
+    /// one solve: a point whose nearest face it may be has no distance, one with a nearer face
+    /// keeps it, and with no answer from any face none has one. A stop fails the call.
+    #[test]
+    fn nearest_face_distances_leave_out_a_point_whose_nearest_face_gives_no_answer() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let over = Point3::new(5.0, 5.0, 13.0);
+        let under = Point3::new(5.0, 5.0, -2.0);
+        let points = [over, under];
+        let mut ask =
+            |faces: &[FaceId]| nearest_face_distances(&mut k, &mut b, id, faces, &points, 0.0);
+        let near =
+            |d: Option<NearestFace>, want: f64| d.is_some_and(|d| (d.distance - want).abs() < 1e-9);
+        let all = ask(&faces).unwrap();
+        assert!(near(all[0], 3.0) && near(all[1], 2.0), "{all:?}");
+        let failed = || SolidError::sm_err("forced");
+        // the face nearest `over` is the one that alone leaves it without a distance
+        let mut without = [0, 0];
+        for at in 0..faces.len() {
+            let _clear = forced::shape(at, failed());
+            let got = ask(&faces).unwrap();
+            for ((none, d), want) in without.iter_mut().zip(&got).zip([3.0, 2.0]) {
+                match d {
+                    None => *none += 1,
+                    d => assert!(near(*d, want), "face {at}: {got:?}"),
+                }
+            }
+        }
+        assert_eq!(without, [1, 1]);
+        for at in 0..faces.len() {
+            let _clear = forced::solve(at, 1, SolidError::invalid_input("forced", "no answer"));
+            let got = ask(&faces).unwrap();
+            assert!(near(got[0], 3.0), "face {at}: {got:?}");
+            assert!(got[1].is_none() || near(got[1], 2.0), "face {at}: {got:?}");
+        }
+        assert_eq!(ask(&[]).unwrap(), [None, None]);
+        let _clear = forced::solve(
+            0,
+            0,
+            SolidError::Cancelled {
+                operation: "forced",
+            },
+        );
+        assert!(ask(&faces).unwrap_err().is_cancelled());
+    }
+
+    /// A face quadratic in U and linear in V with an interior V knot, flat at z = 0 but for its
+    /// middle, which reaches z = 1 while its edges stay at 0 (as in `contact_crossings`), under a
+    /// flat face at z = 1.4: the top of the bulge lies on the first and 0.4 from the second, which
+    /// is asked first. By its edges' box alone the bulge would be 1 away and passed over, by the
+    /// search over the faces and by the solve on that face, once 0.4 is known.
+    #[test]
+    fn nearest_face_distances_reach_a_face_that_bulges_between_its_edges() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::arena_identity;
+        use crate::topology::topology_traverser::Marks;
+        let sheet = |z: f64, middle: f64| {
+            let rows: Vec<Vec<CPoint>> = (0..3u32)
+                .map(|i| {
+                    (0..3u32)
+                        .map(|j| {
+                            let up = if i == 1 && j == 1 { middle } else { z };
+                            CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, up, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let (u, v) = (
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            );
+            let net = NlSurface::new(rows, 2, 1, u, v).unwrap();
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut faces = Vec::new();
+        for surface in [sheet(1.4, 1.4), sheet(0.0, 2.0)] {
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let keys = |f| arena_identity(CacheObject::Face(f));
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &keys,
+            };
+            let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            faces.push(
+                create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv)
+                    .unwrap(),
+            );
+        }
+        let top = Point3::new(0.5, 0.5, 1.0);
+        let gap = |x: Extent3d| x.min_distance(&Extent3d::from_point(top));
+        assert!(gap(face_reach_box(&k, &b, faces[1]).unwrap()) > 0.5);
+        let id = BrepId::from_index(0);
+        let got = nearest_face_distances(&mut k, &mut b, id, &faces, &[top], 0.0).unwrap();
+        assert!(got[0].is_some_and(|d| d.distance < 1e-6), "{got:?}");
     }
 
     /// Each pair of [`faces_closest_distances_within`] answers as

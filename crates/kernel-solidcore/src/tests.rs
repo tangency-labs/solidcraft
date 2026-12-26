@@ -4470,6 +4470,52 @@ fn nearest_distances_in_one_pass_are_each_points_nearest_face() {
     assert!((batch[0] - 3.0).abs() < 1e-9 && (batch[1] - 5.0).abs() < 1e-9 && (batch[2] - 7.0).abs() < 1e-9, "{batch:?}");
 }
 
+/// Many points at once ([`Body::surface_distances`]), more than one part of them: a block's
+/// 40 × 30 top moved 3 up lies 3 from it, moved 5000 up 5000, in the points' own order. A mesh
+/// body and a slack that is no length are refused, and a stop is a stop.
+#[test]
+fn surface_distances_of_many_points_keep_their_order() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let up = |i: usize| if i.is_multiple_of(3) { 5000.0 } else { 3.0 };
+    let points: Vec<Vec3> = (0..10_000).map(|i| Vec3::new((i % 40) as f64 + 0.5, (i / 40 % 30) as f64 + 0.5, 10.0 + up(i))).collect();
+    let got = block.surface_distances(&points, 1e-6).unwrap();
+    assert_eq!(got.len(), points.len());
+    for (i, d) in got.iter().enumerate() {
+        let (d, material) = d.unwrap();
+        assert!((d - up(i)).abs() < 1e-5 && material == Some(false), "{i}: {d} ({material:?}), not {}", up(i));
+    }
+    assert!(block.surface_distances(&points, -1.0).is_err());
+    assert!(block.surface_distances(&[], 0.0).unwrap().is_empty());
+    for slack in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = block.surface_distances(&[], slack);
+        assert!(matches!(refused, Err(KernelError::Invalid(_))), "{slack}: {refused:?}");
+    }
+    let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
+    assert!(mesh.surface_distances(&points, 0.0).is_err());
+    let stop = Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| block.surface_distances(&points, 0.0));
+    assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+}
+
+/// Which side many points lie on ([`Body::material_at_points`]), more than one part of them: every
+/// third 5 inside a 40 × 30 × 10 block, the others 3 above it, each clear of faces by its own
+/// distance; the same with none given. A mesh body and a clear distance too few are refused.
+#[test]
+fn material_at_points_of_many_points_keeps_their_order() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let within = |i: usize| i.is_multiple_of(3);
+    let points: Vec<Vec3> =
+        (0..10_000).map(|i| Vec3::new((i % 30) as f64 + 5.5, (i / 30 % 20) as f64 + 5.5, if within(i) { 5.0 } else { 13.0 })).collect();
+    let clear: Vec<f64> = (0..points.len()).map(|i| if within(i) { 5.0 } else { 3.0 }).collect();
+    let want: Vec<Option<bool>> = (0..points.len()).map(|i| Some(within(i))).collect();
+    assert_eq!(block.material_at_points(&points, &clear).unwrap(), want);
+    assert_eq!(block.material_at_points(&points[..5000], &vec![0.0; 5000]).unwrap(), want[..5000]);
+    assert!(block.material_at_points(&points, &clear[1..]).is_err());
+    let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
+    assert!(mesh.material_at_points(&points, &clear).is_err());
+}
+
 /// #24180 W6: asked at a growing reach, the nearest face and its distance are those of one ask
 /// at the full reach (every face measured): near the drilled block, a few reaches out, far off
 /// and inside it.

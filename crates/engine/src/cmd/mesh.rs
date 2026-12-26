@@ -592,6 +592,12 @@ pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<
     cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
 }
 
+/// A mesh body's own triangles, which are its surface, for comparing it with another body
+/// (`inspect.compare`). `None` for a B-rep body, which the comparison reads on its exact faces.
+pub(crate) fn own_triangles(b: &solidcraft_doc::ModelBody) -> Option<std::sync::Arc<solidcraft_geom::Mesh>> {
+    b.body.is_mesh().then(|| b.mesh())
+}
+
 /// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).
 pub(crate) fn point_triangle_dist(p: cad_values::Vec3, a: cad_values::Vec3, b: cad_values::Vec3, c: cad_values::Vec3) -> f64 {
     use solidcraft_geom::prelude::*;

@@ -510,7 +510,6 @@ crates/engine/src/cmd/canvas_sketch.rs:simplify_closed components=8,sqrt=1
 crates/engine/src/cmd/clearance.rs:clearance triangles=3
 crates/engine/src/cmd/clipboard_foreign.rs:onto_plane dot=2
 crates/engine/src/cmd/clipboard_foreign.rs:reframe_wires dot=1
-crates/engine/src/cmd/compare.rs:compare_bodies triangles=3
 crates/engine/src/cmd/compare.rs:overlap components=2
 crates/engine/src/cmd/component.rs:absolute_target normalized=1
 crates/engine/src/cmd/component.rs:move_occurrence normalized=1
@@ -1302,11 +1301,11 @@ crates/geom/src/bvh.rs:farthest_along components=2
 crates/geom/src/bvh.rs:nearest_along components=2
 crates/geom/src/compare.rs:TriangleTree::nearest closest_on_triangle=1
 crates/geom/src/compare.rs:TriangleTree::new triangles=3
-crates/geom/src/compare.rs:deviate triangles=2
+crates/geom/src/compare.rs:entering cross=1
 crates/geom/src/compare.rs:for_each_sample cross=1
 crates/geom/src/compare.rs:pieces_estimate cross=1
-crates/geom/src/compare.rs:region_volume cross=1
 crates/geom/src/compare.rs:spacing_for triangles=1
+crates/geom/src/compare.rs:triangle_chunks triangles=1
 crates/geom/src/drawing_arrange.rs:Line::of components=2
 crates/geom/src/drawing_sheet.rs:SheetLayout::frame_labels components=4
 crates/geom/src/drawing_view.rs:basis_looking cross=2,dot=1,normalized=2

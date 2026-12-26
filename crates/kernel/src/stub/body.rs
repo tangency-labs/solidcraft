@@ -426,6 +426,23 @@ impl Body {
         unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
     }
 
+    /// The distances of many points to the nearest face: refused, the stub has no kernel to
+    /// measure them.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn surface_distances(&self, _points: &[Vec3], _slack: f64) -> Result<Vec<Option<(f64, Option<bool>)>>> {
+        refused("Body::surface_distances")
+    }
+
+    /// Whether many points lie in the material: refused, the stub has no kernel to tell.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_at_points(&self, _points: &[Vec3], _clear: &[f64]) -> Result<Vec<Option<bool>>> {
+        refused("Body::material_at_points")
+    }
+
     /// The face's plane, when it is planar; none (counted) in the stub build.
     #[must_use]
     pub fn face_plane(&self, _index: usize) -> Option<Plane> {
@@ -1286,7 +1303,7 @@ impl Body {
     ///
     /// # Errors
     /// Always: the stub's refusal.
-    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+    pub fn area_samples(&self, _spacing: f64, _max: usize, _part: solidcraft_kernel_api::AreaPart) -> Result<solidcraft_kernel_api::AreaSamples> {
         refused("Body::area_samples")
     }
 

@@ -13,7 +13,6 @@ use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, Small
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::line_layers;
-use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{face_hits_kept, BrepClassifier, KeptRays, Ray};
 use solidcore::query::face::p1 as face_p1;
 use solidcore::surface::surface::SurfaceKind;
@@ -237,14 +236,7 @@ impl Classifier<'_> {
     /// (`Some(false)`), classified within `tolerance`; `None` for a point on a face, an edge or
     /// a vertex, or a classification that fails.
     pub fn material_at(&mut self, p: [f64; 3], tolerance: f64) -> Option<bool> {
-        let pc = self
-            .c
-            .point_3d_classify(self.k, p3(p), tolerance, true)
-            .ok()?;
-        let Some(solidcore::error::EntityRef::Region(region)) = pc.object() else {
-            return None;
-        };
-        region_material(self.c.brep(), region).ok()
+        solidcore::query::api_queries::classified_material(self.k, &mut self.c, p3(p), tolerance)
     }
 }
 
@@ -275,6 +267,34 @@ impl Body {
             Ok(())
         })?;
         out.ok_or(crate::Error::Exception)
+    }
+
+    /// Whether each of `points` lies in the material ([`Classifier::material_at`], within the
+    /// body's own zone tolerance), for many points at once, neighbours one after the other.
+    /// `clear` holds for each point a distance no face of the body is nearer than (0 where none is
+    /// known, [`Body::surface_distances`] less its slack): where two points are nearer to each
+    /// other than their clear distances together, the balls of those round them overlap and hold
+    /// no face, so the points are on the same side, and the second is not classified. One kernel
+    /// call.
+    ///
+    /// # Errors
+    /// [`crate::Error::Argument`] for a coordinate that is not finite or a `clear` that does not
+    /// hold a distance for each point; [`crate::Error::Cancelled`] when the token over the call
+    /// stops it; those of [`with_body`].
+    pub fn material_at_points(
+        &self,
+        points: &[[f64; 3]],
+        clear: &[f64],
+    ) -> Result<Vec<Option<bool>>> {
+        let finite = points.iter().flatten().all(|x| x.is_finite());
+        let distances = points.len() == clear.len() && clear.iter().all(|d| *d >= 0.0);
+        if !(finite && distances) {
+            return Err(crate::Error::Argument);
+        }
+        let points: Vec<Point3> = points.iter().map(|p| p3(*p)).collect();
+        with_body("material_at_points", self, |k, b| {
+            solidcore::query::api_queries::material_at_points(k, b, &points, clear)
+        })
     }
 }
 

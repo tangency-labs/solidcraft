@@ -2733,6 +2733,75 @@ impl Body {
         out
     }
 
+    /// The distance from each of `points` to the nearest face, at most `slack` more than the exact
+    /// least, and whether the point lies in the material where that face tells it
+    /// ([`solidcore_ops::Body::surface_distances`]); `None` where the nearest face is not known: for the many points of another body's surface ([`Body::area_samples`]), wherever they
+    /// lie, where [`Body::nearest_distances`] is for a few and gives up far off. In parts on several
+    /// threads, each on a copy of the body, as the kernel holds a body for a whole call; the parts
+    /// depend on the points alone, never on the threads. Stops with the work over this thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a point or `slack` that is not finite or a `slack` below zero;
+    /// [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body and the
+    /// kernel's failure.
+    pub fn surface_distances(&self, points: &[Vec3], slack: f64) -> Result<Vec<Option<(f64, Option<bool>)>>> {
+        if !(slack.is_finite() && slack >= 0.0) {
+            return Err(KernelError::Invalid("surface distances: the slack is not a length".into()));
+        }
+        self.on_copies("surface distances", points, |own, order, _, xyz| own.surface_distances(order, xyz, slack))
+    }
+
+    /// Whether each of `points` lies in the material, `None` for one the kernel cannot tell (on a
+    /// face, say), where `clear` holds for each a distance no face is nearer than
+    /// ([`solidcore_ops::Body::material_at_points`]: neighbours that near share an answer). For the
+    /// many points of another body's surface, in parts as [`Body::surface_distances`].
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a point that is not finite or a `clear` that does not hold a
+    /// distance for each; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh
+    /// body and the kernel's failure.
+    pub fn material_at_points(&self, points: &[Vec3], clear: &[f64]) -> Result<Vec<Option<bool>>> {
+        if clear.len() != points.len() {
+            return Err(KernelError::Invalid("material at points: not a clear distance for each point".into()));
+        }
+        self.on_copies("material at points", points, |own, _, from, xyz| {
+            own.material_at_points(xyz, clear.get(from..from + xyz.len()).unwrap_or_default())
+        })
+    }
+
+    /// `ask` for `points` in parts on several threads, each on a copy of the body and its order, as
+    /// the kernel holds a body for a whole call: with the index of the part's first point and the
+    /// part's points. The answers in the points' order.
+    fn on_copies<T: Send>(
+        &self,
+        what: &'static str,
+        points: &[Vec3],
+        ask: impl Fn(&solidcore_ops::Body, &solidcore_ops::Order, usize, &[[f64; 3]]) -> solidcore_ops::Result<Vec<T>> + Sync,
+    ) -> Result<Vec<T>> {
+        /// The least points a part holds and the most parts: a part copies the body and makes its
+        /// search structures once, so a large ask is made of longer parts, not of more copies.
+        const PART: usize = 4096;
+        const PARTS: usize = 32;
+        const THREADS: usize = 16;
+        let form = self.exact_form(what)?;
+        let (body, order) = &*form;
+        let size = points.len().div_ceil(PARTS).max(PART);
+        let parts: Vec<(usize, &[Vec3])> = points.chunks(size).enumerate().map(|(i, part)| (i * size, part)).collect();
+        let answered = crate::par::map_on_threads(&parts, THREADS, |(from, part)| {
+            let xyz: Vec<[f64; 3]> = part.iter().map(|p| [p.x, p.y, p.z]).collect();
+            crate::watch::under_stop(|| {
+                let (own, order) = body.copy_with_order(order)?;
+                ask(&own, &order, *from, &xyz)
+            })
+            .map_err(|e| ops_failure(what, e))
+        });
+        let mut out = Vec::with_capacity(points.len());
+        for part in answered {
+            out.extend(part.ok_or_else(|| KernelError::Internal(format!("{what}: a worker failed")))??);
+        }
+        Ok(out)
+    }
+
     /// The face of `self` nearest `p` within `tol`, or `None`.
     pub fn face_at(&self, p: Vec3, tol: f64) -> Option<usize> {
         self.face_and_dist_at(p, tol).map(|(_, f)| f)
@@ -6171,28 +6240,33 @@ impl Body {
     }
 
     /// Points on every face, about `spacing` apart, each with the area of its face it stands for,
-    /// the spacing coarsened to keep to about `max` points at most
-    /// ([`solidcore_ops::Body::area_samples`]): points of the faces' own surfaces inside their
-    /// trims, exact, no mesh. A face the kernel cannot open, cut or evaluate gives none and is
-    /// listed as unsampled. Stops with the work over this thread.
+    /// the spacing coarsened to keep to about `max` points with an area at most (the points of the
+    /// trims, with none, come on top; [`solidcore_ops::Body::area_samples`]): points of the faces'
+    /// own surfaces inside their trims, exact, no mesh. The areas are the midpoint rule's, an
+    /// estimate on any one face. A face the kernel cannot open, cut or evaluate gives none and is
+    /// listed as unsampled. The points of `part` of the body, with where the next part starts.
+    /// Stops with the work over this thread.
     ///
     /// # Errors
     /// [`KernelError::Invalid`] for a spacing that is not a length above zero or a `max` of
     /// zero; [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body, a
     /// record the kernel refuses and the kernel's failure.
-    pub fn area_samples(&self, spacing: f64, max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+    pub fn area_samples(&self, spacing: f64, max: usize, part: solidcraft_kernel_api::AreaPart) -> Result<solidcraft_kernel_api::AreaSamples> {
         if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
             return Err(KernelError::Invalid(format!("area samples: a spacing of {spacing} mm and at most {max} points")));
         }
         let form = self.exact_form("area samples")?;
         let (body, order) = &*form;
+        let from = solidcore_ops::measure::AreaPlace { face: part.from.face, strip: part.from.strip };
+        let part = solidcore_ops::measure::AreaPart { from, about: part.about };
         let made = guard("area samples", || {
-            crate::watch::under_stop(|| body.area_samples(order, spacing, max)).map_err(|e| ops_failure("area samples", e))
+            crate::watch::under_stop(|| body.area_samples(order, spacing, max, part)).map_err(|e| ops_failure("area samples", e))
         })?;
         Ok(solidcraft_kernel_api::AreaSamples {
             spacing: made.spacing,
             points: made.points.into_iter().map(|p| solidcraft_kernel_api::AreaSample { face: p.face, point: p.point, area: p.area }).collect(),
             unsampled: made.unsampled,
+            next: made.next.map(|n| solidcraft_kernel_api::AreaPlace { face: n.face, strip: n.strip }),
         })
     }
 
@@ -7432,10 +7506,11 @@ mod section_tests {
     #[test]
     fn area_samples_stop_with_the_work_over_the_thread() {
         let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
-        assert!(!body.area_samples(0.5, 1000).unwrap().points.is_empty());
+        let all = solidcraft_kernel_api::AreaPart::ALL;
+        assert!(!body.area_samples(0.5, 1000, all).unwrap().points.is_empty());
         let stop = solidcraft_smlib::stop::Stop::new();
         stop.stop();
-        let made = stop.within(|| body.area_samples(0.5, 1000));
+        let made = stop.within(|| body.area_samples(0.5, 1000, all));
         assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 

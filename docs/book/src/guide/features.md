@@ -823,31 +823,40 @@ worst.
 
 Without `a` and `b` it compares the two selected bodies, or the design's only two. Both bodies
 are measured (volume, area, centre of mass and box, and `difference`: b − a of each). Each
-surface is sampled at the corners of its triangles and at points at most `spacing` (0.5 mm)
-apart on larger faces, and every sample measures its distance to the other surface: `deviation`
-gives the largest and the mean distance each way. Samples further than `tolerance` (0.01 mm) form
+surface is sampled at points of its exact faces about `spacing` (0.5 mm) apart, each standing
+for the area around it, and every sample measures its exact distance to the other body's faces:
+`deviation` gives the largest and the mean distance each way. (A mesh body's own triangles are its
+surface: they are sampled at their corners and at points at most `spacing` apart.) Samples further than `tolerance` (0.01 mm) form
 the **regions**: `only_in_a` where `a` has material and `b` has none, `only_in_b` the other way
-round. Each region gives its volume, the deviating surface area, the largest deviation and where
+round. (An open surface body encloses nothing, so what deviates from it is material only the other
+body has.) Each region gives its volume, the deviating surface area (estimated from its samples, so
+less certain on a narrow face), the largest deviation and where
 it is, its centre and box, and the faces of each body it lies on (`faces_a`, `faces_b`, numbered
 as `model.faces` lists them), largest volume first. The volume, centre and box are exact
 (`measured_by: "boolean"`): the pieces of the cut a − b (or b − a) that lie in the region,
-measured as `inspect.measure` measures a body. When the cut cannot be made, the region's volume
-and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
-cut's error), and never estimated; its deviation, area, faces and box are still given, and the
-side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
-(the comparison reads its surface without them), and a cut that could not be made. With
+measured as `inspect.measure` measures a body. When the cut cannot be made, runs out of time or
+of its work budget, the region's volume and centre are estimated along lines through it, from
+where they cross the two bodies' faces (`measured_by: "sampled"`, with `resolution` naming the
+lines), for at most 30 s for each of `only_in_a` and `only_in_b`. A mesh body cannot be cut, so
+volumes against one are always estimated. Where no estimate can be made either (a cancelled cut, a
+body that encloses no volume), they are not measured (`measured_by: "not measured"`, null values,
+`not_measured` says why), and the side's total is null. `identical` is true when nothing further
+apart than the tolerance is found, every face could be read and every point measured, and
+`verdict` says it in one line. `warnings` lists what makes
+the result less certain: a body with faces that could not be read (the comparison reads its surface
+without them), points that could not be measured or whose side the kernel could not tell, and a cut
+that could not be made. With
 `color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
 That is one undo step; without `color` the command changes nothing.
 
-The bodies are meshed within a quarter of the tolerance. The kernel meshes no finer than a
-millionth of a body's size, so keep the tolerance at least twice that (0.02 mm for a part 10 m
-across). Large bodies are sampled more coarsely, at about `max_points` (eight million) points
-each; `sampling.spacing_mm` says what was used, and a larger `max_points` (up to 50 million)
-samples them finer, at the cost of time.
+Large bodies are sampled more coarsely, at about `max_points` (two million, or eight million for a
+mesh body) points each, not counting the points on the edges of the faces, which come on top;
+`sampling.spacing_mm` says what was used and `sampling.points_a` and `points_b` how many points
+each surface was read at, and a larger `max_points` (up to 50 million) samples them finer, at the
+cost of time.
 
 When editing an Extrude in the UI, the Browser's bodies, sketches, construction objects and
 feature rows follow the history marker before that feature. Later objects return when editing
