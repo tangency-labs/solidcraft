@@ -4336,6 +4336,14 @@ fn extend_opt(out: &mut Vec<usize>, slice: Option<&[usize]>) {
     }
 }
 
+/// The face and the instance in `root` (`F1:top@F9.1`), the name without its qualifier of a piece
+/// of a pattern copy's face that was split after it was copied (`F1:top@F9.1#[…]`, so `at`, the
+/// instance after the qualifier, is empty): the whole face of the copy is indexed by these (#41120).
+fn split_copy<'n>(root: &'n str, at: &str) -> Option<(&'n str, &'n str)> {
+    let (face, copy) = crate::history_names::instance_suffix(root);
+    (at.is_empty() && !copy.is_empty()).then_some((face, copy))
+}
+
 /// Per-body face name index built in one `O(F)` pass over `Names` to answer
 /// [`face_has_name`], [`is_split_piece_match`], and [`faces_with_stem`] without rescanning
 /// every face per appearance override.
@@ -4345,7 +4353,7 @@ pub(crate) struct FaceNameLookup<'a> {
     /// `former` name, and `synonyms`, in ascending face order.
     by_exact: HashMap<Cow<'a, str>, Vec<usize>>,
     /// Faces indexed by `(strip_piece(current_core), instance_suffix)` of `written_now(face)`,
-    /// in ascending face order.
+    /// in ascending face order; a piece of a copy's face split since also by [`split_copy`].
     by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
     /// Faces indexed by `(blend_stem(current_core), instance_suffix)` when the blend's first
     /// side is unqualified, in ascending face order.
@@ -4392,6 +4400,9 @@ impl<'a> FaceNameLookup<'a> {
                     let (current_core, here) = crate::history_names::instance_suffix(current);
                     let current_root = strip_piece(current_core);
                     push_unique(by_core_stem.entry(OwnedStemKey(Cow::Borrowed(current_root), Cow::Borrowed(here))).or_default(), i);
+                    if let Some((root, copy)) = split_copy(current_root, here) {
+                        push_unique(by_core_stem.entry(OwnedStemKey(Cow::Borrowed(root), Cow::Borrowed(copy))).or_default(), i);
+                    }
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
                         && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
                         && let Some(bs) = naming::blend_stem(current_core)
@@ -4406,6 +4417,9 @@ impl<'a> FaceNameLookup<'a> {
                     let (current_core, here) = crate::history_names::instance_suffix(&current);
                     let current_root = strip_piece(current_core);
                     push_unique(by_core_stem.entry(OwnedStemKey(Cow::Owned(current_root.to_string()), Cow::Owned(here.to_string()))).or_default(), i);
+                    if let Some((root, copy)) = split_copy(current_root, here) {
+                        push_unique(by_core_stem.entry(OwnedStemKey(Cow::Owned(root.to_string()), Cow::Owned(copy.to_string()))).or_default(), i);
+                    }
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
                         && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
                         && let Some(bs) = naming::blend_stem(current_core)
@@ -4483,6 +4497,9 @@ impl<'a> FaceNameLookup<'a> {
             }
         }
         extend_opt(&mut candidates, self.get_stem(root, at));
+        if let Some((root, copy)) = split_copy(root, at) {
+            extend_opt(&mut candidates, self.get_stem(root, copy));
+        }
         if !self.by_blend_stem.is_empty() {
             extend_opt(&mut candidates, self.get_blend_stem(name_core, at));
         }

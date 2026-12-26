@@ -81,6 +81,11 @@ fn a_pattern_copys_piece_names_match_as_the_originals_do() {
         for (face, found) in found.into_iter().enumerate() {
             assert_eq!(matches(&split, face, name), found.then_some(Match::Piece), "{name}, face {face}");
         }
+        // The index saved colors are looked up in finds the same pieces, joined or not.
+        let expected: Vec<usize> = (0..found.len()).filter(|face| found[*face]).collect();
+        let lookup = crate::name_lookup::FaceNameLookup::new(&split);
+        assert_eq!(lookup.look_faces(name, found.len()), expected, "{name}");
+        assert_eq!(lookup.matching_faces(name, found.len()), expected, "{name}");
     }
     let whole = qualify(named(&["top@F9.1", "top@F9.2", "top"]), &[]);
     assert_eq!([0, 1, 2].map(|face| matches(&whole, face, "top@F9.1#[left]")), [Some(Match::Stem), None, None]);

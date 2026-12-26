@@ -2322,16 +2322,17 @@ fn a_hole_on_a_pattern_copys_face_stays_when_a_size_change_splits_the_face() {
     run(&mut s, "parameters.add", json!({"name": "od", "expression": "70 mm"}));
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": "od", "height": 120, "operation": "new_body"}));
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": "od - 6 mm", "height": 120, "operation": "cut"}));
-    let tilt = 0.5_f64.sqrt();
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [0, 1, 0], "y_dir": [-tilt, 0, tilt]}}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [0, 1, 0], "y_dir": [-1, 0, 1]}}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 28}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"name": "Branch", "operation": "join", "distance": 80}));
     run(&mut s, "solid.pattern.circular", json!({"features": ["Branch"], "axis": "Z", "count": 3, "angle": "360 deg"}));
-    let out = 80.0 * tilt;
-    let turned = |x: f64| [-0.5 * x, 0.75_f64.sqrt() * x];
-    let ([x, y], [dx, dy]) = (turned(out), turned(-tilt));
-    for (name, position, direction) in [("First", [out, 0.0, 20.0 + out], [-tilt, 0.0, -tilt]), ("Copy", [x, y, 20.0 + out], [dx, dy, -tilt])] {
+    // The middles of the two end faces, a third of a turn apart.
+    let height = 76.568542494923804;
+    for (name, position, direction) in [
+        ("First", [56.568542494923804, 0.0, height], [-0.707106781186548, 0.0, -0.707106781186548]),
+        ("Copy", [-28.284271247461902, 48.989794855663561, height], [0.353553390593274, -0.612372435695795, -0.707106781186548]),
+    ] {
         run(&mut s, "solid.hole", json!({"name": name, "position": position, "direction": direction, "diameter": 8, "depth": 15}));
     }
     for od in [76, 80, 92, 70] {
