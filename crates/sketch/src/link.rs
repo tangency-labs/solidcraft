@@ -2212,23 +2212,32 @@ impl Sketch {
         self.update_link_from(id, geom, names, pieces, false, false)
     }
 
-    /// Whether the splines of link `id` lie where `before` holds them: every place looked at along
-    /// a held one is on one of these, within a thousandth of the size of the held ones together. The
-    /// source has not changed then, however many points it is read with.
+    /// Whether the splines of link `id` lie where `before` holds them: every point of a held one is
+    /// on one of these, within 1/2000 of the size of the held ones together. That covers how
+    /// far 0.73.0's fit through points of a section lay from the section itself (0.0026 on a cone's
+    /// of 12.8), and the chords these are looked at in. The source has not changed then, however
+    /// many points it is read with.
     pub fn link_splines_lie_as_in(&self, before: &Sketch, id: &str) -> bool {
-        let splines = |sk: &Sketch| -> Vec<Vec<Vec2>> {
-            let curves = sk.link_curves(id).into_iter();
-            curves.filter(|c| sk.curves.get(*c).is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. }))).map(|c| sk.polyline(c)).collect()
+        let splines = |sk: &Sketch| -> Vec<usize> {
+            sk.link_curves(id).into_iter().filter(|c| sk.curves.get(*c).is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. }))).collect()
         };
-        let (held, fresh) = (splines(before), splines(self));
-        let within: solidcraft_geom::Aabb2 = held.iter().flatten().copied().collect();
-        let near = 1e-3 * (within.max.x - within.min.x).max(within.max.y - within.min.y);
-        let off = |p: Vec2, a: Vec2, b: Vec2| {
-            let (along, long) = (b - a, (b - a).dot(b - a));
-            p.dist(a + along * if long > 0.0 { ((p - a).dot(along) / long).clamp(0.0, 1.0) } else { 0.0 })
-        };
-        let on = |p: Vec2| fresh.iter().any(|line| line.iter().zip(line.iter().skip(1)).any(|(a, b)| off(p, *a, *b) <= near));
-        near.is_finite() && !held.is_empty() && held.iter().all(|line| line.len() > 1 && line.iter().step_by(line.len().div_ceil(64)).all(|p| on(*p)))
+        let held: Vec<Vec2> = splines(before)
+            .into_iter()
+            .filter_map(|c| before.curves.get(c))
+            .flat_map(|c| c.kind.point_ids())
+            .filter_map(|p| before.points.get(p).map(|p| p.pos))
+            .collect();
+        let fresh: Vec<Vec<Vec2>> = splines(self).into_iter().map(|c| self.polyline(c)).collect();
+        let near = 5e-4 * held.iter().copied().collect::<Aabb2>().diagonal();
+        !held.is_empty() && held.iter().all(|p| cad_geom::vec_geom::nearest_on_polylines(&fresh, *p).is_some_and(|q| q.dist(*p) <= near))
+    }
+
+    /// Whether another Intersect section of the sketch than `id` holds splines.
+    pub fn other_section_with_splines(&self, id: &str) -> bool {
+        self.links
+            .iter()
+            .filter(|l| l.kind == LinkKind::Intersect && l.id != id)
+            .any(|l| self.link_curves(&l.id).iter().any(|c| self.curves.get(*c).is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. }))))
     }
 
     /// [`Sketch::update_link_named_pieces`] that also takes a spline of an Intersect section for a

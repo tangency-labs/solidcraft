@@ -4491,9 +4491,10 @@ pub(crate) fn refresh_sketch_links_with(
                 let mut updated = read_into(sk, &r, &mut warn, Reading::Matched);
                 // A section's spline that came back with another number of points has a new id
                 // now. It keeps the held one (#41430), unless a later step already names the new
-                // one: such a step was made after the body changed, in a version that gave it. A
-                // section that lies where it was held is none of those: its body has not changed, so
-                // the new ids a step names are another section's, which gets them when its turn comes.
+                // one: such a step was made after the body changed, in a version that gave it. In a
+                // sketch with several sections, one that lies where it was held is none of those:
+                // its body has not changed, so the new ids a step names are another section's,
+                // which gets them when its turn comes.
                 let rebuilt = matches!(&updated, Ok(update) if update.rebuilt);
                 if let Some((id, unread, said)) = unread.filter(|_| rebuilt) {
                     let held: std::collections::BTreeSet<&str> = unread.curves.iter().map(|c| c.id.as_str()).collect();
@@ -4504,7 +4505,7 @@ pub(crate) fn refresh_sketch_links_with(
                         .filter(|c| !held.contains(c.id.as_str()))
                         .map(|c| c.id.clone())
                         .collect();
-                    let still = !new.is_empty() && sk.link_splines_lie_as_in(&unread, &l.id);
+                    let still = !new.is_empty() && unread.other_section_with_splines(&l.id) && sk.link_splines_lie_as_in(&unread, &l.id);
                     if !new.is_empty() && (still || !sketch_curves_named(doc, id, &new)) {
                         let (matched, told) = (std::mem::replace(sk, unread.clone()), warn.split_off(said));
                         match read_into(sk, &r, &mut warn, Reading::ByCourse) {

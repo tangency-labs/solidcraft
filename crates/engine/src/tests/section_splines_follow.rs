@@ -174,3 +174,48 @@ fn what_was_built_on_new_ids_in_0_73_0_keeps_them() {
         assert_eq!(section_ids(&s), ["s3", "s4"], "{fixture}");
     }
 }
+
+/// Five leaning pins on one plate, each a little wider than the last, one of them suppressed while
+/// the region of another is extruded. The one brought back adds two splines and widens the section,
+/// at either end of the row: the plate stays on its own pin.
+#[test]
+fn a_region_of_one_pin_stays_on_it_when_another_pin_comes_back() {
+    let radius = |pin: usize| 3.0 + 0.25 * pin as f64;
+    let (sin, cos) = (3f64.to_radians().det_sin(), 3f64.to_radians().det_cos());
+    for (hidden, picked) in [(0usize, 1usize), (0, 4), (4, 0), (4, 3)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, -30], "length": 80, "width": 40, "height": 5, "body_name": "Rod"}));
+        for pin in 0..5 {
+            let join =
+                json!({"base": [8 * pin, 0, -28], "radius": radius(pin), "height": 60, "axis": axis(3.0), "operation": "join", "targets": ["Rod"]});
+            run(&mut s, "solid.cylinder", join);
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": hidden + 2, "suppressed": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Rod"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let at = [8.0 * picked as f64 + 28.0 * sin / cos, 0.0];
+        run(&mut s, "solid.extrude", json!({"distance": 2, "body_name": "Plate", "profiles": [{"point": at}]}));
+        let volume = 2.0 * PI * radius(picked) * radius(picked) / cos;
+        plate_is(&mut s, volume, &format!("pin {picked}, as made"));
+        run(&mut s, "timeline.suppress", json!({"feature": hidden + 2, "suppressed": false}));
+        plate_is(&mut s, volume, &format!("pin {picked}, pin {hidden} back"));
+    }
+}
+
+/// Two leaning cones cut in one sketch, the second widened in 0.73.0 and its region extruded after
+/// that, or a rod widened by only 0.005 and extruded. The extrusion names ids that no section in the
+/// file holds: they are the changed section's, not those of the cone beside it. The volumes are
+/// 0.73.0's.
+#[test]
+fn ids_made_by_a_resize_in_0_73_0_stay_with_the_section_that_was_resized() {
+    let (a, b) = axes(4.005, 5.0);
+    for (fixture, volume) in [("section-two-second-resized-0.73.0.sc", 120.559), ("section-resized-a-little-0.73.0.sc", 2.0 * PI * a * b)] {
+        let mut s = opened(fixture);
+        for when in ["opened", "computed again"] {
+            let got = plate(&mut s, when);
+            assert!((got - volume).abs() < 1e-3, "{fixture}, {when}: {got}, not {volume}");
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+    }
+}
