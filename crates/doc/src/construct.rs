@@ -845,18 +845,7 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             if let Some(v) = edges.as_deref().and_then(|names| named_vertex(ctx.st, *at, names)) {
                 return Ok(v);
             }
-            let mut best: Option<(f64, Vec3)> = None;
-            for b in bodies(ctx.st) {
-                let tol = (b.body.size() * 1e-3).max(1e-3);
-                let Ok(ends) = b.body.edge_ends(tol) else { continue };
-                for v in ends.into_iter().flatten() {
-                    let d = v.dist(*at);
-                    if best.is_none_or(|(bd, _)| d < bd) {
-                        best = Some((d, v));
-                    }
-                }
-            }
-            best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
+            nearest_corner(ctx.st, *at).map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
         }
         GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Point(p) => Ok(*p),
@@ -1114,11 +1103,17 @@ fn corner_body<'a>(st: &'a ModelState, at: Vec3, edges: Option<&[String]>) -> Op
     {
         return bodies(st).find(|b| names.first().is_some_and(|n| crate::name_lookup::locate_edge(b, n, at).is_ok()));
     }
-    let reach = |b: &ModelBody| {
-        let ends = b.body.edge_ends((b.body.size() * 1e-3).max(1e-3)).ok()?;
-        ends.into_iter().flatten().map(|v| v.dist(at)).min_by(f64::total_cmp)
-    };
-    bodies(st).filter_map(|b| Some((reach(b)?, b))).min_by(|(x, _), (y, _)| x.total_cmp(y)).map(|(_, b)| b)
+    nearest_corner(st, at).map(|(b, _)| b)
+}
+
+/// The corner nearest `at`, an end of an edge of any body, with the body that has it: of corners
+/// equally near, the first body's. A body whose edges can't be read is passed over.
+fn nearest_corner(st: &ModelState, at: Vec3) -> Option<(&ModelBody, Vec3)> {
+    let corners = bodies(st).flat_map(|b| {
+        let ends = b.body.edge_ends((b.body.size() * 1e-3).max(1e-3)).unwrap_or_default();
+        ends.into_iter().flatten().map(move |v| ((b, v), v))
+    });
+    cad_geom::vec_geom::nearest_point(corners, at)
 }
 
 /// The point `p` of the frame `from`, as the frame `to` has it.
