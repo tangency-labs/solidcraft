@@ -151,7 +151,7 @@ pub(crate) fn show(app: &mut crate::SolveApp, ctx: &egui::Context, viewport: egu
         match action {
             StatusAction::Clear(id) => fixture.items.retain(|item| item.id != id),
             StatusAction::ClearAll => fixture.items.clear(),
-            StatusAction::Edit(_) => {}
+            StatusAction::Edit(_) | StatusAction::ToggleVisibility(_) => {}
         }
     }
 }

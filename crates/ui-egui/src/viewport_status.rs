@@ -136,6 +136,20 @@ pub(crate) fn direction(value: [f64; 3]) -> String {
     format!("({x:.2}, {y:.2}, {z:.2})")
 }
 
+// The engine reports active effects only. Keep a return control only when the floating
+// eye hid the folder. Closing the row or hiding the folder from the Browser stays final.
+fn effects(app: &SolveApp) -> Vec<Effect> {
+    let mut items = app.session.status_items();
+    if app.session.section_paused
+        && app.session.section.is_empty()
+        && let Some(id) = app.session.section_folder.as_ref().and_then(|ids| ids.first())
+        && let Some(plane) = app.session.section_hidden.iter().find(|p| p.id == *id)
+    {
+        items.push(Effect::section(plane, app.session.section_hatch));
+    }
+    items
+}
+
 pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem> {
     let (node, controls) = description(app, effect)?;
     controls.item(node)
@@ -170,14 +184,16 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
     } else {
         Text::User(crate::toolbar::persistent_button_name(app, command))
     };
+    let section = effect.id == StatusId::Section;
+    let paused = section && app.session.section.is_empty();
     let node = crate::modules::viewport_overlay::status_node(&id, name, setting, false, false)?;
     Some((
         node,
         StatusControls {
             id,
-            kind: StatusKind::Mode,
-            has_key: if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
-            editable: if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
+            kind: if section { StatusKind::Visibility(!paused) } else { StatusKind::Mode },
+            has_key: !paused && if app.preferences.viewport_status_details { effect.has_details() } else { effect.has_key },
+            editable: !paused && if app.preferences.viewport_status_details { effect.has_details() } else { effect.id == StatusId::Section },
             // Escape never ends an isolation; its own key does (#8120).
             clear_key: (effect.id == StatusId::Isolate).then(|| crate::keymap::display_for(app, "browser.unisolate")).flatten(),
         },
@@ -185,6 +201,10 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
 }
 
 fn clear(app: &mut SolveApp, effect: &Effect) {
+    if effect.id == StatusId::Section && app.session.section.is_empty() {
+        app.session.section_paused = false;
+        return;
+    }
     // Closing the section hides its planes (the Analysis folder's eye), keeping them in the
     // browser to show or edit again; the folder's menu turns the section off for good.
     let (command, params) = if effect.id == StatusId::Section {
@@ -249,7 +269,7 @@ pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
         app.viewport_status.focus_field = None;
     }
     app.viewport_status.live_details = app.preferences.viewport_status_details;
-    let items: Vec<_> = app.session.status_items().iter().filter_map(|effect| presentation(app, effect)).collect();
+    let items: Vec<_> = effects(app).iter().filter_map(|effect| presentation(app, effect)).collect();
     if app.viewport_status.open_key.as_ref().is_some_and(|open| !items.iter().any(|item| item.has_key && &item.id == open)) {
         ui_kit::dismiss_details_popups(ctx);
         if ui_kit::details_field_owns_focus(ctx) || ui_kit::details_control_owns_focus(ctx) {
@@ -299,7 +319,7 @@ pub(crate) fn describe_item(item: &StatusItem, fixture: bool) -> Option<(crate::
 }
 
 pub(crate) fn described(app: &SolveApp) -> Vec<crate::ui_intent::Node> {
-    app.session.status_items().iter().filter_map(|effect| description(app, effect).map(|(node, _)| node)).collect()
+    effects(app).iter().filter_map(|effect| description(app, effect).map(|(node, _)| node)).collect()
 }
 
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect) {
@@ -309,7 +329,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         app.viewport_status.open_key = None;
         return;
     }
-    let effects = app.session.status_items();
+    let effects = effects(app);
     // With the analysis and section statuses off only the Isolation pill shows: its card may stay open.
     if !app.preferences.viewport_analysis_status && !app.preferences.viewport_section_status && !isolate_pill(app) {
         app.viewport_status.open_key = None;
@@ -408,8 +428,22 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
 /// Resolve requests against current represented effects, never a menu-open snapshot.
 pub(crate) fn dispatch(app: &mut SolveApp, actions: Vec<StatusAction>) {
     for action in actions {
-        let effects: Vec<_> = app.session.status_items().into_iter().filter(|effect| presentation(app, effect).is_some()).collect();
+        let effects: Vec<_> = effects(app).into_iter().filter(|effect| presentation(app, effect).is_some()).collect();
         match action {
+            StatusAction::ToggleVisibility(id) => {
+                if effects.iter().any(|e| e.id == StatusId::Section && identity(e) == id) {
+                    let show = app.session.section.is_empty();
+                    match app.run("inspect.section", serde_json::json!({"folder": show})) {
+                        Ok(_) => {
+                            app.session.section_paused = !show;
+                            if app.viewport_status.open_key.as_ref() == Some(&id) {
+                                app.viewport_status.close_details();
+                            }
+                        }
+                        Err(error) => app.set_status(error, true),
+                    }
+                }
+            }
             StatusAction::ClearAll => {
                 for effect in effects {
                     clear(app, &effect);

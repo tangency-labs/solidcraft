@@ -142,6 +142,9 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.status_slot(crate::status_items::StatusId::Section, !s.section.is_empty());
+    if s.section_folder.as_ref().is_none_or(Vec::is_empty) {
+        s.section_paused = false;
+    }
     // A plane made or brought on show makes the section the newest effect.
     if !made.is_null() || s.section.iter().any(|c| !before.contains(&c.id)) {
         s.status_activated(crate::status_items::StatusId::Section);
@@ -692,6 +695,7 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
 /// shows again, with the planes it hid.
 fn add_planes(s: &mut Session, state: &crate::SectionState, cmd: &str) -> Result<()> {
     if let Some(back) = s.section_folder.take() {
+        s.section_paused = false;
         set_shown(s, &back, true);
     }
     let same =

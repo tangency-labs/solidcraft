@@ -276,6 +276,35 @@ fn file_cards_scroll_into_view_with_tab_and_shift_tab() {
     }
 }
 
+#[test]
+fn floating_section_eye_shows_keyboard_focus_and_toggles() {
+    let ctx = context();
+    install_keyboard_focus(&ctx);
+    let item = StatusItem {
+        id: "section".into(),
+        kind: StatusKind::Visibility(true),
+        name: "Section".into(),
+        setting: String::new(),
+        editable: false,
+        has_key: false,
+        clear_key: None,
+    };
+    let draw = |events| {
+        let mut action = None;
+        let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            action = viewport_status_item(ui, &item, &mut StatusPresentation::default()).1;
+        });
+        let t = solidcraft_theme::Tokens::get();
+        let radius = (t.space_24 - t.space_4) / 2.0 + t.space_2;
+        let ring = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius == radius && c.stroke.width > 0.0));
+        (ring, action)
+    };
+    assert!(!draw(vec![]).0);
+    draw(key(egui::Key::Tab, false));
+    assert!(draw(vec![]).0);
+    assert_eq!(draw(key(egui::Key::Enter, false)).1, Some(StatusAction::ToggleVisibility(item.id.clone())));
+}
+
 /// A form box and a table cell that open and are handed the keyboard (a value opened for
 /// editing, a name asked for) select their text, so typing replaces it (T-7754); a caret the code
 /// placed itself stays, a box shown all along keeps its caret, and a click into the box still puts
