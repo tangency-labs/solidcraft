@@ -154,6 +154,9 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     // Opens, updates and saves the designs above a design, each in a session of its own, never
     // this one (a dry run, the default, saves none).
     "assembly.propagate",
+    // Reads and writes files only. To another folder, it writes the design again with its links
+    // changed, saved model included: seconds for a file of a few hundred megabytes.
+    "file.copy",
     "file.export",
     "file.export_3mf",
     "file.export_mjcf",
@@ -418,6 +421,27 @@ fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
     }
     let (command, params) = executed(&req.params)?;
     spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id)).map(|id| (id, params))
+}
+
+/// Whether `req` waits for a `file.copy` sent before it to the same design, still among
+/// `answering`: it may write, move or remove a design file, or is a copy itself. A design copied and
+/// then saved is copied as it was before that save, as when the copy held the window.
+pub(crate) fn waits_for_a_file_copy<'a>(req: &ControlRequest, answering: impl IntoIterator<Item = &'a ControlJob>) -> bool {
+    if !answering.into_iter().any(|job| exporting(&job.req).is_some_and(|(id, _)| id == "file.copy")) {
+        return false;
+    }
+    let writes = |command: &str, params: &Value| {
+        let Some(id) = spec_id(command) else { return false };
+        matches!(id, "assembly.propagate" | "component.extract" | "component.finish_edit" | "file.copy" | "file.move" | "file.trash")
+            || id.starts_with("component.save")
+            || (!ANSWERED_ON_A_COPY.contains(&id)
+                && solidcraft_engine::control_pending::command_effect(id, params) == solidcraft_control::Effect::WritesFile)
+    };
+    match req.method.as_str() {
+        "engine.execute" | "command" => executed(&req.params).is_some_and(|(command, params)| writes(command, &params)),
+        "engine.batch" | "engine.script" => batch_runs(&req.params).iter().flatten().any(|(command, params)| writes(command, params)),
+        _ => false,
+    }
 }
 
 /// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
@@ -2143,7 +2167,7 @@ impl SolveApp {
         let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone()));
         let inspection = (id == "plugin.inspect").then(|| (self.session.uid, next_plugin_inspection()));
         #[cfg(test)]
-        let gate = inspection.and(self.apply_gate.clone());
+        let gate = self.apply_gate.clone().filter(|_| inspection.is_some() || id == "file.copy");
         let rx = spawn(scope, progress_of(&req.ticket), move || {
             #[cfg(test)]
             if let Some(gate) = gate {
@@ -3018,6 +3042,9 @@ impl SolveApp {
                     // A request cancelled while it waited is answered now: it does not wait for an
                     // answering place or for the checks.
                     check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
+                    if slot.jobs.chat_jobs.held.front().is_some_and(|r| waits_for_a_file_copy(r, &slot.jobs.chat_jobs.answering)) {
+                        break;
+                    }
                     if apply_off_thread.is_some()
                         && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
                         && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
@@ -3353,7 +3380,7 @@ fn answer_on_a_copy_for(
     let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone()));
     let inspection = (id == "plugin.inspect").then(|| (slot.session.uid, next_plugin_inspection()));
     #[cfg(test)]
-    let gate = inspection.and(apply_gate.clone());
+    let gate = apply_gate.clone().filter(|_| inspection.is_some() || id == "file.copy");
     let rx = spawn(scope, progress_of(&req.ticket), move || {
         #[cfg(test)]
         if let Some(gate) = gate {
