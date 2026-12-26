@@ -201,11 +201,11 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
     }))
 }
 
-/// Whether a chamfer on `made` is not the one asked, by its cut: none of the points across that one's
-/// face is on the body.
+/// Whether a chamfer on `made` is not the one asked, by its cut: none of the points of that one's
+/// face, all along its edge, is on the body.
 fn elsewhere(made: &Body, cuts: &[SizedChamferCut]) -> Result<bool> {
     'each: for cut in cuts {
-        for p in cut.on_chamfer {
+        for p in cut.on_chamfer() {
             if made.classify_point([p.x, p.y, p.z])? == PointClass::OnBoundary {
                 continue 'each;
             }

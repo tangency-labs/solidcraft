@@ -261,3 +261,31 @@ fn a_chamfer_that_ends_at_a_cross_hole_is_built_past_where_the_hole_breaks_out()
         |low: bool| (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).any(|v| (v.x - x).det_hypot(v.y - y) < 1e-4 && (v.z < 3.6) == low);
     assert!(!upright(true) && upright(false), "the edge under the hole is gone, the one over it stays");
 }
+
+/// #41202: a side edge and an end edge of a flat in one chamfer on a shaft so short that the end's
+/// chamfer reaches past the middle of the side edge. The side's chamfer is there on the rest of the
+/// edge, so it is no chamfer of another size: the part is what the two chamfers leave, each made alone.
+#[test]
+fn a_chamfer_of_a_short_flat_whose_ends_reach_past_its_middle_is_built() {
+    let (side, end) = (json!([-1.9053870997778897, 3.16, 0.585]), json!([0, 3.16, 1.17]));
+    let part = |s: &mut Session, name: &str, edges: Value| {
+        run(
+            s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 3.69, "height": 1.17, "operation": "new", "body_name": name}),
+        );
+        let flat = json!({"corner": [-25, 3.16, -1], "length": 50, "width": 25, "height": 3.17, "operation": "cut", "targets": [name]});
+        run(s, "solid.box", flat);
+        run(s, "solid.chamfer", json!({"edges": edges, "distance": 0.61, "distance2": 1.046}));
+    };
+    let mut both = Session::default();
+    part(&mut both, "A", json!([side, end]));
+    let mut alone = Session::default();
+    part(&mut alone, "A", json!([side]));
+    run(&mut alone, "solid.move", json!({"bodies": ["A"], "translate": [100, 0, 0]}));
+    part(&mut alone, "B", json!([end]));
+    run(&mut alone, "solid.move", json!({"bodies": ["A"], "translate": [-100, 0, 0]}));
+    run(&mut alone, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
+    let (got, want) = (volume(&mut both), volume(&mut alone));
+    assert!((got - want).abs() < 1e-6 && (want - 46.984695).abs() < 1e-5, "{got} against {want}");
+}
