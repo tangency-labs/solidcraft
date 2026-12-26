@@ -573,6 +573,115 @@ fn point_edit_in_a_moved_component_names_the_edge_where_it_is_shown() {
     assert!(near(point(&s, "Hub"), Vec3::new(110.0, 0.0, 10.0)), "edited: {:?}", point(&s, "Hub"));
 }
 
+/// tangency-labs/solidcore#3641: an edge pick beside another body names the nearest body's edge
+/// instead of the first body whose edge lies within 1% of its size, and honours an explicit `body`
+/// when edges meet.
+#[test]
+fn a_round_edge_beside_another_body_keeps_its_own_centre() {
+    // 1. Plate then cylinder: pick on the cylinder rim, 0.5 mm from the plate's straight edge.
+    //    Both body creation orders must name the cylinder rim and place the centre at base + height.
+    for cylinder_first in [false, true] {
+        let mut s = crate::session();
+        if cylinder_first {
+            run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [105.5, 50, 0]}));
+            run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+        } else {
+            run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+            run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [105.5, 50, 0]}));
+        }
+        let pick = json!({"edge": [100.5, 50, 10]});
+        run(&mut s, "construct.point.center", json!({"of": pick, "name": "Hub"}));
+        let want = Vec3::new(105.5, 50.0, 10.0);
+        assert!(near(point(&s, "Hub"), want), "cylinder_first={cylinder_first}: {:?}", point(&s, "Hub"));
+        let cyl_prefix = if cylinder_first { "\"name\":\"F1:" } else { "\"name\":\"F2:" };
+        let def = run(&mut s, "timeline.inspect", json!({"feature": "Hub"}))["definition"].to_string();
+        assert!(def.contains(cyl_prefix), "cylinder_first={cylinder_first}: {def}");
+
+        if !cylinder_first {
+            // Undo/redo actually removes and restores `Hub` itself, and save/reopen preserves it.
+            run(&mut s, "edit.undo", json!({}));
+            assert!(construction_points(&s).iter().all(|p| p.1 != "Hub"), "undo must remove Hub");
+            run(&mut s, "edit.redo", json!({}));
+            assert!(near(point(&s, "Hub"), want), "redo: {:?}", point(&s, "Hub"));
+            let saved = s.doc.to_json();
+            let mut reopened = crate::session();
+            reopened.doc = solidcraft_doc::Document::from_json(&saved).unwrap().into();
+            reopened.refresh();
+            assert!(near(point(&reopened, "Hub"), want), "reopened: {:?}", point(&reopened, "Hub"));
+        }
+
+        // Along-path on the same pick stays on the cylinder rim (radius 5 around `want`), and
+        // Axis Through Edge refuses the circular edge instead of taking the plate's straight edge.
+        run(&mut s, "construct.point.along_path", json!({"path": pick, "t": 0.5, "name": "OnRim"}));
+        let on_rim = point(&s, "OnRim");
+        assert!((on_rim.z - 10.0).abs() < 1e-3 && (on_rim.dist(want) - 5.0).abs() < 1e-3, "cylinder_first={cylinder_first}: {on_rim:?}");
+        let err = s.execute("construct.axis.edge", &json!({"edge": pick, "name": "NotStraight"})).unwrap_err().to_string();
+        assert!(err.contains("not straight"), "cylinder_first={cylinder_first}: {err}");
+    }
+
+    // 2. Two cylinders (r=40, then r=5): a pick on the smaller rim 0.5 mm from the larger rim
+    //    must not silently name the larger cylinder's rim and return (0, 0, 10).
+    for small_first in [false, true] {
+        let mut s = crate::session();
+        if small_first {
+            run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [45.5, 0, 0]}));
+            run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 10, "base": [0, 0, 0]}));
+        } else {
+            run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 10, "base": [0, 0, 0]}));
+            run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [45.5, 0, 0]}));
+        }
+        run(&mut s, "construct.point.center", json!({"of": {"edge": [40.5, 0, 10]}, "name": "SmallHub"}));
+        assert!(near(point(&s, "SmallHub"), Vec3::new(45.5, 0.0, 10.0)), "small_first={small_first}: {:?}", point(&s, "SmallHub"));
+    }
+
+    // 3. Coincident point on two tangent rims: `body` chooses which rim is named; an exact tie
+    //    with no `body` keeps the first body; a `body` with no edge there falls back to the nearest.
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [0, 0, 0], "body_name": "Left"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [10, 0, 0], "body_name": "Right"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [100, 0, 0], "body_name": "Far"}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [5, 0, 10], "body": "Left"}, "name": "OnLeft"}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [5, 0, 10], "body": "Right"}, "name": "OnRight"}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [5, 0, 10]}, "name": "Tie"}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [15, 0, 10], "body": "Far"}, "name": "Fallback"}));
+    assert!(near(point(&s, "OnLeft"), Vec3::new(0.0, 0.0, 10.0)), "OnLeft: {:?}", point(&s, "OnLeft"));
+    assert!(near(point(&s, "OnRight"), Vec3::new(10.0, 0.0, 10.0)), "OnRight: {:?}", point(&s, "OnRight"));
+    assert!(near(point(&s, "Tie"), Vec3::new(0.0, 0.0, 10.0)), "Tie: {:?}", point(&s, "Tie"));
+    assert!(near(point(&s, "Fallback"), Vec3::new(10.0, 0.0, 10.0)), "Fallback: {:?}", point(&s, "Fallback"));
+
+    // 4. Curved rim very close to a straight edge: exact curve distance (0) beats a nearby straight
+    //    edge (0.145 mm) even when the cylinder's display polyline has a larger chord error.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 10, "base": [200.02, 50, 0]}));
+    let theta = std::f64::consts::PI + 0.05;
+    let at = [200.02 + 100.0 * theta.det_cos(), 50.0 + 100.0 * theta.det_sin(), 10.0];
+    run(&mut s, "construct.point.center", json!({"of": {"edge": at}, "name": "LargeRim"}));
+    assert!(near(point(&s, "LargeRim"), Vec3::new(200.02, 50.0, 10.0)), "LargeRim: {:?}", point(&s, "LargeRim"));
+
+    // 5. Editing an earlier feature moves the cylinder and the named centre follows it.
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "10"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": "H", "base": [105.5, 50, 0]}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [100.5, 50, 10]}, "name": "Follow"}));
+    assert!(near(point(&s, "Follow"), Vec3::new(105.5, 50.0, 10.0)), "before edit: {:?}", point(&s, "Follow"));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "25"}));
+    assert!(near(point(&s, "Follow"), Vec3::new(105.5, 50.0, 25.0)), "after edit: {:?}", point(&s, "Follow"));
+
+    // 6. Three bodies: a farther earlier body (1.8 * tol) must not mask a second body (0.9 * tol)
+    //    that ties the global nearest (0) within body tolerance.
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [0, 0, 0]}));
+    let tol = s.model.state().bodies[0].body.tolerance().max(1e-7);
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [-5.0 - 1.8 * tol, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [0, 5.0 + 0.9 * tol, 0]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [5.0, 0, 0]}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [0, 0, 10]}, "name": "GlobalTie"}));
+    assert!(near(point(&s, "GlobalTie"), Vec3::new(0.0, 5.0, 10.0)), "GlobalTie: {:?}", point(&s, "GlobalTie"));
+}
+
 /// In a moved component, an edit of a point along a path takes the new edge where it is shown.
 #[test]
 fn point_along_a_path_edit_in_a_moved_component_takes_the_edge_where_it_is_shown() {
