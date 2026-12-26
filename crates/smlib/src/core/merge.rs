@@ -9,6 +9,7 @@
 //! `SmBrep::RemoveTopologicalEdgesAndVertices` keeping the edges picked by point or named by
 //! index.
 
+use solidcore::topology::brep::p2::{cover_widest_tolerance, create_missing_uv_trim_curves};
 use solidcore_ops::Contract;
 use solidcore_ops::pick::Miss;
 use solidcore_ops::stitch::{KeptEdges, MergeOptions};
@@ -16,6 +17,7 @@ use solidcore_ops::stitch::{KeptEdges, MergeOptions};
 use super::Body;
 use super::blend::{points_ok, tolerance_ok};
 use super::call::ops_as;
+use super::with_body;
 use crate::{Error, Result};
 
 /// `smlib_stitch`: the faces of a copy of `body` sewn along the vertices and edges that coincide
@@ -39,6 +41,18 @@ pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, boo
 /// [`stitch`] of the faces a file's import read ([`solidcore_ops::stitch::stitch_imported`]).
 pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_imported)
+}
+
+/// Gives `body` the UV trims its uses lack, as writing it out does, and raises its tolerance over
+/// the edges that widens (`cover_widest_tolerance`). A trim that cannot be built leaves the
+/// tolerance as it is: writing the body out builds the same trims and says why.
+pub(crate) fn cover_trims(body: &Body) -> Result<()> {
+    with_body("CoverTrims", body, |k, b| {
+        if create_missing_uv_trim_curves(k, b).is_ok() {
+            cover_widest_tolerance(k, b)?;
+        }
+        Ok(())
+    })
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.

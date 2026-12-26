@@ -43,6 +43,14 @@ impl Brep {
         r
     }
 
+    /// This body as it is written out, its tolerance over its widest edge. Writing a body out
+    /// gives each use of an edge the UV trim it lacks, and a trim widens its edge to twice the
+    /// trim's distance from it: past what [`Brep::stitch`] raised the body's tolerance over, where
+    /// the stitch closed a gap that wide (#39292).
+    pub fn cover_trims(&self) -> Result<()> {
+        core::merge::cover_trims(self.core())
+    }
+
     /// A sheet of one face on the B-spline surface a control net gives, over its whole natural
     /// box (`solidcore_ops::net_sheet::sheet_from_net`: `points[i][j]` the point of u index `i`
     /// and v index `j`, `degree` `[u, v]`, full knot vectors or none for clamped uniform, weights

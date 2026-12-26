@@ -86,6 +86,71 @@ fn a_blend_between_two_blocks_outlines_keeps_building() {
     assert!((1536.0..6144.0).contains(&got), "the blend holds {got}");
 }
 
+/// #39292: the same two blocks, their outlines picked from any of the four edges first on both. From
+/// the right one (the issue's script) the feature's check refused the sewn body. Every order gives
+/// one solid of the same volume, 6189.6 ± 0.2 (worked out at the kernel's test of the same blend),
+/// with "Certify geometry" off, as in a new design.
+#[test]
+fn a_blend_between_two_blocks_outlines_builds_from_any_first_edge() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for first in 0..4 {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            run(&mut s, "solid.box", json!({"corner": [-8, -6.4, 0], "length": 16, "width": 12.8, "height": 10, "body_name": "Low"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-4, -3.2, 40], "length": 8, "width": 6.4, "height": 10, "operation": "new", "body_name": "High"}),
+            );
+            let rim = |x: f64, y: f64, z: f64| {
+                let mut picks = [[x, 0.0, z], [0.0, y, z], [-x, 0.0, z], [0.0, -y, z]];
+                picks.rotate_left(first);
+                json!(picks)
+            };
+            run(
+                &mut s,
+                "surface.blend",
+                json!({
+                    "from": {"body": "Low", "edges": rim(8.0, 6.4, 10.0)},
+                    "to": {"body": "High", "edges": rim(4.0, 3.2, 40.0)},
+                    "continuity": ["g3", "g3"],
+                    "stitch": true
+                }),
+            );
+            assert_eq!(s.model.state().bodies.len(), 1, "from edge {first}: one solid");
+            let got = volume(&mut s);
+            assert!((got - 6189.6).abs() < 0.2, "from edge {first}: {got}");
+        }
+    });
+}
+
+/// #39292: `two-outlines-blend-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run
+/// --validation off --save`), holds the blend above picked from the right edge first on both blocks.
+/// With its check on, 0.72.0 refused that body: its edges are up to 0.353 wide, over 1000 times the
+/// tolerance it was saved with. Opened under the same mode it is shown as saved, and the rebuild is
+/// the same shape with the tolerance its edges need (the make family's pending result version,
+/// `make-stitch-tolerance-over-its-trims.txt`), so nothing is said and the full check passes.
+#[test]
+fn a_blend_between_two_blocks_outlines_saved_by_0_72_0_rebuilds_with_the_tolerance_its_edges_need() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-outlines-blend-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    opened.set_validation(solidcraft_kernel::Validation::Off);
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let checked = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "one solid");
+        solidcraft_kernel::detach_kept(&state.bodies[0].body).run()
+    };
+    let got = volume(&mut opened);
+    assert!((got - 6189.6).abs() < 0.2, "as saved: {got}");
+    assert!(checked(&opened).is_err(), "the body as 0.72.0 saved it fails the check");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    let got = volume(&mut opened);
+    assert!((got - 6189.6).abs() < 0.2, "rebuilt: {got}");
+    checked(&opened).unwrap_or_else(|e| panic!("rebuilt: {e}"));
+}
+
 /// #38505: `coaxial-rims-blend-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --allow-errors --save`), holds two upright cylinders on the z axis, Low of radius 4 from z = 0 and
 /// High of radius 18 and height 10 from z = 15, and a stitched G0 Blend Surface (Joint) from Low's top

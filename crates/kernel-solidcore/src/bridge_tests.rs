@@ -594,6 +594,45 @@ fn a_tangent_blend_between_coaxial_round_rims_holds_its_sections_volume() {
     assert!((volume - want).abs() < 0.06, "volume {volume}, {want} by its cross-section");
 }
 
+/// #39292: a 16 x 12.8 block and an 8 x 6.4 one 30 above it, both centred on the z axis, their
+/// facing outlines blended and stitched. Which edge each side is picked from first does not decide
+/// whether it builds: the sewn body's check, as every later step reads the body, passes for each.
+/// An edge the stitch had left without a trim was widened to 0.353 as the body was written out,
+/// after the body's tolerance was raised for edges of 0.18, and the check refused that.
+///
+/// The sections of the G0 blend run straight from the large outline to its half, so at height
+/// `30 v` the blend holds `A (1 - v / 2)^2`, 17.5 `A` in all. `A` is the area inside the closed
+/// cubic through 40 even stations round the large outline, 205.2864 mm2 (0.4864 more than the
+/// rectangle: the cubic swings out beside two corners and cuts the other two). With the blocks'
+/// 2048 and 512 that is 6152.512 mm3.
+///
+/// A G3 section has the outline's scale `1 - s / 2`, `s` the degree 7 Bezier of four zeros and four
+/// ones, and leaves both blocks along z at a third of its chord. The chord is from 30.17 to 30.43
+/// round the outline: 17.6797 to 17.6813 `A` in all, 6189.41 to 6189.73 mm3 with the blocks.
+#[test]
+fn a_blend_between_two_outlines_builds_from_any_first_edge() {
+    let low = box_solid(Vec3::new(-8.0, -6.4, 0.0), Vec3::new(8.0, 6.4, 10.0)).unwrap();
+    let high = box_solid(Vec3::new(-4.0, -3.2, 40.0), Vec3::new(4.0, 3.2, 50.0)).unwrap();
+    // the outline's edges from the `first` on: right, back, left, front
+    let from = |x: f64, y: f64, z: f64, first: usize| {
+        let mut picks = [Vec3::new(x, 0.0, z), Vec3::new(0.0, y, z), Vec3::new(-x, 0.0, z), Vec3::new(0.0, -y, z)];
+        picks.rotate_left(first);
+        picks
+    };
+    for (order, want, within) in [(Continuity::G0, 6152.512, 0.05), (Continuity::G3, 6189.6, 0.2)] {
+        for (a, b) in [(0, 0), (1, 1), (2, 2), (3, 3), (0, 1), (1, 0), (2, 3), (3, 2)] {
+            let case = format!("{order:?}, picked from {a} and {b}");
+            let (made, _) =
+                blend_between(&low, &from(8.0, 6.4, 10.0, a), &high, &from(4.0, 3.2, 40.0, b), [order; 2], [0.0, 0.0], None, None, 41, true)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+            crate::validation::detach_kept(&made).run().unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!((made.face_count(), made.edge_count(), made.vertex_count()), (11, 25, 16), "{case}");
+            let volume = made.volume_at(1e-6).unwrap();
+            assert!((volume - want).abs() < within, "{case}: volume {volume}, {want} by its sections");
+        }
+    }
+}
+
 /// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
 /// long edges only is refused with the two picks named, the gap measured and the edge between
 /// them pointed out; picking that edge too chains all three.
