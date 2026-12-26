@@ -1322,7 +1322,10 @@ handle's logical `index`, evaluated `world: [x, y, z]` in millimetres, and `scre
 The world and screen positions are captured together during the last viewport paint.
 `edits` is `surface`, or `cage` while the Form's control cage is edited (`ui.set`
 `formsCage: true`, the panel's Edit: Cage): `vertices` and `edges` then give the control
-points and cage lines, whether or not the Form hides them.
+points and cage lines, whether or not the Form hides them. `cage_only` is true while the
+Form is drawn as its cage's faces in place of the surface (`ui.set` `formsCageOnly: true`
+with `formsCage: true`, the panel's Display → Cage only; not while an insertion tool, a
+tool panel or an extrusion preview is on); `combination.ready` is then false.
 Commands can complete before that paint; poll until the released extrusion is inactive
 and the CAD display and context are settled before measuring a finished gesture. These
 positions describe the evaluated editing handles; CAD fitting has its own tolerance checks.
