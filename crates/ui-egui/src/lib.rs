@@ -2944,6 +2944,17 @@ impl SolveApp {
                         self.set_status(w.to_string(), false);
                     }
                 }
+                // Saved items an edit or a delete took away are not selected: say how many.
+                "named_selection.apply" => {
+                    if let (Some(name), Some(skipped)) = (v.get("selection").and_then(Value::as_str), v.get("skipped").and_then(Value::as_u64))
+                        && skipped > 0
+                    {
+                        use i18n::LocaleNames as _;
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        let status = tr!(language, "ui.named_selection_skipped", name = &language.given_name(name), count = &skipped.to_string());
+                        self.set_localized_status(status, false);
+                    }
+                }
                 // What a paste left out (a body transfer) or left attached outside the copy: the
                 // features are pasted, so nothing else would say it.
                 "timeline.paste" => {
