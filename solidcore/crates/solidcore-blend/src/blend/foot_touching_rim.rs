@@ -144,7 +144,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], angle: f64) -> Result<O
     if picked.len() < 3 {
         return Ok(None);
     }
-    let mut ends: Vec<Vec<VertexId>> = Vec::with_capacity(picked.len());
+    let mut ends: Vec<Vec<VertexId>> = Vec::new();
     let mut at: Vec<VertexId> = Vec::new();
     for &e in picked {
         let (start, end) = edge::start_end_vertices(b, e)?;
@@ -168,7 +168,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], angle: f64) -> Result<O
     if crowded.is_empty() {
         return Ok(None);
     }
-    let mut concave = Vec::with_capacity(picked.len());
+    let mut concave = Vec::new();
     for &e in picked {
         concave.push(is_concave_edge(k, b, e)?);
     }
@@ -241,11 +241,11 @@ pub fn lying_on(
     tolerance: f64,
 ) -> Result<Vec<Option<usize>>> {
     let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(tolerance);
-    let mut concave = Vec::with_capacity(picked.len());
+    let mut concave = Vec::new();
     for &e in picked {
         concave.push(is_concave_edge(k, b, e)?);
     }
-    let mut out = Vec::with_capacity(middles.len());
+    let mut out = Vec::new();
     for middle in middles {
         let mut found = None;
         if let Some((p, turn)) = middle {
