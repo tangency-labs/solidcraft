@@ -2212,6 +2212,25 @@ impl Sketch {
         self.update_link_from(id, geom, names, pieces, false, false)
     }
 
+    /// Whether the splines of link `id` lie where `before` holds them: every place looked at along
+    /// a held one is on one of these, within a thousandth of the size of the held ones together. The
+    /// source has not changed then, however many points it is read with.
+    pub fn link_splines_lie_as_in(&self, before: &Sketch, id: &str) -> bool {
+        let splines = |sk: &Sketch| -> Vec<Vec<Vec2>> {
+            let curves = sk.link_curves(id).into_iter();
+            curves.filter(|c| sk.curves.get(*c).is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. }))).map(|c| sk.polyline(c)).collect()
+        };
+        let (held, fresh) = (splines(before), splines(self));
+        let within: solidcraft_geom::Aabb2 = held.iter().flatten().copied().collect();
+        let near = 1e-3 * (within.max.x - within.min.x).max(within.max.y - within.min.y);
+        let off = |p: Vec2, a: Vec2, b: Vec2| {
+            let (along, long) = (b - a, (b - a).dot(b - a));
+            p.dist(a + along * if long > 0.0 { ((p - a).dot(along) / long).clamp(0.0, 1.0) } else { 0.0 })
+        };
+        let on = |p: Vec2| fresh.iter().any(|line| line.iter().zip(line.iter().skip(1)).any(|(a, b)| off(p, *a, *b) <= near));
+        near.is_finite() && !held.is_empty() && held.iter().all(|line| line.len() > 1 && line.iter().step_by(line.len().div_ceil(64)).all(|p| on(*p)))
+    }
+
     /// [`Sketch::update_link_named_pieces`] that also takes a spline of an Intersect section for a
     /// held one by the course it runs through the section, whatever number of points it is read
     /// with (#41430): the held one's id stays, where the other gives the spline a new one. Only

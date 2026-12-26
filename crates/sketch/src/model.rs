@@ -1364,6 +1364,17 @@ impl Sketch {
         self.next_id(prefix, None)
     }
 
+    /// Number the next curves as `before` would, after a rebuild that gave every new curve the id
+    /// of a held one and so used no number up: what comes back next gets the ids it got before.
+    /// Points keep their numbers.
+    pub fn number_curves_as(&mut self, before: &Sketch) {
+        let points = self.counters.get("p").copied();
+        self.counters.clone_from(&before.counters);
+        if let Some(points) = points {
+            self.counters.insert("p".into(), points);
+        }
+    }
+
     /// Reserve many identities with the same counters as `fresh`, indexing taken ids once.
     pub fn fresh_ids_on_load(&mut self, prefix: &str, count: usize) -> Result<Vec<String>> {
         let mut taken: HashSet<String> = self.all_ids().map(str::to_owned).collect();
