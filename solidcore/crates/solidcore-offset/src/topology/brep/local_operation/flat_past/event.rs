@@ -223,7 +223,13 @@ fn begins_beyond(
 
 /// The least and the greatest of the heights of edge `e` over the point `from` the way `along`,
 /// and those of its two ends; `None` for an edge with no curve.
-fn heights(k: &Kernel, b: &Brep, e: EdgeId, from: Point3, along: Vec3) -> Result<Option<[f64; 4]>> {
+pub(super) fn heights(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    from: Point3,
+    along: Vec3,
+) -> Result<Option<[f64; 4]>> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };

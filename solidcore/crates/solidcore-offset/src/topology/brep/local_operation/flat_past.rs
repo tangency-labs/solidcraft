@@ -1283,6 +1283,22 @@ fn on_upright(on: &AnalyticSupport, p: Point3) -> Result<Point3> {
     Ok(level + (p - level).unitize()? * *radius)
 }
 
+/// Whether the wall `f` goes no higher than a face on another level of the body that it meets
+/// (the riser below a step).
+fn ends_at_a_level(k: &Kernel, b: &Brep, m: &Moved<'_>, f: FaceId) -> Result<bool> {
+    let (mut top, mut level) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for e in face4::edges(b, f, None, false, None)? {
+        let Some([_, high, ..]) = event::heights(k, b, e, m.origin, m.n)? else {
+            return Ok(false);
+        };
+        top = top.max(high);
+        if edge::faces(b, e, None)?.iter().any(|g| m.level.contains(g)) {
+            level = level.max(high);
+        }
+    }
+    Ok(level > f64::NEG_INFINITY && top - level <= m.tol)
+}
+
 /// Whether, on the way out, a hole beside the moved faces closes over the foot of a wall that
 /// none of them has an edge on: at the old plane the hole has taken all of that wall (the side of
 /// a tooth, drilled into at its corner, or a chamfer narrower than the hole through it). The wall
@@ -1293,8 +1309,9 @@ fn on_upright(on: &AnalyticSupport, p: Point3) -> Result<Point3> {
 /// goes past that place. So its foot is told whole, not at some points of it: in stretches, each
 /// halved until it lies to one side of every tool.
 ///
-/// A hole that also opens on another level of the body is left out: what is over its walls there
-/// is outside at any height.
+/// Of a hole that also opens on another level of the body, the walls below a level are left out:
+/// what is over them is outside at any height. One that rises from it (a pocket's, of which the
+/// hole has left a rest on the pocket's floor) is not.
 fn passes_a_wall(
     k: &Kernel,
     b: &Brep,
@@ -1324,14 +1341,14 @@ fn passes_a_wall(
                 open = open || m.level.contains(&h);
                 let known = h == g || m.picked.contains(&h) || m.beside.contains(&h);
                 if let Some(wall) = support(h)?.filter(|s| !known && runs_along(s, m.n)) {
-                    feet.push((e, wall));
+                    feet.push((e, h, wall));
                 }
             }
         }
-        if open {
-            continue;
-        }
-        for (e, wall) in feet {
+        for (e, h, wall) in feet {
+            if open && ends_at_a_level(k, b, m, h)? {
+                continue;
+            }
             let curve = edge_curve(k, b, e)?;
             let along = curve.natural_interval();
             // the foot in the plane the moved faces come to

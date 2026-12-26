@@ -25334,7 +25334,8 @@ fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_no
 /// without it (the volume came out 17.7 too small). The same goes for a chamfer narrower than the
 /// hole drilled square into it (the corner was filled over the hole, 0.4 too much), also where the
 /// top stops just past the place where the hole is as wide as the chamfer, and only the two ends
-/// of the chamfer are back (0.0006 too much).
+/// of the chamfer are back (0.0006 too much). And for a side of a six-sided pocket of which the hole
+/// has left only the two ends, on the pocket's floor (its corners ran on over the hole).
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -25386,6 +25387,23 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
                 }
                 _ => {}
             }
+        }
+    }
+    // a pocket 2 deep with sides 2 wide, and a side hole square into one of them
+    let pocketed = |height: f64| {
+        let pocket = hexagon_bar(2.0, 10.0, 80.0);
+        let place = crate::affine::translation([20.0, 15.0, 0.0]).unwrap();
+        pocket.transform(&place).unwrap();
+        let b = cut(make_box([0.0; 3], [40.0, 30.0, height]).unwrap(), pocket);
+        cut(b, x_cylinder(20.0, 15.0, 11.5, 1.6, 30.0))
+    };
+    for d in [1.7, 3.5] {
+        let want = volume(&pocketed(12.0 + d));
+        match face_at_z_moved(&pocketed(12.0), 12.0, (5.0, 5.0), d) {
+            Ok(v) if rel(v, want) > 1e-9 => {
+                wrong.push(format!("pocket, out {d}: {v}, expected {want}"));
+            }
+            _ => {}
         }
     }
     for depth in [4.0, 9.0] {
