@@ -1,0 +1,26 @@
+{
+  "en": {
+    "joint.kind.symmetric": "The second part's face faces the first part's plane from the other side, as far from it as the joint's distance. The part slides on the plane and turns about its normal."
+  },
+  "ar": {
+    "joint.kind.symmetric": "يواجه وجه الجزء الثاني الجهة الأخرى من مستوى الجزء الأول، ويبعد عنه بمسافة المفصل. ينزلق الجزء على المستوى ويدور حول عموده."
+  },
+  "de": {
+    "joint.kind.symmetric": "Die Fläche des zweiten Bauteils liegt der Ebene des ersten von der anderen Seite gegenüber, so weit entfernt wie der Abstand des Gelenks. Das Bauteil gleitet auf der Ebene und dreht sich um ihre Normale."
+  },
+  "he": {
+    "joint.kind.symmetric": "הפנים של החלק השני פונות לצד השני של המישור של החלק הראשון, במרחק של המפרק. החלק נח על המישור ומסתובב סביב הנורמל."
+  },
+  "ja": {
+    "joint.kind.symmetric": "2番目の部品の面は1番目の部品の平面の反対側を向き、ジョイントの距離だけ離れています。部品は平面上をスライドし、平面の法線まわりに回転します。"
+  },
+  "ko": {
+    "joint.kind.symmetric": "두 번째 부품의 면이 첫 번째 부품의 평면의 반대 방향을 향하고 조인트 거리만큼 떨어져 있습니다. 부품은 평면 위를 미끄러지고 법선 방향으로 회전합니다."
+  },
+  "vi": {
+    "joint.kind.symmetric": "Mặt của phần tử thứ hai hướng về phía bên kia của mặt phẳng phần tử thứ nhất, cách nó một khoảng bằng khoảng cách của khớp. Phần tử trượt trên mặt phẳng và quay quanh pháp tuyến của nó."
+  },
+  "zh": {
+    "joint.kind.symmetric": "第二个零件的面朝向第一个零件平面的另一侧，距离等于关节的距离。零件在平面上滑动，并绕平面法线旋转。"
+  }
+}
