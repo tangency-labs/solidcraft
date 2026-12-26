@@ -137,8 +137,12 @@ mod offset_history;
 mod offset_keeps_rounds;
 #[path = "../offset_over_features.rs"]
 mod offset_over_features;
+#[path = "../offset_split_round.rs"]
+mod offset_split_round;
 #[path = "../offset_split_step.rs"]
 mod offset_split_step;
+#[path = "../offset_stepped_corner.rs"]
+mod offset_stepped_corner;
 #[path = "../offset_surface.rs"]
 mod offset_surface;
 #[path = "../offset_turned_top_tangent_boss.rs"]
