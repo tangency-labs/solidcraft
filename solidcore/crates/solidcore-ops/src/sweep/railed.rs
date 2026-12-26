@@ -18,7 +18,7 @@ use super::{making, parse, Curve};
 use crate::body::{finish_closed, Body, Expect};
 use crate::error::status;
 use crate::{Error, Result};
-pub use solidcore::sweep::loft_rails::Tolerance;
+pub use solidcore::sweep::loft_rails::{shared_rail_planes, Tolerance};
 
 /// How guide rails size a station (the kernel's [`KernelRailFit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -367,8 +367,8 @@ pub fn move_rail_station(
     .map_err(refused)
 }
 
-/// The crossing normal for a rail perpendicular to the loft direction at both ends
-/// of a span without distinct section planes ([`solidcore::sweep::loft_rails::rail_chord_normal`]).
+/// The crossing normal when neither end direction separates a rail's anchors
+/// in a span without distinct section planes ([`solidcore::sweep::loft_rails::rail_chord_normal`]).
 #[must_use]
 pub fn rail_chord_normal(
     from: [f64; 3],

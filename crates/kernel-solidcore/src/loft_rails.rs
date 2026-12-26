@@ -371,7 +371,7 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
     } else {
         ctrl.iter().map(|s| s.iter().filter_map(|c| c.first().copied()).collect()).collect()
     };
-    let sections = &section_planes(sections, &ctrl, tol, tol);
+    let sections = &rail_sections(sections, &ctrl, size, rails.len());
     // The sections' parameters along the loft: in proportion to the mean distance between their
     // vertices.
     let mut along = vec![0.0];
@@ -850,8 +850,9 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
         bounds.add(*p);
     }
     // The tolerance and the planes the railed loft meets its sections with.
-    let tol = (bounds.diagonal() * 1e-4).max(1e-6);
-    let planed = section_planes(&secs, &ctrl, tol, tol);
+    let size = bounds.diagonal();
+    let tol = (size * 1e-4).max(1e-6);
+    let planed = rail_sections(&secs, &ctrl, size, rails.len());
     rails
         .iter()
         .enumerate()
@@ -1065,12 +1066,21 @@ pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
             bounds.add(*p);
         }
     }
-    let size = bounds.diagonal();
-    let tol = (size * 1e-4).max(1e-6);
-    // With three or more rails the section normal also sets the warp's projection.
-    // Keep distinct planes even inside the rail tolerance. Use the skin's flatness
-    // threshold (side_planes::FLAT) to recognise a shared plane.
-    section_planes(sections, &ctrl, tol, size * 1e-9)
+    section_planes(sections, &ctrl, bounds.diagonal())
+}
+
+/// For stations built here, discard shared planes just as solidcore does for the
+/// sections passed through `resolve_planes` to its own railed loft.
+fn rail_sections(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], size: f64, rail_count: usize) -> Vec<Section> {
+    let mut resolved = section_planes(sections, ctrl, size);
+    let hulls = resolved.iter().zip(ctrl).map(|(s, curves)| (s.plane.map(|p| (p.origin, p.normal())), curves.iter().flatten().copied()));
+    let shared = solidcore_ops::sweep::railed::shared_rail_planes(hulls, size, rail_count);
+    for (s, shared) in resolved.iter_mut().zip(shared) {
+        if shared {
+            s.plane = None;
+        }
+    }
+    resolved
 }
 
 /// The sections with the planes the rails meet them in; `ctrl` holds each section's control
@@ -1078,12 +1088,8 @@ pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
 /// the plane of the sketch it was drawn in says nothing about the loft. It takes the plane
 /// through its line that faces most nearly as the nearest curved section does, or along the loft
 /// when every section is straight. A curved section's curves fix its plane (#4056).
-///
-/// A plane shared with the next or previous section cannot locate a crossing: an entire
-/// rail can lie in it. As for 3D sketches, meet the section curves themselves and take
-/// station normals from the loft's direction. Test the control hulls in both planes so
-/// a shared edge or a line in a neighbouring sketch does not discard a transverse plane.
-fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], tol: f64, shared_tol: f64) -> Vec<Section> {
+fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], size: f64) -> Vec<Section> {
+    let tol = (size * 1e-4).max(1e-6);
     let lines: Vec<Option<Vec3>> = ctrl.iter().map(|s| line_of(&s.iter().flatten().copied().collect::<Vec<_>>(), tol)).collect();
     let middles: Vec<Option<Vec3>> = sections.iter().map(|s| centroid(&s.curves)).collect();
     let curved = |j: usize| lines.get(j).is_some_and(Option::is_none);
@@ -1106,20 +1112,7 @@ fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], tol: f64, share
             .find(|n| n.len() > 1e-6)
             .and_then(|n| Plane::new(mid, d, n.cross(d)))
     };
-    let planes: Vec<_> = sections.iter().enumerate().map(|(i, s)| s.plane.map(|p| plane(i).unwrap_or(p))).collect();
-    let contains = |i: usize, j: usize| {
-        planes.get(i).copied().flatten().zip(ctrl.get(j)).is_some_and(|(p, curves)| curves.iter().flatten().all(|q| p.height(*q).abs() <= shared_tol))
-    };
-    let shared = |i, j| contains(i, j) && contains(j, i);
-    sections
-        .iter()
-        .zip(planes.iter())
-        .enumerate()
-        .map(|(i, (s, &plane))| {
-            let shared_plane = shared(i, i + 1) || i.checked_sub(1).is_some_and(|j| shared(i, j));
-            Section { plane: plane.filter(|_| !shared_plane), ..s.clone() }
-        })
-        .collect()
+    sections.iter().enumerate().map(|(i, s)| Section { plane: s.plane.map(|p| plane(i).unwrap_or(p)), ..s.clone() }).collect()
 }
 
 /// The direction of the line every point of `pts` lies on (within `tol`), if there is one.

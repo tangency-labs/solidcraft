@@ -230,6 +230,96 @@ fn radial_rails_between_coplanar_semicircles() {
 }
 
 #[test]
+fn rotated_radial_rails_between_semicircles() {
+    let center = Vec2::new(3.0, 7.0);
+    for i in 0..72 {
+        let start = f64::from(i) * 5.0_f64.to_radians() + 0.0123;
+        let sections = [10.0, 20.0].map(|radius| (at(0.0), vec![Seg2::Arc { center, radius, start, sweep: PI }]));
+        let rails = [start, start + PI, start + PI / 2.0].map(|angle| {
+            let dir = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
+            (0..=8).map(|j| Vec3::new(center.x, center.y, 0.0) + dir * (10.0 + 1.25 * f64::from(j))).collect::<Vec<_>>()
+        });
+        for count in 1..=3 {
+            let case = format!("start {start}, {count} rails");
+            let b = loft_sheet_with_rails(&sections, &rails[..count], RailFit::Scale).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let area = checked_measure(&b).area;
+            assert!(close(area, 150.0 * PI, 1e-8), "{case}: area {area}");
+        }
+    }
+}
+
+#[test]
+fn bowed_and_wavy_rails_between_semicircles() {
+    let sections = [10.0, 20.0].map(|radius| (at(0.0), vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep: PI }]));
+    for waves in 1..=3 {
+        let frequency = f64::from(waves) * PI;
+        for amp in [0.05, 0.5] {
+            let rails = [0.0_f64, PI, PI / 2.0].map(|angle| {
+                let radial = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
+                let tangent = Vec3::Z.cross(radial);
+                (0..=64)
+                    .map(|j| {
+                        let t = f64::from(j) / 64.0;
+                        radial * (10.0 + 10.0 * t) + tangent * (amp * (frequency * t).det_sin())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for count in 1..=3 {
+                for fit in [RailFit::Scale, RailFit::Stretch] {
+                    let case = format!("{waves} half waves, amplitude {amp}, {count} rails, {fit:?}");
+                    let b = loft_sheet_with_rails(&sections, &rails[..count], fit).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let area = checked_measure(&b).area;
+                    // Opposite guides cancel in the area integral. One guide shifts both
+                    // ends by b(t), removing 2 ∫ b dr = 20 ∫ b dt from the half annulus.
+                    if count == 1 && waves % 2 == 1 {
+                        let want = 150.0 * PI - 40.0 * amp / frequency;
+                        // Allow 0.005 mm (the rail tolerance rounded up) over both 10 mm edges.
+                        assert!((area - want).abs() < 20.0 * 0.005, "{case}: area {area} vs {want}");
+                    } else {
+                        assert!(close(area, 150.0 * PI, 1e-6), "{case}: area {area}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn far_and_narrow_coplanar_semicircles_keep_the_chord() {
+    let configs =
+        [("5m_offset", Vec2::new(5000.0, -3000.0), 10.0_f64, 20.0_f64, 0.2), ("narrow_1000_1001", Vec2::ZERO, 1000.0_f64, 1001.0_f64, 0.05)];
+    for (label, center, r0, r1, amp) in configs {
+        let want_area = 0.5 * PI * (r1 * r1 - r0 * r0);
+        for i in 0..12 {
+            let start = f64::from(i) * 30.0_f64.to_radians() + 0.0123;
+            let sections = [r0, r1].map(|radius| (at(0.0), vec![Seg2::Arc { center, radius, start, sweep: PI }]));
+            for waves in 0..=2 {
+                let frequency = f64::from(waves) * PI;
+                let rails = [start, start + PI, start + PI / 2.0].map(|angle| {
+                    let radial = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
+                    let tangent = Vec3::Z.cross(radial);
+                    (0..=32)
+                        .map(|j| {
+                            let t = f64::from(j) / 32.0;
+                            let bow = if waves == 0 { 0.0 } else { amp * (frequency * t).det_sin() };
+                            Vec3::new(center.x, center.y, 0.0) + radial * (r0 + (r1 - r0) * t) + tangent * bow
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for count in 1..=3 {
+                    let case = format!("{label}, start {start}, waves {waves}, {count} rails");
+                    let b = loft_sheet_with_rails(&sections, &rails[..count], RailFit::Scale).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let area = checked_measure(&b).area;
+                    if !(count == 1 && waves == 1) {
+                        assert!(close(area, want_area, 1e-4), "{case}: area {area} vs {want_area}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rail_preserves_a_thin_cylindrical_loft() {
     for height in [0.04, 0.05] {
         let sections = [(at(0.0), circle(10.0)), (at(height), circle(10.0))];

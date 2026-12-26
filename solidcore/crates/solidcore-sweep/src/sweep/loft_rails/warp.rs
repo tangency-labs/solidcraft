@@ -585,6 +585,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_thin_planar_station_needs_the_supplied_projection() {
+        let h = 1e-5;
+        let station = [Plain {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                Point3::new(-1.0, h, 0.0),
+                Point3::new(0.0, -h, 0.0),
+                Point3::new(1.0, h, 0.0),
+            ],
+            weights: None,
+        }];
+        // At the midpoint y = 0. The centred XY Gram matrix has diagonal
+        // (2, 2h²/3), so det/trace² is about 3.3e-11, below the rank cutoff.
+        // The supplied projection shortens X by 1e-4 and resolves both axes.
+        let gs = [0.0, 0.5, 1.0];
+        let pairs: Vec<_> = at_wires(&station, &gs)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p, p))
+            .collect();
+        let normal = Vec3::new((1.0_f64 - 1e-8).sqrt(), 0.0, 1e-4)
+            .unitize()
+            .unwrap();
+        let warped = warp_station(&station, &gs, &pairs, normal, 2.0, false).unwrap();
+        for (got, from) in warped[0].points.iter().zip(&station[0].points) {
+            assert!(got.distance(*from) < 1e-12);
+        }
+    }
+
     /// The straight line from (0, 0, 0) to (10, 0, 0) with `weights` (`None` a polynomial line).
     fn line(weights: Option<Vec<f64>>) -> Plain {
         Plain {
