@@ -328,15 +328,16 @@ fn a_surface_that_cannot_be_read_is_named_unless_a_face_lies_on_it() {
 #[test]
 fn every_listed_record_has_one_class() {
     let mut names: Vec<&str> = KINDS.iter().flat_map(|w| w.main.iter().copied().flatten().chain(w.parts)).copied().collect();
-    names.extend(CAMERAS.iter().chain(MEANT).chain(EARLIER));
+    names.extend(CAMERAS.iter().chain(MEANT).chain(UNLISTED));
     names.extend(unread_shapes::names());
     let distinct: BTreeSet<&str> = names.iter().copied().collect();
     assert_eq!(distinct.len(), names.len());
-    assert!(EARLIER.iter().all(|name| !p21::is_listed_name(name)));
-    assert!(MEANT.iter().chain(CAMERAS).all(|name| p21::is_listed_name(name)));
-    assert!(unread_shapes::names().all(p21::is_listed_name));
+    let listed = p21::listed_names();
+    assert!(UNLISTED.iter().all(|name| !listed.contains(name)));
+    assert!(MEANT.iter().chain(CAMERAS).all(|name| listed.contains(name)));
+    assert!(unread_shapes::names().all(|name| listed.contains(name)));
     // What the reader takes in is never listed.
     for used in ["PRODUCT", "SHAPE_ASPECT", "STYLED_ITEM", "PROPERTY_DEFINITION", "PRESENTATION_LAYER_ASSIGNMENT", "TESSELLATED_SOLID", "SEAM_EDGE"] {
-        assert_eq!(class_of(used), Class::Quiet, "{used}");
+        assert_eq!(class_of(used, &listed), Class::Quiet, "{used}");
     }
 }
