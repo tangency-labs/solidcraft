@@ -106,4 +106,4 @@ For holes that must follow a parameter after the script ends, build them from a 
 - Read `error.message` and `failed_step`. The line is your script's own line, even when the failing call is inside your own function.
 - Fix that line and send the whole script again: the failed run left nothing behind.
 - A `CommandError` message names the parameter and what it expected (`diameter: expression: expected a length, got a mass`). For a parameter you are not sure of, `find_commands {"query": "solid.hole", "detail": true}`.
-- A script that runs too long or too deep stops with `type: "limit"` or `"cancelled"`; nothing is kept.
+- A script that runs too long or too deep stops with `type: "limit"` or `"cancelled"`; nothing is kept. A script may run for two minutes. For a build with slow features, pass `timeout_ms`, up to 600000 (ten minutes).

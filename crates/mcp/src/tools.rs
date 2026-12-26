@@ -333,6 +333,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000, "description": "Stop the script after this many milliseconds, the time in its commands included; a command that is running then finishes first (default 120000)"},
                 }),
                 &["source"],
             ),

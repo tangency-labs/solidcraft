@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use craft_script::ts::{TsLimits, TsRuntime};
-use craft_script::{Call, HostError, Outcome, Run, ScriptError};
+use craft_script::ts::{TS_CEILING, TsLimits, TsRuntime};
+use craft_script::{Call, CancelReason, HostError, Outcome, Run, ScriptError};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::schema::ParamCheck;
 
@@ -302,6 +302,7 @@ fn on_worker(
     b: &mut dyn Backend,
     ctx: &CallContext,
     mode: &Mode,
+    limits: TsLimits,
     source: &str,
     steps: &mut Steps,
     printed: Arc<Mutex<String>>,
@@ -313,7 +314,7 @@ fn on_worker(
         let stop = cancelled.clone();
         let worker = std::thread::Builder::new().name("run_script".into()).stack_size(WORKER_STACK).spawn_scoped(scope, move || {
             let host = Arc::new(ChannelHost { tx: Mutex::new(tx) });
-            let rt = TsRuntime::new(solidcraft_engine::script_api::profile(TsLimits::agent(), host))
+            let rt = TsRuntime::new(solidcraft_engine::script_api::profile(limits, host))
                 .map_err(|e| ScriptError::Internal { message: format!("the script binding: {e}") })?;
             rt.run(source, &Run::new().stop_when(move || stop.load(Ordering::Relaxed)).keep_failed_output(printed))
         });
@@ -371,6 +372,9 @@ fn error_json(e: &ScriptError, source: &str, failed: Option<&Value>) -> Value {
             };
             format!("script failed: {at}{command} failed: {detail}")
         }
+        ScriptError::Cancelled { reason: CancelReason::Deadline { .. } } => {
+            format!("{e}; `timeout_ms` sets this limit, up to {}", TS_CEILING.wall_ms)
+        }
         other => other.to_string(),
     });
     let line = v["line"].as_u64().or_else(|| failed.and_then(|f| f["line"].as_u64()));
@@ -393,6 +397,19 @@ fn flag(a: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String
     }
 }
 
+/// The limits of one run: an agent's, with the wall time `timeout_ms` asks for.
+fn limits(a: &Map<String, Value>) -> Result<TsLimits, String> {
+    let agent = TsLimits::agent();
+    let wall_ms = match a.get("timeout_ms") {
+        None | Some(Value::Null) => return Ok(agent),
+        Some(v) => v.as_u64(),
+    };
+    match wall_ms {
+        Some(wall_ms) if (1..=TS_CEILING.wall_ms).contains(&wall_ms) => Ok(TsLimits { wall_ms, ..agent }),
+        _ => Err(format!("run_script: `timeout_ms` must be a whole number of milliseconds from 1 to {}", TS_CEILING.wall_ms)),
+    }
+}
+
 /// Whether `id` is explicitly declared read-only (`Effect::Read` and non-undoable), so running it
 /// leaves the design and authoring state unchanged. Unknown commands and `.noundo()` edits such as
 /// `edit.undo`, `edit.redo`, `sketch.edit`, or `sketch.finish` return `false` and keep rollback.
@@ -400,7 +417,7 @@ fn is_pure_read(id: &str) -> bool {
     solidcraft_engine::find_command(id).is_some_and(|spec| !spec.undoable && spec.effect == solidcraft_engine::plugin::Effect::Read)
 }
 
-/// `run_script {source, dry_run?, rollback?, deltas?, report?, allow_invalid?}`.
+/// `run_script {source, dry_run?, rollback?, deltas?, report?, allow_invalid?, timeout_ms?}`.
 pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(source) = a.get("source").and_then(Value::as_str) else {
         return text_result(&json!("run_script: `source` is required: the TypeScript, as text"), true, opts);
@@ -418,21 +435,26 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Ok(f) => f,
         Err(e) => return text_result(&json!(e), true, opts),
     };
-    if let Some(k) = a.keys().find(|k| !["source", "dry_run", "rollback", "deltas", "report", "allow_invalid", "document"].contains(&k.as_str())) {
+    const ARGUMENTS: [&str; 8] = ["source", "dry_run", "rollback", "deltas", "report", "allow_invalid", "timeout_ms", "document"];
+    if let Some(k) = a.keys().find(|k| !ARGUMENTS.contains(&k.as_str())) {
         let k: String = k.chars().take(64).collect();
         return text_result(
-            &json!(format!("run_script: unknown argument `{k}`; it takes source, dry_run, rollback, deltas, report, allow_invalid")),
+            &json!(format!("run_script: unknown argument `{k}`; it takes source, dry_run, rollback, deltas, report, allow_invalid, timeout_ms")),
             true,
             opts,
         );
     }
+    let limits = match limits(a) {
+        Ok(l) => l,
+        Err(e) => return text_result(&json!(e), true, opts),
+    };
     let b = if let Some(active) = b.batch_backend() { active } else { b };
     let mode = Mode { dry_run, deltas, allow_invalid, in_process: b.in_process(), level: b.param_check() };
     let before = report.then(|| crate::batch_report::Snapshot::take(b));
     let start = Undo::begin(b);
     let mut steps = Steps::default();
     let printed = Arc::new(Mutex::new(String::new()));
-    let result = on_worker(b, ctx, &mode, source, &mut steps, printed.clone());
+    let result = on_worker(b, ctx, &mode, limits, source, &mut steps, printed.clone());
     let commands = steps.ran.len().saturating_sub(steps.reads);
     let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
     let needs_rollback = rollback_steps > 0 || steps.attempted_write;
