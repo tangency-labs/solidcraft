@@ -1535,3 +1535,30 @@ fn a_further_try_of_a_choice_starts_no_try_for_a_pole() {
     assert!(!further_try());
     assert_eq!(settling_poles(reading, |_| false), ByDistance);
 }
+
+/// A further try of a choice does the operation once, with its spheres read the usual way.
+#[test]
+fn a_further_try_of_a_choice_does_the_operation_once() {
+    let mut tries = Vec::new();
+    let answer = settling_choices(
+        || {
+            CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
+            settling_latitudes(
+                || {
+                    tries.push((further_try(), ball_reading() == BallReading::USUAL));
+                    tries.len()
+                },
+                |_| false,
+            )
+        },
+        |_| false,
+    );
+    assert_eq!(answer, 1);
+    let first = [
+        (false, true),
+        (false, false),
+        (false, false),
+        (false, false),
+    ];
+    assert_eq!(tries.split_last(), Some((&(true, true), first.as_slice())));
+}

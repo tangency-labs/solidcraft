@@ -240,6 +240,34 @@ pub fn second_try() -> bool {
     SECOND_TRY.with(Cell::get)
 }
 
+/// Runs `f` as a later try of an operation whose first answer did not stand: the try that only the
+/// first is given, with the points beside a pole off it ([`settling_poles`],
+/// tangency-labs/solidcraft#29854), does not start again inside it. Puts the thread's own state back
+/// after it, also when `f` panics.
+fn trying_again<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRYING_AGAIN.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(TRYING_AGAIN.with(|c| c.replace(true)));
+    f()
+}
+
+/// [`trying_again`] with the operation done once: no other reading of its contacts, its splits or its
+/// spheres is tried inside it either ([`further_try`]).
+fn trying_once<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FURTHER_TRY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(FURTHER_TRY.with(|c| c.replace(true)));
+    trying_again(f)
+}
+
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
 /// points near poles as before, putting back the thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
@@ -405,15 +433,16 @@ fn settled<T>(
 /// right may not stand, where a bound of a face in it can't be proved.
 ///
 /// `attempt` is to settle all else in it, how contacts are read for one ([`settling_contacts`]). The
-/// further tries start neither that for a pole ([`settling_poles`]) nor that for a loose edge
-/// ([`settling_splits`]), so that the tries don't multiply.
+/// further tries do the operation once, without the other readings of contacts, splits, poles and
+/// spheres, so that the tries don't multiply.
 /// `stands` is asked only where a choice came into it. It is to be `true` for stopped work, which is
 /// then passed on and not tried again.
 pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let mut choosing = |by: &ContactReadings, further: bool| {
         let readings = own.clone().choosing_as(by);
-        let answer = trying_further(further, || reading_contacts(readings, &mut attempt));
+        let run = || reading_contacts(readings, &mut attempt);
+        let answer = if further { trying_once(run) } else { run() };
         // (whether it stands may be asked by work that fails in its own words)
         (answer, take_failure_detail(), take_failure_code())
     };
@@ -442,19 +471,6 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
         }
     }
     put_back(kept)
-}
-
-/// Runs `f` as a further try of [`settling_choices`] (`further`) or as its first, putting back
-/// what this thread did before after it, also when `f` panics.
-fn trying_further<R>(further: bool, f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FURTHER_TRY.with(|c| c.set(self.0));
-        }
-    }
-    let _restore = Restore(FURTHER_TRY.with(|c| c.replace(further)));
-    f()
 }
 
 /// Whether this thread's calls are a further try of [`settling_choices`], not its first.
@@ -572,9 +588,9 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
 /// the operation's, with its failure's words: what built then still builds, and what was refused
 /// then is not replaced by an answer that does not stand.
 ///
-/// In a further try of [`settling_choices`] the operation runs once, as before that change.
+/// In a later try ([`trying_again`]) every such point is taken as on the pole from the start.
 pub fn settling_poles<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    if further_try() {
+    if TRYING_AGAIN.with(Cell::get) {
         return reading_poles(PoleReadings::by(PoleReading::ByDerivatives), attempt);
     }
     let poles = PoleReadings::default();
@@ -1203,6 +1219,8 @@ thread_local! {
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's calls try work the body check refused again ([`second_try`]).
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread is in a later try of an operation ([`trying_again`]).
+    static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread's calls are a further try of [`settling_choices`] ([`further_try`]).
     static FURTHER_TRY: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
