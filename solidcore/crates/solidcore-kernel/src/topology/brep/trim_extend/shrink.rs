@@ -142,7 +142,8 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 ///   whose next edge never meets it ([`side_met`]), a closed edge that turns at the seam of its
 ///   surface, an edge that ends on the seam with the face going on beside it, a face rebuilt that
 ///   is not valid for any other reason;
-/// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance;
+/// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance, or a moved
+///   edge not proved clear of itself;
 /// - those of the curve, intersection and face constructors.
 pub fn shrink_trim(
     k: &mut Kernel,
