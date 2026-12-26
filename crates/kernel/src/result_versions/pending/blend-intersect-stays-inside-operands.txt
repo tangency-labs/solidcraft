@@ -1,0 +1,1 @@
+blend: an intersection of solids that has a vertex strictly outside an operand is refused (#38469)
