@@ -2571,6 +2571,14 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         Ok(())
     }
 
+    /// Clears any face binding (for example when the face's surface owner is temporarily
+    /// cleared during UV trim curve creation).
+    pub(crate) fn clear_trimmed_face(&mut self) {
+        self.lazy_polar.clear();
+        self.trimmed_face = None;
+        self.trimmed_face_key = None;
+    }
+
     /// Takes the face binding of `other` ([`Self::bind_trimmed_face`]): a copy of a cache
     /// standing for `other`, a cache made for the same surface, binds the face as `other`
     /// does.

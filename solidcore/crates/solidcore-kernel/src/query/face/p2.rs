@@ -508,15 +508,36 @@ pub fn stored_face_surface_cache(b: &Brep, f: FaceId) -> Result<Option<FaceSurfa
     let TrimCacheSlot::Stored(mut cache) = surface.take_trim_cache() else {
         return Ok(None);
     };
-    cache
-        .base_mut()
-        .surface_mut()
-        .adopt_owner_of(if cleared { &standalone } else { &surface });
+    if let Err(err) =
+        sync_stored_cache_owner(&mut cache, f, if cleared { &standalone } else { &surface })
+    {
+        surface.delete_trim_cache();
+        return Err(err);
+    }
     Ok(Some(FaceSurfaceCache {
         cache: *cache,
         trimmed: true,
         kept: true,
     }))
+}
+
+/// Updates a reused stored cache's surface owner and trimmed-face binding together so
+/// `SurfaceCache::face` stays consistent across owner rebinds (`rebind_owners`,
+/// `GeometryOwnerScope`) and temporary owner-cleared scopes (`CreateUVTrimCurve`).
+fn sync_stored_cache_owner(
+    cache: &mut TrimSrfCache<EntityRef>,
+    f: FaceId,
+    owner_surface: &Surface,
+) -> Result<()> {
+    cache.base_mut().surface_mut().adopt_owner_of(owner_surface);
+    if let Some(key) = owner_surface.face()? {
+        cache
+            .base_mut()
+            .bind_trimmed_face(key, EntityRef::Face(f))?;
+    } else {
+        cache.base_mut().clear_trimmed_face();
+    }
+    Ok(())
 }
 
 /// [`face_surface_cache`] of `surface`, a surface whose owner is face `f`: the face's
@@ -718,11 +739,12 @@ fn surface_cache_of_face(
     match surface.take_trim_cache() {
         TrimCacheSlot::Stored(mut cache) => {
             // the cache's surface is the face's surface: its owner as it is now
-            cache.base_mut().surface_mut().adopt_owner_of(if cleared {
-                &standalone
-            } else {
-                surface
-            });
+            if let Err(err) =
+                sync_stored_cache_owner(&mut cache, f, if cleared { &standalone } else { surface })
+            {
+                surface.delete_trim_cache();
+                return Err(err);
+            }
             // If the face was modified and Brep editing is no longer enabled
             // then delete the old cache and create a new one.
             if !(cache.base().face_was_modified && !cleared && !b.editing_enabled()) {
@@ -4661,6 +4683,59 @@ pub(crate) mod tests {
         let lease = face_surface_cache(&k, &mut b, f).unwrap();
         assert!(lease.kept && !lease.cache.base().have_t_surface_cache);
         lease.release();
+    }
+
+    #[test]
+    fn stored_cache_stays_bound_across_owner_clear_and_rebind() {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square(&mut b);
+        let initial_owner = crate::geom::object::ObjectRef {
+            type_code: crate::geom::assert_array::labels::FACE_TYPE,
+            key: crate::geom::attribute::ObjectKey(u64::from(f.index())),
+        };
+        b.face_mut(f)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(initial_owner));
+        b.sync_face_surface_tolerance(f).unwrap();
+
+        let lease = face_surface_cache(&k, &mut b, f).unwrap();
+        assert_eq!(lease.cache.base().face().unwrap(), Some(EntityRef::Face(f)));
+        lease.release();
+
+        b.begin_surface_owner_cleared(f);
+        let lease = face_surface_cache(&k, &mut b, f).unwrap();
+        assert_eq!(lease.cache.base().face().unwrap(), None);
+        lease.release();
+        let stored = stored_face_surface_cache(&b, f).unwrap().unwrap();
+        assert_eq!(stored.cache.base().face().unwrap(), None);
+        stored.release();
+
+        b.end_surface_owner_cleared(f);
+        let lease = face_surface_cache(&k, &mut b, f).unwrap();
+        assert_eq!(lease.cache.base().face().unwrap(), Some(EntityRef::Face(f)));
+        lease.release();
+
+        let new_owner = crate::geom::object::ObjectRef {
+            type_code: crate::geom::assert_array::labels::FACE_TYPE,
+            key: crate::geom::attribute::ObjectKey(u64::from(f.index()) | (1_u64 << 40)),
+        };
+        b.face_mut(f)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(new_owner));
+        b.sync_face_surface_tolerance(f).unwrap();
+        let stored = stored_face_surface_cache(&b, f).unwrap().unwrap();
+        assert_eq!(
+            stored.cache.base().face().unwrap(),
+            Some(EntityRef::Face(f))
+        );
+        stored.release();
     }
 
     #[test]

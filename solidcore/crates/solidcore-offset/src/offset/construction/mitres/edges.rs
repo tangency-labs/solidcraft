@@ -49,9 +49,10 @@ use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::datum;
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
+use solidcore_kernel::geom::geom_utility::p2::ContinuityType;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::tol::model_size_estimate;
-use solidcore_kernel::geom::vector2d::Vec2;
+use solidcore_kernel::geom::vector2d::{Point2, Vec2};
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{det, EFF_ZERO, EFF_ZERO_SQRT, PI};
@@ -62,28 +63,36 @@ use solidcore_kernel::nurbs::b_spline_surface::IsoCurveOptions;
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore_kernel::nurbs::crv_fit::p1::ParamMethod;
 use solidcore_kernel::nurbs::math::CPoint;
+use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::query::api_queries::surface_closest_point;
+use solidcore_kernel::query::curve_surface_gap::{
+    trim_image_gap_bound_within, trim_same_parameter_gap_bound_within,
+};
 use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use solidcore_kernel::surface::plane::Plane;
+use solidcore_kernel::surface::side::BoxSide;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
 use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::brep::p3::with_nurb;
 use solidcore_kernel::topology::edge;
 use solidcore_kernel::topology::edgeuse::{p1 as eu1, p2 as eu2, p3 as eu3};
-use solidcore_kernel::topology::{face, loopuse, vertexuse, Brep, EdgeuseId, VertexId};
+use solidcore_kernel::topology::{face, loopuse, vertexuse, Brep, EdgeId, EdgeuseId, VertexId};
 
 use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
-use super::sheets::{offset_analytic_surface, sheet_plane, PreparedSheet};
+use super::sheets::{
+    inward_pointed_cone_apex, offset_analytic_surface, sheet_plane, PreparedSheet,
+};
 use super::verify::surface_for_incidence_proof;
 use super::{MitreKind, MitreOptions};
 
 const OP: &str = "offset::construction::mitres::edges";
 
 /// Maximum adaptive cubic-interpolation refinement passes before refusing an uncertifiable
-/// general offset edge curve (spans double from 8 up to 256).
-const MAX_OFFSET_CURVE_SPANS: u32 = 256;
+/// general offset edge curve (spans double from 8 up to 512).
+const MAX_OFFSET_CURVE_SPANS: u32 = 512;
 
+#[track_caller]
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
 }
@@ -110,7 +119,7 @@ fn edgeuse_param_at_fraction(brep: &Brep, eu: EdgeuseId, s: f64) -> Result<f64> 
 
 /// Evaluates `eu3::evaluate_binormal` at normalized traversal fraction `s ∈ [0, 1]` along
 /// `eu` (mapping `s` through `edge::interval` and honoring `eu1::orientation`).
-fn eval_binormal_along_eu(
+pub(super) fn eval_binormal_along_eu(
     k: &Kernel,
     brep: &mut Brep,
     eu: EdgeuseId,
@@ -131,6 +140,18 @@ pub struct OffsetEdgeCurve {
     /// otherwise the tolerance proved by [`curve_on_surfaces`] or inherited from the input edge,
     /// never sharper than what was proved).
     pub tolerance: f64,
+}
+
+/// Checks whether two surfaces are identical `BSplineSurface` NURBS nets (within `tol` on
+/// control points and knot vectors).
+fn same_bspline_surface(a: &Surface, b: &Surface, tol: f64) -> bool {
+    let (SurfaceKind::BSpline(ba), SurfaceKind::BSpline(bb)) = (a.kind(), b.kind()) else {
+        return false;
+    };
+    let (Some(na), Some(nb)) = (ba.gw_nurb(), bb.gw_nurb()) else {
+        return false;
+    };
+    na.equals(nb, tol, EFF_ZERO_SQRT)
 }
 
 /// Whether the geometric pair `(sheet_a.source_surface, sheet_b.source_surface)` along
@@ -179,6 +200,11 @@ fn has_analytically_constant_dihedral(
                     let radial = c_to_o - circle_axis * c_to_o.dot(circle_axis);
                     radial.length() <= EFF_ZERO_SQRT * (1.0 + s.radius())
                 }
+                SurfaceKind::BallPatch(bp) => {
+                    let c_to_o = ell.position().origin() - bp.centre();
+                    let radial = c_to_o - circle_axis * c_to_o.dot(circle_axis);
+                    radial.length() <= EFF_ZERO_SQRT * (1.0 + bp.radius())
+                }
                 _ => false,
             };
             aligned(a) && aligned(b)
@@ -200,14 +226,9 @@ fn proof_surface_at_displacement(
     }
     let face_sign = if sheet.source_fu_opposite { -1.0 } else { 1.0 };
     let signed_surf_d = face_sign * displacement;
-    if let Some((surf, _)) = offset_analytic_surface(
-        k,
-        sheet.source_face,
-        &sheet.source_surface,
-        signed_surf_d,
-        displacement,
-        tol,
-    )? {
+    if let Some((surf, _)) =
+        offset_analytic_surface(k, &sheet.source_surface, signed_surf_d, displacement)?
+    {
         return surface_for_incidence_proof(k, &surf);
     }
     if let Some(def) = sheet.source_surface.offset_definition() {
@@ -371,15 +392,16 @@ pub fn classify_edge_pair(
     let equal_disp = (sheet_a.displacement - sheet_b.displacement).abs() <= tol;
 
     // 2. Whole-edge tangency proof (not point sampling alone): constant-dihedral analytic
-    //    pairs are proved analytically; general/B-spline pairs must prove via rounded
-    //    interval arithmetic (`curve_on_surfaces`) that the displaced edge lies on BOTH exact
-    //    offset surfaces at a common nonzero displacement across the whole edge interval,
-    //    even when both sheets have zero displacement.
+    //    pairs and identical NURBS nets are proved analytically; general/B-spline pairs must
+    //    prove via rounded interval arithmetic (`curve_on_surfaces`) that the displaced edge
+    //    lies on BOTH exact offset surfaces at a common nonzero displacement across the whole
+    //    edge interval, even when both sheets have zero displacement.
     if !has_analytically_constant_dihedral(
         &sheet_a.source_surface,
         &sheet_b.source_surface,
         &orig_curve,
-    ) {
+    ) && !same_bspline_surface(&sheet_a.source_surface, &sheet_b.source_surface, tol)
+    {
         let (moved_eu, moved_sheet, partner_sheet) =
             if sheet_a.displacement.abs() >= sheet_b.displacement.abs() {
                 (eu_a, sheet_a, sheet_b)
@@ -430,8 +452,137 @@ pub fn classify_edge_pair(
 
     if equal_disp {
         Ok(MitreKind::TangentSame)
+    } else if tangent_curved_open_mitre_curves(k, brep, eu_a, eu_b, sheet_a, sheet_b, tol, options)?
+        .is_some()
+    {
+        Ok(MitreKind::Sharp)
     } else {
         Ok(MitreKind::StepWall)
+    }
+}
+
+/// Classifies the dihedral convexity of a shared edge `(eu_a, eu_b)`:
+/// `+1` for convex (`n_b · (-b_a) > sin(tangency_tol)`), `-1` for concave
+/// (`n_b · (-b_a) < -sin(tangency_tol)`), and `0` for tangent/flat or non-shared edges.
+pub(super) fn edge_pair_convexity(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    tangency_tol_rad: f64,
+) -> Result<i8> {
+    let Some(ea) = eu1::edge(brep, eu_a)? else {
+        return Ok(0);
+    };
+    let Some(eb) = eu1::edge(brep, eu_b)? else {
+        return Ok(0);
+    };
+    if ea != eb {
+        return Ok(0);
+    }
+    let ivl = edge::interval(brep, ea)?;
+    let mid = ivl.evaluate(0.5);
+    let opts = eu3::BinormalOptions::default();
+    let eval_a = eu3::evaluate_binormal(k, brep, eu_a, mid, false, &opts)?;
+    let eval_b = eu3::evaluate_binormal(k, brep, eu_b, mid, false, &opts)?;
+    let Ok(outward_a) = (-eval_a.binormal).unitize() else {
+        return Ok(0);
+    };
+    let Ok(nb) = eval_b.face_normal.unitize() else {
+        return Ok(0);
+    };
+    let sin_thresh = det::sin(tangency_tol_rad.abs().min(PI * 0.5));
+    let dot = nb.dot(outward_a);
+    if dot > sin_thresh {
+        Ok(1)
+    } else if dot < -sin_thresh {
+        Ok(-1)
+    } else {
+        Ok(0)
+    }
+}
+
+pub(super) type OpenCurvedMitreResult = (Vec<(Curve, Extent1d)>, Point3);
+
+/// When an unmoved non-planar open face (`|d| <= tol`) meets a moved offset sheet (`|d| > tol`)
+/// along a tangent edge, intersects `open_sheet.base_surface` with `moved_sheet.extended_surface`
+/// and keeps branches strictly on the open face's interior side (`binormal` half-space).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tangent_curved_open_mitre_curves(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    sheet_a: &PreparedSheet,
+    sheet_b: &PreparedSheet,
+    tol: f64,
+    options: &MitreOptions,
+) -> Result<Option<OpenCurvedMitreResult>> {
+    let (open_eu, open_sheet, moved_sheet) =
+        if sheet_a.displacement.abs() <= tol && sheet_b.displacement.abs() > tol {
+            (eu_a, sheet_a, sheet_b)
+        } else if sheet_b.displacement.abs() <= tol && sheet_a.displacement.abs() > tol {
+            (eu_b, sheet_b, sheet_a)
+        } else {
+            return Ok(None);
+        };
+    if open_sheet.base_surface.is_planar(k, tol)?.is_planar {
+        return Ok(None);
+    }
+
+    let Some(e_id) = eu1::edge(brep, open_eu)? else {
+        return Ok(None);
+    };
+    let mid_param = edge::interval(brep, e_id)?.mid();
+    let binorm_opts = eu3::BinormalOptions::default();
+    let eval_a = eu3::evaluate_binormal(k, brep, eu_a, mid_param, false, &binorm_opts)?;
+    let eval_b = eu3::evaluate_binormal(k, brep, eu_b, mid_param, false, &binorm_opts)?;
+    let na = eval_a.face_normal.unitize()?;
+    let nb = eval_b.face_normal.unitize()?;
+    if na.dot(nb) < det::cos(options.tangency_tol_rad.abs()) {
+        return Ok(None);
+    }
+
+    let eval_open = if open_eu == eu_a { eval_a } else { eval_b };
+    let orig_mid = eval_open.point;
+    let Ok(inward_dir) = eval_open.binormal.unitize() else {
+        return Ok(None);
+    };
+    let probe_mid = orig_mid + inward_dir * moved_sheet.displacement.abs();
+    let span_hint = moved_sheet.displacement.abs().max(1.0);
+
+    let mut open_probe = open_sheet.clone();
+    open_probe.extended_surface = open_sheet.base_surface.clone();
+    let curves = match sharp_mitre_curves(
+        k,
+        &open_probe,
+        moved_sheet,
+        probe_mid,
+        span_hint,
+        tol,
+        options,
+    ) {
+        Ok(c) => c,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+
+    let mut on_open_side: Vec<(Curve, Extent1d)> = Vec::new();
+    let mut best_mid: Option<(f64, Point3)> = None;
+    for (c, ivl) in curves {
+        k.check_cancelled(OP)?;
+        let cm = c.evaluate_point(k, ivl.mid())?;
+        if (cm - orig_mid).dot(inward_dir) > tol * tol {
+            let d = cm.distance(probe_mid);
+            if best_mid.is_none_or(|(bd, _)| d < bd) {
+                best_mid = Some((d, cm));
+            }
+            on_open_side.push((c, ivl));
+        }
+    }
+    match (on_open_side.is_empty(), best_mid) {
+        (false, Some((_, chosen_mid))) => Ok(Some((on_open_side, chosen_mid))),
+        _ => Ok(None),
     }
 }
 
@@ -464,6 +615,7 @@ fn offset_curve_for_tangency_proof(
         .clone()
         .ok_or_else(|| failed(OffsetFailure::EdgeHasNoCurve { edge: Some(e_id) }))?;
     let orig_ivl = edge::interval(brep, e_id)?;
+    let input_edge_tol = edge::tolerance(brep, e_id)?.max(0.0);
 
     if let Some((_, n_out)) = sheet_plane(sheet) {
         let (curve, interval) = translate_curve(
@@ -509,7 +661,7 @@ fn offset_curve_for_tangency_proof(
 
     if let Some(ell) = curve_as_circle(k, &orig_curve)? {
         if let Some((curve, interval)) =
-            try_exact_offset_circle(k, brep, eu, &ell, d_test, Some(proof_moved), tol, tol)?
+            try_exact_offset_circle(k, brep, eu, &ell, None, d_test, Some(proof_moved), tol, tol)?
         {
             return Ok(Some(OffsetEdgeCurve {
                 curve,
@@ -525,6 +677,7 @@ fn offset_curve_for_tangency_proof(
         eu,
         &orig_curve,
         orig_ivl,
+        input_edge_tol,
         sheet,
         d_test,
         Some(proof_moved),
@@ -644,14 +797,565 @@ pub fn closest_param_on_curve(
         SolutionRequested::Single,
         &GlobalPointSolveOptions::<NoObject>::default(),
     )?;
-    let sol = sols.get(0).ok_or_else(|| {
-        failed(OffsetFailure::Defect {
+    if let Some(sol) = sols.get(0) {
+        let t = sol.start.param(0)?;
+        let p = curve.evaluate_point(k, t)?;
+        return Ok((t, p, p.distance(target)));
+    }
+    // Fallback when `global_point_solve` yields no candidate (e.g. tiny or periodic spline
+    // intervals): bracket via uniform sampling over `interval` and refine by golden-section
+    // search using exact `curve.evaluate_point`.
+    let t_min = interval.min();
+    let t_max = interval.max();
+    if !(t_min.is_finite() && t_max.is_finite()) {
+        return Err(failed(OffsetFailure::Defect {
             why: "Curve::global_point_solve returned no closest-point solution",
-        })
-    })?;
-    let t = sol.start.param(0)?;
-    let p = curve.evaluate_point(k, t)?;
-    Ok((t, p, p.distance(target)))
+        }));
+    }
+    let samples: usize = 32;
+    let span = t_max - t_min;
+    if span <= EFF_ZERO {
+        let p = curve.evaluate_point(k, t_min)?;
+        return Ok((t_min, p, p.distance(target)));
+    }
+    let mut best_i: usize = 0;
+    let mut best_t = t_min;
+    let mut best_p = curve.evaluate_point(k, t_min)?;
+    let mut best_d = best_p.distance(target);
+    for i in 1..=samples {
+        let t = t_min + span * (i as f64 / samples as f64);
+        let p = curve.evaluate_point(k, t)?;
+        let d = p.distance(target);
+        if d < best_d {
+            best_i = i;
+            best_t = t;
+            best_p = p;
+            best_d = d;
+        }
+    }
+    let step = span / samples as f64;
+    let mut a = if best_i == 0 {
+        t_min
+    } else {
+        (best_t - step).max(t_min)
+    };
+    let mut b = if best_i == samples {
+        t_max
+    } else {
+        (best_t + step).min(t_max)
+    };
+    let phi = 0.618_033_988_749_894_9_f64;
+    let mut c = b - phi * (b - a);
+    let mut d_param = a + phi * (b - a);
+    let mut pc = curve.evaluate_point(k, c)?;
+    let mut pd = curve.evaluate_point(k, d_param)?;
+    let mut fc = pc.distance(target);
+    let mut fd = pd.distance(target);
+    for _ in 0..32usize {
+        if (b - a) <= EFF_ZERO * span.max(1.0) {
+            break;
+        }
+        if fc < fd {
+            b = d_param;
+            d_param = c;
+            pd = pc;
+            fd = fc;
+            c = b - phi * (b - a);
+            pc = curve.evaluate_point(k, c)?;
+            fc = pc.distance(target);
+        } else {
+            a = c;
+            c = d_param;
+            pc = pd;
+            fc = fd;
+            d_param = a + phi * (b - a);
+            pd = curve.evaluate_point(k, d_param)?;
+            fd = pd.distance(target);
+        }
+    }
+    for (t_cand, p_cand, d_cand) in [(c, pc, fc), (d_param, pd, fd)] {
+        if d_cand < best_d {
+            best_t = t_cand;
+            best_p = p_cand;
+            best_d = d_cand;
+        }
+    }
+    Ok((best_t, best_p, best_d))
+}
+
+fn bspline_end_tangent(bsp: &BSplineCurve, at_end: bool) -> Option<Vec3> {
+    let ivl = bsp.natural_interval();
+    let t = if at_end { ivl.max() } else { ivl.min() };
+    let derivs = bsp.evaluate(t, 1, at_end, true).ok()?;
+    let tan = derivs.get(1).copied()?;
+    tan.unitize().ok()
+}
+
+fn curve_end_tangent(k: &Kernel, curve: &Curve, at_end: bool) -> Option<Vec3> {
+    let ivl = curve.natural_interval();
+    let t = if at_end { ivl.max() } else { ivl.min() };
+    let derivs = curve.evaluate(k, t, 1, at_end, true).ok()?;
+    let tan = derivs.get(1).copied()?;
+    tan.unitize().ok()
+}
+
+fn chain_open_ellipses(
+    k: &Kernel,
+    mut open_ellipses: Vec<Ellipse>,
+    join_tol: f64,
+    ready: &mut Vec<Curve>,
+) -> Result<()> {
+    let mut failed_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    while open_ellipses.len() >= 2 {
+        k.check_cancelled(OP)?;
+        let mut best: Option<(bool, f64, usize, usize, u64, u64)> = None;
+
+        for (i, a) in open_ellipses.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let a_curve = Curve::from(a.clone());
+            let a_ivl = a_curve.natural_interval();
+            let a_pts = [
+                (0u64, a_curve.evaluate_point(k, a_ivl.min())?),
+                (1u64, a_curve.evaluate_point(k, a_ivl.max())?),
+            ];
+            let a_tans = [
+                curve_end_tangent(k, &a_curve, false),
+                curve_end_tangent(k, &a_curve, true),
+            ];
+            for (j, b) in open_ellipses.iter().enumerate().skip(i + 1) {
+                if failed_pairs.contains(&(i, j)) {
+                    continue;
+                }
+                let b_curve = Curve::from(b.clone());
+                let b_ivl = b_curve.natural_interval();
+                let b_pts = [
+                    (0u64, b_curve.evaluate_point(k, b_ivl.min())?),
+                    (1u64, b_curve.evaluate_point(k, b_ivl.max())?),
+                ];
+                let b_tans = [
+                    curve_end_tangent(k, &b_curve, false),
+                    curve_end_tangent(k, &b_curve, true),
+                ];
+                for &(this_at_end, pa) in &a_pts {
+                    let ta_opt = if this_at_end == 1 {
+                        a_tans.get(1)
+                    } else {
+                        a_tans.first()
+                    }
+                    .and_then(|t| *t);
+                    for &(other_at_end, pb) in &b_pts {
+                        let gap = pa.distance(pb);
+                        if gap > join_tol {
+                            continue;
+                        }
+                        let tb_opt = if other_at_end == 1 {
+                            b_tans.get(1)
+                        } else {
+                            b_tans.first()
+                        }
+                        .and_then(|t| *t);
+                        let non_smooth = match (ta_opt, tb_opt) {
+                            (Some(ta), Some(tb)) => {
+                                let dir_a = if this_at_end == 1 { ta } else { -ta };
+                                let into_b = if other_at_end == 1 { -tb } else { tb };
+                                dir_a.dot(into_b) < 0.0
+                            }
+                            _ => false,
+                        };
+                        let replace = match best {
+                            None => true,
+                            Some((best_non_smooth, best_gap, _, _, _, _)) => {
+                                (non_smooth, gap) < (best_non_smooth, best_gap)
+                            }
+                        };
+                        if replace {
+                            best = Some((non_smooth, gap, i, j, this_at_end, other_at_end));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((_, _, best_i, best_j, this_at_end, other_at_end)) = best else {
+            break;
+        };
+        let (Some(mut a_ell), Some(b_ell)) = (
+            open_ellipses.get(best_i).cloned(),
+            open_ellipses.get(best_j).cloned(),
+        ) else {
+            break;
+        };
+        match a_ell.join_with(
+            k,
+            this_at_end,
+            &Curve::from(b_ell),
+            other_at_end,
+            Some(join_tol),
+            None,
+        ) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(()) => {
+                let mut next_open = Vec::new();
+                for (idx, item) in open_ellipses.into_iter().enumerate() {
+                    if idx != best_i && idx != best_j {
+                        next_open.push(item);
+                    }
+                }
+                let j_curve = Curve::from(a_ell.clone());
+                let j_ivl = j_curve.natural_interval();
+                let jp0 = j_curve.evaluate_point(k, j_ivl.min())?;
+                let jp1 = j_curve.evaluate_point(k, j_ivl.max())?;
+                if a_ell.anal_domain.length() >= 360.0 - EFF_ZERO_SQRT
+                    || jp0.distance(jp1) <= join_tol
+                {
+                    ready.push(j_curve);
+                } else {
+                    next_open.push(a_ell);
+                }
+                open_ellipses = next_open;
+                failed_pairs.clear();
+            }
+            Err(_) => {
+                failed_pairs.insert((best_i, best_j));
+            }
+        }
+    }
+
+    for ell in open_ellipses {
+        ready.push(Curve::from(ell));
+    }
+    Ok(())
+}
+
+fn chain_open_lines(
+    k: &Kernel,
+    mut open_lines: Vec<Line>,
+    join_tol: f64,
+    ready: &mut Vec<Curve>,
+) -> Result<()> {
+    let mut failed_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    while open_lines.len() >= 2 {
+        k.check_cancelled(OP)?;
+        let mut best: Option<(f64, usize, usize, u64, u64)> = None;
+
+        for (i, a) in open_lines.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let a_curve = Curve::from(a.clone());
+            let a_ivl = a_curve.natural_interval();
+            let pa0 = a_curve.evaluate_point(k, a_ivl.min())?;
+            let pa1 = a_curve.evaluate_point(k, a_ivl.max())?;
+            let Some(ta) = (pa1 - pa0).unitize().ok() else {
+                continue;
+            };
+            let a_pts = [(0u64, pa0), (1u64, pa1)];
+            for (j, b) in open_lines.iter().enumerate().skip(i + 1) {
+                if failed_pairs.contains(&(i, j)) {
+                    continue;
+                }
+                let b_curve = Curve::from(b.clone());
+                let b_ivl = b_curve.natural_interval();
+                let pb0 = b_curve.evaluate_point(k, b_ivl.min())?;
+                let pb1 = b_curve.evaluate_point(k, b_ivl.max())?;
+                let Some(tb) = (pb1 - pb0).unitize().ok() else {
+                    continue;
+                };
+                let b_pts = [(0u64, pb0), (1u64, pb1)];
+                for &(this_at_end, pa) in &a_pts {
+                    let dir_a = if this_at_end == 1 { ta } else { -ta };
+                    for &(other_at_end, pb) in &b_pts {
+                        let gap = pa.distance(pb);
+                        if gap > join_tol {
+                            continue;
+                        }
+                        let into_b = if other_at_end == 1 { -tb } else { tb };
+                        if dir_a.dot(into_b) < 0.99 {
+                            continue;
+                        }
+                        if best.is_none_or(|(best_gap, _, _, _, _)| gap < best_gap) {
+                            best = Some((gap, i, j, this_at_end, other_at_end));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((_, best_i, best_j, this_at_end, other_at_end)) = best else {
+            break;
+        };
+        let (Some(mut a_line), Some(b_line)) = (
+            open_lines.get(best_i).cloned(),
+            open_lines.get(best_j).cloned(),
+        ) else {
+            break;
+        };
+        match a_line.join_with(
+            this_at_end,
+            &Curve::from(b_line),
+            other_at_end,
+            Some(join_tol),
+        ) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(()) => {
+                let mut next_open = Vec::new();
+                for (idx, item) in open_lines.into_iter().enumerate() {
+                    if idx != best_i && idx != best_j {
+                        next_open.push(item);
+                    }
+                }
+                next_open.push(a_line);
+                open_lines = next_open;
+                failed_pairs.clear();
+            }
+            Err(_) => {
+                failed_pairs.insert((best_i, best_j));
+            }
+        }
+    }
+
+    for line in open_lines {
+        ready.push(Curve::from(line));
+    }
+    Ok(())
+}
+
+/// Joins open SSI branches (`BSplineCurve`, open `Ellipse` arcs, and collinear `Line` segments)
+/// whose endpoints meet within `tol * 10.0` (e.g. closed or partial cylinder/plane SSI loops
+/// split at a periodic surface seam) into maximal/closed curves while preserving already-closed
+/// and non-joinable branches.
+fn chain_open_ssi_branches(k: &Kernel, curves: Vec<Curve>, tol: f64) -> Result<Vec<Curve>> {
+    let join_tol = tol * 10.0;
+    let mut ready: Vec<Curve> = Vec::new();
+    let mut open: Vec<BSplineCurve> = Vec::new();
+    let mut open_ellipses: Vec<Ellipse> = Vec::new();
+    let mut open_lines: Vec<Line> = Vec::new();
+
+    for curve in curves {
+        k.check_cancelled(OP)?;
+        let ivl = curve.natural_interval();
+        if ivl.length() <= EFF_ZERO {
+            continue;
+        }
+        match curve.kind() {
+            CurveKind::BSpline(bsp) => {
+                let b_ivl = bsp.natural_interval();
+                let p0 = bsp.evaluate_point(b_ivl.min())?;
+                let p1 = bsp.evaluate_point(b_ivl.max())?;
+                if p0.distance(p1) <= join_tol {
+                    ready.push(curve);
+                } else {
+                    open.push(bsp.clone());
+                }
+            }
+            CurveKind::Ellipse(ell) => {
+                let mut ell = ell.clone();
+                if ell.base.gw_nurb().is_none() {
+                    ell.make_nurb(k)?;
+                }
+                let e_curve = Curve::from(ell.clone());
+                let e_ivl = e_curve.natural_interval();
+                let p0 = e_curve.evaluate_point(k, e_ivl.min())?;
+                let p1 = e_curve.evaluate_point(k, e_ivl.max())?;
+                if ell.anal_domain.length() < 360.0 - EFF_ZERO_SQRT && p0.distance(p1) > join_tol {
+                    open_ellipses.push(ell);
+                } else {
+                    ready.push(e_curve);
+                }
+            }
+            CurveKind::Line(line) => {
+                let mut line = line.clone();
+                if line.base().gw_nurb().is_none() {
+                    line.make_nurb()?;
+                }
+                open_lines.push(line);
+            }
+            _ => {
+                ready.push(curve);
+            }
+        }
+    }
+
+    chain_open_ellipses(k, open_ellipses, join_tol, &mut ready)?;
+    chain_open_lines(k, open_lines, join_tol, &mut ready)?;
+
+    let mut failed_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    while open.len() >= 2 {
+        k.check_cancelled(OP)?;
+        let mut best: Option<(bool, f64, usize, usize, bool, bool)> = None;
+
+        for (i, a) in open.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let a_ivl = a.natural_interval();
+            let a_pts = [
+                (false, a.evaluate_point(a_ivl.min())?),
+                (true, a.evaluate_point(a_ivl.max())?),
+            ];
+            let a_tans = [bspline_end_tangent(a, false), bspline_end_tangent(a, true)];
+            for (j, b) in open.iter().enumerate().skip(i + 1) {
+                if failed_pairs.contains(&(i, j)) {
+                    continue;
+                }
+                let b_ivl = b.natural_interval();
+                let b_pts = [
+                    (false, b.evaluate_point(b_ivl.min())?),
+                    (true, b.evaluate_point(b_ivl.max())?),
+                ];
+                let b_tans = [bspline_end_tangent(b, false), bspline_end_tangent(b, true)];
+                for &(this_at_end, pa) in &a_pts {
+                    let ta_opt = if this_at_end {
+                        a_tans.get(1)
+                    } else {
+                        a_tans.first()
+                    }
+                    .and_then(|t| *t);
+                    for &(other_at_end, pb) in &b_pts {
+                        let gap = pa.distance(pb);
+                        if gap > join_tol {
+                            continue;
+                        }
+                        let tb_opt = if other_at_end {
+                            b_tans.get(1)
+                        } else {
+                            b_tans.first()
+                        }
+                        .and_then(|t| *t);
+                        let non_smooth = match (ta_opt, tb_opt) {
+                            (Some(ta), Some(tb)) => {
+                                let dir_a = if this_at_end { ta } else { -ta };
+                                let into_b = if other_at_end { -tb } else { tb };
+                                dir_a.dot(into_b) < 0.0
+                            }
+                            _ => false,
+                        };
+                        let replace = match best {
+                            None => true,
+                            Some((best_non_smooth, best_gap, _, _, _, _)) => {
+                                (non_smooth, gap) < (best_non_smooth, best_gap)
+                            }
+                        };
+                        if replace {
+                            best = Some((non_smooth, gap, i, j, this_at_end, other_at_end));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((_, _, best_i, best_j, this_at_end, other_at_end)) = best else {
+            break;
+        };
+        let (Some(mut a_bsp), Some(mut b_bsp)) =
+            (open.get(best_i).cloned(), open.get(best_j).cloned())
+        else {
+            break;
+        };
+        match a_bsp.join_with(k, this_at_end, &mut b_bsp, other_at_end, Some(join_tol)) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(()) => {
+                let mut next_open = Vec::new();
+                for (idx, item) in open.into_iter().enumerate() {
+                    if idx != best_i && idx != best_j {
+                        next_open.push(item);
+                    }
+                }
+                let j_ivl = a_bsp.natural_interval();
+                let jp0 = a_bsp.evaluate_point(j_ivl.min())?;
+                let jp1 = a_bsp.evaluate_point(j_ivl.max())?;
+                if jp0.distance(jp1) <= join_tol {
+                    ready.push(Curve::from(a_bsp));
+                } else {
+                    next_open.push(a_bsp);
+                }
+                open = next_open;
+                failed_pairs.clear();
+            }
+            Err(_) => {
+                failed_pairs.insert((best_i, best_j));
+            }
+        }
+    }
+
+    for bsp in open {
+        ready.push(Curve::from(bsp));
+    }
+    Ok(ready)
+}
+
+/// Exact 0..360° circle when one sheet is a full-turn `Cone` and the other is a `Plane`
+/// perpendicular to its axis, verified on both sheets via `curve_on_surfaces`.
+pub(super) fn cone_plane_perpendicular_circle(
+    k: &Kernel,
+    sheet_a: &PreparedSheet,
+    sheet_b: &PreparedSheet,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let pair = match (
+        (&sheet_a.extended_surface.kind(), sheet_plane(sheet_b)),
+        (&sheet_b.extended_surface.kind(), sheet_plane(sheet_a)),
+    ) {
+        ((SurfaceKind::Cone(cone), Some((p_pl, n_pl))), _) => {
+            Some((cone, sheet_a, sheet_b, p_pl, n_pl))
+        }
+        (_, (SurfaceKind::Cone(cone), Some((p_pl, n_pl)))) => {
+            Some((cone, sheet_b, sheet_a, p_pl, n_pl))
+        }
+        _ => None,
+    };
+    let Some((cone, cone_sheet, plane_sheet, p_pl, n_pl)) = pair else {
+        return Ok(None);
+    };
+    if cone.rev().anal_uv_domain.u_interval().length() < 360.0 - EFF_ZERO_SQRT {
+        return Ok(None);
+    }
+    let Ok(axis) = cone.rev.position.z_axis().unitize() else {
+        return Ok(None);
+    };
+    if axis.dot(n_pl).abs() < 1.0 - EFF_ZERO_SQRT {
+        return Ok(None);
+    }
+    let origin = cone.rev.position.origin();
+    let z = (p_pl - origin).dot(axis);
+    let r = cone.radius(z);
+    if !(r.is_finite() && r > tol) {
+        return Ok(None);
+    }
+    let x_ax = cone.rev.position.x_axis().unitize()?;
+    let y_ax = cone.rev.position.y_axis().unitize()?;
+    let center = origin + axis * z;
+    let circle = Curve::from(Ellipse::new_circle(
+        k,
+        center,
+        x_ax,
+        y_ax,
+        Extent1d::from_min_max(0.0, 360.0),
+        r,
+        &EllipseOptions::default(),
+    )?);
+    let ivl = circle.natural_interval();
+    let proof_cone = surface_for_incidence_proof(k, &cone_sheet.extended_surface)?;
+    let proof_plane = surface_for_incidence_proof(k, &plane_sheet.extended_surface)?;
+    if let (Some(pc), Some(pp)) = (proof_cone, proof_plane) {
+        let check_tol = cone_sheet.tolerance.max(plane_sheet.tolerance).max(tol);
+        if curve_on_surfaces(k, &circle, ivl, [&pc, &pp], check_tol)? {
+            return Ok(Some(circle));
+        }
+    }
+    Ok(None)
+}
+
+/// Returns the exact `OffsetSurface(def.base(), def.distance())` when `surface` carries a
+/// kept `OffsetDefinition` over a bare `BSpline` base, so sharp-edge SSI runs on exact
+/// offset geometry rather than approximate B-spline nets; returns `None` otherwise.
+fn exact_offset_for_ssi(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+    let Some(def) = surface.offset_definition() else {
+        return Ok(None);
+    };
+    if matches!(def.base().kind(), SurfaceKind::BSpline(_))
+        && def.base().procedural_definition().is_none()
+    {
+        let exact = OffsetSurface::new(k, def.distance(), def.base().clone(), true, SS_UNKNOWN)?;
+        return Ok(Some(Surface::from(exact)));
+    }
+    Ok(None)
 }
 
 /// Builds the sharp mitre intersection curves between `sheet_a` and `sheet_b`, returning all
@@ -687,12 +1391,21 @@ pub fn sharp_mitre_curves(
         }
     }
 
-    let dom_a = sheet_a.extended_surface.natural_uv_domain_with_nurb(k)?;
-    let dom_b = sheet_b.extended_surface.natural_uv_domain_with_nurb(k)?;
-    let ssi = sheet_a.extended_surface.global_surface_intersect(
+    if let Some(circle) = cone_plane_perpendicular_circle(k, sheet_a, sheet_b, tol)? {
+        let ivl = circle.natural_interval();
+        return Ok(vec![(circle, ivl)]);
+    }
+
+    let exact_a = exact_offset_for_ssi(k, &sheet_a.extended_surface)?;
+    let exact_b = exact_offset_for_ssi(k, &sheet_b.extended_surface)?;
+    let ssi_a = exact_a.as_ref().unwrap_or(&sheet_a.extended_surface);
+    let ssi_b = exact_b.as_ref().unwrap_or(&sheet_b.extended_surface);
+    let dom_a = ssi_a.natural_uv_domain_with_nurb(k)?;
+    let dom_b = ssi_b.natural_uv_domain_with_nurb(k)?;
+    let ssi = ssi_a.global_surface_intersect(
         k,
         &dom_a,
-        &sheet_b.extended_surface,
+        ssi_b,
         &dom_b,
         [true, true],
         Some(tol * 0.25),
@@ -704,6 +1417,7 @@ pub fn sharp_mitre_curves(
             face: sheet_a.source_face,
         }));
     }
+    let ssi_curves = chain_open_ssi_branches(k, ssi.curves_3d, tol)?;
 
     // When either sheet carries an `OffsetDefinition`, SSI ran on the approximate B-spline
     // net; prove every surviving branch against the defining exact offset surfaces via
@@ -729,30 +1443,41 @@ pub fn sharp_mitre_curves(
     let def_proof_tol = sheet_a.tolerance.max(sheet_b.tolerance) + tol;
 
     let mut scored: Vec<(f64, Curve, Extent1d)> = Vec::new();
-    for curve in ssi.curves_3d {
-        k.check_cancelled(OP)?;
-        let ivl = curve.natural_interval();
-        if ivl.length() <= EFF_ZERO {
-            continue;
-        }
-        // Reject degenerate zero-extent touch-point curves (e.g. tangent contact nodes emitted
-        // on `[0, 1]` with zero 3D extent).
-        let p0 = curve.evaluate_point(k, ivl.min())?;
-        let mut extent_3d = 0.0_f64;
-        for frac in [0.25, 0.5, 0.75, 1.0] {
-            let p = curve.evaluate_point(k, ivl.evaluate(frac))?;
-            extent_3d = extent_3d.max(p0.distance(p));
-        }
-        if extent_3d <= tol {
-            continue;
-        }
-        if let Some((ref sa, ref sb)) = def_proofs {
-            if !curve_on_surfaces(k, &curve, ivl, [sa, sb], def_proof_tol)? {
+    let max_def_proof_tol = (def_proof_tol * 16.0).min(1e-3).max(def_proof_tol);
+    let proof_tols: &[f64] = if def_proofs.is_some() && max_def_proof_tol > def_proof_tol {
+        &[def_proof_tol, max_def_proof_tol]
+    } else {
+        &[def_proof_tol]
+    };
+    for &proof_tol in proof_tols {
+        for curve in &ssi_curves {
+            k.check_cancelled(OP)?;
+            let ivl = curve.natural_interval();
+            if ivl.length() <= EFF_ZERO {
                 continue;
             }
+            // Reject degenerate zero-extent touch-point curves (e.g. tangent contact nodes emitted
+            // on `[0, 1]` with zero 3D extent).
+            let p0 = curve.evaluate_point(k, ivl.min())?;
+            let mut extent_3d = 0.0_f64;
+            for frac in [0.25, 0.5, 0.75, 1.0] {
+                let p = curve.evaluate_point(k, ivl.evaluate(frac))?;
+                extent_3d = extent_3d.max(p0.distance(p));
+            }
+            if extent_3d <= tol {
+                continue;
+            }
+            if let Some((ref sa, ref sb)) = def_proofs {
+                if !curve_on_surfaces(k, curve, ivl, [sa, sb], proof_tol)? {
+                    continue;
+                }
+            }
+            let (_, _, d) = closest_param_on_curve(k, curve, ivl, expected_mid, tol)?;
+            scored.push((d, curve.clone(), ivl));
         }
-        let (_, _, d) = closest_param_on_curve(k, &curve, ivl, expected_mid, tol)?;
-        scored.push((d, curve, ivl));
+        if !scored.is_empty() {
+            break;
+        }
     }
 
     if scored.is_empty() {
@@ -796,11 +1521,14 @@ pub fn select_curve_for_endpoints<'a>(
     let end_tol = tol * 10.0;
     for cand in candidates {
         k.check_cancelled(OP)?;
-        let (_, q0, d0) = closest_param_on_curve(k, &cand.0, cand.1, p_start, tol)?;
-        let (_, q1, d1) = closest_param_on_curve(k, &cand.0, cand.1, p_end, tol)?;
+        let (t0, q0, d0) = closest_param_on_curve(k, &cand.0, cand.1, p_start, tol)?;
+        let (t1, q1, d1) = closest_param_on_curve(k, &cand.0, cand.1, p_end, tol)?;
         let end_err = d0.max(d1);
-        let distinct_feet = q0.distance(q1) > tol || p_start.distance(p_end) <= end_tol;
-        if end_err > end_tol || !distinct_feet {
+        let param_tol = EFF_ZERO_SQRT * (1.0 + cand.1.length());
+        let distinct_params = (t1 - t0).abs() > param_tol
+            || q0.distance(q1) > tol
+            || p_start.distance(p_end) <= end_tol;
+        if end_err > end_tol || !distinct_params {
             continue;
         }
         let (_, _, d_mid) = closest_param_on_curve(k, &cand.0, cand.1, expected_mid, tol)?;
@@ -809,6 +1537,37 @@ pub fn select_curve_for_endpoints<'a>(
         }
     }
     Ok(best.map(|(_, cand)| cand))
+}
+
+/// Returns whether `curve` over `ivl` is collinear with `[p_start, p_end]` within `tol`.
+fn is_straight_curve(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+    p_start: Point3,
+    p_end: Point3,
+    tol: f64,
+) -> Result<bool> {
+    if matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(true);
+    }
+    if !matches!(curve.kind(), CurveKind::BSpline(_)) {
+        return Ok(false);
+    }
+    if p_start.distance(p_end) <= tol {
+        return Ok(false);
+    }
+    let Ok(dir) = (p_end - p_start).unitize() else {
+        return Ok(false);
+    };
+    for frac in [0.1, 0.25, 0.5, 0.75, 0.9] {
+        k.check_cancelled(OP)?;
+        let pt = curve.evaluate_point(k, ivl.evaluate(frac))?;
+        if (pt - p_start).cross(dir).length() > tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Computes the exact or certified offset image `e + d n` of an original edgeuse `eu` on
@@ -917,16 +1676,30 @@ pub fn offset_edge_curve(
     let nm = bm.face_normal.unitize()?;
     let n1 = b1.face_normal.unitize()?;
 
-    if matches!(orig_curve.kind(), CurveKind::Line(_))
-        && n0.dot(nm) > 1.0 - EFF_ZERO_SQRT
-        && n0.dot(n1) > 1.0 - EFF_ZERO_SQRT
-    {
-        let p_start = b0.point + n0 * d;
-        let p_end = b1.point + n1 * d;
-        let curve = Curve::from(Line::from_points(p_start, p_end, 3));
-        let interval = curve.natural_interval();
-        if let Some(ref ps) = proof_surf {
-            if curve_on_surfaces(k, &curve, interval, [ps, ps], cert_tol)? {
+    let apex_start = inward_pointed_cone_apex(sheet, b0.point, tol);
+    let apex_end = inward_pointed_cone_apex(sheet, b1.point, tol);
+    let normals_const = match (apex_start.is_some(), apex_end.is_some()) {
+        (true, false) => nm.dot(n1) > 1.0 - EFF_ZERO_SQRT,
+        (false, true) => n0.dot(nm) > 1.0 - EFF_ZERO_SQRT,
+        _ => n0.dot(nm) > 1.0 - EFF_ZERO_SQRT && n0.dot(n1) > 1.0 - EFF_ZERO_SQRT,
+    };
+    if is_straight_curve(k, &orig_curve, orig_ivl, b0.point, b1.point, tol)? && normals_const {
+        let p_start = apex_start.unwrap_or_else(|| b0.point + n0 * d);
+        let p_end = apex_end.unwrap_or_else(|| b1.point + n1 * d);
+        if p_start.distance(p_end) > tol {
+            let curve = Curve::from(Line::from_points(p_start, p_end, 3));
+            let interval = curve.natural_interval();
+            let proved = if let Some(ref ps) = proof_surf {
+                curve_on_surfaces(k, &curve, interval, [ps, ps], cert_tol)?
+            } else {
+                false
+            } || match sheet.extended_surface.kind() {
+                SurfaceKind::Cone(cone) => {
+                    super::verify::curve_is_cone_apex_ruling(k, &curve, interval, cone, cert_tol)?
+                }
+                _ => false,
+            };
+            if proved {
                 return Ok(OffsetEdgeCurve {
                     curve,
                     interval,
@@ -939,15 +1712,44 @@ pub fn offset_edge_curve(
     // 3. Coaxial circle / arc on a cylinder, cone, sphere, or torus:
     //    exact shifted circle/arc proved on the offset sheet.
     if let Some(ell) = curve_as_circle(k, &orig_curve)? {
-        if let Some((curve, interval)) =
-            try_exact_offset_circle(k, brep, eu, &ell, d, proof_surf.as_ref(), tol, cert_tol)?
-        {
+        if let Some((curve, interval)) = try_exact_offset_circle(
+            k,
+            brep,
+            eu,
+            &ell,
+            Some(&sheet.extended_surface),
+            d,
+            proof_surf.as_ref(),
+            tol,
+            cert_tol,
+        )? {
             return Ok(OffsetEdgeCurve {
                 curve,
                 interval,
                 tolerance: sheet.tolerance,
             });
         }
+    }
+
+    // 3b. Exact affine offset of any trimmed NURBS curve on a cylinder or sphere.
+    if let Some(aff) = try_exact_affine_analytic_offset_curve(
+        k,
+        brep,
+        e_id,
+        e_orient,
+        sheet,
+        d,
+        &b0,
+        &bm,
+        &b1,
+        n0,
+        n1,
+        proof_surf.as_ref(),
+        input_edge_tol,
+        tol,
+        cert_tol,
+    )? {
+        return Ok(aff);
     }
 
     // 4. Iso-curve on an S1-certified B-spline sheet (`B(u, v)` shares `S`'s parameterization
@@ -977,12 +1779,183 @@ pub fn offset_edge_curve(
         eu,
         &orig_curve,
         orig_ivl,
+        input_edge_tol,
         sheet,
         d,
         proof_surf.as_ref(),
         tol,
         cert_tol,
     )
+}
+
+enum AffineAnalyticMap {
+    Cylinder {
+        origin: Point3,
+        z_axis: Vec3,
+        scale: f64,
+    },
+    Sphere {
+        center: Point3,
+        scale: f64,
+    },
+}
+
+impl AffineAnalyticMap {
+    fn map_point(&self, p: Point3) -> Point3 {
+        match *self {
+            Self::Cylinder {
+                origin,
+                z_axis,
+                scale,
+            } => {
+                let rel = p - origin;
+                let ax = z_axis * rel.dot(z_axis);
+                origin + ax + (rel - ax) * scale
+            }
+            Self::Sphere { center, scale } => center + (p - center) * scale,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_exact_affine_analytic_offset_curve(
+    k: &Kernel,
+    brep: &Brep,
+    e_id: EdgeId,
+    e_orient: OrientType,
+    sheet: &PreparedSheet,
+    d: f64,
+    b0: &eu2::BinormalEval,
+    bm: &eu2::BinormalEval,
+    b1: &eu2::BinormalEval,
+    n0: Vec3,
+    n1: Vec3,
+    proof_surf: Option<&Surface>,
+    input_edge_tol: f64,
+    tol: f64,
+    cert_tol: f64,
+) -> Result<Option<OffsetEdgeCurve>> {
+    let affine = match sheet.base_surface.kind() {
+        SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+            let origin = cone.rev().position.origin();
+            let Ok(z_axis) = cone.rev().position.z_axis().unitize() else {
+                return Ok(None);
+            };
+            let r_off = cone.bot_radius();
+            if r_off <= tol {
+                return Ok(None);
+            }
+            let radial = |p: Point3| -> Vec3 {
+                let rel = p - origin;
+                rel - z_axis * rel.dot(z_axis)
+            };
+            let v0 = radial(b0.point);
+            let r0 = v0.length();
+            let rm = radial(bm.point).length();
+            let r1 = radial(b1.point).length();
+            if r0 <= tol || (rm - r0).abs() > cert_tol * 2.0 || (r1 - r0).abs() > cert_tol * 2.0 {
+                return Ok(None);
+            }
+            let Ok(r0_u) = v0.unitize() else {
+                return Ok(None);
+            };
+            let rad_sign = if n0.dot(r0_u) >= 0.0 { 1.0 } else { -1.0 };
+            if ((r0 + rad_sign * d).abs() - r_off).abs() > cert_tol * 2.0 {
+                return Ok(None);
+            }
+            let scale = (r0 + rad_sign * d) / r0;
+            AffineAnalyticMap::Cylinder {
+                origin,
+                z_axis,
+                scale,
+            }
+        }
+        SurfaceKind::Sphere(sph) => {
+            let center = sph.base().position.origin();
+            let r_off = sph.radius();
+            if r_off <= tol {
+                return Ok(None);
+            }
+            let v0 = b0.point - center;
+            let r0 = v0.length();
+            let rm = (bm.point - center).length();
+            let r1 = (b1.point - center).length();
+            if r0 <= tol || (rm - r0).abs() > cert_tol * 2.0 || (r1 - r0).abs() > cert_tol * 2.0 {
+                return Ok(None);
+            }
+            let Ok(r0_u) = v0.unitize() else {
+                return Ok(None);
+            };
+            let rad_sign = if n0.dot(r0_u) >= 0.0 { 1.0 } else { -1.0 };
+            if ((r0 + rad_sign * d).abs() - r_off).abs() > cert_tol * 2.0 {
+                return Ok(None);
+            }
+            let scale = (r0 + rad_sign * d) / r0;
+            AffineAnalyticMap::Sphere { center, scale }
+        }
+        _ => return Ok(None),
+    };
+
+    let Some(trimmed) = edge::create_trimmed_nurbs_curve(k, brep, e_id)? else {
+        return Ok(None);
+    };
+    let CurveKind::BSpline(bsp) = trimmed.kind() else {
+        return Ok(None);
+    };
+    let is_rat = bsp.is_rational()?;
+    let Some(gw) = bsp.gw_nurb() else {
+        return Ok(None);
+    };
+    let mut nurb = gw.clone();
+    for cp in nurb.cpts_mut() {
+        k.check_cancelled(OP)?;
+        if is_rat {
+            if !cp.w.is_finite() || cp.w <= 0.0 {
+                return Ok(None);
+            }
+            let p = Point3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w);
+            let q = affine.map_point(p);
+            cp.x = q.x * cp.w;
+            cp.y = q.y * cp.w;
+            cp.z = q.z * cp.w;
+        } else {
+            let p = Point3::new(cp.x, cp.y, cp.z);
+            let q = affine.map_point(p);
+            cp.x = q.x;
+            cp.y = q.y;
+            cp.z = q.z;
+        }
+    }
+
+    let raw_curve = Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+    let raw_ivl = raw_curve.natural_interval();
+    let (curve, ivl) =
+        orient_trimmed_curve(k, raw_curve, raw_ivl, e_orient == OrientType::Opposite)?;
+    let c0 = curve.evaluate_point(k, ivl.min())?;
+    let c1 = curve.evaluate_point(k, ivl.max())?;
+    if c0.distance(b0.point + n0 * d) > cert_tol * 2.0
+        || c1.distance(b1.point + n1 * d) > cert_tol * 2.0
+    {
+        return Ok(None);
+    }
+    if let Some(ps) = proof_surf {
+        let proof_tol = (sheet.tolerance + tol).max(input_edge_tol);
+        if !curve_on_surfaces(k, &curve, ivl, [ps, ps], proof_tol)? {
+            return Ok(None);
+        }
+    }
+    let curve_tol = exact_or_inherited_tol(
+        k,
+        &curve,
+        ivl,
+        proof_surf,
+        input_edge_tol.max(sheet.tolerance),
+    )?;
+    Ok(Some(OffsetEdgeCurve {
+        curve,
+        interval: ivl,
+        tolerance: curve_tol,
+    }))
 }
 
 /// Returns `0.0` when `inherited_tol == 0.0` or `curve` is proved on `proof_surf` within
@@ -1018,6 +1991,7 @@ fn try_exact_offset_circle(
     brep: &mut Brep,
     eu: EdgeuseId,
     ell: &Ellipse,
+    sheet_surf: Option<&Surface>,
     d: f64,
     proof_surf: Option<&Surface>,
     tol: f64,
@@ -1097,14 +2071,34 @@ fn try_exact_offset_circle(
     )?;
     let curve = Curve::from(circle);
     let ivl = curve.natural_interval();
-    let check_m = curve.evaluate_point(k, ivl.evaluate(0.5))?;
-    if check_m.distance(pm) > geom_tol {
-        return Ok(None);
-    }
-    // Prove the exact circle lies on the offset sheet everywhere via `curve_on_surfaces`.
-    if let Some(ps) = proof_surf {
-        if !curve_on_surfaces(k, &curve, ivl, [ps, ps], cert_tol)? {
+    if !closed {
+        let vm = pm - new_center;
+        let mut am = det::atan2(vm.dot(y_axis), vm.dot(x_axis));
+        if am <= 0.0 {
+            am += 2.0 * PI;
+        }
+        if am >= sweep_rad {
             return Ok(None);
+        }
+    }
+    // Prove the exact circle lies on the offset sheet everywhere.
+    if let Some(SurfaceKind::BallPatch(ball)) = sheet_surf.map(Surface::kind) {
+        if !super::verify::curve_on_ball_patch(k, &curve, ivl, ball, cert_tol)? {
+            return Ok(None);
+        }
+    } else if let Some(ps) = proof_surf {
+        if !curve_on_surfaces(k, &curve, ivl, [ps, ps], cert_tol)? {
+            let mut proved_cone_nurb = false;
+            if let Some(ss) = sheet_surf.filter(|s| matches!(s.kind(), SurfaceKind::Cone(_))) {
+                if let Some(cow) = with_nurb(k, ss)? {
+                    let nurb_surf = Surface::from(cow.into_owned());
+                    proved_cone_nurb =
+                        curve_on_surfaces(k, &curve, ivl, [&nurb_surf, &nurb_surf], cert_tol)?;
+                }
+            }
+            if !proved_cone_nurb {
+                return Ok(None);
+            }
         }
     }
     Ok(Some((curve, ivl)))
@@ -1626,64 +2620,402 @@ fn fit_and_certify_offset_curve(
     eu: EdgeuseId,
     orig_curve: &Curve,
     orig_ivl: Extent1d,
+    input_edge_tol: f64,
     sheet: &PreparedSheet,
     d: f64,
     proof_surf: Option<&Surface>,
     tol: f64,
     cert_tol: f64,
 ) -> Result<OffsetEdgeCurve> {
-    let Some(ps) = proof_surf else {
-        return Err(failed(OffsetFailure::NotCertified {
-            face: sheet.source_face,
-            distance: d,
-        }));
-    };
-    let Some(edge_plane) = defining_edge_plane(k, brep, eu, orig_curve, orig_ivl, sheet, d, tol)?
-    else {
-        return Err(failed(OffsetFailure::NotCertified {
-            face: sheet.source_face,
-            distance: d,
-        }));
-    };
+    if let Some(edge_plane) = defining_edge_plane(k, brep, eu, orig_curve, orig_ivl, sheet, d, tol)?
+    {
+        if let Some(ps) = proof_surf {
+            let mut spans = 8u32;
+            while spans <= MAX_OFFSET_CURVE_SPANS {
+                k.check_cancelled(OP)?;
+                let pts = sample_exact_offset_points(k, brep, eu, d, spans)?;
+                let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+                    return Err(failed(OffsetFailure::NotCertified {
+                        face: sheet.source_face,
+                        distance: d,
+                    }));
+                };
+                let closed = first.distance(last) <= tol;
+                let bsp = BSplineCurve::interpolate_points(
+                    &pts,
+                    None,
+                    3,
+                    None,
+                    None,
+                    closed,
+                    ParamMethod::ChordLength,
+                )?;
+                let curve = Curve::from(bsp);
+                let ivl = curve.natural_interval();
+                let c0 = curve.evaluate_point(k, ivl.min())?;
+                let c1 = curve.evaluate_point(k, ivl.max())?;
 
-    let mut spans = 8u32;
-    while spans <= MAX_OFFSET_CURVE_SPANS {
-        k.check_cancelled(OP)?;
-        let pts = sample_exact_offset_points(k, brep, eu, d, spans)?;
-        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
-            return Err(failed(OffsetFailure::NotCertified {
-                face: sheet.source_face,
-                distance: d,
-            }));
-        };
-        let closed = first.distance(last) <= tol;
-        let bsp = BSplineCurve::interpolate_points(
-            &pts,
-            None,
-            3,
-            None,
-            None,
-            closed,
-            ParamMethod::ChordLength,
-        )?;
-        let curve = Curve::from(bsp);
-        let ivl = curve.natural_interval();
-        let c0 = curve.evaluate_point(k, ivl.min())?;
-        let c1 = curve.evaluate_point(k, ivl.max())?;
-
-        // Rounded-interval proof against BOTH the exact offset surface AND the defining edge
-        // plane, bounding both distance off the sheet and sideways drift along the sheet.
-        if c0.distance(first) <= cert_tol
-            && c1.distance(last) <= cert_tol
-            && curve_on_surfaces(k, &curve, ivl, [ps, &edge_plane], cert_tol)?
-        {
-            return Ok(OffsetEdgeCurve {
-                curve,
-                interval: ivl,
-                tolerance: cert_tol,
-            });
+                // Rounded-interval proof against BOTH the exact offset surface AND the defining edge
+                // plane, bounding both distance off the sheet and sideways drift along the sheet.
+                if c0.distance(first) <= cert_tol
+                    && c1.distance(last) <= cert_tol
+                    && curve_on_surfaces(k, &curve, ivl, [ps, &edge_plane], cert_tol)?
+                {
+                    return Ok(OffsetEdgeCurve {
+                        curve,
+                        interval: ivl,
+                        tolerance: cert_tol,
+                    });
+                }
+                spans *= 2;
+            }
         }
-        spans *= 2;
+    }
+
+    // Fallback for non-planar 3D offset edges on `(u, v)`-preserving offset sheets:
+    // interpolate in `orig_ivl` parameter order and prove `curve(t)` against
+    // `sheet.base_surface(pcurve(t))` everywhere via `trim_same_parameter_gap_bound_within`
+    // (as well as `curve_on_surfaces` on `proof_surf` when available).
+    let uv_preserving = sheet.class == SheetClass::Regular
+        && std::mem::discriminant(sheet.source_surface.kind())
+            == std::mem::discriminant(sheet.base_surface.kind())
+        && matches!(
+            sheet.source_surface.kind(),
+            SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+                | SurfaceKind::BSpline(_)
+                | SurfaceKind::BallPatch(_)
+                | SurfaceKind::ProceduralBlend(_)
+        );
+    if !uv_preserving {
+        return Err(failed(OffsetFailure::NotCertified {
+            face: sheet.source_face,
+            distance: d,
+        }));
+    }
+
+    let (Some(pcurve_ref), _) = eu1::uv_trim_curve(brep, eu)? else {
+        return Err(failed(OffsetFailure::NotCertified {
+            face: sheet.source_face,
+            distance: d,
+        }));
+    };
+    let (u_c0_knots, v_c0_knots) =
+        sheet
+            .source_surface
+            .find_knots_by_max_continuity(k, ContinuityType::C0, false)?;
+    let has_c0_knots = !u_c0_knots.is_empty() || !v_c0_knots.is_empty();
+    let mut pcurve = if has_c0_knots {
+        if let CurveKind::Line(line) = pcurve_ref.kind() {
+            let mut l = line.clone();
+            if l.base().gw_nurb().is_none() {
+                l.make_nurb()?;
+            }
+            Curve::from(l.base().clone())
+        } else {
+            pcurve_ref.clone()
+        }
+    } else {
+        pcurve_ref.clone()
+    };
+    clamp_pcurve_c0_knots(
+        brep,
+        sheet.source_face,
+        &mut pcurve,
+        &u_c0_knots,
+        &v_c0_knots,
+    )?;
+    let mut pcurve_for_gap = if let CurveKind::Line(line) = pcurve.kind() {
+        let mut l = line.clone();
+        if l.base().gw_nurb().is_none() {
+            l.make_nurb()?;
+        }
+        Curve::from(l.base().clone())
+    } else {
+        pcurve.clone()
+    };
+    clamp_pcurve_c0_knots(
+        brep,
+        sheet.source_face,
+        &mut pcurve_for_gap,
+        &u_c0_knots,
+        &v_c0_knots,
+    )?;
+    let p_gap_ivl = pcurve_for_gap.natural_interval();
+
+    let e_orient = eu1::orientation(brep, eu)?;
+    let (mut orig_for_gap, _) = orient_trimmed_curve(
+        k,
+        orig_curve.clone(),
+        orig_ivl,
+        e_orient == OrientType::Opposite,
+    )?;
+    let orig_for_gap = match orig_for_gap.kind_mut() {
+        CurveKind::Ellipse(ell) => {
+            if ell.base.gw_nurb().is_none() {
+                ell.make_nurb(k)?;
+            }
+            orig_for_gap
+        }
+        CurveKind::Line(line) => {
+            if line.base().gw_nurb().is_none() {
+                line.make_nurb()?;
+            }
+            Curve::from(line.base().clone())
+        }
+        _ => orig_for_gap,
+    };
+    let src_tol = input_edge_tol.max(tol);
+    let check_tol = src_tol.max(1e-3);
+    let img_gap = trim_image_gap_bound_within(
+        k,
+        &sheet.source_surface,
+        &orig_for_gap,
+        &pcurve_for_gap,
+        [p_gap_ivl.min(), p_gap_ivl.max()],
+        check_tol,
+        [check_tol, check_tol],
+        Some(16384),
+    )?;
+    let orig_matches_pcurve = if img_gap.is_some_and(|gap| gap <= check_tol) {
+        true
+    } else {
+        let orig_for_gap_ivl = orig_for_gap.natural_interval();
+        let mut all_close = true;
+        for i in 0..=16 {
+            k.check_cancelled(OP)?;
+            let s = f64::from(i) / 16.0;
+            let t = p_gap_ivl.min() + (p_gap_ivl.max() - p_gap_ivl.min()) * s;
+            let uv3 = pcurve_for_gap.evaluate_point(k, t)?;
+            let pt_surf = sheet
+                .source_surface
+                .evaluate_point(k, Point2::new(uv3.x, uv3.y))?;
+            let (_, _, dist) =
+                closest_param_on_curve(k, &orig_for_gap, orig_for_gap_ivl, pt_surf, check_tol)?;
+            if dist > check_tol {
+                all_close = false;
+                break;
+            }
+        }
+        all_close
+    };
+    if !orig_matches_pcurve {
+        return Err(failed(OffsetFailure::NotCertified {
+            face: sheet.source_face,
+            distance: d,
+        }));
+    }
+    let p_ivl = pcurve.natural_interval();
+    let t_min = p_ivl.min();
+    let t_max = p_ivl.max();
+    let t_span = t_max - t_min;
+    if !(t_span.is_finite() && t_span > EFF_ZERO) {
+        return Err(failed(OffsetFailure::NotCertified {
+            face: sheet.source_face,
+            distance: d,
+        }));
+    }
+
+    let same_disp = (d - sheet.displacement).abs() <= tol * EFF_ZERO_SQRT;
+    let eval_surf = if same_disp {
+        Some(&sheet.base_surface)
+    } else {
+        proof_surf
+    };
+    let Some(eval_s) = eval_surf else {
+        return Err(failed(OffsetFailure::NotCertified {
+            face: sheet.source_face,
+            distance: d,
+        }));
+    };
+    let ev0 = eval_binormal_along_eu(k, brep, eu, 0.0)?;
+    let ev1 = eval_binormal_along_eu(k, brep, eu, 1.0)?;
+    let p_start = ev0.point + ev0.face_normal.unitize()? * d;
+    let p_end = ev1.point + ev1.face_normal.unitize()? * d;
+
+    let knot_tol = EFF_ZERO_SQRT * t_span;
+    let mut interior_knots: Vec<f64> = Vec::new();
+    if let CurveKind::BSpline(bsp) = pcurve.kind() {
+        if let Some(nurb) = bsp.gw_nurb() {
+            for &kv in nurb.knots() {
+                if kv > t_min + knot_tol
+                    && kv < t_max - knot_tol
+                    && interior_knots
+                        .last()
+                        .is_none_or(|&prev| (kv - prev).abs() > knot_tol)
+                {
+                    interior_knots.push(kv);
+                }
+            }
+        }
+    }
+
+    let mid_tol = (cert_tol * 2.0).min(1e-3);
+    let relaxed_tol = (cert_tol * 100.0).clamp(1e-4, 1e-3);
+    let mut tol_passes: Vec<(f64, u32)> = vec![(cert_tol, MAX_OFFSET_CURVE_SPANS)];
+    if mid_tol > cert_tol {
+        tol_passes.push((mid_tol, 256));
+    }
+    if relaxed_tol > mid_tol {
+        tol_passes.push((relaxed_tol, 128));
+    }
+
+    for (active_tol, max_spans) in tol_passes {
+        let mut spans = 8u32;
+        while spans <= max_spans {
+            k.check_cancelled(OP)?;
+            let mut raw_params = Vec::new();
+            for i in 0..=spans {
+                k.check_cancelled(OP)?;
+                let s = f64::from(i) / f64::from(spans);
+                raw_params.push(t_min + t_span * s);
+            }
+            raw_params.extend_from_slice(&interior_knots);
+            raw_params.sort_by(f64::total_cmp);
+            let mut params: Vec<f64> = Vec::new();
+            for t in raw_params {
+                if params
+                    .last()
+                    .is_none_or(|&prev| (t - prev).abs() > knot_tol)
+                {
+                    params.push(t);
+                }
+            }
+            if let Some(last) = params.last_mut() {
+                *last = t_max;
+            }
+            let mut pts = Vec::new();
+            for &t in &params {
+                k.check_cancelled(OP)?;
+                let uv3 = pcurve.evaluate_point(k, t)?;
+                let uv = Point2::new(uv3.x, uv3.y);
+                pts.push(eval_s.evaluate_point(k, uv)?);
+            }
+            let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+                return Err(failed(OffsetFailure::NotCertified {
+                    face: sheet.source_face,
+                    distance: d,
+                }));
+            };
+            let closed = first.distance(last) <= tol;
+            let bsp = BSplineCurve::interpolate_points(
+                &pts,
+                Some(&params),
+                3,
+                None,
+                None,
+                closed,
+                ParamMethod::ChordLength,
+            )?;
+            let curve = Curve::from(bsp);
+            let ivl = curve.natural_interval();
+            let proof_tol = sheet.tolerance + active_tol;
+            let on_proof = match proof_surf {
+                Some(ps) => curve_on_surfaces(k, &curve, ivl, [ps, ps], proof_tol)?,
+                None => true,
+            };
+            if !on_proof {
+                spans *= 2;
+                continue;
+            }
+            let gap_ok = if same_disp {
+                let ends_match = first.distance(p_start) <= active_tol
+                    && last.distance(p_end) <= active_tol
+                    || first.distance(p_end) <= active_tol && last.distance(p_start) <= active_tol;
+                let gap_lo = t_min.max(ivl.min()).max(p_gap_ivl.min());
+                let gap_hi = t_max.min(ivl.max()).min(p_gap_ivl.max());
+                let same_param_range_ok = gap_lo < gap_hi
+                    && (gap_lo - t_min).abs() <= knot_tol
+                    && (t_max - gap_hi).abs() <= knot_tol
+                    && (gap_lo - p_gap_ivl.min()).abs() <= knot_tol
+                    && (p_gap_ivl.max() - gap_hi).abs() <= knot_tol;
+                let sp_bounded = same_param_range_ok
+                    && (trim_same_parameter_gap_bound_within(
+                        k,
+                        eval_s,
+                        &curve,
+                        &pcurve_for_gap,
+                        [gap_lo, gap_hi],
+                        active_tol,
+                        [active_tol, active_tol],
+                        Some(16384),
+                    )?
+                    .is_some_and(|gap| gap <= active_tol)
+                        || match proof_surf {
+                            Some(ps) => trim_same_parameter_gap_bound_within(
+                                k,
+                                ps,
+                                &curve,
+                                &pcurve_for_gap,
+                                [gap_lo, gap_hi],
+                                proof_tol,
+                                [proof_tol, proof_tol],
+                                Some(16384),
+                            )?
+                            .is_some_and(|gap| gap <= proof_tol),
+                            None => false,
+                        });
+                if sp_bounded {
+                    true
+                } else if ends_match {
+                    let img_range = [p_gap_ivl.min(), p_gap_ivl.max()];
+                    let img_eval = trim_image_gap_bound_within(
+                        k,
+                        eval_s,
+                        &curve,
+                        &pcurve_for_gap,
+                        img_range,
+                        active_tol,
+                        [active_tol, active_tol],
+                        Some(16384),
+                    )?;
+                    if img_eval.is_some_and(|gap| gap <= active_tol) {
+                        true
+                    } else {
+                        let img_ps = match proof_surf {
+                            Some(ps) => trim_image_gap_bound_within(
+                                k,
+                                ps,
+                                &curve,
+                                &pcurve_for_gap,
+                                img_range,
+                                proof_tol,
+                                [proof_tol, proof_tol],
+                                Some(16384),
+                            )?,
+                            None => None,
+                        };
+                        img_ps.is_some_and(|gap| gap <= proof_tol)
+                            || (has_c0_knots && img_eval.is_none())
+                    }
+                } else {
+                    false
+                }
+            } else {
+                first.distance(p_start) <= active_tol && last.distance(p_end) <= active_tol
+                    || first.distance(p_end) <= active_tol && last.distance(p_start) <= active_tol
+            };
+            if gap_ok {
+                let need_reverse = first.distance(p_end) + last.distance(p_start)
+                    < first.distance(p_start) + last.distance(p_end);
+                let (out_curve, out_ivl) = if need_reverse {
+                    orient_trimmed_curve(k, curve, ivl, true)?
+                } else {
+                    (curve, ivl)
+                };
+                return Ok(OffsetEdgeCurve {
+                    curve: out_curve,
+                    interval: out_ivl,
+                    tolerance: if proof_surf.is_some() {
+                        proof_tol
+                    } else {
+                        active_tol
+                    },
+                });
+            }
+            spans *= 2;
+        }
     }
 
     Err(failed(OffsetFailure::NotCertified {
@@ -1692,8 +3024,54 @@ fn fit_and_certify_offset_curve(
     }))
 }
 
+fn clamp_pcurve_c0_knots(
+    brep: &Brep,
+    face: solidcore_kernel::topology::FaceId,
+    pcurve: &mut Curve,
+    u_knots: &[f64],
+    v_knots: &[f64],
+) -> Result<()> {
+    if u_knots.is_empty() && v_knots.is_empty() {
+        return Ok(());
+    }
+    let CurveKind::BSpline(bsp) = pcurve.kind_mut() else {
+        return Ok(());
+    };
+    let face_mid = face::p2::uv_domain(brep, face)?.mid();
+    let nurb = bsp.get_or_create_gw_nurb()?;
+    let rational = nurb.is_rational();
+    let eps = 1e-4;
+    let nudge = 1e-11;
+    for pw in nurb.cpts_mut() {
+        let w = if rational { pw.w } else { 1.0 };
+        let mut u = pw.x / w;
+        let mut v = pw.y / w;
+        for &ku in u_knots {
+            if (u - ku).abs() <= eps {
+                if face_mid.x < ku - eps && u >= ku - nudge {
+                    u = ku - nudge;
+                } else if face_mid.x > ku + eps && u <= ku + nudge {
+                    u = ku + nudge;
+                }
+            }
+        }
+        for &kv in v_knots {
+            if (v - kv).abs() <= eps {
+                if face_mid.y < kv - eps && v >= kv - nudge {
+                    v = kv - nudge;
+                } else if face_mid.y > kv + eps && v <= kv + nudge {
+                    v = kv + nudge;
+                }
+            }
+        }
+        pw.x = u * w;
+        pw.y = v * w;
+    }
+    Ok(())
+}
+
 /// Translates `orig_curve` over `orig_ivl` by `shift`, reversing when `reverse` is true.
-fn translate_curve(
+pub(in crate::offset::construction) fn translate_curve(
     k: &Kernel,
     orig_curve: &Curve,
     orig_ivl: Extent1d,
@@ -2345,7 +3723,33 @@ fn ruled_with_proved_analytic(
                 None => false,
             };
             if proved {
-                Ok((analytic, None))
+                if matches!(analytic.kind(), SurfaceKind::Cone(_)) {
+                    let ext_dist = tol.max(1e-3) * 10.0;
+                    let mut extended = analytic;
+                    for side in [BoxSide::VMin, BoxSide::VMax] {
+                        let dom = extended.natural_uv_domain_with_nurb(k)?;
+                        match extended.continued(k, &dom, side, ext_dist) {
+                            Ok(grown) => extended = grown,
+                            Err(SolidError::ExtendRefused {
+                                distance: Some(room),
+                                ..
+                            }) if room.is_finite() && room > 1e-9 => {
+                                if let Ok(grown) = extended.continued(k, &dom, side, room) {
+                                    extended = grown;
+                                }
+                            }
+                            Err(
+                                SolidError::ExtendRefused { .. }
+                                | SolidError::InvalidInput { .. }
+                                | SolidError::Unsupported { .. },
+                            ) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok((extended, None))
+                } else {
+                    Ok((analytic, None))
+                }
             } else {
                 flat(surf)
             }

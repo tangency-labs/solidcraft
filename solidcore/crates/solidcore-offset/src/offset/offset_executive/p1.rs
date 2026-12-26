@@ -4963,6 +4963,18 @@ pub fn certified_offset_surface_with_joints(
     offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
 }
 
+/// Builds the certified or kernel-uncertified sampled sheet approximation for `offset`,
+/// matching [`OffsetExecutive::replace_implicit_offsets`].
+pub(crate) fn offset_sheet_surface_for_kernel(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+) -> Result<(Surface, f64)> {
+    let (surf, err, _) =
+        offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())?;
+    Ok((surf, err))
+}
+
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
 /// off, [`Kernel::uncertified`]) the net refined by sampling the exact offset instead of proving
 /// it (`sheets::sampled_offset`), its sampled bound stated and the sheet marked unproved

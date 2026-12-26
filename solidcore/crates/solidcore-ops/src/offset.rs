@@ -46,7 +46,8 @@ use solidcore::offset::offset_executive::closed_thicken::{
 use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
-    shell_brep_simple, OffsetOptions, ShellOptions,
+    sheet_has_non_manifold_edge, shell_brep_simple, thicken_brep_simple, OffsetOptions,
+    ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -1748,6 +1749,9 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
+        if sheet_has_non_manifold_edge(k, b)? {
+            return Ok(Err(Error::NotSolid));
+        }
         if by_joints {
             let joints: Vec<_> = rim_joints(k, b)?
                 .into_iter()
@@ -1759,11 +1763,6 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
         }
         // a thickened sheet must be a closed solid, whatever the sheet
         let expect = Expect::SOLID;
-        #[allow(
-            clippy::float_arithmetic,
-            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
-        )]
-        let back = -0.5 * thickness;
         if symmetric {
             // (solidcraft#36969) half of the wall lies on the side where the offset folds at a
             // cone's tip, so a sheet with such a tip on its rim is refused before it is moved
@@ -1772,6 +1771,31 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
                     return Ok(Err(Error::NotSolid));
                 }
             }
+        }
+        #[allow(
+            clippy::float_arithmetic,
+            reason = "half the asked thickness for one-pass symmetric thicken: a choice of parameter"
+        )]
+        let (d1, d2) = if symmetric {
+            (-0.5 * thickness, 0.5 * thickness)
+        } else {
+            (0.0, thickness)
+        };
+        match thicken_brep_simple(k, b, d1, d2) {
+            Ok(made) => {
+                if replace_closed(k, b, made, expect)?.is_ok() {
+                    return Ok(Ok(()));
+                }
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+        #[allow(
+            clippy::float_arithmetic,
+            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
+        )]
+        let back = -0.5 * thickness;
+        if symmetric {
             match offset_brep_simple(k, b, offset_options(back)) {
                 Ok(moved) => *b = moved,
                 Err(e) => return Ok(Err(status(e, &in_list(b)))),

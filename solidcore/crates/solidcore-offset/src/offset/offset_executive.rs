@@ -52,6 +52,6 @@ mod vertex;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p2::{
-    api_offset_brep_full, api_shell_brep_full, OffsetNotifications, OffsetOptions,
-    ShellCopyIdentities, ShellOptions,
+    api_offset_brep_full, api_shell_brep_full, thicken_brep_simple, OffsetNotifications,
+    OffsetOptions, ShellCopyIdentities, ShellOptions,
 };
