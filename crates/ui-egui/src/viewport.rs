@@ -120,6 +120,8 @@ pub(crate) struct ViewScenes {
     wireframe: crate::wireframe_silhouettes::Outlines,
     hl_slot: SceneSlot,
     hl_key: u64,
+    hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
+    hl_made: u64,
     hover_body: Option<String>,
     scene_target: Option<u64>,
     drag: Option<drag_layer::DragLayer>,
@@ -193,6 +195,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.sketch_hold, &mut vp.sketch_hold);
         std::mem::swap(&mut self.wireframe, &mut vp.wireframe);
         std::mem::swap(&mut self.hl_slot, &mut vp.hl_slot);
+        std::mem::swap(&mut self.hl_blocks, &mut vp.hl_blocks);
+        std::mem::swap(&mut self.hl_made, &mut vp.hl_made);
         std::mem::swap(&mut self.hl_key, &mut vp.hl_key);
         std::mem::swap(&mut self.hover_body, &mut vp.hover_body);
         std::mem::swap(&mut self.scene_target, &mut vp.scene_target);
@@ -325,6 +329,11 @@ pub struct ViewportState {
     /// GPU composition fixtures hold display geometry fixed while checking cached frames.
     #[cfg(test)]
     pub(crate) suspend_refinement: bool,
+    /// [`PATCH_BUDGET_MS`] in tests that rebuild one block a frame, and the blocks rebuilt.
+    #[cfg(test)]
+    pub(crate) patch_budget_ms: Option<f64>,
+    #[cfg(test)]
+    pub(crate) blocks_patched: u64,
     /// Each body mesh's box (the mesh held, so its address stays its own), from the last state.
     mesh_bounds: std::sync::Mutex<MeshBounds>,
     /// Each shown body mesh's section index (the mesh held, so its address stays its own): a
@@ -468,6 +477,13 @@ pub struct ViewportState {
     failed_sketches: std::sync::Mutex<FailedSketches>,
     pub(crate) hl_slot: SceneSlot,
     pub(crate) hl_key: u64,
+    /// The model blocks the highlight drew whole bodies from, by key ([`lit_blocks`]): one of them
+    /// rebuilt ([`patch_blocks`]) builds the highlight again.
+    hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
+    /// How many times [`patch_blocks`] rebuilt a block the highlight drew from. The scene's key is
+    /// the same for every slice of one camera move, so this is what gives the highlight built again
+    /// a key the renderer does not hold yet.
+    hl_made: u64,
     /// Browser/timeline body feedback, independent of the camera and reference widget scale.
     hover_block: std::sync::Mutex<Option<HoverBlock>>,
     /// A component's Move triad drag drawn as a layer of its own (`viewport_drag_layer.rs`),
@@ -1455,27 +1471,37 @@ fn in_view(proj: &Proj, b: &solidcraft_engine::geom::Aabb3) -> bool {
 }
 
 fn scene_key(app: &SolveApp) -> u64 {
-    scene_key_with_lod(scene_key_base(app), lod_generation(app))
+    let (base, thin) = scene_key_parts(app);
+    scene_key_with_lod(base, lod_generation(app), thin)
 }
 
-fn scene_key_with_lod(base: u64, lod: u64) -> u64 {
+/// The scene key from [`scene_key_base`] and what a camera move changes: the display
+/// refinement's generation and the thin-body mask's key ([`thin_edges`]).
+fn scene_key_with_lod(base: u64, lod: u64, thin: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     base.hash(&mut h);
     lod.hash(&mut h);
+    thin.hash(&mut h);
     h.finish()
 }
 
-/// [`scene_key`] without the display refinement's generation: everything a camera move leaves as
-/// it was. A scene published for no other change than the refinement's generation patches the
+/// [`scene_key`] without the display refinement's generation and the thin-body mask: everything a
+/// camera move leaves as it was. A scene published for no other change than those patches the
 /// blocks whose bodies' edges changed ([`patch_edge_steps`]) instead of building itself again.
 fn scene_key_base(app: &SolveApp) -> u64 {
+    scene_key_parts(app).0
+}
+
+/// [`scene_key_base`] and the thin-body mask's key.
+fn scene_key_parts(app: &SolveApp) -> (u64, u64) {
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     // Not the session revision: selection and view-only commands bump it without changing the
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
     let world = crate::open_meshing::shown_world(app);
-    scene_key_for(app, doc, std::sync::Arc::as_ptr(&world) as usize, base_scene_key(app, &world))
+    let (view, thin) = view_keys(app, &world, None);
+    (scene_key_for(app, doc, std::sync::Arc::as_ptr(&world) as usize, view), thin)
 }
 
 fn scene_key_for(app: &SolveApp, doc: usize, world: usize, view: u64) -> u64 {
@@ -1501,6 +1527,17 @@ fn base_scene_key_with_names(
     previous_names: Option<&std::collections::BTreeMap<&str, &str>>,
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    view_keys(app, world, previous_names).hash(&mut h);
+    h.finish()
+}
+
+/// [`base_scene_key_with_names`] in two: everything but the thin-body mask, and that mask's key.
+fn view_keys(
+    app: &SolveApp,
+    world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    previous_names: Option<&std::collections::BTreeMap<&str, &str>>,
+) -> (u64, u64) {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
     app.ui.visual_style.hash(&mut h);
     app.preferences.weld_section_lines.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
@@ -1519,12 +1556,12 @@ fn base_scene_key_with_names(
     // What an Isolate hid may be drawn see-through or as edges.
     let hidden = &app.session.visibility.hidden_bodies;
     let isolated = app.session.visibility.before_isolate.as_ref().map(|b| &b.shown_bodies);
-    let (thin_key, thin_bodies) = thin_edges(app, world);
+    let (mut thin_key, thin_bodies) = thin_edges(app, world);
     if let Some(previous) = previous_names {
         let name_before = |name: &str| previous.get(name).copied();
         // Compare the cached scene using the names it was built with.
         let previous_thin = thin_bodies.iter().map(|name| name_before(name).unwrap_or(name)).collect();
-        thin_mask_key(&previous_thin).hash(&mut h);
+        thin_key = thin_mask_key(&previous_thin);
         hidden.iter().map(|name| name_before(name).unwrap_or(name)).collect::<Vec<_>>().hash(&mut h);
         (
             app.preferences.isolate_others,
@@ -1532,7 +1569,6 @@ fn base_scene_key_with_names(
         )
             .hash(&mut h);
     } else {
-        thin_key.hash(&mut h);
         hidden.hash(&mut h);
         (app.preferences.isolate_others, isolated).hash(&mut h);
     }
@@ -1596,7 +1632,7 @@ fn base_scene_key_with_names(
         [pick.at.x, pick.at.y, pick.at.z].map(f64::to_bits).hash(&mut h);
         (pick.points, pick.polygon).hash(&mut h);
     }
-    h.finish()
+    (h.finish(), thin_key)
 }
 
 /// The resolved ground-grid parameters that fully determine the drawn grid lines when no sketch
@@ -2442,8 +2478,10 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
         && !coarse_motion_scale(app)
         && (!crate::safe_graphics::ambient_occlusion(app) || app.ui.visual_style == 2)
         && !draws_instanced_edges(app);
-    // Sketches kept from an earlier view while the camera moved are drawn for this one first.
+    // Sketches kept from an earlier view while the camera moved are drawn for this one first, and so
+    // are the model's blocks: those left to rebuild still have the edges of the view before.
     !sketch_scene_held(app)
+        && !patch_pending(app)
         && (ao_radius(app) == 0.0 || !left_out_still(app, ctx))
         && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
@@ -3146,7 +3184,19 @@ struct PublishedBlocks {
     blocks: Vec<Vec<BodyDraw>>,
     /// Each drawn body's block, in `blocks`, by its [`crate::display_lod::body_id`].
     block_of: std::collections::HashMap<usize, usize>,
+    /// The key of the thin-body mask the blocks were made with ([`thin_edges`]), and the display
+    /// refinement's generation they draw (`Lod::generation`).
+    thin: u64,
+    lod: u64,
+    /// The blocks still to rebuild to reach the scene keyed `target`: a few each frame
+    /// ([`patch_blocks`]), the others drawn as they were meanwhile.
+    pending: std::collections::BTreeSet<usize>,
+    target: u64,
 }
+
+/// The time (ms) a frame spends rebuilding the blocks of a camera move ([`patch_blocks`]): the
+/// rest wait for the next frames. Every block of a large assembly at once froze the window.
+const PATCH_BUDGET_MS: f64 = 8.0;
 
 /// One body's share of a block.
 #[derive(Clone)]
@@ -3491,7 +3541,8 @@ struct BodyDraw {
     /// Drawn without its edge lines in every style (`body.edge_lines`): an overlay body such as
     /// a thin label keeps no outline while the others keep theirs.
     no_edges: bool,
-    /// Ordinary edges would cover this body's shaded faces at the current zoom.
+    /// Ordinary edges would cover this body's shaded faces at the current zoom. Part of its
+    /// block's key, as `edge_tol` is, not of [`BodyDraw::key`].
     thin: bool,
     /// A weld's bead in a shaded style: the lines between its faces are left out where it is smooth.
     shaded_bead: bool,
@@ -3531,7 +3582,6 @@ impl BodyDraw {
         )
             .hash(&mut h);
         self.no_edges.hash(&mut h);
-        self.thin.hash(&mut h);
         self.triangle_edge.map(|s| s.0).hash(&mut h);
         self.shaded_bead.hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
@@ -4180,6 +4230,11 @@ fn publish_model_scene(app: &mut SolveApp, key: u64) {
     // Levels made while it is built are filled in afterwards.
     let lods = app.viewport.mesh_lods.generation();
     let (sc, published) = build_scene_published(app);
+    // A cached highlight may still draw from the blocks the scene kept.
+    if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
+        let kept: std::collections::HashSet<u64> = sc.blocks.iter().map(|b| b.key).collect();
+        lit.retain(|key| kept.contains(key));
+    }
     if let Ok(mut last) = app.viewport.last_scene.lock() {
         *last = Some(sc.clone());
     }
@@ -4218,12 +4273,8 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
     }
     let names = &change.placed_names;
     let previous_names = names.iter().map(|(old, new)| (new.as_str(), old.as_str())).collect();
-    let base_before = scene_key_for(
-        app,
-        std::sync::Arc::as_ptr(&before) as usize,
-        before_world.as_ptr() as usize,
-        base_scene_key_with_names(app, &world, Some(&previous_names)),
-    );
+    let (view_before, thin_before) = view_keys(app, &world, Some(&previous_names));
+    let base_before = scene_key_for(app, std::sync::Arc::as_ptr(&before) as usize, before_world.as_ptr() as usize, view_before);
     let lod = lod_generation(app);
     let after = &app.session.doc;
     // A group can still hold the name of a body that has gone. Taking that name can make the
@@ -4233,7 +4284,7 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
             .into_iter()
             .any(|(groups, name)| groups.iter().any(|g| g.component == change.component && g.folder == "bodies" && g.has_item(name)));
     if app.viewport.key_base != base_before
-        || app.viewport.key != scene_key_with_lod(base_before, lod)
+        || app.viewport.key != scene_key_with_lod(base_before, lod, thin_before)
         || hidden_group_can_change
         || before.appearances.bodies.get(&change.old) != after.appearances.bodies.get(&change.new)
         || before.resolved_body_material(&change.old) != after.resolved_body_material(&change.new)
@@ -4270,6 +4321,8 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
                 draw.name.clone_from(new);
             }
         }
+        // The same mask, under the new names.
+        published.thin = thin_edges(app, &world).0;
         for range in blocks.values_mut().flat_map(|block| &mut block.ranges) {
             if let Some(new) = names.get(&range.name) {
                 range.name.clone_from(new);
@@ -4284,8 +4337,9 @@ fn follow_body_rename(app: &mut SolveApp) -> Option<()> {
             *slot = Some(scene.clone());
         }
     }
-    app.viewport.key_base = scene_key_base(app);
-    app.viewport.key = scene_key_with_lod(app.viewport.key_base, lod);
+    let (base, thin) = scene_key_parts(app);
+    app.viewport.key_base = base;
+    app.viewport.key = scene_key_with_lod(base, lod, thin);
     app.viewport.hl_key = 0;
     drag_layer::whole_scene_built(app);
     Some(())
@@ -4297,45 +4351,111 @@ fn rename_key<T>(map: &mut std::collections::HashMap<String, T>, old: &str, new:
     }
 }
 
-/// Publish a scene whose blocks only the display refinement changed: the bodies whose edge step
-/// changed ([`Lod::update_edges_changed`]) have the blocks they are in rebuilt, from the draws
-/// the published scene kept, and no other block is touched. Nothing else may have changed: the
-/// key without the refinement's generation is the published one's. Whether the scene was
-/// published this way, else it must be built.
+/// Publish a scene whose blocks only a camera move changed: the bodies whose edge step changed
+/// ([`Lod::update_edges_changed`]) or that the thin-body mask marks otherwise have the blocks they
+/// are in rebuilt, from the draws the published scene kept, and no other block is touched; a few
+/// each frame ([`patch_blocks`]). Nothing else may have changed: the key without those is the
+/// published one's. Whether the scene was published this way, else it must be built.
 fn patch_edge_steps(app: &mut SolveApp, key: u64) -> bool {
-    let Some(changed) = app.viewport.lod_patch.take() else { return false };
-    if changed.is_empty() || scene_key_base(app) != app.viewport.key_base {
+    let changed = app.viewport.lod_patch.take().unwrap_or_default();
+    let (base, thin) = scene_key_parts(app);
+    if base != app.viewport.key_base {
         return false;
     }
     let Some(mut published) = app.viewport.published.lock().ok().and_then(|mut p| p.take()) else { return false };
-    let patched = patch_blocks(app, &mut published, &changed, key);
+    let patched = queue_blocks(app, &mut published, &changed, key, thin) && patch_blocks(app, &mut published, key);
     if let Ok(mut p) = app.viewport.published.lock() {
         *p = Some(published);
     }
     patched
 }
 
-/// [`patch_edge_steps`] over the published blocks, taken out of their cell.
-fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, changed: &[usize], key: u64) -> bool {
-    let Some(mut sc) = app.viewport.last_scene.lock().ok().and_then(|last| last.clone()) else { return false };
-    let (shaded, edges, hidden_edges, markers) = block_flags(app);
-    let dirty: std::collections::BTreeSet<usize> = changed.iter().filter_map(|id| published.block_of.get(id).copied()).collect();
-    if dirty.is_empty() {
+/// Whether blocks a camera move changed are still to rebuild ([`patch_blocks`]). The scene key
+/// may have come back to the published one meanwhile (a zoom back before they were done).
+fn patch_pending(app: &SolveApp) -> bool {
+    app.viewport.published.lock().is_ok_and(|p| p.as_ref().is_some_and(|p| !p.pending.is_empty()))
+}
+
+/// Add to the blocks to rebuild for the scene keyed `key` those of the bodies whose edge step
+/// changed (`changed`) or that the thin-body mask, whose key in `key` is `thin`, marks otherwise.
+/// Whether rebuilding the blocks queued reaches that scene.
+fn queue_blocks(app: &SolveApp, published: &mut PublishedBlocks, changed: &[usize], key: u64, thin: u64) -> bool {
+    let world = crate::open_meshing::shown_world(app);
+    let (mask, thin_bodies) = thin_edges(app, &world);
+    if mask != thin {
+        return false; // The mask followed the view since the key was taken: a build.
+    }
+    let lod = lod_generation(app);
+    if changed.is_empty() {
+        // A body drawn at another step draws other triangles: the scene is built.
+        if lod != published.lod {
+            return false;
+        }
+        if thin == published.thin {
+            // Nothing new: the blocks left for this scene, if that is what it waits for.
+            return published.target == key && !published.pending.is_empty();
+        }
+    }
+    if thin != published.thin {
+        for (index, draws) in published.blocks.iter_mut().enumerate() {
+            for d in draws.iter_mut() {
+                let now = !d.wire && thin_bodies.contains(&d.name);
+                if d.thin != now {
+                    // An instance takes the colours of its edges from its placement, and a thread's
+                    // markings are the scene's own lines, not a block's: a build.
+                    if d.place.is_some() || world.threads.iter().any(|t| t.body == d.name) {
+                        return false;
+                    }
+                    d.thin = now;
+                    published.pending.insert(index);
+                }
+            }
+        }
+        published.thin = thin;
+    }
+    published.pending.extend(changed.iter().filter_map(|id| published.block_of.get(id).copied()));
+    (published.lod, published.target) = (lod, key);
+    true
+}
+
+/// Rebuild the blocks [`queue_blocks`] left, for [`PATCH_BUDGET_MS`] (one block at least), and
+/// publish the scene with them; the scene's key is `key` once none is left. The others are drawn
+/// as they were until their turn: the scene that ends is the one a build makes.
+fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, key: u64) -> bool {
+    if published.pending.is_empty() {
         // Bodies the scene does not draw (hidden, or of another view) changed: nothing to rebuild.
         app.viewport.key = key;
         return true;
     }
-    let tolerances: std::collections::HashMap<usize, f64> = {
-        let Ok(lod) = app.viewport.lod.lock() else { return false };
-        dirty.iter().filter_map(|i| published.blocks.get(*i)).flatten().map(|d| (d.id, lod.edge_tolerance_of(d.id))).collect()
-    };
-    for index in dirty {
+    let Some(mut sc) = app.viewport.last_scene.lock().ok().and_then(|last| last.clone()) else { return false };
+    let (shaded, edges, hidden_edges, markers) = block_flags(app);
+    #[cfg(test)]
+    let budget = app.viewport.patch_budget_ms.unwrap_or(PATCH_BUDGET_MS);
+    #[cfg(not(test))]
+    let budget = PATCH_BUDGET_MS;
+    let t0 = crate::now_ms();
+    let mut lit = false;
+    while let Some(index) = published.pending.pop_first() {
         let Some(draws) = published.blocks.get_mut(index) else { continue };
-        for d in draws.iter_mut() {
-            d.edge_tol = tolerances.get(&d.id).copied().unwrap_or(d.edge_tol);
+        if let Ok(lod) = app.viewport.lod.lock() {
+            for d in draws.iter_mut().filter(|d| (edges && !d.no_edges) || d.wire) {
+                d.edge_tol = lod.edge_tolerance_of(d.id);
+            }
         }
         let rebuilt_key = block_key(draws, shaded, edges, hidden_edges, markers);
-        let rebuilt = build_block(draws, shaded, &|d, out| d.build(out, shaded, edges, hidden_edges, markers));
+        let mut rebuilt = build_block(draws, shaded, &|d, out| d.build(out, shaded, edges, hidden_edges, markers));
+        // An edge-only change leaves the see-through triangles as they were: keep the old buffers,
+        // so a renderer without order-independent transparency finds its glass stream unchanged
+        // instead of copying, uploading and sorting all of it for every slice.
+        if let Some(was) = sc.blocks.get(index).map(|b| &b.bytes)
+            && !rebuilt.bytes.glass.is_empty()
+            && *was.glass == *rebuilt.bytes.glass
+            && *was.vertices == *rebuilt.bytes.vertices
+        {
+            let mut bytes = (*rebuilt.bytes).clone();
+            (bytes.vertices, bytes.glass) = (was.vertices.clone(), was.glass.clone());
+            rebuilt.bytes = std::sync::Arc::new(bytes);
+        }
         let old = sc.blocks.get(index).map(|b| b.key);
         if let Some(block) = sc.blocks.get_mut(index) {
             *block = crate::gpu::SceneBlock { key: rebuilt_key, bytes: rebuilt.bytes.clone() };
@@ -4349,6 +4469,14 @@ fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, changed: &[
         }
         // Whole-body highlights name the block by its key: point them at the rebuilt one.
         repoint_body_block(app, old, rebuilt_key, &rebuilt);
+        lit |= old.is_some_and(|old| app.viewport.hl_blocks.lock().is_ok_and(|mut b| b.remove(&old)));
+        #[cfg(test)]
+        {
+            app.viewport.blocks_patched += 1;
+        }
+        if crate::now_ms() - t0 >= budget {
+            break;
+        }
     }
     if let Ok(mut last) = app.viewport.last_scene.lock() {
         *last = Some(sc.clone());
@@ -4356,8 +4484,18 @@ fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, changed: &[
     if let Ok(mut slot) = app.viewport.slot.lock() {
         *slot = Some(sc);
     }
-    app.viewport.key = key;
+    if published.pending.is_empty() {
+        app.viewport.key = key;
+    }
     app.viewport.patches += 1;
+    // The highlight drew a rebuilt block's old key: it is built again, its cached feedback too.
+    if lit {
+        app.viewport.hl_key = 0;
+        app.viewport.hl_made += 1;
+        if let Ok(mut cached) = app.viewport.hover_block.lock() {
+            *cached = None;
+        }
+    }
     true
 }
 
@@ -4378,6 +4516,7 @@ fn block_key(draws: &[BodyDraw], shaded: bool, edges: bool, hidden_edges: bool, 
     for d in draws {
         d.key(shaded, edges, hidden_edges, markers).hash(&mut h);
         d.edge_tol.to_bits().hash(&mut h);
+        d.thin.hash(&mut h);
     }
     h.finish()
 }
@@ -4395,11 +4534,11 @@ fn repoint_body_block(app: &SolveApp, old: Option<u64>, new: u64, block: &Cached
             t.tris = range.opaque.clone();
             t.vertices = range.vertices.clone();
         }
-        if !range.lines.is_empty()
-            && let Some(l) = lines.get_mut(&range.name)
-            && Some(l.0) == old
-        {
-            *l = (new, range.lines.clone());
+        // A body the thin-body mask marks otherwise gains or loses its edge lines.
+        if !range.lines.is_empty() {
+            lines.insert(range.name.clone(), (new, range.lines.clone()));
+        } else if lines.get(&range.name).is_some_and(|l| Some(l.0) == old) {
+            lines.remove(&range.name);
         }
     }
 }
@@ -4469,6 +4608,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
     let st = crate::open_meshing::shown_world(app);
     // The blocks the last scene built, reused when their bodies come back as they were.
     let mut kept = app.viewport.blocks.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
+    let (thin, lod) = (thin_edges(app, &st).0, lod_generation(app));
     let (mut sc, made, draws) = body_scene(app, &st, |_| true, true, &mut kept);
     app.viewport.simplified_edges.prune();
     app.viewport.bead_meshes.prune();
@@ -4490,7 +4630,7 @@ fn build_scene_published(app: &SolveApp) -> (GpuScene, PublishedBlocks) {
             block_of.insert(d.id, i);
         }
     }
-    (sc, PublishedBlocks { blocks: draws, block_of })
+    (sc, PublishedBlocks { blocks: draws, block_of, thin, lod, ..Default::default() })
 }
 
 /// Section: the outline of each body where each plane cuts what the section keeps, and where two
@@ -4735,10 +4875,10 @@ fn thin_edges(
         cache.view = None;
     }
     // A moving camera keeps the mask it had: a body crossing the thin-edge size changes the scene
-    // key, and the whole model scene is built again for it, which in a large assembly costs a
-    // hundred milliseconds or more on every frame of an orbit or a zoom. The mask follows once
-    // the camera has stood still for [`REFINE_STILL_MS`], as the display refinement does (the
-    // refinement asks for that frame).
+    // key, and its block is rebuilt for it (the whole scene for an instance), which in a large
+    // assembly costs a hundred milliseconds or more on every frame of an orbit or a zoom. The
+    // mask follows once the camera has stood still for [`REFINE_STILL_MS`], as the display
+    // refinement does (the refinement asks for that frame).
     let moving = cache.view.is_some() && crate::now_ms() - app.viewport.lod_rest.moved_at < REFINE_STILL_MS;
     if cache.view != Some(key) && !moving {
         let limit = f64::from(THIN_BODY_PX / pixels_per_point);
@@ -5162,8 +5302,9 @@ fn body_scene(
         sc.defer_block_edges &= !wire && triangle_edge.is_none() && body.mesh.triangle_count() > 0;
         let key = body.key(shaded, edges, hidden_edges, markers);
         key.hash(&mut run_key);
-        // The edges' tolerance changes the block's bytes but not where blocks end.
+        // The edges' tolerance and the thin mask change the block's bytes but not where blocks end.
         body.edge_tol.to_bits().hash(&mut run_key);
+        body.thin.hash(&mut run_key);
         run.push(body);
         // Blocks end where a body's own key says, so a body added or removed changes only its
         // own block, not every block after it.
@@ -11243,10 +11384,40 @@ fn shown_route_lines(app: &SolveApp) -> std::borrow::Cow<'_, [(String, Vec<Vec3>
     std::borrow::Cow::Owned(app.session.shown_routes())
 }
 
+/// The model scene's blocks the highlight `hl` draws whole bodies from, by key: the runs it tints,
+/// the vertices it draws again in its own palette (see-through bodies) and the edges it lights. The
+/// renderer draws none of them from a block that has been replaced.
+fn lit_blocks(hl: &GpuScene) -> std::collections::HashSet<u64> {
+    let tris = hl.hover_blocks.iter().chain(&hl.selected_blocks).chain(&hl.recoloured).map(|t| t.block);
+    tris.chain(hl.lit_edges.iter().map(|e| e.block)).collect()
+}
+
+/// Build the highlight over the model scene keyed `model_key` and hand it to the renderer, when it
+/// is not the one it has.
+fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
+    let routes = shown_route_lines(app);
+    let key = highlight_key_with_projection_and_scene(app, model_key, &routes, || proj);
+    if key == app.viewport.hl_key {
+        return;
+    }
+    let hl = build_highlight_with_projection(app, &routes, || proj);
+    drop(routes);
+    // Rebuilding one of these blocks builds it again.
+    if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
+        *lit = lit_blocks(&hl);
+    }
+    app.viewport.hover_body = hl.hover_body.clone();
+    if let Ok(mut slot) = app.viewport.hl_slot.lock() {
+        *slot = Some(hl);
+    }
+    app.viewport.hl_key = key;
+}
+
 fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let selected = highlighted_cow(app);
     highlight_geometry_key_with(app, model_key, &selected).hash(&mut h);
+    app.viewport.hl_made.hash(&mut h);
     app.viewport.ink_move.as_ref().map(|m| (&m.strokes, m.transform.map(|col| col.map(f64::to_bits)))).hash(&mut h);
     app.cam.half_height().to_bits().hash(&mut h);
     origin_sizes_key(app, &mut h);
@@ -13224,6 +13395,10 @@ impl ViewportState {
         self.sketch_key = 0;
         self.hl_key = 0;
         self.lod_patch = None;
+        // Blocks a camera move left are dropped with the blocks they would patch: a build follows.
+        if let Ok(published) = self.published.get_mut() {
+            *published = None;
+        }
         self.sketch_hold.coarse = None;
         self.sketch_hold.stale = false;
         self.drag = None;
@@ -13689,12 +13864,18 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else {
             app.preview.moving_layer()
         };
-        if !layered && key != app.viewport.key {
+        if !layered && (key != app.viewport.key || patch_pending(app)) {
             // A camera move changes only how the bodies' edges are simplified: their blocks are
             // rebuilt, and the scene is not built again (a large assembly's whole scene costs a
             // frame). Anything else the key covers builds it.
             if !patch_edge_steps(app, key) {
                 publish_model_scene(app, key);
+                drag_layer::whole_scene_built(app);
+            } else if patch_pending(app) {
+                // Blocks are left for the next frames.
+                ui.ctx().request_repaint();
+            } else {
+                // A drag drawn as a layer starts from the thin-body mask the scene now has.
                 drag_layer::whole_scene_built(app);
             }
             app.viewport.build_ms = crate::now_ms() - t0;
@@ -13706,21 +13887,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if app.viewport.wireframe.busy() {
             ui.ctx().request_repaint();
         }
-        let routes = shown_route_lines(app);
-        let hk = highlight_key_with_projection_and_scene(app, key, &routes, || proj);
-        if hk != app.viewport.hl_key {
-            let hl = build_highlight_with_projection(app, &routes, || proj);
-            app.viewport.hover_body = hl.hover_body.clone();
-            if let Ok(mut slot) = app.viewport.hl_slot.lock() {
-                *slot = Some(hl);
-            }
-            app.viewport.hl_key = hk;
-        }
+        refresh_highlight(app, key, proj);
         crate::frame_watch::step(app, "highlight scene");
         let ssaa = supersampling(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let ao_samples = ao_samples(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let dragged = layered || joint_motions::world(app).is_some();
-        let ao_radius = if shades_contacts(app, ui.ctx(), occlusion, (key, hk), dragged, crate::now_ms() / 1000.0) { ao_radius(app) } else { 0.0 };
+        let picture = (key, app.viewport.hl_key);
+        let ao_radius = if shades_contacts(app, ui.ctx(), occlusion, picture, dragged, crate::now_ms() / 1000.0) { ao_radius(app) } else { 0.0 };
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
         let mut images = crate::ref_images::gpu_images(app);
@@ -25847,6 +26020,8 @@ mod tests {
     fn a_refinement_alone_patches_the_blocks_whose_edges_changed() {
         use solidcraft_engine::doc::display_quality::current;
         let mut app = row_of_cylinders(80);
+        // Every block in one frame, however slow the machine.
+        app.viewport.patch_budget_ms = Some(f64::INFINITY);
         let key = scene_key(&app);
         publish_model_scene(&mut app, key);
         assert_eq!(app.viewport.scenes_built, 1);
@@ -25896,20 +26071,285 @@ mod tests {
         assert!(!patch_edge_steps(&mut app, after), "a step change builds the scene");
     }
 
+    /// Every block of `patched` is the block a build of the scene from nothing makes.
+    fn assert_built_blocks(app: &SolveApp, patched: &GpuScene) {
+        app.viewport.blocks.lock().unwrap().clear();
+        let built = build_scene(app);
+        assert_eq!(patched.blocks.len(), built.blocks.len(), "the blocks a build makes");
+        for (i, (p, b)) in patched.blocks.iter().zip(&built.blocks).enumerate() {
+            assert_eq!(p.key, b.key, "block {i}'s key");
+            assert_eq!(p.bytes.vertices, b.bytes.vertices, "block {i}'s triangles");
+            assert_eq!(p.bytes.opaque, b.bytes.opaque, "block {i}'s runs");
+            assert_eq!(p.bytes.lines, b.bytes.lines, "block {i}'s edges");
+            assert_eq!(p.bytes.hidden, b.bytes.hidden, "block {i}'s hidden edges");
+        }
+    }
+
+    /// `app`'s scene published, then every body's edges simplified as a small-on-screen body
+    /// draws them (every block changes): the key the scene patches to.
+    fn every_edge_step_changed(app: &mut SolveApp) -> u64 {
+        use solidcraft_engine::doc::display_quality::current;
+        let key = scene_key(app);
+        publish_model_scene(app, key);
+        let bodies = app.session.world_state().unwrap().bodies.clone();
+        let steps: Vec<(usize, Option<f64>, f64)> =
+            bodies.iter().map(|b| (crate::display_lod::body_id(b).0, Some(0.5), current().chord(b.body.size()))).collect();
+        let changed = app.viewport.lod.lock().unwrap().update_edges_changed(steps);
+        assert_eq!(changed.len(), bodies.len(), "every body's edge step changed");
+        app.viewport.lod_patch = Some(changed);
+        scene_key(app)
+    }
+
+    /// A camera move that changes the edges of every body of a large scene rebuilds its blocks a
+    /// few a frame, never the whole scene at once (a zoom froze a large assembly's window for
+    /// seconds): each frame publishes the blocks done so far, and the scene it ends with is the
+    /// one a build makes.
+    #[test]
+    fn a_camera_move_patches_a_large_scene_a_few_blocks_a_frame() {
+        let mut app = row_of_cylinders(500);
+        let after = every_edge_step_changed(&mut app);
+        let blocks = app.viewport.last_scene.lock().unwrap().as_ref().unwrap().blocks.len();
+        assert!(blocks >= 10, "the test needs many blocks: {blocks}");
+        // A budget of nothing: one block a frame, the slowest machine's case.
+        app.viewport.patch_budget_ms = Some(0.0);
+        let mut frames = 0;
+        while app.viewport.key != after && frames <= blocks {
+            let (done, patches) = (app.viewport.blocks_patched, app.viewport.patches);
+            assert!(patch_edge_steps(&mut app, after), "patched, not built");
+            assert_eq!(app.viewport.blocks_patched, done + 1, "one block a frame");
+            assert_eq!(app.viewport.patches, patches + 1, "each frame publishes the blocks done");
+            frames += 1;
+        }
+        assert_eq!(frames, blocks, "every block was rebuilt once");
+        assert_eq!(app.viewport.key, after, "the last frame takes the scene's key");
+        assert_eq!(app.viewport.scenes_built, 1, "the scene was never built again");
+        let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+        assert_built_blocks(&app, &patched);
+    }
+
+    /// Without order-independent transparency the see-through triangles of every block are one
+    /// sorted stream, which the renderer rebuilds when a block's glass buffers change. A camera
+    /// move that only changes edges, rebuilt a few blocks a frame, keeps each block's glass buffers
+    /// (the same `Arc`s) from one frame to the next, so that stream is kept, not sorted again for
+    /// every slice.
+    #[test]
+    fn an_edge_only_patch_keeps_the_glass_buffers_of_see_through_blocks() {
+        let mut s = solidcraft_engine_app::session();
+        for i in 0..200 {
+            let r = 5.0 + 0.01 * i as f64;
+            s.execute("solid.cylinder", &json!({"radius": r, "height": 10, "base": [30.0 * i as f64, 0.0, 0.0], "operation": "new"})).unwrap();
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_origin_shown(false);
+        app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+        let names: Vec<String> = app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        app.run("appearance.assign", json!({"bodies": names, "color": "#3366cc", "opacity": 0.4})).unwrap();
+        let after = every_edge_step_changed(&mut app);
+        let blocks = |app: &SolveApp| {
+            let scene = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+            scene.blocks.iter().map(|b| (b.key, b.bytes.vertices.clone(), b.bytes.glass.clone())).collect::<Vec<_>>()
+        };
+        let before = blocks(&app);
+        assert!(before.len() >= 3 && before.iter().all(|(_, _, glass)| !glass.is_empty()), "every block holds see-through triangles");
+        app.viewport.patch_budget_ms = Some(0.0);
+        let mut frames = 0;
+        while app.viewport.key != after && frames <= before.len() {
+            assert!(patch_edge_steps(&mut app, after), "patched, not built");
+            frames += 1;
+            // After each slice, the blocks done and those not yet share their glass buffers with the first scene's.
+            for ((_, v0, g0), (_, v1, g1)) in before.iter().zip(blocks(&app)) {
+                assert!(std::sync::Arc::ptr_eq(v0, &v1) && std::sync::Arc::ptr_eq(g0, &g1), "frame {frames}: a glass buffer was copied");
+            }
+        }
+        assert_eq!(app.viewport.key, after);
+        let done = blocks(&app);
+        assert!(before.iter().zip(&done).any(|(a, b)| a.0 != b.0), "the blocks were rebuilt under new keys");
+    }
+
+    /// A selected body keeps its light while a camera move's blocks are rebuilt a few a frame, its
+    /// own block in a later frame than the first: each time that block is replaced the highlight is
+    /// built again over the new one and handed over under another key, or the renderer would keep
+    /// the old one, which draws nothing from a replaced block. The same for a see-through body, which
+    /// the highlight draws again in its own palette.
+    #[test]
+    fn a_selected_body_stays_lit_while_its_block_is_patched_in_a_later_frame() {
+        for opacity in [1.0, 0.4] {
+            let mut app = row_of_cylinders(200);
+            let names: Vec<String> = app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            app.run("appearance.assign", json!({"bodies": names, "color": "#3366cc", "opacity": opacity})).unwrap();
+            app.session.selection = vec![Sel::Body { name: names.last().unwrap().clone() }];
+            let after = every_edge_step_changed(&mut app);
+            let proj = display_proj(&app);
+            // What the renderer is handed: the highlight's key and the blocks it draws from.
+            let handed = |app: &SolveApp| (app.viewport.hl_key, app.viewport.hl_slot.lock().unwrap().as_ref().map(lit_blocks).unwrap());
+            let in_scene = |app: &SolveApp| -> std::collections::HashSet<u64> {
+                app.viewport.last_scene.lock().unwrap().as_ref().unwrap().blocks.iter().map(|b| b.key).collect()
+            };
+            refresh_highlight(&mut app, after, proj);
+            let mut last = handed(&app);
+            assert!(!last.1.is_empty(), "opacity {opacity}: the selected body is lit from the model's block");
+            app.viewport.patch_budget_ms = Some(0.0);
+            let (mut frames, mut relit) = (0, Vec::new());
+            while app.viewport.key != after && frames < 100 {
+                assert!(patch_edge_steps(&mut app, after), "patched, not built");
+                refresh_highlight(&mut app, after, proj);
+                let now = handed(&app);
+                assert!(now.1.is_subset(&in_scene(&app)), "opacity {opacity}, frame {frames}: the highlight draws from a replaced block");
+                if now.1 != last.1 {
+                    assert_ne!(now.0, last.0, "opacity {opacity}, frame {frames}: the renderer keeps the highlight it has");
+                    relit.push(frames);
+                }
+                last = now;
+                frames += 1;
+            }
+            assert_eq!(app.viewport.key, after);
+            assert!(frames >= 3 && relit.iter().any(|frame| *frame > 0), "opacity {opacity}: relit after frames {relit:?} of {frames}");
+        }
+    }
+
+    /// A screenshot waits for the blocks a camera move left to rebuild: until then the picture has
+    /// the edges of two zoom levels.
+    #[test]
+    fn a_screenshot_waits_for_the_blocks_left_to_patch() {
+        let mut app = row_of_cylinders(200);
+        // Nothing else to wait for.
+        app.preferences.ambient_occlusion = false;
+        app.ui.visual_style = 1;
+        let ctx = egui::Context::default();
+        let settled = |app: &SolveApp| {
+            let mut settled = false;
+            ctx.run_ui(egui::RawInput { time: Some(100.0), ..Default::default() }, |ui| settled = ao_settled(app, ui.ctx())).textures_delta.clear();
+            settled
+        };
+        let after = every_edge_step_changed(&mut app);
+        assert!(settled(&app));
+        app.viewport.patch_budget_ms = Some(0.0);
+        assert!(patch_edge_steps(&mut app, after));
+        assert!(patch_pending(&app) && !settled(&app), "blocks are left");
+        while patch_pending(&app) {
+            assert!(patch_edge_steps(&mut app, after));
+        }
+        assert!(settled(&app));
+    }
+
+    /// A model edit while a camera move's blocks are being rebuilt drops the blocks left: the scene
+    /// is built for the new model.
+    #[test]
+    fn an_edit_while_blocks_are_patched_builds_the_new_model() {
+        let mut app = row_of_cylinders(200);
+        let after = every_edge_step_changed(&mut app);
+        app.viewport.patch_budget_ms = Some(0.0);
+        assert!(patch_edge_steps(&mut app, after));
+        assert_ne!(app.viewport.key, after, "blocks are left");
+        app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [0.0, 60.0, 0.0], "operation": "new"})).unwrap();
+        let edited = scene_key(&app);
+        assert!(!patch_edge_steps(&mut app, edited), "the edit builds the scene");
+        publish_model_scene(&mut app, edited);
+        assert_eq!(app.viewport.scenes_built, 2);
+        let (left, bodies) = app.viewport.published.lock().unwrap().as_ref().map(|p| (p.pending.len(), p.block_of.len())).unwrap();
+        assert_eq!((left, bodies), (0, 201), "the new model's bodies, and no block left from the old model");
+        let scene = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+        assert_built_blocks(&app, &scene);
+    }
+
+    /// A board and `n` thin strokes on it, one over the other, seen from 75 mm: too thin there for
+    /// their edges ([`thin_edges`]), not from 7.5 mm.
+    fn thin_strokes(n: usize) -> SolveApp {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.set_origin_shown(false);
+        app.ui.ground_shadow = false;
+        app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+        for i in 0..n {
+            let name = if i == 0 { "Ink".to_owned() } else { format!("Ink{i}") };
+            let corner = [15.0, 12.0, 1.6 + 0.02 * i as f64];
+            app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": corner, "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+        app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+        app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        app.cam.roll = std::f64::consts::FRAC_PI_4;
+        app.cam.distance = 75.0;
+        app
+    }
+
+    /// The camera at `distance`, stood still long enough for the thin-body mask to follow it.
+    fn rested_at(app: &mut SolveApp, distance: f64) {
+        app.cam.distance = distance;
+        app.viewport.lod_rest.moved_at = crate::now_ms() - REFINE_STILL_MS - 1.0;
+    }
+
+    /// A zoom that changes which bodies are too thin for their edges ([`thin_edges`]) rebuilds the
+    /// blocks of those bodies, not the whole model scene, and the body gets its edge lines back.
+    #[test]
+    fn a_zoom_that_changes_the_thin_edge_mask_patches_the_scene() {
+        let mut app = thin_strokes(1);
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        assert!(!app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "far off, the stroke draws no edges");
+        rested_at(&mut app, 7.5);
+        let after = scene_key(&app);
+        assert_ne!(after, key, "the mask changes the scene's key");
+        assert!(patch_edge_steps(&mut app, after), "patched, not built again");
+        assert_eq!((app.viewport.key, app.viewport.scenes_built), (after, 1));
+        assert!(app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "up close it draws its edges");
+        let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+        assert_built_blocks(&app, &patched);
+    }
+
+    /// A zoom back before a zoom's blocks are all rebuilt brings the scene key back to the
+    /// published one: the blocks left are still rebuilt, and those done go back to the mask.
+    #[test]
+    fn a_zoom_back_before_the_blocks_are_done_finishes_them() {
+        // More bodies than a block holds: at least two blocks.
+        let mut app = thin_strokes(70);
+        let key = scene_key(&app);
+        publish_model_scene(&mut app, key);
+        rested_at(&mut app, 7.5);
+        let close = scene_key(&app);
+        app.viewport.patch_budget_ms = Some(0.0);
+        assert!(patch_edge_steps(&mut app, close));
+        assert!(patch_pending(&app), "blocks are left");
+        rested_at(&mut app, 75.0);
+        assert_eq!(scene_key(&app), app.viewport.key, "the key is the published one again");
+        let mut frames = 0;
+        while patch_pending(&app) && frames < 100 {
+            assert!(patch_edge_steps(&mut app, key), "patched, not built");
+            frames += 1;
+        }
+        assert!(!patch_pending(&app));
+        assert_eq!((app.viewport.key, app.viewport.scenes_built), (key, 1));
+        assert!(!app.viewport.body_lines.lock().unwrap().contains_key("Ink"), "far off again, no edges");
+        let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+        assert_built_blocks(&app, &patched);
+    }
+
     /// Measurement (manual): a whole model scene's build against patching it, on the design in
-    /// `SOLIDCRAFT_SCALE_DESIGN`: what a camera move costs the window thread either way. On
+    /// `SOLIDCRAFT_SCALE_DESIGN` (else a row of `SOLIDCRAFT_SCALE_ROW` cylinders): what a camera move
+    /// costs the window thread either way. On
     /// grid100 (56,100 bodies, ~3,600 blocks) it printed a cold build of 2,784 ms, a warm one of
     /// 136 ms (the one a camera move did before the patch), 1.1 ms for a patch of one body in one
-    /// block and 658 ms when all 56,099 bodies' steps changed at once. Run with
+    /// block and 658 ms when all 56,099 bodies' steps changed at once. It also prints the slowest
+    /// frame of the same change made a few blocks a frame ([`PATCH_BUDGET_MS`]). Run with
     /// `SOLIDCRAFT_SCALE_DESIGN=... cargo nextest run -p solidcraft-ui-egui --cargo-profile ci
     /// --profile ci scene_rebuild_cost --run-ignored ignored-only --no-capture`.
     #[test]
     #[ignore = "manual timing on a design file"]
     fn scene_rebuild_cost() {
         use solidcraft_engine::doc::display_quality::current;
-        let Some(path) = std::env::var_os("SOLIDCRAFT_SCALE_DESIGN") else { return };
+        // The design in `SOLIDCRAFT_SCALE_DESIGN`, else `SOLIDCRAFT_SCALE_ROW` separate cylinders
+        // (3,000 by default), so it also runs where no large design is at hand.
         let mut h = crate::scenario::Harness::new();
-        h.app.run("doc.open", json!({"path": path.to_string_lossy()})).unwrap();
+        match std::env::var_os("SOLIDCRAFT_SCALE_DESIGN") {
+            Some(path) => {
+                h.app.run("doc.open", json!({"path": path.to_string_lossy()})).unwrap();
+            }
+            None => {
+                let n = std::env::var("SOLIDCRAFT_SCALE_ROW").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+                *h.app = row_of_cylinders(n);
+            }
+        }
         let st = h.app.session.world_state().unwrap();
         st.warm_meshes(|| true);
         for b in &st.bodies {
@@ -25917,6 +26357,8 @@ mod tests {
         }
         drop(st);
         let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        // Every block in one frame first, as before blocks were rebuilt a few a frame.
+        h.app.viewport.patch_budget_ms = Some(f64::INFINITY);
         let key = scene_key(&h.app);
         let t = std::time::Instant::now();
         publish_model_scene(&mut h.app, key);
@@ -25946,13 +26388,28 @@ mod tests {
         let ok_one = patch_edge_steps(&mut h.app, key);
         let patch_one = ms(t);
         let blocks = h.app.viewport.last_scene.lock().unwrap().as_ref().map_or(0, |s| s.blocks.len());
+        // Every body's edges changed again, a few blocks a frame: the slowest frame.
+        h.app.viewport.patch_budget_ms = None;
+        let back: Vec<(usize, Option<f64>, f64)> = ids.iter().zip(&chords).map(|(id, c)| (*id, Some(2.0), *c)).collect();
+        let changed = h.app.viewport.lod.lock().unwrap().update_edges_changed(back);
+        h.app.viewport.lod_patch = Some(changed);
+        let key = scene_key(&h.app);
+        let (mut frames, mut slowest) = (0, 0.0_f64);
+        while h.app.viewport.key != key && frames <= blocks {
+            let t = std::time::Instant::now();
+            if !patch_edge_steps(&mut h.app, key) {
+                break;
+            }
+            slowest = slowest.max(ms(t));
+            frames += 1;
+        }
         // A warm whole build, as a camera move does one: its blocks are all kept.
         let key = scene_key(&h.app);
         let t = std::time::Instant::now();
         publish_model_scene(&mut h.app, key);
         let rebuild = ms(t);
         println!(
-            "SCENE bodies={} build_ms={build:.1} rebuild_ms={rebuild:.1} patch_all_ms={patch_all:.1} ({all} bodies, ok={ok_all}) patch_one_ms={patch_one:.1} ({one} body, ok={ok_one}) blocks={blocks} scene_builds={}",
+            "SCENE bodies={} build_ms={build:.1} rebuild_ms={rebuild:.1} patch_all_ms={patch_all:.1} ({all} bodies, ok={ok_all}) patch_one_ms={patch_one:.1} ({one} body, ok={ok_one}) sliced_max_frame_ms={slowest:.1} ({frames} frames) blocks={blocks} scene_builds={}",
             bodies.len(),
             h.app.viewport.scenes_built
         );
