@@ -2291,8 +2291,6 @@ impl Surface {
         mut context: Option<DropSolveContext<'_, O>>,
         options: TraceOptions,
     ) -> Result<DropCurveOut> {
-        #[cfg(test)]
-        super::p2::REFUSE_RETRACE.set(false);
         let as_before = self.drop_curve_once(
             k,
             uv_domain,
@@ -2312,9 +2310,10 @@ impl Surface {
             },
         );
         // Not upstream: the trace with the fix-ups from before their proof stands wherever it
-        // leaves no kink and no cusp, which the check of a trim refuses. Only then is the curve
-        // traced with the proved fix-ups. A face whose trims are sound keeps them to the bit:
-        // another sound trim of the same edge can still leave the faces beside it in pieces.
+        // leaves no kink and no cusp, which the check of a trim refuses. Where it does, or runs
+        // out of work, the curve is traced with the proved fix-ups, and that trace is taken if it
+        // has neither. Where it is refused, the refusal stands and the caller goes on to its other
+        // ways to a trim: a smooth trace put in there left the walls of turned tools in pieces.
         let bends = |d: &DropCurveOut| {
             d.uv_curves.iter().fold((0, 0), |(kinks, bends), c| {
                 let (k, b) = super::boundary_moves::before::bad_bends(c, uv_domain);
@@ -2323,11 +2322,8 @@ impl Surface {
         };
         let stands = match &as_before {
             Ok(d) => bends(d) == (0, 0),
-            // (a trace out of work may still fit with the proved fix-ups)
-            Err(e) => e.is_unported_or_cancelled() && !e.is_drop_work_limit(),
+            Err(e) => !e.is_drop_work_limit(),
         };
-        #[cfg(test)]
-        let stands = stands || super::p2::REFUSE_RETRACE.get();
         if stands {
             return as_before;
         }
@@ -2346,8 +2342,8 @@ impl Surface {
         );
         let better = match (&as_before, &proved) {
             (_, Err(e)) => e.is_cancelled(),
-            (Err(_), Ok(d)) => bends(d) == (0, 0),
-            (Ok(a), Ok(b)) => a.uv_curves.len() == b.uv_curves.len() && bends(b) < bends(a),
+            (Err(e), Ok(d)) => e.is_drop_work_limit() && bends(d) == (0, 0),
+            (Ok(a), Ok(b)) => a.uv_curves.len() == b.uv_curves.len() && bends(b) == (0, 0),
         };
         if better {
             return proved;

@@ -1349,8 +1349,6 @@ fn prove_uv_domain(polygon: &[Point3], domain: &Extent2d) -> Result<()> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static REFUSE_AFTER_PIECE: std::cell::Cell<Option<(usize,IntersectFailure)>> = const {std::cell::Cell::new(None)};
-    /// Set by a refusal of `REFUSE_AFTER_PIECE`: the traces that would follow it are refused too.
-    pub(crate) static REFUSE_RETRACE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
 
 /// Flush with an explicit construction policy, including an unchanged, domain-proved
@@ -1377,7 +1375,6 @@ pub(crate) fn flush_curve_with_policy(
         .filter(|(count, _)| *count == curves.len())
     {
         REFUSE_AFTER_PIECE.set(None);
-        REFUSE_RETRACE.set(true);
         return Err(SolidError::intersect(OP_ADD, reason));
     }
 

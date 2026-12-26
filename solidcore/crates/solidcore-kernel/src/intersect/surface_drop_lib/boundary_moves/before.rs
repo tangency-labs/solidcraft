@@ -1,11 +1,11 @@
 //! Not upstream: the boundary fix-ups as they were before a trace had to be proved inside the
-//! domain (#35013), for the second trace of a curve the proof refuses.
+//! domain (#35013). Every curve is traced with them first.
 //!
 //! The proof of [`super::fix_boundary_curves_bounded`] keeps a short trim curve smooth beside a
 //! boundary, but not every trace can be proved: an offset has no speed bound over a box that
 //! reaches its net's end, and a loose edge of an imported part leaves its face by more than the
-//! drop's tolerance allows. Those parts were built with these fix-ups, so a refused trace is made
-//! again with them ([`TraceOptions::before`](super::super::p3::TraceOptions)).
+//! drop's tolerance allows. So the proved fix-ups are only for a trace that these leave with a
+//! kink or a cusp ([`TraceOptions::before`](super::super::p3::TraceOptions)).
 
 use super::super::p1::{OP_FIX_CURVES, RUNS_ALONG};
 use super::{

@@ -5214,7 +5214,7 @@ fn boundary_projection<O: Copy + PartialEq>(
     tol: f64,
 ) -> Result<Option<(Curve, f64)>> {
     match boundary_projection_in(k, surface, cache, domain, curve, side, tol, false) {
-        Err(e) if crate::intersect::surface_drop_lib::boundary_moves::unproved_move(&e) => {
+        Err(e) if e.intersect_failure() == Some(&IntersectFailure::BoundaryFixRefused) => {
             boundary_projection_in(k, surface, cache, domain, curve, side, tol, true)
         }
         r => r,
