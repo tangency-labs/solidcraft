@@ -2645,6 +2645,26 @@ mod tests {
                 assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{typed} in {units}: still 50 mm long");
             }
         }
+        // A cell is judged by its own row's `n` of 1 or 2, not by the 0 of the row in use: with 0 a
+        // unit after the plain numbers would seem right, or the cell would not read at all.
+        for units in ["in", "cm"] {
+            for (typed, n, kept, long) in
+                [("w * (n + 1) / (n + 2)", "1", "w * (n + 1) / (n + 2)", 40.0 / 3.0), ("w / n + 5", "2", "w / n + 5 mm", 15.0)]
+            {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+                run(&mut s, "parameters.add", json!({"name":"n","expression":"0","unit":"none"}));
+                run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+                let length = s.doc.features[0].param_names[0].clone();
+                run(&mut s, "config.configure", json!({"params":[length, "n"]}));
+                run(&mut s, "config.row", json!({"name":"Big","values":{length.clone(): typed, "n": n}}));
+                run(&mut s, "config.activate", json!({"row":"Default"}));
+                run(&mut s, "document.units", json!({"units":units}));
+                assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Big").map(|row| row.cells[0].as_str()), Some(kept));
+                run(&mut s, "config.activate", json!({"row":"Big"}));
+                assert!((volume(&mut s) - long * 100.0).abs() < 1e-6, "{typed} in {units}: still {long} mm long");
+            }
+        }
         // The row in use when the unit changes keeps its size and stays the row in use.
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
