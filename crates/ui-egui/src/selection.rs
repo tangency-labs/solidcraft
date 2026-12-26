@@ -136,11 +136,23 @@ pub const CLOUD_POINTS: Accept = 262144;
 pub const CURVE_PLACES: Accept = 524288;
 /// Cut faces of the section on show (#6620): no faces of a body, so only what measures takes them.
 pub const CUT_FACES: Accept = 1_048_576;
+/// Named joint origins, picked by name from the Browser.
+pub const JOINT_ORIGINS: Accept = 2097152;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
+/// What a field for one point of the model takes (Offset Plane's Through point, Plane at Angle's
+/// Pivot, Cell Grid's Anchor): a vertex, a sketch point, a construction point, a snap point (the
+/// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
+/// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
+pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
+/// What a field for a position and a direction takes (Align's From and To while it matches
+/// frames): a component and a named joint origin, which are a whole frame each, the origin's and
+/// construction planes, axes and points, and a face, an edge or a point of the model
+/// (`pick_frame::reference`).
+pub const FRAME_PICKS: Accept = POINT_PICKS | FACES | EDGES | PLANES | AXES | OCCURRENCES | JOINT_ORIGINS;
 
 /// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
 /// the view and how its chips read, so every field of one purpose behaves the same (#39314).
@@ -152,6 +164,10 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One point of the model ([`SelInput::point`]).
+    Point,
+    /// A position with a direction ([`SelInput::frame`]).
+    Frame,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -238,6 +254,23 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
+    /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
+    /// what was picked, or that says it keeps the place alone.
+    pub fn point(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
+    /// A field for a position and a direction: it takes [`FRAME_PICKS`], and
+    /// `pick_frame::reference` says which frame a pick means.
+    pub fn frame(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Frame, ..SelInput::new(label, FRAME_PICKS, false) }
+    }
+
+    /// Is this a field for a position and a direction ([`SelInput::frame`])?
+    pub fn is_frame(&self) -> bool {
+        self.purpose == Purpose::Frame
+    }
+
     /// Is this a field for an axis ([`SelInput::axis`])?
     pub fn is_axis(&self) -> bool {
         self.purpose == Purpose::Axis
@@ -304,8 +337,13 @@ impl SelInput {
     /// here so every path into a `SNAPS` input shares one definition. Only an input that takes
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
+    ///
+    /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
+    /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
+    /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
         (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
                 && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
@@ -750,6 +788,7 @@ mod shared_geometry_baseline_tests {
             SNAP_POINTS,
             CURVE_PLACES,
             CUT_FACES,
+            JOINT_ORIGINS,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());

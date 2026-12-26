@@ -299,7 +299,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             tangent: bool = false => *tangent,
         } => if *tangent { json!({"angle": angle, "tangent": true}) } else { json!({"angle": angle}) };
         // A point picked as well puts the plane through it instead of at the distance.
-        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), ("Through point", selection::VERTICES | selection::POINTS | selection::SNAP_POINTS, false)],
+        OffsetPlane("construct.plane.offset", "OFFSET PLANE", [("Plane", PLANES | PLANAR_FACES, false), (SelInput::point("Through point"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
             offset: String = "0 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"offset": offset});
@@ -1537,7 +1537,8 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
+        Sel::JointOrigin { .. } => a & selection::JOINT_ORIGINS != 0,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } => false,
     }
 }
 
@@ -2809,6 +2810,7 @@ impl Dialog {
             return None;
         }
         let move_field = crate::dialogs_move::value_field(self);
+        let move_labels = crate::dialogs_move::coordinates::labels(self).unwrap_or(["X", "Y", "Z", "X Angle", "Y Angle", "Z Angle"]);
         let through_point = offset_through_point(self).is_some();
         let pattern_reference = self.pattern_reference_input(0).is_some();
         // Quantity and Extent works out the spacing, so the canvas value is the extent (#8523).
@@ -2857,12 +2859,12 @@ impl Dialog {
                 crate::dialogs_move::ROTATE => ("Angle", ValueKind::Angle, angle),
                 crate::dialogs_move::POINT_TO_POINT => return None,
                 _ => match move_field {
-                    1 => ("Y", ValueKind::Length, y),
-                    2 => ("Z", ValueKind::Length, z),
-                    3 => ("X Angle", ValueKind::Angle, rx),
-                    4 => ("Y Angle", ValueKind::Angle, ry),
-                    5 => ("Z Angle", ValueKind::Angle, rz),
-                    _ => ("X", ValueKind::Length, x),
+                    1 => (move_labels[1], ValueKind::Length, y),
+                    2 => (move_labels[2], ValueKind::Length, z),
+                    3 => (move_labels[3], ValueKind::Angle, rx),
+                    4 => (move_labels[4], ValueKind::Angle, ry),
+                    5 => (move_labels[5], ValueKind::Angle, rz),
+                    _ => (move_labels[0], ValueKind::Length, x),
                 },
             },
             Kind::PatternRect { .. } if pattern_list => return None,
@@ -3363,12 +3365,20 @@ impl Dialog {
             let sel = Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() };
             return crate::dialogs_assembly::alignment_accepts(s, self, &sel).then_some(sel);
         }
+        // Frame picking distinguishes an edge end from its middle. Keep the hit
+        // point until the exact line or circle is available.
+        if crate::dialogs_move::coordinates::pick_active(self)
+            && let Hit::Edge { body, index, point, .. } = h
+        {
+            return Some(Sel::Edge { body: body.clone(), index: *index, point: *point });
+        }
         // Only construction tools and Move/Copy's point inputs resolve wire-node references. In
         // particular, Hole must not silently freeze a wire node into a face position or accept an
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
             && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+            && !crate::dialogs_move::coordinates::pick_active(self)
         {
             return None;
         }
@@ -6114,7 +6124,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     let matching = crate::dialogs_align::frames::enabled(d);
     if matching
         && paths.is_empty()
-        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::pick_frame::owner(s, pick))
         && !path.is_empty()
     {
         paths.push(path);
@@ -6131,7 +6141,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
     if matching
-        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::dialogs_align::frames::owner(app, pick))
+        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::pick_frame::owner(s, pick))
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());
@@ -6313,6 +6323,10 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
         return Some("base");
+    }
+    // So does its saved pivot, once another point is picked.
+    if matches!(d.kind, Kind::AnglePlane { .. }) && d.inputs.get(index).is_some_and(|i| i.label == "Pivot") {
+        return Some("pivot");
     }
     if let Kind::Construct {
         command:
@@ -9447,6 +9461,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // Keep the visible Move/Copy settings, but never replay the transform accumulated
         // by switching move types on the next selection (#32956).
         if matches!(d.kind, Kind::Move { .. }) {
+            crate::dialogs_move::coordinates::reset(app, &mut d);
             d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
         }
         // The next section starts square to its plane, turning about the view's centre.
@@ -11912,6 +11927,8 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
     }
+    let held = crate::dialogs_move::coordinates::held_preview(d);
+    let d = held.as_ref().unwrap_or(d);
     let mut cmds = commands_for_apply(app, d, true)?;
     // An Insert SVG/DXF window previews the drawing once, as drawn (its middle at the sketch's
     // origin), and moves that preview for each position, size and angle: importing again for
@@ -13020,7 +13037,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             if *direction_only && let Some(pivot) = angle_pivot(d) {
-                p["pivot"] = construct_ref(app, pivot)?;
+                // An edited plane's saved pivot, until another is picked.
+                p["pivot"] = match d.extra.get("pivot") {
+                    Some(saved) => saved.clone(),
+                    None => construct_ref(app, pivot)?,
+                };
             }
             ("construct.plane.at_angle", p)
         }
@@ -13896,6 +13917,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
             if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+                continue;
+            }
+            // An edited Plane at Angle's saved pivot goes with its pick (above), or not at all.
+            if matches!(d.kind, Kind::AnglePlane { .. }) && k == "pivot" {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -15254,6 +15279,11 @@ pub(crate) fn angle_pivot(d: &Dialog) -> Option<&Sel> {
         return None;
     }
     d.inputs.iter().find(|i| i.label == "Pivot").and_then(|i| i.items.first())
+}
+
+/// Show Plane at Angle's Pivot row, or put it away with its pick.
+pub(crate) fn show_angle_pivot(d: &mut Dialog, on: bool) {
+    d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, "Pivot", || SelInput::point("Pivot").follows_control(), on);
 }
 
 /// The direction the Plane at Angle dialog turns about for the sketch line `sel`, drawn along
@@ -17443,10 +17473,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             if *direction_only {
-                const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-                set_object_accepting(&mut d.inputs, &mut d.active, "Pivot", PIVOT, true);
+                show_angle_pivot(&mut d, true);
                 if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == "Pivot") {
                     inp.items = pivot.as_deref().and_then(|g| point_sel(s, g)).into_iter().collect();
+                    // The pick only shows where the pivot was: a middle or a centre sent as that
+                    // place would become the nearest vertex. The saved reference is sent until
+                    // another point is picked, in the component's own frame, as the base is.
+                    if !inp.items.is_empty() {
+                        d.extra.insert("pivot".into(), serde_json::to_value(pivot).ok()?);
+                    }
                 }
             }
             d

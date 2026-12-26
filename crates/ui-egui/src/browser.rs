@@ -3400,9 +3400,7 @@ fn occurrence_rows_inner(
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
     }
-    let takes_components = app.dialog.as_ref().is_some_and(|d| {
-        d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
-    });
+    let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components() || crate::pick_frame::takes(d, crate::selection::OCCURRENCES));
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
     let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
@@ -3834,7 +3832,7 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked
-            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::frames::picking(d))
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::pick_frame::takes(d, crate::selection::JOINT_ORIGINS))
         {
             d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
