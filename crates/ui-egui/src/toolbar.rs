@@ -3790,9 +3790,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 handled.push((press.key, press.raw));
             }
         }
-        // `]` and `[` step the drawing snap while the box shows the cursor's value. In a box with a
-        // typed value they are typing, as a key that can start a value (a letter, a digit, a
-        // decimal point) always is, whatever it is bound to.
+        // `]` and `[` step the drawing snap while the box shows the cursor's value, and so does a
+        // key given to Switch Line and Arc. In a box with a typed value they are typing, as a key
+        // that can start a value (a letter, a digit, a decimal point) always is, whatever it is
+        // bound to.
         if crate::sketch_dims::unlocked_box_focused(app, ctx) {
             let keys: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
             let mut ran = Vec::new();
@@ -3801,7 +3802,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 let plain = key.trim_start_matches("Shift+");
                 let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
                 let commands = crate::keymap::commands_for(app, &key);
-                if let Some(id) = ["sketch.snap.next", "sketch.snap.previous"].into_iter().find(|id| !types && commands.contains(id)) {
+                let here = ["sketch.line.next_segment", "sketch.snap.next", "sketch.snap.previous"];
+                if let Some(id) = here.into_iter().find(|id| !types && commands.contains(id)) {
                     drop(app.run(id, json!({})));
                     ran.push(index);
                 }

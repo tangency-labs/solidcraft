@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.sketch_line_next_segment": "Switch Line and Arc",
+    "ui.line_arc_direction_hint": "Arc: move off the last point straight ahead for a tangent arc, or to one side for a perpendicular one, then click its end. Move back onto the point to choose again",
+    "ui.line_arc_square": "Perpendicular Arc",
+    "ui.line_next_segment": "Next segment",
+    "ui.line_next_segment_none": "Nothing to switch: the Line tool needs Arc start follows the pointer turned on, a segment drawn and no typed value",
+    "ui.line_next_segment_tip": "Arc draws one arc, then lines again. You can give Switch Line and Arc a key in Keyboard Shortcuts",
+    "ui.palette_line_arc_by_direction": "Arc start follows the pointer",
+    "ui.palette_line_arc_by_direction_tip": "An arc starts the way the pointer leaves the last point: straight ahead is tangent to the last line, to one side is perpendicular to it"
+  },
+  "ar": {
+    "cmd.sketch_line_next_segment": "التبديل بين الخط والقوس",
+    "ui.line_arc_direction_hint": "قوس: ابتعد عن آخر نقطة إلى الأمام مباشرة لقوس مماسي، أو إلى أحد الجانبين لقوس متعامد، ثم انقر نهايته. عد إلى النقطة للاختيار من جديد",
+    "ui.line_arc_square": "قوس متعامد",
+    "ui.line_next_segment": "القطعة التالية",
+    "ui.line_next_segment_none": "لا يوجد ما يمكن تبديله: تحتاج أداة الخط إلى تشغيل «بداية القوس تتبع المؤشر» وقطعة مرسومة ودون قيمة مكتوبة",
+    "ui.line_next_segment_tip": "يرسم خيار القوس قوسًا واحدًا ثم يعود إلى الخطوط. يمكنك تعيين مفتاح لأمر «التبديل بين الخط والقوس» في الاختصارات",
+    "ui.palette_line_arc_by_direction": "بداية القوس تتبع المؤشر",
+    "ui.palette_line_arc_by_direction_tip": "يبدأ القوس في الاتجاه الذي يغادر به المؤشر آخر نقطة: إلى الأمام مباشرة يكون مماسًا للخط الأخير، وإلى أحد الجانبين يكون متعامدًا معه"
+  },
+  "de": {
+    "cmd.sketch_line_next_segment": "Linie und Kreisbogen wechseln",
+    "ui.line_arc_direction_hint": "Kreisbogen: vom letzten Punkt geradeaus für einen tangentialen Bogen, zur Seite für einen senkrechten, dann das Ende anklicken. Zurück auf den Punkt, um neu zu wählen",
+    "ui.line_arc_square": "Senkrechter Kreisbogen",
+    "ui.line_next_segment": "Nächstes Segment",
+    "ui.line_next_segment_none": "Nichts zu wechseln: Das Werkzeug Linie braucht die Option „Bogenanfang folgt dem Zeiger“, ein gezeichnetes Segment und keinen eingegebenen Wert",
+    "ui.line_next_segment_tip": "Kreisbogen zeichnet einen Bogen, danach wieder Linien. „Linie und Kreisbogen wechseln“ kann unter Tastenkürzel eine Taste erhalten",
+    "ui.palette_line_arc_by_direction": "Bogenanfang folgt dem Zeiger",
+    "ui.palette_line_arc_by_direction_tip": "Ein Bogen beginnt so, wie der Zeiger den letzten Punkt verlässt: geradeaus tangential zur letzten Linie, zur Seite senkrecht zu ihr"
+  },
+  "he": {
+    "cmd.sketch_line_next_segment": "מעבר בין קו לקשת",
+    "ui.line_arc_direction_hint": "קשת: התרחקו מהנקודה האחרונה ישר קדימה לקשת משיקה, או הצידה לקשת ניצבת, ואז לחצו על הקצה שלה. חזרו אל הנקודה כדי לבחור שוב",
+    "ui.line_arc_square": "קשת ניצבת",
+    "ui.line_next_segment": "המקטע הבא",
+    "ui.line_next_segment_none": "אין מה להחליף: בכלי הקו צריך להפעיל את „תחילת הקשת עוקבת אחרי הסמן”, לצייר מקטע ולא להקליד ערך",
+    "ui.line_next_segment_tip": "קשת מציירת קשת אחת ואז חוזרת לקווים. אפשר להקצות מקש לפקודה „מעבר בין קו לקשת” בקיצורי מקלדת",
+    "ui.palette_line_arc_by_direction": "תחילת הקשת עוקבת אחרי הסמן",
+    "ui.palette_line_arc_by_direction_tip": "הקשת מתחילה בכיוון שבו הסמן עוזב את הנקודה האחרונה: ישר קדימה היא משיקה לקו האחרון, והצידה היא ניצבת לו"
+  },
+  "ja": {
+    "cmd.sketch_line_next_segment": "線と円弧を切り替え",
+    "ui.line_arc_direction_hint": "円弧: 最後の点からまっすぐ離れると接線円弧、横へ離れると直交する円弧になります。その後、終点をクリックします。点に戻ると選び直せます",
+    "ui.line_arc_square": "直交円弧",
+    "ui.line_next_segment": "次のセグメント",
+    "ui.line_next_segment_none": "切り替えられません。線ツールで「円弧の始まりをポインターに合わせる」をオンにし、セグメントを描き、値を入力していない状態にしてください",
+    "ui.line_next_segment_tip": "円弧を選ぶと円弧を1つ描き、その後は線に戻ります。「線と円弧を切り替え」にはキーボードショートカットでキーを割り当てられます",
+    "ui.palette_line_arc_by_direction": "円弧の始まりをポインターに合わせる",
+    "ui.palette_line_arc_by_direction_tip": "円弧は、ポインターが最後の点から離れる向きに始まります。まっすぐなら最後の線に接し、横なら直交します"
+  },
+  "ko": {
+    "cmd.sketch_line_next_segment": "선과 호 전환",
+    "ui.line_arc_direction_hint": "호: 마지막 점에서 똑바로 앞으로 벗어나면 접선 호, 옆으로 벗어나면 수직 호가 됩니다. 그런 다음 끝점을 클릭합니다. 점으로 돌아가면 다시 선택할 수 있습니다",
+    "ui.line_arc_square": "수직 호",
+    "ui.line_next_segment": "다음 세그먼트",
+    "ui.line_next_segment_none": "전환할 수 없습니다. 선 도구에서 '호의 시작이 포인터를 따름'을 켜고, 세그먼트를 그리고, 입력한 값이 없어야 합니다",
+    "ui.line_next_segment_tip": "호를 선택하면 호를 하나 그린 뒤 다시 선으로 돌아갑니다. 키보드 단축키에서 '선과 호 전환'에 키를 지정할 수 있습니다",
+    "ui.palette_line_arc_by_direction": "호의 시작이 포인터를 따름",
+    "ui.palette_line_arc_by_direction_tip": "호는 포인터가 마지막 점을 벗어나는 방향으로 시작합니다. 똑바로 앞이면 마지막 선에 접하고, 옆이면 수직입니다"
+  },
+  "vi": {
+    "cmd.sketch_line_next_segment": "Chuyển giữa đường thẳng và cung tròn",
+    "ui.line_arc_direction_hint": "Cung tròn: rời điểm cuối cùng thẳng về phía trước để có cung tiếp tuyến, hoặc sang một bên để có cung vuông góc, rồi nhấp vào điểm cuối của cung. Quay lại điểm đó để chọn lại",
+    "ui.line_arc_square": "Cung tròn vuông góc",
+    "ui.line_next_segment": "Đoạn tiếp theo",
+    "ui.line_next_segment_none": "Không có gì để chuyển: công cụ đường thẳng cần bật “Đầu cung theo con trỏ”, đã vẽ một đoạn và chưa nhập giá trị nào",
+    "ui.line_next_segment_tip": "Cung tròn vẽ một cung rồi quay lại đường thẳng. Bạn có thể gán phím cho “Chuyển giữa đường thẳng và cung tròn” trong Phím tắt bàn phím",
+    "ui.palette_line_arc_by_direction": "Đầu cung theo con trỏ",
+    "ui.palette_line_arc_by_direction_tip": "Cung bắt đầu theo hướng con trỏ rời điểm cuối cùng: thẳng về phía trước thì tiếp tuyến với đường cuối, sang một bên thì vuông góc với đường đó"
+  },
+  "zh": {
+    "cmd.sketch_line_next_segment": "切换直线和圆弧",
+    "ui.line_arc_direction_hint": "圆弧：从最后一点径直向前移开得到相切圆弧，向一侧移开得到垂直圆弧，然后单击圆弧的终点。移回该点可重新选择",
+    "ui.line_arc_square": "垂直圆弧",
+    "ui.line_next_segment": "下一段",
+    "ui.line_next_segment_none": "没有可切换的内容：直线工具需要开启“圆弧起点跟随指针”，已绘制一段，且未输入数值",
+    "ui.line_next_segment_tip": "选择圆弧会绘制一段圆弧，然后回到直线。可在键盘快捷键中为“切换直线和圆弧”指定按键",
+    "ui.palette_line_arc_by_direction": "圆弧起点跟随指针",
+    "ui.palette_line_arc_by_direction_tip": "圆弧沿指针离开最后一点的方向开始：径直向前则与上一条直线相切，向一侧则与其垂直"
+  }
+}

@@ -184,6 +184,16 @@ pointer says Tangent Arc, and the next click ends an arc tangent to the last seg
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
 
+To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
+Feature Options in the Sketch Palette while the Line tool runs. A **Next segment** row appears
+there: with a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
+Moving on straight ahead makes the arc tangent to the line; moving off to one side makes it leave
+the line square, on that side, with a Perpendicular constraint. The choice holds however far you
+go on. To choose again, move back onto the point and leave it another way. Click where the arc
+ends, and the tool goes back to lines; Esc before that click drops only the arc. To switch without
+the palette, give **Switch Line and Arc** a key in File › Keyboard Shortcuts. After an arc, the
+next arc is always tangent.
+
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
 rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
 drop-down. The button and the family's shortcut start the variant you picked last, so a

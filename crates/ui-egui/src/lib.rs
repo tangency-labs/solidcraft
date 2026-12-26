@@ -3008,6 +3008,10 @@ impl SolveApp {
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "sketch.line.next_segment" => {
+                    let arc = v.get("kind").and_then(Value::as_str).map(|kind| kind == "arc");
+                    crate::sketch_line_arc::choose_next(self, arc);
+                }
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
@@ -4102,6 +4106,7 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.line.next_segment"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"
