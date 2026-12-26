@@ -15,6 +15,7 @@ use crate::SolveApp;
 use crate::history_bar;
 use crate::ui_kit::Item;
 use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::KeptSeparate;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
@@ -1051,10 +1052,20 @@ pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
     v
 }
 
+/// Why a join kept pieces that only touch as bodies of their own, and how to join them.
+fn kept_separate_text(kept: KeptSeparate) -> &'static str {
+    match kept {
+        KeptSeparate::AtPoint => tr!("timeline.kept_separate_at_point"),
+        KeptSeparate::Touching => tr!("timeline.kept_separate_touching"),
+        KeptSeparate::AlongLine => tr!("timeline.kept_separate_along_line"),
+        KeptSeparate::AlongEdge => tr!("timeline.kept_separate_along_edge"),
+    }
+}
+
 /// A feature's tooltip in the bottom and the left History: its name and type, its error and
 /// warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
-/// state, the time it took and the edit hint. Both Histories show this one, so the two stay
-/// identical (#14027).
+/// state, why a join left bodies apart, the time it took and the edit hint. Both Histories show
+/// this one, so the two stay identical (#14027).
 pub(crate) fn feature_tooltip(
     name: &str,
     ty: &str,
@@ -1080,6 +1091,10 @@ pub(crate) fn feature_tooltip(
     if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
         let distance = format!("{distance:.6}");
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
+    // A join that left bodies apart looks as if it had failed: say why (#39880).
+    if let Some(kept) = result.filter(|_| !rolled).and_then(|r| r.state.kept_separate(r.id)) {
+        lines.push(kept_separate_text(kept).to_string());
     }
     // No time for a feature taken from a design file that keeps none (#33202).
     lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
@@ -2640,6 +2655,28 @@ mod tests {
             let texts: Vec<_> = crate::test_support::text_shapes(&output).map(|t| t.galley.text()).collect();
             assert!(texts.contains(&expected), "left={left}: {texts:?}");
         }
+    }
+
+    /// #39880: the tooltip of a join that left bodies apart says why, in the reader's language. The
+    /// other features and a rolled-back join say nothing of it.
+    #[test]
+    fn a_join_that_only_touches_says_so_in_its_history_tooltip() {
+        crate::i18n::install();
+        let mut s = solidcraft_engine::Session::default();
+        let mut add = |corner: [f64; 3], operation: &str| {
+            let params = json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": operation});
+            s.execute("solid.box", &params).unwrap()["feature"].as_u64().unwrap()
+        };
+        let first = add([0.0; 3], "new");
+        let join = add([10.0, 10.0, 0.0], "join");
+        let tip = |id: u64, rolled: bool| super::feature_tooltip("Block", "BoxFeature", s.model.result(id), rolled, None, None).plain();
+        let _english = solidcraft_ui_text::scope("en");
+        let why = "These bodies only touch along an edge, so they were kept as separate bodies. To join them, let the shapes overlap a little.";
+        assert!(tip(join, false).lines().any(|line| line == why), "{}", tip(join, false));
+        assert!(!tip(first, false).contains("only touch") && !tip(join, true).contains("only touch"));
+        let _japanese = solidcraft_ui_text::scope("ja");
+        let translated = solidcraft_ui_text::tr_by_id("timeline.kept_separate_along_edge");
+        assert!(translated != why && tip(join, false).contains(translated), "{}", tip(join, false));
     }
 
     /// #8301: the feature menu's suppress item is drawn from the catalog, so it follows the

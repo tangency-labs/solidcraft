@@ -2512,6 +2512,49 @@ fn join_touching_along_an_edge_keeps_a_separate_body() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// An edited join that only touches its target says why two bodies remain, as a new one does
+/// (#39880): the ring starts where the plate ends and shares only a circle with it. The notice's
+/// own command makes them one body, and nothing is said then.
+#[test]
+fn an_edited_join_touching_along_an_edge_says_why_two_bodies_remain() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    for radius in [30, 20, 18] {
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": 1, "profiles": [{"point": [25, 0]}], "exact_regions": true, "distance": "2", "direction": "negative", "operation": "new", "body_name": "Cover"}),
+    );
+    let ring = |distance: &str| json!({"sketch": 1, "profiles": [{"point": [19, 0]}], "exact_regions": true, "distance": distance, "operation": "join", "targets": ["Cover"]});
+    let made = run(&mut s, "solid.extrude", ring("5"));
+    let id = made["feature"].as_u64().unwrap();
+    assert_eq!(made["notice"]["contact"], "along_edge", "{made}");
+
+    let redefined = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": ring("4")}));
+    assert_eq!(redefined["notice"], made["notice"], "{redefined}");
+    let edited = run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": {"distance": "3"}}}));
+    assert_eq!(edited["notice"], made["notice"], "{edited}");
+    assert_eq!(s.model.state().bodies.len(), 2);
+    // It can still be read later.
+    let read = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    assert_eq!(read["notice"], made["notice"], "{read}");
+
+    // Behind the history marker the edit isn't built, so there is no result to speak of.
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    let unbuilt = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": ring("4")}));
+    assert!(unbuilt["rolled_back"] == true && unbuilt.get("notice").is_none(), "{unbuilt}");
+    run(&mut s, "timeline.rollback", json!({"position": 3}));
+
+    let action = &made["notice"]["action"];
+    let joined = run(&mut s, action["command"].as_str().unwrap(), action["params"].clone());
+    assert!(joined.get("notice").is_none(), "{joined}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(run(&mut s, "timeline.inspect", json!({"feature": id})).get("notice").is_none());
+}
+
 /// #34911: two parallel cylinders overlapping by one tolerance (0.00001 mm) or tangent over a
 /// shorter span meet along a line, not at a point; both the join result and `document.inspect`
 /// (which `solidcraft-cli eval` reports) carry the line-contact notice, while a true point contact

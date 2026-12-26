@@ -919,6 +919,10 @@ pub struct TimelineEditResult {
     /// version builds. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1118,6 +1122,10 @@ pub struct FeatureInfo {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// What the last build of the feature counted, for features that keep a report (Living
     /// Hinge: the fields of its create reply, slots to band_width_mm); absent for the others.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1944,6 +1952,10 @@ pub struct TimelineRedefined {
     /// kept at the radius an older version saved it with, gets the size this version builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<super::end_plate::LeftOut>,
