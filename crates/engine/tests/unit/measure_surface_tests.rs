@@ -463,3 +463,86 @@ fn natural_extension_around_a_cylinder_preserves_its_radius_and_height() {
     let r = measure(&mut s, vec![face]);
     assert!(close(&r["items"][0]["radius"], 10.0, 1e-6), "{r}");
 }
+
+/// The area and centre of the curved faces of the only body, as measured and over their trims.
+fn curved_faces(s: &Session) -> Vec<[(f64, [f64; 3]); 2]> {
+    let state = s.model.state();
+    let body = &state.bodies.first().unwrap().body;
+    (0..body.face_count())
+        .filter(|&f| body.planar_face(f).is_none())
+        .map(|f| {
+            [body.face_centroid(f), body.face_centroid_over_trims(f)].map(|found| found.unwrap().map(|(area, c)| (area, [c.x, c.y, c.z])).unwrap())
+        })
+        .collect()
+}
+
+/// The integral of `f` from `a` to `b`, by Simpson's rule over 20,000 steps.
+fn integral(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    let h = (b - a) / 20_000.0;
+    let at = |i: i32| f(a + h * f64::from(i));
+    let inner: f64 = (1..20_000).map(|i| at(i) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    h / 3.0 * (at(0) + inner + at(20_000))
+}
+
+/// #40552: a ball of radius 6 cut by a plane that leans every way, 2 from its middle: the zone is
+/// 2 pi R x 8 and the disk pi (36 - 4). SolidCraft 0.72.0 measured 1.25e-5 mm² more, over the trim
+/// fitted to the cut's circle. The body's area and the face's are both right now.
+#[test]
+fn a_ball_cut_by_a_leaning_plane_has_its_zones_area() {
+    let mut s = crate::session();
+    let (x, y) = (0.3_f64, 0.5_f64);
+    let z = (1.0 - x * x - y * y).sqrt();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 6, "body_name": "Ball"}));
+    let plane = json!({"origin": [2.0 * x, 2.0 * y, 2.0 * z], "normal": [x, y, z]});
+    run(&mut s, "solid.split_body", json!({"body": "Ball", "trim_planes": [plane], "trim_piece": {"sides": [false]}}));
+    let (zone, disk) = (TAU * 6.0 * 8.0, TAU * 16.0);
+    let faces = curved_faces(&s);
+    let [[(area, centre), _]] = faces[..] else { panic!("{faces:?}") };
+    assert!((area - zone).abs() < 1e-7, "{area} for {zone}");
+    // even along its axis from -6 to 2
+    let off = [centre[0] + 2.0 * x, centre[1] + 2.0 * y, centre[2] + 2.0 * z];
+    assert!(off.iter().all(|d| d.abs() < 1e-6), "{centre:?}");
+    let r = run(&mut s, "inspect.measure", json!({}));
+    assert!(close(&r["bodies"][0]["area_mm2"], zone + disk, 1e-7), "{r}");
+}
+
+/// #40552: a pin of radius 5 with a hole of radius 3 across it. The edges where the two cylinders meet
+/// are fitted curves, up to 4e-6 off both, so they are no truer than the trims: the two faces keep the
+/// numbers of 0.72.0, to the bit, which are within 3e-5 of the integrals.
+#[test]
+fn a_hole_across_a_pin_keeps_its_faces_areas() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": 20, "body_name": "Pin"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-20, 0, 10], "axis": [1, 0, 0], "radius": 3, "height": 40, "operation": "cut", "targets": ["Pin"]}),
+    );
+    let half = |t: f64| (25.0 - 9.0 * t.det_sin() * t.det_sin()).sqrt();
+    let mouth = integral(|t| 2.0 * 3.0 * t.det_cos() * 5.0 / half(t) * 3.0 * t.det_cos(), -TAU / 4.0, TAU / 4.0);
+    let mut want = [TAU * 5.0 * 20.0 - 2.0 * mouth, integral(|t| 2.0 * half(t) * 3.0, 0.0, TAU)];
+    want.sort_by(f64::total_cmp);
+    let mut faces = curved_faces(&s);
+    faces.sort_by(|a, b| a[0].0.total_cmp(&b[0].0));
+    assert_eq!(faces.len(), 2);
+    for ([(area, centre), over_trims], want) in faces.into_iter().zip(want) {
+        assert!((area - want).abs() < 3e-5, "{area} for {want}");
+        assert_eq!((area.to_bits(), centre), (over_trims.0.to_bits(), over_trims.1));
+    }
+}
+
+/// #40552: a round of 3 along a bar's top edge cut off by a plane that leans both ways across it:
+/// at the angle t of the round the cut is at x = 10 - 0.7 (3 - 3 cos t) - 0.4 (7 + 3 sin t), so the round is
+/// 3 (5.1 pi / 2 + 2.1 - 1.2). Right in 0.72.0, and still.
+#[test]
+fn a_round_cut_off_at_a_slant_has_its_area() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 10, "height": 10, "body_name": "Bar"}));
+    run(&mut s, "solid.fillet", json!({"body": "Bar", "edges": [[10, 0, 10]], "radius": 3}));
+    let plane = json!({"origin": [10, 0, 0], "normal": [1, 0.7, 0.4]});
+    run(&mut s, "solid.split_body", json!({"body": "Bar", "trim_planes": [plane], "trim_piece": {"sides": [false]}}));
+    let faces = curved_faces(&s);
+    let [[(area, _), _]] = faces[..] else { panic!("{faces:?}") };
+    let want = 3.0 * (5.1 * TAU / 4.0 + 2.1 - 1.2);
+    assert!((area - want).abs() < 1e-8, "{area} for {want}");
+}
