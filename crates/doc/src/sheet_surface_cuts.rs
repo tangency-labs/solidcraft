@@ -1940,9 +1940,20 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 pub(crate) enum Absorbed {
     Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
+    /// The change stays on the body, which is kept as it was saved (see
+    /// [`SurfaceSheet::kept_as_saved`]).
+    OnSavedBody,
 }
 
-pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh: bool, drawn: Option<&Drawn>) -> Result<Vec<(usize, Absorbed)>> {
+pub(crate) fn absorb(
+    doc: &crate::Document,
+    before: &ModelState,
+    after: &ModelState,
+    f: &Feature,
+    weigh: bool,
+    drawn: Option<&Drawn>,
+    named: Option<&CutSketch>,
+) -> Result<Vec<(usize, Absorbed)>> {
     if f.kind.is_sheet()
         || matches!(
             f.kind,
@@ -1974,6 +1985,9 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         // A sheet's body that keeps a change the sheet can't hold has drifted from the sheet:
         // what later features change of it stays on it.
         if sk.altered_by.is_some() {
+            if sk.kept_as_saved.is_some() {
+                out.push((i, Absorbed::OnSavedBody));
+            }
             continue;
         }
         // An end face moved across a bend stays on the body, one face as it was picked: built again
@@ -1984,7 +1998,15 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
             continue;
         }
-        match cut(sk, &was.body, &now.body, weigh, drawn) {
+        // The chart used for naming is in the sheet body's component frame. The
+        // profile's planar coordinates stay unchanged when its plane is placed there.
+        let mapped = named
+            .map(|named| {
+                let sketch = crate::eval::sketch_in_feature_frame(doc, &named.sketch, now.component)?;
+                Ok::<_, crate::DocError>(CutSketch { feature: named.feature, plane: sketch.plane, sketch, regions: named.regions.clone() })
+            })
+            .transpose()?;
+        match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref()) {
             Ok((cut, built)) => {
                 let drilled_tip = matches!(
                     &f.kind,
@@ -2060,9 +2082,13 @@ pub(crate) fn cut(
     now: &Body,
     weigh: bool,
     drawn: Option<&Drawn>,
+    named: Option<&CutSketch>,
 ) -> std::result::Result<(SurfaceSheet, Body), String> {
     let walls = made(was, now, tolerance(was));
     let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
+    if let Some(named) = named {
+        name_cuts(sk, &mut out, named)?;
+    }
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
     if walls.iter().any(|f| !read.claimed.contains(f)) {
         return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
@@ -2076,6 +2102,49 @@ pub(crate) fn cut(
         weighed(sk, &out, &built, now, read.shadowed, moved)?;
     }
     Ok((out, built))
+}
+
+/// The sketch of the extrude (the feature's id) that made a cut, for naming the walls the cut leaves: the sketch, its
+/// plane, and the regions the extrude cut along, in the sketch's coordinates.
+pub(crate) struct CutSketch {
+    pub feature: u64,
+    pub sketch: crate::SolvedSketch,
+    pub plane: Plane,
+    pub regions: Vec<Region2>,
+}
+
+/// Keeps what names the walls of each cut of the sheet `out` that its reading of the cut added to
+/// the cuts of `sk`: the sketch curves they lie on, as a hole's walls are named (see
+/// `SurfaceSheet::name_hole`), so that a cut across a bend names its walls after its curves, in the
+/// sheet unfolded and again once it is refolded, where the flat is the same. Only where the sheet
+/// is unfolded and its panel lies parallel to the sketch, so the sketch's curves map straight into
+/// the panel's chart; any other cut keeps the names the model gives from geometry.
+fn name_cuts(sk: &SurfaceSheet, out: &mut SurfaceSheet, named: &CutSketch) -> std::result::Result<(), String> {
+    if !sk.unfolded || out.sheet.cuts.len() <= sk.sheet.cuts.len() {
+        return Ok(());
+    }
+    let dev = sk.develop().map_err(|e| e.to_string())?;
+    let frames = frames(sk, &dev).map_err(|e| e.to_string())?;
+    let n = named.plane.normal();
+    let added: Vec<Cut> = out.sheet.cuts.iter().skip(sk.sheet.cuts.len()).cloned().collect();
+    for cut in added {
+        let (Some(Some(frame)), Some(panel)) = (frames.get(cut.panel), out.sheet.panels.get(cut.panel)) else { continue };
+        if !cad_geom::affine::directions_parallel(frame.z.into(), n.into(), 1e-9) {
+            continue;
+        }
+        let key = panel.name.clone();
+        let inv = frame.inverse();
+        let chart = |q: Vec2| {
+            let w = inv.point(named.plane.to_world(q));
+            Vec2::new(w.x, w.y)
+        };
+        let kept = out.holes.len();
+        for l in std::iter::once(&cut.region.outer).chain(&cut.region.holes) {
+            out.name_hole(&key, l, named.feature, &named.sketch, &named.regions, &chart);
+        }
+        out.holes.iter_mut().skip(kept).for_each(|h| h.unnamed_before = true);
+    }
+    Ok(())
 }
 
 /// How far (mm³) the sheet `out` that a cut of `sk` was read into may weigh off the cut itself for
