@@ -64,6 +64,7 @@ use crate::nurbs::bezier::{
 use crate::nurbs::crv_basic::{make_rat_compatible, Curve};
 use crate::nurbs::geom::{dist_cpt_cpt_homo, Interval};
 use crate::nurbs::index::{get, oob, set, storage, sx, ux};
+use crate::nurbs::knot_removal::{RemovalCurve, Window};
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, BIGD};
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
@@ -204,6 +205,9 @@ impl Curve {
     /// `blocked(r, n)` is called with the index `r` of the knot with the smallest
     /// error bound and the current highest control point index `n`; when it returns
     /// `true` the knot is marked not removable before its error is checked.
+    ///
+    /// The work grows with the knots, not with their square: each try and each removal
+    /// reads and moves only the knots around it (`nurbs::knot_removal`, not upstream).
     pub(crate) fn remove_knots_constrained(
         &self,
         tol: f64,
@@ -211,12 +215,27 @@ impl Curve {
         op: &'static str,
         cancel: Option<&crate::kernel::CancelToken>,
     ) -> Result<Curve> {
+        Ok(self
+            .remove_knots_from(tol, blocked, op, cancel, |run| run)?
+            .0)
+    }
+
+    /// [`Curve::remove_knots_constrained`] with the work it took
+    /// ([`RemovalCurve::visited`]); `with` may change how the curve is worked on (the
+    /// tests' reference).
+    fn remove_knots_from(
+        &self,
+        tol: f64,
+        blocked: impl Fn(isize, isize) -> bool,
+        op: &'static str,
+        cancel: Option<&crate::kernel::CancelToken>,
+        with: impl FnOnce(RemovalCurve) -> RemovalCurve,
+    ) -> Result<(Curve, usize)> {
         let pu = self.degree();
         check_short_degree(pu, op)?;
         let p = sx(pu, op)?;
-        let mut n = sx(self.n(), op)?;
-        let mut m = sx(self.m(), op)?;
-        let ns = n;
+        let n = sx(self.n(), op)?;
+        let m = sx(self.m(), op)?;
         let up = self.knots();
         let rational = self.is_rational();
 
@@ -230,16 +249,10 @@ impl Curve {
 
         let lto = REMOVAL_PARAM_TOL * (get(up, m, op)? - get(up, 0, op)?).abs();
 
-        // Work on a copy of the curve.
-        let mut qw = self.cpts().to_vec();
-        let mut uq = self.knots().to_vec();
-
         // Get local memory.
         let mut rw: Vec<CPoint> = storage(2 * p, op)?;
         let mut br: Vec<f64> = storage(m, op)?;
         let mut sr: Vec<isize> = storage(m, op)?;
-        let mut er: Vec<f64> = storage(m, op)?;
-        let mut te: Vec<f64> = storage(m, op)?;
         let mut max: Vec<f64> = storage(p + 1, op)?;
 
         // Initialize.
@@ -266,7 +279,7 @@ impl Curve {
         let mut r = p + 1;
         while r <= n {
             let i = r;
-            while r <= n && get(&uq, r, op)? == get(&uq, r + 1, op)? {
+            while r <= n && get(up, r, op)? == get(up, r + 1, op)? {
                 r += 1;
             }
             set(&mut sr, r, r - i + 1, op)?;
@@ -279,6 +292,11 @@ impl Curve {
         let mut lam = 0.0;
         let mut oml = 0.0;
 
+        // The curve while knots are removed (a copy of this one).
+        let mut run = with(RemovalCurve::new(self.cpts(), up, pu, br, sr, op)?);
+        let mut w = Window::default();
+        let mut te: Vec<f64> = Vec::new();
+
         // Try to remove each knot.
         loop {
             // (not upstream, #2136 / #2372) a cancel ends the removal; none changes nothing
@@ -286,17 +304,18 @@ impl Curve {
                 token.check(op)?;
             }
             // Find knot with smallest error.
-            let mut b = get(&br, p + 1, op)?;
-            let mut s = get(&sr, p + 1, op)?;
-            r = p + 1;
-            for i in (p + 2)..(m - p) {
-                let bi = get(&br, i, op)?;
-                if bi < b {
-                    b = bi;
-                    s = get(&sr, i, op)?;
-                    r = i;
-                }
-            }
+            let Some(slot) = run.least(op)? else {
+                break;
+            };
+            // The knots around it, as a curve of their own.
+            run.window(slot, &mut w, op)?;
+            let r = w.r;
+            let mut n = w.n;
+            let mut m = w.m;
+            let b = get(&w.bounds, r, op)?;
+            let s = get(&w.multiplicity, r, op)?;
+            te.clear();
+            te.resize(w.knots.len(), 0.0);
 
             // If no more removable knot -> finished.
             if b == BIGD || b == NOT_REMOVABLE {
@@ -304,8 +323,9 @@ impl Curve {
             }
 
             // Check constraints.
-            if blocked(r, n) {
-                set(&mut br, r, NOT_REMOVABLE, op)?;
+            if blocked(sx(run.position(slot, op)?, op)?, sx(run.n(), op)?) {
+                set(&mut w.bounds, r, NOT_REMOVABLE, op)?;
+                run.put_back(&w, false, op)?;
                 continue;
             }
 
@@ -317,15 +337,15 @@ impl Curve {
                 // Compute maximums of basis functions over each span.
                 k = (p + s + 1) / 2;
                 l = r - k + p + 1;
-                let alf = (get(&uq, r, op)? - get(&uq, r - k, op)?)
-                    / (get(&uq, r - k + p + 1, op)? - get(&uq, r - k, op)?);
-                let bet = (get(&uq, r, op)? - get(&uq, r - k + 1, op)?)
-                    / (get(&uq, r - k + p + 2, op)? - get(&uq, r - k + 1, op)?);
+                let alf = (get(&w.knots, r, op)? - get(&w.knots, r - k, op)?)
+                    / (get(&w.knots, r - k + p + 1, op)? - get(&w.knots, r - k, op)?);
+                let bet = (get(&w.knots, r, op)? - get(&w.knots, r - k + 1, op)?)
+                    / (get(&w.knots, r - k + p + 2, op)? - get(&w.knots, r - k + 1, op)?);
                 let omb = 1.0 - bet;
                 lam = alf / (alf + bet);
                 oml = 1.0 - lam;
 
-                let knt = KnotVector::new(&uq, ux(m, op)?)?;
+                let knt = KnotVector::new(&w.knots, ux(m, op)?)?;
                 let left = min_max_or_default(&knt, r - k, pu, lto, &mut error, op)?;
                 let right = min_max_or_default(&knt, r - k + 1, pu, lto, &mut error, op)?;
                 combine_bounds(&mut max, left, right, lam, alf, oml, omb, p, false, op)?;
@@ -334,7 +354,7 @@ impl Curve {
                 k = (p + s) / 2;
                 l = r - k + p;
 
-                let knt = KnotVector::new(&uq, ux(m, op)?)?;
+                let knt = KnotVector::new(&w.knots, ux(m, op)?)?;
                 let (_, mx) = min_max_or_default(&knt, r - k, pu, lto, &mut error, op)?;
                 for i in 0..=p {
                     set(&mut max, i, get(&mx, i, op)?, op)?;
@@ -343,8 +363,8 @@ impl Curve {
 
             // Check the error.
             for i in r - k..=l {
-                if get(&uq, i, op)? != get(&uq, i + 1, op)? {
-                    let t = get(&er, i, op)? + get(&max, i - r + k, op)? * b;
+                if get(&w.knots, i, op)? != get(&w.knots, i + 1, op)? {
+                    let t = get(&w.errors, i, op)? + get(&max, i - r + k, op)? * b;
                     set(&mut te, i, t, op)?;
                     if t > tol {
                         rmf = false;
@@ -356,13 +376,14 @@ impl Curve {
             // If error test passed -> update error vector and remove knot.
             if !rmf {
                 // Knot is not removable.
-                set(&mut br, r, NOT_REMOVABLE, op)?;
+                set(&mut w.bounds, r, NOT_REMOVABLE, op)?;
+                run.put_back(&w, false, op)?;
                 continue;
             }
 
             for i in r - k..=l {
-                if get(&uq, i, op)? != get(&uq, i + 1, op)? {
-                    set(&mut er, i, get(&te, i, op)?, op)?;
+                if get(&w.knots, i, op)? != get(&w.knots, i + 1, op)? {
+                    set(&mut w.errors, i, get(&te, i, op)?, op)?;
                 }
             }
 
@@ -375,20 +396,21 @@ impl Curve {
             let mut ii: isize = 1;
             let mut jj = last - off;
 
-            set(&mut rw, 0, get(&qw, off, op)?, op)?;
-            set(&mut rw, last + 1 - off, get(&qw, last + 1, op)?, op)?;
+            set(&mut rw, 0, get(&w.points, off, op)?, op)?;
+            set(&mut rw, last + 1 - off, get(&w.points, last + 1, op)?, op)?;
 
             // Get new control points for one removal step.
-            let ur = get(&uq, r, op)?;
+            let ur = get(&w.knots, r, op)?;
             while j - i > 0 {
-                let alf = (get(&uq, i + p + 1, op)? - get(&uq, i, op)?) / (ur - get(&uq, i, op)?);
+                let alf = (get(&w.knots, i + p + 1, op)? - get(&w.knots, i, op)?)
+                    / (ur - get(&w.knots, i, op)?);
                 let oma = 1.0 - alf;
-                let bet =
-                    (get(&uq, j + p + 1, op)? - get(&uq, j, op)?) / (get(&uq, j + p + 1, op)? - ur);
+                let bet = (get(&w.knots, j + p + 1, op)? - get(&w.knots, j, op)?)
+                    / (get(&w.knots, j + p + 1, op)? - ur);
                 let omb = 1.0 - bet;
-                let c = CPoint::combine2(alf, get(&qw, i, op)?, oma, get(&rw, ii - 1, op)?);
+                let c = CPoint::combine2(alf, get(&w.points, i, op)?, oma, get(&rw, ii - 1, op)?);
                 set(&mut rw, ii, c, op)?;
-                let c = CPoint::combine2(bet, get(&qw, j, op)?, omb, get(&rw, jj + 1, op)?);
+                let c = CPoint::combine2(bet, get(&w.points, j, op)?, omb, get(&rw, jj + 1, op)?);
                 set(&mut rw, jj, c, op)?;
                 i += 1;
                 j -= 1;
@@ -421,7 +443,8 @@ impl Curve {
                     j -= 1;
                 }
                 if wmin < WEIGHT_MIN || wmax > WEIGHT_MAX {
-                    set(&mut br, r, NOT_REMOVABLE, op)?;
+                    set(&mut w.bounds, r, NOT_REMOVABLE, op)?;
+                    run.put_back(&w, false, op)?;
                     continue;
                 }
             }
@@ -435,71 +458,69 @@ impl Curve {
             i = first;
             j = last;
             while j - i > 0 {
-                set(&mut qw, i, get(&rw, i - off, op)?, op)?;
-                set(&mut qw, j, get(&rw, j - off, op)?, op)?;
+                set(&mut w.points, i, get(&rw, i - off, op)?, op)?;
+                set(&mut w.points, j, get(&rw, j - off, op)?, op)?;
                 i += 1;
                 j -= 1;
             }
 
             // Shift down some parameters.
             if s == 1 {
-                let v = max2(get(&er, r - 1, op)?, get(&er, r, op)?);
-                set(&mut er, r - 1, v, op)?;
+                let v = max2(get(&w.errors, r - 1, op)?, get(&w.errors, r, op)?);
+                set(&mut w.errors, r - 1, v, op)?;
             }
             if s > 1 {
-                let v = get(&sr, r, op)? - 1;
-                set(&mut sr, r - 1, v, op)?;
+                let v = get(&w.multiplicity, r, op)? - 1;
+                set(&mut w.multiplicity, r - 1, v, op)?;
             }
             for i in r + 1..=m {
-                let v = get(&br, i, op)?;
-                set(&mut br, i - 1, v, op)?;
-                let v = get(&sr, i, op)?;
-                set(&mut sr, i - 1, v, op)?;
-                let v = get(&er, i, op)?;
-                set(&mut er, i - 1, v, op)?;
+                let v = get(&w.bounds, i, op)?;
+                set(&mut w.bounds, i - 1, v, op)?;
+                let v = get(&w.multiplicity, i, op)?;
+                set(&mut w.multiplicity, i - 1, v, op)?;
+                let v = get(&w.errors, i, op)?;
+                set(&mut w.errors, i - 1, v, op)?;
             }
 
             // Shift down knots and control points.
             for i in r + 1..=m {
-                let v = get(&uq, i, op)?;
-                set(&mut uq, i - 1, v, op)?;
+                let v = get(&w.knots, i, op)?;
+                set(&mut w.knots, i - 1, v, op)?;
             }
             for i in fout + 1..=n {
-                let v = get(&qw, i, op)?;
-                set(&mut qw, i - 1, v, op)?;
+                let v = get(&w.points, i, op)?;
+                set(&mut w.points, i - 1, v, op)?;
             }
 
             n -= 1;
             m -= 1;
 
-            // If no more internal knots -> finished.
-            if n == p {
-                break;
-            }
-
             // Update error bounds.
             let k = (r - p).max(p + 1);
             let l = n.min(r + p - s);
             for i in k..=l {
-                if get(&uq, i, op)? != get(&uq, i + 1, op)? && get(&br, i, op)? != NOT_REMOVABLE {
-                    let e = max_err(&qw, &uq, n, m, i, get(&sr, i, op)?)?;
-                    set(&mut br, i, e, op)?;
+                if get(&w.knots, i, op)? != get(&w.knots, i + 1, op)?
+                    && get(&w.bounds, i, op)? != NOT_REMOVABLE
+                {
+                    let e = max_err(&w.points, &w.knots, n, m, i, get(&w.multiplicity, i, op)?)?;
+                    set(&mut w.bounds, i, e, op)?;
                     error = None;
                 }
             }
+            run.put_back(&w, true, op)?;
         }
-
-        let mut out = Curve::with_indices(qw, ux(n, op)?, pu, uq, ux(m, op)?)?;
 
         // Compact output curve.
-        if n < ns {
-            out.compress();
+        let visited = run.visited();
+        if run.n() < self.n() {
             error = None;
         }
+        let (points, knots) = run.finish(op)?;
+        let out = Curve::new(points, pu, knots)?;
 
         match error {
             Some(e) => Err(e),
-            None => Ok(out),
+            None => Ok((out, visited)),
         }
     }
 
@@ -1671,6 +1692,7 @@ pub fn make_compatible_adj_knots(curves: &mut [Curve], tol: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::knot_removal::{curve_bits, rippled};
     use crate::nurbs::math::NOW;
 
     fn pt(x: f64, y: f64, z: f64) -> CPoint {
@@ -1782,6 +1804,43 @@ mod tests {
         assert_eq!(q, c);
         let q = c.remove_knots(1e6).unwrap();
         assert_eq!(q.n(), 3);
+    }
+
+    /// Working on the knots around the one tried gives the same knots and control points, to
+    /// the last bit, as working on the whole curve each time, also where a constraint asks
+    /// for a knot's place on the curve; and four times the points is about four times the
+    /// work and a logarithm's little more, not sixteen times (#37409).
+    #[test]
+    fn remove_knots_in_windows_is_that_on_the_whole_curve() {
+        let free = |_: isize, _: isize| false;
+        let ends_and_some = |r: isize, n: isize| r < 9 || n - r < 5 || r % 7 == 3;
+        for count in [10, 1000] {
+            for rational in [false, true] {
+                let c = rippled(count, rational);
+                for tol in [0.0, 1e-9, 1e-4, 1e-2, 1e9] {
+                    for blocked in [free as fn(isize, isize) -> bool, ends_and_some] {
+                        let run = |with: fn(RemovalCurve) -> RemovalCurve| {
+                            c.remove_knots_from(tol, blocked, "t", None, with)
+                                .map(|(out, _)| curve_bits(&out))
+                                .map_err(|e| e.to_string())
+                        };
+                        assert_eq!(
+                            run(|run| run),
+                            run(RemovalCurve::whole),
+                            "{count} points, rational {rational}, tolerance {tol}"
+                        );
+                    }
+                }
+            }
+        }
+        let work = |count| {
+            let c = rippled(count, false);
+            c.remove_knots_from(1e-9, free, "t", None, |run| run)
+                .unwrap()
+                .1
+        };
+        let (short, long) = (work(1000), work(4000));
+        assert!(short > 0 && long < 8 * short, "{short} then {long}");
     }
 
     #[test]

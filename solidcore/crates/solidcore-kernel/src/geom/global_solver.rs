@@ -1810,6 +1810,25 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
     }
 }
 
+impl<O: SolutionObject> GlobalSolver<'_, O> {
+    /// How far the first parameter of a solution on the same objects can be from
+    /// `solution`'s for [`GlobalSolver::identical_solutions_in`] to call the two identical
+    /// (`solution` its first one). `None` when that is not known here, or when they are
+    /// compared by no parameter.
+    pub(crate) fn first_parameter_reach_in(
+        solution: &Solution<O>,
+        domains: &dyn ParameterDomains<O>,
+    ) -> Option<f64> {
+        if solution.num_variables == 0 {
+            return None;
+        }
+        let s1 = solution.start.param(0).ok()?;
+        let ivl = solution.parameter_interval_in(0, domains).ok()?;
+        let length = ivl.map_or(0.0, |ivl| 0.0001 * ivl.length());
+        Some(max2((1.0 + s1.abs()).abs() * 100.0 * EFF_ZERO, length))
+    }
+}
+
 impl<O: SolutionObject> Default for GlobalSolver<'_, O> {
     fn default() -> Self {
         Self::new()
@@ -2330,7 +2349,17 @@ pub struct SortedRun<O> {
 struct RunChunk<O> {
     /// No solution here has a larger key ([`SortedRun::key`]).
     max_key: f64,
+    /// Nor a larger first parameter ([`first_parameter`]).
+    max_parameter: f64,
     items: Vec<Solution<O>>,
+}
+
+/// The first parameter; one that is not a number is never passed over.
+fn first_parameter<O: SolutionObject>(solution: &Solution<O>) -> f64 {
+    match solution.start.param(0) {
+        Ok(t) if !t.is_nan() => t,
+        _ => f64::INFINITY,
+    }
 }
 
 impl<O: SolutionObject> SortedRun<O> {
@@ -2360,7 +2389,14 @@ impl<O: SolutionObject> SortedRun<O> {
         let max_key = items
             .iter()
             .fold(f64::NEG_INFINITY, |m, s| m.max(self.key(s)));
-        RunChunk { max_key, items }
+        let max_parameter = items
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, s| m.max(first_parameter(s)));
+        RunChunk {
+            max_key,
+            max_parameter,
+            items,
+        }
     }
 
     fn fill(&mut self, solutions: &[Solution<O>], sign: f64) {
@@ -2394,6 +2430,7 @@ impl<O: SolutionObject> SortedRun<O> {
         }
         chunk.items.insert(at, *solution);
         chunk.max_key = chunk.max_key.max(key);
+        chunk.max_parameter = chunk.max_parameter.max(first_parameter(solution));
         self.len += 1;
         if chunk.items.len() > RUN_CHUNK {
             let mut low = std::mem::take(&mut chunk.items);
@@ -2433,7 +2470,16 @@ impl<O: SolutionObject> SortedRun<O> {
 /// solver's own rule only tells more apart), and the new one does not go before
 /// it (that needs a larger key, or values within [`EFF_ZERO`]). So a chunk whose
 /// largest key is that low is skipped, with twice the width for the rounding of
-/// the subtraction. This reads nothing from the list's order. The other keys
+/// the subtraction. This reads nothing from the list's order.
+///
+/// Under [`SortKey::ByFirstParameter`] the same holds of a held solution whose first
+/// parameter is more than [`GlobalSolve::first_parameter_reach`] below the new one's:
+/// it is no duplicate, and the new one goes before it only when that parameter is larger
+/// or within a hundredth of the reach. So a chunk whose largest first parameter is that
+/// low is skipped, again with twice the width. [`SortKey::ByAllParameters`] settles a tie
+/// of the first parameters by the next one, and a tie is up to [`EFF_ZERO_SQRT`] wide
+/// (scaled by the held one's parameter, the smaller of the two), so there the width is at
+/// least that. A solver that does not say its reach, and [`SortKey::ByFirstTwoParameters`],
 /// compare every solution.
 fn add_to_run<'t, O, S>(
     solver: &S,
@@ -2445,20 +2491,32 @@ where
     O: SolutionObject + 't,
     S: GlobalSolve<'t, O> + ?Sized,
 {
-    let floor = match sort_key {
+    let (mut key_floor, mut parameter_floor) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    match sort_key {
         SortKey::BySolutionValue | SortKey::ByValueWithParameter => {
-            run.key(solution) - 2.0 * EFF_ZERO_SQRT
+            key_floor = run.key(solution) - 2.0 * EFF_ZERO_SQRT;
         }
-        SortKey::ByFirstTwoParameters | SortKey::ByFirstParameter | SortKey::ByAllParameters => {
-            f64::NEG_INFINITY
+        SortKey::ByFirstParameter => {
+            if let Some(reach) = solver.first_parameter_reach(solution) {
+                // (not a number for one that is not, which skips nothing)
+                parameter_floor = solution.start.param(0)? - 2.0 * reach;
+            }
         }
-    };
+        SortKey::ByAllParameters => {
+            if let Some(reach) = solver.first_parameter_reach(solution) {
+                let s0 = solution.start.param(0)?;
+                let tie = (1.0 + s0.abs()) * EFF_ZERO_SQRT;
+                parameter_floor = s0 - 2.0 * max2(reach, tie);
+            }
+        }
+        SortKey::ByFirstTwoParameters => {}
+    }
     // the chunk and item the new solution goes before, or whose place it takes
     let mut found = None;
     #[cfg(test)]
     let mut compared_now = 0;
     'chunks: for (c, chunk) in run.chunks.iter().enumerate() {
-        if chunk.max_key < floor {
+        if chunk.max_key < key_floor || chunk.max_parameter < parameter_floor {
             continue;
         }
         for (i, test) in chunk.items.iter().enumerate() {
@@ -2482,6 +2540,7 @@ where
             let key = run.key(&kept);
             if let Some(chunk) = run.chunks.get_mut(c) {
                 chunk.max_key = chunk.max_key.max(key);
+                chunk.max_parameter = chunk.max_parameter.max(first_parameter(&kept));
                 if let Some(slot) = chunk.items.get_mut(i) {
                     *slot = kept;
                 }
@@ -2509,6 +2568,34 @@ where
         }
     }
     Ok(())
+}
+
+/// Adds `adds` to `solver`, in chunks or on the flat list, and returns the list with the
+/// number of held solutions compared in the chunks.
+#[cfg(test)]
+pub(crate) fn sorted_adds<'t, O, S>(
+    solver: &mut S,
+    chunks: bool,
+    adds: &[Solution<O>],
+    sort_key: SortKey,
+) -> Result<(Vec<Solution<O>>, usize)>
+where
+    O: SolutionObject + 't,
+    S: GlobalSolve<'t, O> + ?Sized,
+{
+    solver.solver_mut().solutions.set_size(0);
+    if let Some(slot) = solver.sorted_run() {
+        *slot = chunks.then(SortedRun::new);
+    }
+    for solution in adds {
+        solver.add_sorted_solution(solution, sort_key, true)?;
+    }
+    let mut compared = 0;
+    if let Some(mut run) = solver.sorted_run().and_then(Option::take) {
+        compared = run.compared;
+        run.drain_into(&mut solver.solver_mut().solutions);
+    }
+    Ok((solver.solver().solutions.as_slice().to_vec(), compared))
 }
 
 /// The overridable interface of a global solver (the virtual methods of
@@ -2572,6 +2659,13 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         sol2: &Solution<O>,
     ) -> Result<(SolutionPairType, Option<PreferredSolution>)> {
         self.solver().identical_solutions(sol1, sol2)
+    }
+
+    /// Not upstream: how far apart the first parameters of `solution` and of one that
+    /// [`GlobalSolve::identical_solutions`] calls identical to it can be, for a solver with
+    /// a [`GlobalSolve::sorted_run`]. `None` (the default) when the solver does not say.
+    fn first_parameter_reach(&self, _solution: &Solution<O>) -> Option<f64> {
+        None
     }
 
     /// `SolveBranch`: recursively culls, subdivides and locally solves
@@ -3902,6 +3996,10 @@ mod tests {
         fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<Obj>>> {
             Some(&mut self.run)
         }
+
+        fn first_parameter_reach(&self, solution: &Solution<Obj>) -> Option<f64> {
+            GlobalSolver::first_parameter_reach_in(solution, &OwnDomains)
+        }
     }
 
     fn minimizer(tolerance: f64) -> GlobalSolver<'static, Obj> {
@@ -3978,6 +4076,151 @@ mod tests {
             assert!(compared <= bound, "{compared} compared for {n}");
             assert!(moved <= bound, "{moved} moved for {n}");
         }
+    }
+
+    /// Adds `adds` by first parameter, in chunks or on the flat list, and returns the start
+    /// and end parameters held, bit for bit, with the number of comparisons in the chunks.
+    fn by_parameter(chunks: bool, adds: &[Solution<Obj>]) -> (Vec<(u64, u64)>, usize) {
+        let mut solver = Chunked {
+            base: minimizer(1.0e9),
+            run: chunks.then(SortedRun::new),
+        };
+        for s in adds {
+            solver
+                .add_sorted_solution(s, SortKey::ByFirstParameter, true)
+                .unwrap();
+        }
+        let mut compared = 0;
+        if let Some(mut run) = solver.run.take() {
+            compared = run.compared;
+            run.drain_into(&mut solver.base.solutions);
+        }
+        let held = solver.base.solutions.as_slice().iter();
+        let held = held
+            .map(|s| (s.start.parameters[0], s.end.parameters[0]))
+            .map(|(a, b)| (a.to_bits(), b.to_bits()))
+            .collect();
+        (held, compared)
+    }
+
+    #[test]
+    fn a_chunked_list_by_parameter_is_the_flat_one() {
+        for n in [10_u32, 1000] {
+            // 7 shares no factor with either: front, back and middle; every ninth a range
+            let mixed: Vec<Solution<Obj>> = (0..n)
+                .map(|i| (i, f64::from(i * 7 % n)))
+                .map(|(i, p)| match i % 9 {
+                    4 => range(0.0, p, 0.0, p + 0.5),
+                    _ => single(0.0, p),
+                })
+                .collect();
+            let mut rising = mixed.clone();
+            rising.sort_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
+            for mut adds in [mixed, rising] {
+                // then each again, within the duplicate tolerance of 1e-10 (1 + p) and past it
+                for i in 0..adds.len() {
+                    let mut near = adds[i];
+                    let width = 100.0 * EFF_ZERO * (1.0 + near.start.parameters[0]);
+                    let by = [-1.5, -0.5, 0.5, 1.5][i % 4];
+                    near.start.parameters[0] += by * width;
+                    adds.push(near);
+                }
+                assert_eq!(by_parameter(true, &adds).0, by_parameter(false, &adds).0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_list_by_parameter_compares_a_few_chunks_for_each_add() {
+        let n = 20_000_u32;
+        // in order, as a solve along a curve finds them; then each again, within the
+        // duplicate tolerance, which leaves the first
+        let mut adds: Vec<Solution<Obj>> = (0..n).map(|i| single(0.0, f64::from(i))).collect();
+        adds.extend((0..n).map(|i| single(0.0, f64::from(i) + 0.5e-10)));
+        let (held, compared) = by_parameter(true, &adds);
+        let held: Vec<f64> = held.iter().map(|&(p, _)| f64::from_bits(p)).collect();
+        let expected: Vec<f64> = (0..n).map(f64::from).collect();
+        assert_eq!(held, expected);
+        // at most the chunk it belongs in and a neighbour; the whole list would be 6e8
+        let bound = 2 * adds.len() * RUN_CHUNK;
+        assert!(compared <= bound, "{compared} compared");
+    }
+
+    fn pair(p0: f64, p1: f64) -> Solution<Obj> {
+        let mut s = single(0.0, p0);
+        s.num_variables = 2;
+        s.start.parameters[1] = p1;
+        s
+    }
+
+    #[test]
+    fn a_chunked_list_by_all_parameters_is_the_flat_one() {
+        for n in [10_u32, 1000] {
+            // 7 shares no factor with either: front, back and middle; every ninth a range
+            let mixed: Vec<Solution<Obj>> = (0..n)
+                .map(|i| {
+                    let mut s = pair(f64::from(i * 7 % n), f64::from(i % 3));
+                    if i % 9 == 4 {
+                        s.solution_type = SolutionType::RangeOfValues;
+                        s.end = s.start;
+                        s.end.parameters[0] += 0.5;
+                    }
+                    s
+                })
+                .collect();
+            let mut rising = mixed.clone();
+            rising.sort_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
+            for mut adds in [mixed, rising] {
+                // then each again: its first parameter within the duplicate tolerance of
+                // 1e-10 (1 + p), past it but in a tie (1e-6 (1 + p)), and past the tie; its
+                // second one the same, lower, or higher
+                for i in 0..adds.len() {
+                    let mut near = adds[i];
+                    let by = [-2.0e-6, -0.9e-6, -0.5e-10, 1.5e-10, 0.9e-6];
+                    near.start.parameters[0] += by[i % 5] * (1.0 + near.start.parameters[0]);
+                    near.start.parameters[1] += [0.0, -5.0, 5.0][i % 3];
+                    adds.push(near);
+                }
+                let mut solver = Chunked {
+                    base: minimizer(1.0e9),
+                    run: None,
+                };
+                let key = SortKey::ByAllParameters;
+                let (flat, _) = sorted_adds(&mut solver, false, &adds, key).unwrap();
+                let (chunked, _) = sorted_adds(&mut solver, true, &adds, key).unwrap();
+                assert!(flat.len() > n as usize);
+                assert_eq!(chunked, flat);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_list_by_all_parameters_compares_a_few_chunks_for_each_add() {
+        let n = 20_000_u32;
+        // in order, as a solve along a curve finds them; then each again, within the
+        // duplicate tolerance, which leaves the first
+        let first = |i: u32| pair(f64::from(i), -f64::from(i));
+        let mut adds: Vec<Solution<Obj>> = (0..n).map(first).collect();
+        adds.extend((0..n).map(|i| pair(f64::from(i) + 0.5e-10, -f64::from(i))));
+        let mut solver = Chunked {
+            base: minimizer(1.0e9),
+            run: None,
+        };
+        let (held, compared) =
+            sorted_adds(&mut solver, true, &adds, SortKey::ByAllParameters).unwrap();
+        let expected: Vec<Solution<Obj>> = (0..n).map(first).collect();
+        assert_eq!(held, expected);
+        // at most the chunk it belongs in and a neighbour; the whole list would be 4e8
+        let bound = 2 * adds.len() * RUN_CHUNK;
+        assert!(compared <= bound, "{compared} compared");
+    }
+
+    #[test]
+    fn a_solution_without_parameters_has_no_first_parameter_reach() {
+        let mut s = single(0.0, 5.0);
+        assert!(GlobalSolver::first_parameter_reach_in(&s, &OwnDomains).is_some());
+        s.num_variables = 0;
+        assert!(GlobalSolver::first_parameter_reach_in(&s, &OwnDomains).is_none());
     }
 
     #[test]

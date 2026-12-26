@@ -36,6 +36,7 @@ pub mod geom;
 pub mod gordon;
 pub mod iges;
 pub(crate) mod index;
+pub(crate) mod knot_removal;
 pub mod knots;
 pub mod math;
 pub mod n_sided;

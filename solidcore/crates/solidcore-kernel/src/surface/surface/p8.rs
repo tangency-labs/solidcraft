@@ -6300,6 +6300,64 @@ mod tests {
         }
     }
 
+    /// A list long enough for chunks comes out of a solve whole and in order: the zigzag
+    /// through (i, 1.5, 1) for even i and (i, 1.5, -1) for odd i, its parameter x, crosses the
+    /// patch z = 0 over 201 x 3 halfway along each of its 201 spans, at u = x / 201 and v = 0.5.
+    #[test]
+    fn a_long_zigzag_crosses_a_patch_once_on_each_span() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let spans = 201_u32;
+        let length = f64::from(spans);
+        let s = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(length, 0.0, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(length, 3.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let points: Vec<Vec3> = (0..=spans)
+            .map(|i| Vec3::new(f64::from(i), 1.5, if i % 2 == 0 { 1.0 } else { -1.0 }))
+            .collect();
+        let knots: Vec<f64> = (0..=spans).map(f64::from).collect();
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 2;
+        multiplicities[spans as usize] = 2;
+        let c = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::PolylineForm,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::UniformKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let sols = s
+            .global_curve_intersect(
+                &k,
+                [Opaque::Curve, Opaque::Surface],
+                &s.natural_uv_domain_if_built(),
+                &c,
+                &c.natural_interval(),
+                1e-6,
+            )
+            .unwrap();
+        assert_eq!(sols.as_slice().len(), spans as usize);
+        for (i, sol) in (0..spans).zip(sols.as_slice()) {
+            let x = f64::from(i) + 0.5;
+            assert!((sol.start.parameters[0] - x).abs() < 1e-6, "{i}: {sol:?}");
+            assert!((sol.start.parameters[1] - x / length).abs() < 1e-6, "{i}");
+            assert!((sol.start.parameters[2] - 0.5).abs() < 1e-6, "{i}");
+        }
+    }
+
     /// Two non-coincident bilinear patches with overlapping bounding boxes so
     /// `base_coincidence_check(..., false)` reaches `boundary_curves` and populates
     /// both surfaces' boundary memos (exact coincident B-spline pairs return earlier
