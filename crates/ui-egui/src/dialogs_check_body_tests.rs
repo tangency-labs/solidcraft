@@ -38,14 +38,14 @@ fn press(h: &mut Harness, handle: &str) {
     h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
 }
 
-/// A click in three frames that waits for nothing, as [`press`] does for a check that runs; what it
-/// copied.
+/// A click that waits for nothing, as [`press`] does for a check that runs; what it copied, which
+/// goes out a frame after the click.
 fn tap(h: &mut Harness, handle: &str) -> Vec<String> {
     let pos = scenario::rect_of(handle).unwrap_or_else(|| panic!("{handle} is drawn")).center();
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     let mut copied = Vec::new();
-    for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
-        h.frame_with(vec![event]);
+    for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], Vec::new(), Vec::new()] {
+        h.frame_with(events);
         copied.extend(h.output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None }));
     }
     copied
@@ -124,7 +124,7 @@ fn a_click_on_a_row_shows_what_it_names() {
 #[test]
 fn a_cancelled_check_is_not_fully_checked() {
     // Without a worker the window checks one per frame: more than the clicks take.
-    const BODIES: usize = 12;
+    const BODIES: usize = 16;
     let mut h = Harness::new();
     let names: Vec<String> = (0..BODIES).map(|i| format!("Post {i}")).collect();
     for (i, name) in names.iter().enumerate() {
