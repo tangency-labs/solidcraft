@@ -75,7 +75,9 @@
 //! is every sum and product after them. A NaN or an infinite bound clears nothing.
 //!
 //! Deviations: not upstream. No recursion: a queue of pieces, at most
-//! [`MAX_PIECES`] enclosed and each halved at most [`MAX_HALVINGS`] times; cancellation is
+//! [`MAX_PIECES`] enclosed and each halved at most [`MAX_HALVINGS`] times. Every piece in the
+//! queue is still to be enclosed, so a search whose queue no longer fits what is left of the
+//! pieces ends there, with the answer it would come to (solidcraft#40550); cancellation is
 //! polled once per piece. A rational trim and a trim on a procedural blend (whose NURBS
 //! net only approximates its positions) are not certified (the caller reports as before).
 //! A trim the bound fails to clear costs every piece the budget allows (up to
@@ -252,7 +254,8 @@ fn image_clears(
     while let Some((a, b, halvings)) = pieces.pop_front() {
         k.check_cancelled(OP)?;
         *enclosed += 1;
-        if *enclosed > MAX_PIECES {
+        // (each piece still in the queue is one more to enclose)
+        if *enclosed + pieces.len() > MAX_PIECES {
             return Ok(false);
         }
         // a piece whose rounded (u, v) range runs off the surface's knots (easy near a pole
@@ -1118,7 +1121,8 @@ pub(crate) fn radius_clears_in_space(
     while let Some((a, b, depth)) = pieces.pop_front() {
         k.check_cancelled(OP)?;
         count += 1;
-        if count > MAX_PIECES {
+        // (each piece still in the queue is one more to enclose)
+        if count + pieces.len() > MAX_PIECES {
             return Ok(false);
         }
         let m = 0.5 * (a + b);
@@ -1203,6 +1207,55 @@ mod tests {
             let clears = image_clears(&k, &trim, &plane, 0.0, 1.0, bound, &mut enclosed).unwrap();
             assert!(!clears, "{bound:?}");
             assert_eq!(enclosed, 1, "{bound:?}");
+        }
+    }
+
+    /// tangency-labs/solidcraft#40550: a search that can only end at its budget ends as soon as
+    /// that is certain. A straight trim across the unit square in `n` equal knot spans has the
+    /// speed 1 on it. Against a bound of 1 no piece clears (its enclosure reaches below 1) and
+    /// none is refuted (it reaches above), so each piece enclosed leaves two: once `e` are, there
+    /// are `n + 2 e` in all. With `n = 1400` that passes [`MAX_PIECES`] at `e = 1349`, and the
+    /// search ends as it takes up the next, its 1350th. Against a bound of 1/2 every piece
+    /// clears, and a trim of exactly
+    /// [`MAX_PIECES`] spans still does.
+    #[test]
+    fn a_search_that_cannot_end_within_its_pieces_stops() {
+        let k = Kernel::default();
+        let plane = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        for (n, bound, clears, pieces) in [
+            (1400_u32, 1.0, false, 1350),
+            (1400, 0.5, true, 1400),
+            (4096, 0.5, true, MAX_PIECES),
+        ] {
+            let knots: Vec<f64> = (0..=n).map(|i| f64::from(i) / f64::from(n)).collect();
+            let control: Vec<Vec3> = knots.iter().map(|&t| Vec3::new(t, 0.5, 0.0)).collect();
+            let mut multiplicities = vec![1; knots.len()];
+            multiplicities[0] = 2;
+            *multiplicities.last_mut().unwrap() = 2;
+            let trim = BSplineCurve::create_canonical(&CanonicalData {
+                dim: 2,
+                degree: 1,
+                control_points: &control,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap();
+            let mut enclosed = 0;
+            let bound = ImageBound::Speed(bound);
+            let got = image_clears(&k, &trim, &plane, 0.0, 1.0, bound, &mut enclosed).unwrap();
+            assert_eq!((got, enclosed), (clears, pieces), "{n} {bound:?}");
         }
     }
 }

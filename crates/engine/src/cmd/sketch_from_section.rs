@@ -140,7 +140,7 @@ fn bodies_cut(s: &Session, cut: &Plane, named: &[String]) -> Result<Cut> {
                 out.bodies.push(b.name.clone());
             }
         } else {
-            match solidcraft_kernel::section_measure(&b.body, cut, super::section::SECTION_JOIN) {
+            match solidcraft_kernel::section_measure(&b.body, cut, crate::cut_face::SECTION_JOIN) {
                 // A body the plane misses is told only when it was asked for by name.
                 Ok(regions) if regions.is_empty() => {
                     if !named.is_empty() {
