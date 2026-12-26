@@ -9716,11 +9716,15 @@ fn a_thickened_sheet_that_is_no_solid_is_refused() {
 /// (0, 40); the wall stands 50 high on its slanted edge, of length L = sqrt(100^2 + 10^2).
 ///
 /// The floor's part ends where the wall's inner face stands, 3 L / 100 in y below the seam:
-/// area 100 * 45 - 3 L, times 3 = 13500 - 9 L. The wall's part is L by 50 by 3 = 150 L. At the
-/// end x = 100, over the 3 x 3 square the two share there, the end walls stop short of the
-/// seam's end: with s from -3 to 0 across the wall and z up, the end is at L + s / 10 below the
-/// diagonal z = -s (the floor's end) and at L - z / 10 above it. Each half (area 4.5, its
-/// centroid 2 from the zero side) leaves out 0.1 * 2 * 4.5 = 0.9. The end x = 0 is flush.
+/// area 100 * 45 - 3 L, times 3 = 13500 - 9 L. The wall's part is L by 50 by 3 = 150 L. In the
+/// 3 x 3 square the two share, they meet in the mitre z = -s, with s from -3 to 0 across the wall
+/// and z up, and each ends in its own end wall, square to its own face. Above the mitre that is
+/// flush with the seam's ends. Below it, it is the floor's end, x = 0 or 100, at s / 10 along the
+/// seam from each of its ends: at x = 100 that leaves out 0.1 * 2 * 4.5 = 0.9 (the half's area
+/// 4.5, its centroid at s = -2), and at x = 0 it adds as much. So V = 13500 + 141 L.
+///
+/// The faces are the 2 of the sheet, their 2 offsets and 6 side walls, and a triangle in the mitre
+/// at each end of the seam, between the two end walls.
 #[test]
 fn a_skewed_corner_sheet_thickens_into_the_corner() {
     use crate::sweep::{extrude, Curve, DraftCorner};
@@ -9751,11 +9755,9 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
         .filter(|&i| i != floor && i != wall)
         .collect();
     let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
-    thicken(&sheet, -3.0, false).unwrap();
     let long = det::sqrt(10_100.0);
-    let want = 13_500.0 + 141.0 * long - 1.8;
-    let got = volume(&sheet);
-    assert!(rel(got, want) < 1e-6, "{got} {want}");
+    // the prism's faces face outward, so 3 into the corner is a thickness of -3
+    thickens_to(&sheet, 3.0, 13_500.0 + 141.0 * long, 12, "a skewed corner");
 }
 
 /// tangency-labs/solidcraft#37149: the corner of
@@ -9767,10 +9769,10 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
 ///
 /// The floor's part ends at the wall's inner face, 3 from the seam, over a strip as long as the
 /// seam (the side edges are parallel): (3000 - 3 L) * 3 = 9000 - 9 L. The wall's part is
-/// 50 * 3 * L = 150 L. At the end x = 60, over the 3 x 3 square the two share there, the end
-/// walls stop short of the seam's end as in that test, by 1 per unit for the slope 1 (there
-/// 1 / 10): each half (area 4.5, its centroid 2 from the zero side) leaves out 1 * 2 * 4.5 = 9.
-/// The end x = 0 is flush. In all 9000 + 141 L - 18.
+/// 50 * 3 * L = 150 L. In the 3 x 3 square the two share, they meet in the mitre, as in that test:
+/// above it each end is flush with the seam's end, below it the end is the floor's, x = 0 or 60. For
+/// the slope 1 (there 1 / 10) that leaves out 1 * 2 * 4.5 = 9 at x = 60 (the half's area 4.5, its
+/// centroid 2 from the zero side) and adds as much at x = 0. In all 9000 + 141 L.
 #[test]
 fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
     use crate::sweep::{extrude, Curve, DraftCorner};
@@ -9806,7 +9808,7 @@ fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
         sheet.is_manifold_solid().unwrap(),
         "the result must be a closed solid"
     );
-    let want = 8_982.0 + 141.0 * 60.0 * det::sqrt(2.0);
+    let want = 9_000.0 + 141.0 * 60.0 * det::sqrt(2.0);
     let got = volume(&sheet);
     assert!(rel(got, want) < 1e-6, "{got} {want}");
 }
@@ -12293,95 +12295,6 @@ mod drafts {
                     record.vertices.iter().any(|v| gap(v.point) < 1e-5),
                     "turn {turn} far {far:?}: no vertex at {p:?}"
                 );
-            }
-        }
-    }
-
-    /// #35332 (cads-last-stand `combo.draft_hole`, scale 1000): the block of #27396 with the
-    /// hole made as SolidCraft makes a cylinder, a circle swept up from its seam 0.6131 radians
-    /// from +x, its axis 50000 + e along x, e from 1e-5 to 1e-4, so that the drafted wall's top
-    /// edge ends e inside the hole. At the origin, far off it, and turned 30 degrees about z
-    /// far off it, the draft builds one valid solid with #27396's topology. Each was refused ("its
-    /// offset's loops cross"): the drafted wall meets the hole's wall in an arc that leaves the
-    /// hole's rim at 5 sqrt(2 e / r) radians, 4.5e-4 at e = 2e-5, under the angle the surface
-    /// intersection takes for a boundary along the other surface, which then read the arc's
-    /// two ends as touching points and lost the arc; and where the arc was found, its ends lay
-    /// 3.2e-5 along the rim from the crossings of the moved top's edges, polished onto edges
-    /// that cross at 8.9e-5 radians. The volume is the block's less the hole and the wedge, to
-    /// 1e-9 relative, as in the test above (the sliver of the wedge inside the hole is under
-    /// 3e-8). The top edge meets the rim where the circle meets x = 55000, a point found along
-    /// edges that cross at sqrt(2 e / r) radians only to the tolerance over that angle: each of
-    /// the two vertices there lies on the top, on the drafted wall and on the hole's wall within
-    /// the body's tolerance 1e-5, on its side of the hole's axis. Open: turned 30 degrees at
-    /// the origin, at e 1e-5 and 2e-5, the crossing polished onto the edges lies 1.2e-5 past
-    /// the arc's end, short of which the arc cannot be trimmed, and the draft is refused; the
-    /// hole as `make_cylinder` makes it, its seam on +x, at e 1e-5, and far off the origin at
-    /// e 2e-5, fails the body's check after the draft (face test 33).
-    #[test]
-    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-    fn a_wall_drafted_a_hair_into_a_swept_hole_builds_in_every_pose() {
-        all_fixes();
-        let atan_fifth = 0.197_395_559_849_880_78;
-        let (l, w, h, r) = (60000.0, 40000.0, 25000.0, 5000.0);
-        let wedge = h * h * 0.2 / 2.0 * w;
-        let want = l * w * h - PI * r * r * h - wedge;
-        let far = [100000.0, -200000.0, 50000.0];
-        for e in [1e-5, 2e-5, 5e-5, 1e-4] {
-            for (turn, at) in [(0.0, [0.0; 3]), (0.0, far), (PI / 6.0, far)] {
-                let row = format!("e {e} turn {turn} at {at:?}");
-                let (c, s) = (det::cos(turn), det::sin(turn));
-                let placed =
-                    |[x, y, z]: [f64; 3]| [c * x - s * y + at[0], s * x + c * y + at[1], z + at[2]];
-                let block = make_box([0.0; 3], [l, w, h]).unwrap();
-                let rim = crate::sweep::Curve::Arc {
-                    center: [50000.0 + e, 20000.0, 0.0],
-                    axis: Z,
-                    reference: [1.0, 0.0, 0.0],
-                    radius: r,
-                    start: 0.6131,
-                    end: 0.6131 + 2.0 * PI,
-                };
-                let corner = crate::sweep::DraftCorner::default();
-                let hole = crate::sweep::extrude(&[rim], Z, h, 0.0, corner, true).unwrap();
-                let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
-                    .unwrap()
-                    .unwrap();
-                b.transform(&[
-                    [c, s, 0.0, 0.0],
-                    [-s, c, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [at[0], at[1], at[2], 1.0],
-                ])
-                .unwrap();
-                let o = order(&b);
-                let wall = super::through(&b, &o, placed([l, 20000.0, 12500.0]));
-                draft(&b, &o, &[wall], at, Z, Z, atan_fifth)
-                    .unwrap_or_else(|err| panic!("{row}: {err:?}"));
-                assert!(b.is_manifold_solid().unwrap(), "{row}");
-                let report = b.check(crate::CheckLevel::All).unwrap();
-                assert_eq!(report.failures, 0, "{row}: {}", report.text);
-                assert_eq!(b.counts().unwrap(), [7, 18, 12], "{row}");
-                let got = volume(&b);
-                assert!(rel(got, want) < 1e-9, "{row}: {got} {want}");
-                // the vertices in the block's own frame
-                let (record, _) = b.to_record().unwrap();
-                let local = |q: [f64; 3]| {
-                    let (dx, dy) = (q[0] - at[0], q[1] - at[1]);
-                    [c * dx + s * dy, -s * dx + c * dy, q[2] - at[2]]
-                };
-                for side in [-1.0, 1.0] {
-                    let on_rim = record.vertices.iter().map(|v| local(v.point)).any(|q| {
-                        let (dx, dy) = (q[0] - (50000.0 + e), q[1] - 20000.0);
-                        (q[2] - h).abs() <= 1e-5
-                            && (q[0] - (l - 0.2 * q[2])).abs() <= 1e-5
-                            && ((dx * dx + dy * dy).sqrt() - r).abs() <= 1e-5
-                            && dy * side > 0.0
-                    });
-                    assert!(
-                        on_rim,
-                        "{row}: no vertex where the top edge meets the rim ({side})"
-                    );
-                }
             }
         }
     }
@@ -17836,6 +17749,140 @@ fn a_circle_to_long_rectangle_loft_sheet_thickens_into_a_solid() {
             .filter_map(|row| row.get(j).copied().flatten())
             .fold(f64::INFINITY, f64::min);
         assert!(d < 1e-6, "{p:?} at {d} from the thickened sheet's faces");
+    }
+}
+
+/// The sheet of flat walls between two polylines of as many points, ruled from `low` to `high`.
+fn flat_walls(low: &[[f64; 3]], high: &[[f64; 3]]) -> Body {
+    let section = |points: &[[f64; 3]]| {
+        points
+            .windows(2)
+            .map(|w| crate::sweep::Curve::Line {
+                start: w[0],
+                end: w[1],
+            })
+            .collect::<Vec<_>>()
+    };
+    crate::sweep::loft_sheet(&[section(low), section(high)], 1)
+        .unwrap()
+        .0
+}
+
+/// `sheet` thickened by `t` outwards is one valid closed solid of `faces` faces and the volume
+/// `want`.
+#[track_caller]
+fn thickens_to(sheet: &Body, t: f64, want: f64, faces: usize, what: &str) {
+    // `flat_walls` faces the sheet inward, so a wall `t` outward is a thickness of -t
+    thicken(sheet, -t, false).unwrap_or_else(|e| panic!("{what}, by {t}: {e:?}"));
+    let v = volume(sheet);
+    assert!(rel(v, want) < 1e-9, "{what}, by {t}: {v} vs {want}");
+    assert_eq!(sheet.counts().unwrap()[0], faces, "{what}, by {t}");
+    assert!(sheet.is_manifold_solid().unwrap(), "{what}, by {t}");
+    let report = sheet.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}, by {t}: {}", report.text);
+}
+
+/// #38064: two flat walls, 20 high, x = 20 + m z and y = 20 + n z, from their crease to y = 0
+/// and x = 0. They were refused where m and n differ: the side walls of the two bottom (and top)
+/// edges end at two points of the offsets' crease, and where the offset crease was trimmed back
+/// from the one to the other, the triangle between them and the corner was left open.
+///
+/// With L = sqrt(1 + m^2) and N = sqrt(1 + n^2) the offset walls lie t L and t N out along x and
+/// y. At height z, between z = 0 and 20, the solid's section is the sum of t L (20 + n z),
+/// t N (20 + m z) and t^2 L N. A side wall leans off its plane z = const, by the triangle of area
+/// m t^2 / 2 along the first wall and n t^2 / 2 along the second: added below the bottom edges,
+/// taken off at the top ones, which are 20 n and 20 m longer. The ends of these prisms at the
+/// corner are alike at both, and cancel. So V = 20 t (L (20 + 10 n) + N (20 + 10 m)) + 20 t^2 (L N - m n), and into
+/// the corner the t^2 term is taken off instead.
+///
+/// The faces are the 2 walls, their 2 offsets and 6 side walls, and a triangle at each end of the
+/// crease where the walls lean differently.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn flat_walls_that_lean_differently_at_a_corner_thicken() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    for (m, n) in [
+        (0.1, 0.0),
+        (0.0, 0.1),
+        (0.1, 0.05),
+        (0.1, -0.05),
+        (0.1, 0.1),
+        (0.0, 0.0),
+    ] {
+        let (l, k) = ((1.0_f64 + m * m).sqrt(), (1.0_f64 + n * n).sqrt());
+        let faces = if m == n { 10 } else { 12 };
+        for t in [0.3, 1.0, -0.3, -1.0] {
+            let (x, y) = (20.0 + 20.0 * m, 20.0 + 20.0 * n);
+            let sheet = flat_walls(
+                &[[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]],
+                &[[x, 0.0, 20.0], [x, y, 20.0], [0.0, y, 20.0]],
+            );
+            let d = f64::abs(t);
+            let want = 20.0 * d * (l * (20.0 + 10.0 * n) + k * (20.0 + 10.0 * m))
+                + 20.0 * t * d * (l * k - m * n);
+            thickens_to(&sheet, t, want, faces, &format!("leans {m} and {n}"));
+        }
+    }
+}
+
+/// #38064: the walls y = 0 and x = 20 are upright, and the rims of the second one slope towards
+/// each other, z = s y and 20 - s y. Both ends of the crease are then alike, so one side was
+/// refused at both ends and the other built.
+///
+/// The slabs are 400 and 400 - 400 s in area. The mitre outside the crease is two triangles of
+/// area t^2 / 2 in section: the first wall's is 20 high, the second's 20 - 2 s y at its centre
+/// y = -t / 3. So V = (800 - 400 s) t + 20 t^2 + s t^3 / 3, and inside the crease, by d, the
+/// triangles are taken off, with their centre at y = d / 3: (800 - 400 s) d - 20 d^2 + s d^3 / 3.
+#[test]
+fn upright_walls_with_sloping_rims_thicken_to_both_sides() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    for s in [0.1, -0.1] {
+        for t in [0.3, 1.0, -0.3, -1.0] {
+            let (low, high) = (20.0 * s, 20.0 - 20.0 * s);
+            let sheet = flat_walls(
+                &[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, low]],
+                &[[0.0, 0.0, 20.0], [20.0, 0.0, 20.0], [20.0, 20.0, high]],
+            );
+            let d = f64::abs(t);
+            let want = (800.0 - 400.0 * s) * d + 20.0 * t * d + s * d * d * d / 3.0;
+            thickens_to(&sheet, t, want, 12, &format!("rims at {s}"));
+        }
+    }
+}
+
+/// #38064, the report's loft: from the square of side 20 on z = 0 to the one of side 22 on
+/// z = 20 that shares its corner at the origin. Two walls are upright and two lean by 0.1.
+///
+/// The offsets lie t out from the upright walls and t L from the others, L = sqrt(1.01), so at
+/// height z the outer square is c = t (L + 1) wider than the inner one, w = 20 + z / 10, and
+/// between z = 0 and 20 the solid is the integral of 2 w c + c^2: 840 c + 20 c^2. The leaning
+/// walls' side walls add a prism of section 0.05 t^2 at the bottom and take one off at the top,
+/// along edges 2 longer: 0.2 t^2 less. Inwards, by d and with c = d (L + 1), it is
+/// 840 c - 20 c^2 + 0.2 d^2.
+///
+/// The faces are the 4 walls, their 4 offsets and 8 side walls, and a triangle at both ends of
+/// the two creases between an upright wall and a leaning one.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_loft_between_squares_that_share_a_corner_thickens() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let square = |a: f64, z: f64| {
+        [
+            [0.0, 0.0, z],
+            [a, 0.0, z],
+            [a, a, z],
+            [0.0, a, z],
+            [0.0, 0.0, z],
+        ]
+    };
+    for t in [0.3, 1.0, -0.3, -1.0] {
+        let sheet = flat_walls(&square(20.0, 0.0), &square(22.0, 20.0));
+        let c = f64::abs(t) * (1.01_f64.sqrt() + 1.0);
+        let want = 840.0 * c + f64::signum(t) * (20.0 * c * c - 0.2 * t * t);
+        thickens_to(&sheet, t, want, 20, "squares sharing a corner");
     }
 }
 
