@@ -18287,3 +18287,38 @@ fn design_tab_switch_after_tick_keeps_popped_out_assistant_window_without_suspen
     );
     assert_eq!(h.app.panel_runtime().unwrap().layout().availability(&id("assistant")), Availability::Available);
 }
+
+#[test]
+fn embedded_phone_viewer_starts_collapsed_and_browser_can_reopen() {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    // Web embed starts before any frame or stored panel preferences are loaded.
+    // Keep the harness's test-owned data folders when replacing its already drawn app.
+    let plugins_dir = h.app.session.plugin_state.plugins_dir.clone();
+    *h.app = crate::SolveApp::new(Default::default(), Default::default());
+    h.app.preferences.my_library_folder.clear();
+    h.app.session.plugin_state.plugins_dir = plugins_dir;
+    h.app.embedded = true;
+    h.app.collapse_docked_side_panels().unwrap();
+    h.step(&json!({"call":"ui.resize","params":{"width":390,"height":844}})).unwrap();
+    h.frames(3);
+    let layout = h.app.panel_runtime().unwrap().layout().layout();
+    let browser = layout.containing(&InstanceId::new("browser").unwrap()).unwrap();
+    assert!(browser.collapsed);
+    assert!(
+        layout
+            .sections
+            .iter()
+            .filter(|section| matches!(section.location, SectionLocation::Dock { zone } if zone.side()))
+            .all(|section| section.collapsed)
+    );
+    let section = browser.id.clone();
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Collapse { section: section.clone(), collapsed: false }],
+        })
+        .unwrap();
+    h.frames(3);
+    assert!(!h.app.panel_runtime().unwrap().layout().layout().containing(&InstanceId::new("browser").unwrap()).unwrap().collapsed);
+}

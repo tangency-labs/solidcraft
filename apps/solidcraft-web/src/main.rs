@@ -83,6 +83,10 @@ fn query_flag(query: &str, name: &str) -> bool {
     url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()).any(|(key, _)| key == name)
 }
 
+// CSS pixels: below 600 px, side panels obscure an embedded viewer's model.
+#[cfg(any(target_arch = "wasm32", test))]
+const EMBED_NARROW_WIDTH: f64 = 600.0;
+
 /// Launch options use exact query keys; URL values are decoded only once.
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default, Debug)]
@@ -114,6 +118,10 @@ impl Launch {
     /// embedded, where the host keeps what is kept.
     fn persists(&self) -> bool {
         !self.embed && !self.editor
+    }
+
+    fn collapse_side_panels(&self, width: f64) -> bool {
+        self.embed && width.is_finite() && width > 0.0 && width < EMBED_NARROW_WIDTH
     }
 
     fn full_app_url(&self, mut url: url::Url) -> String {
@@ -1990,6 +1998,11 @@ mod web {
                             .with_browser_ahead(ahead_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
+                        if window.inner_width().ok().and_then(|width| width.as_f64()).is_some_and(|width| launch.collapse_side_panels(width))
+                            && let Err(error) = app.collapse_docked_side_panels()
+                        {
+                            log::warn!("could not collapse embedded viewer panels: {error:?}");
+                        }
                         // Listening before reading: settings another tab writes from now on are
                         // newer than those read here.
                         let other_tab_prefs = PrefsInbox::default();
@@ -2253,6 +2266,20 @@ mod tests {
         assert!(!pointer_motion_only(&Event::Zoom(1.1)));
         let frame = [Event::PointerMoved(Pos2::ZERO), press];
         assert!(!frame.iter().all(pointer_motion_only), "motion with a release in the same frame saves");
+    }
+
+    #[test]
+    fn only_narrow_viewer_embeds_start_with_side_panels_collapsed() {
+        let viewer = Launch::parse("?embed&open=/part.solidcraft");
+        for width in [1.0, 390.0, EMBED_NARROW_WIDTH - 1.0] {
+            assert!(viewer.collapse_side_panels(width));
+        }
+        for width in [0.0, -1.0, f64::NAN, f64::INFINITY, EMBED_NARROW_WIDTH, 1280.0] {
+            assert!(!viewer.collapse_side_panels(width));
+        }
+        for query in ["", "?embed", "?open=/part.solidcraft", "?embed=editor&open=/part.solidcraft"] {
+            assert!(!Launch::parse(query).collapse_side_panels(390.0));
+        }
     }
 
     #[test]

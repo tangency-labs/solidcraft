@@ -592,17 +592,21 @@ impl ProductionState {
     }
 }
 
+pub(super) fn enable_collapsed_production(app: &mut crate::SolveApp) -> PanelResult<()> {
+    enable_production_for(app, VIEWPORT, None, true)
+}
+
 pub(crate) fn enable_production(app: &mut crate::SolveApp) -> PanelResult<()> {
-    enable_production_for(app, VIEWPORT, None)
+    enable_production_for(app, VIEWPORT, None, false)
 }
 
 pub(super) fn enable_pop_out_production(app: &mut crate::SolveApp, window: &str, remembered: Option<Value>) -> PanelResult<()> {
     let mut preferences = PanelLayoutPreferences::default();
     preferences.record = remembered;
-    enable_production_for(app, window, Some(&preferences))
+    enable_production_for(app, window, Some(&preferences), false)
 }
 
-fn enable_production_for(app: &mut crate::SolveApp, window: &str, pop_out: Option<&PanelLayoutPreferences>) -> PanelResult<()> {
+fn enable_production_for(app: &mut crate::SolveApp, window: &str, pop_out: Option<&PanelLayoutPreferences>, collapse_sides: bool) -> PanelResult<()> {
     if app.panel_runtime.is_some() {
         return Err(error(Rule::Lifecycle, "application panel runtime is already enabled"));
     }
@@ -618,7 +622,14 @@ fn enable_production_for(app: &mut crate::SolveApp, window: &str, pop_out: Optio
     let defaults = crate::prefs::Prefs::default();
     let settings = pop_out.unwrap_or(&app.panel_layout_preferences);
     let placement = if settings.record.is_none() { &app.preferences } else { &defaults };
-    let layout = default_layout(app, placement, workspace.clone(), &registry, false)?;
+    let mut layout = default_layout(app, placement, workspace.clone(), &registry, false)?;
+    if collapse_sides {
+        for section in &mut layout.sections {
+            if matches!(section.location, SectionLocation::Dock { zone } if zone.side()) {
+                section.collapsed = true;
+            }
+        }
+    }
     let mut runtime = PanelRuntime::new(
         LayoutService::new(
             registry,

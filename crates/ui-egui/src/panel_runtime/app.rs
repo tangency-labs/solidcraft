@@ -1375,6 +1375,15 @@ impl crate::SolveApp {
             .map(|reason| solidcraft_ui_text::Locale::for_language(&self.preferences.language).text(super::rule_key(reason.rule)).to_owned())
     }
 
+    /// Collapse existing docked side sections once, leaving their usual reopen controls available.
+    /// Hosts may use this at startup when the initial viewport cannot accommodate side panels.
+    pub fn collapse_docked_side_panels(&mut self) -> PanelResult<()> {
+        if self.panel_runtime.is_some() {
+            return Err(error(Rule::Lifecycle, "startup panel layout already initialised"));
+        }
+        super::production::enable_collapsed_production(self)
+    }
+
     pub fn run_panel_command(&mut self, id: &str, params: &serde_json::Value) -> PanelResult<serde_json::Value> {
         super::production::refresh_production(self)?;
         // Parse even without a runtime: hostile/unknown fields never become a
