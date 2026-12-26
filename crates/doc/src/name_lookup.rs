@@ -2212,7 +2212,7 @@ const MAX_SPLIT_TEXT: usize = 1 << 16;
 /// `|`, as a face name may hold `|` itself (a fillet face is named after its edge). Every split is read
 /// and compared with the faces of a body, so that takes a time that grows with the square of the name's
 /// length: a long name, as of a face engraved with text, splits only where both halves read as a face,
-/// which one reading of it tells.
+/// which a few readings of it tell, however long it is.
 fn face_splits(wanted: &str) -> Vec<(&str, &str)> {
     let bars = wanted.bytes().filter(|b| *b == b'|').count();
     if bars > 1 && wanted.len().saturating_mul(bars) > MAX_SPLIT_TEXT {

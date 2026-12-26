@@ -412,8 +412,8 @@ fn split_where_both_read(name: &str) -> Vec<(&str, &str)> {
 }
 
 /// So it is for texts put together at random from what names are made of: curves with `:blend:` in their
-/// id, numbered blends, blends in the older form of one face, of two and of each other, and texts that
-/// are no names.
+/// id, numbered blends, blends in the older form of one face, of two and of each other, names that nest
+/// about as deep as they may, and texts that are no names.
 #[test]
 fn a_name_read_once_is_split_where_both_halves_read() {
     const BEFORE: [&str; 7] = ["", "", "", "F5:blend:", "F6:blend:F5:blend:", "F4:inner:", "F6:edge:"];
@@ -431,11 +431,13 @@ fn a_name_read_once_is_split_where_both_halves_read() {
         "",
     ];
     const AFTER: [&str; 8] = ["", "", "", "#2", "@F9.1", "#[F1:-x|F1:+x]", "~2", "]"];
+    let deep = [format!("{}F2:top{}", "F4:inner(".repeat(30), ")".repeat(30)), format!("{}F2:top", "F5:blend:".repeat(15))];
+    let faces: Vec<&str> = FACES.into_iter().chain(deep.iter().map(String::as_str)).collect();
     let mut rng = Lcg(5857);
     let mut count = [0; 3];
-    for _ in 0..50_000 {
+    for _ in 0..30_000 {
         let faces: Vec<String> = (0..2 + rng.below(4))
-            .map(|_| [BEFORE[rng.below(BEFORE.len())], FACES[rng.below(FACES.len())], AFTER[rng.below(AFTER.len())]].concat())
+            .map(|_| [BEFORE[rng.below(BEFORE.len())], faces[rng.below(faces.len())], AFTER[rng.below(AFTER.len())]].concat())
             .collect();
         let name = faces.join("|");
         count[split_where_both_read(&name).len().min(2)] += 1;

@@ -260,6 +260,42 @@ fn errors_say_where() {
     assert_eq!(FaceName::parse("F2:blend("), Err(NameError::Expected { at: 9, what: "`)`" }));
 }
 
+/// Each side of an edge nests as deep as a name may, whichever face comes first and also where the other
+/// one is a blend in the older form, which could hold it. That takes a reading of each side at no more
+/// places than names nest, however long the name is and however many blends follow each other.
+#[test]
+fn each_side_of_an_edge_nests_as_deep_as_a_name() {
+    let inner = |deep: usize| format!("{}F2:top{}", "F1:inner(".repeat(deep), ")".repeat(deep));
+    let reads = || FACE_PARSES.with(|n| n.get());
+    assert!(FaceName::parse(&inner(MAX_DEPTH)).is_ok());
+    assert_eq!(FaceName::parse(&inner(MAX_DEPTH + 1)), Err(NameError::TooDeep));
+    // A blend of one face, and as many blends of blends as a name holds.
+    let most = format!("{}F2:top", "F5:blend:".repeat(MAX_DEPTH / 2));
+    for blend in ["F45:blend:F2:top", &most] {
+        assert!(FaceName::parse(blend).is_ok(), "{blend}");
+        for deep in [0, MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1, 100 * MAX_DEPTH] {
+            let other = inner(deep);
+            for (one, two) in [(blend, other.as_str()), (other.as_str(), blend)] {
+                let wanted = if deep <= MAX_DEPTH { vec![one.len()] } else { Vec::new() };
+                assert_eq!(EdgeName::splits(&format!("{one}|{two}")), wanted, "{blend}, {deep} deep, first: {}", one == blend);
+            }
+        }
+    }
+    // Blends that each hold the next one as their second face, `most` of them in a name: each takes two
+    // levels, and a piece one more.
+    let piece = format!("F1:+z#[{}]", vec!["F1:+x"; 40].join(","));
+    for (face, most) in [("F2:top", MAX_DEPTH / 2), (&piece, (MAX_DEPTH - 1) / 2)] {
+        let blend = format!("F5:blend:{face}");
+        for many in [2, most, most + 1, 2 * most, 2 * most + 1, 3000] {
+            let wanted: Vec<usize> =
+                (1..many).filter(|first| *first <= most && many - first <= most).map(|first| first * (blend.len() + 1) - 1).collect();
+            let before = reads();
+            assert_eq!(EdgeName::splits(&vec![blend.as_str(); many].join("|")), wanted, "{many} blends of {} bytes", blend.len());
+            assert!(reads() - before <= 2 * MAX_DEPTH, "{many} blends: {} readings", reads() - before);
+        }
+    }
+}
+
 #[test]
 fn hostile_names_never_panic() {
     let long = "x".repeat(MAX_NAME_LEN + 1);
