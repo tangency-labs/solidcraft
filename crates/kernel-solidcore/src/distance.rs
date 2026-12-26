@@ -23,10 +23,8 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use cad_geom::UnitVec3;
-use cad_geom::facing::{Core, Spine, same_way_round};
-use cad_geom::helix::axial_extent;
-use cad_geom::least::{dips, left_to_fall};
+use cad_geom::facing::{Core, Spine, nearest_to_balls, same_way_round};
+use cad_geom::least::left_to_fall;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -389,9 +387,9 @@ fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feat
 /// a turned face ([`Spine`]), a pair for each such place: none where neither is either.
 ///
 /// The gap is there a function of one parameter, so each dip of it is closed in on from both sides
-/// ([`dips`]). The rounds have no such hold: a rim of radius `r` that stands `o` to one side in a
-/// countersink turns by about `o / r` of what is left each round, and the point of the countersink
-/// nearest the rim's centre, its [`Core`], may be far from both.
+/// ([`nearest_to_balls`]). The rounds have no such hold: a rim of radius `r` that stands `o` to one
+/// side in a countersink turns by about `o / r` of what is left each round, and the point of the
+/// countersink nearest the rim's centre, its [`Core`], may be far from both.
 fn along_spine(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature) -> Vec<Pair> {
     let of_b = || nearest_along((b, fb), (a, fa)).into_iter().map(Pair::swapped).collect::<Vec<_>>();
     // An edge first: it is all on its body, where a face's nearest point may lie past its boundary.
@@ -406,46 +404,36 @@ fn along_spine(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature) -
 fn spine_of(s: &DistanceShape, i: usize) -> Option<Spine> {
     let surface = s.surface(i)?;
     // The face lies between its parameters' corners. A corner without a normal is at the apex.
-    let heights = |from: Vec3, axis: UnitVec3| {
-        let corners = s.body.with_trimmed_face(i, |face| {
+    let corners = |apex: Vec3| {
+        let at = s.body.with_trimmed_face(i, |face| {
             let [[u0, u1], [v0, v1]] = face.uv_bounds();
-            [[u0, v0], [u1, v0], [u0, v1], [u1, v1]].map(|uv| face.sample(uv).map_or(from.into(), |at| at.point))
+            [[u0, v0], [u1, v0], [u0, v1], [u1, v1]].map(|uv| face.sample(uv).map_or(apex.into(), |at| at.point))
         });
-        axial_extent(from.into(), axis.vec().into(), &corners.ok()??)
+        at.ok().flatten()
     };
     match surface {
-        FaceSurface::Cylinder { origin, axis, radius } => Some(Spine::of_cylinder(origin, axis, radius, heights(origin, axis)?)),
-        FaceSurface::Cone { apex, axis, half_angle } => Some(Spine::of_cone(apex, axis, half_angle, heights(apex, axis)?)),
+        FaceSurface::Cylinder { origin, axis, radius } => Spine::of_cylinder(origin, axis, radius, &corners(origin)?),
+        FaceSurface::Cone { apex, axis, half_angle } => Spine::of_cone(apex, axis, half_angle, &corners(apex)?),
         FaceSurface::Torus { center, axis, major, minor } if major > 0.0 => Some(Spine::Ring { center, axis, radius: major, ball: minor }),
         FaceSurface::Plane { .. } | FaceSurface::Sphere { .. } | FaceSurface::Torus { .. } => None,
     }
 }
 
 /// The pairs on features `fa` of `a` and `fb` of `b` where `fa` comes nearest `fb`, going along it
-/// if it is an edge, or else along its [`Spine`]. None where it has neither, or where `fb` reaches
-/// into one of the spine's balls: they overlap, or `fa` is the hollow side of its surface.
+/// if it is an edge, or else along its [`Spine`] ([`nearest_to_balls`]). None where it has neither,
+/// or where `fb` reaches into one of the spine's balls: they overlap, or `fa` is the hollow side of
+/// its surface.
 fn nearest_along((a, fa): (&DistanceShape, Feature), (b, fb): (&DistanceShape, Feature)) -> Vec<Pair> {
-    let dips_of = |ball: &dyn Fn(f64) -> Option<(Vec3, f64)>, range: [f64; 2]| {
-        let gap = |t: f64| {
-            let (center, radius) = ball(t)?;
-            Some(b.project(fb, center, &mut Hint::default())?.dist(center) - radius)
-        };
-        let dips = dips(&gap, range, SPINE_SAMPLES);
-        // One that only touches a ball may read as this far in.
-        let inside = -SAME_GAP * a.body.size().max(b.body.size()).max(1.0);
-        if dips.iter().any(|&(_, gap)| gap < inside) {
-            return Vec::new();
-        }
-        let pair = |t: f64| {
-            let q = b.project(fb, ball(t)?.0, &mut Hint::default())?;
-            Pair::new(a.project(fa, q, &mut Hint::default())?, q, true)
-        };
-        dips.into_iter().filter_map(|(t, _)| pair(t)).collect()
+    // One that only touches a ball may read as this far in.
+    let inside = SAME_GAP * a.body.size().max(b.body.size()).max(1.0);
+    let facing = |ball: &dyn Fn(f64) -> Option<(Vec3, f64)>, range: [f64; 2]| {
+        nearest_to_balls(ball, range, SPINE_SAMPLES, &|p| b.project(fb, p, &mut Hint::default()), inside)
     };
-    match fa {
-        Feature::Edge(i) => a.edge_eval(i).map_or_else(Vec::new, |(curve, range)| dips_of(&|t| curve.point(t).map(|p| (p, 0.0)), *range)),
-        Feature::Face(i) => spine_of(a, i).map_or_else(Vec::new, |spine| dips_of(&|t| spine.ball(t), spine.range())),
-    }
+    let on_b = match fa {
+        Feature::Edge(i) => a.edge_eval(i).map(|(curve, range)| facing(&|t| curve.point(t).map(|p| (p, 0.0)), *range)),
+        Feature::Face(i) => spine_of(a, i).map(|spine| facing(&|t| spine.ball(t), spine.range())),
+    };
+    on_b.into_iter().flatten().filter_map(|q| Pair::new(a.project(fa, q, &mut Hint::default())?, q, true)).collect()
 }
 
 /// The pairs whose point on feature `fa` of `a` is the one nearest a core of feature `fb` of `b`,

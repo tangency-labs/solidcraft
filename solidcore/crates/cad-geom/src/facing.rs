@@ -1,5 +1,6 @@
 //! What a curved feature keeps one distance from ([`Core`]), and the point of it nearest a point;
-//! and the balls a turned one is the outside of ([`Spine`]).
+//! and the balls a turned one is the outside of ([`Spine`]), and where another feature comes
+//! nearest them ([`nearest_to_balls`]).
 //!
 //! The point of one feature nearest another feature's core is the one that faces that feature.
 //! Two features a hair apart are far from each other's cores, so a search between a feature and
@@ -9,6 +10,8 @@ use crate::UnitVec3;
 use cad_values::Vec3;
 
 use crate::det::DetMath as _;
+use crate::helix::axial_extent;
+use crate::least::dips;
 use crate::vec_geom::Vec3Geom as _;
 
 /// What a feature keeps one distance from.
@@ -91,26 +94,39 @@ pub enum Spine {
 }
 
 impl Spine {
-    /// That of the part of a cylinder between two heights along `axis` from `origin`.
+    /// That of the part of a cylinder as far along its axis as `points` go. `None` with no points,
+    /// or one that is not finite.
     #[must_use]
-    pub fn of_cylinder(origin: Vec3, axis: UnitVec3, radius: f64, heights: [f64; 2]) -> Spine {
-        Spine::Axis {
+    pub fn of_cylinder(
+        origin: Vec3,
+        axis: UnitVec3,
+        radius: f64,
+        points: &[[f64; 3]],
+    ) -> Option<Spine> {
+        let heights = axial_extent(origin.into(), axis.vec().into(), points)?;
+        Some(Spine::Axis {
             ends: heights.map(|h| origin + axis * h),
             balls: [radius; 2],
-        }
+        })
     }
 
-    /// That of the part of a cone between two heights along `axis`, which points into it, from its
-    /// apex. The ball touching the cone all round its circle at height `h` is centred
-    /// `h / cos² half_angle` up, where the circle's normals meet.
+    /// That of the part of a cone as far along `axis`, which points into it from its apex, as
+    /// `points` go. The ball touching the cone all round its circle at height `h` is centred
+    /// `h / cos² half_angle` up, where the circle's normals meet. `None` as for a cylinder.
     #[must_use]
-    pub fn of_cone(apex: Vec3, axis: UnitVec3, half_angle: f64, heights: [f64; 2]) -> Spine {
+    pub fn of_cone(
+        apex: Vec3,
+        axis: UnitVec3,
+        half_angle: f64,
+        points: &[[f64; 3]],
+    ) -> Option<Spine> {
+        let heights = axial_extent(apex.into(), axis.vec().into(), points)?;
         let (s, c) = half_angle.det_sin_cos();
         let up = heights.map(|h| h.max(0.0) / (c * c));
-        Spine::Axis {
+        Some(Spine::Axis {
             ends: up.map(|h| apex + axis * h),
             balls: up.map(|h| h * s),
-        }
+        })
     }
 
     /// The parameters it runs over: 0 to 1, or once round.
@@ -144,6 +160,38 @@ impl Spine {
             }
         }
     }
+}
+
+/// The points of a feature where it comes nearest a row of balls, one for each place along the row
+/// where its distance from the ball there is least ([`dips`], with `samples` readings). `ball`
+/// gives the centre and the radius at a parameter in `range`: a [`Spine`]'s, or the points of a
+/// curve as balls of no radius. `nearest` gives the feature's point nearest a point. The ends of
+/// the range count, so a closed row may give the place at its start too, where the distance only
+/// goes on falling past it.
+///
+/// None where the feature reaches more than `inside` into a ball: it crosses the surface the balls
+/// are the inside of, or faces that surface's hollow side, and its distance from the centres says
+/// nothing of the gap.
+#[must_use]
+pub fn nearest_to_balls(
+    ball: &dyn Fn(f64) -> Option<(Vec3, f64)>,
+    range: [f64; 2],
+    samples: u32,
+    nearest: &dyn Fn(Vec3) -> Option<Vec3>,
+    inside: f64,
+) -> Vec<Vec3> {
+    let gap = |t: f64| {
+        let (center, radius) = ball(t)?;
+        Some(nearest(center)?.dist(center) - radius)
+    };
+    let least = dips(&gap, range, samples);
+    if least.iter().any(|&(_, gap)| gap < -inside) {
+        return Vec::new();
+    }
+    least
+        .into_iter()
+        .filter_map(|(t, _)| nearest(ball(t)?.0))
+        .collect()
 }
 
 /// Whether the step from `b` to `a` goes the way `gap` does: two features met at `a` and `b` lie
@@ -271,13 +319,85 @@ mod tests {
         };
         let axis = UnitVec3::new(v(0.0, 0.0, 1.0)).unwrap();
         let half_angle = 0.75_f64.det_atan2(1.0);
-        let cone = Spine::of_cone(v(0.0, 0.0, 1.0), axis, half_angle, [8.0, 16.0]);
+        // Points of the cone at heights 16 and 8 from its apex: how far out they are doesn't matter.
+        let on_cone = [[12.0, 0.0, 17.0], [0.0, -6.0, 9.0], [0.0, 9.0, 13.0]];
+        let cone = Spine::of_cone(v(0.0, 0.0, 1.0), axis, half_angle, &on_cone).unwrap();
         assert_eq!(cone.range(), [0.0, 1.0]);
         near(cone.ball(0.0).unwrap(), (v(0.0, 0.0, 13.5), 7.5));
         near(cone.ball(1.0).unwrap(), (v(0.0, 0.0, 26.0), 15.0));
         near(cone.ball(0.5).unwrap(), (v(0.0, 0.0, 19.75), 11.25));
-        let cylinder = Spine::of_cylinder(v(1.0, 0.0, 0.0), axis, 3.0, [-2.0, 6.0]);
+        let origin = v(1.0, 0.0, 0.0);
+        let ends = [[4.0, 0.0, 6.0], [1.0, 3.0, -2.0]];
+        let cylinder = Spine::of_cylinder(origin, axis, 3.0, &ends).unwrap();
         near(cylinder.ball(0.25).unwrap(), (v(1.0, 0.0, 0.0), 3.0));
+        assert_eq!(Spine::of_cylinder(origin, axis, 3.0, &[]), None);
+        assert_eq!(Spine::of_cone(origin, axis, 0.5, &[[f64::NAN; 3]]), None);
+    }
+
+    /// The point nearest `p` of the 90° cone that opens up from the origin: a point `r` out and `z`
+    /// up is nearest the cone's line on its side at `(r + z) / 2` out and as far up.
+    fn on_countersink(p: Vec3) -> Option<Vec3> {
+        let r = (p.x * p.x + p.y * p.y).sqrt();
+        let to = 0.5 * (r + p.z);
+        (r > 0.0).then(|| v(p.x * to / r, p.y * to / r, to))
+    }
+
+    /// A rim of radius 6 at height 6.02 whose centre is 0.01 to one side in a 90° countersink comes
+    /// nearest it on that side, 6.01 out: at (6.01 + 6.02) / 2 = 6.015 out and up, (6.02 - 6.01) /
+    /// √2 = 0.01 / √2 away.
+    #[test]
+    fn a_rim_in_a_countersink_faces_it_on_the_side_it_is_moved_to() {
+        for (x, y) in [(1.0, 0.0), (-0.6, 0.8), (0.28, -0.96)] {
+            let rim = |t: f64| {
+                let (s, c) = t.det_sin_cos();
+                Some((v(0.01 * x + 6.0 * c, 0.01 * y + 6.0 * s, 6.02), 0.0))
+            };
+            let turn = [0.0, std::f64::consts::TAU];
+            let at = nearest_to_balls(&rim, turn, 32, &on_countersink, 1e-9);
+            // The nearest of them: the rim's start may be given as well.
+            let gap = |q: &Vec3| q.dist(rim_point_facing(*q, (0.01 * x, 0.01 * y)));
+            let near = at.iter().min_by(|p, q| gap(p).total_cmp(&gap(q))).unwrap();
+            // The least of a gap that changes by 1e-2 over the turn is known to about
+            // √(1e-16 / 1e-2) = 1e-7 of a turn, 1e-6 along the rim.
+            let want = v(6.015 * x, 6.015 * y, 6.015);
+            assert!(near.dist(want) < 1e-5, "({x}, {y}): {near:?}");
+            assert!(
+                (gap(near) - 0.01 * 0.5_f64.sqrt()).abs() < 1e-12,
+                "({x}, {y}): {near:?}"
+            );
+        }
+    }
+
+    /// The point nearest `q` of the rim of radius 6 at height 6.02 about `center`.
+    fn rim_point_facing(q: Vec3, center: (f64, f64)) -> Vec3 {
+        let (x, y) = (q.x - center.0, q.y - center.1);
+        let r = (x * x + y * y).sqrt();
+        v(center.0 + 6.0 * x / r, center.1 + 6.0 * y / r, 6.02)
+    }
+
+    /// A rod of radius 2 along Z from 0 to 10, and a point 5 out at height 4: it faces the rod from
+    /// where it is. A point 1 out is inside the rod by 1, and faces it nowhere.
+    #[test]
+    fn what_reaches_into_the_balls_faces_them_nowhere() {
+        let rod = Spine::of_cylinder(
+            Vec3::ZERO,
+            UnitVec3::Z,
+            2.0,
+            &[[2.0, 0.0, 0.0], [2.0, 0.0, 10.0]],
+        )
+        .unwrap();
+        let faces = |p: Vec3, inside: f64| {
+            nearest_to_balls(&|t| rod.ball(t), rod.range(), 32, &|_| Some(p), inside)
+        };
+        assert_eq!(
+            faces(v(3.0, 4.0, 4.0), 1e-9),
+            [v(3.0, 4.0, 4.0)],
+            "outside, 3 away"
+        );
+        assert!(faces(v(1.0, 0.0, 4.0), 1e-9).is_empty());
+        assert_eq!(faces(v(1.0, 0.0, 4.0), 1.5).len(), 1, "no deeper than that");
+        // On the rod to rounding is not in it.
+        assert_eq!(faces(v(2.0 - 1e-12, 0.0, 4.0), 1e-9).len(), 1);
     }
 
     #[test]
