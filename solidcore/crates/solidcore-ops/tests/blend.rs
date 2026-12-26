@@ -5743,92 +5743,82 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
 
 /// A variable round of a closed edge whose law has a corner where the edge closes, which does
 /// not build, is refused with that corner named and its own failure kept as the cause, and the
-/// body is left as it was (#24765). The law 56 -> 112 -> 56 through its middle, on a half
-/// torus's rims (major 1500, minor 400, cut at its equator: the
-/// inner rim r 1100 and the outer r 1900), rises from the edge's start and falls back to it, so
-/// its slope there is +112 at the start and -112 at the end (radius per unit of the law's
-/// parameter): the round's two ends at the edge's one vertex are two touch circles of one
-/// ball, apart along the edge by the ball's radius times the slopes' difference over the rim's
-/// length (56 * 224 / (2 pi 1100), 1.8 mm on the inner rim), which a closed round, joined in one
-/// section there, does not build: it fails after the trace, at its law's corners ("a law corner
-/// piece has no face", status 1006), and that failure was all it said. (Where the two circles lie
-/// close the join builds: the frustum rim's 0.14 -> 0.28 -> 0.14 in `boolean.rs`, 0.0125 mm
-/// apart, builds as before.) The same on a cylinder's rim, with the corner in the
-/// middle (2 -> 4 -> 2) and with none but where the edge closes (a quadratic law 2, 3, 2, whose
-/// end slopes are +2 and -2: before, a body that is not a solid). A law whose slopes at the two
-/// ends are one is not refused: 2 -> 3 -> 1 -> 2 in thirds turns twice inside the edge and
-/// rises at both ends (+3), and builds one valid body, between the constant rounds of 1 and 3;
-/// a law of 2 all round builds the constant round of 2. 56 -> 112 -> 56 on an open edge is built
-/// as before (`a_variable_round_with_a_corner_in_its_law_is_its_balls_union`). Only a failure
-/// with no reason of its own is given as the corner, and it is kept as the cause: a refusal of
-/// its own passes as it is (2 -> 30 -> 2 on the cylinder's rim, wider than the rim, has no room).
+/// body is left as it was (#24765). The law 1 -> 2 -> 1 through its middle, on the top rim of an
+/// extruded closed spline (a uniform cubic about an octagon of radius 20), rises from the edge's
+/// start and falls back to it, so its slope there is +2 at the start and -2 at the end (radius
+/// per unit of the law's parameter): the round's two ends at the edge's one vertex are two touch
+/// circles of one ball, apart along the edge by the ball's radius times the slopes' difference
+/// over the rim's length, some 0.03 mm, which a closed round, joined in one section there, does
+/// not build. (Where the two circles lie close the join builds: the frustum rim's 0.14 -> 0.28 ->
+/// 0.14 in `boolean.rs`, 0.0125 mm apart, builds as before. On a circular rim the round is built
+/// from another place on it: `a_variable_round_of_a_rim_whose_law_turns_where_it_closes_builds`.)
+/// A law whose slopes at the two ends are one is not refused: 2 -> 3 -> 1 -> 2 in thirds turns
+/// twice inside a cylinder's rim and rises at both ends (+3), and builds one valid body, between
+/// the constant rounds of 1 and 3; a law of 2 all round builds the constant round of 2. 56 -> 112
+/// -> 56 on an open edge is built as before
+/// (`a_variable_round_with_a_corner_in_its_law_is_its_balls_union`). Only a failure with no
+/// reason of its own is given as the corner, and it is kept as the cause: a refusal of its own
+/// passes as it is (2 -> 30 -> 2 on the cylinder's rim, wider than the rim, has no room).
 #[test]
 fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused() {
-    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
-    // the body, a point of the edge, its start, the law's knots and radii
-    type Case<'a> = (Body, [f64; 3], [f64; 3], &'a [f64], &'a [f64]);
     all_fixes();
-    let half_torus = || {
-        let torus = make_torus([0.0; 3], 1500.0, 400.0).unwrap();
-        let below = make_box([-1901.0, -1901.0, -401.0], [3802.0, 3802.0, 401.0]).unwrap();
-        boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
-    };
     let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
     let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
-    let quadratic = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    let cases: [Case<'_>; 4] = [
-        (
-            half_torus(),
-            [0.0, -1100.0, 0.0],
-            [1100.0, 0.0, 0.0],
-            &middle,
-            &[56.0, 112.0, 56.0],
-        ),
-        (
-            half_torus(),
-            [0.0, -1900.0, 0.0],
-            [1900.0, 0.0, 0.0],
-            &middle,
-            &[56.0, 112.0, 56.0],
-        ),
-        (
-            cylinder(),
-            [0.0, -20.0, 60.0],
-            [20.0, 0.0, 60.0],
-            &middle,
-            &[2.0, 4.0, 2.0],
-        ),
-        (
-            cylinder(),
-            [0.0, -20.0, 60.0],
-            [20.0, 0.0, 60.0],
-            &quadratic,
-            &[2.0, 3.0, 2.0],
-        ),
-    ];
-    for (b, at, start, knots, radii) in cases {
-        let e = edge_at(&b, at);
-        let before = b.to_record().unwrap().0;
-        let degree = knots.len() - radii.len() - 1;
-        // the round's own failure is kept as the cause, a failure with no reason of its own
-        match fillet_variable_from(&b, e, start, degree, knots, radii) {
-            Err(Error::LawCornerWhereItCloses { edge, cause }) => {
-                assert_eq!(edge, e, "{at:?} {radii:?}");
-                assert!(
-                    cause.is_generic_kernel_failure()
-                        || matches!(
-                            *cause,
-                            Error::BlendFailed { .. }
-                                | Error::NotSolid
-                                | Error::NotSolidBecause { .. }
-                        ),
-                    "{at:?} {radii:?}: {cause:?}"
-                );
-            }
-            other => panic!("{at:?} {radii:?}: {other:?}"),
+    // the uniform cubic with the octagon's corners q as its control points, clamped at the
+    // start of its first span: its end point (q7 + 4 q0 + q1) / 6 = 20 (2 + cos 45) / 3 out,
+    // the points beside it a third of the way from q0 to its neighbours, and the others q
+    let q = |i: usize| {
+        let a = PI / 4.0 * i as f64;
+        [20.0 * det::cos(a), 20.0 * det::sin(a)]
+    };
+    let third = |i: usize| {
+        [
+            (2.0 * q(0)[0] + q(i)[0]) / 3.0,
+            (2.0 * q(0)[1] + q(i)[1]) / 3.0,
+        ]
+    };
+    let end = [20.0 * (2.0 + det::cos(PI / 4.0)) / 3.0, 0.0];
+    let mut points = vec![end, third(1)];
+    points.extend((1..8).map(q));
+    points.extend([third(7), end]);
+    let mut knots = vec![0.0; 3];
+    knots.extend((0..=8).map(f64::from));
+    knots.extend([8.0; 3]);
+    let outline = Curve::Nurbs {
+        degree: 3,
+        points: points.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        knots,
+    };
+    let b = extrude(
+        &[outline],
+        [0.0, 0.0, 1.0],
+        60.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    // the rim is picked opposite its vertex, where the wall's seam ends too: at the middle knot
+    // the curve is (q3 + 4 q4 + q5) / 6, the start's mirror image
+    let start = [end[0], 0.0, 60.0];
+    let e = edge_at(&b, [-end[0], 0.0, 60.0]);
+    let before = b.to_record().unwrap().0;
+    // the round's own failure is kept as the cause, a failure with no reason of its own
+    match fillet_variable_from(&b, e, start, 1, &middle, &[1.0, 2.0, 1.0]) {
+        Err(Error::LawCornerWhereItCloses { edge, cause }) => {
+            assert_eq!(edge, e);
+            assert!(
+                cause.is_generic_kernel_failure()
+                    || matches!(
+                        *cause,
+                        Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause { .. }
+                    ),
+                "{cause:?}"
+            );
         }
-        assert_eq!(b.to_record().unwrap().0, before, "{at:?} {radii:?}");
+        other => panic!("{other:?}"),
     }
+    assert_eq!(b.to_record().unwrap().0, before);
     // a refusal of its own is passed on as it is, the corner where the edge closes or not:
     // 2 -> 30 -> 2 on the cylinder's rim, a ball wider than the rim's radius 20, has no room
     let b = cylinder();
@@ -5867,6 +5857,256 @@ fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused(
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let (v, v2) = (volume(&b), constant(2.0));
     assert!(rel(v, v2) < 1e-6, "{v} against {v2}");
+}
+
+/// A rim's variable round, from the edge of `b` at `at`: `radii` over `knots`, degree 1 where
+/// they are as many as a polyline's.
+fn rim_round(b: &Body, at: [f64; 3], knots: &[f64], radii: &[f64]) -> Result<(), Error> {
+    let degree = knots.len() - radii.len() - 1;
+    fillet_variable_from(b, edge_at(b, at), at, degree, knots, radii)
+}
+
+/// The material a round takes off the rim, radius `rim` about the axis, between a flat top and a
+/// wall that leaves it at the angle `theta` (inside the body): `r2` and `r3` the means of the
+/// radius squared and cubed round the rim. In the half plane through the axis the ball's centre
+/// O stands `t = r cot(theta / 2)` in from the corner C and r below the top. The section taken
+/// off is the kite C T1 O T2 (area `r t`, its centroid the mean of its two triangles') less the
+/// sector at O of half angle `phi = (pi - theta) / 2` (area `r^2 phi`, its centroid
+/// `2 r sin(phi) / (3 phi)` from O towards C). Pappus turns each about the axis. The sections
+/// are taken square to the rim: a slope `r'` of the radius along the rim tilts the ball's touch
+/// circle by it, which changes the section by less than `r^2 r'^2`.
+fn off_the_rim(rim: f64, theta: f64, r2: f64, r3: f64) -> f64 {
+    let half = theta / 2.0;
+    let t = det::cos(half) / det::sin(half);
+    let phi = (PI - theta) / 2.0;
+    // (for r = 1) the kite: T1 lies t in along the top, T2 t down the wall, O t in and 1 down
+    let (t1, t2, o) = (-t, -t * det::cos(theta), -t);
+    let kite = (t, (t1 + t2 + 2.0 * o) / 6.0);
+    let to_corner = t / (t * t + 1.0).sqrt();
+    let sector = (phi, o + 2.0 * det::sin(phi) / (3.0 * phi) * to_corner);
+    let area = kite.0 - sector.0;
+    let moment = kite.0 * kite.1 - sector.0 * sector.1;
+    2.0 * PI * (rim * area * r2 + moment * r3)
+}
+
+/// The vertices of `b` on the circle of radius `r` about the z axis in the plane z = 0.
+fn vertices_on_ring(b: &Body, r: f64) -> Vec<Vec3> {
+    let (_, brep) = kernel_copy(b);
+    brep.vertex_list()
+        .iter()
+        .map(|&v| brep.vertex(v).unwrap().point)
+        .filter(|p| p.z.abs() < 1e-6 && ((p.x * p.x + p.y * p.y).sqrt() - r).abs() < 1e-6)
+        .collect()
+}
+
+/// A body with a circular rim, for [`a_round_turning_where_the_rim_closes`].
+struct Rim<'a> {
+    made: &'a dyn Fn() -> Body,
+    /// The rim's radius and height.
+    radius: f64,
+    z: f64,
+    /// The radius of the wall's other rim, at z = 0.
+    far: f64,
+    /// The angle at which a straight wall leaves the flat face at the rim.
+    wall: Option<f64>,
+}
+
+/// A variable round of a circular rim whose radius turns where the rim closes, `lo` at the
+/// rim's vertex, `hi` halfway round and `lo` back at the vertex, builds (#29647, #24765): one
+/// valid solid, the same as the law a quarter round on, whose corners both lie inside the
+/// edge, turned back. It was refused: only the corner inside the edge was one of the round's.
+///
+/// On the cylinder (r 20, 60 high) and the cone (r 25 to 10, 50 high) the volume is
+/// [`off_the_rim`]'s, with the means of r^2 and r^3 of a radius running straight from `lo` to
+/// `hi`: (lo^2 + lo hi + hi^2) / 3 and (lo + hi)(lo^2 + hi^2) / 4. For 1 -> 2 -> 1 on the
+/// cylinder, 7/3 and 15/4, that is 24000 pi - 2 pi (20 (1 - pi/4) 7/3 - (5/6 - pi/4) 15/4) =
+/// 75336.429. The slope `r'` = (hi - lo) / (half the rim) leaves at most the rim's length times
+/// the mean of r^2 times r'^2 of it, 0.074 there. The half torus's outer rim (major 30, minor 8,
+/// cut at its equator, r 38) lies between the constant rounds.
+///
+/// The radius lies where the law puts it: the round leaves the flat top, square to the wall, r
+/// from the rim, so its edge there runs through 20 - 1 at the rim's vertex and 20 - 2 opposite
+/// on the cylinder. And the wall's seam is back where it was: its other end, where a round of the
+/// wall's other rim starts its law, is the vertex it was, on the cylinder (20, 0, 0).
+fn a_round_turning_where_the_rim_closes(body: &Rim<'_>, [lo, hi]: [f64; 2]) {
+    let &Rim {
+        made,
+        radius: rim,
+        z,
+        far,
+        wall,
+    } = body;
+    let middle = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let turned = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
+    let what = format!("rim {rim}, {lo} to {hi}");
+    let at = [0.0, -rim, z];
+    let b = made();
+    let whole = volume(&b);
+    let ends = vertices_on_ring(&b, far);
+    rim_round(&b, at, &middle, &[lo, hi, lo]).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+    let v = volume(&b);
+
+    let mean = (lo + hi) / 2.0;
+    let quarter = made();
+    rim_round(&quarter, at, &turned, &[mean, hi, lo, mean]).unwrap();
+    let q = volume(&quarter);
+    assert!(rel(v, q) < 1e-7, "{what}: {v} against the turned law's {q}");
+
+    if let Some(theta) = wall {
+        let r2 = (lo * lo + lo * hi + hi * hi) / 3.0;
+        let r3 = (lo + hi) * (lo * lo + hi * hi) / 4.0;
+        let want = whole - off_the_rim(rim, theta, r2, r3);
+        let round = 2.0 * PI * rim;
+        let slope = (hi - lo) / (round / 2.0);
+        let within = round * r2 * slope * slope;
+        assert!(
+            (v - want).abs() < within,
+            "{what}: {v}, want {want} within {within}"
+        );
+    } else {
+        let constant = |r: f64| {
+            let b = made();
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            volume(&b)
+        };
+        let (most, least) = (constant(lo), constant(hi));
+        assert!(
+            least < v && v < most,
+            "{what}: {v} not in {least} to {most}"
+        );
+    }
+
+    if rim == 20.0 {
+        let (k, brep) = kernel_copy(&b);
+        let off = |p: Vec3| {
+            brep.edge_list()
+                .iter()
+                .map(|&e| {
+                    let near = edge_closest_point(&k, &brep, e, p).unwrap();
+                    near.closest.distance
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for p in [Vec3::new(20.0 - lo, 0.0, z), Vec3::new(hi - 20.0, 0.0, z)] {
+            assert!(off(p) < 1e-4, "{what}: no edge at {p:?}, {} off", off(p));
+        }
+    }
+
+    let back = vertices_on_ring(&b, far);
+    assert!(
+        !ends.is_empty()
+            && back.len() == ends.len()
+            && ends
+                .iter()
+                .all(|p| back.iter().any(|q| q.distance(*p) < 1e-6)),
+        "{what}: the seam ended at {ends:?}, and now at {back:?}"
+    );
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a cylinder's top rim, of two sizes.
+#[test]
+fn a_variable_round_of_a_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let body = Rim {
+        made: &cylinder,
+        radius: 20.0,
+        z: 60.0,
+        far: 20.0,
+        wall: Some(PI / 2.0),
+    };
+    let foot = vertices_on_ring(&cylinder(), 20.0);
+    assert!(
+        foot.len() == 1 && foot[0].distance(Vec3::new(20.0, 0.0, 0.0)) < 1e-6,
+        "{foot:?}"
+    );
+    a_round_turning_where_the_rim_closes(&body, [1.0, 2.0]);
+    a_round_turning_where_the_rim_closes(&body, [2.0, 4.0]);
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a cone's top rim. Its wall leaves the top at the
+/// angle whose cosine is -15 / sqrt(15^2 + 50^2).
+#[test]
+fn a_variable_round_of_a_cone_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let body = Rim {
+        made: &|| make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
+        radius: 10.0,
+        z: 50.0,
+        far: 25.0,
+        wall: Some(PI - det::atan2(50.0, 15.0)),
+    };
+    a_round_turning_where_the_rim_closes(&body, [0.5, 1.0]);
+}
+
+/// The upper half of a torus (major 30, minor 8), cut at its equator.
+fn half_torus() -> Body {
+    use solidcore_ops::{boolean::boolean, make_torus, BooleanOp};
+    let torus = make_torus([0.0; 3], 30.0, 8.0).unwrap();
+    let below = make_box([-39.0, -39.0, -9.0], [78.0, 78.0, 9.0]).unwrap();
+    boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a half torus's inner rim. The round of 1.1, 2.2
+/// and 1.1 takes 130.7404 off the half torus's 960 pi^2: worked out apart from the kernel, along
+/// rays from the tube's centre, each as far as the ball it leaves last, the law read in the rim's
+/// parameter (four rational quarter arcs). The same sum with one radius gives a plane section's
+/// closed form to 1e-6 of it.
+#[test]
+fn a_variable_round_of_a_half_torus_inner_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let body = Rim {
+        made: &half_torus,
+        radius: 22.0,
+        z: 0.0,
+        far: 38.0,
+        wall: None,
+    };
+    a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
+    let b = half_torus();
+    let whole = volume(&b);
+    let law = [0.0, 0.0, 0.5, 1.0, 1.0];
+    rim_round(&b, [0.0, -22.0, 0.0], &law, &[1.1, 2.2, 1.1]).unwrap();
+    let taken = whole - volume(&b);
+    assert!((taken - 130.7404).abs() < 0.002, "{taken}");
+}
+
+/// [`a_round_turning_where_the_rim_closes`] on a half torus's outer rim.
+#[test]
+fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_builds() {
+    all_fixes();
+    let body = Rim {
+        made: &half_torus,
+        radius: 38.0,
+        z: 0.0,
+        far: 22.0,
+        wall: None,
+    };
+    a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
+}
+
+/// A radius law smooth inside a rim that turns only where the rim closes is refused, as before, and
+/// the body left as it was: the parabola 2 + 2 u (1 - u) (control radii 2, 3, 2), 2 at the vertex
+/// and 2.5 opposite, on a cylinder's rim. It runs along the rim's length. Read on from another
+/// place it has a corner inside the edge, and such a law runs in the edge's parameter, four
+/// rational quarter arcs. Where that parameter is 1/16, a quarter along the first arc, the arc's
+/// point is ((1 - t)^2 + a, t^2 + a), a = sqrt(2) t (1 - t), t = 1/4, by a common factor: 21.60
+/// degrees round, a share of 0.0600 of the rim. The law has 2.1128 there, and the parameter would
+/// give 2.1172, a round that was not asked for.
+#[test]
+fn a_smooth_law_that_turns_only_where_a_rim_closes_is_refused() {
+    all_fixes();
+    let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+    let before = b.to_record().unwrap().0;
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    match rim_round(&b, [0.0, -20.0, 60.0], &knots, &[2.0, 3.0, 2.0]) {
+        Err(Error::LawCornerWhereItCloses { .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.to_record().unwrap().0, before);
 }
 
 /// A variable round of the rim of a spline plate with a boss at its tip, 0.28 to 0.56 and back

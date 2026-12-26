@@ -17,6 +17,7 @@ use crate::topology::{Brep, EdgeId, VertexId};
 use crate::{Result, SolidError, Vec3};
 
 const OP: &str = "blend::fillet_executive::FilletLaw::of_radii";
+const OP_FROM: &str = "blend::fillet_executive::FilletLaw::radii_from";
 const OP_CHAIN: &str = "blend::fillet_executive::FilletLaw::chain_of_radii";
 
 impl FilletLaw {
@@ -109,6 +110,80 @@ impl FilletLaw {
             law_curve,
             extended_law: None,
         }))
+    }
+
+    /// The knots and control radii of a closed edge's law (as [`FilletLaw::of_radii`] takes
+    /// them, `reversed` too) read from the share `at` of the edge on, round to `at` again: at
+    /// the share `s` of the edge the new law has the radius the law has at `s + at`, or at
+    /// `s + at - 1` past the edge's end. Both run along the edge's own direction. The law is
+    /// split at `at` by knot insertion, which moves no radius, and its two parts are put
+    /// together the other way round: where it closed, it gets a knot of multiplicity `degree`
+    /// with its end radius, so a law whose slopes differ there has a corner inside the edge.
+    /// A knot within `EFF_ZERO` of `at` is taken for it.
+    ///
+    /// The law read is the one [`FilletLaw::of_radii`] makes, which never jumps inside the edge:
+    /// the curve's construction reduces a knot held more than `degree` times to `degree` and
+    /// takes the mean of the control radii there (`correct_curve_knots`).
+    ///
+    /// # Errors
+    /// [`SolidError::InvalidInput`] for an `at` that is not inside (0, 1), or within `EFF_ZERO`
+    /// of an end; those of [`FilletLaw::of_radii`] and of the knot insertion.
+    pub fn radii_from(
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        reversed: bool,
+        at: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
+        if at.is_nan() || at <= 0.0 || at >= 1.0 {
+            return Err(SolidError::invalid_input(
+                OP_FROM,
+                "a closed law is read on from a place inside its edge",
+            ));
+        }
+        let mut law = Self::of_radii(degree, knots, radii, reversed)?;
+        let FilletLawKind::BSpline { law_curve, .. } = &mut law.kind else {
+            return Err(SolidError::invalid_input(OP_FROM, "a law without radii"));
+        };
+        let (unique, mults) = law_curve.knots(None)?;
+        let near = unique
+            .iter()
+            .zip(&mults)
+            .find(|(u, _)| (**u - at).abs() <= EFF_ZERO);
+        let (at, held) = near.map_or((at, 0), |(&u, &m)| (u, m));
+        // only an end's knot holds more than `degree`: `of_radii` leaves no jump inside
+        if held > degree {
+            return Err(SolidError::invalid_input(
+                OP_FROM,
+                "a closed law is read on from a place inside its edge, clear of its ends",
+            ));
+        }
+        if held < degree {
+            law_curve.insert_one_knot(at, degree - held)?;
+        }
+        let (unique, mults) = law_curve.knots(None)?;
+        let all: Vec<f64> = unique
+            .iter()
+            .zip(&mults)
+            .flat_map(|(&u, &m)| std::iter::repeat_n(u, m))
+            .collect();
+        let before: Vec<f64> = all.iter().copied().filter(|&u| u < at).collect();
+        let points = law_curve.control_polygon()?.0;
+        // the part before `at` has as many control radii as knots before it, its last one (the
+        // radius at `at`) the first of the part after it
+        let mut from: Vec<f64> = points
+            .iter()
+            .skip(before.len().saturating_sub(1))
+            .map(|p| p.x)
+            .collect();
+        from.extend(points.iter().take(before.len()).skip(1).map(|p| p.x));
+        let closes = 1.0 - at;
+        let mut turned = vec![0.0; degree + 1];
+        turned.extend(all.iter().filter(|&&u| u > at && u < 1.0).map(|&u| u - at));
+        turned.extend(std::iter::repeat_n(closes, degree));
+        turned.extend(before.iter().filter(|&&u| u > 0.0).map(|&u| u + closes));
+        turned.extend(std::iter::repeat_n(1.0, degree + 1));
+        Ok((turned, from))
     }
 
     /// One radius law along a tangent chain: the law of [`FilletLaw::of_radii`] running from
@@ -332,6 +407,51 @@ mod tests {
             let map = chain_law_map(0.25, 0.75, reversed).unwrap();
             assert_eq!(map.length(), 0.5);
         }
+    }
+
+    /// A closed law read from another place on its edge. 1 -> 2 -> 1 from a quarter: 1.5, up to
+    /// 2 a quarter on, down to 1 where it closed (three quarters on), back to 1.5. The parabola
+    /// 2 + 2 u (1 - u) (control radii 2, 3, 2) from a half: 2.5 at both ends, 2 at the middle,
+    /// where its slope turns from -2 to +2, its control radii the tangents' crossings, 2.5 at
+    /// the ends' slope 0. A reversed law is read along the edge, and a place outside the edge
+    /// is refused.
+    #[test]
+    fn a_closed_law_is_read_on_from_another_place() {
+        let bent = [0.0, 0.0, 0.5, 1.0, 1.0];
+        let (knots, radii) =
+            FilletLaw::radii_from(1, &bent, &[1.0, 2.0, 1.0], false, 0.25).unwrap();
+        assert_eq!(knots, [0.0, 0.0, 0.25, 0.75, 1.0, 1.0]);
+        assert_eq!(radii, [1.5, 2.0, 1.0, 1.5]);
+        let (knots, radii) = FilletLaw::radii_from(
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[2.0, 3.0, 2.0],
+            false,
+            0.5,
+        )
+        .unwrap();
+        assert_eq!(knots, [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+        assert_eq!(radii, [2.5, 2.5, 2.0, 2.5, 2.5]);
+        // 1 -> 3 at a quarter -> 1, reversed: its peak lies three quarters along the edge; from
+        // a half on it is a quarter on, and the closure a half on
+        let early = [0.0, 0.0, 0.25, 1.0, 1.0];
+        let (knots, radii) = FilletLaw::radii_from(1, &early, &[1.0, 3.0, 1.0], true, 0.5).unwrap();
+        assert_eq!(knots, [0.0, 0.0, 0.25, 0.5, 1.0, 1.0]);
+        for (r, want) in radii.iter().zip([7.0 / 3.0, 3.0, 1.0, 7.0 / 3.0]) {
+            assert!((r - want).abs() < 1e-14, "{radii:?}");
+        }
+        assert_eq!(radii.len(), 4);
+        let hair = EFF_ZERO / 2.0;
+        for at in [0.0, 1.0, f64::NAN, hair, 1.0 - hair] {
+            assert!(FilletLaw::radii_from(1, &bent, &[1.0, 2.0, 1.0], false, at).is_err());
+        }
+        // 1 -> 2, then 3 -> 1, a jump at a half: the law made of it has the mean there,
+        // (2 + 3) / 2, and is read on from it, 2.5 -> 1 -> 2.5
+        let jumps = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+        let (knots, radii) =
+            FilletLaw::radii_from(1, &jumps, &[1.0, 2.0, 3.0, 1.0], false, 0.5).unwrap();
+        assert_eq!(knots, [0.0, 0.0, 0.5, 1.0, 1.0]);
+        assert_eq!(radii, [2.5, 1.0, 2.5]);
     }
 
     /// A straight law's radius runs from its first radius to its last, reversed from the

@@ -730,8 +730,9 @@ pub fn law_ends_apart(
 /// at its vertex in one section (the closed Join), so it has no such corner: where the two
 /// circles nearly coincide the join still builds, and where they do not the round can fail
 /// later, at the law's corners or its trim. So this refuses nothing by itself: it tells that
-/// the law has the corner (`solidcore_ops`' variable round gives it, with the failure as its
-/// cause, in place of a failure with no reason of its own).
+/// the law has the corner (`solidcore_ops`' variable round builds a circular rim again with its
+/// vertex moved off the corner, `blend::closed_rim`, and gives this, with the failure as its
+/// cause, where that does not build either, in place of a failure with no reason of its own).
 ///
 /// The slopes are taken along the edge's length: the law's derivative at the edge map's two
 /// ends (from inside it), times the map's scale, times the edge's interval over its arc

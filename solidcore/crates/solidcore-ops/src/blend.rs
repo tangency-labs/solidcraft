@@ -68,6 +68,7 @@ use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
     wedge_at_middle,
 };
+use solidcore::blend::closed_rim::{turn_rim, RadiiLaw};
 use solidcore::blend::contact_crossings::{
     may_cross_seams, split_at_contact_crossings, split_at_junction_crossings, SeamSplit as Split,
 };
@@ -13490,7 +13491,8 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// [`Error::LawCornerWhereItCloses`], the failure kept as its cause, in place of a generic
 /// failure to build, [`Error::BlendFailed`] or a result that is not a solid, on a closed edge
 /// whose law has a corner where the edge closes (the kernel's `law_corner_where_it_closes`,
-/// #24765);
+/// #24765), where the round does not build with the rim's vertex moved off the corner either (the
+/// kernel's `closed_rim`, for a circular rim and a law with a corner inside the edge too, #29647);
 /// [`Error::NoRoom`] for a law whose balls fold over one another; the refusals of [`blend`];
 /// those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
@@ -13891,13 +13893,68 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    let once = || {
+    let once = |closing: &ClosingCorner| {
         fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section,
+            body, order, edge, start, degree, knots, radii, contract, section, closing,
         )
     };
-    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    let attempt = |closing: &ClosingCorner| {
+        or_with_trace_ends_closed(|| law_corners_or_as_before(body, || once(closing)))
+    };
+    let edits = body.edits_now();
+    let noted = crate::session::note();
+    let as_it_closes = ClosingCorner::default();
+    // The corners after the trim are one more try of the round as it closes, before the rim is turned:
+    // what builds so is not made another way. The turned round is not tried so again, and the refusal
+    // is judged by the first tries, so this one keeps its own `ClosingCorner`.
+    let refused = match or_with_corners_after_the_trim(
+        body,
+        || attempt(&as_it_closes),
+        || once(&ClosingCorner::default()),
+    ) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(e) => e,
+        made => return made,
+    };
+    let Some(failed) = as_it_closes.failed.take() else {
+        return Err(refused);
+    };
+    let (note, failure) = (crate::session::note(), crate::session::failed_so_far());
+    crate::session::note_back(noted);
+    let turning = ClosingCorner {
+        turning: true,
+        failed: std::cell::RefCell::new(Some(failed)),
+    };
+    match crate::body::expecting_unchanged(body, edits, || attempt(&turning)) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(e) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failure);
+            // the corner's cause is the turned round's failure where the kernel states one
+            Err(match (&refused, e) {
+                (
+                    Error::LawCornerWhereItCloses { .. },
+                    e @ Error::LawCornerWhereItCloses { .. },
+                ) => e,
+                _ => refused,
+            })
+        }
+        made => made,
+    }
+}
+
+/// How a try of [`fillet_variable_impl`] takes a radius law's corner where its closed edge meets
+/// itself. Every try there is makes the round as the edge closes first, and only where all are
+/// refused is it tried with the rim turned (#29647): a round that built before stays the one it
+/// was, whichever try built it.
+#[derive(Default)]
+struct ClosingCorner {
+    /// The rim is turned, the round as it closes having been refused.
+    turning: bool,
+    /// Why the round as it closes was refused, where the corner is to blame.
+    failed: std::cell::RefCell<Option<Error>>,
 }
 
 /// COMPROMISE (tangency-labs/solidcraft#41070): `run`, a variable round with all it tries, and,
@@ -13973,7 +14030,7 @@ fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> 
     }
 }
 
-/// [`fillet_variable_impl`]'s one attempt.
+/// [`fillet_variable_impl`]'s one attempt, a corner where the edge closes taken as `closing` says.
 #[allow(clippy::too_many_arguments)] // [`fillet_variable_impl`]'s
 fn fillet_variable_once(
     body: &Body,
@@ -13985,6 +14042,7 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
+    closing: &ClosingCorner,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -14111,39 +14169,14 @@ fn fillet_variable_once(
                             })
                             .collect()
                     };
-                    // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
-                    // ends there are two circles of one ball, which the closed round joins only where they
-                    // nearly coincide. Where the round then fails with no reason of its own (a generic
-                    // failure, or a result that is not a solid), the failure is given as that corner, the
-                    // failure kept as its cause; a typed refusal is passed on as it is
-                    let corner = law_corner_where_it_closes(k, b, e, &law)?
-                        .and_then(|_| Names::of(b).edge(e));
-                    let named = |error: Error| match corner {
-                        Some(edge)
-                            if error.is_generic_kernel_failure()
-                                || matches!(
-                                    error,
-                                    Error::BlendFailed { .. }
-                                        | Error::NotSolid
-                                        | Error::NotSolidBecause(_)
-                                ) =>
-                        {
-                            Error::LawCornerWhereItCloses {
-                                edge,
-                                cause: Box::new(error),
-                            }
-                        }
-                        _ => error,
-                    };
-                    let expect = blend_expect(k, b, contract)?;
                     let (r0, r1) = (
                         radii.first().copied().unwrap_or(0.0),
                         radii.last().copied().unwrap_or(0.0),
                     );
-                    let p = Pass {
+                    let base = Pass {
                         edges: &chain,
                         section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-                        laws,
+                        laws: Vec::new(),
                         setbacks: &[],
                         earlier: &[],
                         patches: false,
@@ -14157,10 +14190,121 @@ fn fillet_variable_once(
                         trim,
                         seam_split: false,
                     };
-                    if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
-                        return Ok(Err(named(e)));
+                    let p = Pass {
+                        laws,
+                        ..base.clone()
+                    };
+                    // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
+                    // ends there are two circles of one ball, which the closed round joins only where they
+                    // nearly coincide
+                    let corner = law_corner_where_it_closes(k, b, e, &law)?
+                        .and_then(|_| Names::of(b).edge(e));
+                    let Some(corner) = corner else {
+                        let expect = blend_expect(k, b, contract)?;
+                        if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                            return Ok(Err(e));
+                        }
+                        return done(k, b, expect, contract);
+                    };
+                    if !closing.turning {
+                        let first = crate::attempts::run_nested(
+                            "ops.fillet_variable.as_it_closes",
+                            || {
+                                b.with_rollback(
+                                    |b| {
+                                        let expect = blend_expect(k, b, contract)?;
+                                        if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                                            return Ok(Err(e));
+                                        }
+                                        done(k, b, expect, contract)
+                                    },
+                                    |r| matches!(r, Ok(Ok(()))),
+                                )
+                            },
+                        )?;
+                        // a typed refusal is passed on as it is; a failure with no reason of its own
+                        // (a generic failure, or a result that is not a solid) is the corner's
+                        return Ok(match first {
+                            Err(error)
+                                if error.is_generic_kernel_failure()
+                                    || matches!(
+                                        error,
+                                        Error::BlendFailed { .. }
+                                            | Error::NotSolid
+                                            | Error::NotSolidBecause(_)
+                                    ) =>
+                            {
+                                closing
+                                    .failed
+                                    .borrow_mut()
+                                    .get_or_insert_with(|| error.clone());
+                                Err(Error::LawCornerWhereItCloses {
+                                    edge: corner,
+                                    cause: Box::new(error),
+                                })
+                            }
+                            other => other,
+                        });
                     }
-                    Ok(done(k, b, expect, contract)?.map_err(named))
+                    // (#29647) the round built with the rim's vertex moved off the corner, which then lies
+                    // inside the edge as any other; the seams are put back after it
+                    let left = (k.blend_face_log.clone(), trim.noted());
+                    let radii_law = RadiiLaw {
+                        degree,
+                        knots,
+                        radii,
+                        reversed,
+                    };
+                    let mut own = None;
+                    let built = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
+                        let made = crate::attempts::run_nested(
+                            "ops.fillet_variable.turning_the_rim",
+                            || {
+                                b.with_rollback(
+                                    |b| {
+                                        let expect = blend_expect(k, b, contract)?;
+                                        let Some(rim) = turn_rim(k, b, e, radii_law)? else {
+                                            return Ok(Err(None));
+                                        };
+                                        let p = Pass {
+                                            edges: &[rim.edge],
+                                            laws: vec![rim
+                                                .law
+                                                .clone()
+                                                .with_section(section)
+                                                .with_run_on(run_on)
+                                                .with_proof_work(work)],
+                                            ..base.clone()
+                                        };
+                                        if let Err(e) = reach.run(k, |k| pass_or_refuse(k, b, p))? {
+                                            return Ok(Err(Some(e)));
+                                        }
+                                        rim.seams_back(k, b)?;
+                                        b.refresh_cached_topology();
+                                        Ok(done(k, b, expect, contract)?.map_err(Some))
+                                    },
+                                    |r| matches!(r, Ok(Ok(()))),
+                                )
+                            },
+                        )?;
+                        if let Err(Some(e @ Error::BlendFailed { .. })) = &made {
+                            own = Some(e.clone());
+                        }
+                        Ok(made)
+                    })?;
+                    if built.is_some() {
+                        return Ok(Ok(()));
+                    }
+                    // neither builds: the corner's cause is the turned round's failure where the kernel
+                    // states one, as it has the law's corners inside the edge, else the first one. (Any
+                    // other error of the turned round may name its entities in the turned body.)
+                    k.blend_face_log = left.0;
+                    trim.note_back(left.1);
+                    let cause = own.or_else(|| closing.failed.borrow().clone());
+                    Ok(Err(Error::LawCornerWhereItCloses {
+                        edge: corner,
+                        cause: Box::new(cause.unwrap_or(Error::NotSolid)),
+                    }))
                 })?
             })
         })

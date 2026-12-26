@@ -9191,6 +9191,110 @@ fn a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height() {
     }
 }
 
+/// The volume of the cone frustum 25 to 15 in radius and 30 high whose top rim has a variable fillet
+/// of 1 mm at the rim's start, 2 mm halfway round and 1 mm back at the start, the radius straight
+/// between them. The frustum has pi 30 (25^2 + 25 15 + 15^2) / 3 = 12250 pi. Its wall leaves the top
+/// at the angle whose cosine is -10 / sqrt(10^2 + 30^2) = -1 / sqrt(10), so for a radius of 1 the
+/// fillet touches the top t = 3 / (sqrt(10) + 1) in from the rim, and its arc spans twice
+/// phi = atan(t). Its section is the kite of the rim, the two touch points and the ball's centre
+/// less the ball's sector: the area t - phi and, from the rim outwards, the first moment
+/// t phi - t^2 (3 - 1 / sqrt(10)) / 6 - 2 t^2 / (3 (t^2 + 1)). Pappus turns them about the axis, 7/3
+/// and 15/4 the means of r^2 and r^3 round the rim. The slope of the radius along the rim, 1 in
+/// 15 pi, leaves at most 30 pi (7/3) / (15 pi)^2 = 0.099 of it.
+fn cone_with_its_top_rim_turning() -> (f64, f64) {
+    let (root, sharp) = (10f64.sqrt(), 12250.0 * PI);
+    let t = 3.0 / (root + 1.0);
+    let phi = t.det_atan();
+    let area = t - phi;
+    let moment = t * phi - t * t * (3.0 - 1.0 / root) / 6.0 - 2.0 * t * t / (3.0 * (t * t + 1.0));
+    (sharp, sharp - 2.0 * PI * (15.0 * area * 7.0 / 3.0 + moment * 15.0 / 4.0))
+}
+
+/// #29647: a variable fillet round a cone's top rim whose radius turns where the rim closes
+/// ([`cone_with_its_top_rim_turning`]) builds one valid body. It was refused.
+#[test]
+fn a_variable_fillet_round_a_cone_rim_may_turn_where_the_rim_closes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": 25, "top_radius": 15, "height": 30, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[-15, 0, 30]], "radius": 1, "type": "variable", "radius2": 1, "start": [15, 0, 30], "mid": [[0.5, 2]]}),
+    );
+    let (_, rounded) = cone_with_its_top_rim_turning();
+    let v = volume(&mut s);
+    assert!((v - rounded).abs() < 0.1, "{v}, want {rounded}");
+    let st = s.world_state().unwrap();
+    let body = &st.body("Part").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// #29647: a variable fillet round the top rim of a cylinder of radius 20 and height 60, 1 at the
+/// rim's start, 2 halfway round and 1 back at it. It takes 61.7669 off the 24000 pi, worked out
+/// apart from the kernel: at each place in the ring the least any of its balls leaves above it, the
+/// radius read in the rim's parameter (four rational quarter arcs).
+#[test]
+fn a_variable_fillet_round_a_cylinder_rim_may_turn_where_it_closes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -20, 60]], "radius": 1, "type": "variable", "radius2": 1, "start": [20, 0, 60], "mid": [[0.5, 2]]}),
+    );
+    let taken = 24000.0 * PI - volume(&mut s);
+    assert!((taken - 61.7669).abs() < 0.002, "{taken}");
+}
+
+/// A rim whose turning round 0.70.0 already built keeps that round (#29647): the top rim of a
+/// cylinder of radius 36.15 and height 15.37, 1.405 at the rim's start and 1.605 halfway round. The
+/// round is one face beside the wall, the top and the bottom, as 0.70.0 made it, and the volume is
+/// 0.70.0's. Turning the rim first gives three faces more and 0.022 mm3 less, and a design saved
+/// with this round would open changed.
+#[test]
+fn a_variable_fillet_turning_where_a_rim_closes_that_0_70_0_built_stays_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 36.15, "height": 15.37, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[16.39749978953462, 32.21714606622089, 15.37]], "radius": 1.405, "type": "variable", "radius2": 1.405, "start": [36.15, 0, 15.37], "mid": [[0.5, 1.605]]}),
+    );
+    let v = volume(&mut s);
+    assert!((v - 62992.081923).abs() < 1e-3, "{v}");
+    let st = s.world_state().unwrap();
+    let body = &st.body("Part").unwrap().body;
+    assert_eq!(body.face_count(), 4);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// `variable-round-turning-at-the-rims-start-refused-0.69.0.sc` was saved by the 0.69.0 release
+/// CLI (`file.save`) from the cone above with the fillet's radius halfway round a parameter,
+/// `peak`: made at 1 mm, a constant law, then `peak` changed to 2 mm, where 0.69.0 refused it ("a
+/// law corner piece has no face") and saved the cone sharp. Opened, it is shown as saved, the
+/// rebuild says the cone came out differently and keeps it, and Undo shows it filleted, the
+/// volume worked out as above.
+#[test]
+fn a_variable_fillet_turning_where_a_rim_closes_refused_by_0_69_0_builds_on_open() {
+    let (sharp, rounded) = cone_with_its_top_rim_turning();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-turning-at-the-rims-start-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("a law corner piece has no face")));
+    assert!(refused(&opened), "0.69.0 refused it: {:?}", opened.model.results);
+    let v = volume(&mut opened);
+    assert!(rel(v, sharp) < 1e-9, "shown as 0.69.0 saved it: {v}, want {sharp}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("C came out differently") && said.contains("Undo"), "{said}");
+    let v = volume(&mut opened);
+    assert!(rel(v, sharp) < 1e-9, "kept as saved: {v}, want {sharp}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let v = volume(&mut opened);
+    assert!((v - rounded).abs() < 0.1, "{v}, want {rounded}");
+}
+
 /// Fillet types: chord length (radius from the face angle) and a radius varying along the
 /// edge; volumes from the removed material.
 #[test]
