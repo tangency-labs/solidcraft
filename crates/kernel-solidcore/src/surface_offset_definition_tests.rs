@@ -756,8 +756,13 @@ fn a_kept_offset_counts_as_its_net() {
 
 /// The two halves of a turned face, offset, are one surface still: the profile of
 /// [`a_turned_spline_keeps_its_offset_as_its_definition`] turned 0-90 and 90-180 degrees about x,
-/// sewn along the edge they share and moved 0.5, each half kept as its offset on a rational net.
-/// A pick of one is the pick of both, as it is where each half is a plain net.
+/// sewn along the edge they share and moved 0.5, each half kept as its offset. Its net is its
+/// circles turned, so a pick of one half takes both and the edge between them is a seam that
+/// doesn't show, the ends of the halves one rim on each side of it: as on the face they were
+/// offset from, and as on the far side Thicken gives it (both also in 0.73.0, where Delete Face on
+/// one half takes the two). The same offset saved before it kept its definition is a net fitted
+/// to each half, no face of revolution: there one half is picked alone and the edge shows, as in
+/// 0.73.0.
 #[test]
 fn the_offset_halves_of_a_turned_face_are_one_surface() {
     use solidcore_record::{Plane, Seg2, Vec2};
@@ -773,16 +778,38 @@ fn the_offset_halves_of_a_turned_face_are_one_surface() {
     let kept = offset_surface(&halves, &[0, 1], 0.5, 0.01).unwrap();
     assert!(kept.record().faces.len() == 2 && kept.record().faces.iter().all(|f| f.keeps_offset()));
     let plain = plain_offset(&halves, &[0, 1], 0.5, 0.01).unwrap();
-    for (what, body) in [("kept", &kept), ("plain", &plain)] {
+    let mesh = solidcraft_geom::Mesh::default();
+    for (what, body, one) in [("source", &halves, true), ("kept", &kept, true), ("plain", &plain, false)] {
         let mut same = crate::with_same_surface(body, &[0]);
         same.sort_unstable();
-        assert_eq!(same, [0, 1], "{what}");
+        assert_eq!(same, if one { vec![0, 1] } else { vec![0] }, "{what}: the faces a pick of one half takes");
+        let uses = |e: usize| body.record().edges[e].uses.len();
+        let shared: Vec<usize> = (0..body.record().edges.len()).filter(|&e| uses(e) == 2).collect();
+        assert_eq!(shared.len(), 1, "{what}");
+        let seams: Vec<usize> = crate::seam_flags(body, &mesh).iter().enumerate().filter_map(|(e, s)| s.then_some(e)).collect();
+        assert_eq!(seams, if one { shared.clone() } else { vec![] }, "{what}: the edge between the halves");
+        // The rims' quarter circles, two on each side of that edge: they end on it.
+        let ends = body.record().edges[shared[0]].vertices;
+        let rims: Vec<usize> =
+            (0..body.record().edges.len()).filter(|&e| e != shared[0] && body.record().edges[e].vertices.iter().any(|v| ends.contains(v))).collect();
+        assert_eq!(rims.len(), 4, "{what}");
+        for e in rims {
+            assert_eq!(crate::topo::whole_rim(body, e).len(), if one { 2 } else { 1 }, "{what}: the rim edge {e} is part of");
+        }
+        assert_eq!(measure(body).unwrap().merged.faces, if one { 1 } else { 2 }, "{what}: the faces counted");
+    }
+    let slab = crate::thicken(&halves, 0.5, false).unwrap();
+    let splines: Vec<usize> = (0..slab.face_count()).filter(|&f| crate::surface_kind::face_label(&slab, f) == crate::FaceLabel::Spline).collect();
+    assert_eq!(splines.len(), 4, "two halves on each side");
+    for f in splines {
+        assert_eq!(crate::with_same_surface(&slab, &[f]).len(), 2, "Thicken's face {f}");
     }
 }
 
 /// A sheet that keeps its offset ends inside a block: Split Body carries it on, on its net, as it
-/// does the same offset held as a net alone. The dome's rim moved 2 is within [-2, 32]², so it ends inside a block over [-10, 40]²; both cuts give
-/// two pieces of the same volumes, which make up the block.
+/// does the same offset held as a net alone. The dome's rim moved 2 is within [-2, 32]², so it ends
+/// inside a block over [-10, 40]²; both cuts give two pieces of the same volumes, which make up
+/// the block.
 #[test]
 fn a_kept_offset_that_ends_inside_a_block_cuts_as_its_net_does() {
     use crate::splitface::SplitTool;

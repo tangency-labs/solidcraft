@@ -32,6 +32,17 @@ pub(crate) fn record_face_sense(b: &Brep, face: usize) -> Option<bool> {
 /// The record edges each face of `b` uses: kernel-api's, under the path its callers always used.
 pub use solidcraft_kernel_api::brep_values::face_edges;
 
+/// Whether two faces that count as the surfaces `a` and `c`
+/// ([`solidcore_record::brep::Face::modelled`]: an offset kept with its net as that net), both
+/// faces of revolution, lie on one surface of revolution within `tol` and face the same way
+/// (`sides`, asked only of two such surfaces). `false` where either way is not known.
+pub(crate) fn one_turned_surface(a: &Surface, c: &Surface, sides: impl FnOnce() -> Option<(bool, bool)>, tol: f64) -> bool {
+    let turned = |s: &Surface| matches!(s, Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. });
+    turned(a)
+        && turned(c)
+        && sides().is_some_and(|(a_out, c_out)| solidcore_ops::face_surface::same_revolution(a, a_out, c, c_out, tol).unwrap_or(false))
+}
+
 /// The chosen faces and every face on the same surface joined to them (the halves of a hole's
 /// wall), as face indices. Pieces of a face split on purpose (Split Face) stay apart.
 pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
@@ -67,24 +78,14 @@ pub fn with_same_surface(b: &Body, chosen: &[usize]) -> Vec<usize> {
         if let (Some(Some(si)), Some(Some(sj))) = (surfs.get(i), surfs.get(j)) {
             return si.same(sj, tol);
         }
-        let same = |a: &Surface, sense_a: bool, c: &Surface, sense_c: bool| {
-            let turned = |s: &Surface| matches!(s, Surface::PlacedRevolution { .. } | Surface::RationalSpline { .. });
-            turned(a) && turned(c) && solidcore_ops::face_surface::same_revolution(a, sense_a, c, sense_c, tol).unwrap_or(false)
-        };
-        // An offset kept with its net is compared as its net (`Face::modelled`).
         if b.held_body().is_some() {
-            let (Some(a), Some(c), Some(sa), Some(sc)) = (b.face_exact(i), b.face_exact(j), b.face_sense(i), b.face_sense(j)) else {
-                return false;
-            };
-            same(a.surface.modelled_on(a.form.as_ref()), sa, c.surface.modelled_on(c.form.as_ref()), sc)
+            let (Some(a), Some(c)) = (b.face_exact(i), b.face_exact(j)) else { return false };
+            let sides = || b.face_sense(i).zip(b.face_sense(j));
+            one_turned_surface(a.surface.modelled_on(a.form.as_ref()), c.surface.modelled_on(c.form.as_ref()), sides, tol)
         } else {
             let record = b.record();
-            let (Some(a), Some(c), Some(sa), Some(sc)) =
-                (record.faces.get(i), record.faces.get(j), record_face_sense(record, i), record_face_sense(record, j))
-            else {
-                return false;
-            };
-            same(a.modelled(), sa, c.modelled(), sc)
+            let (Some(a), Some(c)) = (record.faces.get(i), record.faces.get(j)) else { return false };
+            one_turned_surface(a.modelled(), c.modelled(), || record_face_sense(record, i).zip(record_face_sense(record, j)), tol)
         }
     };
     let mut out: Vec<usize> = chosen.to_vec();
