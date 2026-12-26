@@ -4723,11 +4723,12 @@ pub(crate) fn with_full_knots(creases: &mut solidcore::surface::face_surface::Cr
         let Some(degree) = knots.len().checked_sub(count + 1).filter(|&p| p > 0) else { continue };
         for run in knots.chunk_by(|a, b| a == b) {
             let Some(&t) = run.first() else { continue };
-            if run.len() >= degree && t > *first && t < *last && !at.contains(&t) {
+            if run.len() >= degree && t > *first && t < *last {
                 at.push(t);
             }
         }
         at.sort_by(f64::total_cmp);
+        at.dedup();
     }
 }
 

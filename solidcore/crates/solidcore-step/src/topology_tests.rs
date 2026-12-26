@@ -12944,6 +12944,19 @@ fn the_readers_cut_points_are_the_knots_of_the_degrees_multiplicity_in_either_di
     // the kernel reads these knots as tangent continuous: only the multiplicity cuts them
     let kernel = crate::kernel::spline_creases(&along, [[0.0, 3.0], [0.0, 1.0]]).unwrap().unwrap();
     assert_eq!(kernel, [([0.0, 3.0], vec![]), ([0.0, 1.0], vec![])]);
+    // the same net bent off by 5.7 degrees at its triple knots: the kernel reads creases there, and
+    // the cut points hold each knot once
+    let mut c: Vec<(f64, f64)> = [1.0, 2.0 / 3.0, 1.0 / 3.0].iter().map(|&k| continued_side(a, t, 0.3, k)).collect();
+    c.extend([a, mv(a, 0.6), mv(b, 0.6), b]);
+    c.extend([1.0 / 3.0, 2.0 / 3.0, 1.0].iter().map(|&k| continued_side(b, t, 0.3, k)));
+    let bent = BSurface::Spline {
+        u_knots: cubic.clone(),
+        v_knots: line.clone(),
+        points: c.iter().map(|p| vec![[p.0, p.1, 0.0], [p.0, p.1, 20.0]]).collect(),
+    };
+    let kernel = crate::kernel::spline_creases(&bent, [[0.0, 3.0], [0.0, 1.0]]).unwrap().unwrap();
+    assert_eq!(kernel, [([0.0, 3.0], vec![1.0, 2.0]), ([0.0, 1.0], vec![])]);
+    assert_eq!(cut(&bent, [[0.0, 3.0], [0.0, 1.0]]), [([0.0, 3.0], vec![1.0, 2.0]), ([0.0, 1.0], vec![])]);
     let h = std::f64::consts::FRAC_1_SQRT_2;
     let circle = [
         (1.0, 0.0, 1.0),
