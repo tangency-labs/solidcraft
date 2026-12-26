@@ -510,6 +510,57 @@ fn a_corner_beside_the_end_of_an_open_slot_side_keeps_its_wall_or_is_refused() {
     }
 }
 
+/// A 30 x 24 x 20 block with three turned slots, shelled 2 with the top and the roof two of the
+/// slots share open. The third slot's roof is 1 lower and stays closed, so the hollow must keep 2
+/// above it. The offset was refused at a side between the slots; with that side left in (#37404)
+/// the hollow went down to the open roof over the third slot too, and left 1 above it: 5328.166.
+/// It is right or refused.
+///
+/// The hollow is the block moved in by the wall but at the top, less each slot moved out by it,
+/// the first two only up to their open roof.
+#[test]
+fn a_roof_one_step_under_an_open_one_keeps_its_wall_or_is_refused() {
+    let first = [
+        [24.640458, 2.244957],
+        [33.909092, 2.244957],
+        [33.909092, 20.452975],
+        [24.640458, 20.452975],
+    ];
+    let second = [
+        [20.258_501_876_801_617, 12.498_019_568_218_92],
+        [37.615_117_451_611_2, 3.834_605_595_357_085_7],
+        [41.597_142_123_198_38, 11.812_346_431_781_078],
+        [24.240_526_548_388_8, 20.475_760_404_642_912],
+    ];
+    let third = [
+        [40.551_869_180_150_646, 6.550_052_965_666_489],
+        [26.794_447_959_928_99, 33.209_635_883_810_48],
+        [19.957_558_819_849_35, 29.681_525_034_333_51],
+        [33.714_980_040_071_01, 3.021_942_116_189_520_4],
+    ];
+    let slots = [(first, 3.0, 5.0), (second, 3.0, 5.0), (third, 2.0, 6.0)];
+    let wall = 2.0;
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let mut body = make_box([0.0; 3], [30.0, 24.0, 20.0]).unwrap();
+    let mut hollow = make_box([wall; 3], [26.0, 20.0, 18.0]).unwrap();
+    for (slot, height, wide) in slots {
+        body = less(body, prism(&slot, 9.0, height));
+        hollow = less(hollow, prism(&moved_in(&slot, -wall), 9.0 - wall, wide));
+    }
+    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+    assert!((want - 5369.931).abs() < 1e-2, "{want}");
+    let order = body.to_record().unwrap().1;
+    let open = [[23.389_968_9, 16.054_007_3, 12.0], [2.0, 2.0, 20.0]].map(|at| {
+        body.face_at(&order, at, 1e-3)
+            .unwrap()
+            .expect("an open face")
+    });
+    if shell(&body, &order, &open, -wall).is_ok() {
+        let got = body.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    }
+}
+
 /// The part of the convex outline `corners` to the left of the line from `a` to `b`.
 fn left_of(corners: &[[f64; 2]], a: [f64; 2], b: [f64; 2]) -> Vec<[f64; 2]> {
     let side = |p: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
