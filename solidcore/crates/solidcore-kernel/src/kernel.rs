@@ -360,7 +360,30 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    /// Whether a face was kept short of a pole ([`Self::kept_short`]).
+    kept_short: KeptShort,
+    /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+}
+
+/// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
+/// in ([`crate::surface::sphere::Sphere::set_poles_in`]) grows the face up to it. That is the one
+/// place such a sphere is read otherwise: an operation that never came there does the same again
+/// with its poles taken in. A clone notes into the same record ([`ContactReadings`]).
+#[derive(Clone, Debug, Default)]
+pub struct KeptShort(Arc<AtomicBool>);
+
+impl KeptShort {
+    /// Notes that a face was kept short of a pole.
+    pub fn note(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a face was kept short of a pole.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
@@ -528,6 +551,18 @@ impl ContactReadings {
     #[must_use]
     pub fn with_poles(self, poles: PoleReadings) -> Self {
         Self { poles, ..self }
+    }
+
+    /// These readings, noting in `kept_short` the faces kept short of a pole.
+    #[must_use]
+    pub fn with_kept_short(self, kept_short: KeptShort) -> Self {
+        Self { kept_short, ..self }
+    }
+
+    /// Where the faces kept short of a pole are noted.
+    #[must_use]
+    pub const fn kept_short(&self) -> &KeptShort {
+        &self.kept_short
     }
 
     /// How points near poles are read.
@@ -1016,6 +1051,7 @@ pub struct WorkCounters {
     face_extreme_control_points: Cell<u64>,
     feet_tm_coefficients: Cell<u64>,
     mass_iso_evaluations: Cell<u64>,
+    mass_iso_surface_reads: Cell<u64>,
     mass_closure_evaluations: Cell<u64>,
     mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
@@ -1244,6 +1280,16 @@ impl WorkCounters {
     #[must_use]
     pub fn mass_iso_evaluations(&self) -> u64 {
         self.mass_iso_evaluations.get()
+    }
+
+    /// Times the precise mass properties' iso-curve integrals read a surface: once for each
+    /// piece of a surface line whose knot span serves all its points
+    /// (`OdeIsoCurveLength::knot_span`), twice for a straight one (its two ends), and
+    /// once for each point of [`WorkCounters::mass_iso_evaluations`] evaluated without
+    /// either (twice on a face with a thickness: its two offset surfaces). Not the fork's.
+    #[must_use]
+    pub fn mass_iso_surface_reads(&self) -> u64 {
+        self.mass_iso_surface_reads.get()
     }
 
     /// Integrand evaluations of the ruled strips the precise mass properties close a face
@@ -1966,6 +2012,7 @@ impl WorkCounters {
         self.face_extreme_control_points.set(0);
         self.feet_tm_coefficients.set(0);
         self.mass_iso_evaluations.set(0);
+        self.mass_iso_surface_reads.set(0);
         self.mass_closure_evaluations.set(0);
         self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
@@ -2490,6 +2537,12 @@ impl WorkCounters {
             .set(self.mass_iso_evaluations.get().saturating_add(1));
     }
 
+    /// Counts one reading of the surface by a mass-property iso-curve integral.
+    pub(crate) fn add_mass_iso_surface_read(&self) {
+        self.mass_iso_surface_reads
+            .set(self.mass_iso_surface_reads.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property closure strip's integrand.
     pub(crate) fn add_mass_closure_evaluation(&self) {
         self.mass_closure_evaluations
@@ -2523,6 +2576,7 @@ impl WorkCounters {
             face_extreme_control_points,
             feet_tm_coefficients,
             mass_iso_evaluations,
+            mass_iso_surface_reads,
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,
@@ -2628,6 +2682,7 @@ impl WorkCounters {
             face_extreme_control_points,
             feet_tm_coefficients,
             mass_iso_evaluations,
+            mass_iso_surface_reads,
             mass_closure_evaluations,
             mass_turned_passes,
             coincident_curves_classified,

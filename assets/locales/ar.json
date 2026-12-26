@@ -4317,7 +4317,7 @@
   "prefs.browser_hover_shows_origin": "إظهار عنصر نقطة الأصل الموجود تحت المؤشر في المستعرض",
   "prefs.browser_hover_shows_origin_help": "عند وضع المؤشر على مستوى أو محور أو نقطة من نقطة الأصل في المستعرض، يظهر العنصر في العرض حتى إذا كان مخفيًا. عند الإيقاف: يُبرز فقط مستوى الأصل الظاهر بالفعل.",
   "prefs.browser_reveal_on_hover": "إظهار عند مرور المؤشر",
-  "prefs.browser_scroll_wheel": "عجلة التمرير في المتصفح",
+  "prefs.browser_scroll_wheel": "عجلة التمرير",
   "prefs.browser_scroll_wheel.always_pan": "الإزاحة دائمًا",
   "prefs.browser_scroll_wheel.always_zoom": "التكبير دائمًا",
   "prefs.browser_scroll_wheel.automatic": "تلقائي",
