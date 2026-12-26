@@ -107,9 +107,11 @@ shell's own at its ends; those end vertices are glued first, only where two copi
 (every two vertices one glue joins within both their tolerances, the copies' curves proved within
 the body's tolerance). The end-vertex glues are all or nothing: when the copies they were for are
 not all glued into one edge, the operand goes back to its state before them, and only the copies
-that already shared both vertices are glued. Left as copies, the other operand's edge along the
-line is related to one copy only, the face sets flood across the other, and a union filling a
-notch beside the line lost a solid to the outside (refused by the leak check of §8).
+that already shared both vertices are glued. A cut or an intersect glues a copy with one face on
+both of its sides too: the tip of a notch that ends inside the bottom face it touches (#38620). A
+union leaves such a copy apart. Left as copies, the other operand's edge along the line is related
+to one copy only, the face sets flood across the other, and a union filling a notch beside the line
+lost a solid to the outside (refused by the leak check of §8).
 
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
@@ -436,13 +438,17 @@ by more than rounding (a near miss), is an event there: the edge is split at the
 the two are one proto vertex (`split_edges_at_vertices`, `topology_intersector/p2.rs`). A vertex on
 the line to rounding is its own drop and stays with upstream's vertex/edge classification. A vertex
 exactly the tolerance off the edge, to the drop's rounding, splits it too where a face of the edge
-reaches the vertex. That last case cannot always be decided from the place alone: when the result is
+reaches the vertex, but not where the vertex is a pole, a point inside its face that is no corner of
+the body. That last case cannot always be decided from the place alone: when the result is
 refused and an edge was split so, the operation runs once more splitting only at vertices strictly
 within the tolerance, and that result is taken if it stands (`session::settling_contacts`,
 `solidcore-ops`; `ContactReadings::strict`). So it does where the result stands but came apart: the
 wall a tolerance thin can end as a solid of its own, two faces that meet all round, which passes
 the check beside its block and not alone. The result without the split is then taken if it stands in
-one piece (`session::settling_splits`). Two line edges whose ends then lie within
+one piece (`session::settling_splits`). The same retry holds for a vertex that splits an edge
+beside a seam of the other operand: it goes to the seam, and where the edge's own tolerance covers
+the seam's point (an edge read from a file up to 0.04 beside its face) a refused result is tried
+once more with the vertex left on the edge (`ContactReadings::on_loose_edges`). Two line edges whose ends then lie within
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
