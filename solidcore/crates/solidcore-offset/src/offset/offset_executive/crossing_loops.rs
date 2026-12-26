@@ -45,7 +45,10 @@
 //! at the crossing, and each is split there before the stitch. A round tangent to the face
 //! where the face's moved outer edge meets it is on neither side (solidcraft#38858): kept as
 //! a boss is, it would thin to nothing along its rail, so it is refused unless its wall can be
-//! cut (`round_at_crossing`). Where they leave it on one
+//! cut (`round_at_crossing`). So is a boss whose sharp sides part from the outer edge's wall but
+//! which has such a round between them, past that edge (solidcraft#39445, `round_over_region`),
+//! where the caller says a fillet made the round: the same arc drawn in a rib's profile stays.
+//! Where they leave it on one
 //! side (solidcraft#18301: a hole's wall carried up with a moved top, out through the side
 //! that narrows as it goes up), the two walls pass through each other between two
 //! crossings, round a lens the loops wind the other way: each wall is cut along the curve
@@ -122,6 +125,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::offset::offset_faces::{FollowedBlendMark, MARK_FILLET};
 use crate::query::brep::BrepQuery;
 use crate::query::edge::closest_point;
 use crate::query::r#loop::contains_uv_point;
@@ -2186,7 +2190,7 @@ fn edge_through(
 ///
 /// # Errors
 ///
-/// Those of the closest point and the binormal.
+/// Those of [`wall_binormal`].
 fn wall_rise(
     kernel: &Kernel,
     b: &mut Brep,
@@ -2195,6 +2199,55 @@ fn wall_rise(
     normal: Vec3,
     tol_3d: f64,
 ) -> Result<Option<f64>> {
+    Ok(wall_binormal(kernel, b, wall, p, tol_3d)?.map(|into| into.dot(normal)))
+}
+
+/// The binormal (into the wall, square to its edge) of the first of the wall edges `walls` whose
+/// wall leaves offset face `f` within the angle tolerance of its surface at the point `p`, which
+/// is `uv` on `f`. `None` where no wall that passes `p` within `tol_3d` does, or `f` has no normal
+/// there.
+///
+/// # Errors
+///
+/// Those of the closest points, binormals and normals.
+fn wall_tangent_at(
+    kernel: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    walls: &[EdgeId],
+    (uv, p): (Point2, Point3),
+    tol_3d: f64,
+) -> Result<Option<Vec3>> {
+    let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
+    let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
+        .evaluate_normal(kernel, uv, Side::Left, Side::Left)?
+        .unitize()
+    else {
+        return Ok(None);
+    };
+    for &wall in walls {
+        if let Some(into) = wall_binormal(kernel, b, wall, p, tol_3d)? {
+            if into.dot(normal).abs() <= sine {
+                return Ok(Some(into));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The binormal of wall edge `wall`'s first face at `p`: the unit vector into the wall, square
+/// to its edge. `None` where the wall does not pass `p` within `tol_3d`.
+///
+/// # Errors
+///
+/// Those of the closest point and the binormal.
+fn wall_binormal(
+    kernel: &Kernel,
+    b: &mut Brep,
+    wall: EdgeId,
+    p: Point3,
+    tol_3d: f64,
+) -> Result<Option<Vec3>> {
     let Some(cp) = closest_point(kernel, b, wall, p)? else {
         return Ok(None);
     };
@@ -2210,8 +2263,7 @@ fn wall_rise(
         false,
         &eu3::BinormalOptions::default(),
     )?
-    .binormal
-    .dot(normal);
+    .binormal;
     Ok(Some(into))
 }
 
@@ -3407,6 +3459,13 @@ impl OffsetExecutive {
             if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
             }
+            // (solidcraft#39445) the local operation cuts no wall over this underside
+            if self.operation() == OffsetOperation::LocalOperation
+                && self
+                    .round_over_region(kernel, original, b, f, &stretches, &uvs, chain, tol_3d)?
+            {
+                return Err(unresolved(LoopCrossing::RoundPastEdge));
+            }
             input.curves_3d = Some(curves_3d);
             input.uv_curves = Some(uv_curves);
             let new_surface =
@@ -3625,6 +3684,32 @@ impl OffsetExecutive {
         f: FaceId,
         edgeuse: EdgeuseId,
     ) -> Result<Vec<EdgeId>> {
+        self.walls_across_where(original, b, f, edgeuse, |_| true)
+    }
+
+    /// [`Self::walls_across`] of the walls of faces a fillet made ([`MARK_FILLET`]) alone.
+    fn fillet_walls_across(
+        &self,
+        original: &Brep,
+        b: &Brep,
+        f: FaceId,
+        edgeuse: EdgeuseId,
+    ) -> Result<Vec<EdgeId>> {
+        let filleted = |wall: Option<FaceId>| {
+            FollowedBlendMark::has(original, wall.map(EntityRef::Face), MARK_FILLET)
+        };
+        self.walls_across_where(original, b, f, edgeuse, filleted)
+    }
+
+    /// [`Self::walls_across`] of the walls whose original face `wanted` takes.
+    fn walls_across_where(
+        &self,
+        original: &Brep,
+        b: &Brep,
+        f: FaceId,
+        edgeuse: EdgeuseId,
+        wanted: impl Fn(Option<FaceId>) -> bool,
+    ) -> Result<Vec<EdgeId>> {
         let mut walls = Vec::new();
         for offset_use in [Some(edgeuse), eu::mate(b, edgeuse)?].into_iter().flatten() {
             for source in self.edgeuse_to_edgeuses.firsts(offset_use) {
@@ -3632,6 +3717,9 @@ impl OffsetExecutive {
                     continue;
                 };
                 for across in edge::edgeuses(original, e, None, None)? {
+                    if !wanted(eu::face(original, across)?) {
+                        continue;
+                    }
                     for wall_use in self.edgeuse_to_edgeuses.seconds(across) {
                         let wall = edge_of(b, wall_use)?;
                         if eu::face(b, wall_use)? != Some(f) && !walls.contains(&wall) {
@@ -3826,8 +3914,9 @@ impl OffsetExecutive {
     /// rounding only. What it bounds past the outer loop, kept with an underside on `f`'s surface
     /// as a boss is, would thin to nothing along the rail. A tangent wall across the outer loop
     /// (a hole's wall moved out under the round at the foot of a wall) is not asked about, nor a
-    /// crossing of two inner loops (a hole's wall under the foot round of a boss), nor a round the outer loop passes only between crossings with walls that rise from `f` (a square
-    /// boss's rounded top edge, the outer loop crossing its sides).
+    /// crossing of two inner loops (a hole's wall under the foot round of a boss). A round the
+    /// outer loop passes between crossings with walls that rise from `f` (one foot edge of a
+    /// square boss, the outer loop crossing its sides) is found by [`Self::round_over_region`].
     ///
     /// # Errors
     ///
@@ -3843,7 +3932,6 @@ impl OffsetExecutive {
         outer: &[EdgeuseId],
         tol_3d: f64,
     ) -> Result<bool> {
-        let sine = crate::math::det::sin(ANG_TOL_DEG.to_radians());
         for crossing in crossings {
             let [x, y] = crossing.edgeuses;
             let inner = match (outer.contains(&x), outer.contains(&y)) {
@@ -3851,17 +3939,65 @@ impl OffsetExecutive {
                 (false, true) => x,
                 _ => continue,
             };
-            let Ok(normal) = present(b.face(f)?.surface.as_ref(), FACE_NO_SURFACE)?
-                .evaluate_normal(kernel, crossing.uv, Side::Left, Side::Left)?
-                .unitize()
-            else {
+            let place = (crossing.uv, crossing.point);
+            let walls = self.walls_across(original, b, f, inner)?;
+            let tangent = wall_tangent_at(kernel, b, f, &walls, place, tol_3d)?;
+            if tangent.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// (not in the fork, solidcraft#39445) Whether a wall across a stretch of an inner loop round
+    /// the region `chain` of offset face `f` leaves `f` within the angle tolerance of its surface
+    /// at the stretch's middle, and in over the region. The region lies past the outer loop and
+    /// is kept as the underside of what stands on it ([`Self::floor_is_cavity`]): a round tangent
+    /// to `f` along that stretch would thin to nothing there, whatever walls the outer loop
+    /// crosses beside it. Only a round the caller says a fillet made
+    /// ([`MARK_FILLET`]): a rib drawn with the same arc at its foot stays whole.
+    /// A tangent wall that leaves the stretch the other way, out over `f` (a boss whose own
+    /// bottom edge is rounded, standing on what is left flat of its bottom), carries the
+    /// underside on smoothly, and the boss is whole.
+    /// A stretch of the outer loop is not asked about: a tangent wall there falls away from the
+    /// underside (a block's rounded rim under a boss), and nothing solid lies between the two.
+    ///
+    /// # Errors
+    ///
+    /// Those of the closest points, binormals and normals.
+    #[allow(clippy::too_many_arguments)] // the crossing routine's state
+    fn round_over_region(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        f: FaceId,
+        stretches: &[LoopStretch],
+        uvs: &[Curve],
+        chain: &[usize],
+        tol_3d: f64,
+    ) -> Result<bool> {
+        for &ss in chain {
+            let stretch = at(stretches, ss)?;
+            if stretch.loop_index == 0 {
+                continue;
+            }
+            let e = stretch.edgeuse;
+            let walls = self.fillet_walls_across(original, b, f, e)?;
+            if walls.is_empty() {
+                continue;
+            }
+            let middle = 0.5 * (stretch.lo + stretch.hi);
+            let uv = at(uvs, stretch.uv)?.evaluate_point(kernel, middle)?;
+            let place = (Point2::new(uv.x, uv.y), stretch.mid);
+            let Some(into) = wall_tangent_at(kernel, b, f, &walls, place, tol_3d)? else {
                 continue;
             };
-            for wall in self.walls_across(original, b, f, inner)? {
-                let into = wall_rise(kernel, b, wall, crossing.point, normal, tol_3d)?;
-                if into.is_some_and(|into| into.abs() <= sine) {
-                    return Ok(true);
-                }
+            // the inner loop's binormal on `f` points into `f`, away from the region
+            let options = eu3::BinormalOptions::default();
+            let away = eu3::evaluate_binormal(kernel, b, e, middle, false, &options)?.binormal;
+            if into.dot(away) < 0.0 {
+                return Ok(true);
             }
         }
         Ok(false)

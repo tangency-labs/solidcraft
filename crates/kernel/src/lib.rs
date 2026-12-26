@@ -442,16 +442,18 @@ pub struct KeptRoundsScope;
 /// Every Offset Face this thread makes until the returned scope is dropped is told that the
 /// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
 /// faces they are bigger than ([`FilletOverflow::KeepEdges`]): one the move rolls again keeps
-/// them where it can (#30685). With none held, the rounds it rolls again roll past.
+/// them where it can (#30685). With none held, the rounds it rolls again roll past. `fillets` are
+/// the faces of the body a Fillet made, as the design's history says: a move whose edge passes such a
+/// round at a square boss's foot is refused, where a rib drawn with the same arc stays whole (#39445).
 #[must_use = "the rounds are named only while the scope is kept"]
-pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRoundsScope {
+pub fn kept_rounds_scope(faces: Vec<usize>, fillets: Vec<usize>) -> KeptRoundsScope {
     #[cfg(feature = "solidcore")]
     {
-        solidcraft_kernel_solidcore::kept_rounds_scope(faces)
+        solidcraft_kernel_solidcore::kept_rounds_scope(faces, fillets)
     }
     #[cfg(not(feature = "solidcore"))]
     {
-        let _ = faces;
+        let _ = (faces, fillets);
         KeptRoundsScope
     }
 }

@@ -744,7 +744,15 @@ fn call_with_copy(
             let mut s = copy_for_edit(&first()?)?;
             let (picked, order) = faces(&mut s, &p["faces"])?;
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
-            let r = offset::offset_faces(&s.body, &order, &picked, d);
+            // (solidcraft#39445: the faces the application said a fillet made, where it named any)
+            let fillets = match &p["fillets"] {
+                Value::Null => Vec::new(),
+                named => faces(&mut s, named)?.0,
+            };
+            let proved = solidcore_ops::Contract::Proved;
+            let r =
+                offset::offset_faces_keeping(&s.body, &order, &picked, &[], &fillets, d, proved)
+                    .map(|_| ());
             in_place(Slot { order: None, ..s }, r)
         }
         // A sheet's faces moved together, under the contract SolidCraft's adapter gives them

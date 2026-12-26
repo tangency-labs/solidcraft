@@ -280,6 +280,11 @@ const MARK_PICKED: i64 = -5;
 /// faces it is bigger than ([`FilletSession::set_keep_edges`]), put back keeping them. The
 /// caller marks its face before the move: the face itself does not say how it was made.
 pub const MARK_KEEP_EDGES: i64 = -6;
+/// Not in the fork (solidcraft#39445): a face a fillet made, marked by the caller before the move.
+/// The shape does not tell a fillet's round from the same arc drawn in a profile: a rib with a curved
+/// foot stays whole past the moved edge, while a boss's filleted foot is refused there
+/// (`LoopCrossing::RoundPastEdge`). A face without the mark is taken as drawn.
+pub const MARK_FILLET: i64 = -7;
 
 /// The mark of a moved face that goes onto the caller's surface `index`.
 const fn onto_code(index: usize) -> i64 {

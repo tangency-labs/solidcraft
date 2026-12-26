@@ -1944,10 +1944,11 @@ fn append_warning(warning: &mut Option<String>, note: String) {
 /// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
 /// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
-/// sweeps: `warning` then says so, once.
+/// sweeps: `warning` then says so, once. The kernel is told which rounds keep edges, and which
+/// faces a Fillet made ([`crate::naming::fillet_faces`]).
 fn offset_faces_noting(doc: &Document, mb: &ModelBody, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
     let body = &mb.body;
-    let _kept = kernel::kept_rounds_scope(rounds_keeping_edges(doc, mb));
+    let _kept = kernel::kept_rounds_scope(rounds_keeping_edges(doc, mb), crate::naming::fillet_faces(doc, mb));
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(

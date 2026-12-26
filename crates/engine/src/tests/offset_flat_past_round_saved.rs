@@ -22,6 +22,25 @@ fn a_flat_moved_past_a_round_by_0_71_0_is_kept_and_said() {
     assert!(matches!(errors.as_slice(), [one] if one.contains("add the round again")), "{errors:?}");
 }
 
+/// #39445: `offset-past-a-square-boss-round-0.71.0.sc`, saved by SolidCraft 0.71.0: a block 40 x 40 x 20
+/// with a boss 10 x 10 x 8 on it, the boss's foot rounded 1.5 out to x = 38.5, and the block's side
+/// moved in to x = 37.5 under the round, which 0.71.0 left whole: 30000 + 800 + 10 (1.5^2) (1 - pi/4).
+/// The design opens with that body, which the note says, and Undo shows the step refused.
+#[test]
+fn a_side_moved_under_a_square_boss_round_by_0_71_0_is_kept_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-past-a-square-boss-round-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let saved = 30_800.0 + 22.5 * (1.0 - PI / 4.0);
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("as it was saved"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
+    assert!(matches!(errors.as_slice(), [one] if one.contains("add the round again")), "{errors:?}");
+}
+
 /// A ball of radius `r` about the origin cut flat at z = `flat`, with a leg of radius `leg` along y
 /// joined to its side, the leg's top at z = `top`, and its foot rounded `round`.
 fn ball_with_leg(r: f64, flat: f64, [leg, top, round]: [f64; 3]) -> Session {

@@ -992,19 +992,30 @@ impl Brep {
     /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
     /// tori beside them that were extended and are on their own surface again.
     pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
-        self.offset_faces_keeping_rounds(faces, &[], distance)
+        self.offset_faces_keeping_rounds(faces, &[], &[], distance)
     }
 
     /// [`Brep::offset_faces_by_index`], the faces at `rounds` being rounds made keeping the far
     /// edges of the faces they are bigger than: one the move rolls again keeps them where it can.
+    /// The faces at `fillets` are those a Fillet made: past the moved face's edge such a round at a
+    /// boss's foot is refused, where the same arc drawn in a rib's profile stays whole
+    /// (solidcraft#39445).
     pub fn offset_faces_keeping_rounds(
         &self,
         faces: &[usize],
         rounds: &[usize],
+        fillets: &[usize],
         distance: f64,
     ) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, rounds, distance).map(|(b, kept)| (Brep::made_core(b), kept));
-        trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
+        let r = core::offset::offset_faces_by_index(self.core(), faces, rounds, fillets, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        let told = || {
+            let mut told = json!({"faces": traced_face_indices(faces), "distance": distance});
+            if !fillets.is_empty() {
+                told["fillets"] = traced_face_indices(fillets);
+            }
+            told
+        };
+        trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], told);
         r
     }
 

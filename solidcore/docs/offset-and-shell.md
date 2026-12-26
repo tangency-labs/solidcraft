@@ -836,9 +836,16 @@ What stands on the face past its moved edge keeps an underside on the face's sur
 over a drafted side does. Not so a round whose rail the face's moved outer edge crosses: it is tangent to the
 face there, so over such an underside it would thin to nothing along the rail. The moved face would
 have to run on and cut it, which the unmerged operation does not do, and the move is refused
-(`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A round on a boss whose
-sharp sides the edge crosses stays with the boss, and a hole widened under a round keeps the round
-whole.
+(`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A boss whose sharp sides the
+edge crosses is refused in the same way where the part past the edge has such a rail (one foot edge
+of a square boss rounded, `round_over_region`): the underside would run out to it. Only a round the
+caller names a fillet's is asked about there (`offset_faces_keeping`, `MARK_FILLET`): a rib whose
+profile is drawn with the same arc is the same body, and stays whole past the edge; so does every
+round where the caller names none. A boss whose own
+bottom edge is rounded is tangent to the face too, but its round leaves the foot outwards, so the
+underside runs on into it and the boss stays whole. With the rail on
+the face's own side of the edge, or a chamfer at the foot, the boss stays whole, and a hole widened
+under a round keeps the round whole.
 
 **Loops that come to touch.** A side drafted until its edge with the top touches a hole's rim
 leaves the top with two loops that touch at one point, T. The hole's wall and the drafted side

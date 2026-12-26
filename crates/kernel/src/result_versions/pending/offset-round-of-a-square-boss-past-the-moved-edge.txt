@@ -1,0 +1,1 @@
+offset: a face moved in under the foot edge of a square boss that a Fillet rounded, or past it, is refused where the round was left whole past the moved edge, thinning to nothing along its far side (#39445)

@@ -319,6 +319,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
+    let _kept = crate::offset_backend::kept_rounds_on(&healed);
     let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
     // (an Offset Face of several faces can come here more than once: the rounds of each move)
     let extended = match (&b.rounds_extended, &moved.rounds_extended) {
