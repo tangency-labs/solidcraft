@@ -9891,6 +9891,35 @@ fn a_sketch_from_a_section_needs_one_plane_and_something_to_cut() {
     assert!(s.active_sketch.is_some());
 }
 
+/// #40164: an older design can have construction planes called `XY` or `Top`, as the origin plane
+/// is. A cut square to Z is still sketched where it is: on the origin plane by the name left, and
+/// on a plane of its own when both are taken. The commands refuse such names today, so the test
+/// gives them by hand.
+#[test]
+fn a_sketch_from_a_section_is_made_beside_planes_named_like_the_origin_plane() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar"}));
+    for taken in ["XY", "Top"] {
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": "3 mm", "name": "Old plane"}));
+        s.doc_mut().features.iter_mut().find(|f| f.name == "Old plane").unwrap().name = taken.into();
+        for up in [1.0, -1.0] {
+            let made = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 2], "normal": [0, 0, up]}}));
+            let sketch = made["sketch"].as_u64().unwrap();
+            assert_areas(&profile_areas(&s, sketch), &[200.0]);
+            let plane = s.model.state().sketch(sketch).unwrap().plane;
+            let (z, normal) = (plane.origin.z, plane.normal());
+            assert!((z - 2.0).abs() < 1e-9 && normal.dist(cad_values::Vec3::Z * up) < 1e-9, "`{taken}` taken: at z = {z}, facing {normal:?}");
+            let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(sketch).unwrap().kind else { panic!("a sketch") };
+            // A cut that faces down is the same plane, flipped.
+            let offset = match plane {
+                solidcraft_doc::PlaneRef::Flipped { base, .. } => matches!(**base, solidcraft_doc::PlaneRef::Offset { .. }),
+                plane => matches!(plane, solidcraft_doc::PlaneRef::Offset { .. }),
+            };
+            assert_eq!(offset, taken == "XY", "`{taken}` taken too: {plane:?}");
+        }
+    }
+}
+
 /// #17996: a mesh body keeps Fit Curves to Mesh Section: its cut is left out, and said to be.
 #[test]
 fn a_sketch_from_a_section_leaves_a_mesh_body_out() {

@@ -160,9 +160,18 @@ fn stopped() -> bool {
     solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
 }
 
+/// The name a plane parameter takes for the origin plane `plane` (`XY`, `XZ` or `YZ`). An older
+/// design can have a construction plane of that name, which makes it ambiguous: then it is the
+/// origin plane's other name (`Top` for `XY`), or none when that one is taken too.
+fn origin_plane_name(s: &Session, plane: &'static str) -> Option<&'static str> {
+    let names = [Some(plane), super::features::origin_plane_alias(plane)];
+    names.into_iter().flatten().find(|name| super::features::plane_param(s, Some(&json!(name)), CMD).is_ok())
+}
+
 /// A new sketch on `cut` in the active component, left open. Square to one of the component's
-/// axes it is on that origin plane, moved by an offset that can be edited; else it is on a plane
-/// of its own with the cut's origin and axes. It faces the way the cut does.
+/// axes it is on that origin plane, moved by an offset that can be edited; else, or when the
+/// design has other planes of that plane's names, it is on a plane of its own with the cut's
+/// origin and axes. It faces the way the cut does.
 fn open_sketch(s: &mut Session, cut: &Plane, name: Option<String>) -> Result<u64> {
     let frame = s.active_component_frame();
     let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(CMD, "the active component's placement is singular"))?;
@@ -174,6 +183,7 @@ fn open_sketch(s: &mut Session, cut: &Plane, name: Option<String>) -> Result<u64
         let flip = faces(-plane.normal());
         (flip || faces(plane.normal())).then(|| (name, plane.height(own.origin), flip))
     });
+    let square = square.and_then(|(plane, height, flip)| Some((origin_plane_name(s, plane)?, height, flip)));
     let mut params = match square {
         Some((plane, height, flip)) => {
             let mut params = json!({"plane": plane, "flip": flip});
