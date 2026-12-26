@@ -2847,6 +2847,120 @@ fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
     }
 }
 
+#[test]
+fn curve_closest_point_resolves_exact_distance_across_kinds() {
+    // Line segment clipped to [0.25, 0.75]
+    let line = CurveEval::new(&Curve::Line {
+        start: [0.0, 0.0, 0.0],
+        end: [10.0, 0.0, 0.0],
+    })
+    .unwrap();
+    let (d, p) = line
+        .closest_point([0.25, 0.75], Vec3::new(1.0, 3.0, 4.0))
+        .unwrap();
+    assert!((p - Vec3::new(2.5, 0.0, 0.0)).len() < 1e-12);
+    assert!((d - (1.5_f64 * 1.5 + 9.0 + 16.0).sqrt()).abs() < 1e-12);
+
+    // Concentric R=20.0 and R=20.00025 circles at half-step angle pi/512
+    let frame = Frame {
+        origin: [0.0, 0.0, 10.0],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let inner = CurveEval::new(&Curve::Circle {
+        frame: frame.clone(),
+        radius: 20.0,
+    })
+    .unwrap();
+    let outer = CurveEval::new(&Curve::Circle {
+        frame,
+        radius: 20.00025,
+    })
+    .unwrap();
+    let theta = std::f64::consts::PI / 512.0;
+    let (s, c) = det::sin_cos(theta);
+    let q = Vec3::new(20.0 * c, 20.0 * s, 10.0);
+    let (d_in, _) = inner.closest_point([0.0, TAU], q).unwrap();
+    let (d_out, _) = outer.closest_point([0.0, TAU], q).unwrap();
+    assert!(d_in < 1e-12, "inner distance {d_in}");
+    assert!((d_out - 0.00025).abs() < 1e-12, "outer distance {d_out}");
+
+    // Partial arc clamps to endpoints when the angle lies outside the arc
+    let (d_arc, p_arc) = inner
+        .closest_point([0.5, 1.5], Vec3::new(20.0, 0.0, 10.0))
+        .unwrap();
+    let end0 = inner.point(0.5).unwrap();
+    assert!((p_arc - end0).len() < 1e-12);
+    assert!((d_arc - end0.dist(Vec3::new(20.0, 0.0, 10.0))).abs() < 1e-12);
+
+    // Rational quadratic spline (exact quarter circle of radius 20)
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let spline = CurveEval::new(&Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![
+            [20.0, 0.0, 10.0, 1.0],
+            [20.0 * w, 20.0 * w, 10.0 * w, w],
+            [0.0, 20.0, 10.0, 1.0],
+        ],
+    })
+    .unwrap();
+    let (d_sp, _) = spline.closest_point([0.0, 1.0], q).unwrap();
+    assert!(d_sp < 1e-11, "rational spline circle distance {d_sp}");
+
+    // Polyline
+    let poly = CurveEval::new(&Curve::Polyline {
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+    })
+    .unwrap();
+    let (d_poly, p_poly) = poly
+        .closest_point([0.0, 2.0], Vec3::new(10.0, 4.0, 3.0))
+        .unwrap();
+    assert!((p_poly - Vec3::new(10.0, 4.0, 0.0)).len() < 1e-12);
+    assert!((d_poly - 3.0).abs() < 1e-12);
+
+    // Non-finite inputs return None
+    assert!(inner.closest_point([f64::NAN, TAU], q).is_none());
+    assert!(inner
+        .closest_point([0.0, TAU], Vec3::new(f64::INFINITY, 0.0, 0.0))
+        .is_none());
+
+    // Steep wavy cubic B-spline (48 waves, 3.5 mm amplitude over 100 mm, plus 120 waves):
+    // per-span sampling finds exact distance 0 everywhere along the curve instead of missing dips.
+    for waves in [48usize, 120usize] {
+        let pts_per_wave = 8usize;
+        let n_ctrl = waves * pts_per_wave + 1;
+        let degree = 3usize;
+        let mut ctrl = Vec::with_capacity(n_ctrl);
+        for k in 0..n_ctrl {
+            let u = k as f64 / (n_ctrl - 1) as f64;
+            let x = 100.0 * u;
+            let angle = TAU * (k as f64) / (pts_per_wave as f64);
+            let y = 20.0 + 3.5 * det::sin(angle);
+            ctrl.push([x, y, 0.0]);
+        }
+        let interior = n_ctrl - degree - 1;
+        let mut knots = vec![0.0; degree + 1];
+        for i in 1..=interior {
+            knots.push(i as f64 / (interior + 1) as f64);
+        }
+        knots.extend(std::iter::repeat_n(1.0, degree + 1));
+        let wavy = CurveEval::new(&Curve::Spline {
+            knots,
+            points: ctrl,
+        })
+        .unwrap();
+        for k in 0..=400 {
+            let t = k as f64 / 400.0;
+            let on_curve = wavy.point(t).unwrap();
+            let (d, p) = wavy.closest_point([0.0, 1.0], on_curve).unwrap();
+            assert!(
+                d < 1e-11,
+                "wavy spline ({waves} waves) at t={t}: d={d}, p={p:?}"
+            );
+        }
+    }
+}
+
 /// A point off a surface along its normal has its foot where it left it; one moved sideways as
 /// well (by 0.5, far past the 1e-9 reach) has not, so a projection clamped onto a boundary is
 /// told from a true foot. Read on a cylinder at a general (u, v): the normal there is

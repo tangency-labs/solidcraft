@@ -2609,6 +2609,7 @@ mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
+mod rim_round_moves_to_picked_rim_saved;
 mod ring_sliver_saved;
 mod robustness;
 mod round_beside_seam_saved;
