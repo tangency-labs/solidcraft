@@ -847,6 +847,12 @@ pub fn tr_engine_error(error: &str) -> String {
     if text == "a closed curve needs two crossings to trim" {
         return tr!("sketch.error.closed_curve_two_crossings").to_string();
     }
+    if let Some(id) = text
+        .strip_prefix("point `")
+        .and_then(|rest| rest.strip_suffix("` is projected and follows its source: change the source, or use Break Link on it first"))
+    {
+        return tr!("sketch.error.point_is_projected_follows_source", id = id);
+    }
     if let Some(id) = point_error_id(text, "projected") {
         return tr!("sketch.error.point_is_projected", id = id);
     }
@@ -1153,6 +1159,13 @@ mod tests {
         assert_eq!(
             super::tr_engine_error("invalid parameters for `sketch.move`: point `p8` is projected and cannot move"),
             "Der Punkt `p8` ist projiziert und kann nicht verschoben werden"
+        );
+        // #35219: the refusal names the way out, and so does its translation.
+        assert_eq!(
+            super::tr_engine_error(
+                "invalid parameters for `sketch.scale`: point `p2` is projected and follows its source: change the source, or use Break Link on it first"
+            ),
+            "Der Punkt `p2` ist projiziert und folgt seiner Quelle: Ändern Sie die Quelle oder wenden Sie zuerst Verknüpfung trennen auf ihn an"
         );
         assert_eq!(super::tr_engine_error("point `origin` is fixed and cannot move"), "Der Punkt `origin` ist fest und kann nicht verschoben werden");
         assert_eq!(super::tr_engine_error("another error"), "another error");
