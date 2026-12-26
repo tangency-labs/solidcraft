@@ -14808,6 +14808,85 @@ fn walls_on_the_outside_of_a_bend_are_left_open_and_unfold() {
     assert!(rel(volume(&mut s), formed) < 1e-6);
 }
 
+/// A guard in the default rule (T 2.5, R 2.5, K 0.44): a web 100 wide between two sides 40 long that
+/// slope at 60°, 60 deep, with a lip `lip` high at 50° on the three edges at one end, then a return
+/// 12 high at 60° on the far edges of the three lips. Each return is picked on its lip's inner
+/// face: out along the lip and in through the sheet from the lip's outer sharp.
+fn guard_with_returns(lip: f64) -> Session {
+    let mut s = Session::default();
+    let (sin, cos) = 60f64.to_radians().det_sin_cos();
+    let (x, y) = (50.0 + 40.0 * cos, 40.0 * sin);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.line", json!({"points": [[-x, y], [-50.0, 0.0], [50.0, 0.0], [x, y]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Section", "curves": ["l1", "l2", "l3"], "distance": 60}));
+    // The middle of each edge at the end, x and z, and the way its lip folds.
+    let walls = [((-50.0 - x) / 2.0, -y / 2.0, sin, -cos), (0.0, 0.0, 0.0, -1.0), ((50.0 + x) / 2.0, -y / 2.0, -sin, -cos)];
+    let edges = walls.map(|(x, z, _, _)| [x, 60.0, z]);
+    run(&mut s, "sheet.flange", json!({"edges": edges, "angle": 50, "height": lip}));
+    let (sin, cos) = 50f64.to_radians().det_sin_cos();
+    let (out, down) = (lip * cos - 2.5 * sin, lip * sin + 2.5 * cos - 2.5);
+    let far = walls.map(|(x, z, dx, dz)| [x + dx * down, 60.0 + out, z + dz * down]);
+    run(&mut s, "sheet.flange", json!({"edges": far, "angle": 60, "height": 12}));
+    s
+}
+
+/// #39732: returns on the short lips of a guard leave it in one piece. A return's bend runs along
+/// its lip's own, so it never meets the web's bend to a side, but where the lip was short enough
+/// to bring the two near each other they were taken for flanges that meet at a corner on the
+/// outside of the lip's bend. Setting them back there cut a strip off the web's whole end, and the
+/// lips with it. By hand: the web's two bends run from the open end to where the lips' bends start,
+/// (R + T)·tan(25°) short of the 60 mm; and the solid is the flat at 2.5 mm thick, with each bend
+/// worth θ·T·(R + T/2) of section in place of the θ·T·(R + K·T) it has in the flat.
+#[test]
+fn returns_on_short_lips_leave_a_guard_in_one_piece() {
+    for lip in [9.0, 12.0, 13.0, 20.0] {
+        let mut s = guard_with_returns(lip);
+        assert!(no_errors_or_warnings(&s), "lip {lip}: {:?}", s.model.results);
+        {
+            let state = s.model.state();
+            let body = &state.bodies[0].body;
+            assert!(body.validity().is_empty() && body.shell_count() == 1, "lip {lip}: {} shells", body.shell_count());
+        }
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "lip {lip}: one blank: {f}");
+        let bends: Vec<(f64, f64)> = f["bends"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|b| (b["angle_deg"].as_f64().unwrap_or(f64::NAN).to_radians(), b["length"].as_f64().unwrap_or(f64::NAN)))
+            .collect();
+        assert_eq!(bends.len(), 8, "lip {lip}: {bends:?}");
+        let whole = 60.0 - 5.0 * 25f64.to_radians().det_tan();
+        assert!(bends[..2].iter().all(|b| (b.1 - whole).abs() < 1e-6), "lip {lip}: {bends:?} for {whole}");
+        let gained: f64 = bends.iter().map(|(angle, length)| angle * 2.5 * (0.5 - 0.44) * 2.5 * length).sum();
+        let want = flat_area(&f) * 2.5 + gained;
+        assert!(rel(volume(&mut s), want) < 1e-7, "lip {lip}: {} for {want}", volume(&mut s));
+    }
+}
+
+/// `sheet-return-on-short-lip-0.72.0.sc`, saved by 0.72.0: [`guard_with_returns`] with lips of 12,
+/// which that release left in three pieces (#39732). Opened as saved and with its results at this
+/// build's numbers (where only the salt rebuilds it), it shows the saved pieces, says the body came
+/// out differently, and the rebuilt guard is one piece.
+#[test]
+fn a_guard_in_pieces_saved_by_0_72_0_rebuilds_in_one() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-return-on-short-lip-0.72.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let shells = |s: &Session| s.model.state().bodies[0].body.shell_count();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(shells(&s), 3, "{file:?}: as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Body1 came out differently"), "{file:?}: {said:?}");
+        run(&mut s, "timeline.use_rebuilt", json!({}));
+        assert!(no_errors_or_warnings(&s), "{file:?}: {:?}", s.model.results);
+        assert_eq!(shells(&s), 1, "{file:?}: rebuilt");
+        assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1), "{file:?}");
+    }
+}
+
 /// A 60 x 100 x 1 mm plate (R 1, K 0.4) with a ramp 80 long at 30° on its far edge, then a run
 /// 100 long bent back 30°: a Z-shaped riser.
 fn riser(s: &mut Session) {

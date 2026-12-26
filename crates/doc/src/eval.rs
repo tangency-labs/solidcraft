@@ -5612,6 +5612,20 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // join's (#34234): they rebuild once.
         "flange-keeps-corner-join-gap-34234".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+    ) {
+        // Saved returns on short lips could cut the lips off the panel they stand on, as if the
+        // return met that panel's other bends at a corner (#39732): they rebuild once, so a
+        // design that comes out differently says so.
+        "sheet-return-on-a-short-lip-39732".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetRecognize { face: None, .. }) {
         // Saved sheet-metal recognitions with no picked start face predating outer-outline and
         // hole-count start-face ranking (#35292) rebuild once, with the features after them.
