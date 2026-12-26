@@ -399,12 +399,19 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             }
         }
     }
+    // The middle of the turn a loop takes up. Not the mean of its corners, which lie close
+    // together round a notch: on a wall of over half a turn that is past the turn of a hole at the
+    // other end (#40578).
+    let middle = |uses: &[UseChart]| {
+        let turns = || uses.iter().flat_map(|u| &u.chart).map(|c| c.y);
+        turns().fold(f64::INFINITY, f64::min).midpoint(turns().fold(f64::NEG_INFINITY, f64::max))
+    };
+    let round_at = middle(&uses);
     let mut holes = Vec::new();
     for (mut hole, mut hole_uses) in it {
         if shape.angular() {
             // A hole is unwrapped on its own: bring it to the turn the outline is on.
-            let mean = |l: &Loop2| l.segs.iter().map(|s| s.start().y).sum::<f64>() / l.segs.len().max(1) as f64;
-            let shift = ((mean(&outer) - mean(&hole)) / tau).round() * tau;
+            let shift = ((round_at - middle(&hole_uses)) / tau).round() * tau;
             if shift != 0.0 {
                 hole = solidcraft_feature_sheet_metal::Rigid2::shifted(Vec2::new(0.0, shift)).loop2(&hole);
                 for u in &mut hole_uses {
@@ -2990,6 +2997,40 @@ fn read_surfaces(
         }
     }
 
+    // Recognizing, a hole in a curved wall is cut straight through as the sheet's face has it, and
+    // only a flat wall's pockets are kept: say where the body has anything else, on either side.
+    let mut roll_notes = Vec::new();
+    let curved = order.iter().filter(|f| shaped.get(*f).is_some_and(Shape::angular)).map(|f| (*f, false));
+    for (f, bend) in curved.chain(modelled.iter().flat_map(|m| m.rolls.iter().map(|f| (*f, true)))) {
+        // The other side may be several faces: a face split in two is level with itself.
+        let back = behind(f).and_then(|(_, h, _)| probe(h));
+        let backs: Vec<usize> = (0..count)
+            .filter(|g| back.zip(probe(*g)).and_then(|(h, g)| level_of(&h, &g, tol)).is_some_and(|(d, same)| same && d.abs() <= tol * 10.0))
+            .collect();
+        for (g, front) in std::iter::once((f, true)).chain(backs.iter().map(|g| (*g, false))) {
+            for (edges, what) in openings.get(g).into_iter().flatten() {
+                // Every wall of a plain hole runs from the one side to the other.
+                let plain = |e: &usize| pair(*e).is_some_and(|(x, y)| backs.iter().any(|h| touches(if x == f { y } else { x }, *h)));
+                let (kind, became) = match what {
+                    Opening::Raised(..) => continue,
+                    Opening::Through if !front || edges.iter().all(plain) => continue,
+                    Opening::Through => ("hole", "changes size on its way through: it is cut as wide as on the sheet's face"),
+                    Opening::Recess(_) | Opening::Open if front && (bend || matches!(what, Opening::Open)) => {
+                        ("pocket", "is cut right through: only a flat wall keeps its pockets")
+                    }
+                    Opening::Recess(_) | Opening::Open => {
+                        ("pocket", "is filled in, with any hole through its floor: only a flat wall keeps its pockets")
+                    }
+                };
+                let p = edges.first().and_then(|e| middle_of(*e)).unwrap_or_default();
+                let note = format!("the {kind} at {} in a curved wall {became}", at(p));
+                if !roll_notes.contains(&note) {
+                    roll_notes.push(note);
+                }
+            }
+        }
+    }
+
     let mut model = Sheet { thickness: t, k_factor: rule.k_factor, panels, joints, corners: Vec::new(), cuts: Vec::new() };
     // The corners of an opening that two walls meet at, cut on their diagonals (see
     // `cut_opening_corners`); the joints' lists follow the rips it takes out.
@@ -3066,6 +3107,7 @@ fn read_surfaces(
             at(p)
         ));
     }
+    notes.extend(roll_notes);
     // Where the rule's tooling changes the body, say so.
     if let Some(own) = own.filter(|own| (own - t).abs() > tol) {
         notes.insert(0, format!("the body is {own:.3} mm thick: the sheet is the rule's {t:.3} mm"));
@@ -6335,6 +6377,130 @@ mod tests {
         let got = extent_across(&arch, (Vec2::new(-1.0, 1.0), Vec2::X));
         assert!(got.is_some_and(|g| near(g, (3.0 - reach, 3.0 + reach))), "{got:?}");
         assert_eq!(extent_across(&arch, (Vec2::new(-1.0, 3.0), Vec2::X)), None);
+    }
+
+    /// #40578: a round hole in a roll is one closed edge of its face, and the curve through its
+    /// points came out empty, so the hole was lost. Half a cone, outside radius 60 − 3z/4 (its side
+    /// leaning atan 3/4 to its axis), 1 thick, drilled along y at x = 3, z = 20, radius 4. At
+    /// height z the drill takes asin((3 + w)/ρ) − asin((3 − w)/ρ) of a turn, w = √(16 − (z − 20)²),
+    /// and a millimetre of height is 5/4 along the side; the sheet's radius falls by 4/5 of the
+    /// depth, so what is under dθ ds is (ρ − 2/5) dθ ds. The flat is the middle surface's (a roll's
+    /// K is 0.5): the volume over the thickness of 1. A slanted hole through a half pipe takes its
+    /// upright area over the cosine of the slant. A round hole has two walls, as in a flat sheet.
+    #[test]
+    fn a_round_hole_in_a_roll_is_kept_slanted_or_in_a_cone() {
+        use cad_values::Plane;
+        use solidcraft_geom::Region2Geom;
+        use solidcraft_kernel::{BoolOp, boolean, cylinder, extrude, revolve};
+
+        use super::{ConvertRule, ReliefShape, SheetFaces, SurfaceSheet, convert_surfaces};
+        use crate::{IDENTITY, ModelBody};
+
+        let rule = ConvertRule {
+            thickness: 1.0,
+            k_factor: 0.5,
+            bend_radius: 1.0,
+            gap: 0.1,
+            corner_relief: ReliefShape::Round,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let profile = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(60.0, 0.0), Vec2::new(30.0, -40.0), Vec2::new(29.2, -39.4), Vec2::new(59.2, 0.6)]),
+            holes: Vec::new(),
+        };
+        let cone = revolve(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::new(0.0, -1.0), PI).unwrap().remove(0);
+        let ring = |r: f64, sweep: f64| Seg2::Arc { center: Vec2::ZERO, radius: r, start: -sweep / 2.0, sweep };
+        let side = |a: f64, b: f64| Seg2::Line { a: Vec2::new(0.0, a), b: Vec2::new(0.0, b) };
+        let outline = Loop2 { segs: vec![ring(22.0, PI), side(22.0, 21.0), ring(21.0, PI).reversed(), side(-21.0, -22.0)] };
+        let pipe = extrude(&Plane::XY, &[Region2 { outer: outline, holes: Vec::new() }], 0.0, 60.0).unwrap().remove(0);
+        // The midpoint rule over w = r cos u, which the integrands are periodic in.
+        let n = 512;
+        let over = |f: &dyn Fn(f64, f64) -> f64| -> f64 {
+            (0..n).map(|k| (PI * ((f64::from(k) + 0.5) / f64::from(n) - 0.5)).det_sin_cos()).map(|(sin, cos)| f(sin, cos) * PI / f64::from(n)).sum()
+        };
+        let taken = over(&|sin, cos| {
+            let (rho, w) = (60.0 - 0.75 * (20.0 + 4.0 * sin), 4.0 * cos);
+            (((3.0 + w) / rho).det_asin() - ((3.0 - w) / rho).det_asin()) * (rho - 0.4) * 1.25 * 4.0 * cos
+        });
+        let upright = over(&|sin, cos| 2.0 * 9.0 * cos * cos / (22.0_f64 * 22.0 - (2.0 + 3.0 * sin) * (2.0 + 3.0 * sin)).sqrt());
+        let (sin, cos) = 0.4_f64.det_sin_cos();
+        let cases = [
+            ("cone", cone, (Vec3::new(3.0, 0.0, 20.0), Vec3::new(0.0, 1.0, 0.0), 4.0), PI * 50.0 * 44.6 - taken),
+            ("slanted", pipe, (Vec3::new(0.0, 2.0, 25.0), Vec3::new(cos, 0.0, sin), 3.0), 21.5 * (PI * 60.0 - upright / cos)),
+        ];
+        for (name, body, (from, way, r), want) in cases {
+            let drill = cylinder(from, way, r, 80.0).unwrap();
+            let mb = ModelBody::new(name.into(), boolean(&body, &drill, BoolOp::Cut).unwrap().unwrap(), 1);
+            let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+            assert!(conv.notes.is_empty(), "{name}: {:?}", conv.notes);
+            let (sheet, solid) = SurfaceSheet::converted(name, "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
+            assert!(solid.validity().is_empty() && solid.face_count() == 8, "{name}: {:?}, {} faces", solid.validity(), solid.face_count());
+            let v = solidcraft_kernel::measure_mass(&solid).unwrap().volume;
+            assert!((v - want).abs() < 2e-3, "{name}: {v} vs {want}");
+            let flat = sheet.regions[0].area();
+            assert!(sheet.regions.len() == 1 && sheet.regions[0].holes.len() == 1 && (flat - want).abs() < 2e-3, "{name}: flat {flat} vs {want}");
+        }
+    }
+
+    /// A hole at the far end of a wide roll from a notch is brought to the outline's turn (#40578):
+    /// read by the mean of the outline's corners, most of them round the notch, it lay a turn off,
+    /// and "a cut-out of the flat lost its piece". 280° of a pipe, radii 21 and 22, 60 long, a drill
+    /// of radius 4 square to the axis through the middle of one straight end, one of radius 3 a
+    /// quarter turn and more past the pipe's middle. What a drill of radius r takes of the turned
+    /// face is ∫ 2r² cos²u / √(22² − r² sin²u) du, the notch half of it; a square millimetre of the
+    /// face in angle and length is 21.5 of volume and, K being 0.5, of the flat.
+    #[test]
+    fn a_hole_far_from_a_notch_in_a_wide_roll_is_kept() {
+        use cad_values::Plane;
+        use solidcraft_geom::Region2Geom;
+        use solidcraft_kernel::{BoolOp, boolean, cylinder, extrude};
+
+        use super::{ConvertRule, ReliefShape, SheetFaces, SurfaceSheet, convert_surfaces};
+        use crate::{IDENTITY, ModelBody};
+
+        let rule = ConvertRule {
+            thickness: 1.0,
+            k_factor: 0.5,
+            bend_radius: 1.0,
+            gap: 0.1,
+            corner_relief: ReliefShape::Round,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let (end, far) = (140.0_f64.to_radians(), 110.0_f64.to_radians());
+        let way = |a: f64| Vec2::new(a.det_cos(), a.det_sin());
+        let ring = |r: f64| Seg2::Arc { center: Vec2::ZERO, radius: r, start: -end, sweep: 2.0 * end };
+        let side = |a: f64, from: f64, to: f64| Seg2::Line { a: way(a) * from, b: way(a) * to };
+        let outline = Loop2 { segs: vec![ring(22.0), side(end, 22.0, 21.0), ring(21.0).reversed(), side(-end, 21.0, 22.0)] };
+        let pipe = extrude(&Plane::XY, &[Region2 { outer: outline, holes: Vec::new() }], 0.0, 60.0).unwrap().remove(0);
+        let n = 512;
+        let taken = |r: f64| -> f64 {
+            (0..n)
+                .map(|k| (PI * ((f64::from(k) + 0.5) / f64::from(n) - 0.5)).det_sin_cos())
+                .map(|(sin, cos)| 2.0 * r * r * cos * cos / (22.0 * 22.0 - r * r * sin * sin).sqrt() * PI / f64::from(n))
+                .sum()
+        };
+        let want = 21.5 * (2.0 * end * 60.0 - taken(4.0) / 2.0 - taken(3.0));
+        for s in [1.0, -1.0] {
+            let mut body = pipe.clone();
+            for (a, r) in [(s * end, 4.0), (-s * far, 3.0)] {
+                let drill = cylinder(Vec3::new(0.0, 0.0, 30.0), Vec3::new(a.det_cos(), a.det_sin(), 0.0), r, 40.0).unwrap();
+                body = boolean(&body, &drill, BoolOp::Cut).unwrap().unwrap();
+            }
+            let mb = ModelBody::new("Pipe".into(), body, 1);
+            let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+            let (sheet, solid) = SurfaceSheet::converted("Pipe", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
+            assert!(solid.validity().is_empty(), "{:?}", solid.validity());
+            let v = solidcraft_kernel::measure_mass(&solid).unwrap().volume;
+            assert!((v - want).abs() < 2e-3, "{v} vs {want}");
+            let flat = sheet.regions[0].area();
+            assert!(sheet.regions[0].holes.len() == 1 && (flat - want).abs() < 2e-3, "flat {flat} vs {want}");
+        }
     }
 
     /// #21829: a cone frustum roll must be recognized and converted at any sweep angle (not only

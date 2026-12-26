@@ -58,24 +58,26 @@ type Run = Vec<Seg2>;
 const ONE_FACE: f64 = 1.001e-5;
 
 /// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
-/// one smooth curve is two.
+/// one smooth curve, or has one corner (a teardrop), is two: an edge's ends are two points.
 fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Option<Vec<ConvertedEdge>>)> {
     let source = if charge_sources(work, source, 2, false) { source } else { &[] };
     let free = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
     let smooth = |a: &Seg2, b: &Seg2| free(a) && free(b) && a.end_tangent().dot(b.start_tangent()) > 1.0 - 1e-9;
     let n = segs.len();
     let joins = |i: usize| segs.get((i + n - 1) % n).zip(segs.get(i)).is_some_and(|(a, b)| smooth(a, b));
-    let Some(first) = (0..n).find(|i| !joins(*i)) else {
-        let (head, tail) = segs.split_at(n / 2);
-        return [(head, 0), (tail, n / 2)]
+    let mut corners = (0..n).filter(|i| !joins(*i));
+    let first = corners.next().unwrap_or(0);
+    if corners.next().is_none() {
+        return [0..n / 2, n / 2..n]
             .into_iter()
-            .filter(|(r, _)| !r.is_empty())
-            .map(|(r, start)| {
-                let tags = (start..start + r.len()).map(|k| source.get(k).cloned().flatten()).collect::<Vec<_>>();
-                (r.to_vec(), union_sources(&tags, work))
+            .filter(|half| !half.is_empty())
+            .map(|half| {
+                let at = || half.clone().map(|k| (first + k) % n);
+                let tags = at().map(|i| source.get(i).cloned().flatten()).collect::<Vec<_>>();
+                (at().filter_map(|i| segs.get(i).copied()).collect(), union_sources(&tags, work))
             })
             .collect();
-    };
+    }
     let mut out: Vec<Run> = Vec::new();
     let mut tags: Vec<Vec<Option<Vec<ConvertedEdge>>>> = Vec::new();
     for k in 0..n {
@@ -1188,6 +1190,24 @@ mod tests {
         let f = Folded { dev: &dev, fold: Some(&folded), flat: None, t: 2.0 };
         let e = f.edges(Piece::Zone(0), &run).err().map(|e| e.to_string()).unwrap_or_default();
         assert_eq!(e, "an edge of the folded sheet bends too much to follow");
+    }
+
+    /// A loop with one corner (#40578), half a figure of eight, (sin u, sin 2u / 2), whose corner at
+    /// the origin is a right angle, is two runs that part at that corner and halfway round, where
+    /// (1, 0) is: one run would end where it starts, no edge to the kernel ("a degenerate edge").
+    #[test]
+    fn a_loop_with_one_corner_is_two_runs() {
+        let points: Vec<Vec2> =
+            (0..=16).map(|k| std::f64::consts::PI * f64::from(k % 16) / 16.0).map(|u| Vec2::new(u.det_sin(), (2.0 * u).det_sin() / 2.0)).collect();
+        let segs = solidcraft_feature_sheet_metal::curve_through(&points);
+        for turned in [0, 5] {
+            let mut segs = segs.clone();
+            segs.rotate_left(turned);
+            let got = runs(&segs, &[], &mut FlatWork::new());
+            let ends: Vec<(Vec2, Vec2)> = got.iter().filter_map(|(r, _)| Some((r.first()?.start(), r.last()?.end()))).collect();
+            let [(a, b), (c, d)] = ends.as_slice() else { panic!("two runs: {ends:?}") };
+            assert!(a.len() < 1e-12 && d.len() < 1e-12 && b.dist(Vec2::X) < 1e-12 && c.dist(Vec2::X) < 1e-12, "{ends:?}");
+        }
     }
 
     // Finding a cell edge's twin (#28138): [`Twins::shared`] goes through the lines that start in

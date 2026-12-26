@@ -129,6 +129,160 @@ fn a_roll_keeps_its_modeled_radius() {
     assert!(same_size(got, (across, 60.0), 1e-6), "{got:?} vs {across}");
 }
 
+/// What a round hole of radius `r`, drilled square to the axis of a roll of radius `big` and `y`
+/// off it, takes of the roll's face: its area in angle and length, and that area's middle angle.
+/// Where the drill is at height h = y + r sin u the hole is 2r cos u long and the angle is
+/// asin(h / big), so dθ = r cos u du / √(big² − h²). The integrand runs on periodically in u, so
+/// the midpoint rule is exact to rounding.
+fn drilled(big: f64, y: f64, r: f64) -> (f64, f64) {
+    let (n, mut area, mut turned) = (256, 0.0, 0.0);
+    for k in 0..n {
+        let (sin, cos) = (PI * ((f64::from(k) + 0.5) / f64::from(n) - 0.5)).det_sin_cos();
+        let h = y + r * sin;
+        let part = 2.0 * r * r * cos * cos / (big * big - h * h).sqrt() * PI / f64::from(n);
+        area += part;
+        turned += part * (h / big).det_asin();
+    }
+    (area, turned / area)
+}
+
+/// A half pipe, radii 20 and 22 about z and 60 long, on the side of +x, with round holes (y, z,
+/// radius) drilled through it along x.
+fn half_pipe(holes: &[(f64, f64, f64)]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, -22], "through": [22, 0], "end": [0, 22]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, -20], "through": [20, 0], "end": [0, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -22], [0, -20]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 22], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 60, "body_name": "Pipe"}));
+    for (y, z, r) in holes {
+        run(&mut s, "solid.cylinder", json!({"base": [10, y, z], "axis": "X", "radius": r, "height": 20, "operation": "cut"}));
+    }
+    s
+}
+
+/// #40578: a round hole in a rolled wall is one closed edge of its face, and the curve through
+/// its points came out empty: Convert filled the hole in without a word, Recognize refused the
+/// body. The sheet is the rule's 2.5 (then 3) in from the face of radius 22, its hole's walls
+/// square to the face, so a hole takes (22² − (22 − T)²)/2 times its area in angle and length
+/// (see [`drilled`]). In the flat a roll's K is 0.5: the hole's area is that times the neutral
+/// radius, 22 − T/2, its middle as far along the axis as it was drilled and that radius times its
+/// middle angle round from the pipe's.
+#[test]
+fn a_round_hole_in_a_curved_wall_is_kept() {
+    let sheet = |t: f64, holes: &[(f64, f64, f64)]| {
+        let gone: f64 = holes.iter().map(|(y, _, r)| drilled(22.0, *y, *r).0).sum();
+        (22.0 * 22.0 - (22.0 - t) * (22.0 - t)) / 2.0 * (PI * 60.0 - gone)
+    };
+    let three = [(0.0, 12.0, 3.0), (5.0, 30.0, 2.0), (-8.0, 45.0, 4.0)];
+    for holes in [&[(0.0, 24.0, 3.0)][..], &[(9.0, 24.0, 4.0)], &three] {
+        let mut s = half_pipe(holes);
+        rule(&mut s, "Test", 2.5, 0.5, 2.5, 0.5);
+        let drawn = volume(&mut s);
+        let made = ConvertRule { thickness: 2.5, k_factor: 0.5, bend_radius: 2.5, ..TEST };
+        let state = s.model.state();
+        let mb = state.body("Pipe").unwrap_or_else(|| panic!("no pipe"));
+        for faces in [SheetFaces::Picked(&[Vec3::new(22.0, 0.0, 5.0)]), SheetFaces::Sheet { face: None, skip: &[] }] {
+            let c = convert_surfaces(mb, &fixed(made), &[], faces, &[], false, &solidcraft_doc::IDENTITY).unwrap_or_else(|e| panic!("{e}"));
+            let flat = c.flat().unwrap_or_else(|e| panic!("{e}"));
+            let [one] = flat.as_slice() else { panic!("one piece: {flat:?}") };
+            let mut cut: Vec<_> = one.holes.iter().map(|h| (h.centroid(), h.signed_area().abs())).collect();
+            cut.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+            assert_eq!(cut.len(), holes.len());
+            for ((c, area), (y, z, r)) in cut.iter().zip(holes) {
+                let (a, turned) = drilled(22.0, *y, *r);
+                assert!((area - 20.75 * a).abs() < 1e-4 * area, "{area} vs {}", 20.75 * a);
+                assert!((c.x - z).abs() < 1e-3 && (c.y - 20.75 * turned).abs() < 1e-3, "{c:?} vs ({z}, {})", 20.75 * turned);
+            }
+        }
+        // Through the commands: converted, undone, redone, under a thicker rule, opened again.
+        let holds = |s: &mut Session, want: f64, what: &str| {
+            let m = run(s, "inspect.measure", json!({}));
+            let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+            assert!((v - want).abs() < 1e-2, "{what}: {v} vs {want}");
+        };
+        run(&mut s, "sheet.convert", json!({"body": "Pipe", "face": [22, 0, 5]}));
+        holds(&mut s, sheet(2.5, holes), "converted");
+        let faces = run(&mut s, "inspect.measure", json!({}))["total"]["faces"].as_u64();
+        assert_eq!(faces, Some(6 + 2 * holes.len() as u64), "the six of the plain sheet and two walls a hole, as in a flat one");
+        run(&mut s, "edit.undo", json!({}));
+        holds(&mut s, drawn, "undone");
+        run(&mut s, "edit.redo", json!({}));
+        holds(&mut s, sheet(2.5, holes), "redone");
+        rule(&mut s, "Test", 3.0, 0.5, 2.5, 0.5);
+        holds(&mut s, sheet(3.0, holes), "thicker");
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("pipe.sc").to_string_lossy().to_string();
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": path}));
+        holds(&mut again, sheet(3.0, holes), "opened again");
+    }
+}
+
+/// A round hole of radius 1.5 through a modelled bend (T 2, radii 3 and 5), drilled along its
+/// diagonal, is a cut-out of the bend zone when the L is recognized (#40578): 2 · 60 · (35 + 55)
+/// of legs and (5² − 3²)/2 · 60 π/2 of bend, less (5² − 3²)/2 times the hole's area in angle and
+/// length. It was refused, "loop 2 is empty".
+#[test]
+fn a_round_hole_in_a_modelled_bend_is_kept() {
+    let mut s = Session::default();
+    rule(&mut s, "Test", 2.0, 0.5, 3.0, 0.5);
+    bent_section(&mut s, &[(0.0, 40.0), (0.0, 0.0), (60.0, 0.0)], 2.0, 3.0, 60.0);
+    let half = SQRT_2 / 2.0;
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [half, -half, 0], "y_dir": [0, 0, 1]}, "name": "Drill"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 30], "radius": 1.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Drill", "distance": 20, "direction": "symmetric", "operation": "cut"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Section"}));
+    let (area, _) = drilled(5.0, 0.0, 1.5);
+    let want = 2.0 * 60.0 * 90.0 + 8.0 * (60.0 * FRAC_PI_2 - area);
+    assert!((volume(&mut s) - want).abs() < 1e-3, "{} vs {want}", volume(&mut s));
+    // Flat, the zone lies at the neutral radius, 3 + 0.5 · 2 = 4.
+    let cut = flat(&mut s)["cutout_shapes"].as_array().map_or(0, Vec::len);
+    assert_eq!(cut, 1);
+    run(&mut s, "sheet.unfold", json!({}));
+    let want = 2.0 * (60.0 * (90.0 + 4.0 * FRAC_PI_2) - 4.0 * area);
+    assert!((volume(&mut s) - want).abs() < 1e-3, "unfolded {} vs {want}", volume(&mut s));
+}
+
+/// What a curved wall can't keep is said (#40578), not lost in silence: a pocket from outside with
+/// a flat floor is cut through as a hole, one from inside is filled in, and a hole with a wider
+/// mouth is cut as wide as the mouth. A plain hole says nothing, nor where the inside is split in
+/// two faces and the hole goes through the smaller (0 to 28 of 60).
+#[test]
+fn a_pocket_or_a_stepped_hole_in_a_curved_wall_is_said_to_change() {
+    let bore = |s: &mut Session, x: f64, r: f64, to: f64| {
+        run(s, "solid.cylinder", json!({"base": [x, 0, 24], "axis": "X", "radius": r, "height": to - x, "operation": "cut"}));
+    };
+    let cases: [(&[(f64, f64, f64)], bool, &str); 6] = [
+        (&[(10.0, 3.0, 30.0)], false, ""),
+        (&[(10.0, 3.0, 30.0)], true, ""),
+        (&[(21.0, 3.0, 30.0)], false, "is cut right through"),
+        (&[(10.0, 3.0, 20.8)], false, "is filled in"),
+        (&[(10.0, 3.0, 20.8)], true, "is filled in"),
+        (&[(10.0, 1.0, 30.0), (21.0, 3.0, 30.0)], false, "changes size on its way through"),
+    ];
+    for (bores, split, says) in cases {
+        let mut s = half_pipe(&[]);
+        rule(&mut s, "Test", 2.0, 0.5, 3.0, 0.5);
+        for (x, r, to) in bores {
+            bore(&mut s, *x, *r, *to);
+        }
+        if split {
+            run(&mut s, "solid.split_face", json!({"faces": [[20, 0, 50]], "body": "Pipe", "plane": {"origin": [0, 0, 28], "normal": [0, 0, 1]}}));
+        }
+        let done = run(&mut s, "sheet.recognize", json!({"body": "Pipe"}));
+        let warning = done["warning"].as_str().unwrap_or_default();
+        assert!(if says.is_empty() { warning.is_empty() } else { warning.contains(says) }, "{says:?}: {done}");
+        let hole = if says == "is filled in" { 0.0 } else { drilled(22.0, 0.0, 3.0).0 };
+        let want = 42.0 * (60.0 * PI - hole);
+        assert!((volume(&mut s) - want).abs() < 1e-2, "{says:?}: {} vs {want}", volume(&mut s));
+    }
+}
+
 /// A shelled tray recognized (#6748) with no picks is cut open at every sharp edge: five pieces,
 /// no bends. Its four floor edges picked as bends fold it to the flat `sheet.convert` makes from
 /// the same picks on its outside, its corners cut open. A skipped wall is left out.
