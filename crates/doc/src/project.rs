@@ -4407,7 +4407,8 @@ fn map_wires(r: &mut Resolved, m: &Mat) {
 /// sees it, `placed` what links to an exact placement read, `anchor` the face the sketch is
 /// attached to, `frame` as [`resolve_at`] takes it. Returns warnings for lost, moved or rebuilt
 /// links; lost links keep their last geometry, and frozen ones are left as they are. A link kept
-/// by a face or edge name that finds nothing fails the sketch ([`LostNames::Fail`]). `sketch_id`,
+/// by a face or edge name that finds nothing fails the sketch ([`LostNames::Fail`]); only the face
+/// a curve is projected onto falls back on its saved point. `sketch_id`,
 /// the sketch's feature, lets a face link whose curves nothing outside the sketch names be read
 /// again from the piece of its face it was read at, or made again from an outline it cannot be
 /// matched to, as evaluation does ([`sketch_curves_unnamed`]).
@@ -4474,6 +4475,10 @@ pub(crate) fn refresh_sketch_links_with(
         }
         // Surface links keep the target face by name without projecting the face's own
         // outline. Its saved point may no longer be on the face after an upstream edit.
+        // The point says where the face was when its name no longer finds one: a slot that split
+        // the face is gone or new, a cut or a layer over it made the face there now. The link then
+        // takes the face nearest to the point, as one saved without a name does (`by_point`).
+        let mut by_point = None;
         if let Some(name) = &l.face_name
             && let LinkSource::OnSurface { body, at, .. } | LinkSource::ProfileOnSurface { body, at, .. } | LinkSource::EdgeOnSurface { body, at, .. } =
                 &mut source
@@ -4501,11 +4506,10 @@ pub(crate) fn refresh_sketch_links_with(
                 }
                 _ => None,
             };
-            let Some(point) = point else {
-                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
-                continue;
-            };
-            *at = point;
+            match point {
+                Some(point) => *at = point,
+                None => by_point = Some(*at),
+            }
         }
         let mut named_face = None;
         if !l.auto_face
@@ -4702,6 +4706,16 @@ pub(crate) fn refresh_sketch_links_with(
             Ok(mut r) => {
                 if let Some(relative) = &relative {
                     map_wires(&mut r, relative);
+                }
+                // A target face found by its saved point alone may be another face where it does not
+                // lie under the point: said as for any other link re-found on the nearest geometry.
+                if let Some(saved) = by_point
+                    && let LinkSource::OnSurface { body, at, .. }
+                    | LinkSource::ProfileOnSurface { body, at, .. }
+                    | LinkSource::EdgeOnSurface { body, at, .. } = &r.source
+                {
+                    let size = st.body(body).map_or(0.0, |b| b.body.size());
+                    r.moved = at.dist(saved) > (size * 2e-3).max(1e-3);
                 }
                 // An edge or vertex link saved without a name takes the name of the geometry it was
                 // found on. A sketch that is edited stores it; evaluation leaves the design as it is.

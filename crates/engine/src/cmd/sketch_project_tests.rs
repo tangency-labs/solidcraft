@@ -10328,6 +10328,104 @@ fn project_to_surface_refresh_keeps_the_named_face_when_its_pick_moves_past_a_ri
     assert!(sketch.wires[0].pts.iter().all(|p| (p.z - 20.).abs() < 1e-5));
 }
 
+/// The block P (20 x 20 x 5) and, above it on z = 12, a circle (centre (10, 10), radius 4) and a line
+/// from (4, 9) to (16, 12); `first` is made before that sketch. Both curves are projected from
+/// z = 18 onto P's top at (2, 3, 5), picked as `sources` or, as before, as `curves`. The sketch
+/// they are drawn in, the sketch they are projected into and the feature `first` made.
+fn curves_on_a_block(first: Option<Value>, sources: bool) -> (Session, u64, u64, Option<u64>) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":5,"body_name":"P"}));
+    let first = first.map(|p| run(&mut s, "solid.box", p)["feature"].as_u64().unwrap());
+    let src = run(&mut s, "sketch.create", json!({"plane":"XY","offset":12}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[10,10],"radius":4}));
+    run(&mut s, "sketch.line", json!({"points":[[4,9],[16,12]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let dst = run(&mut s, "sketch.create", json!({"plane":"XY","offset":18}))["sketch"].as_u64().unwrap();
+    let params = if sources {
+        json!({"sources":[{"sketch":src}],"faces":[{"body":"P","face":[2,3,5]}]})
+    } else {
+        let curves: Vec<Value> = s.doc.sketch(src).unwrap().curves.iter().map(|c| json!({"sketch":src,"curve":c.id})).collect();
+        json!({"curves":curves,"face":[2,3,5],"body":"P"})
+    };
+    run(&mut s, "sketch.project_to_surface", params);
+    run(&mut s, "sketch.finish", json!({}));
+    (s, src, dst, first)
+}
+
+/// The sketch `dst` holds the whole circle of [`curves_on_a_block`] and its line from x = 4 to
+/// `end`, all on z = `top`: as built now, as the design opens again, and as it opens without the
+/// target face's name, which is how 0.73.0 saved it. The sketch's warning, empty for none.
+fn assert_on_top(s: &Session, dst: u64, top: f64, end: f64) -> String {
+    let saved = s.doc.to_json();
+    let mut unnamed = solidcraft_doc::Document::from_json(&saved).unwrap();
+    for link in &mut unnamed.sketch_mut(dst).unwrap().links {
+        assert!(link.face_name.take().is_some());
+    }
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let unnamed = Session::new(unnamed);
+    for (s, which) in [(s, "built"), (&reopened, "reopened"), (&unnamed, "without a name")] {
+        let st = s.model.state();
+        let sk = &st.sketch(dst).unwrap_or_else(|| panic!("{which}: the sketch failed")).sketch;
+        assert!(sk.links.iter().all(|l| !l.lost), "{which}");
+        let [circle, line] = sk.wires.as_slice() else { panic!("{which}: expected two wires, not {}", sk.wires.len()) };
+        for p in circle.pts.iter().chain(&line.pts) {
+            assert!((p.z - top).abs() < 2e-5, "{which}: {p:?}");
+        }
+        let angles = circle.pts.iter().map(|p| (p.y - 10.).det_atan2(p.x - 10.));
+        assert!(circle.pts.iter().all(|p| ((p.x - 10.).det_hypot(p.y - 10.) - 4.).abs() < 2e-5), "{which}");
+        assert!(circle.pts.first().unwrap().dist(*circle.pts.last().unwrap()) < 2e-5, "{which}: not closed");
+        assert!(angles.clone().any(|a| a > 3.) && angles.clone().any(|a| a < -3.) && angles.clone().any(|a| a.abs() < 0.2), "{which}: not all round");
+        let mut x = [line.pts.first().unwrap().x, line.pts.last().unwrap().x];
+        x.sort_by(f64::total_cmp);
+        assert!((x[0] - 4.).abs() < 2e-5 && (x[1] - end).abs() < 2e-5, "{which}, to {end}: {x:?}");
+        assert!(line.pts.iter().all(|p| (p.y - 9. - (p.x - 4.) / 4.).abs() < 2e-5), "{which}");
+    }
+    s.model.result(dst).and_then(|r| r.warning.clone()).unwrap_or_default()
+}
+
+/// A link names the face it projects onto. A slot across P's top, x 15.5 to 16.5, splits that
+/// face, so its name finds no one face any more once the slot is suppressed, or set before
+/// the sketch in the timeline. The face under the saved point is the one meant, as in 0.73.0: the
+/// line stops at the slot, x = 15.5, and goes to its end, x = 16, without it.
+#[test]
+fn project_to_surface_finds_a_split_or_joined_face_at_its_saved_point() {
+    let slot = json!({"corner":[15.5,-1,3],"length":1,"width":22,"height":4,"operation":"cut"});
+    for sources in [false, true] {
+        let (mut s, _, dst, made) = curves_on_a_block(Some(slot.clone()), sources);
+        assert_on_top(&s, dst, 5., 15.5);
+        run(&mut s, "timeline.suppress", json!({"feature":made,"suppressed":true}));
+        assert_eq!(assert_on_top(&s, dst, 5., 16.), "");
+        run(&mut s, "timeline.suppress", json!({"feature":made,"suppressed":false}));
+        assert_on_top(&s, dst, 5., 15.5);
+
+        let (mut s, src, dst, _) = curves_on_a_block(None, sources);
+        assert_on_top(&s, dst, 5., 16.);
+        let made = run(&mut s, "solid.box", slot.clone())["feature"].clone();
+        run(&mut s, "timeline.reorder", json!({"feature":made,"before":src}));
+        assert_eq!(assert_on_top(&s, dst, 5., 15.5), "");
+    }
+}
+
+/// The face the link names is gone: milled down to z = 4, or under a layer up to z = 6, both set
+/// before the sketch. The curves land on the top that is there now, as in 0.73.0, and the sketch
+/// says that it is the nearest face, not the one named.
+#[test]
+fn project_to_surface_takes_the_face_nearest_to_one_milled_off_or_covered() {
+    for (over, top) in [
+        (json!({"corner":[-1,-1,4],"length":22,"width":22,"height":3,"operation":"cut"}), 4.),
+        (json!({"corner":[0,0,5],"length":20,"width":20,"height":1,"operation":"join","targets":["P"]}), 6.),
+    ] {
+        for sources in [false, true] {
+            let (mut s, src, dst, _) = curves_on_a_block(None, sources);
+            let made = run(&mut s, "solid.box", over.clone())["feature"].clone();
+            assert_on_top(&s, dst, 5., 16.);
+            run(&mut s, "timeline.reorder", json!({"feature":made,"before":src}));
+            let warning = assert_on_top(&s, dst, top, 16.);
+            assert_eq!(warning.matches("re-found on the nearest geometry").count(), 2, "one for each curve: {warning}");
+        }
+    }
+}
+
 #[test]
 fn project_to_surface_ray_checks_only_the_selected_half_of_a_circular_edge() {
     use cad_values::Vec3;
