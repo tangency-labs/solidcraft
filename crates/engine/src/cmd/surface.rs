@@ -14362,6 +14362,45 @@ mod tests {
             }
         }
 
+        /// An elliptical sheet lofted by its whole edge to a triangle, then stitched to it: the
+        /// edge is sewn all round. The most stations bring the loft near enough to a long ellipse to
+        /// sew, but not as near as to a circle. A flat end in the triangle is taken too.
+        #[test]
+        fn an_elliptical_edge_lofted_to_a_triangle_stitches_all_round() {
+            let even = [0.0f64, 120.0, 240.0].map(|a| [30.0 * a.to_radians().det_cos(), 30.0 * a.to_radians().det_sin()]);
+            let uneven = [[30.349, 26.057], [-37.740, 13.255], [7.391, -39.311]];
+            for (minor, up, corners, flat_end) in [(20.0, 28.0, even, false), (13.333, 60.0, uneven, true)] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(0.0), "name": "Oval"}));
+                run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [40, 0], "minor_radius": minor}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "Oval", "body_name": "Sheet"}));
+                // Each quarter of the ellipse is an edge.
+                let quarters =
+                    [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]].map(|[x, y]| [x * 40.0 * 0.5f64.sqrt(), y * minor * 0.5f64.sqrt(), 0.0]);
+                let edge = json!({"body": "Sheet", "edges": quarters});
+                run(&mut s, "sketch.create", json!({"plane": HOME.plane(up), "name": "Drawn"}));
+                let made = run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                let section = json!({"sketch": "Drawn", "curves": made["created"]["curves"]});
+                loft(&mut s, [&edge, &section], ["g0", "g0"]).unwrap_or_else(|e| panic!("{minor}: {e}"));
+                let mut bodies = vec!["Sheet", "L"];
+                if flat_end {
+                    run(&mut s, "surface.patch", json!({"sketch": "Drawn", "body_name": "Top"}));
+                    bodies.push("Top");
+                }
+                run(&mut s, "surface.stitch", json!({"bodies": bodies, "allow_open": true}));
+                let st = s.world_state().unwrap();
+                let body = &st.body("Sheet").unwrap().body;
+                let q = solidcraft_kernel::query::Query::of(body);
+                for e in (0..body.record().edges.len()).filter(|e| q.edge_faces(*e).len() == 1) {
+                    let [t0, t1] = q.edge_interval(e).unwrap();
+                    let p = q.edge_at(e, t0 + 0.4 * (t1 - t0)).unwrap().0;
+                    assert!(p.z > 1.0, "{minor}: the elliptical edge is open at {p:?}");
+                }
+            }
+        }
+
         /// A solid cylinder's rim at g1, to a smaller circle straight above it. The way there is up
         /// and inward, so the sheet runs on up the wall. It never swells past the wall and never
         /// comes below the rim, as one that went on out over the top face would.

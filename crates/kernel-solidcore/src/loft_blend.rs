@@ -156,15 +156,16 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
             None => railed::ClosedSection::Curves { curves: curves.clone(), chords: chords.clone() },
         })
         .collect();
-    let follow = sections
+    let reach = sections
         .iter()
         .filter_map(|section| match section {
-            // Well inside what Stitch bridges: a gap as wide as its tolerance is sewn, and then
-            // refused by the check of the result.
-            ClosedLoftSection::Edges { body, .. } => Some(0.1 * crate::surfaces::stitch_reach(body.size())),
+            ClosedLoftSection::Edges { body, .. } => Some(crate::surfaces::stitch_reach(body.size())),
             ClosedLoftSection::Curves { .. } => None,
         })
         .fold(f64::INFINITY, f64::min);
+    // Well inside what Stitch bridges: a gap as wide as its tolerance is sewn, and then refused by
+    // the check of the result. Half of it still sews, where no sheet comes nearer.
+    let follow = [0.1 * reach, 0.5 * reach];
     let made = railed::closed_loft(&closed, ends, crown, samples, follow).map_err(|e| match e {
         // solidcore says what to change; its routine's name is not the user's.
         solidcore_ops::Error::Refused { reason, .. } => KernelError::Invalid(reason.into()),

@@ -579,8 +579,9 @@ pub struct ClosedLoft {
 }
 
 /// A sheet of one face through closed `sections`, in order, each at `stations` stations of even
-/// arc length ([`solidcore::sweep::section_blend`]), or more where the sheet needs them to stay
-/// within `follow` of a body's edges without corners at its two ends ([`followed`]). The kernel
+/// arc length ([`solidcore::sweep::section_blend`]), or more where the sheet needs them to follow
+/// a body's edges without corners at its two ends. `follow` is how near it is to come to them, and
+/// how near still does where that is not reached ([`followed`]). The kernel
 /// pairs the sections ([`solidcore::sweep::section_blend::pair_closed_sections`]), so neither the
 /// way a section is drawn round nor its start matters. The sheet's seam runs through the start of the first
 /// section that is a body's edges.
@@ -599,7 +600,7 @@ pub fn closed_loft(
     orders: [Continuity; 2],
     crown: [f64; 2],
     stations: usize,
-    follow: f64,
+    follow: [f64; 2],
 ) -> Result<ClosedLoft> {
     use solidcore::sweep::section_blend::pair_closed_sections;
     let bodies: Vec<(&'static str, &Body)> = sections
@@ -665,11 +666,12 @@ pub fn closed_loft(
 }
 
 /// The surface of [`closed_loft`] with the fewest stations, from `stations` on and each time with
-/// one more between every two, at which its ends stay within `follow` of the sections there that
+/// one more between every two, at which its ends stay within `wanted` of the sections there that
 /// are a body's edges without corners: so near, Stitch sews the sheet to those edges all round. A
 /// curve that has to be left open, as a section with corners needs, strays about ten times as far
 /// beside its two ends as elsewhere. Where the most stations do not reach it, or more of them make
-/// no sheet, `stations` are taken: more would cost everything built on the sheet and still not sew.
+/// no sheet, the nearest sheet within `enough` is taken, which Stitch still sews. Where there is
+/// none, `stations` are taken: more would cost everything built on the sheet and still not sew.
 fn followed(
     k: &mut solidcore::kernel::Kernel,
     sections: &[ClosedSection<'_>],
@@ -677,7 +679,7 @@ fn followed(
     pairing: &Pairing,
     ends: ([Continuity; 2], [f64; 2]),
     stations: usize,
-    follow: f64,
+    [wanted, enough]: [f64; 2],
 ) -> Result<Surface> {
     let asked = closed_surface(k, sections, loops, pairing, ends, stations)?;
     let last = sections.len().saturating_sub(1);
@@ -691,31 +693,36 @@ fn followed(
             }
         }
     }
-    let near = |k: &solidcore::kernel::Kernel, made: &Surface, count: usize| -> Result<bool> {
+    let strays = |k: &solidcore::kernel::Kernel, made: &Surface, count: usize| -> Result<f64> {
+        let mut most = 0.0_f64;
         for &(own, place, u) in &rims {
-            if own.strays(k, place, count, made, u).map_err(status)? > follow {
-                return Ok(false);
-            }
+            most = most.max(own.strays(k, place, count, made, u).map_err(status)?);
         }
-        Ok(true)
+        Ok(most)
     };
-    if near(k, &asked, stations)? {
+    let first = strays(k, &asked, stations)?;
+    if first <= wanted {
         return Ok(asked);
     }
+    let mut nearest = (first, asked);
     let mut count = stations;
     while count < MAX_STATIONS {
         count = (2 * count).saturating_sub(1).clamp(count + 1, MAX_STATIONS);
         let made = closed_surface(k, sections, loops, pairing, ends, count)
-            .and_then(|made| Ok(near(k, &made, count)?.then_some(made)));
+            .and_then(|made| Ok((strays(k, &made, count)?, made)));
         match made {
-            Ok(Some(made)) => return Ok(made),
-            Ok(None) => {}
+            Ok((off, made)) if off <= wanted => return Ok(made),
+            Ok((off, made)) => {
+                if off <= enough && off < nearest.0 {
+                    nearest = (off, made);
+                }
+            }
             Err(Error::Cancelled) => return Err(Error::Cancelled),
-            // the sheet asked for stands
+            // the nearest so far stands
             Err(_) => break,
         }
     }
-    Ok(asked)
+    Ok(nearest.1)
 }
 
 /// The surface of [`closed_loft`] through `stations` stations of each section.
