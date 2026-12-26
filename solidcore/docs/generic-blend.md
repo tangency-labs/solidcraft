@@ -883,6 +883,16 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the ribs cross on that face. This construction also serves equal-distance chamfers.
   Mixed-convexity selections and selections in which other joint corners reconnect both
   sides of a step retain their existing joint construction or refusal.
+  Where the rounds of a notch's or window's rim turn from one flat wall onto the next at a
+  sharp corner and one of them has rolled off the flat face beside the rim before it gets
+  there, the other's run-on would have to roll along a face the part has no edge for, and no
+  corner is found. `turn_past_flat.rs` parts the walls into two classes with every such corner
+  between them, and a prism behind each wall; ops moves the walls of one class back by their
+  prisms, which makes the missing edges, rounds the other class there with its run-on, does the
+  same with the classes exchanged and unites the two bodies. What a round takes behind its own
+  walls is missing from both, and past the corner only what both rounds take, the mitre. A moved
+  wall still on the result (a round that reaches further back than its prism) refuses it. It is
+  tried only for constant rounds of one radius that every other way has refused.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
   every size, and are refused saying so. Where the face that closes is flat and what closes it

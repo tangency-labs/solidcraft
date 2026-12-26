@@ -144,6 +144,7 @@ mod room;
 mod round_into_wall;
 mod sized_cut;
 mod taken_whole;
+mod turn_past_flat;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
@@ -4282,6 +4283,44 @@ fn blend_impl_tried(
                 holes: Vec::new(),
                 made,
             })
+        }
+        made => made,
+    };
+    // (#41437) convex rounds that turn from one wall of a notch onto the next, one of them rolled
+    // off the flat they share before the corner: each wall's rounds run on past the corner on
+    // their own and joined ([`turn_past_flat`]). Tried last, so a round built by any other way
+    // stays as it was
+    let made = match made {
+        Err(refused)
+            if one_radius(kind, sizes)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(options.turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause(_)
+                ) =>
+        {
+            let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+            let radius = sizes.first().copied().unwrap_or_default();
+            match crate::attempts::run_opt("ops.blend.turn_past_flat", || {
+                turn_past_flat::turn_past_flat(body, order, edges, radius, options)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
         }
         made => made,
     };

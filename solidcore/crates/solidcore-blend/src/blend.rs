@@ -64,5 +64,6 @@ pub mod seam_pieces;
 pub mod straight_wedge;
 mod tangent_seam;
 pub mod touching_faces;
+pub mod turn_past_flat;
 pub mod wall_carried_down;
 pub mod weld_bead;

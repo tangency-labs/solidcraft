@@ -3167,20 +3167,45 @@ struct Open {
     v_extent: f64,
 }
 
-/// [`nurb_offset_unfolded`]'s test on the box `[ua, ub] x [va, vb]` of the net `net`.
+/// [`nurb_offset_unfolded`]'s test on the box `[ua, ub] x [va, vb]` of the net `net`: from its
+/// partials enclosed about the surface's own middle there, and where those leave it open from those
+/// about the origin. Where the net lies far from the origin beside its size only the first are
+/// narrow enough: a rational net's quotient about the origin widens with the distance, and whether
+/// a surface folds doesn't depend on where it lies (#41436).
 fn unfolded_on(
     net: &crate::blend::fillet_section::station::Nurbs,
+    d: f64,
+    cell: [f64; 4],
+) -> Unfolded {
+    use crate::geom::nurbs_enclosure::{nurbs_partials_over_box, nurbs_partials_over_box_centred};
+    let [ua, ub, va, vb] = cell;
+    let Ok(centred) = nurbs_partials_over_box_centred(net, ua, ub, va, vb, 2, 0) else {
+        return Unfolded::Refused;
+    };
+    match unfolded_by(&centred, d, cell) {
+        Unfolded::Open(open) => match nurbs_partials_over_box(net, ua, ub, va, vb, 2, 0) {
+            Ok(p) => match unfolded_by(&p, d, cell) {
+                Unfolded::Open(other) if other.score > open.score => Unfolded::Open(other),
+                Unfolded::Open(_) => Unfolded::Open(open),
+                told => told,
+            },
+            Err(_) => Unfolded::Open(open),
+        },
+        told => told,
+    }
+}
+
+/// [`unfolded_on`]'s test from the enclosed partials `p` of the box.
+fn unfolded_by(
+    p: &crate::blend::fillet_section::station::Partials<
+        crate::blend::fillet_section::interval::Ivl,
+    >,
     d: f64,
     [ua, ub, va, vb]: [f64; 4],
 ) -> Unfolded {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::blend::fillet_section::series::V3;
     let dot = |a: V3<Ivl>, b: V3<Ivl>| a.x * b.x + a.y * b.y + a.z * b.z;
-    let Ok(p) = crate::blend::fillet_section::certificate::nurbs_partials_over_box(
-        net, ua, ub, va, vb, 2, 0,
-    ) else {
-        return Unfolded::Refused;
-    };
     let (su, sv) = (p.at(1, 0), p.at(0, 1));
     let size = |a: V3<Ivl>| a.x.mag().max(a.y.mag()).max(a.z.mag());
     let open = |score: f64| {

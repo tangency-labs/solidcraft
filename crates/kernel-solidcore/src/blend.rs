@@ -3646,6 +3646,40 @@ mod tests {
         assert!(valid.ok(), "{valid:?}");
     }
 
+    /// tangency-labs/solidcraft#41436: the rim of a notch with rounded corners, whose round 3
+    /// rolls over the end of the flat front onto the rounded corner beside it, was refused 1500
+    /// from the origin and built at it: the enclosure of the rounded wall's surface that shows
+    /// its offset does not fold widened with the distance. The same volume wherever the part
+    /// lies, and at a tenth and ten times the size.
+    #[test]
+    fn a_rounded_notch_s_rim_rounds_far_from_the_origin_as_at_it() {
+        let removed = |at: Vec3, scale: f64| {
+            let p = |x: f64, y: f64, z: f64| at + Vec3::new(x, y, z) * scale;
+            let block = crate::box_solid(p(0.0, 0.0, 0.0), p(40.0, 40.0, 120.0)).unwrap();
+            let block = crate::fillet(&block, &[p(40.0, 0.0, 60.0)], 15.0 * scale).unwrap();
+            let opening = crate::box_solid(p(-10.0, -10.0, 30.0), p(24.0, 50.0, 90.0)).unwrap();
+            let part = crate::boolean(&block, &opening, crate::BoolOp::Cut).unwrap().unwrap();
+            let part = crate::fillet(&part, &[p(24.0, 20.0, 30.0), p(24.0, 20.0, 90.0)], 5.0 * scale).unwrap();
+            // the middle of a corner's quarter circle, about (19, 35) and (19, 85)
+            let (x, d) = (19.0 + 12.5_f64.sqrt(), 5.0 - 12.5_f64.sqrt());
+            let rim = [p(24.0, 0.0, 60.0), p(9.5, 0.0, 30.0), p(9.5, 0.0, 90.0), p(x, 0.0, 30.0 + d), p(x, 0.0, 90.0 - d)];
+            let rounded = crate::fillet(&part, &rim, 3.0 * scale).unwrap_or_else(|e| panic!("at {at:?}, {scale} times the size: {e}"));
+            assert!(rounded.validity().is_empty(), "at {at:?}: {:?}", rounded.validity());
+            (part.volume_at(0.0).unwrap() - rounded.volume_at(0.0).unwrap()) / scale.powi(3)
+        };
+        let here = removed(Vec3::ZERO, 1.0);
+        for (at, scale) in [
+            (Vec3::new(2000.0, 0.0, 0.0), 1.0),
+            (Vec3::new(0.0, 2000.0, 0.0), 1.0),
+            (Vec3::new(1500.0, -1000.0, 500.0), 1.0),
+            (Vec3::new(150.0, -100.0, 50.0), 0.1),
+            (Vec3::new(30000.0, -20000.0, 10000.0), 10.0),
+        ] {
+            let there = removed(at, scale);
+            assert!((there - here).abs() < 1e-4, "at {at:?}, {scale} times the size: {there}, at the origin {here}");
+        }
+    }
+
     /// The rim of a slot whose end arcs come within 1.14 mm of the plate's side (#33563): its
     /// edges close on themselves in one plane as a boss's foot does, but they are convex, so the
     /// recipe for a foot, which keeps what the round adds, does not apply. A round of 1.5 mm is

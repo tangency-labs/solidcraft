@@ -10247,3 +10247,216 @@ mod seam_beside_a_slanted_end {
         }
     }
 }
+
+/// A block 40 x 40 x 120 with its front corner at x = 40 rounded [`NOTCH_FRONT`], which leaves
+/// the front y = 0 flat up to x = 25, and an opening right through it along y, x from `from` to
+/// `to` and z from 30 to 90: a notch open at x = 0 for `from` below 0, else a window. All of it
+/// `scale` times the size and moved by `at`.
+struct Notch {
+    from: f64,
+    to: f64,
+    at: [f64; 3],
+    scale: f64,
+}
+
+const NOTCH_FRONT: f64 = 15.0;
+
+/// One round `r` on the edges `at` of `b`.
+fn round_edges(b: &Body, at: &[usize], r: f64) -> Result<(), Error> {
+    blend(
+        b,
+        Blend::Round,
+        at,
+        &vec![r; at.len()],
+        &[],
+        Corners::Filled,
+    )
+    .map(|_| ())
+}
+
+impl Notch {
+    fn sharp(from: f64, to: f64) -> Self {
+        Notch {
+            from,
+            to,
+            at: [0.0; 3],
+            scale: 1.0,
+        }
+    }
+
+    fn point(&self, p: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|i| self.scale * p[i] + self.at[i])
+    }
+
+    /// The box of `size` from `corner`.
+    fn block(&self, corner: [f64; 3], size: [f64; 3]) -> Body {
+        make_box(self.point(corner), size.map(|x| x * self.scale)).unwrap()
+    }
+
+    fn body(&self) -> Body {
+        let block = self.block([0.0; 3], [40.0, 40.0, 120.0]);
+        let front = edge_at(&block, self.point([40.0, 0.0, 60.0]));
+        round_edges(&block, &[front], NOTCH_FRONT * self.scale).unwrap();
+        let opening = self.block([self.from, -10.0, 30.0], [self.to - self.from, 60.0, 60.0]);
+        boolean(block, opening, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The front rim's edges.
+    fn rim(&self, b: &Body) -> Vec<usize> {
+        let mid = 0.5 * (self.from.max(0.0) + self.to);
+        let mut points = vec![[self.to, 0.0, 60.0], [mid, 0.0, 30.0], [mid, 0.0, 90.0]];
+        if self.from > 0.0 {
+            points.push([self.from, 0.0, 60.0]);
+        }
+        points
+            .into_iter()
+            .map(|p| edge_at(b, self.point(p)))
+            .collect()
+    }
+
+    /// The volume the rim's round `r` takes off, in the part's own size, the result valid.
+    fn removed(&self, r: f64) -> f64 {
+        let b = self.body();
+        let before = b.volume(1e-10).unwrap();
+        let rim = self.rim(&b);
+        round_edges(&b, &rim, r * self.scale).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "to {} r {r}: {report}", self.to);
+        (before - b.volume(1e-10).unwrap()) / self.scale.powi(3)
+    }
+}
+
+/// `f` integrated from `a` to `b`, by Simpson's rule in t with x = a + (b - a) t^2 (3 - 2 t),
+/// which takes square-root ends.
+fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let n = 200;
+    // the substitution's slope is 0 at both ends, so they add nothing
+    (1..n)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(n);
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 } / (3.0 * f64::from(n));
+            f(a + (b - a) * t * t * (3.0 - 2.0 * t)) * 6.0 * t * (1.0 - t) * (b - a) * weight
+        })
+        .sum()
+}
+
+/// The volume the rounds `r` of a sharp notch's rim ([`Notch`]) take off, by hand. Behind the
+/// upright x = `to` the ball's centre is at x = c = to + r (c = from - r at the other one) and
+/// r behind the front, which is y = 0 up to x = 25 and the circle of radius 15 about (25, 15)
+/// from there on, so the round's depth is the same at every z. Behind z = 30 and z = 90 the ball
+/// runs along x, over the circle too: there its tube is the torus of radii 15 - r and r. Behind
+/// one wall only the round of that wall takes its depth; behind both, at a corner, what both
+/// take, the lesser depth.
+fn sharp_notch_volume_by_hand(from: f64, to: f64, r: f64) -> f64 {
+    let (flat, big) = (40.0 - NOTCH_FRONT, NOTCH_FRONT);
+    let circle = |x: f64, rho: f64| {
+        if x > flat {
+            big - (rho * rho - (x - flat).powi(2)).max(0.0).sqrt()
+        } else {
+            big - rho
+        }
+    };
+    let front = |x: f64| circle(x, big);
+    let across = |x: f64, c: f64| {
+        (circle(c, big - r) - (r * r - (x - c).powi(2)).max(0.0).sqrt() - front(x)).max(0.0)
+    };
+    let along = |x: f64, d: f64| {
+        let h = (r * r - (d - r).powi(2)).max(0.0).sqrt();
+        (circle(x, big - r + h) - front(x)).max(0.0)
+    };
+    let split = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
+        if a < flat && flat < b {
+            integral(a, flat, f) + integral(flat, b, f)
+        } else {
+            integral(a, b, f)
+        }
+    };
+    let mut total = 2.0 * split(from.max(0.0), to, &|x| integral(0.0, r, |d| along(x, d)));
+    let mut uprights = vec![(to, to + r)];
+    if from > 0.0 {
+        uprights.push((from, from - r));
+    }
+    for (edge, c) in uprights {
+        // where the ball touches the front
+        let touch = if c > flat {
+            flat + (c - flat) * big / (big - r)
+        } else {
+            c
+        };
+        total += split(edge.min(touch), edge.max(touch), &|x| {
+            let depth = across(x, c);
+            // the depth behind z = 30 falls from the wall on: where the two are equal
+            let (mut near, mut far) = (0.0, r);
+            for _ in 0..60 {
+                let d = 0.5 * (near + far);
+                if along(x, d) > depth {
+                    near = d;
+                } else {
+                    far = d;
+                }
+            }
+            60.0 * depth + 2.0 * (near * depth + integral(near, r, |d| along(x, d)))
+        });
+    }
+    total
+}
+
+/// The hand volume against the prism corners' own closed form while everything lies on the flat:
+/// each edge takes r^2 (1 - pi / 4) a unit of length, and the mitre at each corner
+/// r^3 (5 / 3 - pi / 2) more.
+#[test]
+fn the_sharp_notch_volume_by_hand_agrees_with_the_flat_one() {
+    let (r, a) = (3.0_f64, 1.0 - PI / 4.0);
+    let corner = r.powi(3) * (5.0 / 3.0 - PI / 2.0);
+    let flat = r * r * a * (2.0 * 20.0 + 60.0) + 2.0 * corner;
+    let by_hand = sharp_notch_volume_by_hand(-10.0, 20.0, r);
+    assert!((by_hand - flat).abs() < 1e-6, "{by_hand} {flat}");
+}
+
+/// tangency-labs/solidcraft#41437: the round of the upright x = `to` rolls off the flat front
+/// onto the rounded corner (`to` + r > 25) while the rim's corners still lie on the flat. It was
+/// refused, no corner where the rounds meet being found; each wall's rounds now run on past the
+/// corner. 22 is the control that always built, 25 has the corner on the line where the flat
+/// ends, and r = 5.081 has the moved walls near the side of the block.
+#[test]
+fn a_sharp_notch_rim_rounds_where_its_upright_rolls_off_the_flat() {
+    fixes();
+    for (from, to, r) in [
+        (-10.0, 22.0, 3.0),
+        (-10.0, 22.05, 3.0),
+        (-10.0, 24.0, 3.0),
+        (-10.0, 25.0, 3.0),
+        (-10.0, 24.0, 1.1),
+        (-10.0, 22.678, 5.081),
+        (8.0, 24.0, 3.0),
+        (8.0, 25.0, 3.0),
+    ] {
+        let removed = Notch::sharp(from, to).removed(r);
+        let by_hand = sharp_notch_volume_by_hand(from, to, r);
+        assert!(
+            (removed - by_hand).abs() < 1e-5,
+            "from {from} to {to} r {r}: {removed}, by hand {by_hand}"
+        );
+    }
+}
+
+/// The same (#41437) on a part a tenth and a hundred times the size, far from the origin.
+#[test]
+fn a_sharp_notch_rim_rounds_at_other_sizes_and_places() {
+    fixes();
+    let by_hand = sharp_notch_volume_by_hand(-10.0, 24.0, 3.0);
+    for scale in [0.1, 1.0, 100.0] {
+        let notch = Notch {
+            at: [3000.0, -2000.0, 1000.0].map(|x| x * scale),
+            scale,
+            ..Notch::sharp(-10.0, 24.0)
+        };
+        let removed = notch.removed(3.0);
+        assert!(
+            (removed - by_hand).abs() < 1e-5,
+            "scale {scale}: {removed}, by hand {by_hand}"
+        );
+    }
+}
