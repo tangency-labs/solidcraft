@@ -4480,6 +4480,12 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        if r.cut_at_edge {
+                            warn.push(format!(
+                                "projected {} stops at the face's edge, short of the curve's end",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
+                        }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
