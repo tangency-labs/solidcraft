@@ -1546,6 +1546,18 @@ impl Reader {
                 next.insert(part.definition, left.isolate_lowest_one());
             }
         }
+        // Where the shape of one part maps another one, that one's next shape comes first: with it
+        // the outer part has a body, and needs no other shape.
+        let mut outer: HashSet<u64> = HashSet::new();
+        for (_, within) in self.came_within().filter(|_| next.len() > 1) {
+            let waiting: Vec<u64> = own(within).into_iter().filter(|part| next.contains_key(part)).collect();
+            if let Some((inner, others)) = waiting.split_last() {
+                outer.extend(others.iter().filter(|part| *part != inner));
+            }
+        }
+        if next.keys().any(|part| !outer.contains(part)) {
+            next.retain(|part, _| !outer.contains(part));
+        }
         next
     }
 

@@ -4698,6 +4698,24 @@ fn a_shape_left_out_brings_no_mapped_part_with_it() {
     assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
 }
 
+/// Where a mapped part cannot be read, one body stands in for it, not one for it and one more for
+/// the part that maps it: its own next shape, and the holder's only where the block has none.
+#[test]
+fn one_shape_stands_in_for_a_part_within_a_part() {
+    let text = |named: &str| mapped_block(&[&EXACT.replace("#101", "#102"), NO_SOLID, named, HOLDER_MESH], "");
+    // The block's mesh cannot be read either.
+    let unread = text(LOD_1_IS_ALTERNATIVE).replace("#770=TESSELLATED_SOLID('',(#781,#782,#783),$)", "#770=TESSELLATED_SOLID('',(),$)");
+    for (text, item, holder) in [(text(LOD_1_IS_ALTERNATIVE), 770, false), (unread, 790, true)] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Holder", &[item][..])], "{:?}", imp.warnings);
+            let used: Vec<_> = imp.representations.iter().filter(|s| s.used && s.tessellated).map(|s| s.part.as_str()).collect();
+            assert_eq!(used, [if holder { "Holder" } else { "Block" }]);
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
 /// A mesh mapped for itself comes in where it is mapped, beside the exact shape at the part's own
 /// place, and is listed as used. A design from before the reader knew alternatives, with the mesh at
 /// the part's place too, keeps it.
