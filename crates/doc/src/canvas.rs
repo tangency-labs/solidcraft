@@ -11,6 +11,9 @@ use solidcraft_image_orientation as image_orientation;
 use crate::PlaneRef;
 use crate::ids::ObjectId;
 
+mod perspective;
+pub use perspective::{CanvasPerspective, FARTHEST, MAX_STRAIGHTENED_PIXELS, Straightened};
+
 /// Largest image a canvas may hold (bytes).
 pub const MAX_CANVAS_BYTES: usize = 16 << 20;
 
@@ -39,6 +42,10 @@ pub struct Canvas {
     /// to 8 shows it as stored too ([`image_orientation::shown`]).
     #[serde(default = "as_stored", skip_serializing_if = "is_as_stored")]
     pub orientation: u8,
+    /// How a picture taken at an angle is laid flat (#39296). `None` shows it as taken, as do
+    /// numbers that give no picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perspective: Option<CanvasPerspective>,
     pub plane: PlaneRef,
     /// Centre of the image on the plane (plane coordinates, mm).
     pub center: Vec2,
@@ -133,9 +140,18 @@ fn yes() -> bool {
 }
 
 impl Canvas {
-    /// Its width and height in pixels as it shows, its orientation applied: what it is shaped by.
+    /// Its width and height in pixels as it shows, its orientation applied and a picture taken at
+    /// an angle laid flat: what it is shaped by.
     pub fn shown_pixels(&self) -> [u32; 2] {
+        self.straightened().map_or_else(|| self.photo_pixels(), |flat| flat.pixels)
+    }
+    /// The width and height in pixels of its picture as taken, its orientation applied.
+    pub fn photo_pixels(&self) -> [u32; 2] {
         image_orientation::shown(self.pixels, self.orientation)
+    }
+    /// The picture it shows when it is one taken at an angle, laid flat.
+    pub fn straightened(&self) -> Option<Straightened> {
+        self.perspective.as_ref()?.straightened(self.photo_pixels())
     }
     /// Whether the canvas lies on a face itself, turned over or not (a decal), rather than on a
     /// plane offset, turned or passed through a point from one (#25562).
@@ -606,6 +622,7 @@ mod tests {
             data: b"bytes".into(),
             pixels,
             orientation: 1,
+            perspective: None,
             plane: PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,

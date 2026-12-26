@@ -1,0 +1,10 @@
+{
+  "en": { "cmd.canvas_straighten_perspective": "Straighten Canvas Perspective" },
+  "ar": { "cmd.canvas_straighten_perspective": "تقويم منظور اللوحة" },
+  "de": { "cmd.canvas_straighten_perspective": "Referenzbild perspektivisch entzerren" },
+  "he": { "cmd.canvas_straighten_perspective": "יישור הפרספקטיבה של הקנבס" },
+  "ja": { "cmd.canvas_straighten_perspective": "キャンバスの遠近補正" },
+  "ko": { "cmd.canvas_straighten_perspective": "캔버스 원근 보정" },
+  "vi": { "cmd.canvas_straighten_perspective": "Hiệu chỉnh phối cảnh hình ảnh Canvas" },
+  "zh": { "cmd.canvas_straighten_perspective": "校正画布透视" }
+}

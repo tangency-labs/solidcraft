@@ -448,6 +448,7 @@ impl Harness {
             || self.app.saving.is_some()
             || self.app.insert_read.is_some()
             || crate::open_meshing::active(&self.app)
+            || crate::ref_images::preparing(&self.app)
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
             || crate::pattern_skip::busy(&self.app)

@@ -2443,6 +2443,7 @@ mod tests {
             data: png.into(),
             pixels: [4, 2],
             orientation: 1,
+            perspective: None,
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
             center: cad_values::Vec2::ZERO,
             width: 40.0,

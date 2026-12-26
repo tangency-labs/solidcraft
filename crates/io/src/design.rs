@@ -6063,6 +6063,7 @@ mod tests {
             data: b"original image bytes".into(),
             pixels: [1, 1],
             orientation: 1,
+            perspective: None,
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,

@@ -7513,7 +7513,7 @@ impl SolveApp {
     }
 
     fn control_shot_waits(&self) -> bool {
-        open_meshing::active(self)
+        self.view_incomplete()
             && (self.control_held.front().is_some_and(|r| r.method == "ui.screenshot")
                 || self.chat_jobs.held.front().is_some_and(|r| r.method == "ui.screenshot"))
     }
@@ -7537,7 +7537,13 @@ impl SolveApp {
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
-            || (open_meshing::active(self) && req.method == "ui.screenshot")
+            || (req.method == "ui.screenshot" && self.view_incomplete())
+    }
+
+    /// Whether the view still lacks part of the design: bodies being meshed after an open, or a
+    /// canvas's photo being laid flat (#39296).
+    fn view_incomplete(&self) -> bool {
+        open_meshing::active(self) || ref_images::preparing(self)
     }
 
     pub(crate) fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
