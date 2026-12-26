@@ -1110,7 +1110,9 @@ fn without_bites(sides: &[Vec<Point2>], tol: f64) -> Loop2 {
         } else {
             (b, a)
         };
-        ax * bx + ay * by > 0.0 && off(long, short.0) && off(long, short.1)
+        // `b` goes on from where `a` ends: a face with one straight side comes round to it again
+        let on = (b.0.x - a.1.x) * ax + (b.0.y - a.1.y) * ay;
+        ax * bx + ay * by > 0.0 && on > 0.0 && off(long, short.0) && off(long, short.1)
     };
     let mut out: Vec<Point2> = Vec::new();
     let mut curved: Vec<Point2> = Vec::new();
@@ -1644,6 +1646,40 @@ mod tests {
             line(p(0.0, 6.0), p(0.0, 0.0)),
         ];
         assert!(area(&sagging) < 32.0 * 6.0 - 70.0);
+        // a half disc of radius 16 on its straight side has nothing beyond its arc to go on to, with
+        // that side whole or with a bite in it, wherever the loop starts
+        let arc: Vec<Point2> = (0..FOOT_SAMPLES)
+            .map(|i| {
+                let t = PI * i as f64 / FOOT_SAMPLES as f64;
+                p(
+                    16.0 + 16.0 * crate::math::det::cos(t),
+                    16.0 * crate::math::det::sin(t),
+                )
+            })
+            .collect();
+        let notch: Vec<Point2> = (0..FOOT_SAMPLES)
+            .map(|i| {
+                let t = PI * (1.0 - i as f64 / FOOT_SAMPLES as f64);
+                p(
+                    16.0 + 2.0 * crate::math::det::cos(t),
+                    2.0 * crate::math::det::sin(t),
+                )
+            })
+            .collect();
+        let whole = vec![line(p(0.0, 0.0), p(32.0, 0.0)), arc.clone()];
+        let bitten = vec![
+            line(p(0.0, 0.0), p(14.0, 0.0)),
+            notch,
+            line(p(18.0, 0.0), p(32.0, 0.0)),
+            arc,
+        ];
+        for mut half_disc in [whole, bitten] {
+            for _ in 0..half_disc.len() {
+                let got = area(&half_disc);
+                assert!((got - 128.0 * PI).abs() < 2.0, "{got}");
+                half_disc.rotate_left(1);
+            }
+        }
         let corners = [
             (0.0, 0.0),
             (32.0, 0.0),
