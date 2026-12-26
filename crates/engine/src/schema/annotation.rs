@@ -671,8 +671,8 @@ pub enum ComparedPart {
     Tolerance,
     /// How the same limits are written.
     ToleranceForm,
-    /// What a dimension measures: its type, which side, corner or end of what it is on, or the
-    /// direction in the model it measures along.
+    /// What a dimension measures: its type, which side, corner or end of what it is on, which of two
+    /// circles to its far edge, or the direction in the model it measures along.
     Measures,
     /// Normal, auxiliary or exact.
     Role,

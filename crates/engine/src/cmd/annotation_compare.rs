@@ -20,7 +20,7 @@ use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::persistent_name::{self, EdgeName};
 use solidcraft_geom::gdt::{DatumReference, MaterialModifier};
 use solidcraft_kernel::api::record::{Plane, Vec3};
-use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance, LinearAxis, Link, LinkGeom, LinkPlacement, LinkSource, Sketch};
+use solidcraft_sketch::{Constraint, ConstraintKind, DimensionTolerance, LinearAxis, Link, LinkGeom, LinkPlacement, LinkSource, Sketch, TwoCircles};
 
 use super::CommandSpec;
 use super::annotation::{dimension_links, dimension_text, has_component, plane_now};
@@ -318,19 +318,38 @@ struct Part {
     /// It is all that its link projects. Else the dimension measures one side of a face, or one
     /// end of an edge, and what the link projects doesn't say which.
     whole: bool,
+    /// Of two circles the one it measures to the far edge of, and to the near edge of the other.
+    far: bool,
+    /// What the link of that one projects.
+    on: Option<Ref>,
 }
 
-/// What dimension `c` of `sketch` measures, `curves` being how many each link projects.
-fn parts(sketch: &Sketch, c: &Constraint, curves: &HashMap<&str, usize>) -> Vec<Part> {
+/// The circle that a dimension between two measures to the far edge of, and to the near edge of the
+/// other. They are saved in the order they were picked, which changes nothing: this does.
+fn far_circle(kind: &ConstraintKind) -> Option<usize> {
+    match kind {
+        ConstraintKind::CircleCircleDistance { a, circles: TwoCircles::FarA, .. } => Some(*a),
+        ConstraintKind::CircleCircleDistance { b, circles: TwoCircles::FarB, .. } => Some(*b),
+        _ => None,
+    }
+}
+
+/// What dimension `c` of `sketch` measures, `curves` being how many each link projects and `on` what
+/// a link projects.
+fn parts(sketch: &Sketch, c: &Constraint, curves: &HashMap<&str, usize>, on: impl Fn(&Link) -> Ref) -> Vec<Part> {
     let projected = |link: &Option<String>| link.as_deref().map(|l| curves.get(l).copied().unwrap_or_default());
+    let far = far_circle(&c.kind);
     let (points, lines) = c.kind.indices();
     let lines = lines.into_iter().filter_map(|i| {
         let curve = sketch.curves.get(i)?;
-        Some(Part { id: curve.id.clone(), reads: sketch.curve_link_geom(i)?, whole: projected(&curve.link) == Some(1) })
+        let (whole, far) = (projected(&curve.link) == Some(1), far == Some(i));
+        let link = sketch.links.iter().find(|l| far && Some(&l.id) == curve.link.as_ref());
+        Some(Part { id: curve.id.clone(), reads: sketch.curve_link_geom(i)?, whole, far, on: link.map(&on) })
     });
     let points = points.into_iter().filter_map(|i| {
         let point = sketch.points.get(i)?;
-        Some(Part { id: point.id.clone(), reads: LinkGeom::Point(point.pos), whole: projected(&point.link) == Some(0) })
+        let whole = projected(&point.link) == Some(0);
+        Some(Part { id: point.id.clone(), reads: LinkGeom::Point(point.pos), whole, far: false, on: None })
     });
     lines.chain(points).collect()
 }
@@ -384,6 +403,9 @@ struct Item<'a> {
     along: Option<Vec3>,
     /// For a frame or datum on a size.
     size: Option<Size>,
+    /// For a dimension: where its text is on its plane. It is saved from the first thing that was
+    /// picked towards the second ([`Item::at`]).
+    text_at: Option<[f64; 2]>,
     /// Its status on its own model, and why when it isn't ok.
     status: (&'static str, Option<String>),
     content: Content<'a>,
@@ -452,6 +474,16 @@ impl Item<'_> {
         (!faces.is_empty()).then_some(faces)
     }
 
+    /// The circle it measures to the far edge of, and to the near edge of another one.
+    fn far_circle(&self) -> Option<&Part> {
+        self.parts.iter().find(|p| p.far)
+    }
+
+    /// The face or edge that circle is on, in words; none without one.
+    fn far_face(&self) -> String {
+        self.far_circle().and_then(|p| p.on.as_ref()).map(|r| format!("{} {} {:?}", r.now, r.name, r.path)).unwrap_or_default()
+    }
+
     /// What it is paired by at `level`, when it has that.
     fn trait_at(&self, level: MatchedBy) -> Option<Trait> {
         let of = |text: String, faces| Some((self.kind, self.component(), text, faces));
@@ -484,12 +516,21 @@ fn measures(c: &Constraint) -> String {
         for field in ["inside", "far", "flip", "second", "reverse", "axis", "circles"] {
             match fields.get(field) {
                 None | Some(Value::Null | Value::Bool(false)) => {}
+                // Which of the two it is, [`Part::far`] says.
+                Some(Value::String(_)) if field == "circles" && far_circle(&c.kind).is_some() => out.push_str(" far"),
                 Some(Value::String(v)) => out.push_str(&format!(" {v}")),
                 Some(_) => out.push_str(&format!(" {field}")),
             }
         }
     }
     out
+}
+
+/// Where the text of dimension `c` is on the plane of `sketch`.
+fn text_at(sketch: &Sketch, c: &Constraint) -> Option<[f64; 2]> {
+    let stored = c.text?;
+    let frame = solidcraft_sketch::dim_frame_at(sketch, &c.kind, Some(stored))?;
+    Some(solidcraft_sketch::decode_text(&frame, stored).into())
 }
 
 /// The direction in the model that a dimension on `plane` measures along, when it is the plane's x or y
@@ -581,9 +622,10 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
         let saved_curves = LazyCell::new(|| projected_curves(&plane.sketch));
         let measured = |id: &str| -> (Vec<Ref>, Vec<Part>, Option<Vec3>) {
             let Some((sketch, c)) = read(id) else { return Default::default() };
-            let refs = dimension_links(sketch, c).into_iter().map(|l| Ref::of_link(l, renamed, plane.component, &placed_first)).collect();
+            let on = |l: &Link| Ref::of_link(l, renamed, plane.component, &placed_first);
+            let refs = dimension_links(sketch, c).into_iter().map(on).collect();
             let as_saved = std::ptr::eq(sketch, &plane.sketch);
-            (refs, parts(sketch, c, if as_saved { &saved_curves } else { &curves }), frame.and_then(|f| along(&c.kind, &f)))
+            (refs, parts(sketch, c, if as_saved { &saved_curves } else { &curves }, on), frame.and_then(|f| along(&c.kind, &f)))
         };
         let value = |sketch: &Sketch, c: &Constraint| solidcraft_sketch::measure_dimension(sketch, &c.kind);
         let is_lost = |id: &str| now.as_ref().is_some_and(|n| n.is_lost(id));
@@ -619,6 +661,7 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
                 parts,
                 along,
                 size,
+                text_at: None,
                 status: status(&d.controls),
                 content: Content::Datum(d),
                 text: Some(d.letters.clone()),
@@ -645,6 +688,7 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
                 parts,
                 along,
                 size: None,
+                text_at: text_at(sketch, current),
                 status,
                 text: value.map(|v| dimension_text(current, v, scale)),
                 content: Content::Dimension(Box::new(current.clone()), value),
@@ -660,6 +704,7 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
                 parts,
                 along,
                 size,
+                text_at: None,
                 status: status(&f.controls),
                 content: Content::Frame(f),
                 text: f.frame(standard).text().ok(),
@@ -717,15 +762,25 @@ fn pairs(old: &[Item], new: &[Item]) -> Pairs {
             out.contradicted.push((i, j));
         }
     }
-    for level in [MatchedBy::LettersAndFaces, MatchedBy::Letters, MatchedBy::Faces, MatchedBy::TypeAndFaces] {
-        let mut groups: BTreeMap<Trait, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    // Two circles have two dimensions to the far edge of one of them: of one type, on the same faces.
+    // Each goes with its own first.
+    let levels = [
+        (MatchedBy::LettersAndFaces, false),
+        (MatchedBy::Letters, false),
+        (MatchedBy::Faces, false),
+        (MatchedBy::TypeAndFaces, true),
+        (MatchedBy::TypeAndFaces, false),
+    ];
+    for (level, with_far) in levels {
+        let of = |item: &Item| Some((item.trait_at(level)?, if with_far { item.far_face() } else { String::new() }));
+        let mut groups: BTreeMap<(Trait, String), (Vec<usize>, Vec<usize>)> = BTreeMap::new();
         for i in &left {
-            if let Some(t) = old.get(*i).and_then(|a| a.trait_at(level)) {
+            if let Some(t) = old.get(*i).and_then(of) {
                 groups.entry(t).or_default().0.push(*i);
             }
         }
         for j in &free {
-            if let Some(group) = new.get(*j).and_then(|b| b.trait_at(level)).and_then(|t| groups.get_mut(&t)) {
+            if let Some(group) = new.get(*j).and_then(of).and_then(|t| groups.get_mut(&t)) {
                 group.1.push(*j);
             }
         }
@@ -1009,10 +1064,12 @@ fn causes(old: &Version, a: &Item, new: &Version, b: &Item, scopes: &mut Scopes)
         _ => out.push(cause(ComparedPart::Controls, Unresolved, "the two aren't of one kind")),
     }
     let shown = |p: Option<[f64; 2]>| p.map_or(Value::Null, |[x, y]| json!([rounded(x), rounded(y)]));
-    let moved = match (a.at(), b.at()) {
-        (Some([x, y]), Some([u, v])) => !within(Vec3::new(x, y, 0.0), Vec3::new(u, v, 0.0), SAME_LENGTH),
-        (p, q) => p.is_some() != q.is_some(),
+    let one_place = |p: Option<[f64; 2]>, q: Option<[f64; 2]>| match (p, q) {
+        (Some([x, y]), Some([u, v])) => within(Vec3::new(x, y, 0.0), Vec3::new(u, v, 0.0), SAME_LENGTH),
+        (p, q) => p.is_none() && q.is_none(),
     };
+    // On two things picked in another order a dimension's text is saved another way, and shown where it was.
+    let moved = !one_place(a.at(), b.at()) && (a.text_at.is_none() || !one_place(a.text_at, b.text_at));
     if moved {
         let places = CompareCause { unit: Some("mm".into()), ..cause(ComparedPart::Place, PresentationOnly, "it is shown at another place") };
         out.push(places.values(shown(a.at()), shown(b.at())));
@@ -1130,10 +1187,27 @@ fn where_it_is(a: &Item, b: &Item, scopes: &mut Scopes) -> Vec<CompareCause> {
     out
 }
 
-/// Whether the two measure the same part of what they are on: a face has several sides and an edge
-/// two ends. `one_place`: all of it, and the plane it is read on, is where it was.
+/// Whether the two measure to the far edge of another one of the same two circles, wherever those are
+/// now: on another edge, or another curve that the plane keeps of one face.
+fn other_far_circle(a: &Item, b: &Item) -> bool {
+    let Some((p, q)) = a.far_circle().zip(b.far_circle()) else { return false };
+    let another = p.on.as_ref().zip(q.on.as_ref()).is_some_and(|(r, o)| r.same(o) != Some(true));
+    another || (!(p.whole && q.whole) && one_set_of_curves(a, b) && p.id != q.id)
+}
+
+/// Whether the two are on the same curves and points of one plane.
+fn one_set_of_curves(a: &Item, b: &Item) -> bool {
+    let ids = |i: &Item| i.parts.iter().map(|p| p.id.clone()).collect::<BTreeSet<_>>();
+    a.plane.id == b.plane.id && ids(a) == ids(b)
+}
+
+/// Whether the two measure the same part of what they are on: a face has several sides, an edge two
+/// ends and a circle two edges. `one_place`: all of it, and the plane it is read on, is where it was.
 fn which_part(a: &Item, b: &Item, one_place: bool) -> Option<CompareCause> {
-    let read = paired(&a.parts, &b.parts, |p, q| p.reads == q.reads);
+    if other_far_circle(a, b) {
+        return Some(cause(ComparedPart::Measures, CompareChange::Changed, "it measures to the far edge of the other circle now"));
+    }
+    let read = paired(&a.parts, &b.parts, |p, q| p.reads == q.reads && p.far == q.far);
     if read.gone.is_empty() && read.come.is_empty() {
         return None;
     }
@@ -1141,8 +1215,7 @@ fn which_part(a: &Item, b: &Item, one_place: bool) -> Option<CompareCause> {
         let why = "what it is on isn't a face, an edge or a corner, and it lies another way on its plane now: what became of it isn't known";
         return Some(cause(ComparedPart::Identity, CompareChange::Unresolved, why));
     }
-    let ids = |i: &Item| i.parts.iter().map(|p| p.id.clone()).collect::<BTreeSet<_>>();
-    if a.parts.iter().chain(&b.parts).all(|p| p.whole) || (a.plane.id == b.plane.id && ids(a) == ids(b)) {
+    if a.parts.iter().chain(&b.parts).all(|p| p.whole) || one_set_of_curves(a, b) {
         return None;
     }
     Some(if one_place {
