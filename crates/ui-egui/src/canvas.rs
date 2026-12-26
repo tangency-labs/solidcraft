@@ -5530,7 +5530,7 @@ mod tests {
                 let heads: Vec<egui::Rect> = measured_span(mid - half, mid + half, [true; 2]).head_rects().collect();
                 let rect = clear_of_heads(&proj, &heads, mid, half, own);
                 assert!(heads.len() == 2 && heads.iter().all(|head| !head.intersects(rect)), "{degrees}°, {length}: {rect:?} {heads:?}");
-                assert!(rect == own || rect.distance_to_pos(mid) < 20.0, "{degrees}°, {length}: {rect:?} is far from the line");
+                assert!(rect == own || rect.distance_to_pos(mid) < 2.0 * MEASURE_ARROW, "{degrees}°, {length}: {rect:?} is far from the line");
             }
         }
         assert_eq!(clear_of_heads(&proj, &[], mid, vec2(20.0, 0.0), own), own, "dots leave it where it is");
