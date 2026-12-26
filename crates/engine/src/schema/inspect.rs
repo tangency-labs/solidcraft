@@ -1247,7 +1247,7 @@ pub struct BodyFailure {
 }
 
 /// An axis-aligned box (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct BoundingBox {
     pub min: [f64; 3],
     pub max: [f64; 3],
@@ -1395,6 +1395,11 @@ pub struct MeasureKeys {
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
+    /// Keep only the stage-check fields per body (`name`, `volume_mm3`, `bbox`, `faces`, `closed`,
+    /// or `name` and `error`) and `total` (`volume_mm3`, `bbox`). Default: false. Ignored with
+    /// `items`, `count_only` or `names_only`.
+    #[serde(default)]
+    pub summary: Option<bool>,
     /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
     /// measuring bodies. Default: false. Refused with `items`.
     #[serde(default)]
@@ -1462,6 +1467,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
             return Ok(MeasureParams(MeasureKeys {
                 bodies: None,
                 names_only: None,
+                summary: None,
                 count_only: None,
                 limit: None,
                 offset: None,
@@ -1503,6 +1509,8 @@ pub enum Measured {
     Count(BodyCount),
     /// With `names_only`.
     Names(BodyNames),
+    /// With `summary`.
+    Summary(MeasuredSummary),
     /// Bodies.
     Bodies(MeasuredBodies),
 }
@@ -1603,6 +1611,69 @@ pub struct MeasureTotal {
     pub faces: u64,
     pub edges: u64,
     pub vertices: u64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
+}
+
+/// Summary of measured bodies (`summary: true`). Omits `unmeasured_bodies`; failed bodies carry
+/// `{name, error}` in `bodies`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasuredSummary {
+    pub body_count: usize,
+    pub bodies: Vec<SummaryBody>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    pub total: SummaryTotal,
+    /// What the reply says of itself, such as bodies left out of the totals. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One body in a `summary: true` reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBody {
+    pub name: String,
+    #[serde(flatten)]
+    pub outcome: SummaryBodyOutcome,
+}
+
+/// The summary fields for a measured body, or the error when it could not be measured.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SummaryBodyOutcome {
+    Measured(SummaryBodyFigures),
+    Failed(SummaryBodyFailure),
+}
+
+/// The stage-check figures of one measured body.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFigures {
+    pub closed: bool,
+    pub volume_mm3: Option<f64>,
+    pub bbox: BoundingBox,
+    pub faces: i64,
+}
+
+/// Why a body could not be measured in a summary reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFailure {
+    pub error: String,
+}
+
+/// The summary totals over the returned page.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryTotal {
+    pub volume_mm3: f64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
 }
 
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
