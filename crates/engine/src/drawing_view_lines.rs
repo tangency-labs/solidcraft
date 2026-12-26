@@ -23,6 +23,7 @@ use solidcraft_kernel::hlr::{self, Source, Visibility};
 
 use super::ShownSet;
 use super::exact::{self, Fallback, PreparedBodies};
+use super::hatch::FaceOutline;
 use super::threads::{ThreadLine, threads};
 use crate::mesh_lines::{self, Ask, Origin, Owner, Placed, Refused, View};
 use crate::params::bad;
@@ -181,6 +182,28 @@ const ONE_NAME: &str = "two shown bodies have one name: the view can't tell thei
 /// stay there for the next.
 pub fn lines(s: &Session, shown: &ShownSet, frame: &ViewFrame, request: &LineRequest, prepared: &mut PreparedBodies, cmd: &str) -> Result<Lines> {
     lines_with(s, shown, frame, request, &exact::options(), prepared, cmd)
+}
+
+/// The lines of a section view that shows its cut faces alone, `faces` of the bodies `shown` holds: each
+/// edge round them, whole. Every cut face lies in the cutting plane with nothing before it, so each
+/// is visible and none is worked out from the rest of the part. Threads draw where these lines
+/// show their crests.
+pub(super) fn of_cut_faces(shown: &ShownSet, frame: &ViewFrame, faces: &[FaceOutline], chord_mm: f64) -> Lines {
+    let line = |shown: usize, edge: usize, run: &super::hatch::EdgeRun| {
+        let (accuracy, chorded) = match run.sampled_mm {
+            None => (CurveAccuracy::Analytic, false),
+            Some(max_sample_deviation_mm) => (CurveAccuracy::Sampled { max_sample_deviation_mm }, true),
+        };
+        let (path, accuracy) = exact::on_paper(&run.segs, accuracy, frame, chord_mm, chorded);
+        let pieces = vec![Piece { visibility: Visibility::Visible, path, accuracy }];
+        ViewLine { shown, reference: false, source: Source::Edge { edge, tangent: false }, pieces }
+    };
+    let lines: Vec<ViewLine> = faces.iter().flat_map(|face| face.edges.iter().map(|(edge, run)| line(face.shown, *edge, run))).collect();
+    let model_chord_mm = chord_mm / frame.scale().factor();
+    let threads = threads(shown, frame, &lines, model_chord_mm);
+    let stats = Stats { bodies: faces.len(), ..Stats::default() };
+    let made = Made { exact: faces.len(), ..Made::default() };
+    Lines { lines, threads, covered: 0, model_chord_mm, stats, made }
 }
 
 /// [`lines`], with `hlr`'s options `opts`.

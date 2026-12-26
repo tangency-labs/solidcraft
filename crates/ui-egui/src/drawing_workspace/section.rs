@@ -6,11 +6,15 @@
 //! section there, lined up with its parent (`drawing.view.section` with `line_mm`, one undo step).
 //! With Half chosen in the panel, the second click is where the line turns and the third where it
 //! ends, held square to its first part; a half line turns away from its arrows, so the turn gives
-//! them. Esc, like every tool's, puts the tool away; nothing is made until the last click.
+//! them. With Revolved or Removed chosen, the section is its cut face alone (#37702): Revolved turns
+//! it into the view, seen from the side of the third click, and Removed puts its middle at that
+//! click. Esc, like every tool's, puts the tool away; nothing is made until the last click.
 
 use egui::Stroke;
 use serde_json::json;
+use solidcraft_engine::doc::drawing::Drawing;
 use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+use solidcraft_engine::doc::drawing::view::CutOnly;
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_engine::geom::cell::Projection;
@@ -31,6 +35,22 @@ const LEAST_MM: f64 = 0.5;
 /// The arrows' length on paper, in mm.
 const ARROW_MM: f64 = 6.0;
 
+/// The section the panel's choice makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Shape {
+    #[default]
+    Full,
+    /// The second click is the line's turn and the third its end.
+    Half,
+    /// The cut face of a straight line alone.
+    CutOnly(CutOnly),
+}
+
+impl Shape {
+    /// In the panel's order.
+    const ALL: [Shape; 4] = [Shape::Full, Shape::Half, Shape::CutOnly(CutOnly::Revolved), Shape::CutOnly(CutOnly::Removed)];
+}
+
 /// What the tool has so far, kept while it is in hand.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Draft {
@@ -43,8 +63,8 @@ pub(crate) struct Draft {
     /// The view chosen before the tool started, from its right-click menu: the first click starts
     /// that view's line wherever it is.
     pub(crate) parent: Option<u64>,
-    /// Half chosen in the panel: the second click is the line's turn and the third its end.
-    pub(crate) half: bool,
+    /// The kind chosen in the panel.
+    pub(crate) shape: Shape,
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -52,13 +72,14 @@ fn tr(id: &'static str) -> &'static str {
 }
 
 /// The view nearest `point`, within [`NEAR_MM`] of its boundary (inside counts as 0); the topmost
-/// of those as near.
-fn view_near(objects: &[SheetObject], point: Vec2) -> Option<u64> {
+/// of those as near. Never one that shows its cut faces alone, which isn't cut again: a revolved
+/// section lies over the view a second line would cut.
+fn view_near(drawing: Option<&Drawing>, objects: &[SheetObject], point: Vec2) -> Option<u64> {
     let gap = |o: &SheetObject| o.boundary_mm.unwrap_or(o.bounds_mm).distance_to(point);
     objects
         .iter()
         .rev()
-        .filter(|o| o.kind == ObjectKind::View)
+        .filter(|o| o.kind == ObjectKind::View && drawing.is_none_or(|d| d.cut_only(o.object).is_none()))
         .map(|o| (gap(o), o.object))
         .filter(|(gap, _)| *gap <= NEAR_MM)
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -102,11 +123,19 @@ fn arrows_from_turn(a: Vec2, b: Vec2, c: Vec2) -> &'static str {
     if cad_geom::exact::diff_products_sign(first.x, second.y, first.y, second.x) == Some(1) { "right" } else { "left" }
 }
 
-/// The `drawing.view.section` parameters for a section of `parent` of `kind` (`"full"` or `"half"`)
-/// through `points` on the sheet.
-pub(crate) fn params(parent: u64, kind: &str, points: &[Vec2], arrows: &str) -> serde_json::Value {
+/// The `drawing.view.section` parameters for a section of `parent` of `shape` through `points` on the
+/// sheet, the tool's last click at `click`: a removed section's middle goes there.
+pub(crate) fn params(parent: u64, shape: Shape, points: &[Vec2], arrows: &str, click: Vec2) -> serde_json::Value {
     let points: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
-    json!({"parent": ids::encode(parent), "line_mm": {"kind": kind, "points": points, "arrows": arrows}})
+    let kind = if shape == Shape::Half { "half" } else { "full" };
+    let mut params = json!({"parent": ids::encode(parent), "line_mm": {"kind": kind, "points": points, "arrows": arrows}});
+    if let Shape::CutOnly(only) = shape {
+        params["cut_only"] = json!(only);
+        if only == CutOnly::Removed {
+            params["place"] = json!({"at": [click.x, click.y]});
+        }
+    }
+    params
 }
 
 /// Draws the line through `points` in the preview colour, with arrows at its ends on `arrows`' side
@@ -133,7 +162,7 @@ fn preview(painter: &egui::Painter, at: OnScreen, kind: SectionKind, points: &[V
 pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
     let draft = app.drawing_workspace.section.unwrap_or_default();
     if draft.sheet != Some(sheet) {
-        app.drawing_workspace.section = Some(Draft { sheet: Some(sheet), half: draft.half, ..Draft::default() });
+        app.drawing_workspace.section = Some(Draft { sheet: Some(sheet), shape: draft.shape, ..Draft::default() });
     }
 }
 
@@ -144,7 +173,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     match (draft.start, draft.end) {
         (None, _) => {
             if clicked {
-                match draft.parent.or_else(|| view_near(objects, point)) {
+                let drawing = app.session.drawing("drawing.inspect").ok().map(|d| &**d);
+                match draft.parent.or_else(|| view_near(drawing, objects, point)) {
                     Some(view) => draft.start = Some((view, point)),
                     None => app.set_status(tr!("ui.drawing_section.pick_view"), true),
                 }
@@ -158,19 +188,23 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             }
         }
         (Some((parent, a)), Some(b)) => {
-            let (kind, points, arrows) = if draft.half {
-                let c = square_end(a, b, point);
-                (SectionKind::Half, vec![a, b, c], arrows_from_turn(a, b, c))
-            } else {
-                let projection = app.session.drawing("drawing.inspect").map_or(Projection::Third, |d| d.projection);
-                (SectionKind::Full, vec![a, b], arrows_for(a, b, point, projection))
+            let (kind, points, arrows) = match draft.shape {
+                Shape::Half => {
+                    let c = square_end(a, b, point);
+                    (SectionKind::Half, vec![a, b, c], arrows_from_turn(a, b, c))
+                }
+                // Turned in its place, it goes on neither side: the click is where it is seen from.
+                Shape::CutOnly(CutOnly::Revolved) => (SectionKind::Full, vec![a, b], arrows_for(a, b, point, Projection::Third)),
+                Shape::Full | Shape::CutOnly(CutOnly::Removed) => {
+                    let projection = app.session.drawing("drawing.inspect").map_or(Projection::Third, |d| d.projection);
+                    (SectionKind::Full, vec![a, b], arrows_for(a, b, point, projection))
+                }
             };
             // A half line's last part of no length isn't ended, as its first part isn't.
             let long_enough = points.windows(2).all(|pair| pair[0].dist(pair[1]) >= LEAST_MM);
             preview(painter, at, kind, &points, long_enough.then_some(arrows));
             if clicked && long_enough {
-                let kind_name = if draft.half { "half" } else { "full" };
-                match app.run("drawing.view.section", params(parent, kind_name, &points, arrows)) {
+                match app.run("drawing.view.section", params(parent, draft.shape, &points, arrows, point)) {
                     Ok(_) => {
                         app.drawing_workspace.section = None;
                         super::close_panel(app);
@@ -180,7 +214,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                     // only be refused again. The status names the tool, as the command's own does.
                     Err(error) => {
                         app.set_status(crate::friendly_error("drawing.view.section", &error), true);
-                        draft = Draft { sheet: draft.sheet, parent: draft.parent, half: draft.half, ..Draft::default() };
+                        draft = Draft { sheet: draft.sheet, parent: draft.parent, shape: draft.shape, ..Draft::default() };
                     }
                 }
             }
@@ -193,16 +227,23 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let mut draft = app.drawing_workspace.section.unwrap_or_default();
     let cancel = super::inset(ui, |ui| {
-        let mut kind = usize::from(draft.half);
-        let labels = [tr!("ui.drawing_section.full"), tr!("ui.drawing_section.half")];
+        let mut kind = Shape::ALL.iter().position(|shape| *shape == draft.shape).unwrap_or_default();
+        let labels = Shape::ALL.map(|shape| match shape {
+            Shape::Full => tr!("ui.drawing_section.full"),
+            Shape::Half => tr!("ui.drawing_section.half"),
+            Shape::CutOnly(CutOnly::Revolved) => tr!("ui.drawing_section.revolved"),
+            Shape::CutOnly(CutOnly::Removed) => tr!("ui.drawing_section.removed"),
+        });
         ui_kit::choice_row(ui, tr!("ui.drawing_section.kind"), "drawing:section:kind", &mut kind, &labels);
-        draft.half = kind == 1;
-        let step = match (draft.start, draft.end, draft.half) {
+        draft.shape = Shape::ALL.get(kind).copied().unwrap_or_default();
+        let step = match (draft.start, draft.end, draft.shape) {
             (None, _, _) => "ui.drawing_section.step_start",
-            (Some(_), None, false) => "ui.drawing_section.step_end",
-            (Some(_), None, true) => "ui.drawing_section.step_turn",
-            (Some(_), Some(_), false) => "ui.drawing_section.step_side",
-            (Some(_), Some(_), true) => "ui.drawing_section.step_half_end",
+            (Some(_), None, Shape::Half) => "ui.drawing_section.step_turn",
+            (Some(_), None, _) => "ui.drawing_section.step_end",
+            (Some(_), Some(_), Shape::Full) => "ui.drawing_section.step_side",
+            (Some(_), Some(_), Shape::Half) => "ui.drawing_section.step_half_end",
+            (Some(_), Some(_), Shape::CutOnly(CutOnly::Revolved)) => "ui.drawing_section.step_revolved",
+            (Some(_), Some(_), Shape::CutOnly(CutOnly::Removed)) => "ui.drawing_section.step_removed",
         };
         ui_kit::text(ui, tr(step), ui_kit::Text::Note(step));
         ui.separator();
@@ -328,10 +369,10 @@ mod tests {
         let (mut h, sheet, front, objects) = front_view();
         assert!(crate::drawing_workspace::start_section(&mut h.app, front));
         follow_sheet(&mut h.app, sheet);
-        h.app.drawing_workspace.section = h.app.drawing_workspace.section.map(|d| Draft { half: true, ..d });
+        h.app.drawing_workspace.section = h.app.drawing_workspace.section.map(|d| Draft { shape: Shape::Half, ..d });
         follow_sheet(&mut h.app, sheet + 1);
         follow_sheet(&mut h.app, sheet);
-        assert!(h.app.drawing_workspace.section.is_some_and(|d| d.half), "kept when the tool starts again");
+        assert!(h.app.drawing_workspace.section.is_some_and(|d| d.shape == Shape::Half), "kept when the tool starts again");
         let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
         let at = OnScreen::for_test();
         let undo = h.app.session.undo.len();
@@ -354,6 +395,48 @@ mod tests {
         assert!((b - a).dot(c - b).abs() < 1e-9, "square at the corner: {line:?}");
         assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
         assert!(d.view_centre(*id).unwrap().y > 150.0, "above the front view");
+    }
+
+    /// With Revolved or Removed chosen, three clicks make a section of the cut face alone (#37702), in
+    /// one undo step each: revolved ones stay on the front view, seen from the clicked side whatever
+    /// the drawing's projection; a removed one has its middle where the third click was.
+    #[test]
+    fn three_clicks_make_a_section_of_the_cut_face_alone() {
+        for (projection, only) in [("third", CutOnly::Revolved), ("first", CutOnly::Revolved), ("third", CutOnly::Removed)] {
+            let (mut h, sheet, front, objects) = front_view();
+            h.app.run("drawing.set", json!({"projection": projection})).unwrap();
+            assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+            follow_sheet(&mut h.app, sheet);
+            h.app.drawing_workspace.section = h.app.drawing_workspace.section.map(|d| Draft { shape: Shape::CutOnly(only), ..d });
+            let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+            let at = OnScreen::for_test();
+            let undo = h.app.session.undo.len();
+            on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 130.0), true);
+            on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 170.0), true);
+            on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(230.0, 160.0), true);
+            let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+            let sections: Vec<_> = d
+                .views
+                .iter()
+                .filter_map(|v| match &v.kind {
+                    ViewKind::Section { parent, line } if *parent == front => Some((v.id, line.arrows())),
+                    _ => None,
+                })
+                .collect();
+            let status = &h.app.status;
+            assert_eq!(sections.len(), 1, "one section of the front view: {status:?}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+            assert_eq!(d.cut_only(sections[0].0), Some(only));
+            // Walked upwards and clicked on the right: the arrows point left, away from the click.
+            assert_eq!(sections[0].1, ArrowSide::Left, "{projection} angle, {only:?}");
+            let centre = d.view_centre(sections[0].0).unwrap();
+            let expected = if only == CutOnly::Revolved { Vec2::new(150.0, 150.0) } else { Vec2::new(230.0, 160.0) };
+            assert!(centre.dist(expected) < 1e-9, "{only:?}: {centre:?}");
+            // A second line begun just below the front view cuts that view, not the section over it.
+            let objects = solidcraft_engine::drawing_scene::build(&h.app.session, &d, sheet).unwrap().objects;
+            assert_eq!(objects.iter().filter(|o| o.kind == ObjectKind::View).count(), 2);
+            assert_eq!(view_near(Some(&d), &objects, Vec2::new(150.0, 144.0)), Some(front), "{only:?}");
+        }
     }
 
     /// The line starts only on or near a view; a second click on the first point ends nothing; and
@@ -386,7 +469,7 @@ mod tests {
         assert_eq!(end_at(a, Vec2::new(2.0, 10.0), true), Vec2::new(0.0, 10.0));
         assert_eq!(end_at(a, Vec2::new(2.0, 10.0), false), Vec2::new(2.0, 10.0));
         assert_eq!(
-            params(7, "full", &[a, b], "left"),
+            params(7, Shape::Full, &[a, b], "left", above),
             json!({"parent": ids::encode(7), "line_mm": {"kind": "full", "points": [[0.0, 0.0], [10.0, 0.0]], "arrows": "left"}})
         );
     }

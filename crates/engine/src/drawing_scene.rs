@@ -1852,7 +1852,8 @@ fn with_sessions<'a>(sessions: &'a ViewSessions, overlays: Vec<(Choice, std::res
 /// row fails to build `failing` features the design builds: its lines, the hidden ones too
 /// when its style draws them, sampled at
 /// [`CHORD_MM`] on paper, or coarser past 100:1, where that would ask the mesh for chords finer than
-/// [`MIN_MODEL_CHORD_MM`]; centred on the view ([`assemble`] moves them to its centre). Then each of
+/// [`MIN_MODEL_CHORD_MM`]; centred on the view ([`assemble`] moves them to its centre). A section of its
+/// cut faces alone draws their outlines instead ([`crate::drawing_view::cut_face_lines`]). Then each of
 /// its `overlays`' visible lines through the same frame, as phantom lines over its own
 /// ([`crate::drawing_view::phantom_items`]); its boundary holds them. Lines past
 /// the paper scene's [`MAX_RECORDS`] are refused here, so no view holds more than a scene takes.
@@ -1953,26 +1954,48 @@ fn draw(
     // A detail view shows only its region: its boundary is the region's.
     let around = view.detail.map_or(around, |region| region.shape().bounds());
     let lines = frame.boundary(&around).map_err(|e| bad(CMD, e.to_string())).and_then(|rect| {
-        let mut lines = crate::drawing_view::lines(s, &set, &frame, &request, prepared, CMD)?;
+        // A section of its cut faces alone draws their outlines and nothing behind them.
+        let alone = view.cut.as_ref().filter(|cut| cut.faces_only.is_some());
+        let (mut lines, merged, left_out) = match alone {
+            Some(cut) => {
+                let faces = crate::drawing_view::cut_face_lines(&set, cut, &frame, chord_mm);
+                (faces.lines, faces.merged, faces.refused)
+            }
+            None => (crate::drawing_view::lines(s, &set, &frame, &request, prepared, CMD)?, Vec::new(), Vec::new()),
+        };
         styles.leave_shaded_to_pictures(&mut lines);
         let phantom = drawn_overlays().filter(|(_, set)| !set.bodies.is_empty()).map(overlaid).collect::<Result<Vec<_>>>()?;
-        let hatched = match &view.cut {
+        let mut hatched = match &view.cut {
             Some(cut) => crate::drawing_view::hatches(&set, cut, &frame, view.line_group.value),
             None => crate::drawing_view::Hatching::default(),
         };
+        // A body whose cut faces draw nothing isn't also said to have no hatching.
+        hatched.refused.retain(|(at, _)| !left_out.iter().any(|(out, _)| out == at));
         let outlines = if styles.display == VisualStyle::Shaded {
             Vec::new()
         } else {
-            wall_outlines(s, &set, &frame, &request, &hatched.wall_edges, view.line_group.value)?
+            // The outlines of merged cut faces hold their walls' joins already.
+            let edges = if alone.is_some() { &merged } else { &hatched.wall_edges };
+            wall_outlines(s, &set, &frame, &request, edges, view.line_group.value)?
         };
-        Ok((lines, rect, hatched, phantom, outlines))
+        Ok((lines, rect, hatched, phantom, outlines, left_out))
     });
     match lines {
-        Ok((lines, rect, hatched, phantom, outlines)) => {
+        Ok((lines, rect, hatched, phantom, outlines, left_out)) => {
             let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
             group.items.extend(outlines);
+            // Turned into its parent view, a section is outlined thin, so the view's own lines still read
+            // as the part's (ISO 128). A detail of one stands on its own.
+            if view.detail.is_none() && view.cut.as_ref().is_some_and(Cut::revolved) {
+                let thin = LineKind::Thin.width_mm(view.line_group.value);
+                for item in &mut group.items {
+                    if let Item::Stroke { width_mm, .. } = item {
+                        *width_mm = thin;
+                    }
+                }
+            }
             // The overlays' strokes go over the view's own, and name no body to pick.
             for item in phantom.into_iter().flatten() {
                 group.items.push(item);
@@ -2037,7 +2060,11 @@ fn draw(
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name}: {why}")
             });
-            let says = why.clone().into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+            let left_out = left_out.iter().map(|(at, why)| {
+                let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
+                format!("{name} isn't drawn: {why}")
+            });
+            let says = why.clone().into_iter().chain(left_out).chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
             let hatches = hatched
                 .bodies
                 .iter()
@@ -3055,7 +3082,7 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
     let wanted = if label.offset.is_none() { dimensions_on(d, std::iter::once(id)) } else { Vec::new() };
     let beside = match d.resolve_view(id) {
         Ok(view) if !wanted.is_empty() => {
-            let frame = crate::drawing_view::view_frame(&view, &placed.extents.model, Vec2::ZERO, CMD).ok();
+            let frame = crate::drawing_view::view_frame(&view, &placed.extents, Vec2::ZERO, CMD).ok();
             // The view's lines, as on the sheet: read only for a dimension laid out from them.
             let reads = |a: &Annotation| matches!(a, Annotation::Dimension(r) if crate::drawing_dimension_paper::reads_view_lines(&r.kind));
             let lines = if wanted.iter().any(reads) { view_shape_now(s, d, id) } else { None };

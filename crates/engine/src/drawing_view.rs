@@ -71,9 +71,20 @@ pub const PLACEHOLDER_MM: f64 = 20.0;
 pub struct Extents {
     /// The bodies' box in the plane's own coordinates ([`Plane::to_local`]).
     pub model: Aabb2,
-    /// How far a curved face may lie outside its display mesh: the largest display tolerance.
+    /// How far a curved face may lie outside its display mesh: the largest display tolerance. For a
+    /// section's cut faces alone, how far a free-form edge may lie outside the box: 0 when exact.
     pub error_mm: f64,
     pub bodies: usize,
+    /// The point of the plane on the view's centre, when it isn't the middle of `model`: a revolved
+    /// section's, whose centre is its parent's ([`Drawing::view_centre`]).
+    pub about: Option<Vec2>,
+}
+
+impl Extents {
+    /// The point of the plane the view puts on its centre.
+    pub fn middle(&self) -> Vec2 {
+        self.about.unwrap_or_else(|| self.model.center())
+    }
 }
 
 /// Why a view has nothing to measure.
@@ -99,6 +110,11 @@ pub enum Unmeasured {
     NoFlat,
     /// It is a section view whose cutting line keeps none of its parts.
     CutAway,
+    /// It is a section view that shows its cut faces alone, and its cutting line crosses no part.
+    NotCut,
+    /// It is a section view that shows its cut faces alone, and no part it crosses has any: a mesh has no
+    /// faces to cut, and a cut can fail.
+    NoCutFaces,
 }
 
 /// Why a choice of occurrences that draws nothing is refused.
@@ -118,6 +134,8 @@ impl Unmeasured {
             Unmeasured::NotConfigured => "not_configured",
             Unmeasured::NoFlat => "no_flat",
             Unmeasured::CutAway => "cut_away",
+            Unmeasured::NotCut => "not_cut",
+            Unmeasured::NoCutFaces => "no_cut_faces",
         }
     }
 }
@@ -138,6 +156,8 @@ impl fmt::Display for Unmeasured {
             Unmeasured::NotConfigured => f.write_str("its configuration can't be applied to the design"),
             Unmeasured::NoFlat => f.write_str("the view's body has no flat pattern"),
             Unmeasured::CutAway => f.write_str("its cutting line keeps none of the parts"),
+            Unmeasured::NotCut => f.write_str("its cutting line crosses none of the parts"),
+            Unmeasured::NoCutFaces => f.write_str("none of the parts could be cut to show its cut face: a mesh has no faces to cut"),
         }
     }
 }
@@ -945,7 +965,7 @@ pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static 
 /// Check a staged section without intersecting its bodies again for placement.
 pub(crate) fn cut_miss_reason(measured: &std::result::Result<(Cow<'_, ShownSet>, Extents), Unmeasured>) -> Option<&'static str> {
     let misses = match measured {
-        Err(Unmeasured::CutAway) => true,
+        Err(Unmeasured::CutAway | Unmeasured::NotCut) => true,
         Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
         Err(_) => false,
     };
@@ -1055,15 +1075,71 @@ pub(crate) fn measured_with_section<'a>(
     if set.bodies.is_empty() {
         return Err(Unmeasured::NothingChosen);
     }
-    let set = match &view.cut {
-        Some(cut) if not_cut_yet_kind(cut.line.kind()).is_none() => match section {
-            Some(kept) => retained_section(&set, cut, kept)?,
-            None => Cow::Owned(sectioned(&set, cut)?),
-        },
-        _ => set,
+    let Some(cut) = view.cut.as_ref().filter(|cut| not_cut_yet_kind(cut.line.kind()).is_none()) else {
+        let extents = measure(&set, &view.drawn())?;
+        return Ok((set, extents));
     };
-    let extents = measure(&set, &view.drawn())?;
+    // Read before the cut: a revolved section is placed from what its parent shows.
+    let parent = if cut.revolved() { Some(parent_middle(&set, cut)?) } else { None };
+    let set = match section {
+        Some(kept) => retained_section(&set, cut, kept)?,
+        None => Cow::Owned(sectioned(&set, cut)?),
+    };
+    let extents = match &cut.faces_only {
+        Some(_) => measure_cut_faces(&set, cut, view, parent)?,
+        None => measure(&set, &view.drawn())?,
+    };
     Ok((set, extents))
+}
+
+/// The middle of what the parent of a section along `cut` shows of `set`, on the parent's plane: the
+/// point on the parent's centre. A revolved section takes every setting that chooses its parts from its
+/// parent, so `set` is the parent's own; a parent that is a section too shows what its cut keeps.
+fn parent_middle(set: &ShownSet, cut: &Cut) -> std::result::Result<Vec2, Unmeasured> {
+    let above = cut.faces_only.as_ref().and_then(|only| only.parent_cut.as_deref());
+    let extents = match above {
+        Some(above) => measure(&sectioned(set, above)?, &cut.parent)?,
+        None => measure(set, &cut.parent)?,
+    };
+    Ok(extents.model.center())
+}
+
+/// The extents of the cut faces of `set`, a section along `cut` that `view` shows alone: their exact
+/// outlines' box, with no display mesh read. `parent` is the point on the parent's centre, for a
+/// revolved section.
+fn measure_cut_faces(set: &ShownSet, cut: &Cut, view: &ResolvedView, parent: Option<Vec2>) -> std::result::Result<Extents, Unmeasured> {
+    let (faces, _) = hatch::face_outlines(set, cut, &view.drawn(), CHORD_MM / view.scale.value.factor());
+    let model = faces.iter().fold(Aabb2::EMPTY, |all, face| all.union(&face.bounds));
+    if model.is_empty() {
+        return Err(Unmeasured::NoCutFaces);
+    }
+    let runs = faces.iter().flat_map(|face| &face.edges);
+    let error_mm = runs.filter_map(|(_, run)| run.sampled_mm).fold(0.0, f64::max);
+    // The turn about the cutting line keeps what runs along the line and takes the depth square to it
+    // ([`CuttingLine::basis`]), so on the parent's plane the faces only shift, square to the line,
+    // until their middle is on it.
+    let about = match (parent, cut.line.points()) {
+        (Some(parent), &[a, b]) => cad_geom::loop_lines::stood_off_as(parent, model.center(), [a, b]),
+        _ => None,
+    };
+    Ok(Extents { model, error_mm, bodies: faces.len(), about })
+}
+
+/// What a section that shows its cut faces alone draws, but for its hatching.
+pub(crate) struct CutFaceLines {
+    pub lines: Lines,
+    /// Outlines with no edge of the cut body under them, each on its cutting plane.
+    pub merged: Vec<(Plane, cad_values::Seg2)>,
+    /// Bodies left out, by their index among the set's, and why.
+    pub refused: Vec<(usize, String)>,
+}
+
+/// The outlines of the cut faces of `set`, a section along `cut` that shows them alone, through
+/// `frame`, on paper within `chord_mm`.
+pub(crate) fn cut_face_lines(set: &ShownSet, cut: &Cut, frame: &ViewFrame, chord_mm: f64) -> CutFaceLines {
+    let (faces, refused) = hatch::face_outlines(set, cut, &frame.basis(), chord_mm / frame.scale().factor());
+    let lines = lines::of_cut_faces(set, frame, &faces, chord_mm);
+    CutFaceLines { lines, merged: faces.into_iter().flat_map(|face| face.merged).collect(), refused }
 }
 
 fn retained_section<'a>(set: &ShownSet, cut: &Cut, kept: &'a mut Option<MeasuredSection>) -> std::result::Result<Cow<'a, ShownSet>, Unmeasured> {
@@ -1126,7 +1202,8 @@ fn warm_mesh_in_place(bodies: &[&ModelBody]) {
 /// [`ModelBody::offset_section`] remember it), the side its arrows point to kept, and a body with nothing
 /// on that side left out. Reference parts show whole around the cut, as context. Mesh bodies have no
 /// faces to cut, so they show whole, and so does a body whose cut fails: [`ShownSet::uncut`] says
-/// which. Each body keeps its place among the state's bodies, so picking a line still finds its part.
+/// which. A section of its cut faces alone shows only the bodies its line cuts, and leaves out those it
+/// can't. Each body keeps its place among the state's bodies, so picking a line still finds its part.
 fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasured> {
     sectioned_reusing(set, cut, &[]).map(|(set, _)| set)
 }
@@ -1143,6 +1220,8 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     #[cfg(test)]
     SECTION_RUNS.set(SECTION_RUNS.get() + 1);
     let offset = cut.line.kind().cuts_by_region();
+    // A section of its cut faces alone shows no body it doesn't cut.
+    let whole_too = cut.faces_only.is_none();
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
     let mut state = ModelState::clone(&set.state);
     let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
@@ -1229,12 +1308,12 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     for shown in &set.bodies {
         let Some(body) = set.body(shown) else { continue };
         if shown.reference {
-            bodies.push(shown.clone());
+            bodies.extend(whole_too.then(|| shown.clone()));
             continue;
         }
         if body.body.is_mesh() {
             meshes += 1;
-            bodies.push(shown.clone());
+            bodies.extend(whole_too.then(|| shown.clone()));
             continue;
         }
         let outcome = match &planes {
@@ -1242,6 +1321,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
             Err(why) => SectionCut::Failed(why.clone()),
         };
         match outcome {
+            SectionCut::Kept(_, None, ..) if !whole_too => {}
             SectionCut::Kept(section, telling, edges, names) => {
                 if offset && closed.is_none() {
                     closed = body.section_note(&cut.line).ok().flatten();
@@ -1262,16 +1342,20 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
             SectionCut::Failed(why) => {
                 failed += 1;
                 why_failed.get_or_insert(why);
-                bodies.push(shown.clone());
+                bodies.extend(whole_too.then(|| shown.clone()));
             }
         }
+    }
+    if !whole_too && bodies.is_empty() {
+        return Err(if meshes + failed > 0 { Unmeasured::NoCutFaces } else { Unmeasured::NotCut });
     }
     if set.bodies.iter().any(|b| !b.reference) && !bodies.iter().any(|b| !b.reference) {
         return Err(Unmeasured::CutAway);
     }
     let count = |n: usize, what: &str| if n == 1 { format!("1 {what}body is") } else { format!("{n} {what}bodies are") };
-    let meshes = (meshes > 0).then(|| format!("{} drawn uncut: a mesh has no faces to cut", count(meshes, "mesh ")));
-    let failed = why_failed.map(|why| format!("{} drawn uncut: {why}", count(failed, "")));
+    let uncut = if whole_too { "drawn uncut" } else { "left out" };
+    let meshes = (meshes > 0).then(|| format!("{} {uncut}: a mesh has no faces to cut", count(meshes, "mesh ")));
+    let failed = why_failed.map(|why| format!("{} {uncut}: {why}", count(failed, "")));
     let uncut = match (meshes, failed) {
         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
         (meshes, failed) => meshes.or(failed),
@@ -1286,10 +1370,11 @@ pub fn measure(shown: &ShownSet, basis: &Plane) -> std::result::Result<Extents, 
     let has_model = shown.bodies.iter().any(|b| !b.reference);
     let bodies: Vec<&ModelBody> = shown.bodies.iter().filter(|b| !(has_model && b.reference)).filter_map(|b| shown.body(b)).collect();
     warm_mesh_in_place(&bodies);
-    let extents = bodies.into_iter().fold(Extents { model: Aabb2::EMPTY, error_mm: 0.0, bodies: 0 }, |e, body| Extents {
+    let extents = bodies.into_iter().fold(Extents { model: Aabb2::EMPTY, error_mm: 0.0, bodies: 0, about: None }, |e, body| Extents {
         model: e.model.union(&body.mesh_bounds_in(basis)),
         error_mm: e.error_mm.max(body.display_tol()),
         bodies: e.bodies + 1,
+        about: None,
     });
     if extents.model.is_empty() { Err(Unmeasured::NoBodies) } else { Ok(extents) }
 }
@@ -1320,15 +1405,17 @@ pub fn frame(basis: Plane, scale: Scale, model: &Aabb2, centre: Vec2, cmd: &str)
     ViewFrame::new(basis, scale, model.center(), centre).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// The frame saved view `view` draws through, its middle at `centre` on paper: [`frame`]'s, the
-/// model's middle there, except a detail view's, whose boundary's centre is there, so the region
-/// it shows sits on its place whatever else the model holds. Through its basis turned
+/// The frame saved view `view` draws through, its middle ([`Extents::middle`]) at `centre` on paper:
+/// the model's middle, except a detail view's, whose boundary's centre is there, so the region
+/// it shows sits on its place whatever else the model holds, and a revolved section's, which has its
+/// parent's middle there, so it sits at its cutting line. Through its basis turned
 /// ([`ResolvedView::drawn`]); a detail view is never turned, nor drawn from a turned view.
-pub fn view_frame(view: &ResolvedView, model: &Aabb2, centre: Vec2, cmd: &str) -> Result<ViewFrame> {
-    match view.detail {
-        Some(boundary) => ViewFrame::new(view.basis, view.scale.value, boundary.centre(), centre).map_err(|e| bad(cmd, e.to_string())),
-        None => frame(view.drawn(), view.scale.value, model, centre, cmd),
-    }
+pub fn view_frame(view: &ResolvedView, extents: &Extents, centre: Vec2, cmd: &str) -> Result<ViewFrame> {
+    let (basis, middle) = match view.detail {
+        Some(boundary) => (view.basis, boundary.centre()),
+        None => (view.drawn(), extents.middle()),
+    };
+    ViewFrame::new(basis, view.scale.value, middle, centre).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A detail view's boundary as `frame` draws it: the window its lines are cut to, on paper.
@@ -1391,7 +1478,7 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     let on = on_sheet(s, d, id, cmd).ok().filter(|on| on.unmeasured.is_none()).ok_or(NOT_DRAWN)?;
     let sheet = d.views.iter().find(|v| v.id == id).and_then(|v| d.sheets.iter().find(|sheet| sheet.id == v.sheet));
     let (Ok(through), Ok(centre), Some(Ok(size))) =
-        (view_frame(&view, &on.extents.model, Vec2::ZERO, cmd), d.view_centre(id), sheet.map(|sheet| sheet.sheet.size_mm()))
+        (view_frame(&view, &on.extents, Vec2::ZERO, cmd), d.view_centre(id), sheet.map(|sheet| sheet.sheet.size_mm()))
     else {
         return Err(NOT_DRAWN);
     };
@@ -1432,7 +1519,7 @@ pub fn flat_on_sheet(drawing: &Drawing, id: u64, flat: &Result<Flat>, cmd: &str)
 /// A flat pattern view's extents and what it shows, from its [`flat`]: [`placed`]'s input.
 pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2), Unmeasured> {
     let flat = flat.as_ref().map_err(|_| Unmeasured::NoFlat)?;
-    Ok((Extents { model: flat.model, error_mm: 0.0, bodies: 1 }, flat.model))
+    Ok((Extents { model: flat.model, error_mm: 0.0, bodies: 1, about: None }, flat.model))
 }
 
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the
@@ -1461,12 +1548,12 @@ pub(crate) fn unbroken_placement(
         Err(why) => {
             let half = PLACEHOLDER_MM / 2.0 / scale.factor();
             let model = Aabb2 { min: Vec2::new(-half, -half), max: Vec2::new(half, half) };
-            (Extents { model, error_mm: 0.0, bodies: 0 }, model, Some(why))
+            (Extents { model, error_mm: 0.0, bodies: 0, about: None }, model, Some(why))
         }
     };
     // A detail view's boundary is its region's: it shows nothing past it.
     let shows = view.detail.map_or(shows, |region| region.shape().bounds());
-    let frame = view_frame(view, &extents.model, centre, cmd)?;
+    let frame = view_frame(view, &extents, centre, cmd)?;
     let boundary = frame.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
     Ok((OnSheet { boundary, extents, unmeasured }, frame))
 }
@@ -1641,7 +1728,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(300.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line, hatch_thin_faces: false };
+        let cut = Cut { parent, line, hatch_thin_faces: false, faces_only: None };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let par_a = sectioned(&set, &cut).unwrap();
@@ -1705,7 +1792,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(100.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line, hatch_thin_faces: false };
+        let cut = Cut { parent, line, hatch_thin_faces: false, faces_only: None };
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
@@ -1728,6 +1815,7 @@ mod tests {
         let cut = Cut {
             parent: NamedView::Front.basis(),
             hatch_thin_faces: false,
+            faces_only: None,
             line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap(),
         };
         assert_eq!(not_cut_yet_kind(SectionKind::Half), None);

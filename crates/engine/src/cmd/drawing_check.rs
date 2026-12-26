@@ -172,7 +172,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             .iter()
             .filter(|(peer, other)| {
                 let shared = boundary.intersection(other).size();
-                peer != view && shared.x > EPS && shared.y > EPS
+                peer != view && !turned_into(d, *view, *peer) && shared.x > EPS && shared.y > EPS
             })
             .map(|(peer, _)| ids::encode(*peer))
             .collect();
@@ -187,7 +187,9 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
         let Some(&home) = own.get(&group.object) else { continue };
         let over: Vec<_> = views
             .iter()
-            .filter(|(view, boundary)| *view != home && group.items.iter().any(|item| drawn_over(item, &shown.scene.fonts, boundary)))
+            .filter(|(view, boundary)| {
+                *view != home && !turned_into(d, *view, home) && group.items.iter().any(|item| drawn_over(item, &shown.scene.fonts, boundary))
+            })
             .map(|(view, _)| ids::encode(*view))
             .collect();
         if !over.is_empty() {
@@ -196,6 +198,13 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
         }
     }
     Ok(out)
+}
+
+/// Whether one of views `a` and `b` is a section turned into the other: it is drawn over its parent
+/// on purpose.
+fn turned_into(d: &Drawing, a: u64, b: u64) -> bool {
+    let within = |view: u64, parent: u64| d.is_revolved(view) && d.view(view).and_then(|v| v.kind.parent()) == Some(parent);
+    within(a, b) || within(b, a)
 }
 
 /// Whether `item` of a dimension lies over `area`: a straight piece of its lines passes inside it, or

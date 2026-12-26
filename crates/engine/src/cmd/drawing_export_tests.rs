@@ -1023,7 +1023,7 @@ fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize
         let section = drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
         let source = shown(s);
         let (set, extents) = measured(&source, &section).unwrap();
-        let frame = view_frame(&section, &extents.model, cad_values::Vec2::ZERO, "test").unwrap();
+        let frame = view_frame(&section, &extents, cad_values::Vec2::ZERO, "test").unwrap();
         let hatch = hatches(&set, section.cut.as_ref().unwrap(), &frame, section.line_group.value);
         assert_eq!(hatch.bodies.len(), 1);
         assert_eq!(hatch.bodies[0].regions.len(), 1);
@@ -1229,6 +1229,66 @@ fn a_sheet_with_an_offset_section_keeps_a_jog_beside_an_uncut_front_wall() {
         assert_eq!(upright.len(), expected_x.len(), "block y-width {width}: {upright:?}");
         assert!(upright.iter().zip(expected_x).all(|(a, b)| (a - b).abs() < EPS), "block y-width {width}: {upright:?}");
     }
+}
+
+/// Sections that show their cut faces alone (#37702) reach every vector export as the sheet draws them:
+/// on the 80 x 16 x 10 mm bar at 1:1, the four sides of the revolved 16 x 10 mm face about its line and
+/// of the removed one at its place, both hatched, with none of the bar behind either. SVG is the scene
+/// as written; the DXF holds each side where it lies on the sheet, the revolved ones on the thin layer;
+/// the PDF gains a stroke for each side and hatch line.
+#[test]
+fn a_sheet_with_cut_only_sections_exports_their_faces() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    use solidcraft_io::DxfShape;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 16, "height": 10, "center": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let named = ids::encode(sheet);
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": named, "view": "front", "scale": "1:1", "position_mm": [210, 148.5]}));
+    let strokes = |s: &mut Session| {
+        let pdf = exported(s, json!({"sheet": named, "format": "pdf"}));
+        pdf_pages(&pdf)[0].1.lines().filter(|line| *line == "S").count()
+    };
+    let before = strokes(&mut s);
+    let line = json!({"kind": "full", "points": [[210, 135], [210, 160]], "arrows": "right"});
+    let revolved = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": "revolved"}));
+    let drawn = |s: &Session, view: &Value| {
+        let id = ids::decode(view["view"].as_str().unwrap()).unwrap();
+        let scene = sheet_scene(s, sheet);
+        let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+        group.items.iter().filter(|item| matches!(item, Item::Stroke { .. })).count()
+    };
+    let one = drawn(&s, &revolved);
+    assert!(one > 4, "four sides and hatching: {one}");
+    // Revolved, it has no letter and no cutting line, so its own strokes are all that is new.
+    assert_eq!(strokes(&mut s), before + one);
+
+    let place = json!({"at": [320, 100]});
+    let removed = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": "removed", "place": place}));
+    assert_eq!(drawn(&s, &removed), one, "the same face, hatched the same way");
+    let reply = run(&mut s, CMD, json!({"sheet": named}));
+    assert_eq!(reply["svg"].as_str().map(str::as_bytes), Some(scene_svg(&s, sheet).as_slice()));
+    for view in reply["views"].as_array().unwrap() {
+        assert_eq!(view["status"], "drawn", "{view}");
+    }
+
+    let dxf = exported(&mut s, json!({"sheet": named, "format": "dxf"}));
+    let dxf = solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
+    let sides = |low: [f64; 2], high: [f64; 2]| {
+        let on = |v: f64, a: f64, b: f64| (v - a).abs() < 1e-6 || (v - b).abs() < 1e-6;
+        let corner = |p: solidcraft_kernel::api::Vec2| on(p.x, low[0], high[0]) && on(p.y, low[1], high[1]);
+        // Every stroke is written as a polyline, a side of the face as one of two vertices.
+        let found = dxf.entities().iter().filter(|entry| match entry.geometry() {
+            DxfShape::Polyline { points } => points.len() == 2 && points.iter().all(|p| corner(*p)),
+            _ => false,
+        });
+        found.map(|entry| dxf.layer(entry.layer()).unwrap().name().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(sides([202.0, 143.5], [218.0, 153.5]), vec!["THIN"; 4]);
+    let wide = sides([312.0, 95.0], [328.0, 105.0]);
+    assert!(wide.len() == 4 && wide.iter().all(|layer| layer != "THIN"), "{wide:?}");
 }
 
 struct ShallowBlindSectionCase<'a> {

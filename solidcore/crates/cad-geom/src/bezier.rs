@@ -11,6 +11,7 @@
 
 use std::ops::{Add, AddAssign, Mul, Sub};
 
+use crate::vec_geom::Vec3Geom as _;
 use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Vec3};
 
 /// A homogeneous control point `(x·w, y·w, z·w, w)`.
@@ -101,6 +102,41 @@ impl AddAssign for HPoint {
 /// A Bézier curve's point at `x ∈ [0, 1]` (de Casteljau, NURBS Book §1.4).
 pub fn bezier_point(ctrl: &[HPoint], x: f64) -> HPoint {
     split(ctrl, x).0.last().copied().unwrap_or(HPoint::ZERO)
+}
+
+/// Points along a rational Bézier curve, its ends included and evenly spaced in its parameter, for
+/// chords between them; and how far the curve was found to leave them. It is measured halfway along
+/// each of `chords` chords, which are doubled until none is left by more than `tol` or there are
+/// `most`. The points halfway are given too, so the chords stay nearer than that. `None` where the
+/// curve has no point.
+pub fn bezier_chords(
+    ctrl: &[HPoint],
+    chords: usize,
+    tol: f64,
+    most: usize,
+) -> Option<(Vec<Vec3>, f64)> {
+    let mut chords = chords.max(1);
+    loop {
+        let steps = chords.checked_mul(2)?;
+        let points: Vec<Vec3> = (0..=steps)
+            .map(|i| bezier_point(ctrl, i as f64 / steps as f64).project())
+            .collect::<Option<_>>()?;
+        let left = points
+            .windows(3)
+            .step_by(2)
+            .map(|w| {
+                if let [a, between, b] = w {
+                    between.dist_to_segment(*a, *b)
+                } else {
+                    0.0
+                }
+            })
+            .fold(0.0, f64::max);
+        if left <= tol || steps > most {
+            return Some((points, left));
+        }
+        chords = steps;
+    }
 }
 
 /// Split a Bézier curve at `x` (de Casteljau): control points of `[0, x]` and `[x, 1]`.
@@ -563,6 +599,34 @@ mod tests {
         };
         assert!(!chain_meets_itself(&sides([0, 1, 2, 3, 0]), true));
         assert!(chain_meets_itself(&sides([0, 2, 1, 3, 0]), true));
+    }
+
+    /// A quarter circle of radius 5 as a rational quadratic: its chords' points lie on it, and the
+    /// distance given is the sagitta of the chords it was measured on, twice as long as those drawn.
+    #[test]
+    fn chords_follow_a_rational_curve_within_the_tolerance() {
+        let h = |x: f64, y: f64, w: f64| HPoint::weighted(Vec3::new(x, y, 0.0), w);
+        let arc = [
+            h(5.0, 0.0, 1.0),
+            h(5.0, 5.0, std::f64::consts::FRAC_1_SQRT_2),
+            h(0.0, 5.0, 1.0),
+        ];
+        let (points, left) = bezier_chords(&arc, 2, 1e-3, 1024).unwrap();
+        assert!(left > 1e-4 && left <= 1e-3, "{left}");
+        assert!(points.iter().all(|p| (len(*p) - 5.0).abs() < 1e-12));
+        assert_eq!(points.first(), Some(&Vec3::new(5.0, 0.0, 0.0)));
+        let off = points
+            .windows(2)
+            .map(|w| 5.0 - len((w[0] + w[1]) * 0.5))
+            .fold(0.0, f64::max);
+        assert!(off < left, "{off} on the chords drawn, {left} given");
+
+        // No finer than `most`, and what is left is still said.
+        let (points, left) = bezier_chords(&arc, 2, 0.0, 4).unwrap();
+        assert_eq!(points.len(), 9);
+        assert!(left > 1e-3, "{left}");
+        assert!(bezier_chords(&[], 2, 1e-3, 1024).is_none());
+        assert!(bezier_chords(&[h(f64::NAN, 0.0, 1.0); 3], 2, 1e-3, 1024).is_none());
     }
 
     fn spans() -> Vec<SpaceBezier> {

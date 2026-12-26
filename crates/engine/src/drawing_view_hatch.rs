@@ -31,7 +31,7 @@ use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{ArcMap, EPS, Similarity2};
+use solidcraft_geom::{Aabb2, ArcMap, EPS, Similarity2};
 use solidcraft_kernel::api::record::profile::line_family::LineFamily;
 use solidcraft_kernel::hatch::Mark;
 use solidcraft_kernel::history::{EdgeOrigin, EdgeProv, FaceOrigin, History};
@@ -702,6 +702,127 @@ fn facing_out_on_plane(on: &Plane, plane: &Plane, tol: f64) -> bool {
     section::faces_out_of(plane, on, tol)
 }
 
+/// One body's cut faces as a view that shows them alone draws them ([`face_outlines`]).
+#[derive(Clone, Debug)]
+pub(super) struct FaceOutline {
+    /// The body's index among the shown set's.
+    pub shown: usize,
+    /// The edges round its cut faces, by their index in the cut body.
+    pub edges: Vec<(usize, EdgeRun)>,
+    /// The outline of each cut face that merged with a wall of the body's own, on its cutting plane:
+    /// the cut body has no edge between the two, so these name none.
+    pub merged: Vec<(Plane, Seg2)>,
+    /// The box of them all, on the view's plane.
+    pub bounds: Aabb2,
+}
+
+/// An edge as it runs on the view's plane, in model millimetres.
+#[derive(Clone, Debug)]
+pub(super) struct EdgeRun {
+    pub segs: Vec<Seg2>,
+    /// For a rational spline, which has no segments of its own: how far the chords through points
+    /// along it were found to leave it. `None` when `segs` are the edge itself.
+    pub sampled_mm: Option<f64>,
+}
+
+/// The outline of the cut faces of every body `set` shows that the section `cut` cut, on the view's
+/// plane `basis`, in the shown set's order: every edge round a cut face, but none that has cut faces on
+/// both sides. They are the faces [`hatches`] hatches, told by the same rule, so an outline and its
+/// hatching never part. A free-form edge with no exact segments is followed to within `chord_mm`.
+/// With each body whose cut faces don't read exactly, and why: none of it is drawn.
+pub(super) fn face_outlines(set: &ShownSet, cut: &Cut, basis: &Plane, chord_mm: f64) -> (Vec<FaceOutline>, Vec<(usize, String)>) {
+    let Ok(planes) = cut.line.planes(&cut.parent) else { return (Vec::new(), Vec::new()) };
+    let told: Vec<_> = set
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, shown)| !shown.reference)
+        .filter_map(|(at, shown)| Some((at, set.body(shown)?, set.cut.get(&shown.index)?)))
+        .collect();
+    let read = solidcraft_kernel::map_on_threads(&told, crate::mesh_lines::WORKERS, |&(at, body, telling)| {
+        face_outline(at, &body.body, telling, &planes, basis, chord_mm)
+    });
+    let (mut outlines, mut refused) = (Vec::new(), Vec::new());
+    for ((at, ..), read) in told.iter().zip(read) {
+        match read {
+            Some(Ok(outline)) if outline.bounds.is_empty() => {}
+            Some(Ok(outline)) => outlines.push(outline),
+            Some(Err(why)) => refused.push((*at, why)),
+            None => refused.push((*at, "reading its cut faces failed".into())),
+        }
+    }
+    (outlines, refused)
+}
+
+fn face_outline(shown: usize, body: &Body, telling: &CutFaces, planes: &[Plane], basis: &Plane, chord_mm: f64) -> Result<FaceOutline, String> {
+    let mut merged = Vec::new();
+    let mut bounds = Aabb2::EMPTY;
+    let parts = match telling {
+        CutFaces::Refused(why) => return Err(why.clone()),
+        CutFaces::Coplanar(parts) => Some(parts),
+        CutFaces::Traced | CutFaces::All | CutFaces::InDoubt => None,
+    };
+    for part in parts.into_iter().flat_map(BTreeMap::values) {
+        for seg in part.material.iter().flat_map(Region2::loops).flat_map(|ring| &ring.segs) {
+            bounds = bounds.union(&part.project(seg, basis).bounds());
+            merged.push((part.plane, *seg));
+        }
+    }
+    let tol = body.planar_edges_tolerance();
+    let history = traced_faces(body, telling);
+    // How many cut faces each edge runs round: two of them share an edge that lies inside the cut.
+    let mut round: BTreeMap<usize, usize> = BTreeMap::new();
+    let whole = (0..body.face_count()).filter(|face| parts.is_none_or(|parts| !parts.contains_key(face)));
+    for face in whole.filter(|face| told_face(body, history, planes, *face, tol)) {
+        let loops = body.topology().face_edge_loops(face).ok_or_else(|| unread(tol))?;
+        loops.iter().flatten().for_each(|(edge, _)| *round.entry(*edge as usize).or_default() += 1);
+    }
+    let edges: Vec<usize> = round.into_iter().filter(|(_, faces)| *faces == 1).map(|(edge, _)| edge).collect();
+    let mut nets = solidcraft_kernel::projection::NET_WORK;
+    let mut runs = Vec::with_capacity(edges.len());
+    for (edge, pieces) in edges.iter().copied().zip(body.planar_edges_within(basis, &edges, &mut nets)) {
+        let run = pieces.and_then(|pieces| edge_run(&pieces, chord_mm)).ok_or_else(|| unread(tol))?;
+        bounds = run.segs.iter().fold(bounds, |all, seg| all.union(&seg.bounds()));
+        runs.push((edge, run));
+    }
+    Ok(FaceOutline { shown, edges: runs, merged, bounds })
+}
+
+/// An edge's `pieces` as one run: their own segments, or, for a rational spline with none, chords
+/// within `chord_mm` of it.
+fn edge_run(pieces: &[PlanarPiece], chord_mm: f64) -> Option<EdgeRun> {
+    let mut run = EdgeRun { segs: Vec::new(), sampled_mm: None };
+    for piece in pieces {
+        if let Some(segs) = piece_segs(piece, true) {
+            run.segs.extend(segs);
+            continue;
+        }
+        let PlanarPiece::Spline(spline) = piece else { return None };
+        let degree = u8::try_from(spline.degree).ok()?;
+        let nurbs = solidcraft_sketch::Nurbs { knots: spline.knots.clone(), weights: spline.weights.clone() };
+        let (points, off) = nurbs.chords(&spline.points, degree, chord_mm)?;
+        run.segs.extend(points.windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })));
+        run.sampled_mm = Some(run.sampled_mm.unwrap_or(0.0).max(off));
+    }
+    Some(run)
+}
+
+/// The history a section tells its cut faces by, when `telling` says it does.
+fn traced_faces<'a>(body: &'a Body, telling: &CutFaces) -> Option<&'a History> {
+    traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)))
+}
+
+/// Whether face `index` of `body` is a cut face: in the plane of a leg and facing out of the side the
+/// section keeps, and made by the cut where there is a `history` to say.
+fn told_face(body: &Body, history: Option<&History>, planes: &[Plane], index: usize, tol: f64) -> bool {
+    history.is_none_or(|h| made_by_cut(h, index)) && planes.iter().step_by(2).any(|plane| facing_out_on(body, index, plane, tol))
+}
+
+/// Why a body with a cut face that doesn't read exactly is refused.
+fn unread(tol: f64) -> String {
+    format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)")
+}
+
 /// The cut faces of `body`, a section, told as `telling` says ([`cut_faces`]): its faces that lie in
 /// a leg's plane and face against its normal (out of the side the section keeps), each as a region
 /// in `basis`'s coordinates ([`region`]). A cut face with an edge that doesn't read exactly is
@@ -709,7 +830,7 @@ fn facing_out_on_plane(on: &Plane, plane: &Plane, tol: f64) -> bool {
 fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[Plane], basis: &Plane) -> Result<Vec<Region2>, String> {
     let telling = telling.borrow();
     let tol = body.planar_edges_tolerance();
-    let history = traced(body).filter(|_| matches!(telling, CutFaces::Traced | CutFaces::Coplanar(_)));
+    let history = traced_faces(body, telling);
     let mut out = Vec::new();
     // One budget for the big spline nets of every face of the body: its faces share edges and curves.
     let mut nets = solidcraft_kernel::projection::NET_WORK;
@@ -725,13 +846,10 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
             );
             continue;
         }
-        if history.is_some_and(|h| !made_by_cut(h, index)) || !planes.iter().step_by(2).any(|plane| facing_out_on(body, index, plane, tol)) {
+        if !told_face(body, history, planes, index, tol) {
             continue;
         }
-        out.push(
-            face_region(body, index, basis, false, &mut nets)
-                .ok_or_else(|| format!("a cut face's outline does not lie on its plane to within this part's precision ({tol:.3e} mm)"))?,
-        );
+        out.push(face_region(body, index, basis, false, &mut nets).ok_or_else(|| unread(tol))?);
     }
     Ok(out)
 }
@@ -886,6 +1004,45 @@ mod tests {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, half_space};
 
     use super::*;
+
+    /// A rational spline with a knot span a millionth of its length, a loop 30 mm high there: the run
+    /// goes round it, and says how far it was found to leave the curve.
+    #[test]
+    fn an_edges_run_follows_a_short_knot_span() {
+        let at = |x: f64, y: f64| Vec2::new(x, y);
+        let spline = solidcraft_kernel::PlanarSpline {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.500_001, 0.500_001, 1.0, 1.0, 1.0],
+            points: vec![at(0.0, 0.0), at(5.0, 1.0), at(10.0, 0.0), at(15.0, 40.0), at(20.0, 0.0), at(25.0, 1.0), at(30.0, 0.0)],
+            weights: vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0],
+        };
+        // Read as conics it is exact; raised off them by one weight it has no pieces of its own.
+        let raised = solidcraft_kernel::PlanarSpline {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.500_001, 0.500_001, 0.500_001, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                at(0.0, 0.0),
+                at(3.0, 1.0),
+                at(7.0, 1.0),
+                at(10.0, 0.0),
+                at(13.0, 40.0),
+                at(17.0, 40.0),
+                at(20.0, 0.0),
+                at(23.0, 1.0),
+                at(27.0, 1.0),
+                at(30.0, 0.0),
+            ],
+            weights: vec![1.0, 2.0, 1.0, 1.0, 3.0, 1.0, 1.0, 2.0, 1.0, 1.0],
+        };
+        let high = |run: &EdgeRun| run.segs.iter().fold(Aabb2::EMPTY, |all, seg| all.union(&seg.bounds())).max.y;
+        let exact = edge_run(&[PlanarPiece::Spline(spline)], 0.01).unwrap();
+        assert!(exact.sampled_mm.is_none() && (high(&exact) - 30.0).abs() < 1e-6, "{exact:?}");
+        let run = edge_run(&[PlanarPiece::Spline(raised)], 0.01).unwrap();
+        let left = run.sampled_mm.unwrap();
+        assert!(left > 0.0 && left <= 0.01, "{left}");
+        assert!(high(&run) > 30.0, "{}", high(&run));
+        assert!(run.segs.windows(2).all(|w| w[0].end().dist(w[1].start()) < 1e-9), "one run");
+    }
 
     #[test]
     fn thin_section_hatches_cross_strips_and_small_islands() {
@@ -1062,7 +1219,7 @@ mod tests {
 
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(320.0, 10.0)], ArrowSide::Left).unwrap();
-        let mut cut = Cut { parent, line, hatch_thin_faces: false };
+        let mut cut = Cut { parent, line, hatch_thin_faces: false, faces_only: None };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let mut model_bodies = Vec::new();

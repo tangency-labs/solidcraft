@@ -996,7 +996,7 @@ fn a_base_view_fits_what_its_percent_shows() {
 #[test]
 fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     let model = Aabb2 { min: Vec2::ZERO, max: Vec2::new(100.0, 100.0) };
-    let extents = Extents { model, error_mm: 0.0, bodies: 1 };
+    let extents = Extents { model, error_mm: 0.0, bodies: 1, about: None };
     let space = Aabb2 { min: Vec2::new(20.0, 10.0), max: Vec2::new(410.0, 287.0) };
     let middle = Vec2::new(210.0, 148.5);
     let scaled = |block: Option<Aabb2>| fit(&extents, model, middle, Room { space, block }, BASE).map(|scale| scale.to_string());
@@ -1028,7 +1028,7 @@ fn a_fit_with_no_block_is_the_borders() {
         [(100.0, 20.0, 210.0, 148.5), (1e4, 3.0, 40.0, 20.0), (0.01, 0.01, 409.0, 286.0), (400.0, 300.0, 210.0, 148.5), (10.0, 10.0, 5.0, 148.5)]
     {
         let model = Aabb2 { min: Vec2::ZERO, max: Vec2::new(w, h) };
-        let extents = Extents { model, error_mm: 0.0, bodies: 1 };
+        let extents = Extents { model, error_mm: 0.0, bodies: 1, about: None };
         let at = Vec2::new(x, y);
         let got = fit(&extents, model, at, Room { space, block: None }, BASE).ok();
         let inner = space.inflated(-BAND_MM);
@@ -1148,7 +1148,7 @@ fn a_view_given_no_place_goes_where_the_title_block_leaves_it_largest() {
 #[test]
 fn a_view_given_no_place_goes_beside_a_block_in_any_corner() {
     let shaft = Aabb2 { min: Vec2::ZERO, max: Vec2::new(40.0, 100.0) };
-    let extents = Extents { model: shaft, error_mm: 0.0, bodies: 1 };
+    let extents = Extents { model: shaft, error_mm: 0.0, bodies: 1, about: None };
     let space = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(287.0, 200.0) };
     let middle = Vec2::new(148.5, 105.0);
     let at = |x0: f64, y0: f64| Some(Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x0 + 180.0, y0 + 61.0) });
@@ -6329,6 +6329,280 @@ fn a_section_line_that_misses_its_parent_is_refused() {
     create(&mut s, SECTION, json!({"parent": parent, "line": beside}));
 }
 
+/// #37702's part and its front view: a bar 80 x 16 x 10 mm along X, Y and Z about the origin, its width
+/// the parameter `W`, seen from the front at 1:1 with its middle at (210, 148.5) on the sheet.
+fn bar_drawing() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "16 mm"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": "W", "height": 10, "center": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [210.0, 148.5]});
+    let (_, front) = create(&mut s, BASE, base);
+    (s, front)
+}
+
+/// The parameters of a section of `parent` along an upright line across the bar's front view at `x` on
+/// the sheet, its arrows to the right, that shows its cut faces alone.
+fn cut_only_at(parent: u64, x: f64, only: &str) -> Value {
+    json!({"parent": ids::encode(parent), "line_mm": cutting("full", json!([[x, 135.0], [x, 160.0]]), "right"), "cut_only": only})
+}
+
+/// The reading of a changed model: `change`, with the drawing closed and opened again round it.
+fn with_drawing_closed(s: &mut Session, command: &str, change: Value) {
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    run(s, "drawing.close", json!({}));
+    run(s, command, change);
+    run(s, "drawing.open", json!({"drawing": drawing}));
+}
+
+/// What view `id` draws on its sheet: its outline's lines and arcs, each with its width, and how many
+/// hatch strokes. Every outline here is upright, level or round, and hatching runs aslant.
+fn outline_and_hatching(s: &Session, id: u64) -> (Vec<(cad_values::Seg2, f64)>, usize) {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let d = s.drawing("test").unwrap().clone();
+    let sheet = d.view(id).unwrap().sheet;
+    let scene = crate::drawing_scene::build(s, &d, sheet).unwrap().scene;
+    let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+    let (mut outline, mut hatching) = (Vec::new(), 0);
+    for item in &group.items {
+        let Item::Stroke { path, width_mm, .. } = item else { continue };
+        for seg in path {
+            match *seg {
+                cad_values::Seg2::Line { a, b } if (a.x - b.x).abs() > 1e-6 && (a.y - b.y).abs() > 1e-6 => hatching += 1,
+                seg => outline.push((seg, *width_mm)),
+            }
+        }
+    }
+    (outline, hatching)
+}
+
+/// The box of `outline`.
+fn outline_box(outline: &[(cad_values::Seg2, f64)]) -> Aabb2 {
+    use solidcraft_geom::prelude::*;
+    outline.iter().fold(Aabb2::EMPTY, |all, (seg, _)| all.union(&seg.bounds()))
+}
+
+fn assert_outline(s: &Session, id: u64, min: [f64; 2], max: [f64; 2]) {
+    let (outline, hatching) = outline_and_hatching(s, id);
+    let bounds = outline_box(&outline);
+    assert!(bounds.min.dist(min.into()) < 1e-9 && bounds.max.dist(max.into()) < 1e-9, "{bounds:?} for {min:?} to {max:?}");
+    assert!(hatching > 0, "hatched");
+}
+
+/// A section made with `cut_only` shows the hatched cut face alone (#37702). On the 80 x 16 x 10 mm bar
+/// cut 20 mm right of its middle, both places draw the 16 x 10 mm face at 1:1 and nothing else of the
+/// bar. Revolved, its middle is on the cutting line in the front view, outlined thin (ISO 128), with no
+/// letter; removed, it is where it was put, outlined as any section, with its letter. The box is exact,
+/// read from the faces. A bar 20 mm wide widens both about the same middles, the drawing's record
+/// unchanged; each was one undo step, and the record reads back the same.
+#[test]
+fn a_cut_only_section_shows_its_cut_face_and_follows_the_part() {
+    use solidcraft_geom::paper::line::LineKind;
+    let (mut s, front) = bar_drawing();
+    let before = s.drawing("test").unwrap().clone();
+    let (made, revolved) = create(&mut s, SECTION, cut_only_at(front, 230.0, "revolved"));
+    assert_box(&made, [222.0, 143.5], [238.0, 153.5]);
+    assert!(made.get("letter").is_none_or(Value::is_null), "{made}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap(), &before, "one undo takes the view and its choice back");
+    run(&mut s, "edit.redo", json!({}));
+
+    let mut removed = cut_only_at(front, 230.0, "removed");
+    removed["place"] = json!({"at": [320.0, 100.0]});
+    let (made, removed) = create(&mut s, SECTION, removed);
+    assert_box(&made, [312.0, 95.0], [328.0, 105.0]);
+    assert_eq!(made["letter"], json!("A"), "{made}");
+
+    let group = solidcraft_geom::paper::line::LineGroup::DEFAULT;
+    for (id, only, at, kind) in [(revolved, "revolved", [210.0, 148.5], LineKind::Thin), (removed, "removed", [320.0, 100.0], LineKind::Visible)] {
+        let said = inspect_view(&mut s, id);
+        assert_eq!((&said["cut_only"], &said["place"]), (&json!(only), &json!({"at": at})), "{said}");
+        let extents = &said["extents"];
+        assert_eq!((&extents["status"], &extents["provenance"], &extents["error_mm"]), (&json!("exact"), &json!("cut_faces"), &json!(0.0)));
+        let (outline, hatching) = outline_and_hatching(&s, id);
+        assert_eq!(outline.len(), 4, "the face's four sides and nothing behind it: {outline:?}");
+        assert!(outline.iter().all(|(_, width)| (width - kind.width_mm(group)).abs() < 1e-12), "{only}: {outline:?}");
+        assert!(hatching > 0, "{only}");
+    }
+    assert!(inspect_view(&mut s, front).get("cut_only").is_none());
+    assert_outline(&s, revolved, [222.0, 143.5], [238.0, 153.5]);
+    assert_outline(&s, removed, [312.0, 95.0], [328.0, 105.0]);
+
+    let record = s.drawing("test").unwrap().clone();
+    let reopened = Drawing::from_json(&record.to_json().unwrap()).unwrap();
+    assert_eq!(&reopened, record.as_ref());
+    with_drawing_closed(&mut s, "parameters.change", json!({"name": "W", "expression": "20 mm"}));
+    assert_eq!(s.drawing("test").unwrap(), &record);
+    assert_outline(&s, revolved, [220.0, 143.5], [240.0, 153.5]);
+    assert_outline(&s, removed, [310.0, 95.0], [330.0, 105.0]);
+    assert_box(&inspect_view(&mut s, revolved), [220.0, 143.5], [240.0, 153.5]);
+}
+
+/// A revolved section turns about its own line wherever the part lies in the model: on the block, whose
+/// front view at 1:2 (185..235 x 143.5..153.5) has none of its middles at the origin, an upright line at
+/// X = 80 puts the 50 x 20 face at 25 x 10 about the line, and a level one at Z = 5 the 100 x 50 face at
+/// 50 x 25 about its own. Turned about a line of a section view it is placed from that view's middle.
+#[test]
+fn a_revolved_section_sits_on_its_line() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let revolved = |s: &mut Session, parent: u64, points: Value| {
+        create(s, SECTION, json!({"parent": ids::encode(parent), "line": cutting("full", points, "right"), "cut_only": "revolved"}))
+    };
+    let (upright, id) = revolved(&mut s, front, json!([[80.0, -10.0], [80.0, 30.0]]));
+    assert_box(&upright, [212.5, 143.5], [237.5, 153.5]);
+    assert_outline(&s, id, [212.5, 143.5], [237.5, 153.5]);
+    let (level, _) = revolved(&mut s, front, json!([[-10.0, 5.0], [110.0, 5.0]]));
+    assert_box(&level, [185.0, 133.5], [235.0, 158.5]);
+
+    // The section looks down on the block, 100 x 50 at 1:2 about (150, 60); across it at X = 30, the
+    // block's full 20 mm of height is turned into it.
+    let line = cutting("full", json!([[-10.0, 10.0], [110.0, 10.0]]), "right");
+    let (_, section) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [150.0, 60.0]}}));
+    let (nested, _) = revolved(&mut s, section, json!([[30.0, -60.0], [30.0, 60.0]]));
+    assert_box(&nested, [135.0, 47.5], [145.0, 72.5]);
+}
+
+/// A bore through the bar along X cuts a round hole in the face: the outline keeps it as exact arcs, and
+/// the hatched area is the face less the hole. A second bar the line crosses shows its own face; one it
+/// doesn't cross, though it lies behind the cut and in view, isn't drawn.
+#[test]
+fn a_cut_only_section_keeps_holes_and_shows_only_the_bodies_it_cuts() {
+    use solidcraft_geom::Region2Geom;
+    let (mut s, front) = bar_drawing();
+    let drill = json!({"radius": 3, "height": 100, "base": [-50, 0, 0], "axis": "X", "operation": "cut", "targets": ["Bar"]});
+    with_drawing_closed(&mut s, "solid.cylinder", drill);
+    for (name, corner) in [("Beside", [-10, 20, -5]), ("Behind", [30, 40, -5])] {
+        let p = json!({"length": 20, "width": 12, "height": 10, "corner": corner, "body_name": name, "operation": "new"});
+        with_drawing_closed(&mut s, "solid.box", p);
+    }
+    let (made, id) = create(&mut s, SECTION, cut_only_at(front, 210.0, "removed"));
+    let view = crate::drawing_view::drawn_view(&s, s.drawing("test").unwrap(), id).unwrap();
+    let all = crate::drawing_view::shown(&s);
+    let (set, extents) = crate::drawing_view::measured(&all, &view).unwrap();
+    let names: Vec<&str> = set.bodies.iter().map(|b| b.body.as_str()).collect();
+    assert_eq!((names, extents.bodies), (vec!["Bar", "Beside"], 2), "{made}");
+    // Y from -8 to 32 on both faces together.
+    assert!((extents.model.size() - Vec2::new(40.0, 10.0)).len() < 1e-9, "{extents:?}");
+
+    let (outline, _) = outline_and_hatching(&s, id);
+    let (arcs, lines): (Vec<_>, Vec<_>) = outline.iter().partition(|(seg, _)| matches!(seg, cad_values::Seg2::Arc { .. }));
+    assert_eq!(lines.len(), 8, "four sides each: {outline:?}");
+    let sweep: f64 = arcs
+        .iter()
+        .map(|(seg, _)| match seg {
+            cad_values::Seg2::Arc { radius, sweep, .. } => {
+                assert!((radius - 3.0).abs() < 1e-9, "{seg:?}");
+                sweep.abs()
+            }
+            _ => 0.0,
+        })
+        .sum();
+    assert!((sweep - std::f64::consts::TAU).abs() < 1e-9, "one whole circle: {arcs:?}");
+
+    let frame = crate::drawing_view::view_frame(&view, &extents, Vec2::ZERO, "test").unwrap();
+    let hatching = crate::drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
+    let area = |name: &str| hatch_of(&set, &hatching.bodies, name).regions.iter().map(|r| r.area()).sum::<f64>();
+    assert!((area("Bar") - (160.0 - 9.0 * std::f64::consts::PI)).abs() < 1e-6, "{}", area("Bar"));
+    assert!((area("Beside") - 120.0).abs() < 1e-9, "{}", area("Beside"));
+}
+
+/// What can't be shown is said and changes nothing: a line beside the part or along its end face, which
+/// cuts nothing; a design with nothing but a mesh; a line that isn't straight; a place for a revolved
+/// section; a view made from one; one of a detail view. A line moved off the part later is kept, and
+/// says what is wrong until it crosses the part again.
+#[test]
+fn a_cut_only_section_says_why_it_has_nothing_to_show() {
+    let (mut s, front) = bar_drawing();
+    for only in ["revolved", "removed"] {
+        for x in [265.0, 250.0] {
+            let why = create_refused(&mut s, SECTION, cut_only_at(front, x, only));
+            assert!(why.contains("the cutting line doesn't cross any part of the parent view"), "{only} at {x}: {why}");
+        }
+        let half = cutting("half", json!([[-50.0, 0.0], [0.0, 0.0], [0.0, 20.0]]), "right");
+        let why = create_refused(&mut s, SECTION, json!({"parent": ids::encode(front), "line": half, "cut_only": only}));
+        assert!(why.contains(&format!("a {only} section has a straight cutting line")), "{why}");
+    }
+    let mut placed = cut_only_at(front, 210.0, "revolved");
+    placed["place"] = json!({"at": [300.0, 100.0]});
+    let why = create_refused(&mut s, SECTION, placed);
+    assert!(why.contains("a revolved section sits at its cutting line"), "{why}");
+
+    let (_, id) = create(&mut s, SECTION, cut_only_at(front, 210.0, "revolved"));
+    let why = create_refused(&mut s, SECTION, cut_only_at(id, 210.0, "removed"));
+    assert!(why.contains("a view made from a revolved or removed section"), "{why}");
+    let region = json!({"circle": {"centre": [0.0, 0.0], "radius": 10.0}});
+    let (_, detail) = create(&mut s, DETAIL, json!({"parent": ids::encode(front), "boundary": region, "place": {"at": [300.0, 60.0]}}));
+    for only in ["revolved", "removed"] {
+        let why = create_refused(&mut s, SECTION, cut_only_at(detail, 300.0, only));
+        assert!(why.contains("a view made from a detail view"), "{only}: {why}");
+    }
+    for set in [json!({"place": {"at": [300.0, 100.0]}}), json!({"scale": "2:1"}), json!({"rotation": 90})] {
+        let why = edit_refused(&mut s, id, set.clone());
+        assert!(why.contains("a revolved section"), "{set}: {why}");
+    }
+
+    let line = |x: f64| json!({"line": cutting("full", json!([[x, -20.0], [x, 20.0]]), "right")});
+    edit_view(&mut s, id, line(60.0));
+    let said = inspect_view(&mut s, id);
+    assert_eq!((&said["extents"]["status"], &said["extents"]["provenance"]), (&json!("placeholder"), &json!("not_cut")), "{said}");
+    edit_view(&mut s, id, line(-30.0));
+    assert_outline(&s, id, [172.0, 143.5], [188.0, 153.5]);
+
+    let mut s = Session::default();
+    with_mesh_cube(&mut s, [0.0; 3], "a");
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [210.0, 148.5]}));
+    let why = create_refused(&mut s, SECTION, cut_only_at(front, 210.0, "removed"));
+    assert!(why.contains("a mesh has no faces to cut"), "{why}");
+}
+
+/// A revolved section goes with its parent view and nowhere by itself, by either move command, and is
+/// copied with it, not alone; a removed one moves alone and stands still when the parent moves. Neither
+/// copy loses what it shows.
+#[test]
+fn a_revolved_section_moves_and_copies_with_its_parent() {
+    let (mut s, front) = bar_drawing();
+    let (_, revolved) = create(&mut s, SECTION, cut_only_at(front, 230.0, "revolved"));
+    let mut apart = cut_only_at(front, 230.0, "removed");
+    apart["place"] = json!({"at": [320.0, 100.0]});
+    let (_, removed) = create(&mut s, SECTION, apart);
+
+    run(&mut s, DRAG, json!({"view": ids::encode(front), "to_mm": [200.0, 158.5]}));
+    assert_outline(&s, revolved, [212.0, 153.5], [228.0, 163.5]);
+    assert_outline(&s, removed, [312.0, 95.0], [328.0, 105.0]);
+    let why = s.execute(DRAG, &json!({"view": ids::encode(revolved), "to_mm": [100.0, 100.0]})).unwrap_err().to_string();
+    assert!(why.contains("a revolved section stays at its cutting line"), "{why}");
+
+    let both = run(&mut s, "drawing.object.move", json!({"objects": [ids::encode(revolved), ids::encode(removed)], "by_mm": [5.0, 0.0]}));
+    assert_eq!(both["not_moved"][0]["object"], json!(ids::encode(revolved)), "{both}");
+    assert_outline(&s, revolved, [212.0, 153.5], [228.0, 163.5]);
+    assert_outline(&s, removed, [317.0, 95.0], [333.0, 105.0]);
+    let all = run(&mut s, "drawing.object.move", json!({"objects": [ids::encode(front), ids::encode(revolved)], "by_mm": [0.0, -10.0]}));
+    assert!(all["not_moved"].as_array().is_none_or(Vec::is_empty), "{all}");
+    assert_outline(&s, revolved, [212.0, 143.5], [228.0, 153.5]);
+
+    run(&mut s, "drawing.sheet.add", json!({"name": "Other"}));
+    let record = s.drawing("test").unwrap().clone();
+    for sheet in ["Sheet 1", "Other"] {
+        let why = s.execute(COPY, &json!({"view": ids::encode(revolved), "sheet": sheet})).unwrap_err().to_string();
+        assert!(why.contains(&format!("copy view {} with `with_linked: true`", ids::encode(front))), "{sheet}: {why}");
+    }
+    assert_eq!(s.drawing("test").unwrap(), &record);
+    let copy = run(&mut s, COPY, json!({"view": ids::encode(front), "sheet": "Other", "position_mm": [150.0, 200.0], "with_linked": true}));
+    let d = s.drawing("test").unwrap().clone();
+    let other = d.sheets.iter().find(|sheet| sheet.name == "Other").unwrap().id;
+    let copied: Vec<u64> = d.views.iter().filter(|v| v.sheet == other && d.is_revolved(v.id)).map(|v| v.id).collect();
+    assert_eq!(copied.len(), 1, "{copy}");
+    assert_outline(&s, copied[0], [162.0, 195.0], [178.0, 205.0]);
+    let copy = run(&mut s, COPY, json!({"view": ids::encode(removed), "sheet": "Other", "position_mm": [300.0, 100.0]}));
+    let d = s.drawing("test").unwrap().clone();
+    let copied: Vec<_> = d.views.iter().filter(|v| v.sheet == other && d.cut_only(v.id) == Some(CutOnly::Removed)).collect();
+    assert_eq!(copied.len(), 1, "{copy}");
+    assert_ne!(copied[0].label.as_ref().map(|l| &l.letter), d.view(removed).unwrap().label.as_ref().map(|l| &l.letter), "a letter of its own");
+    assert_outline(&s, copied[0].id, [292.0, 95.0], [308.0, 105.0]);
+}
+
 /// Seeded random cutting lines drawn on the sheet (`line_mm`). Each value is good seven times in
 /// eight (points across the front view, a full cut, a real side) and hostile otherwise, so calls
 /// reach both the command and its refusals: none panics, not even inside the command; a refusal
@@ -6788,6 +7062,33 @@ fn a_section_view_marks_no_hole_the_cut_takes_away() {
     assert!(lines.len() == 1 && (lines[0].ends[0].x - 50.0).abs() < 1e-9, "offset: {lines:?}");
 }
 
+/// A section of its cut faces alone marks the holes in them: the block's hole along X wherever it is cut,
+/// though both of its rims are off the cutting plane, and a blind one only where the cut runs through it.
+/// What stands before or behind the cut, as the upright hole does, has neither mark nor line.
+#[test]
+fn a_cut_only_section_marks_the_holes_in_its_cut_faces() {
+    let mut s = block();
+    for (name, base, height, radius) in [("Through", [-1, 15, 10], 102, 4), ("Blind", [90, 35, 10], 11, 3)] {
+        let p = json!({"radius": radius, "height": height, "base": base, "axis": "X", "operation": "cut", "targets": ["Block"], "name": name});
+        run(&mut s, "solid.cylinder", p);
+    }
+    let p = json!({"radius": 5, "height": 22, "base": [70, 25, -1], "operation": "cut", "targets": ["Block"], "name": "Upright"});
+    run(&mut s, "solid.cylinder", p);
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    for (x, only, marked) in [(50, "revolved", vec![4.0]), (95, "revolved", vec![3.0, 4.0]), (95, "removed", vec![3.0, 4.0])] {
+        let line = cutting("full", json!([[x, -10], [x, 30]]), "right");
+        let (_, id) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "cut_only": only}));
+        run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(id), "enabled": true}));
+        let (marks, lines) = crate::drawing_scene::automatic_mark_candidates(&s, id).unwrap();
+        let mut radii: Vec<f64> = marks.iter().map(|mark| mark.radius).collect();
+        radii.sort_by(f64::total_cmp);
+        let near = radii.iter().zip(&marked).all(|(a, b): (&f64, &f64)| (a - b).abs() < 1e-9);
+        assert!(radii.len() == marked.len() && near, "{only} at {x}: {radii:?}");
+        assert!(lines.is_empty(), "{only} at {x}: {lines:?}");
+    }
+}
+
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.
 fn cutting(kind: &str, points: Value, arrows: &str) -> Value {
     json!({"kind": kind, "points": points, "arrows": arrows})
@@ -7090,7 +7391,7 @@ fn drawn_hatches(s: &Session, id: u64) -> (ShownSet, Vec<crate::drawing_view::Bo
     let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
     let shown = crate::drawing_view::shown(s);
     let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
-    let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&view, &extents, Vec2::ZERO, "test").unwrap();
     let hatching = crate::drawing_view::hatches(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value);
     assert_eq!(hatching.refused, vec![], "every cut body is hatched");
     assert_eq!(hatching.doubted, vec![], "no body is hatched in doubt");

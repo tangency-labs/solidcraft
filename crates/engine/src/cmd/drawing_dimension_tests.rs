@@ -2952,6 +2952,39 @@ fn a_pocket_depth_can_be_placed_on_a_full_section() {
     assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
 }
 
+/// A section of its cut face alone takes the dimensions of the part's faces it shows edge-on (#37702):
+/// 16 mm across the bar and 10 mm up, whether it is turned into the front view or drawn beside it, and
+/// 20 mm once the bar is that wide.
+#[test]
+fn a_cut_face_alone_takes_the_bodys_dimensions() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "16 mm"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": "W", "height": 10, "center": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [210, 148.5]}));
+    let mut across = Vec::new();
+    for only in ["revolved", "removed"] {
+        let line = json!({"kind": "full", "points": [[210, 135], [210, 160]], "arrows": "right"});
+        let section = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": only}));
+        for (direction, value, text) in [("horizontal", 16.0, "16.00"), ("vertical", 10.0, "10.00")] {
+            let kind = json!({"overall": {"body": "Bar", "direction": direction}});
+            let added = run(&mut s, ADD, json!({"view": section["view"], "kind": kind, "offset_mm": 10}));
+            reads(&added, value, text);
+            assert_eq!(added["exact"], true, "{added}");
+            if direction == "horizontal" {
+                across.push(added["dimension"].clone());
+            }
+        }
+    }
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "drawing.open", drawing);
+    for dimension in across {
+        reads(&run(&mut s, INSPECT, json!({"dimension": dimension})), 20.0, "20.00");
+    }
+}
+
 /// A dimension says its feature failed, with why, and that it is suppressed: the words a script reads.
 #[test]
 fn a_dimension_says_its_feature_failed_or_is_suppressed() {
@@ -7407,7 +7440,7 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
     let view_id = drawing.views[0].id;
     let centre = drawing.view_centre(view_id).unwrap();
     let on_sheet = crate::drawing_view::on_sheet(&s, drawing, view_id, "test").unwrap();
-    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents.model, centre, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents, centre, "test").unwrap();
     let above_id = solidcraft_doc::ids::decode(above["dimension"].as_str().unwrap()).unwrap();
     let below_id = solidcraft_doc::ids::decode(below["dimension"].as_str().unwrap()).unwrap();
     let dim_ids = [above_id, below_id];
