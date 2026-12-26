@@ -2129,7 +2129,7 @@ fn stepped_hole_over_a_bore(
     part.transform(pose)?;
     for tool in [bore, hole(y, wide, floor)?, hole(y + off, narrow, bottom)?] {
         tool.transform(pose)?;
-        part = boolean(part, tool, BooleanOp::Subtract)?.expect("material is left");
+        part = boolean(part, tool, BooleanOp::Subtract)?.ok_or(Error::Argument)?;
     }
     Ok(part)
 }

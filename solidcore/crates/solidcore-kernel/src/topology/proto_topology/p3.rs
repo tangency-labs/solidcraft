@@ -2193,7 +2193,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // |d1 × d2|² · length² against (4 · gap)² · |d1|² · |d2|²
             let parting = d1.cross(d2).length_squared() * p.distance_squared(n);
             let limit = 16.0 * p.distance_squared(q) * d1.length_squared() * d2.length_squared();
-            if !(parting <= limit) {
+            let touches = parting <= limit;
+            if !touches {
                 continue;
             }
             for (whole, ending) in [(pe1, pe2), (pe2, pe1)] {
