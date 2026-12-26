@@ -7217,7 +7217,7 @@ fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
 }
 
 /// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
-fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
+pub(crate) fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
     }
