@@ -1752,4 +1752,35 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
         copy_pos.dist(seed_pos + Vec2::new(30.0, 0.0)) < 1e-5,
         "plain sibling copy must keep following seed: seed={seed_pos:?} copy={copy_pos:?}"
     );
+
+    // Explicit standalone point patterned alongside a group: adding a curve through that point to
+    // the group absorbs the copied point, and removing that curve restores the point mapping and
+    // its `PatternPoint` relation instead of deleting the copied point.
+    let mut pt_pat = new_sketch();
+    run(&mut pt_pat, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["g1"]}));
+    let pt_res = run(&mut pt_pat, "sketch.point", json!({"point": [15, 10], "id": "solo"}));
+    let standalone_pt = pt_res["point"].as_str().unwrap().to_string();
+    let pg = run(&mut pt_pat, "sketch.group.make", json!({"curves": ["g1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut pt_pat, "sketch.pattern.rectangular", json!({"entities": [&pg, &standalone_pt], "count": 2, "spacing": 30}));
+    let copy_pt_id = sketch(&pt_pat).patterns[0].instances[0]
+        .points
+        .iter()
+        .find(|(s, _)| s == &standalone_pt)
+        .map(|(_, q)| q.clone())
+        .expect("standalone point must have a copy");
+    run(&mut pt_pat, "sketch.line", json!({"points": [[10, 0], [15, 10]], "ids": ["bridge"]}));
+    run(&mut pt_pat, "sketch.group.properties", json!({"group": &pg, "add": ["bridge"]}));
+    run(&mut pt_pat, "sketch.group.properties", json!({"group": &pg, "remove": ["bridge"]}));
+    check_relations(&pt_pat);
+    let after_pt = sketch(&pt_pat);
+    let sp_idx = after_pt.point_index(&standalone_pt).expect("seed point survives");
+    let qp_idx = after_pt.point_index(&copy_pt_id).expect("explicit standalone copy point must survive");
+    assert!(
+        after_pt.patterns[0].instances[0].points.iter().any(|(s, q)| s == &standalone_pt && q == &copy_pt_id),
+        "explicit standalone point mapping must be retained"
+    );
+    assert!(
+        after_pt.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PatternPoint { p, q, .. } if p == sp_idx && q == qp_idx)),
+        "explicit standalone point must regain its PatternPoint relation"
+    );
 }

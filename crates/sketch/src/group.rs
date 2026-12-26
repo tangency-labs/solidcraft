@@ -2752,12 +2752,14 @@ impl Sketch {
                             }
                         }
 
+                        let explicit_plain_pts: HashSet<&str> =
+                            pat.entities.iter().filter(|e| self.point_index(e).is_some()).map(String::as_str).collect();
                         let mut next_inst_points: Vec<(String, String)> = Vec::with_capacity(inst.points.len() + seed_pt_ids.len());
                         for (s, q) in &inst.points {
                             if !old_copy_pts_set.contains(q) {
                                 next_inst_points.push((s.clone(), q.clone()));
                             } else if !reused_pts.contains(q)
-                                && other_inst_pts.contains(q)
+                                && (other_inst_pts.contains(q) || explicit_plain_pts.contains(s.as_str()))
                                 && self.point_index(s).is_some()
                                 && self.point_index(q).is_some()
                             {
