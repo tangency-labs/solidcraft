@@ -3499,6 +3499,26 @@ impl OffsetExecutive {
                     );
                 }
             }
+            // (not upstream, solidcraft#40635) The look above allows for the wall in sharp corners,
+            // where a hollow can be lost too, as between bosses that all but touch. So every shell
+            // is also asked where no wall reaches, however far it runs on.
+            if manifold_ok
+                && self.shell_cavity
+                && self.inset()
+                && self.operation() == OffsetOperation::SolidOffset
+                && brep_is_manifold_solid(original)?
+                && super::cavity::hollow_lost_beside_a_wall(
+                    kernel,
+                    original,
+                    self.shell_faces(),
+                    self.offset_distance().abs(),
+                    self.approximation_tol_3d(),
+                    &result,
+                )?
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
+            }
             let _ = self.take_offset_brep();
             Ok(result)
         })?

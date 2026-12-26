@@ -693,6 +693,20 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
   times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
   the offset's tolerances). A lost pocket that no point reaches still passes.
+  Any inward shell can lose its hollow so, not only one with such a rebuild: a wall that the merge
+  does not close is dropped, and another closed region hides the loss. A row of bosses whose
+  hollows the wall parts leaves the top's inset open, and the inset of a pocket cut up from below
+  passes the top's and closes a ring with it (solidcraft#40635). So every inward shell is also
+  asked beside each of its walls (`cavity::hollow_lost_beside_a_wall`), by points on which no wall
+  has a hold however far it runs on past its edges: each lies the wall and a margin or more behind
+  every wall's whole plane, cylinder, cone, sphere or torus, or in front of it. That leaves out
+  the mitres, the wall beside a leaning opening and the middle between two parted bosses, all
+  farther than the wall from the trimmed faces and still rightly solid, so these points need no
+  second look near a sharp corner. A body with a wall on any other surface is not asked this. Two
+  losses still pass: one around which every wall has some hollow left elsewhere (each wall's points
+  are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
+  run on holds every point in it
+  (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
