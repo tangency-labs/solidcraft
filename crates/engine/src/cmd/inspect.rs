@@ -549,11 +549,12 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let total_volume = bodies.iter().filter_map(|b| b.measurement.volume()).sum::<f64>() + 0.0;
+    let is_summary = bool_(p, "summary").unwrap_or(false);
     // A body with no figures is in none of the totals above, and is not an open body either:
     // say which it is and why, rather than leave it out unseen.
-    let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies);
+    let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies, is_summary);
     let warnings: Vec<String> = walk_warnings.into_iter().chain(unmeasured_warnings).collect();
-    if bool_(p, "summary").unwrap_or(false) {
+    if is_summary {
         let summary_bodies = bodies
             .into_iter()
             .map(|b| {
@@ -621,7 +622,7 @@ fn placements_left_out() -> String {
 /// The bodies of a measure reply that have no figures at all, each with why, and the warning that
 /// says they are left out of the totals. Both empty when every body measured, so such a reply is
 /// unchanged.
-fn unmeasured_report(bodies: &[MeasuredBody]) -> (Vec<crate::schema::inspect::UnmeasuredBody>, Vec<String>) {
+fn unmeasured_report(bodies: &[MeasuredBody], is_summary: bool) -> (Vec<crate::schema::inspect::UnmeasuredBody>, Vec<String>) {
     let unmeasured: Vec<crate::schema::inspect::UnmeasuredBody> = bodies
         .iter()
         .filter_map(|b| match &b.measurement.outcome {
@@ -636,12 +637,9 @@ fn unmeasured_report(bodies: &[MeasuredBody]) -> (Vec<crate::schema::inspect::Un
         return (unmeasured, Vec::new());
     }
     let names: Vec<&str> = unmeasured.iter().map(|u| u.body.as_str()).collect();
-    let warning = format!(
-        "{} of {} bodies could not be measured and are left out of the totals: {} (see unmeasured_bodies for why)",
-        unmeasured.len(),
-        bodies.len(),
-        names.join(", ")
-    );
+    let suffix = if is_summary { "" } else { " (see unmeasured_bodies for why)" };
+    let warning =
+        format!("{} of {} bodies could not be measured and are left out of the totals: {}{suffix}", unmeasured.len(), bodies.len(), names.join(", "));
     (unmeasured, vec![warning])
 }
 

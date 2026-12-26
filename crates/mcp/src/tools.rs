@@ -2447,11 +2447,12 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             }
             let want_summary = measure_summary_wanted(a);
             let mut params = measure_params(a);
-            if want_summary && b.in_process() {
+            let target = if let Some(active) = b.batch_backend() { active } else { b };
+            if want_summary && target.in_process() {
                 params["summary"] = json!(true);
-                return exec(b, "inspect.measure", params);
+                return exec(target, "inspect.measure", params);
             }
-            let m = exec(b, "inspect.measure", params)?;
+            let m = exec(target, "inspect.measure", params)?;
             Ok(if want_summary { measure_summary(m) } else { m })
         }
         "body_topology" => {
