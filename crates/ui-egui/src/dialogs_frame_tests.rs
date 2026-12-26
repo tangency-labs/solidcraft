@@ -849,10 +849,12 @@ fn post_harness() -> crate::scenario::Harness {
 fn post_side(app: &SolveApp) -> (Sel, Value) {
     let st = app.session.model.state();
     let b = st.body("Post").unwrap();
-    let i = (0..b.body.face_count())
-        .find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().x > 0.999 && (pl.origin.x - 20.0).abs() < 1e-6))
+    // Its outer side towards +x, wherever the post stands.
+    let (i, x) = (0..b.body.face_count())
+        .filter_map(|i| b.body.planar_face(i).filter(|pl| pl.normal().x > 0.999).map(|pl| (i, pl.origin.x)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
-    let point = cad_values::Vec3::new(20.0, 0.0, 150.0);
+    let point = cad_values::Vec3::new(x, 0.0, 150.0);
     (Sel::Face { body: "Post".into(), index: i, point }, json!({"face": point, "body": "Post", "index": i}))
 }
 
@@ -1127,6 +1129,161 @@ fn rotate_member_edit_keeps_its_member() {
     assert_eq!(rotate(&mut e).member, member, "a cleared pick keeps the step's member");
     assert_eq!(e.inputs[0].items, picked, "and puts its pick back");
     assert_eq!(rotate(&mut e).angle, "45 deg");
+}
+
+/// [`post_app`] with two lines beside its 40 x 40 post: `right` at x = 60 and `below` at y = -70.
+fn post_lines_app() -> (SolveApp, u64) {
+    let mut app = post_app();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Beside"})).unwrap();
+    app.run("sketch.line", json!({"points": [[60, -50], [60, 50]], "ids": ["right"]})).unwrap();
+    app.run("sketch.line", json!({"points": [[-50, -70], [50, -70]], "ids": ["below"]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let sketch = sketch_id(&app, "Beside");
+    (app, sketch)
+}
+
+fn post_corners(app: &SolveApp) -> [f64; 4] {
+    let b = app.session.model.state().body("Post").unwrap().mesh().bounds();
+    [b.min.x, b.min.y, b.max.x, b.max.y]
+}
+
+fn near4(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// Line 1 and Line 2 fill in the moves, which follow the Angle, and OK lays the post against both lines; an edited move
+/// wins; clearing the lines puts the member back.
+#[test]
+fn rotate_member_lines_fill_the_moves() {
+    let (mut app, sketch) = post_lines_app();
+    let (side, face) = post_side(&app);
+    let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+    app.start("frame.rotate_member");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![side];
+    d.inputs[2].items = vec![line("right")];
+    d.inputs[3].items = vec![line("below")];
+    sync(&app, &mut d);
+    let mut sizes: Vec<f64> = rotate(&mut d).moves.iter().map(|m| m.trim_end_matches(" mm").parse::<f64>().unwrap().abs()).collect();
+    sizes.sort_by(f64::total_cmp);
+    assert!((sizes[0] - 40.0).abs() < 1e-6 && (sizes[1] - 50.0).abs() < 1e-6, "{sizes:?}");
+    let flat = rotate(&mut d).moves.clone();
+    rotate(&mut d).angle = "30 deg".into();
+    sync(&app, &mut d);
+    assert_ne!(rotate(&mut d).moves, flat, "the moves follow the Angle");
+    let c = apply_commands(&app, &d).unwrap();
+    let lines = |id: &str| json!({"sketch": sketch, "curve": id});
+    assert_eq!(c[0].1, json!({"face": face, "angle": "30 deg", "line_1": lines("right"), "line_2": lines("below")}));
+    let mut cleared = d.clone();
+    cleared.inputs[2].items.clear();
+    cleared.inputs[3].items.clear();
+    sync(&app, &mut cleared);
+    assert_eq!(rotate(&mut cleared).moves, ["0 mm", "0 mm"]);
+    let mut edited = d.clone();
+    rotate(&mut edited).moves = ["7 mm".into(), "0 mm".into()];
+    sync(&app, &mut edited);
+    assert_eq!(apply_commands(&app, &edited).unwrap()[0].1, json!({"face": face, "angle": "30 deg", "move_across": "7 mm"}));
+    run_all(&mut app, c);
+    let wide = 40.0 * (30f64.to_radians().det_cos() + 30f64.to_radians().det_sin());
+    assert!(near4(post_corners(&app), [60.0 - wide, -70.0, 60.0, wide - 70.0]), "{:?}", post_corners(&app));
+}
+
+/// A typed move stays when the Angle changes, 0 included, and is what OK sends, until another line is picked.
+#[test]
+fn rotate_member_keeps_a_typed_move_when_the_angle_changes() {
+    let (mut app, sketch) = post_lines_app();
+    let (side, face) = post_side(&app);
+    let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+    app.start("frame.rotate_member");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![side];
+    d.inputs[2].items = vec![line("right")];
+    d.inputs[3].items = vec![line("below")];
+    sync(&app, &mut d);
+    rotate(&mut d).moves[0] = "0 mm".into();
+    let typed = rotate(&mut d).moves.clone();
+    for angle in ["30 deg", "45 deg"] {
+        rotate(&mut d).angle = angle.into();
+        sync(&app, &mut d);
+        assert_eq!(rotate(&mut d).moves, typed);
+        assert_eq!(apply_commands(&app, &d).unwrap()[0].1, json!({"face": face, "angle": angle, "move_up": typed[1]}));
+    }
+    d.inputs[3].items.clear();
+    sync(&app, &mut d);
+    assert_ne!(rotate(&mut d).moves, typed, "another pick works them out again");
+}
+
+/// Lines that can't be touched go with OK, so the command says why, until a move is typed instead.
+#[test]
+fn rotate_member_takes_typed_moves_after_refused_lines() {
+    let (mut app, sketch) = post_lines_app();
+    let (side, face) = post_side(&app);
+    let line = Sel::SketchCurve { id: "right".into(), sketch: Some(sketch) };
+    app.start("frame.rotate_member");
+    let mut d = app.dialog.clone().unwrap();
+    d.inputs[0].items = vec![side];
+    d.inputs[2].items = vec![line.clone()];
+    d.inputs[3].items = vec![line];
+    sync(&app, &mut d);
+    let sent = apply_commands(&app, &d).unwrap();
+    let e = app.run(&sent[0].0, sent[0].1.clone()).unwrap_err().to_string();
+    assert!(e.contains("parallel"), "{e}");
+    rotate(&mut d).moves[0] = "7 mm".into();
+    sync(&app, &mut d);
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1, json!({"face": face, "angle": "0 deg", "move_across": "7 mm"}));
+}
+
+/// Editing a step with a later one for the same member: the boxes show what OK saves, and go back to the step's own
+/// moves without lines.
+#[test]
+fn rotate_member_edit_leaves_out_the_later_steps() {
+    let (mut app, sketch) = post_lines_app();
+    let (_, face) = post_side(&app);
+    app.run("frame.rotate_member", json!({"face": face, "angle": "0 deg", "move_across": "3 mm", "move_up": "4 mm"})).unwrap();
+    let first = app.session.doc.features.last().unwrap().id;
+    let (_, face) = post_side(&app);
+    app.run("frame.rotate_member", json!({"face": face, "angle": "0 deg", "move_across": "11 mm", "move_up": "-9 mm"})).unwrap();
+    let mut e = edit_dialog(&app, first, None).unwrap();
+    let own = rotate(&mut e).moves.clone();
+    assert_eq!(own, ["3 mm", "4 mm"]);
+    e.inputs[2].items = vec![Sel::SketchCurve { id: "right".into(), sketch: Some(sketch) }];
+    sync(&app, &mut e);
+    let shown = rotate(&mut e).moves.clone();
+    assert_ne!(shown, own);
+    let c = apply_commands(&app, &e).unwrap();
+    assert!(!c[0].1.to_string().contains("move_across"), "the lines go, not the boxes: {c:?}");
+    e.inputs[2].items.clear();
+    sync(&app, &mut e);
+    assert_eq!(rotate(&mut e).moves, own);
+    run_all(&mut app, c);
+    assert_eq!(rotate(&mut edit_dialog(&app, first, None).unwrap()).moves, shown);
+}
+
+/// Edit Feature shows the step's moves and keeps them on OK; lines picked then are touched from where the member
+/// stood without the step, as the command works them out.
+#[test]
+fn rotate_member_edit_keeps_and_reworks_its_moves() {
+    let (mut app, sketch) = post_lines_app();
+    let (_, face) = post_side(&app);
+    let line = |id: &str| json!({"sketch": sketch, "curve": id});
+    app.run("frame.rotate_member", json!({"face": face, "angle": "0 deg", "line_1": line("right"), "line_2": line("below")})).unwrap();
+    let stood = post_corners(&app);
+    assert!(near4(stood, [20.0, -70.0, 60.0, -30.0]), "{stood:?}");
+    let f = app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::FrameMemberTurn { .. })).unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    sync(&app, &mut e);
+    assert_ne!(rotate(&mut e).moves, ["0 mm", "0 mm"], "the step's own moves");
+    let c = apply_commands(&app, &e).unwrap();
+    run_all(&mut app, c);
+    assert!(near4(post_corners(&app), stood), "{:?}", post_corners(&app));
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    e.inputs[2].items = vec![Sel::SketchCurve { id: "right".into(), sketch: Some(sketch) }];
+    sync(&app, &mut e);
+    let c = apply_commands(&app, &e).unwrap();
+    let shown = rotate(&mut e).moves.clone();
+    run_all(&mut app, c);
+    assert!(near4(post_corners(&app), [20.0, -20.0, 60.0, 20.0]), "{:?}", post_corners(&app));
+    assert_eq!(rotate(&mut edit_dialog(&app, f, None).unwrap()).moves, shown, "what was shown is what was saved");
 }
 
 /// Editing a top-level step while another component is active: Parallel To still works the angle
