@@ -4827,6 +4827,38 @@ fn text_extrudes_with_its_counters_and_beside_other_curves() {
     near(&body_volumes(&mut s), &[2.0 * 47.4584]);
 }
 
+/// Deleting one line of a letter breaks the text into plain curves, and a feature that took every
+/// profile no longer fills the letter's hole (an O becomes a disc): it takes the default pick
+/// instead, which leaves a loop inside another open whatever drew it.
+#[test]
+fn deleting_part_of_a_text_keeps_its_letters_holes_in_an_extrude() {
+    // A text is drawn as one body per letter; the O carries its hole as a counter. Deleting one
+    // line of the H makes the text plain curves; the O must keep its hole, so its volume is its
+    // hole-out area times 3 mm, not a solid disc of its full outer area.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.text", json!({"text": "HOLE", "at": [0, 0], "height": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 3}));
+    let before = body_volumes(&mut s);
+    assert_eq!(before.len(), 4, "one body per letter: {before:?}");
+
+    // Reopen the text's sketch, delete one line of the H, and finish: the O keeps its hole.
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    let line = {
+        let sk = sketch(&s);
+        let h = sk.links.iter().find(|l| matches!(&l.source, solidcraft_sketch::LinkSource::Text { .. })).map(|l| l.id.clone()).unwrap();
+        sk.curves[sk.link_curves(&h)[0]].id.clone()
+    };
+    run(&mut s, "sketch.delete", json!({"entities": [line]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let after = body_volumes(&mut s);
+    // The O (outer 83.3133 mm², hole 47.4584 mm², at capital height 10) keeps its hole: its body
+    // is the hole-out area x 3, not the solid disc it would be if every profile filled the hole.
+    let o = (83.3133 - 47.4584) * 3.0;
+    assert!(after.iter().any(|v| (v - o).abs() < 0.02), "the O keeps its hole: {after:?}");
+}
+
 #[test]
 fn text_embossed_or_debossed_leaves_its_counters_alone() {
     // A 40 x 30 x 5 plate (6000 mm³) with 10 mm tall text raised from, or cut 1 mm into, its top. Only the letters

@@ -3,7 +3,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
+use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
     Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
@@ -423,7 +423,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -7054,6 +7054,49 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
+/// The outer curves of the letters "every profile" takes from `sketch`, when a letter there has a
+/// hole of its own and every profile is the default pick; otherwise none. Read before a text is
+/// broken off, for [`keep_letter_holes`].
+fn letter_loops(s: &Session, sketch: u64) -> Vec<Vec<String>> {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(sketch) else { return Vec::new() };
+    let counters = solidcraft_sketch::text_counters(&ss.sketch, &ss.profiles);
+    if !counters.contains(&true) || solidcraft_doc::default_profile_selection(ss) != ProfileSel::All {
+        return Vec::new();
+    }
+    ss.profiles.iter().zip(counters).filter(|(_, counter)| !counter).map(|(p, _)| p.outer_curves.clone()).collect()
+}
+
+/// A text of `sketch` becomes plain curves. "Every profile" leaves a letter's hole open only while
+/// the letter is a text, so a feature that takes every profile would fill the hole of an O. It
+/// takes the default pick instead, which leaves a loop inside another open whatever drew it; a
+/// feature that cannot hold that one takes the letters still whole, by their curves.
+fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u64, letters: &[Vec<String>], cmd: &str) {
+    let whole: Vec<Vec<String>> = letters.iter().filter(|l| l.iter().all(|id| sk.curve_index(id).is_some())).cloned().collect();
+    if letters.is_empty() {
+        return;
+    }
+    let with = |kind: &FeatureKind, new: &ProfileSel| {
+        let mut kind = kind.clone();
+        let mut changed = false;
+        for (_, sel) in kind.profile_sels_mut().into_iter().filter(|(of, sel)| *of == sketch && **sel == ProfileSel::All) {
+            *sel = new.clone();
+            changed = true;
+        }
+        changed.then_some(kind)
+    };
+    for f in &mut doc.features {
+        let Some(kind) = with(&f.kind, &ProfileSel::DrawnMaterial) else { continue };
+        if super::features::check_drawn_material(&kind, cmd).is_ok() {
+            f.kind = kind;
+        } else if !whole.is_empty()
+            && let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops: whole.clone(), sides: Vec::new() })
+        {
+            f.kind = kind;
+        }
+    }
+}
+
 pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
@@ -7106,6 +7149,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let letters = if model_edit { sketch_store::target(s, p, cmd).ok().map(|id| (id, letter_loops(s, id))) } else { None };
     let mut patterns = Vec::new();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
@@ -7194,7 +7238,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             sk.refresh_offsets()?;
         }
         sk.constraints.retain(|c| !cons.contains(&c.id));
-        let (kept, broken) =
+        let (kept, mut broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
         // The source edge's name of each curve of a link that stays, by curve id, while its names
         // stand one for one for its curves: the curves going take theirs with them (below).
@@ -7211,14 +7255,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let pids: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect();
-        // Linked geometry from the model, by its entity count before the delete (#5098).
+        // Linked geometry (from the model, or a text's outlines), by its entity count before the
+        // delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
-        let linked: Vec<(String, usize)> = sk
-            .links
-            .iter()
-            .filter(|l| !matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))
-            .map(|l| (l.id.clone(), size(sk, &l.id)))
-            .collect();
+        let linked: Vec<(String, usize)> = sk.links.iter().map(|l| (l.id.clone(), size(sk, &l.id))).collect();
         // A 3D constraint held to a 2D curve or point goes with it: left behind, it would name
         // nothing and the sketch would not evaluate.
         let flat = |sk: &Sketch| {
@@ -7243,11 +7283,19 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 link.curve_edges = rest.unwrap_or_default();
             }
         }
-        // Part of a link deleted that its source edges cannot leave out: the rest is broken off
-        // where it is. Still linked, the next refresh would rebuild the whole link, deleted
-        // curves and all, as normal geometry.
+        // Part of a link deleted that its source cannot leave out (its edges, or a text's words):
+        // the rest is broken off where it is. Still linked, the next refresh would rebuild the
+        // whole link, deleted curves and all, as normal geometry.
         for (id, before) in &linked {
             if sk.link(id).is_some() && !kept.contains(id) && size(sk, id) < *before {
+                if preserve && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text) {
+                    broken.push((id.clone(), "part of a text cannot be left out of it".to_string()));
+                }
+                if let Some((sketch, loops)) = &letters
+                    && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text)
+                {
+                    keep_letter_holes(doc, sk, *sketch, loops, cmd);
+                }
                 sk.break_link(id)?;
             }
         }
