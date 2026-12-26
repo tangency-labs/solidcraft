@@ -790,7 +790,7 @@ fn make_nurb<'a>(k: &Kernel, s: &'a Surface) -> Result<Option<Cow<'a, BSplineSur
 /// # Errors
 ///
 /// Those of the NURB's making, the degeneracy tests and [`has_internal_pole`].
-pub fn fails_internal_pole_test(k: &Kernel, s: &Surface) -> Result<bool> {
+pub(crate) fn fails_internal_pole_test(k: &Kernel, s: &Surface) -> Result<bool> {
     let Some(part) = make_nurb(k, s)? else {
         return Ok(false);
     };

@@ -131,7 +131,6 @@ use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreati
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
-use crate::surface::surface::assert_valid::fails_internal_pole_test;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -6271,7 +6270,7 @@ pub(super) fn extension_of(
     let made = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
         // (work given up, a cancel or a proof's budget spent, never becomes another surface)
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Ok(made) if !blend_has_internal_pole(kernel, &made)? => return Ok(made),
+        Ok(made) if !radius_runs_out(base, &made)? => return Ok(made),
         made => made,
     };
     // the offset of a blend, as the offset of its net
@@ -6284,23 +6283,44 @@ pub(super) fn extension_of(
     }
 }
 
-/// Whether `s` is an offset of a blend with a net the check refuses for a row drawn into a point
-/// inside it (`SmBSplineSurface` test #2). Near where a varying radius runs down to nothing a
-/// blend's definition is carried on in ever shorter spans, until their rows all but coincide
-/// (solidcraft#40953). `false` for any other surface.
+/// Whether `made`, the offset of a blend carried on past its edge's ends from `base`, has a
+/// radius there that comes down to the offset's distance where `base`'s radius never does
+/// (solidcraft#40953). A varying radius runs on past the edge as the polynomial it is near the
+/// end, which can fall steeply. Where it comes down to the wall's thickness, the round inside the
+/// wall is drawn into a point, and its net is one the check refuses.
 ///
 /// # Errors
 ///
-/// Those of the test.
-fn blend_has_internal_pole(kernel: &Kernel, s: &Surface) -> Result<bool> {
+/// Those of reading the radius laws.
+fn radius_runs_out(base: &Surface, made: &Surface) -> Result<bool> {
+    let least = |s: &Surface| -> Result<Option<(f64, f64)>> {
+        let (distance, at) = offset_and_base(s);
+        let SurfaceKind::ProceduralBlend(pb) = at.kind() else {
+            return Ok(None);
+        };
+        let Some(law) = pb.def.law() else {
+            return Ok(None);
+        };
+        // (the radius is the law's x: never below its least control point)
+        let (points, _) = law.control_polygon()?;
+        let radius = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        Ok(Some((radius, distance.abs())))
+    };
+    Ok(match (least(base)?, least(made)?) {
+        (Some((before, distance)), Some((after, _))) => before > distance && after <= distance,
+        _ => false,
+    })
+}
+
+/// How far `s` is offset in all, and the surface under its offsets.
+fn offset_and_base(s: &Surface) -> (f64, &Surface) {
+    let mut distance = 0.0;
     let mut at = s;
     while let SurfaceKind::OffsetSurface(o) = at.kind() {
+        distance += o.offset_distance();
         at = o.base_surface();
     }
-    match at.kind() {
-        SurfaceKind::ProceduralBlend(_) => fails_internal_pole_test(kernel, s),
-        _ => Ok(false),
-    }
+    (distance, at)
 }
 
 /// `s`, an offset surface over a blend (offsets of it in between or not), as the same offset over
@@ -6315,12 +6335,7 @@ fn blend_has_internal_pole(kernel: &Kernel, s: &Surface) -> Result<bool> {
 ///
 /// Those of making the offset surface.
 fn offset_of_net(kernel: &Kernel, s: &Surface) -> Result<Option<Surface>> {
-    let mut distance = 0.0;
-    let mut at = s;
-    while let SurfaceKind::OffsetSurface(o) = at.kind() {
-        distance += o.offset_distance();
-        at = o.base_surface();
-    }
+    let (distance, at) = offset_and_base(s);
     let SurfaceKind::ProceduralBlend(pb) = at.kind() else {
         return Ok(None);
     };
