@@ -5217,6 +5217,8 @@ pub struct Model {
     import_notices: Vec<u64>,
     /// The import check runs this model has put in `import_notices`, by feature.
     told_imports: Vec<(u64, kernel::ImportChecks)>,
+    /// The imported parts later repairs made sound, whose notes `results` leaves out.
+    pub(crate) repaired_imports: crate::import_defects::RepairedImports,
     /// Import heals were settled into the model that no evaluation has brought in yet.
     import_heals_owed: bool,
     /// The reads of the imports whose SMLib check of their parts has not been settled yet
@@ -7460,13 +7462,19 @@ fn turns_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature) -> 
     let FeatureKind::FrameMember { .. } = &f.kind else { return None };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut any = false;
-    for (line, e) in frame_member::turn_steps(doc, crate::FeatureId(f.id)) {
+    for step in frame_member::turn_steps(doc, crate::FeatureId(f.id)) {
         any = true;
-        line.hash(&mut h);
-        e.hash(&mut h);
-        for n in expr::references(e) {
-            // Its unit too: `30` and `30 rad` are the same number.
-            vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang)).hash(&mut h);
+        step.line.hash(&mut h);
+        // A step that moves nothing keeps the key it had before steps could.
+        for (k, e) in [Some(step.angle), step.across, step.up].into_iter().enumerate().filter_map(|(k, e)| Some((k, e?))) {
+            if k > 0 {
+                k.hash(&mut h);
+            }
+            e.hash(&mut h);
+            for n in expr::references(e) {
+                // Its unit too: `30` and `30 rad` are the same number.
+                vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang, v.mass)).hash(&mut h);
+            }
         }
     }
     any.then(|| h.finish())
@@ -9688,7 +9696,7 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
             && l.operands.iter().all(|operand| match operand.as_ref() {
                 Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
-                Operand::Grown { faces, .. } => faces.iter().all(Option::is_some),
+                Operand::Grown { faces, unnamed_before, .. } => unnamed_before.is_empty() && faces.iter().all(Option::is_some),
                 Operand::Stage(stage) => exact(&stage.lineage),
                 Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) => true,
             })
@@ -12484,6 +12492,14 @@ impl Model {
         self.settle_import_checks_under(kernel::heals_tolerance_defects())
     }
 
+    /// Leave the imported parts that `doc`'s later repairs made sound out of their imports'
+    /// warnings, from the results as they are now ([`crate::import_defects::RepairedImports`]).
+    pub(crate) fn leave_out_repaired_imports(&mut self, doc: &Document) {
+        self.repaired_imports.restore(&mut self.results);
+        self.repaired_imports.find(doc, &self.results);
+        self.repaired_imports.apply(&mut self.results);
+    }
+
     /// Call `wake` once the SMLib check of each import's parts still running ends
     /// ([`kernel::ImportChecks::on_end`]): a window asks for the frame the result needs when it
     /// lands, instead of asking [`Self::checking_imports`] every frame while the checks run.
@@ -12520,6 +12536,12 @@ impl Model {
 
     /// [`Self::settle_import_checks`] with the heal preference given.
     pub(crate) fn settle_import_checks_under(&mut self, heal: bool) -> bool {
+        let ended = |r: &FeatureResult| r.import_report.as_ref().is_some_and(|i| !i.checks.is_empty() && !i.checking());
+        if !self.results.iter().any(ended) {
+            return self.import_heals_owed;
+        }
+        // What a check found joins the import as read; the parts repaired since are left out after.
+        self.repaired_imports.restore(&mut self.results);
         let (found, told) = (&mut self.import_notices, &mut self.told_imports);
         let digests = &mut self.import_digests;
         let held = &mut self.held_reads;
@@ -12586,6 +12608,7 @@ impl Model {
             self.placement_inputs = None;
             self.import_heals_owed = true;
         }
+        self.repaired_imports.apply(&mut self.results);
         self.import_heals_owed
     }
 
@@ -13046,7 +13069,8 @@ impl Model {
 
     /// This model's results as another takes them ([`Model::prime_also`]).
     fn offered(&self) -> Primed {
-        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
+        let as_read = |r: &FeatureResult| self.repaired_imports.as_read(r).into_owned();
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, as_read(r))).collect();
         Primed {
             context: self.context,
             validation: self.validation,
@@ -13065,7 +13089,8 @@ impl Model {
         if self.results.is_empty() || self.shown_only || self.is_stale() || self.checking_features() || self.checking_imports() {
             return None;
         }
-        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, r.clone())).collect();
+        let as_read = |r: &FeatureResult| self.repaired_imports.as_read(r).into_owned();
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, as_read(r))).collect();
         Some(KeptEvaluation(Arc::new(Primed {
             context: self.context,
             validation: self.validation,
@@ -13195,6 +13220,8 @@ impl Model {
         if self.shown_only {
             return;
         }
+        // Results are reused and cached as the imports were read, whatever was repaired after.
+        self.repaired_imports.restore(&mut self.results);
         // A second try still running beside a window is of the design as it was: it is stopped, not
         // waited for. Where its feature still has the same inputs, its check refuses it again, and
         // it is tried again beside the window.
@@ -14262,7 +14289,7 @@ impl Model {
                 // `absorb_sheet_cuts`); a cached result already holds them.
                 if cached.is_none() {
                     r = r.and_then(|()| {
-                        absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning)
+                        absorb_sheet_cuts(eval_doc, vals, &state, &mut next, f, validation, &mut warning)
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
@@ -14582,6 +14609,7 @@ impl Model {
         self.held_reads.keep_current(&self.results);
         // A cached import's result is as its check left it, not as the import first showed.
         self.settle_import_checks();
+        self.leave_out_repaired_imports(doc);
         // Imports held for features no longer in the design go back to the bounded changes.
         if let Ok(mut m) = self.cache.lock()
             && !m.imports.is_empty()
@@ -16365,6 +16393,7 @@ fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> St
 /// step, the body built again is weighed against the body cut.
 fn absorb_sheet_cuts(
     doc: &Document,
+    vals: &BTreeMap<String, Value>,
     before: &ModelState,
     after: &mut ModelState,
     f: &Feature,
@@ -16373,7 +16402,7 @@ fn absorb_sheet_cuts(
 ) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
     // Only a sheet that takes the cut reads its letters: without one they would be worked out and dropped.
-    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(after, f) };
+    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(vals, after, f) };
     // What takes material away that the sheet can't hold (a cut, a hole, a chamfer or fillet on
     // a face's edge) is refused; any other change (a join, a mirror into it, a modelled thread)
     // stays on the body, and marks the sheet (see `SurfaceSheet::altered_by`).
@@ -16381,7 +16410,9 @@ fn absorb_sheet_cuts(
     // What isn't a cut is always weighed: material the sheet doesn't show (a join into a bend)
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
-    for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
+    // The cut's sketch, whose curves name the walls a cut across a bend leaves.
+    let named = if after.surface_sheets.is_empty() { None } else { more::cut_sketch(vals, after, f) };
+    for (i, absorbed) in crate::sheet_surface_cuts::absorb(doc, before, after, f, weigh || !cuts, drawn.as_ref(), named.as_ref())? {
         let (mut sk, built) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
@@ -20963,6 +20994,109 @@ impl ModelBody {
             topology.face_edge_loops(face).into_iter().flatten().flatten().map(|(edge, _)| edge as usize).collect::<std::collections::BTreeSet<_>>()
         };
         boundary(a).intersection(&boundary(b)).copied().collect()
+    }
+
+    /// The one straight chamfer made on the edge between these two planes. Other
+    /// common neighbours (including both end faces of a box) are never candidates.
+    pub fn chamfer_between(&self, doc: &Document, a: usize, b: usize) -> Option<usize> {
+        use crate::naming::{blend_sides, face_name_exact, face_names};
+        use crate::persistent_name::{is_blend, made_by};
+        if a == b || self.body.is_surface() || self.body.is_mesh() || !face_name_exact(self, a) || !face_name_exact(self, b) {
+            return None;
+        }
+        self.body.planar_face(a)?;
+        self.body.planar_face(b)?;
+        let names = face_names(self);
+        let (left, right) = (names.get(a)?.as_str(), names.get(b)?.as_str());
+        let mut candidates = names.iter().enumerate().filter_map(|(i, name)| {
+            let sides = blend_sides(name)?;
+            if sides != (left, right) && sides != (right, left) {
+                return None;
+            }
+            let maker = doc.feature(made_by(name)?)?;
+            (matches!(maker.kind, FeatureKind::Chamfer { .. }) && !maker.suppressed && is_blend(name) && face_name_exact(self, i)).then_some(i)
+        });
+        let strip = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        self.body.planar_face(strip)?;
+        let topology = self.body.topology();
+        let loops = topology.face_edge_loops(strip)?;
+        let [ring] = loops.as_slice() else { return None };
+        if ring.len() != 4 {
+            return None;
+        }
+        let mut neighbours = Vec::new();
+        for &(edge, _) in ring {
+            let adjacent = topology.edge_faces(edge as usize);
+            self.body.edge_line(edge as usize)?;
+            let other = adjacent.iter().copied().find(|f| *f != strip)?;
+            if adjacent.len() != 2 || neighbours.contains(&other) {
+                return None;
+            }
+            neighbours.push(other);
+        }
+        let [w, x, y, z] = neighbours.as_slice() else { return None };
+        let opposite = |u, v| (u == a && v == b) || (u == b && v == a);
+        (opposite(*w, *y) || opposite(*x, *z)).then_some(strip)
+    }
+
+    /// Heal exactly the stored bevel. Every other face must survive once, and the
+    /// named supports must meet on exactly one straight edge before rounding.
+    fn round_across_chamfer(&self, doc: &Document, saved: &[String], radius: f64, turn: kernel::FilletTurn) -> Result<Traced> {
+        use kernel::history::FaceOrigin;
+        let lost = || DocError::Invalid("the two faces no longer bound the saved straight chamfer".into());
+        let [left, right, bevel] = saved else { return Err(lost()) };
+        let names = crate::naming::face_names(self);
+        let find = |name: &str| {
+            let mut hits = names.iter().enumerate().filter(|(_, n)| n.as_str() == name);
+            let (i, _) = hits.next().ok_or_else(lost)?;
+            if hits.next().is_some() {
+                return Err(lost());
+            }
+            Ok(i)
+        };
+        let (a, b, strip) = (find(left)?, find(right)?, find(bevel)?);
+        if !self.shared_edges(a, b).is_empty() || self.chamfer_between(doc, a, b) != Some(strip) {
+            return Err(lost());
+        }
+        let healed = kernel::delete_faces(&self.body, &[strip])?;
+        let failed = || DocError::Invalid("healing the chamfer must preserve every other face and restore a single straight edge".into());
+        let mut kept = BTreeMap::new();
+        for (i, source) in healed.history().ok_or_else(failed)?.faces.iter().enumerate() {
+            let [FaceOrigin::Face { operand: 0, face }] = source.origins.as_slice() else { return Err(failed()) };
+            if *face >= self.body.face_count() || *face == strip || kept.insert(*face, i).is_some() {
+                return Err(failed());
+            }
+        }
+        if kept.len() + 1 != self.body.face_count() {
+            return Err(failed());
+        }
+        let stage = self.remade(Traced::step(healed, &[&self.traced()]));
+        let edges = stage.shared_edges(*kept.get(&a).ok_or_else(failed)?, *kept.get(&b).ok_or_else(failed)?);
+        let &[edge] = edges.as_slice() else { return Err(failed()) };
+        stage.body.edge_line(edge).ok_or_else(failed)?;
+        let mid = kernel::edge_middle(&stage.body, edge)?.ok_or_else(failed)?;
+        // A single exact round, without extending another face to accommodate an
+        // overflow. Even a successful round can consume a support at its limit.
+        let rounded = kernel::fillet_each(&stage.body, &[mid], &[radius], turn)?.with_preserved_planar_sources(&stage.body)?;
+        let overflow = || DocError::Invalid("the radius must fit between the two faces without consuming another face".into());
+        let mut expected = (0..stage.body.face_count()).map(|face| FaceOrigin::Face { operand: 0, face }).collect::<std::collections::BTreeSet<_>>();
+        expected.insert(FaceOrigin::Edge { operand: 0, edge });
+        for face in &rounded.history().ok_or_else(overflow)?.faces {
+            let [origin] = face.origins.as_slice() else { return Err(overflow()) };
+            if !expected.remove(origin) {
+                return Err(overflow());
+            }
+        }
+        if !expected.is_empty() {
+            return Err(overflow());
+        }
+        // The restored edge was made by the heal. Keep the intermediate stage
+        // so its two supporting face names also name the new round.
+        let _names = crate::lineage::CopiedBlendNames::on(true);
+        Ok(stage.traced().then(rounded))
     }
 }
 
@@ -26768,7 +26902,7 @@ pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
 /// A feature's sketch as its component sees it: a sketch of another component that is placed
 /// differently is moved through both placements (as `state_in_frame` does for sketches on faces),
 /// so the tool is built where the sketch is shown. The sketch itself when they share a frame.
-fn sketch_in_feature_frame(doc: &Document, sketch: &SolvedSketch, consumer: u64) -> Result<SolvedSketch> {
+pub(crate) fn sketch_in_feature_frame(doc: &Document, sketch: &SolvedSketch, consumer: u64) -> Result<SolvedSketch> {
     let owner = doc.feature(sketch.feature).map(|feature| feature.component).unwrap_or(0);
     if owner == consumer || doc.occurrences.is_empty() {
         return Ok(sketch.clone());
@@ -31524,13 +31658,8 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             continue;
         }
         let from = if k == 0 { placed.unwrap_or(*p) } else { *p };
-        let scoped;
-        let input = if let Some(body) = f.kind.face_slot_body(k) {
-            scoped = ModelState { bodies: fst.bodies.iter().filter(|b| b.name == body).cloned().collect(), ..ModelState::default() };
-            &scoped
-        } else {
-            &fst
-        };
+        let scoped = slot_body_state(doc, &fst, &f.kind, f.component, k)?;
+        let input: &ModelState = scoped.as_ref().unwrap_or(&fst);
         // Several picks name one face: its pieces are looked up once, for the first.
         if follows_whole_faces && whole.iter().any(|(slot, _)| f.face_names.get(*slot) == Some(n)) {
             whole.push((k, Vec::new()));
@@ -31564,10 +31693,13 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
                 | FeatureKind::Boss { .. }
                 | FeatureKind::SnapFit { .. }
                 | FeatureKind::Rest { .. }
-        ) {
+                | FeatureKind::SurfaceTrim { .. }
+                | FeatureKind::SurfaceExtend { .. }
+        ) || matches!(&f.kind, FeatureKind::SplitFace { faces, face_bodies, .. } if face_bodies.is_empty() && k == faces.len())
+        {
             // Faces that only locate where a surface lies (an extrude's From/To face, a hole's
-            // start or To face, …) stay valid when an unrelated split elsewhere on the same face
-            // appears (#22281) or disappears.
+            // start or To face, the tool face a sheet or a face is cut with, …) stay valid when an
+            // unrelated split elsewhere on the same face appears (#22281) or disappears.
             crate::name_lookup::locate_level_face_on_body(input, body, n, from)
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
@@ -33691,7 +33823,139 @@ fn replay(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, false, None, doc.feature_index(f.id))?;
-    replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)
+    replay_planned(doc, vals, f, st, features, plan, None, history, warning, sources)?;
+    keep_stored_copy_names(st, f);
+    Ok(())
+}
+
+/// Gives the bodies a pattern or mirror of features made the names stored for them, in the order
+/// the model lists them, which is the order the session stores them in. The copies of a new body
+/// are made, and take their names, before a copied cut splits them, and the model lists a piece
+/// right after the body it was cut from. So with two or more copies the names were stored as
+/// "copy 1, its piece, copy 2, its piece" and handed out as "copy 1, copy 2, then the pieces":
+/// the second copy took the name of the first one's piece (#38529). Nothing changes where every
+/// body has its stored name already, where no cut split anything, or where the stored names are
+/// older than the split ([`names_stored_after_split`]).
+fn keep_stored_copy_names(st: &mut ModelState, f: &Feature) {
+    // A Join's stored names are those of the pieces it leaves (`join_pattern_copies`).
+    if f.body_names.is_empty() || matches!(f.kind, FeatureKind::Pattern { join: true, .. }) {
+        return;
+    }
+    let mut made: Vec<(String, Option<String>)> = Vec::new();
+    let mut outside: Vec<&str> = Vec::new();
+    for b in &st.bodies {
+        if b.feature != f.id || b.kept_removed {
+            outside.push(b.name.as_str());
+        } else if b.separated_from.as_ref().is_some_and(|(_, join)| *join == f.id) {
+            // A piece a copied join kept apart takes its name from `split_names`.
+            return;
+        } else {
+            made.push((b.name.clone(), b.split_from.clone()));
+        }
+    }
+    let stored = |k: usize| f.body_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty());
+    let as_stored = made.iter().enumerate().all(|(k, (name, _))| stored(k).is_none_or(|n| n == name));
+    if as_stored || made.iter().all(|(_, from)| from.is_none()) || !names_stored_after_split(f, &made, &outside) {
+        return;
+    }
+    let mut names = BodyNames { taken: outside.iter().map(|n| n.to_string()).collect(), next: std::collections::HashMap::new() };
+    let given: Vec<Option<String>> = (0..made.len()).map(|k| stored(k).filter(|n| names.taken.insert(n.to_string())).map(str::to_string)).collect();
+    // A body with no stored name, or whose stored name another feature's body has, keeps the name
+    // it has. One that lost it to the body it is stored for is numbered as a new one is.
+    let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+    let mut counter = st.body_counter;
+    for ((name, from), given) in made.iter().zip(given) {
+        let new = given.unwrap_or_else(|| {
+            let parent = from.as_ref().map(|from| (from, renamed.get(from).unwrap_or(from)));
+            let parent_renamed = parent.is_some_and(|(was, now)| was != now);
+            if !parent_renamed && names.taken.insert(name.clone()) {
+                return name.clone();
+            }
+            match parent {
+                Some((_, parent)) => names.first_free(parent, 1),
+                None => {
+                    let is_copy_of = |b: &&ModelBody| {
+                        replayed_face_owners(st, f.id, b).iter().any(|(_, i)| st.bodies.get(*i).is_some_and(|copy| copy.name == *name))
+                    };
+                    let source = st.bodies.iter().filter(|b| b.feature != f.id && b.split_from.is_none()).find(is_copy_of);
+                    match source.map(|b| b.name.as_str()).filter(|n| !crate::is_counted_body_name(n)) {
+                        Some(source) => pattern_copy_name(&mut names, f, None, source),
+                        // A copy of a body with a counted name is counted too, as when it is made.
+                        None => loop {
+                            counter += 1;
+                            let n = format!("Body{counter}");
+                            if !st.reserved_body_names.contains(&n) && names.taken.insert(n.clone()) {
+                                break n;
+                            }
+                        },
+                    }
+                }
+            }
+        });
+        renamed.insert(name.clone(), new);
+    }
+    st.body_counter = counter;
+    rename_made_bodies(st, &renamed);
+}
+
+/// Whether `f.body_names` were stored when copied cuts had already split the bodies `made` (each
+/// with the body it was split off), so that each piece has a place among them. Names stored before
+/// the cut split anything hold the copies alone: `Plate (2)`, `Plate (3)`. The first piece split
+/// off a body is numbered 1, the second 2, while a body's copies are numbered from 2 on.
+/// `outside`: the names of the bodies `f` did not make.
+fn names_stored_after_split(f: &Feature, made: &[(String, Option<String>)], outside: &[&str]) -> bool {
+    let number_after = |name: &str, base: &str| name.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?.parse::<usize>().ok();
+    let stored = |k: usize| f.body_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty());
+    let places: BTreeMap<&str, usize> = made.iter().enumerate().map(|(k, (name, _))| (name.as_str(), k)).collect();
+    let mut pieces: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut holds_a_copy = false;
+    for (k, (_, from)) in made.iter().enumerate() {
+        // Only the pieces of `f`'s own copies: a piece of another body is numbered as a copy is.
+        let Some(parent) = from.as_deref().and_then(|from| places.get(from)) else { continue };
+        let piece = pieces.entry(*parent).or_default();
+        *piece += 1;
+        let Some(name) = stored(k) else { continue };
+        match stored(*parent).and_then(|parent| number_after(name, parent)) {
+            Some(number) if number == *piece => return true,
+            Some(_) => holds_a_copy = true,
+            None => holds_a_copy |= crate::is_counted_body_name(name) || outside.iter().any(|source| number_after(name, source).is_some()),
+        }
+    }
+    f.body_names.len() == made.len() && !holds_a_copy
+}
+
+/// Renames bodies a feature has just made, each key of `renamed` to its value, all at once: a new
+/// name that is another body's old one never cascades. What the state keeps by body name follows.
+fn rename_made_bodies(st: &mut ModelState, renamed: &BTreeMap<String, String>) {
+    if renamed.iter().all(|(old, new)| old == new) {
+        return;
+    }
+    for body in &mut st.bodies {
+        if let Some(name) = renamed.get(&body.name) {
+            // The body's worked-out face names follow it, as `Model::rename_body` keeps them.
+            body.names = body.names.renamed(&body.name, name);
+            body.name.clone_from(name);
+        }
+        for from in body.split_from.iter_mut().chain(body.separated_from.as_mut().map(|(from, _)| from)) {
+            if let Some(name) = renamed.get(from.as_str()) {
+                from.clone_from(name);
+            }
+        }
+    }
+    // Cosmetic and modelled threads were attached under the names the bodies had until now.
+    for thread in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()) {
+        if let Some(name) = renamed.get(&thread.body) {
+            thread.body.clone_from(name);
+        }
+    }
+    for i in 0..st.surface_sheets.len() {
+        if let Some(name) = st.surface_sheets.get(i).and_then(|sheet| renamed.get(&sheet.body))
+            && let Some(sheet) = st.surface_sheets.get_mut(i)
+        {
+            sheet.body.clone_from(name);
+        }
+    }
+    st.grown = std::mem::take(&mut st.grown).into_iter().map(|(name, grown)| (renamed.get(&name).cloned().unwrap_or(name), grown)).collect();
 }
 
 /// The motion the in-place Moves recorded in `st` after `src`, and before timeline index
@@ -34812,6 +35076,10 @@ fn replay_planned(
             continue;
         }
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
+        // A chamfer replacement needs the original three named faces, not a copied edge.
+        if matches!(&src.kind, FeatureKind::Fillet { style: crate::FilletStyle::AcrossChamfer, .. }) {
+            return Err(DocError::Invalid("cannot pattern or mirror a fillet that replaces a chamfer".into()));
+        }
         // A fillet or chamfer repeats at the copied edges.
         if let FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } = &src.kind {
             if let Some(batch) = pending.take() {
@@ -38725,7 +38993,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
         }
         // The normal evaluator runs these checks outside its feature validation scope.
         let (passed, _) = kernel::validating(kernel::Validation::EachStep, || {
-            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, st, &mut trial, f, validation, &mut None).is_ok()
+            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, vals, st, &mut trial, f, validation, &mut None).is_ok()
         });
         Ok(passed)
     });
@@ -39130,7 +39398,7 @@ fn eval_feature_kind(
             // A cut square through flat panels of sheets made from surfaces goes into their outlines.
             if *operation == Operation::Cut && matches!(f.kind, FeatureKind::Extrude { .. }) && !st.surface_sheets.is_empty() {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
-                let handled = more::surface_prism_cut(f, st, &bodies, targets, constructor.as_ref())?;
+                let handled = more::surface_prism_cut(f, vals, st, &bodies, targets, constructor.as_ref())?;
                 if !handled.is_empty() {
                     apply_beside_sheet_cut(doc, st, f, tools, *operation, targets, &handled)?;
                     unchanged(st, warning);
@@ -40287,7 +40555,7 @@ fn eval_feature_kind(
                     replay_planned(doc, vals, f, st, features, plan, Some((&mut produced, mats.len())), history, warning, sources)?;
                     let mut counts = BTreeMap::<usize, usize>::new();
                     let mut renamed = BTreeMap::new();
-                    for body in &mut st.bodies {
+                    for body in &st.bodies {
                         let Some(&(instance, member)) = produced.get(&body.name) else { continue };
                         let i = u64::try_from(instance)
                             .ok()
@@ -40303,25 +40571,9 @@ fn eval_feature_kind(
                         if !taken.insert(name.clone()) {
                             return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
                         }
-                        renamed.insert(body.name.clone(), name.clone());
-                        // The body's worked-out face names follow it, as `Model::rename_body` keeps them.
-                        body.names = body.names.renamed(&body.name, &name);
-                        body.name = name;
+                        renamed.insert(body.name.clone(), name);
                     }
-                    // Cosmetic and modelled threads were attached during replay under the temporary names.
-                    // Remap once, so a final name matching another temporary name cannot cascade.
-                    for thread in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()) {
-                        if let Some(name) = renamed.get(&thread.body) {
-                            thread.body.clone_from(name);
-                        }
-                    }
-                    for i in 0..st.surface_sheets.len() {
-                        if let Some(name) = st.surface_sheets.get(i).and_then(|sheet| renamed.get(&sheet.body))
-                            && let Some(sheet) = st.surface_sheets.get_mut(i)
-                        {
-                            sheet.body.clone_from(name);
-                        }
-                    }
+                    rename_made_bodies(st, &renamed);
                 } else {
                     replay(doc, vals, f, st, features, &mats, Some(pattern), history, warning, sources)?;
                 }
@@ -40565,6 +40817,43 @@ fn eval_feature_kind(
             if let Some(e) = prep_err {
                 return Err(e);
             }
+            Ok(())
+        }
+        FeatureKind::Fillet {
+            style: crate::FilletStyle::AcrossChamfer,
+            continuity,
+            body,
+            radius,
+            faces,
+            edges,
+            edge_radii,
+            fit,
+            corner,
+            setbacks,
+            tangent_chain,
+            turn,
+            overflow,
+            ..
+        } => {
+            if faces.len() != 3
+                || continuity.is_some()
+                || !edges.is_empty()
+                || !edge_radii.is_empty()
+                || !fit.is_exact()
+                || !corner.is_rolling()
+                || !setbacks.is_empty()
+                || *tangent_chain
+            {
+                return Err(DocError::Invalid("a fillet across a chamfer needs two support faces, the bevel and one exact radius".into()));
+            }
+            let _scope = kernel::fillet_overflow_scope(overflow.kernel());
+            let mb = st
+                .bodies
+                .iter_mut()
+                .find(|b| Some(b.name.as_str()) == body.as_deref())
+                .ok_or_else(|| DocError::Invalid("missing body of the chamfer".into()))?;
+            let round = mb.round_across_chamfer(doc, &f.face_names, val(vals, radius, Kind::Length)?, turn.kernel())?;
+            *mb = mb.remade(round);
             Ok(())
         }
         FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. } => full_round::apply(st, f),
@@ -42692,6 +42981,49 @@ pub fn face_point_state<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
     }
 }
 
+/// The model face point `slot` of `kind` is named and found again in, when the slot names its own
+/// body ([`FeatureKind::face_slot_body`]): that body alone, in the frame the point is kept in.
+fn slot_body_state(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64, slot: usize) -> Result<Option<ModelState>> {
+    let Some(name) = kind.face_slot_body(slot) else { return Ok(None) };
+    let mut bodies: Vec<ModelBody> = st.bodies.iter().filter(|b| b.name == name).cloned().collect();
+    for b in &mut bodies {
+        if let Some(m) = slot_body_frame(doc, st, kind, comp, b)? {
+            let shown = st.body_in_frame(b, &m)?;
+            *b = shown;
+        }
+    }
+    Ok(Some(ModelState { bodies, ..ModelState::default() }))
+}
+
+/// The move of `tool` from its own frame into the one its face point is kept in, as the feature
+/// moves it to cut there: Surface Trim's tool point is in the frame of the feature's component, as
+/// is Surface Extend's target point in a design saved before #32918, and the tool point of a Split
+/// Face of one body is in that body's frame (#30986). `None` where the point is on the body's own.
+fn slot_body_frame(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64, tool: &ModelBody) -> Result<Option<Mat>> {
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(None);
+    }
+    match kind {
+        FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { picks_on_bodies: false, .. } => {
+            let frame = doc.component_transform(comp);
+            let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+            Ok(Some(body_frame_in(doc, comp, &frame, &inverse, &[], tool)))
+        }
+        FeatureKind::SplitFace { faces, body, face_bodies, .. } if face_bodies.is_empty() => {
+            // With no body to split, the split itself says so.
+            let Some(target) = body_at(st, body, &crate::plain(faces)).ok().and_then(|i| st.bodies.get(i)) else { return Ok(None) };
+            let (source, target_frame) = (body_world(doc, tool), body_world(doc, target));
+            if source == target_frame {
+                return Ok(None);
+            }
+            let inverse = crate::mat_inverse(&target_frame)
+                .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", target.name)))?;
+            Ok(Some(crate::mat_mul(&inverse, &source)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Whether a face is a plane that runs along `n` (its normal square to `n`).
 fn plane_along(st: &ModelState, (bi, fi): (usize, usize), n: Vec3) -> bool {
     st.bodies.get(bi).is_some_and(
@@ -42831,20 +43163,16 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         }
         return Ok(names);
     }
-    if matches!(kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. })
-        || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+    if matches!(
+        kind,
+        FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { .. }
+    ) || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
         || thread_target_bodies(doc, st, kind)?.is_some()
     {
         let mut names = Vec::with_capacity(pts.len());
         for (slot, point) in pts.iter().enumerate() {
-            let scoped;
-            let input = if let Some(body) = kind.face_slot_body(slot) {
-                scoped = ModelState { bodies: st.bodies.iter().filter(|b| b.name == body).cloned().collect(), ..ModelState::default() };
-                &scoped
-            } else {
-                st
-            };
-            names.push(slot_face_name(kind, slot, input, *point));
+            let scoped = slot_body_state(doc, st, kind, comp, slot)?;
+            names.push(slot_face_name(kind, slot, scoped.as_ref().unwrap_or(st), *point));
         }
         return Ok(names);
     }
@@ -42857,6 +43185,15 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         };
         let own = ModelState { bodies: st.bodies.iter().filter(|b| doc.model_body_component(b) == comp).cloned().collect(), ..ModelState::default() };
         let mut names = on_named;
+        // The tool face of a Split Face is on the tool, not on the body it splits (#38548): it is
+        // named there or left unnamed.
+        let mut on_tool = Vec::new();
+        for (slot, (name, p)) in names.iter_mut().zip(&pts).enumerate() {
+            if let Some(tool) = slot_body_state(doc, st, kind, comp, slot)? {
+                *name = slot_face_name(kind, slot, &tool, *p);
+                on_tool.push(slot);
+            }
+        }
         // A point left unnamed is named on its own component's bodies, then on every body: each
         // in one call for all such points (#28832), as each point is named on its own.
         for scope in [&own, st] {
@@ -42864,7 +43201,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
                 .iter()
                 .zip(&pts)
                 .enumerate()
-                .filter(|(slot, (name, _))| name.is_empty() && !kind.thread_face_slot(*slot))
+                .filter(|(slot, (name, _))| name.is_empty() && !kind.thread_face_slot(*slot) && !on_tool.contains(slot))
                 .map(|(slot, (_, p))| (slot, *p))
                 .collect();
             if open.is_empty() {
@@ -42878,7 +43215,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             }
         }
         for (slot, (name, p)) in names.iter_mut().zip(&pts).enumerate() {
-            if name.is_empty() && kind.thread_face_slot(slot) {
+            if name.is_empty() && kind.thread_face_slot(slot) && !on_tool.contains(&slot) {
                 let own_name = slot_face_name(kind, slot, &own, *p);
                 *name = if own_name.is_empty() { slot_face_name(kind, slot, st, *p) } else { own_name };
             }
