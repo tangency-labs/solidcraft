@@ -229,6 +229,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
     "offset_faces_by_index",
+    "offset_faces_keeping_rounds",
     "offset_faces",
     "transform_face",
     "thicken",
@@ -251,6 +252,7 @@ const ANSWERING: &[&str] = &[
     "extend_sheet_measured",
     "extend_sheet_keeping_splits",
     "extend_distances_at_corners",
+    "extend_room_to_a_turn",
     "face_points",
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
@@ -439,6 +441,7 @@ fn every_entry_point_answers() {
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+    assert!(a.offset_faces_keeping_rounds(&[usize::MAX], &[], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
@@ -468,6 +471,7 @@ fn every_entry_point_answers() {
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
+    says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());

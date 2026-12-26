@@ -189,6 +189,20 @@ pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, V
     Ok((picked.edges, picked.hidden))
 }
 
+/// The edges within a pick's reach of a point ([`edges_near`]).
+#[derive(Default)]
+pub(crate) struct EdgesNear {
+    /// Those a blend can take.
+    pub sharp: Vec<usize>,
+    /// The seams and smooth joins.
+    pub hidden: Vec<usize>,
+}
+
+/// The edges that lie within a pick's reach of each of `points`, measured on their curves.
+pub(crate) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<EdgesNear>> {
+    imp::edges_near(body, points)
+}
+
 /// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
 /// the point a blend picks it by.
 pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
@@ -301,6 +315,22 @@ mod imp {
         }
         out.hidden = hidden;
         Ok(out)
+    }
+
+    /// [`super::edges_near`].
+    pub(super) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<super::EdgesNear>> {
+        let hidden = resolve(body, &[])?.hidden;
+        let reach = pick_tolerance(body);
+        let near = |p: &Vec3| {
+            let mut found = super::EdgesNear::default();
+            for (i, &hidden) in hidden.iter().enumerate() {
+                if exact_distance(body, i, *p).is_some_and(|d| d <= reach) {
+                    if hidden { found.hidden.push(i) } else { found.sharp.push(i) }
+                }
+            }
+            found
+        };
+        Ok(points.iter().map(near).collect())
     }
 
     /// How far `p` is from edge `i` itself, sampled along its curve; `None` for an edge with no

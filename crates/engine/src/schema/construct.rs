@@ -175,7 +175,7 @@ pub struct PointAverageParams {
 }
 
 /// Add a construction plane halfway between two planes: midway between parallel ones, else
-/// through the line where they meet, halving the angle between them.
+/// through the line where they meet, halving the smaller angle between them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MidplaneParams {
@@ -183,6 +183,10 @@ pub struct MidplaneParams {
     pub a: GeoRefParam,
     /// The second plane or planar face.
     pub b: GeoRefParam,
+    /// Of planes that meet, halve the larger angle, not the smaller: the plane square to the usual
+    /// one (default false). Refused for parallel planes, which have one midplane.
+    #[serde(default)]
+    pub other_bisector: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }

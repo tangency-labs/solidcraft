@@ -993,7 +993,18 @@ impl Brep {
     /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
     /// tori beside them that were extended and are on their own surface again.
     pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        self.offset_faces_keeping_rounds(faces, &[], distance)
+    }
+
+    /// [`Brep::offset_faces_by_index`], the faces at `rounds` being rounds made keeping the far
+    /// edges of the faces they are bigger than: one the move rolls again keeps them where it can.
+    pub fn offset_faces_keeping_rounds(
+        &self,
+        faces: &[usize],
+        rounds: &[usize],
+        distance: f64,
+    ) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, rounds, distance).map(|(b, kept)| (Brep::made_core(b), kept));
         trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
     }
