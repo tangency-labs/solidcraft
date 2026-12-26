@@ -9,6 +9,7 @@ use serde_json::{Map, Number, Value};
 use crate::brep::{Brep, envelope};
 
 mod binary;
+mod read;
 
 // 01/02 were development-only prototypes; independent metadata records start at 03; 04 stores
 // procedural intersections and placed revolutions exactly, and the measured runtime values; 05
@@ -73,20 +74,18 @@ pub fn encode(saved: &Saved) -> Result<Vec<u8>> {
 }
 
 /// A file's body, from bounded untrusted bytes: its size, header, values and structure checked
-/// ([`check_value`], [`check_file`]: the item cap raised as far as the file's bytes pay for)
-/// before anything walks it.
+/// ([`check_value`]'s limits as it is read, [`check_file`]: the item cap raised as far as the
+/// file's bytes pay for) before anything walks it.
 pub fn decode(bytes: &[u8]) -> Result<Saved> {
     if bytes.len() > MAX_BYTES || bytes.get(..8) != Some(MAGIC.as_slice()) {
         return Err(invalid("version or size"));
     }
     let mut input = bytes.get(8..).ok_or_else(|| invalid("header"))?;
     let mut remaining = MAX_VALUES;
-    let value = binary::read(&mut input, 0, &mut remaining)?;
+    let saved: Saved = read::read_deserialized(&mut input, &mut remaining)?;
     if !input.is_empty() {
         return Err(invalid("trailing data"));
     }
-    check_value(&value)?;
-    let saved: Saved = serde_json::from_value(value).map_err(invalid)?;
     check_file(&saved, bytes.len() as u64)?;
     Ok(saved)
 }
