@@ -96,6 +96,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            between_mm: None,
             text_height: None,
             length_format: None,
             first_end: None,
@@ -121,6 +122,41 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
+}
+
+/// A cylinder, silhouettes or faces dimension may save `between_mm`, its line across what it measures
+/// between their ends (#24363): a distance from 0 to 5000 mm on paper. Another kind, a negative or a huge one, or one
+/// that is not a number is refused, and a dimension without it reads as before.
+#[test]
+fn only_a_line_across_its_ends_can_be_saved_between_them() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    let face = |name: &str| ModelFace { body: BODY.into(), origin_feature: FEATURE, name: name.into(), path: Vec::new() };
+    let cylinder = serde_json::to_value(DimensionKind::Cylinder { face: face("F4:boss") }).unwrap();
+    let faces = serde_json::to_value(DimensionKind::Faces { a: face("F4:a"), b: face("F4:b"), direction: LinearDirection::Aligned }).unwrap();
+    let with = |kind: &Value, between: Value| {
+        refused(&d, |v| {
+            dim(v, &id)["kind"] = kind.clone();
+            dim(v, &id)["between_mm"] = between;
+        })
+    };
+    let rule = |rule: &str| format!("damaged drawing: dimension {id}: {rule}");
+    let paper = rule("its offset and its text's place are at most 5000 mm on paper");
+    assert_eq!([with(&cylinder, json!(12.5)), with(&cylinder, json!(0.0)), with(&cylinder, json!(5000.0))], ["read", "read", "read"]);
+    assert_eq!([with(&cylinder, json!(-1.0)), with(&cylinder, json!(5000.001))], [paper.clone(), paper.clone()]);
+    let only = rule("only a cylinder's, silhouettes' or faces' line can run between its ends");
+    assert_eq!([with(&faces, json!(5.0)), with(&faces, json!(-1.0)), with(&faces, json!(5000.001))], ["read".into(), paper.clone(), paper.clone()]);
+    assert_eq!(refused(&d, |v| dim(v, &id)["between_mm"] = json!(5.0)), only, "a linear dimension");
+    assert_eq!(with(&cylinder, Value::Null), "read", "null is none");
+    // A value that is not a number can't come from a file, but a record can hold it.
+    let mut nan = d.clone();
+    let at = nan.dimension_index(added[0]).unwrap();
+    let dimension = Arc::make_mut(&mut nan.dimensions[at]);
+    dimension.kind = DimensionKind::Cylinder { face: face("F4:boss") };
+    dimension.between_mm = Some(f64::NAN);
+    assert!(nan.validate().unwrap_err().to_string().contains("at most 5000 mm on paper"));
+    // None is not saved, so an older release reads what it did.
+    assert!(file(&d).to_string().find("between_mm").is_none());
 }
 
 /// A dimension saves its text height only when it sets one of its own; otherwise it follows the
@@ -508,6 +544,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -555,6 +592,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -618,6 +656,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -684,6 +723,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -741,6 +781,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             role: Default::default(),
             last_good: None,
             from_model: None,
+            between_mm: None,
             text_height: None,
             length_format: None,
             first_end: None,
@@ -901,6 +942,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         length_format: None,
         first_end: None,
@@ -1819,6 +1861,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         role: Default::default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: None,
         first_end: None,
         second_end: None,

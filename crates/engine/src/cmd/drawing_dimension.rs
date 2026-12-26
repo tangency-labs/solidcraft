@@ -37,7 +37,7 @@ use solidcraft_sketch::{PaperFonts, TextStyle};
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::{
-    Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, SET_STEP_MM, Text, TextDirection, dragged_with, half_of, laid_out, paper_group,
+    Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, Placed, SET_STEP_MM, Text, TextDirection, half_of, laid_out, paper_group, placed_with,
     set_dimension_text,
 };
 use crate::drawing_scene::{NO_PLACE, ShapeNow, moved};
@@ -112,7 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              a circle's or an arc's outermost point that way or the other, saved as that edge), {edges: [2 to 16 edges, or one: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc}, {midpoint: a straight edge, its middle}, {extreme: a circle or an arc, side: low or high} (that edge's outermost point against or along the dimension's direction, whatever else is at that point; measured horizontally, vertically or along a direction, and not on a section view) or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
              it, {point} or {body, index}, each with path?: the \
              occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default the drawing's dimension spacing, 10 unless drawing.dimension_spacing.set changes it; new face dimensions (including overall dimensions measured between faces) clear the farther face end on that side; a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which {value} is its measured number as it reads alone (⌀12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a chain's or a set's); first_end?, second_end?: how its lines end at the first thing it measures from and at the other end, each over its sheet's, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none (a chain's or a set's at every member; a radius has a first end only, a diameter's first is the rim nearest its text, and an ordinate set has neither); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} shown in ISO 129-1 layout (not a chain's or a set's); role?: normal (default), auxiliary (a reference dimension, in parentheses) or exact (a basic dimension, boxed), never with a tolerance (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
-             view can't measure, or on a part it doesn't draw, is refused. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
+             view can't measure, or on a part it doesn't draw, is refused. For cylinder, silhouettes and faces dimensions, a line dragged between the measured ends runs across them there (it saves `between_mm`, which a drag past an end or `offset_mm` clears). This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("dimension")
@@ -121,7 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; role?: normal, auxiliary (in parentheses) or exact (boxed), an auxiliary or exact one without a tolerance; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; role?: normal, auxiliary (in parentheses) or exact (boxed), an auxiliary or exact one without a tolerance; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields]}. For cylinder, silhouettes and faces dimensions, a line dragged between the measured ends runs across them there (it saves `between_mm`, which a drag past an end or `offset_mm` clears). What it measures stays, a set's targets aside: to measure something else, add a new one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -363,7 +363,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     if let Some(drag) = drag {
         let mut staged = record.clone();
         staged.add_dimensions([Arc::new(dimension.clone())]);
-        (dimension.offset_mm, dimension.text) = Ready::of(s, &staged, id, ADD)?.at(drag, None)?;
+        place_text_in(&mut dimension, Ready::of(s, &staged, id, ADD)?.at(drag, None)?);
     }
     s.edit_drawing(ADD, |d| {
         d.add_dimensions([Arc::new(dimension)]);
@@ -528,6 +528,7 @@ pub(crate) fn placed(
         role: new.role.unwrap_or_default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         text_height: new.text_height,
         length_format: new.length_format,
         first_end: new.first_end,
@@ -1199,17 +1200,18 @@ impl Ready {
         })
     }
 
-    /// The offset and text place that put it where `drag`, a point of its sheet, puts it
-    /// ([`crate::drawing_dimension_paper::dragged`]), its text's size from `text` when kept, or else
-    /// set when the drag needs it. Refused in the drag's words when it can't place it there.
-    fn at(&self, drag: Drag, text: Option<&Text>) -> Result<(f64, TextPlace)> {
+    /// Where `drag`, a point of its sheet, puts it ([`crate::drawing_dimension_paper::placed_with`]):
+    /// its offset and text place, and a line across a cylinder, silhouettes or faces dragged between
+    /// their ends its `between_mm`. Its text's size is from `text` when kept, or else set when the
+    /// drag needs it. Refused in the drag's words when it can't place it there.
+    fn at(&self, drag: Drag, text: Option<&Text>) -> Result<Placed> {
         let half = || match text {
             Some(text) => half_of(text),
             None => half_of(&set_dimension_text(&self.read, self.dimension.role, &self.lettering, self.text_height_mm)),
         };
         let on = &self.on;
         let shape = ShapeNow::shape(self.shape.as_ref());
-        dragged_with(&self.dimension, &self.read, &on.frame, on.rotation, on.breaks.as_ref(), self.direction, shape, drag.seen_from(on.centre), &half)
+        placed_with(&self.dimension, &self.read, &on.frame, on.rotation, on.breaks.as_ref(), self.direction, shape, drag.seen_from(on.centre), &half)
             .map_err(|why| {
                 let words = match why {
                     NotDragged::NoPlace => NO_PLACE,
@@ -1312,7 +1314,7 @@ fn change(
     id: u64,
     set: &DimensionSet,
     mut targets: Option<Vec<ModelPoint>>,
-    placed: Option<(f64, TextPlace)>,
+    placed: Option<Placed>,
     tolerance: Option<Option<DimensionTolerance>>,
 ) -> Result<Vec<String>> {
     let at = d.dimension_index(id).ok_or_else(|| no_dimension(EDIT, id))?;
@@ -1333,13 +1335,14 @@ fn change(
     }
     if let Some(offset) = set.offset_mm {
         dimension.offset_mm = offset;
+        dimension.between_mm = None;
     }
     if let Some(text) = set.text {
         dimension.text = text;
     }
-    if let Some((offset, text)) = placed {
-        dimension.offset_mm = offset;
-        dimension.text = text;
+    let dragged = placed.is_some();
+    if let Some(placed) = placed {
+        place_text_in(dimension, placed);
     }
     if let Some(decimals) = set.decimals {
         dimension.decimals = decimals;
@@ -1455,6 +1458,11 @@ fn change(
                 return Err(bad(EDIT, "a cone's angle has no direction, reading or side: it reads between its silhouettes"));
             }
         }
+    }
+    // A line between the ends was put by the direction it measured in: another direction puts it
+    // where the offset says, as an `offset_mm` does, unless the same edit drags it.
+    if !dragged && kind_settings(&before.kind).0 != kind_settings(&dimension.kind).0 {
+        dimension.between_mm = None;
     }
     Ok(changed_fields(&before, dimension))
 }
@@ -1578,7 +1586,7 @@ impl DimensionDrag {
     /// drag that `drawing.dimension.edit`'s `text_to_mm` is, or a chain's or a set's line, by the drag
     /// that `line_through_mm` is, which only the way across its line moves ([`DimensionDrag::grip`]).
     /// Refused in the drag's words where it can't go, such as a set's line inside what it measures.
-    pub fn place(&self, by: Vec2) -> Result<(f64, TextPlace)> {
+    pub(super) fn place(&self, by: Vec2) -> Result<Placed> {
         match &self.grip {
             Ok(held) => self.ready.at(held.moved_by(by), Some(&self.text)),
             Err(why) => Err(bad(self.ready.cmd, why.clone())),
@@ -1589,19 +1597,25 @@ impl DimensionDrag {
     /// draws it once the move is made: what the window shows while it is dragged. It reads nothing and
     /// sets no text.
     pub fn scene(&self, by: Vec2) -> Result<Scene> {
-        let (offset_mm, text) = self.place(by)?;
-        let there = Dimension { offset_mm, text, ..self.ready.dimension.clone() };
+        let Placed { offset: offset_mm, text, between: between_mm } = self.place(by)?;
+        let there = Dimension { offset_mm, text, between_mm, ..self.ready.dimension.clone() };
         let paper = self.laid(&there).ok_or_else(|| bad(self.ready.cmd, NO_PLACE))?;
         alone_scene(&paper, self.ready.on.centre, self.ready.on.size).map_err(|why| bad(self.ready.cmd, why))
     }
 }
 
 /// Dimension `id` of `d` given `offset` and `text`, as a drag places them.
-pub(super) fn place_text(d: &mut Drawing, id: u64, (offset, text): (f64, TextPlace)) {
+pub(super) fn place_text(d: &mut Drawing, id: u64, placed: Placed) {
     if let Some(dimension) = d.dimension_index(id).and_then(|at| d.dimensions.get_mut(at)).map(Arc::make_mut) {
-        dimension.offset_mm = offset;
-        dimension.text = text;
+        place_text_in(dimension, placed);
     }
+}
+
+/// `dimension` placed as a drag places it: its offset, its text, and a cylinder's line between its ends.
+fn place_text_in(dimension: &mut Dimension, placed: Placed) {
+    dimension.offset_mm = placed.offset;
+    dimension.text = placed.text;
+    dimension.between_mm = placed.between;
 }
 
 /// `cmd`'s error for a dimension `id` the open drawing doesn't have.
@@ -1622,6 +1636,7 @@ fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
     let (x, y) = (kind_settings(&a.kind), kind_settings(&b.kind));
     let fields = [
         ("offset_mm", a.offset_mm != b.offset_mm),
+        ("between_mm", a.between_mm != b.between_mm),
         ("text", a.text != b.text),
         ("decimals", a.decimals != b.decimals),
         ("override_text", a.override_text != b.override_text),
@@ -1655,10 +1670,10 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
     let moved = match request.by_mm.filter(|&way| way != [0.0, 0.0]) {
         Some([x, y]) => {
             super::drawing_object::check_way(SNAPS, [x, y])?;
-            let (offset_mm, text) = DimensionDrag::of(s, &open, id, SNAPS)?.place(Vec2::new(x, y))?;
+            let placed = DimensionDrag::of(s, &open, id, SNAPS)?.place(Vec2::new(x, y))?;
             let mut copy = (*open).clone();
             if let Some(there) = copy.dimensions.iter_mut().find(|o| o.id == id).map(Arc::make_mut) {
-                (there.offset_mm, there.text) = (offset_mm, text);
+                place_text_in(there, placed);
             }
             Some(copy)
         }

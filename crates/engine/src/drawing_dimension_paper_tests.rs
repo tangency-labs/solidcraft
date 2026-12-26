@@ -35,6 +35,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         role: Default::default(),
         last_good: None,
         from_model: None,
+        between_mm: None,
         extension_from_point: false,
     }
 }
@@ -2005,8 +2006,9 @@ fn off_the_line(layout: &Layout, p: Vec2) -> f64 {
 fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let (frame, fonts) = (view_at("1:1"), PaperFonts::new("", "en", true));
     let after = |d: &Dimension, r: &Resolved, drag: Drag| {
-        let (offset_mm, text) = dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM)
-            .unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
+        let Placed { offset: offset_mm, text, .. } =
+            dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM)
+                .unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
         laid(&Dimension { offset_mm, text, ..d.clone() }, r, &frame).unwrap().layout
     };
     let at = Vec2::new;
@@ -2023,19 +2025,44 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     }
 
     // A shaft along x, radius 5, from x 0 to 40, and two faces seen edge-on: the line runs across them
-    // left of their left ends or right of their right ends, never between.
+    // left of their left ends or right of their right ends, or between them.
     let shaft = read(&[[0.0, 5.0], [40.0, 5.0], [0.0, -5.0], [40.0, -5.0]], "10.00");
     let faces = DimensionKind::Faces { a: face(), b: face(), direction: LinearDirection::Aligned };
-    for kind in [DimensionKind::Cylinder { face: face() }, faces] {
+    let silhouettes = DimensionKind::Silhouettes {
+        a: Silhouette { face: face(), side: SilhouetteSide::Near },
+        b: Silhouette { face: face(), side: SilhouetteSide::Near },
+        direction: LinearDirection::Aligned,
+    };
+    for kind in [DimensionKind::Cylinder { face: face() }, faces, silhouettes] {
         let d = dimension(kind, 10.0, TextPlace::Centred);
         for p in [at(-15.0, 2.0), at(55.0, 20.0)] {
             assert!(off_the_line(&after(&d, &shaft, Drag::Line(p)), p) < 1e-9, "{p:?}");
             assert!(box_centre(&after(&d, &shaft, Drag::Text(p))).dist(p) < 1e-9, "{p:?}");
         }
-        assert_eq!(
-            dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0)), TEXT_MM),
-            Err(NotDragged::BetweenEnds)
-        );
+        // Between the ends the line runs across them (#24363): 20 from the lower of them across the line.
+        let drag = |drag: Drag| dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM);
+        let placed = drag(Drag::Line(at(20.0, 0.0))).unwrap();
+        assert!(placed.between.is_some_and(|between| close(between, 20.0)), "{placed:?}");
+        assert!(close(placed.offset, 10.0), "its offset is kept: {placed:?}");
+        let between =
+            |placed: Placed| laid(&Dimension { between_mm: placed.between, text: placed.text, ..d.clone() }, &shaft, &frame).unwrap().layout;
+        let layout = between(placed);
+        assert!(off_the_line(&layout, Vec2::new(20.0, 0.0)) < 1e-9 && lines_as(&layout, LineRole::Extension).is_empty(), "{layout:?}");
+        // A text dragged between them sits where it was dragged: the line is as far across as it is less its lift.
+        let p = at(20.0, 3.0);
+        let texted = between(drag(Drag::Text(p)).unwrap());
+        assert!(box_centre(&texted).dist(p) < 1e-9, "{p:?}: {texted:?}");
+        // A text just inside an end, whose lift would carry the line past it, puts the line at the nearest place inside.
+        for p in [at(0.2, 0.0), at(39.8, 0.0)] {
+            let near = drag(Drag::Text(p)).unwrap_or_else(|why| panic!("{p:?}: {why:?}"));
+            assert!(near.between.is_some_and(|between| between > 0.0 && between < 40.0), "{p:?}: {near:?}");
+        }
+        // Past an end it is the usual line again, with no `between_mm`.
+        assert_eq!(drag(Drag::Line(at(55.0, 0.0))).unwrap().between, None);
+        // A line that has left the ends (the model changed) falls back to its offset.
+        let outside = Dimension { between_mm: Some(500.0), ..d.clone() };
+        let usual = laid(&Dimension { between_mm: None, ..d.clone() }, &shaft, &frame).unwrap().layout;
+        assert_eq!(laid(&outside, &shaft, &frame).unwrap().layout, usual);
     }
 
     // An angle and a cone, each with its vertex at the origin.
@@ -2200,7 +2227,7 @@ fn unidirectional_drag_and_rotated_view_keep_text_horizontal() {
         assert_eq!(lines_as(&on.layout, LineRole::Dimension).len(), 2, "rotation {rotation}: {:?}", on.layout);
 
         for p in [at(25.0, 30.0), at(-15.0, 20.0)] {
-            let (offset_mm, text) =
+            let Placed { offset: offset_mm, text, .. } =
                 dragged(&d, &r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, ViewShape::default(), Drag::Text(p), TEXT_MM).unwrap();
             let moved = laid_as(&Dimension { offset_mm, text, ..d.clone() }, &r, &frame, rotation, TextDirection::Unidirectional).unwrap();
             assert!(box_centre(&moved.layout).dist(p) < 1e-9, "rotation {rotation} {p:?}: {:?}", moved.layout);
@@ -2316,11 +2343,8 @@ fn a_sets_line_is_dragged_past_its_outermost_point() {
     let ordinate = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
     let drag = |kind: &DimensionKind, shape: ViewShape<'_>, p: Vec2| {
         let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
-        dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, shape, Drag::Line(p), TEXT_MM).map(|(offset_mm, text)| Dimension {
-            offset_mm,
-            text,
-            ..d
-        })
+        dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, shape, Drag::Line(p), TEXT_MM)
+            .map(|Placed { offset: offset_mm, text, .. }| Dimension { offset_mm, text, ..d })
     };
     let after = |kind: &DimensionKind, p: Vec2| {
         laid(&drag(kind, ViewShape::default(), p).unwrap_or_else(|why| panic!("{p:?}: {why:?}")), &holes, &frame).unwrap().group
