@@ -1216,8 +1216,21 @@ fn the_items_of_a_kept_measurement_can_be_given_back() {
             })
             .collect();
         let again = run(&mut s, "measurement.add", json!({"value": row["value"], "items": items}));
-        for key in ["mm", "mm3", "exact", "items"] {
+        for key in ["mm", "mm3", "exact"] {
             assert_eq!(again.get(key), row.get(key), "{key}: {again}, not {row}");
+        }
+        // The point is found on the face or edge again, so its last digit can differ.
+        let (now, was) = (again["items"].as_array().unwrap(), row["items"].as_array().unwrap());
+        assert_eq!(now.len(), was.len());
+        for (now, was) in now.iter().zip(was) {
+            for key in ["type", "body", "index", "name", "occurrence", "state"] {
+                assert_eq!(now.get(key), was.get(key), "{key}: {again}, not {row}");
+            }
+            let at = |item: &Value| item.get("at").map(|at| [0, 1, 2].map(|k| at[k].as_f64().unwrap()));
+            match (at(now), at(was)) {
+                (Some(now), Some(was)) => assert!(now.iter().zip(was).all(|(a, b)| (a - b).abs() < 1e-9), "{again}, not {row}"),
+                (now, was) => assert_eq!(now, was, "{again}, not {row}"),
+            }
         }
     }
     // What is not in the model now has no place to name.

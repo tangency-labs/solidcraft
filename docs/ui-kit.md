@@ -709,6 +709,8 @@ a thin bounded viewport over `table_custom` with one shared header band. Add com
 results with `Table::row` and `TableRow::cell`; `Table::group` supplies optional folding
 sections. Interference pairs, contact collision depths and unconstrained sketch entities
 use this path, with flexible columns and the table's horizontal overflow in narrow windows.
+In a form that scrolls, as Measure's, `report_list_in_form` keeps the table as high as its rows up
+to the height given: the form scrolls to it, however much stands above.
 `report_header(ui, table, key, title, actions)` is a summary/action row on that same grid.
 Measurement item descriptions wrap above the table so complete coordinate triples stay visible.
 Single-unit results use named value rows, preserving distance selection and copy;

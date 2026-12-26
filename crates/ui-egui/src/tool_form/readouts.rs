@@ -146,7 +146,7 @@ pub(super) fn show(
         show_stacked(ui, namespace, wrapped, rows, events);
         return;
     }
-    ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
+    ui_kit::report_list_in_form(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
         for (i, entry) in rows.iter().enumerate() {
             // a flagged row is drawn in the error colour only when stacked (`wrapped`), and its note
             let Readout { key, name, value, secondary, selected, .. } = entry;
@@ -178,7 +178,9 @@ pub(super) fn show(
                     *events.chosen = Some(i);
                 }
             }
-            note(ui, entry);
+            if entry.note.is_some() {
+                ui_kit::Table::row_note(ui, |ui| note(ui, entry));
+            }
         }
     });
 }

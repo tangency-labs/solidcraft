@@ -846,6 +846,14 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// Narrative text about the row above it, such as why it has no value: across the columns, from
+    /// where the row's own text starts to as far from the other border. Tokens: space_12, space_4.
+    pub fn row_note(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+        let t = Tokens::get();
+        let margin = egui::Margin { left: t.space_12 as i8, right: t.space_12 as i8, top: 0, bottom: t.space_4 as i8 };
+        egui::Frame::NONE.inner_margin(margin).show(ui, add);
+    }
+
     fn show_empty(&mut self, ui: &mut Ui) {
         let t = Tokens::get();
         egui::Frame::NONE
