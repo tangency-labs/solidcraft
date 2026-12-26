@@ -1334,7 +1334,10 @@ fn words(status: &Status, left_out: Option<&drawing_scene::ViewOmission>, out_of
             Some(drawing_scene::ViewOmission::Tessellation(why)) => {
                 words.push(tr!("ui.sheet_page.left_out", reason = &crate::i18n::tr_diagnostic(why)))
             }
-            Some(drawing_scene::ViewOmission::Perforations(why)) => words.push(why.clone()),
+            Some(drawing_scene::ViewOmission::PerforationLimit(count)) => {
+                words.push(tr!("ui.sheet_page.perforation_limit", count = &count.to_string()))
+            }
+            Some(drawing_scene::ViewOmission::Perforations(_)) => words.push(tr!("ui.sheet_page.perforations_invalid").to_owned()),
             None => {}
         },
         Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),

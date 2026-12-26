@@ -4229,7 +4229,10 @@ fn publish_model_scene(app: &mut SolveApp, key: u64) {
             in_body_scene(app, body).then(|| solidcraft_engine::view::tessellation_error(body, &error))
         })
         .collect();
-    if let Some(message) = failures.difference(&app.viewport.tessellation_failures).next() {
+    let previous = &app.viewport.tessellation_failures;
+    if failures != *previous
+        && let Some(message) = failures.difference(previous).next().or_else(|| failures.first())
+    {
         app.set_status(message.clone(), true);
     }
     app.viewport.tessellation_failures = failures;
@@ -18230,6 +18233,24 @@ mod tests {
         app.session.visibility.hidden_bodies.clear();
         publish_model_scene(app, 4);
         assert!(matches!(&app.status, Some((text, _, true)) if text == &message));
+    }
+
+    #[test]
+    fn failed_tessellation_reports_the_remaining_body_after_hiding_the_first() {
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        let before = app.session.model.state();
+        let failing = |name| crate::test_support::untessellatable_body(name, &before.bodies[0]);
+        let after = before.with_bodies(vec![failing("A"), failing("B")]);
+        app.session.model.results.last_mut().unwrap().state = std::sync::Arc::new(after);
+        publish_model_scene(app, 1);
+        assert_eq!(app.viewport.tessellation_failures.len(), 2);
+        assert!(matches!(&app.status, Some((text, _, true)) if text.starts_with("A — ")), "{:?}", app.status);
+        app.session.visibility.hidden_bodies.push("A".into());
+        publish_model_scene(app, 2);
+        assert_eq!(app.viewport.tessellation_failures.len(), 1);
+        assert!(matches!(&app.status, Some((text, _, true)) if text.starts_with("B — ")), "{:?}", app.status);
     }
 
     #[test]

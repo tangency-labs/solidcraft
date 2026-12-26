@@ -8956,6 +8956,19 @@ fn a_views_state_is_in_words() {
     assert!(words(&Status::Drawn, None, false).is_empty());
 }
 
+#[test]
+fn perforation_omissions_are_localised_on_the_sheet() {
+    use drawing_scene::ViewOmission;
+
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let limit = ViewOmission::PerforationLimit(10000);
+    let warning = words(&Status::Drawn, Some(&limit), false);
+    assert!(warning[0].contains("10000") && warning[0].contains("Blatt") && warning[0].contains("DXF"), "{warning:?}");
+    let invalid = ViewOmission::Perforations("its perforation holes are left out: invalid path".into());
+    assert!(words(&Status::Drawn, Some(&invalid), false)[0].contains("ungültig"));
+}
+
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
 /// sheet page is empty; outside Drawing there is none either.
 #[test]

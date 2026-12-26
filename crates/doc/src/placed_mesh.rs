@@ -67,6 +67,17 @@ impl MeshCell {
     }
 }
 
+/// A cache that left a body out can notice a successful retry without retaining
+/// the definition or asking the kernel to mesh it again.
+#[derive(Clone, Debug)]
+pub struct MissingReference(std::sync::Weak<MeshCell>);
+
+impl MissingReference {
+    pub fn recovered(&self) -> bool {
+        self.0.upgrade().is_some_and(|cell| cell.get().is_some())
+    }
+}
+
 impl ModelBody {
     /// The immutable definition the browser mesher receives. Its reference tolerance
     /// is `display_tol`, independent of placement and of the viewport's display quality.
@@ -74,8 +85,13 @@ impl ModelBody {
         self.mesh_placement.as_deref().map_or(&self.body, PlacedMesh::body)
     }
 
-    fn reference_cell(&self) -> &MeshCell {
+    fn reference_cell(&self) -> &Arc<MeshCell> {
         self.mesh_placement.as_deref().map_or(&self.mesh, |placed| &placed.mesh)
+    }
+
+    /// Watch the source shared by all placements, even if a retry races the failed read.
+    pub fn missing_reference(&self) -> MissingReference {
+        MissingReference(Arc::downgrade(self.reference_cell()))
     }
 
     /// Has this placement's source already been meshed? Does not make a moved copy.

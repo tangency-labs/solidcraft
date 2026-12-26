@@ -17,6 +17,7 @@ mod plane_trim;
 
 pub(crate) use placed_mesh::MeshCell;
 use placed_mesh::MeshRead;
+pub use placed_mesh::MissingReference;
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};

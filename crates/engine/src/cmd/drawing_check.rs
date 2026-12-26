@@ -365,7 +365,7 @@ fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
 /// A view's finding: one that draws nothing, or that leaves out parts or perforation holes, with why.
 fn view_finding(sheet: u64, view: &ViewState) -> Option<Finding> {
     let (kind, why) = match view.status {
-        ViewStatus::Drawn => (FindingKind::Failed, Some(view.left_out.as_ref()?.reason().to_owned())),
+        ViewStatus::Drawn => (FindingKind::Failed, Some(view.left_out.as_ref()?.reason())),
         ViewStatus::Placeholder(_) => (FindingKind::NothingShown, view.status.reason()),
         ViewStatus::Failed(_) => (FindingKind::Failed, view.status.reason()),
     };

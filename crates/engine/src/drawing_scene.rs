@@ -92,7 +92,7 @@ use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
 use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
-use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
+use solidcraft_doc::{DocError, Document, MissingReference, ModelState, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
@@ -225,13 +225,16 @@ pub struct ViewState {
 #[derive(Clone, Debug)]
 pub enum ViewOmission {
     Tessellation(String),
+    PerforationLimit(usize),
+    /// The hole outlines failed paper validation.
     Perforations(String),
 }
 
 impl ViewOmission {
-    pub fn reason(&self) -> &str {
+    pub fn reason(&self) -> String {
         match self {
-            Self::Tessellation(why) | Self::Perforations(why) => why,
+            Self::Tessellation(why) | Self::Perforations(why) => why.clone(),
+            Self::PerforationLimit(count) => crate::drawing_view::holes_left_out(*count),
         }
     }
 }
@@ -1599,8 +1602,7 @@ struct Drawn {
     owners: Option<Arc<Owners>>,
     /// What it says beside its lines ([`ViewState::why`]).
     why: Option<String>,
-    /// First failed body, recorded when it was removed from the shaded view.
-    tessellation_failure: Option<String>,
+    tessellation_failure: Option<TessellationFailure>,
     /// A section view's hatching ([`ViewState::hatches`]).
     hatches: Vec<HatchState>,
     /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
@@ -1621,7 +1623,18 @@ struct Holes {
     circles: Option<Arc<Group>>,
 }
 
+/// Show the first diagnostic, but redraw as soon as any omitted part recovers.
+#[derive(Clone, Debug)]
+struct TessellationFailure {
+    reason: String,
+    missing: Vec<MissingReference>,
+}
+
 impl Drawn {
+    fn mesh_recovered(&self) -> bool {
+        self.tessellation_failure.as_ref().is_some_and(|failure| failure.missing.iter().any(MissingReference::recovered))
+    }
+
     /// The optional original strokes kept for another break edit: capacity times element size,
     /// as the prepared stores count their buffers. `cut_to_breaks` admits solid strokes only.
     fn break_source_bytes(&self) -> usize {
@@ -1940,10 +1953,14 @@ fn draw(
     let omitted = |body: &solidcraft_doc::ModelBody| {
         // A concurrent retry can make the original diagnostic unavailable. The
         // omission still counts, even if the retry has since succeeded.
-        tessellation_failure.get_or_insert_with(|| match body.reference_error() {
-            Some(error) => crate::view::tessellation_error(body, &error),
-            None => crate::view::tessellation_hint(body),
+        let failure = tessellation_failure.get_or_insert_with(|| TessellationFailure {
+            reason: match body.reference_error() {
+                Some(error) => crate::view::tessellation_error(body, &error),
+                None => crate::view::tessellation_hint(body),
+            },
+            missing: Vec::new(),
         });
+        failure.missing.push(body.missing_reference());
     };
     let measured = crate::drawing_view::measured_with_section(shown, view, section_measured, omitted).map(|(set, extents)| {
         let turned = view.drawn();
@@ -1974,7 +1991,7 @@ fn draw(
         frame: None,
         owners: None,
         why: why.clone(),
-        tessellation_failure: None,
+        tessellation_failure: tessellation_failure.clone(),
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
@@ -1991,7 +2008,7 @@ fn draw(
     // Its reference parts draw too, around what the extents measure.
     let (set, _, around) = match measured {
         Ok(measured) => measured,
-        Err(why) => return none(tessellation_failure.map_or(Status::Placeholder(why), Status::Failed)),
+        Err(why) => return none(tessellation_failure.as_ref().map_or(Status::Placeholder(why), |failure| Status::Failed(failure.reason.clone()))),
     };
     // A section's cut bodies are its own: the sheet's other views keep sharing theirs. When a
     // per-view section cache is lent, carry it onto this cut state so unchanged cut bodies keep
@@ -3601,7 +3618,7 @@ impl Assembly {
             let Some(state) = self.states.iter_mut().find(|state| state.view == group.object) else { continue };
             let circles = holes.circles.filter(|_| crate::drawing_view::holes_fit(self.records, holes.count));
             let Some(circles) = circles else {
-                state.left_out = Some(ViewOmission::Perforations(crate::drawing_view::holes_left_out(holes.count)));
+                state.left_out = Some(ViewOmission::PerforationLimit(holes.count));
                 continue;
             };
             // Checked alone, as each group is before it joins.
@@ -3791,7 +3808,11 @@ fn assemble<D: Borrow<Drawn>>(
             label: None,
             hatches: drawn.hatches.clone(),
             records,
-            left_out: drawn.tessellation_failure.clone().map(ViewOmission::Tessellation),
+            left_out: drawn
+                .tessellation_failure
+                .as_ref()
+                .filter(|_| drawn.status == Status::Drawn)
+                .map(|f| ViewOmission::Tessellation(f.reason.clone())),
         });
         // What tells two views at one centre apart without their ids: what they drew.
         let bounds = lines.map_or([0.0; 4], |b| [b.min.y, b.min.x, b.max.y, b.max.x]);
@@ -4408,6 +4429,7 @@ struct Bodies {
     doc: Arc<Document>,
     scene: std::result::Result<Arc<ProductScene>, String>,
     looks: Arc<Looks>,
+    missing: Vec<MissingReference>,
 }
 
 /// The picture [`step`] is drawing, a band at a time, and what it is drawn from.
@@ -4729,7 +4751,7 @@ impl Cache {
 
     /// Whether view `id`, drawing as `view` now, was last drawn so, from `state`.
     fn fresh(&self, id: u64, state: &Arc<ModelState>, view: &DrawnView) -> bool {
-        self.views.get(&id).is_some_and(|e| Arc::ptr_eq(&e.state, state) && e.view == *view)
+        self.views.get(&id).is_some_and(|e| Arc::ptr_eq(&e.state, state) && e.view == *view && !e.drawn.mesh_recovered())
     }
 
     /// What sheet `record` of `d`, holding the views `on` ([`views_on`]), is assembled from now.
@@ -5003,6 +5025,7 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
         && last.serial == s.drawing_scenes.serial
         && last.reference_statuses == reference_statuses
         && last.designs == designs
+        && !on.iter().any(|(id, ..)| s.drawing_scenes.views.get(id).is_some_and(|e| e.drawn.mesh_recovered()))
     {
         return Ok(last.answer.clone());
     }
@@ -6054,18 +6077,37 @@ fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clo
 /// Bodies that can't be read now (the model is mid-gesture) say why and leave the last looks as they
 /// were, so the pictures drawn from them aren't drawn again for it.
 fn bodies(s: &mut Session, state: &Arc<ModelState>) -> (std::result::Result<Arc<ProductScene>, String>, Arc<Looks>) {
-    if let Some(b) = s.drawing_scenes.bodies.as_ref().filter(|b| Arc::ptr_eq(&b.state, state) && Arc::ptr_eq(&b.doc, &s.doc)) {
+    if let Some(b) = &s.drawing_scenes.bodies
+        && Arc::ptr_eq(&b.state, state)
+        && Arc::ptr_eq(&b.doc, &s.doc)
+        && !b.missing.iter().any(MissingReference::recovered)
+    {
         return (b.scene.clone(), b.looks.clone());
     }
     let copy = designed(s);
     let scene = crate::product_scene::for_drawing(&copy).map_err(|e| e.to_string());
-    let looks = copy.world_state().map_or(Looks(None), |placed| Looks::of(&placed, scene.as_ref().ok()));
+    let mut missing = Vec::new();
+    let looks = copy.world_state().map_or(Looks(None), |placed| {
+        let looks = Looks::of(&placed, scene.as_ref().ok());
+        if looks.0.is_none()
+            && let Ok(scene) = &scene
+        {
+            // A failed read returned a placeholder instead of the body's cached mesh.
+            // Compare the actual slot in case a retry already published a mesh.
+            for (body, slot) in placed.bodies.iter().zip(&scene.meshes) {
+                if !body.cached_mesh().is_some_and(|mesh| Arc::ptr_eq(&mesh, &slot.mesh)) {
+                    missing.push(body.missing_reference());
+                }
+            }
+        }
+        looks
+    });
     let looks = match &s.drawing_scenes.bodies {
         Some(was) if scene.is_err() || *was.looks == looks => was.looks.clone(),
         _ => Arc::new(looks),
     };
     let scene = scene.map(Arc::new);
-    s.drawing_scenes.bodies = Some(Bodies { state: state.clone(), doc: s.doc.clone(), scene: scene.clone(), looks: looks.clone() });
+    s.drawing_scenes.bodies = Some(Bodies { state: state.clone(), doc: s.doc.clone(), scene: scene.clone(), looks: looks.clone(), missing });
     (scene, looks)
 }
 

@@ -10018,14 +10018,19 @@ fn bands(k: usize) -> impl FnMut() -> bool {
 }
 
 fn broken_part(good: &solidcraft_doc::ModelBody) -> (solidcraft_doc::ModelBody, Arc<std::sync::atomic::AtomicUsize>) {
+    failing_part(good, usize::MAX)
+}
+
+fn failing_part(good: &solidcraft_doc::ModelBody, failures: usize) -> (solidcraft_doc::ModelBody, Arc<std::sync::atomic::AtomicUsize>) {
     use solidcraft_doc::ModelBody;
     use solidcraft_kernel::{Body, api};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     #[derive(Debug)]
     struct Broken {
-        record: api::record::brep::Brep,
+        good: ModelBody,
         calls: Arc<AtomicUsize>,
+        failures: usize,
     }
 
     impl api::HeldBody for Broken {
@@ -10036,16 +10041,28 @@ fn broken_part(good: &solidcraft_doc::ModelBody) -> (solidcraft_doc::ModelBody, 
             self
         }
         fn export(&self) -> std::result::Result<api::Exported, api::BackendError> {
-            Ok(api::Exported { record: self.record.clone(), history: None })
+            Ok(api::Exported { record: self.good.body.record().clone(), history: None })
         }
         fn tessellate(&self, _: f64, _: Option<f64>) -> Option<std::result::Result<api::HeldMesh, api::BackendError>> {
-            self.calls.fetch_add(1, Relaxed);
-            Some(Err(api::BackendError::Failed("missing boss boundary".into())))
+            if self.calls.fetch_add(1, Relaxed) < self.failures {
+                return Some(Err(api::BackendError::Failed("missing boss boundary".into())));
+            }
+            let mesh = self.good.mesh();
+            let point = |v: &Vec3| [v.x, v.y, v.z];
+            Some(Ok(api::HeldMesh {
+                positions: mesh.positions.iter().map(point).collect(),
+                normals: mesh.normals.iter().map(point).collect(),
+                triangles: mesh.triangles.clone(),
+                tri_face: mesh.tri_face.iter().copied().map(u64::from).collect(),
+                edges: mesh.edges.iter().map(|edge| edge.iter().map(point).collect()).collect(),
+                edge_faces: mesh.edge_faces.iter().map(|faces| faces.iter().copied().map(u64::from).collect()).collect(),
+                ..Default::default()
+            }))
         }
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let broken = Broken { record: good.body.record().clone(), calls: calls.clone() };
+    let broken = Broken { good: good.clone(), calls: calls.clone(), failures };
     (ModelBody::new("Broken".into(), Body::held(Arc::new(broken)), 2), calls)
 }
 
@@ -10058,6 +10075,45 @@ pub(crate) fn shaded_with_failed_part(mixed: bool) -> (Session, u64, u64) {
     let bodies = if mixed { vec![bad, good] } else { vec![bad] };
     s.model.results.last_mut().unwrap().state = Arc::new(before.with_bodies(bodies));
     (s, sheet, id)
+}
+
+#[test]
+fn a_successful_mesh_retry_restores_the_shaded_view_and_export_without_an_edit() {
+    for mixed in [true, false] {
+        let (mut s, sheet, view) = shaded_front([140., 180.]);
+        let before = s.model.state();
+        let good = before.bodies[0].clone();
+        let (part, _) = failing_part(&good, 1);
+        let parts = if mixed { vec![part, good] } else { vec![part] };
+        s.model.results.last_mut().unwrap().state = Arc::new(before.with_bodies(parts));
+        let state = s.world_state().unwrap();
+        let missing = bodies(&mut s, &state).0.unwrap();
+        assert_eq!(missing.meshes[0].mesh.triangle_count(), 0);
+        let first = settled(&mut s, sheet);
+        if mixed {
+            assert!(matches!(first.views[0].left_out, Some(ViewOmission::Tessellation(_))));
+        } else {
+            assert!(matches!(first.views[0].status, Status::Failed(_)));
+        }
+        let params = json!({"sheet": ids::encode(sheet)});
+        assert!(s.execute("drawing.export", &params).unwrap_err().to_string().contains("Broken"));
+        assert!(Arc::ptr_eq(&missing, &bodies(&mut s, &state).0.unwrap()));
+
+        if mixed {
+            state.bodies[0].try_mesh().unwrap();
+        } else {
+            state.bodies[0].try_mesh_in_place().unwrap();
+        }
+        assert_eq!(extract(&mut s, sheet).unwrap().stale, [view]);
+        let restored = bodies(&mut s, &state).0.unwrap();
+        assert!(restored.meshes[0].mesh.triangle_count() > 0);
+        let exported = run(&mut s, "drawing.export", params);
+        assert!(exported["svg"].as_str().unwrap().contains("<image"));
+        let done = settled(&mut s, sheet);
+        assert_eq!(done.views[0].status, Status::Drawn);
+        assert!(done.views[0].left_out.is_none());
+        assert!(only_picture(&done).rows.is_some());
+    }
 }
 
 #[test]

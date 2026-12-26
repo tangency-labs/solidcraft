@@ -128,7 +128,7 @@ impl From<ViewState> for SheetSceneView {
             status: v.status.name(),
             reason: match (v.status.reason().or(v.why), v.left_out) {
                 (Some(note), Some(omitted)) => Some(format!("{note}; {}", omitted.reason())),
-                (None, Some(omitted)) => Some(omitted.reason().to_owned()),
+                (None, Some(omitted)) => Some(omitted.reason()),
                 (note, None) => note,
             },
             stats: v.stats.map(Into::into),
