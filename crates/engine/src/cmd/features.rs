@@ -6649,6 +6649,31 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     finish_pattern(s, p, features, pattern, bodies)
 }
 
+/// Refuse copies left out of a pattern of components, as making one does: it places every copy, so
+/// the edit would answer ok and leave nothing out. A design that already holds some can still have
+/// its other fields edited.
+pub(super) fn check_component_pattern_skips(s: &Session, id: u64, before: &FeatureKind, after: &FeatureKind, cmd: &str) -> Result<()> {
+    use solidcraft_doc::{PatternAddress, PatternKind, PatternMember};
+    fn exclusions(kind: &FeatureKind) -> Option<(&[PatternAddress], &[PatternMember])> {
+        let FeatureKind::Pattern { pattern, .. } = kind else { return None };
+        match pattern {
+            PatternKind::Rectangular { skip, skip_members, .. }
+            | PatternKind::Circular { skip, skip_members, .. }
+            | PatternKind::Path { skip, skip_members, .. } => Some((skip, skip_members)),
+        }
+    }
+    let (FeatureKind::Pattern { components, features, bodies, .. }, Some(new)) = (after, exclusions(after)) else { return Ok(()) };
+    if (new.0.is_empty() && new.1.is_empty()) || exclusions(before).is_some_and(|old| old == new) {
+        return Ok(());
+    }
+    let places_components = !components.is_empty()
+        || bodies.is_empty() && s.doc.classify_pattern_features(features, s.doc.feature_index(id)).map_err(|e| bad(cmd, e.to_string()))?;
+    if places_components {
+        return Err(bad(cmd, "skipping instances is available for features and bodies"));
+    }
+    Ok(())
+}
+
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
 const CIRCULAR_PATTERN: &str = "solid.pattern.circular";
 const PATH_PATTERN: &str = "solid.pattern.path";

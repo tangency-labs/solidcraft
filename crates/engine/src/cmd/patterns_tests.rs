@@ -13699,6 +13699,36 @@ fn a_pattern_of_a_component_pattern_refuses_skips_for_what_they_are() {
     assert_eq!(placed["occurrences"].as_array().map(Vec::len), Some(6), "two pins turned three times: {placed}");
 }
 
+/// Editing a pattern of components, or of a component pattern, refuses copies to leave out as
+/// making one does. It answered ok, kept the numbers and still placed every copy.
+#[test]
+fn an_edit_refuses_skips_in_a_pattern_of_components() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "center": [10, 0, 5], "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 10, "name": "Row"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Row"], "axis": "Z", "count": 3, "name": "Ring"}));
+    for (feature, pattern) in [("Row", json!({"skip": [3]})), ("Row", json!({"count1": 5, "skip": [2]})), ("Ring", json!({"skip": [2]}))] {
+        let error =
+            reject_pattern_without_changing_design(&mut s, "timeline.edit", &json!({"feature": feature, "set": {"pattern": pattern.clone()}}));
+        assert!(error.contains("skipping instances is available for features and bodies"), "{feature} {pattern}: {error}");
+    }
+    // Other edits go through, an empty list too.
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"skip": [], "count1": 3}}}));
+    assert_eq!(s.doc.occurrences.len(), 9, "three pins turned twice");
+
+    // A design saved with such numbers: they do nothing, and what else it holds can be edited.
+    let row = s.doc.features.iter().position(|f| f.name == "Row").unwrap();
+    let mut kind = serde_json::to_value(&s.doc.features[row].kind).unwrap();
+    kind["pattern"]["skip"] = json!([3]);
+    s.doc_mut().features[row].kind = serde_json::from_value(kind).unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"spacing1": 12}}}));
+    let pattern = json!({"skip": [2]});
+    reject_pattern_without_changing_design(&mut s, "timeline.edit", &json!({"feature": "Row", "set": {"pattern": pattern}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"skip": []}}}));
+}
+
 #[test]
 fn chained_component_pattern_validates_inputs_and_cross_component_frames() {
     let mut s = Session::default();
