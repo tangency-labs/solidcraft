@@ -1,0 +1,1 @@
+make: solids that touch, sewn from loose faces, keep every wall two of them share (#40899)

@@ -296,7 +296,7 @@ impl RadialGlue {
 }
 
 /// `SmCurve::CalculateBoundingBox(ivl, &box)` of the edge's curve over its interval.
-fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Extent3d> {
+pub(super) fn edge_box(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Extent3d> {
     curve_of(b, e)?
         .calculate_bounding_box(
             k,

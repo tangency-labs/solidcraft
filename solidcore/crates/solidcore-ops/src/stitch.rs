@@ -16,6 +16,10 @@
 //! gluing (a partition the body came with) stays, and so do the edges of more than two faces
 //! the body came with.
 //!
+//! **A wall two solids share** is there twice, once for each. At its edges the stitch could glue
+//! a side of the one solid to the wall of the other, so such solids are told apart first and
+//! each is sewn alone ([`touching_shells_sewn`]).
+//!
 //! **Closing a space.** Any space the gluing closes off from the outside becomes material: a cap
 //! grows the solid, a lid fills a pocket. The kernel decides which closed spaces are material
 //! (`StitchFaces` sets the void flags by nesting, alternating from the infinite region), and a
@@ -33,21 +37,25 @@
 //! bodies themselves and leave them unchanged. While a failure callback is installed, the body
 //! is written before the call, so a failure reports it as it came in.
 
+use std::collections::BTreeMap;
+
+use solidcore::heal::stitch::walls::{box_within, shells_apart};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
-use solidcore::query::brep::BrepQuery;
+use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions, BrepQuery};
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{
-    brep_copy, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces, topology_ref,
-    with_kernel_callbacks, DeleteFaceOptions,
+    brep_copy, delete_face, merge_brep, merge_brep_with_context, new_brep, notify_serial,
+    orient_trimmed_surfaces, topology_ref, with_kernel_callbacks, CopySource, DeleteFaceOptions,
 };
 use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 use solidcore::topology::brep::p5::{
     find_and_set_infinite_region, remove_topological_edges_and_vertices,
     remove_topological_joins_between_curves,
 };
+use solidcore::topology::brep::p7::copy_faces_carrying_checked;
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
@@ -57,6 +65,7 @@ use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, Verte
 use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status;
 use crate::history::{self, History, Made};
+use crate::measure::{locate_points, Located};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
 use crate::session::{run_on, run_taking, with_body};
@@ -114,30 +123,13 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Resu
     }
     run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
         let mut b = std::mem::replace(&mut *body.lock(), Brep::new());
-        let outcome = if requested {
-            stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
-        } else {
-            stitch_faces(k, &mut b, tolerance, None, false)
-        };
-        let mut lamina = match outcome {
-            Ok(o) => o.lamina_edges,
-            Err(e) => return Ok(Err(status(e))),
-        };
-        if lamina != 0 {
-            b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
-                Ok(b) => b,
+        let (mut b, lamina) = match touching_shells_sewn(k, &mut b, tolerance, requested)? {
+            Some(sewn) => (sewn, 0),
+            None => match sew_faces(k, b, tolerance, requested)? {
+                Ok(sewn) => sewn,
                 Err(e) => return Ok(Err(e)),
-            };
-        } else if let Err(e) = fill_closed_shell(k, &mut b) {
-            return Ok(Err(status(e)));
-        }
-        let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
-            let mut marks = Marks::default();
-            orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
-        });
-        if let Err(e) = oriented {
-            return Ok(Err(status(e)));
-        }
+            },
+        };
         if cover {
             if let Err(e) = cover_widest_tolerance(k, &mut b) {
                 return Ok(Err(status(e)));
@@ -147,6 +139,232 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool, requested: bool) -> Resu
         let closed = lamina == 0 && is_manifold_solid(&b)?;
         Ok(Ok((Body::new(b), closed)))
     })?
+}
+
+/// `b`'s faces sewn within `tolerance` and oriented, with the number of edges left free: one
+/// stitch, then the edges still free onto the shared edges they lie on
+/// ([`close_onto_shared_edges`]). `requested`: the tolerance is a hard pairing distance.
+fn sew_faces(
+    k: &mut Kernel,
+    mut b: Brep,
+    tolerance: f64,
+    requested: bool,
+) -> solidcore::Result<Out<(Brep, u32)>> {
+    let outcome = if requested {
+        stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
+    } else {
+        stitch_faces(k, &mut b, tolerance, None, false)
+    };
+    let mut lamina = match outcome {
+        Ok(o) => o.lamina_edges,
+        Err(e) => return Ok(Err(status(e))),
+    };
+    if lamina != 0 {
+        b = match close_onto_shared_edges(k, b, tolerance, &mut lamina, requested)? {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+    } else if let Err(e) = fill_closed_shell(k, &mut b) {
+        return Ok(Err(status(e)));
+    }
+    let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
+        let mut marks = Marks::default();
+        orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
+    });
+    Ok(oriented.map(|_| (b, lamina)).map_err(status))
+}
+
+/// Where `b`'s loose faces are those of several solids that touch ([`shells_apart`]): each solid
+/// sewn alone, so no edge of one can be glued to another's, and all put in one body, no edge left
+/// free. `None` where no two shells touch, where the faces don't say which shell each is of, or
+/// where a shell sewn alone does not make a solid: `b` is then sewn as a whole.
+///
+/// A shell inside another solid's material is that solid's cavity, and is sewn with it, so the
+/// nesting makes it void as it does in any stitch.
+fn touching_shells_sewn(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tolerance: f64,
+    requested: bool,
+) -> solidcore::Result<Option<Brep>> {
+    let Some(shells) = shells_apart(k, b, tolerance)? else {
+        return Ok(None);
+    };
+    let mut solids = Vec::new();
+    for faces in shells {
+        let Some(solid) = sew_solid(k, b, &faces, tolerance, requested)? else {
+            return Ok(None);
+        };
+        solids.push((faces, solid));
+    }
+    let Some(Nesting { cavities, depths }) = cavities_of(k, &mut solids, tolerance)? else {
+        return Ok(None);
+    };
+    let mut pieces = Vec::new();
+    for (at, ((mut faces, solid), depth)) in solids.into_iter().zip(depths).enumerate() {
+        let Some(own) = cavities.get(&at) else {
+            pieces.push((depth, solid));
+            continue;
+        };
+        if own.is_empty() {
+            continue; // a cavity, sewn with the solid round it
+        }
+        faces.extend(own);
+        let Some(solid) = sew_solid(k, b, &faces, tolerance, requested)? else {
+            return Ok(None);
+        };
+        pieces.push((depth, solid));
+    }
+    // a solid in another's cavity after the one that has it
+    pieces.sort_by_key(|&(depth, _)| depth);
+    let mut pieces = pieces.into_iter();
+    let Some((_, mut all)) = pieces.next() else {
+        return Ok(None);
+    };
+    for (depth, mut piece) in pieces {
+        let outside = if depth == 0 {
+            None
+        } else {
+            all.refresh_cached_topology();
+            let at = points_on_faces(k, &mut piece)?;
+            let void = locate_points(k, &all, &at)
+                .into_iter()
+                .find_map(|l| match l {
+                    Ok(Located::InRegion {
+                        region,
+                        material: Some(false),
+                    }) => Some(region),
+                    _ => None,
+                });
+            if void.is_none() {
+                return Ok(None);
+            }
+            void
+        };
+        let serial = notify_serial(&mut k.context, &mut piece)?;
+        let source_key = move |e| topology_ref(serial, e);
+        with_kernel_callbacks(k, &mut all, |k, all, env| {
+            let source = CopySource {
+                key_of: &source_key,
+                context: None,
+            };
+            merge_brep_with_context(k, env, all, &piece, source, None, None, true, outside)
+        })?;
+    }
+    Ok(Some(all))
+}
+
+/// A body of copies of `b`'s `faces` alone, joined where they are joined in `b`.
+fn faces_alone(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> solidcore::Result<Brep> {
+    let mut alone = new_brep(k, -1.0, -1.0)?;
+    alone.set_tolerance(b.tolerance());
+    copy_faces_carrying_checked(k, b, faces, &mut alone, |_, e| e)?;
+    alone.refresh_cached_topology();
+    Ok(alone)
+}
+
+/// `b`'s `faces` sewn alone into a closed solid, `None` where they don't make one.
+fn sew_solid(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    tolerance: f64,
+    requested: bool,
+) -> solidcore::Result<Option<Brep>> {
+    let alone = faces_alone(k, b, faces)?;
+    let Ok((mut solid, 0)) = sew_faces(k, alone, tolerance, requested)? else {
+        return Ok(None);
+    };
+    solid.refresh_cached_topology();
+    let whole = bl::faces(&solid, None)?.len() == faces.len() && is_manifold_solid(&solid)?;
+    Ok(whole.then_some(solid))
+}
+
+/// A point inside each face of `b`.
+fn points_on_faces(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Vec<[f64; 3]>> {
+    let mut points = Vec::new();
+    for f in bl::faces(b, None)? {
+        let samples = face_p2::interior_line_samples(k, b, f, 0.45)?;
+        points.extend(samples.into_iter().next().map(|p| [p.x, p.y, p.z]));
+    }
+    Ok(points)
+}
+
+/// How several closed shells lie in each other, by their indices.
+struct Nesting {
+    /// The faces of a solid's cavities by the solid's index, and an empty list for each cavity.
+    cavities: BTreeMap<usize, Vec<FaceId>>,
+    /// In how many of the others each shell lies.
+    depths: Vec<usize>,
+}
+
+/// Which of `solids`, each a closed shell sewn alone with the faces it was sewn from, are
+/// cavities, by how many of the others hold them: inside an odd number, a shell bounds a void of
+/// the innermost of them. `None` where a shell's place in another can't be told, as with every
+/// one of its faces on the other.
+fn cavities_of(
+    k: &mut Kernel,
+    solids: &mut [(Vec<FaceId>, Brep)],
+    tolerance: f64,
+) -> solidcore::Result<Option<Nesting>> {
+    let mut boxes = Vec::new();
+    let mut points = Vec::new();
+    for (_, solid) in solids.iter_mut() {
+        boxes.push(calculate_bounding_box(
+            k,
+            &mut *solid,
+            BoundingBoxOptions::default(),
+        )?);
+        points.push(Vec::<[f64; 3]>::new());
+    }
+    let mut holders: Vec<Vec<usize>> = vec![Vec::new(); solids.len()];
+    for (inner, held) in holders.iter_mut().enumerate() {
+        for outer in 0..solids.len() {
+            let (Some(small), Some(large)) = (boxes.get(inner), boxes.get(outer)) else {
+                continue;
+            };
+            if inner == outer || !box_within(small, large, tolerance) {
+                continue;
+            }
+            let Some(inside) = points.get_mut(inner) else {
+                continue;
+            };
+            if inside.is_empty() {
+                if let Some((_, solid)) = solids.get_mut(inner) {
+                    *inside = points_on_faces(k, solid)?;
+                }
+            }
+            let Some((_, solid)) = solids.get(outer) else {
+                continue;
+            };
+            let class = locate_points(k, solid, inside)
+                .into_iter()
+                .find_map(|l| match l {
+                    Ok(Located::InRegion { material, .. }) => material,
+                    _ => None,
+                });
+            match class {
+                Some(true) => held.push(outer),
+                Some(false) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+    let mut cavities: BTreeMap<usize, Vec<FaceId>> = BTreeMap::new();
+    for (at, held) in holders.iter().enumerate() {
+        if held.len() % 2 == 0 {
+            continue;
+        }
+        let round = held
+            .iter()
+            .max_by_key(|&&h| holders.get(h).map_or(0, Vec::len));
+        if let (Some(&round), Some((faces, _))) = (round, solids.get(at)) {
+            cavities.entry(round).or_default().extend(faces);
+            cavities.entry(at).or_default();
+        }
+    }
+    let depths = holders.iter().map(Vec::len).collect();
+    Ok(Some(Nesting { cavities, depths }))
 }
 
 /// Copies of `bodies` put in one body, unsewn: the first copied, the others merged into it
@@ -312,8 +530,7 @@ fn material_sides(b: &Brep) -> solidcore::Result<Vec<(FaceuseId, bool)>> {
 /// a face use the gluing did not keep), and whether a side that was not material is now (a
 /// space closed into a material region).
 fn material_change(before: &[(FaceuseId, bool)], after: &Brep) -> solidcore::Result<(bool, bool)> {
-    let now: std::collections::BTreeMap<FaceuseId, bool> =
-        material_sides(after)?.into_iter().collect();
+    let now: BTreeMap<FaceuseId, bool> = material_sides(after)?.into_iter().collect();
     let (mut opened, mut closed) = (false, false);
     for &(u, was) in before {
         match now.get(&u) {
@@ -1395,5 +1612,156 @@ mod tests {
         assert_eq!(cut.len(), 2);
         let (joined, _) = join_edges_at(&two, &order, &cut).unwrap();
         assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
+    }
+
+    /// The faces of `parts`, each a sheet of its own with its own edges, in one body: in the
+    /// parts' order, or the last face first.
+    fn taken_apart(parts: &[Body], last_first: bool) -> Body {
+        session::run("taken_apart", |k| {
+            let mut loose = new_brep(k, -1.0, -1.0)?;
+            loose.set_tolerance(1e-5);
+            let mut from: Vec<(usize, FaceId)> = Vec::new();
+            for (i, part) in parts.iter().enumerate() {
+                from.extend(bl::faces(&part.lock(), None)?.into_iter().map(|f| (i, f)));
+            }
+            if last_first {
+                from.reverse();
+            }
+            for (i, f) in from {
+                copy_faces_carrying_checked(k, &mut parts[i].lock(), &[f], &mut loose, |_, e| e)?;
+            }
+            loose.refresh_cached_topology();
+            Ok(loose)
+        })
+        .map(Body::new)
+        .unwrap()
+    }
+
+    /// `parts`, which touch but do not overlap, taken apart and sewn, in both orders of their
+    /// faces: every face is there, the body is closed and valid, and its volume is the parts'.
+    fn sews_back(what: &str, parts: &[Body]) {
+        let volume: f64 = parts.iter().map(|p| p.volume(1e-9).unwrap()).sum();
+        let faces: usize = parts.iter().map(|p| p.counts().unwrap()[0]).sum();
+        for last_first in [false, true] {
+            let loose = taken_apart(parts, last_first);
+            assert_eq!(loose.counts().unwrap()[0], faces);
+            let (s, closed) = stitch(loose, 1e-4).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let (now, n) = (s.volume(1e-9).unwrap(), s.counts().unwrap()[0]);
+            assert!(
+                closed && n == faces && (now - volume).abs() < 1e-6 * volume,
+                "{what}, last first {last_first}: closed {closed}, {n} of {faces} faces, \
+                 {now} of {volume} mm^3"
+            );
+            let check = s.check(crate::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{what}, last first {last_first}: {check}");
+        }
+    }
+
+    /// A tube of bore `bore` (0: a rod) and radius `r` round the z axis, from `z` up by `h`.
+    fn tube(bore: f64, r: f64, z: f64, h: f64) -> Body {
+        let rod = |r: f64| crate::body::make_cylinder([0.0, 0.0, z], r, h).unwrap();
+        if bore == 0.0 {
+            return rod(r);
+        }
+        boolean(rod(r), rod(bore), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn block(from: [f64; 3], size: [f64; 3]) -> Body {
+        make_box(from, size).unwrap()
+    }
+
+    /// Boxes that share whole walls, taken apart: at a shared wall's edges four faces meet, and
+    /// two of them, the walls, lie on each other. Sewn edge by edge, two boxes of 500 and 700
+    /// mm^3 came out as one closed solid of 200 (#40899).
+    #[test]
+    fn boxes_that_share_a_wall_sew_back_into_every_box() {
+        all_fixes();
+        let floor = |z: f64, h: f64| block([0.0, 0.0, z], [10.0, 10.0, h]);
+        sews_back("5 and 7 high", &[floor(0.0, 5.0), floor(5.0, 7.0)]);
+        sews_back("5 and 5 high", &[floor(0.0, 5.0), floor(5.0, 5.0)]);
+        sews_back(
+            "three",
+            &[floor(0.0, 5.0), floor(5.0, 7.0), floor(12.0, 3.0)],
+        );
+        sews_back(
+            "four round an edge",
+            &[
+                block([0.0, 0.0, 0.0], [4.0, 5.0, 6.0]),
+                block([4.0, 0.0, 0.0], [7.0, 5.0, 6.0]),
+                block([0.0, 5.0, 0.0], [4.0, 8.0, 6.0]),
+                block([4.0, 5.0, 0.0], [7.0, 8.0, 6.0]),
+            ],
+        );
+        sews_back(
+            "one flush in the other's corner",
+            &[
+                block([0.0; 3], [20.0, 20.0, 5.0]),
+                block([0.0, 0.0, 5.0], [10.0, 10.0, 7.0]),
+            ],
+        );
+    }
+
+    /// Twenty-seven boxes, three each way: every wall of the one in the middle is shared, so no
+    /// face of its own says which of two walls is its; the boxes round it do.
+    #[test]
+    fn a_box_with_every_wall_shared_sews_back() {
+        all_fixes();
+        let at = [0.0, 2.0, 5.0];
+        let size = [2.0, 3.0, 4.0];
+        let mut boxes = Vec::new();
+        for i in 0..27 {
+            let (x, y, z) = (i % 3, i / 3 % 3, i / 9);
+            boxes.push(block([at[x], at[y], at[z]], [size[x], size[y], size[z]]));
+        }
+        sews_back("three each way", &boxes);
+    }
+
+    /// Tubes and rods that share a cylinder or an end: closed edges, each with its own start.
+    /// Of a tube in a tube (#39035) one copy of the wall between them was lost.
+    #[test]
+    fn tubes_that_share_a_wall_sew_back_into_every_tube() {
+        all_fixes();
+        let (inner, outer) = (tube(3.1, 9.5, 0.0, 4.0), tube(9.5, 13.5, 0.0, 4.0));
+        sews_back("a tube in a tube", &[inner, outer]);
+        let round = [(3.1, 9.5), (9.5, 13.5), (13.5, 15.0)];
+        sews_back("three", &round.map(|(bore, r)| tube(bore, r, 0.0, 4.0)));
+        let (rod, round) = (tube(0.0, 9.5, 0.0, 4.0), tube(9.5, 13.5, 0.0, 4.0));
+        sews_back("a rod in a tube", &[rod, round]);
+        let (low, high) = (tube(3.0, 9.5, 0.0, 4.0), tube(3.0, 9.5, 4.0, 3.0));
+        sews_back("end to end", &[low, high]);
+        let (short, long) = (tube(3.1, 9.5, 0.0, 4.0), tube(9.5, 13.5, 0.0, 6.0));
+        sews_back("a longer one round a tube", &[short, long]);
+    }
+
+    /// A block with a cavity, a box beside it on a whole wall, and a box lying on the cavity's
+    /// floor and filling it to half its height: the cavity is a closed shell too, and stays void.
+    /// The kernel's check, whose rays from the cavity go through the shared walls, finds it
+    /// inside its block, also with a box on each side.
+    #[test]
+    fn a_cavity_beside_a_shared_wall_stays_empty() {
+        all_fixes();
+        let hollow = || {
+            let hole = block([3.0; 3], [4.0; 3]);
+            let whole = block([0.0; 3], [10.0; 3]);
+            boolean(whole, hole, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let beside = || block([10.0, 0.0, 0.0], [5.0, 10.0, 10.0]);
+        sews_back("a box beside", &[hollow(), beside()]);
+        let half = block([3.0; 3], [4.0, 4.0, 2.0]);
+        sews_back("a box in the cavity", &[hollow(), half, beside()]);
+        // every way out of the cavity leads through a shared wall
+        let wall = [10.0, 10.0, 2.0];
+        let round = [
+            hollow(),
+            block([0.0, 0.0, 10.0], wall),
+            block([0.0, 0.0, -2.0], wall),
+            block([10.0, 0.0, 0.0], [2.0, 10.0, 10.0]),
+            block([-2.0, 0.0, 0.0], [2.0, 10.0, 10.0]),
+            block([0.0, 10.0, 0.0], [10.0, 2.0, 10.0]),
+            block([0.0, -2.0, 0.0], [10.0, 2.0, 10.0]),
+        ];
+        sews_back("a box on each side", &round);
     }
 }

@@ -1,0 +1,1 @@
+exchange: solids of one STEP surface model that share a wall, whose faces are sewn, are each sewn alone (#39035)
