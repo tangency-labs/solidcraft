@@ -62,19 +62,27 @@ pub fn fold_limit(
     kernel::fold_limit(spans, |t| along(t).map(vec), |t| ruling(t).map(vec))
 }
 
-/// Whether a flat strip runs into itself, `edge` and `far` the points of its edge and far edge at
-/// the same parameters, `along` and `across` two directions its plane holds
+/// Whether a flat strip `width` wide runs into itself, `edge` the points of its edge and
+/// `rulings` its unit rulings there, `along` and `across` two directions its plane holds
 /// ([`kernel::flat_strip_crosses`]).
 #[must_use]
 pub fn flat_strip_crosses(
     edge: &[[f64; 3]],
-    far: &[[f64; 3]],
+    rulings: &[[f64; 3]],
+    width: f64,
     along: [f64; 3],
     across: [f64; 3],
     tol: f64,
 ) -> bool {
-    let points = |p: &[[f64; 3]]| p.iter().copied().map(vec).collect::<Vec<_>>();
-    kernel::flat_strip_crosses(&points(edge), &points(far), vec(along), vec(across), tol)
+    let vecs = |p: &[[f64; 3]]| p.iter().copied().map(vec).collect::<Vec<_>>();
+    kernel::flat_strip_crosses(
+        &vecs(edge),
+        &vecs(rulings),
+        width,
+        vec(along),
+        vec(across),
+        tol,
+    )
 }
 
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).

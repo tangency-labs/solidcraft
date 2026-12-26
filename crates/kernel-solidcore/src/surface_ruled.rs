@@ -658,10 +658,10 @@ impl Rulings<'_> {
         let [fewest, most] = OUTLINE_PER_SPAN;
         let per_span = (OUTLINE_POINTS / spans.len()).clamp(fewest, most);
         let params = spans.iter().flat_map(|&(a, z)| (0..per_span).map(move |i| a + (z - a) * i as f64 / per_span as f64)).chain([t1]);
-        let (edge, far): (Vec<_>, Vec<_>) =
-            params.map(|t| self.at(part(t)).map(|(p, _, _, r)| (a3(p), a3(p + r * d)))).collect::<Result<Vec<_>>>().ok()?.into_iter().unzip();
+        let (edge, across_edge): (Vec<_>, Vec<_>) =
+            params.map(|t| self.at(part(t)).map(|(p, _, _, r)| (a3(p), a3(r)))).collect::<Result<Vec<_>>>().ok()?.into_iter().unzip();
         let (_, along, _, across) = sampled.first;
-        solidcore_ops::ruled_strip::flat_strip_crosses(&edge, &far, a3(along), a3(across), eps)
+        solidcore_ops::ruled_strip::flat_strip_crosses(&edge, &across_edge, d, a3(along), a3(across), eps)
             .then(|| point(self.base, 0.5))
             .flatten()
             .map(|at| RuledNote::CrossesItself { at })
