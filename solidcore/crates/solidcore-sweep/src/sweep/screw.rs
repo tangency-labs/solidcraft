@@ -527,19 +527,26 @@ fn cylinder_piece(
         false,
         false,
     );
-    let line = |at: f64| -> Result<Curve> {
+    // The loop runs anticlockwise in the cylinder's (turn, height) parameters, so it bounds
+    // the piece itself: along `a`'s path where `a` lies below `b`, else along `b`'s.
+    let (low, high) = if (b - a).dot(m.k) > 0.0 {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let up = |at: f64| -> Result<Curve> {
         Ok(Curve::from(Line::create_line_segment(
             3,
-            m.at(a, at),
-            m.at(b, at),
+            m.at(low, at),
+            m.at(high, at),
             None,
         )?))
     };
     let curves = vec![
-        Some(line(a0)?),
-        Some(path_curve(m, b, st)?),
-        Some(line(a1)?),
-        Some(path_curve(m, a, st)?),
+        Some(path_curve(m, low, st)?),
+        Some(up(a1)?),
+        Some(path_curve(m, high, st)?),
+        Some(up(a0)?),
     ];
     let orient = [
         OrientType::Same,
@@ -547,16 +554,24 @@ fn cylinder_piece(
         OrientType::Opposite,
         OrientType::Opposite,
     ];
+    let surface = Surface::from(cylinder);
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
     let made = with_face_env(k, brep, |k, brep, fenv| {
         let region = brep.infinite_region();
-        p8::create_faces_with_curves(
+        p8::make_faces_with_curves(
             k,
             brep,
             region,
-            &[4],
-            Some(curves),
-            &orient,
-            Some(Surface::from(cylinder)),
+            crate::topology::brep::p7::FaceCurvesInput {
+                loops: vec![4],
+                curves_3d: Some(curves),
+                uv_curves: None,
+                orientations: orient.to_vec(),
+                loop_points: Vec::new(),
+            },
+            surface,
+            &domain,
+            OrientType::Same,
             fenv,
         )
     })?;

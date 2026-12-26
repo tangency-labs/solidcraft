@@ -275,6 +275,16 @@ and short bars' threads 1.3 to 1.8 s, every one within 1e-6 of its closed form. 
 the screw sweep's own work on a 21-turn profile whose turns meet (about 3 s): its walls are
 the same each turn, which the next step uses.
 
+**Where the fine thread's 2 s went** (Blacksmith, main at cabc98e0, perf on ms-a2b): the screw
+sweep's faces 0.67 s, its stitch 0.86 s, the last cut 0.43 s. Of the faces, 0.5 s was the
+cylinder pieces (the crests and roots, a profile line parallel to the axis): each was made by
+inserting its four edges one by one into a face over the whole cylinder, and every insertion
+re-read the loop's orientation and inner loops over the helices' spans. They are now made from
+their loop at once (faces 0.145 s, the thread 1.58 s). The stitch is next: half of it chooses
+which of two coincident helix edges to keep by measuring each against the other's faces, and a
+third re-bounds the joined edges' trims; the walls' boundary helices are the same path of the
+same point, so neither needs measuring once they are built bit-identical.
+
 ### Sweeping against the stock (planned)
 
 A screw or a turn keeps every cylinder about its axis. If the stock lies within radius R of
