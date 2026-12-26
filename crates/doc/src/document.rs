@@ -7492,6 +7492,11 @@ pub fn part_scope_participants(component: u64) -> Vec<String> {
     vec![format!("{PART_SCOPE}{component}")]
 }
 
+/// Nothing to save in [`Feature::link_faces`].
+fn no_link_faces(faces: &std::sync::Arc<Vec<Vec<String>>>) -> bool {
+    faces.is_empty()
+}
+
 /// A picked sheet of a Midsurface by its walls ([`Feature::sheet_walls`]): the pick, as the name in
 /// `face_names` and its point, and the names of the two walls the sheet lies halfway between. A
 /// pick with another name or point is another pick, and this says nothing of it.
@@ -7655,8 +7660,10 @@ pub struct Feature {
     /// The Import feature of a linked design (Insert Design): the names that design gave the
     /// faces of its bodies (by body, then face, in the file's order; empty where not known), so
     /// its faces are named after them and references follow them through Update Links (#3330).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub link_faces: Vec<Vec<String>>,
+    /// Shared by every copy of the design (undo states, previews): a linked design has a name for
+    /// each of its faces, and an edit elsewhere copied and compared them all (#37069).
+    #[serde(default, skip_serializing_if = "no_link_faces")]
+    pub link_faces: std::sync::Arc<Vec<Vec<String>>>,
     /// Cosmetic threads carried with a linked Import, by the file's body index. Their
     /// coordinates are in the imported geometry's frame; evaluation assigns local identities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10954,7 +10961,7 @@ impl Document {
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             made_component: None,
-            link_faces: Vec::new(),
+            link_faces: Default::default(),
             link_threads: Vec::new(),
             touching: Touching::Separate,
             keep_removed: false,
