@@ -417,8 +417,8 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
     let was = if in_place { reach(from) } else { None };
     let runs_there = |b: &ModelBody| !in_place || was.zip(reach(b)).is_some_and(|(was, now)| now <= was + at_point_tolerance(b));
     let b = same_first(&from.name).into_iter().find(|b| face_index_at(b, p).is_some() && runs_there(b))?;
-    // In place it is the edge itself, or what is left of it, at the point of its own curve: the
-    // display line nearest to that point can be another edge's, as at a small chamfer of a large disc.
+    // In place it is the edge itself, or else the one whose curve is nearest to the point on its own
+    // curve: the nearest display line can be another edge's, as at a small chamfer of a large disc.
     let exact = |b: &ModelBody| {
         let on = || solidcraft_kernel::edge_closest_point(&from.body, hit.edge, p).ok().flatten();
         let nearest = || solidcraft_kernel::comb_edge_near(&b.body, on()?).ok().flatten().map(|(_, e)| e);
