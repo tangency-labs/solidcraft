@@ -4,7 +4,7 @@
 //! is only said, never worked into them.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use solidcraft_doc::{Feature, FeatureKind, FeatureResult, IDENTITY, Mat, ModelBody, ModelState};
 use solidcraft_geom::Aabb3;
@@ -21,7 +21,7 @@ const MAX_HOLES: usize = 200_000;
 const MAX_COMPARED: usize = 32;
 /// Most bodies compared to tell which of them a body took an imported solid's faces from.
 const MAX_HOLDERS: usize = 64;
-/// Most faces given out among the holes of a file's repeated part, joined to one body.
+/// Most faces of one hole on a body among which its copies there are told apart.
 const MAX_SHARED_FACES: usize = 2_000;
 /// A stated axis and a cylinder's are the same when they are this near (mm) and lean this little
 /// (radians).
@@ -44,6 +44,9 @@ struct Held<'a> {
     /// ([`ModelBody::support_frame`]); `None` where that is not known: the design scaled the body,
     /// or made a copy of it elsewhere.
     frame: Option<Mat>,
+    /// The body took up more of its faces than copies are told apart among
+    /// ([`MAX_SHARED_FACES`]): how often it has the hole is not known.
+    uncounted: bool,
 }
 
 impl Held<'_> {
@@ -142,7 +145,7 @@ pub(super) fn file_holes<'a>(
             followed.solids.entry(of).or_insert(entry);
             followed.faces.extend(entry.holes.iter().flat_map(|hole| &hole.faces).map(|face| (of, *face)));
             if let Some(body) = names.get(&entry.index) {
-                entry.holes.iter().for_each(|hole| followed.give(body, Held { of, hole, frame: Some(IDENTITY) }));
+                entry.holes.iter().for_each(|hole| followed.give(body, Held { of, hole, frame: Some(IDENTITY), uncounted: false }));
             }
         }
     }
@@ -150,13 +153,22 @@ pub(super) fn file_holes<'a>(
         out.not_read.push(format!("the bodies of the design have over {MAX_HOLES} holes of files: the rest are left out"));
     }
     let mut listed = 0;
+    // The holes whose copies are not told apart: the first and its body, and how many.
+    let mut crowded: Option<(String, usize)> = None;
     for body in bodies {
         let Some(held) = followed.on.get(body.definition_name()) else { continue };
         let faces = faces_of(body);
         let mut holes = Vec::new();
         for same in same_hole(held) {
-            let shares = shares(body, &faces, &same);
-            holes.extend(same.iter().zip(shares).map(|(held, faces)| on_body(body, held, faces)));
+            match shares(body, &faces, &same).filter(|_| !same.iter().any(|held| held.uncounted)) {
+                Some(shares) => holes.extend(same.iter().zip(shares).map(|(held, faces)| on_body(body, held, Some(faces)))),
+                None => {
+                    if let Some(held) = same.first() {
+                        crowded.get_or_insert_with(|| (format!("{} on `{}`", called(held.hole), name(body)), 0)).1 += 1;
+                    }
+                    holes.extend(same.iter().map(|held| on_body(body, held, None)));
+                }
+            }
         }
         listed += holes.len();
         if listed > MAX_HOLES {
@@ -167,7 +179,18 @@ pub(super) fn file_holes<'a>(
             out.bodies.push(BodyFileHoles { body: name(body).to_string(), source: "file".into(), holes });
         }
     }
+    if let Some((first, n)) = crowded {
+        let which = if n == 1 { first } else { format!("{first} and {} more", n - 1) };
+        out.not_read.push(format!(
+            "which faces are whose, and how many copies there are, of a hole that has, or had, over {MAX_SHARED_FACES} faces with its copies on one body: {which}"
+        ));
+    }
     out.says_something().then_some(out)
+}
+
+/// A hole in words: its name in the file, where it has one, and its number.
+fn called(hole: &StatedHole) -> String {
+    if hole.name.is_empty() { format!("#{}", hole.id) } else { format!("\"{}\" (#{})", hole.name, hole.id) }
 }
 
 impl<'a> Followed<'a> {
@@ -285,7 +308,12 @@ impl<'a> Followed<'a> {
         let same_frame = |piece: &ModelBody| piece.name == whole.name || piece.split_from.as_ref() == Some(&whole.name);
         let mut frames: HashMap<(usize, Solid), Option<Mat>> = HashMap::new();
         for same in same_hole(&held) {
-            let shares: Vec<Vec<Vec<usize>>> = pieces.iter().map(|piece| shares(piece.body, &piece.has, &same)).collect();
+            let shares: Vec<Option<Vec<Vec<usize>>>> = pieces.iter().map(|piece| shares(piece.body, &piece.has, &same)).collect();
+            // One that no piece is known to have is on the first whose copies are not told apart.
+            let mut crowded: Vec<usize> = (0..pieces.len()).filter(|n| shares.get(*n).is_some_and(Option::is_none)).collect();
+            let rest = crowded.first().copied().unwrap_or(0);
+            let one = same.first().cloned();
+            let shares: Vec<Vec<Vec<usize>>> = shares.into_iter().map(Option::unwrap_or_default).collect();
             // Those whose place is not known are alike: as many as the pieces show are there.
             let placed: Vec<bool> = same.iter().map(|held| held.axis(whole).is_some()).collect();
             let shown = shares.iter().flat_map(|share| share.iter().zip(&placed)).filter(|(faces, placed)| !faces.is_empty() && !**placed).count();
@@ -294,13 +322,20 @@ impl<'a> Followed<'a> {
                 let has = |share: &Vec<Vec<usize>>| share.get(i).is_some_and(|faces| !faces.is_empty());
                 let nowhere = !shares.iter().any(has) && (placed.get(i) == Some(&true) || !all_shown);
                 for (n, (piece, share)) in pieces.iter().zip(&shares).enumerate() {
-                    if has(share) || (nowhere && n == 0) {
+                    if has(share) || (nowhere && n == rest) {
                         let frame = frames.entry((n, held.of)).or_insert_with(|| match same_frame(piece.body) {
                             true => Some(IDENTITY),
                             false => between(held.of, whole, piece, &piece.gained(held.of)),
                         });
                         self.give(&piece.body.name, held.on_another(frame.as_ref()));
+                        crowded.retain(|m| *m != n);
                     }
+                }
+            }
+            // Each of the others has it too, how often is not known.
+            for piece in crowded.into_iter().filter_map(|n| pieces.get(n)) {
+                if let Some(held) = &one {
+                    self.give(&piece.body.name, Held { uncounted: true, ..held.on_another(None) });
                 }
             }
         }
@@ -358,12 +393,17 @@ impl<'a> Followed<'a> {
             for hole in entry.holes.iter().filter(|hole| here(hole)) {
                 let now = has.get(&hole.id).map_or(&[][..], Vec::as_slice);
                 let was = had.get(&hole.id).map_or(&[][..], Vec::as_slice);
-                let before = own.map_or(0, |own| unheld(own.body, &own.had, hole, of, was));
-                let more = unheld(to.body, &to.has, hole, of, now) - before;
+                let before = own.map_or(Some(0), |own| unheld(own.body, &own.had, hole, of, was));
+                let more = unheld(to.body, &to.has, hole, of, now).zip(before).map(|(now, before)| now - before);
+                let uncounted = more.is_none();
                 // One with no axis to count by is there once.
-                let more = if now.is_empty() { more.max(1) } else { more };
+                let more = more.unwrap_or(0).max(isize::from(now.is_empty()));
                 for _ in 0..more {
-                    self.give(name, Held { of, hole, frame: None });
+                    self.give(name, Held { of, hole, frame: None, uncounted });
+                }
+                if uncounted {
+                    let held = self.on.get_mut(name).into_iter().flatten();
+                    held.filter(|held| held.of == of && held.hole.id == hole.id).for_each(|held| held.uncounted = true);
                 }
             }
         }
@@ -407,12 +447,12 @@ fn by_hole<'a>(held: &[Held<'a>], of: Solid) -> HashMap<u64, Vec<Held<'a>>> {
 
 /// How many more axes the walls of `hole`, of the solid `of`, are about on `body` than `held` has
 /// of it: an axis counts where none of them is known to be on it, and each held without a place
-/// takes one.
-fn unheld(body: &ModelBody, faces: &Faces, hole: &StatedHole, of: Solid, held: &[Held]) -> isize {
-    let Some(found) = faces.get(&of) else { return 0 };
+/// takes one. `None` where it has more than [`MAX_SHARED_FACES`] of the hole's faces.
+fn unheld(body: &ModelBody, faces: &Faces, hole: &StatedHole, of: Solid, held: &[Held]) -> Option<isize> {
+    let Some(found) = faces.get(&of) else { return Some(0) };
     let walls: Vec<usize> = hole.faces.iter().filter_map(|face| found.get(face)).flatten().copied().collect();
     if walls.len() > MAX_SHARED_FACES {
-        return 0;
+        return None;
     }
     let (mut axes, mut known, mut taken): (Vec<Axis>, Vec<Axis>, isize) = (Vec::new(), Vec::new(), 0);
     for held in held {
@@ -426,7 +466,7 @@ fn unheld(body: &ModelBody, faces: &Faces, hole: &StatedHole, of: Solid, held: &
             axes.push(axis);
         }
     }
-    axes.len() as isize - taken
+    Some(axes.len() as isize - taken)
 }
 
 /// The faces `body` has of imported solids: the solid, the file's face and the body's.
@@ -486,25 +526,29 @@ fn same_hole<'a>(held: &[Held<'a>]) -> Vec<Vec<Held<'a>>> {
 }
 
 /// The faces on `body` of each of `same`, one hole of the file as often as the body has it. The
-/// faces about one axis belong together: they are the hole's that is there, else the next one's
-/// whose place is not known.
-fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Vec<Vec<usize>> {
+/// faces about one axis belong together, with the flat ones that lead from them (a floor, the
+/// flats of a wall): they are the hole's that is there, else the next one's whose place is not
+/// known. `None` for copies with more than [`MAX_SHARED_FACES`] together.
+fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Option<Vec<Vec<usize>>> {
     let of = same.first().and_then(|held| Some((held.hole, faces.get(&held.of)?)));
     let mut all: Vec<usize> = of.into_iter().flat_map(|(hole, found)| hole.faces.iter().filter_map(|f| found.get(f)).flatten().copied()).collect();
     all.sort_unstable();
     all.dedup();
     let mut out: Vec<Vec<usize>> = same.iter().map(|_| Vec::new()).collect();
-    if same.len() < 2 || all.len() > MAX_SHARED_FACES {
+    if same.len() < 2 {
         if let Some(first) = out.first_mut() {
             *first = all;
         }
-        return out;
+        return Some(out);
+    }
+    if all.len() > MAX_SHARED_FACES {
+        return None;
     }
     let mut about: Vec<(Option<Axis>, Vec<usize>)> = Vec::new();
-    let mut rest = Vec::new();
+    let mut rest = BTreeSet::new();
     for face in all {
         let Some(axis) = axis_of(body, face) else {
-            rest.push(face);
+            rest.insert(face);
             continue;
         };
         match about.iter_mut().find(|(a, _)| a.is_some_and(|a| is_one_axis(a, axis))) {
@@ -512,12 +556,21 @@ fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Vec<Vec<usize>> {
             None => about.push((Some(axis), vec![face])),
         }
     }
-    for face in rest {
-        let beside = solidcraft_kernel::face_neighbours(&body.body, face);
-        match about.iter_mut().find(|(_, faces)| faces.iter().any(|f| beside.contains(f))) {
-            Some((_, faces)) => faces.push(face),
-            None => about.push((None, vec![face])),
+    // Of the others, a group takes those beside it, then those beside these.
+    let spread = |faces: &mut Vec<usize>, rest: &mut BTreeSet<usize>| {
+        let mut next = 0;
+        while let Some(face) = faces.get(next).copied().filter(|_| !rest.is_empty()) {
+            faces.extend(solidcraft_kernel::face_neighbours(&body.body, face).into_iter().filter(|f| rest.remove(f)));
+            next += 1;
         }
+    };
+    for (_, faces) in &mut about {
+        spread(faces, &mut rest);
+    }
+    while let Some(face) = rest.pop_first() {
+        let mut faces = vec![face];
+        spread(&mut faces, &mut rest);
+        about.push((None, faces));
     }
     // Two that are in line have the walls about their axis both.
     let mut given = vec![false; about.len()];
@@ -530,6 +583,7 @@ fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Vec<Vec<usize>> {
         let there = about.iter().zip(&mut given).find(|((a, _), _)| a.is_some_and(|a| is_one_axis(a, stated)));
         if let Some(((_, found), given)) = there {
             faces.clone_from(found);
+            faces.sort_unstable();
             *given = true;
         }
     }
@@ -540,7 +594,7 @@ fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Vec<Vec<usize>> {
             faces.sort_unstable();
         }
     }
-    out
+    Some(out)
 }
 
 fn is_one_axis(a: Axis, b: Axis) -> bool {
@@ -565,12 +619,20 @@ fn wall(body: &ModelBody, face: usize) -> Option<(Axis, f64)> {
     }
 }
 
-/// `held` on `body`, whose faces of it are `faces`.
-fn on_body(body: &ModelBody, held: &Held, faces: Vec<usize>) -> FileHole {
+/// `held` on `body`, whose faces of it are `faces`; `None` where they are not told from its copies'.
+fn on_body(body: &ModelBody, held: &Held, faces: Option<Vec<usize>>) -> FileHole {
     let hole = held.hole;
     let mut findings: Vec<StatedFinding> = hole.findings.iter().map(|f| finding(f.kind, f.detail.clone())).collect();
     let said = |kind| hole.findings.iter().any(|f| f.kind == kind);
-    if faces.is_empty() && !hole.faces.is_empty() {
+    let (untold, faces) = (faces.is_none(), faces.unwrap_or_default());
+    if untold {
+        findings.push(finding(
+            HoleFindingKind::NotRead,
+            format!(
+                "it and its copies have, or had, over {MAX_SHARED_FACES} faces on one body: which are its own, and how many copies there are, is not worked out"
+            ),
+        ));
+    } else if faces.is_empty() && !hole.faces.is_empty() {
         findings.push(finding(
             HoleFindingKind::FaceGone,
             "none of the faces the file gives it is on the body: an edit cut the hole away or made its faces anew".into(),

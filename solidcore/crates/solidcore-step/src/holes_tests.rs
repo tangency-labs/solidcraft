@@ -33,7 +33,9 @@ fn file(entities: &str) -> Exchange {
 
 /// The holes, all of them on part #12, whose shape is in context #5.
 fn all(entities: &str) -> FileHoles {
-    read(&file(entities), &mut |part| if part == 12 { vec![5] } else { vec![] })
+    read(&file(entities), &mut |part| {
+        if part == 12 { vec![5] } else { vec![] }
+    })
 }
 
 fn holes(entities: &str) -> Vec<StatedHole> {
@@ -459,6 +461,33 @@ fn a_diameter_that_is_not_the_cylinders_is_said() {
     assert_eq!(kinds(&with(&bore, 5.0)), [HoleFindingKind::DiameterDiffers]);
 }
 
+/// A part whose shape is in representations of two length units: a cylinder is as wide as the
+/// units of the one its solid is in say, whichever of the two comes first. One whose units are not
+/// known is not compared.
+#[test]
+fn a_cylinder_is_measured_in_the_units_of_its_own_representation() {
+    let inches = "#170=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#8,#2)) REPRESENTATION_CONTEXT('','3D') );\n";
+    let with = |representations: &str, radius: f64| {
+        let tied = blind("").replace(&usage(130, 101, "#70"), "#130=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#101,#185,#180);\n");
+        let ex = file(&format!(
+            "{inches}{tied}#180=ADVANCED_FACE('',(),#181,.F.);\n#181=CYLINDRICAL_SURFACE('',#33,{radius:?});\n\
+             #182=CLOSED_SHELL('',(#180));\n#183=MANIFOLD_SOLID_BREP('',#182);\n{representations}"
+        ));
+        let read = [[5, 170], [170, 5]].map(|contexts| read(&ex, &mut |_| contexts.to_vec()).holes.remove(0).1);
+        assert_eq!(read[0], read[1], "the order of the part's contexts");
+        let [hole, _] = read;
+        assert_eq!((hole.faces.as_slice(), hole.diameter), (&[180][..], length(6.0)));
+        hole.findings.into_iter().map(|f| (f.kind, f.detail)).collect::<Vec<_>>()
+    };
+    let (in_mm, in_inches) = ("#185=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#183),#5);\n", "#186=SHAPE_REPRESENTATION('',(#183),#170);\n");
+    assert_eq!((with(in_mm, 3.0), with(in_inches, 3.0 / 25.4)), (vec![], vec![]));
+    for (representation, radius, wide) in [(in_mm, 3.1, "6.2 mm"), (in_inches, 0.2, "10.16 mm")] {
+        let said = with(representation, radius);
+        assert!(matches!(&said[..], [(HoleFindingKind::DiameterDiffers, detail)] if detail.contains(wide)), "{said:?}");
+    }
+    assert_eq!((with("", 3.1), with(&format!("{in_mm}{in_inches}"), 3.1)), (vec![], vec![]));
+}
+
 /// What is no hole on a part is named, with the others read all the same.
 #[test]
 fn what_is_not_read_is_named() {
@@ -500,6 +529,27 @@ fn many_occurrences_without_a_definition_are_read_at_once() {
     assert_eq!((read.holes.len(), read.not_read.len()), (0, MAX_NOTES + 1));
     assert!(read.not_read[MAX_NOTES].contains(&format!("{} more", n as usize - MAX_NOTES)));
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// The position of a definition many holes share is looked for once, whether or not its
+/// representation has one: these files took minutes when each hole went through all the items of
+/// that representation.
+#[test]
+fn a_position_many_holes_share_is_looked_for_once() {
+    let n = 30_000u64;
+    let holes: String = (0..n).map(|i| format!("#{}=BASIC_ROUND_HOLE_OCCURRENCE('','',#13,.T.,#100);\n", 1000 + i)).collect();
+    let many = "#34,".repeat(n as usize);
+    for (last, position) in [("#33", "30001 holes share its definition"), ("#34", "does not say where it is")] {
+        let shape = placed(120, [10.0, 5.0, 8.0]).replace("(#121)", &format!("({many}{last})"));
+        let ex = file(&(blind("").replace(&placed(120, [10.0, 5.0, 8.0]), &shape) + &holes));
+        let start = std::time::Instant::now();
+        let read = read(&ex, &mut |_| vec![5]);
+        assert_eq!(read.holes.len(), n as usize + 1);
+        for (_, hole) in &read.holes {
+            assert!(hole.findings.iter().any(|f| f.kind == HoleFindingKind::NoPosition && f.detail.contains(position)), "{hole:?}");
+        }
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
 }
 
 #[test]

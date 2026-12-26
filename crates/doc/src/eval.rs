@@ -6152,12 +6152,14 @@ struct ImportDigests {
     texts: Arc<FingerprintTexts>,
 }
 
-/// An import as last evaluated: the state after it, and what it was read from (the digest of its
-/// text and the body it selects, and of its records), so it only stands in for the same file.
+/// An import as last evaluated: the state after it, its report, and what it was read from (the
+/// digest of its text and the body it selects, and of its records), so it only stands in for the
+/// same file.
 #[derive(Clone, Debug)]
 struct LastImport {
     of: ImportSource,
     state: Arc<ModelState>,
+    report: Option<Arc<kernel::ImportReport>>,
 }
 
 /// What an import is read from: the digest of its text, the body it selects, and the digest of
@@ -6168,6 +6170,13 @@ impl LastImport {
     /// The bodies import `feature` had, in the file's order (without those it skips).
     fn bodies(&self, feature: u64) -> impl Iterator<Item = &ModelBody> {
         self.state.bodies.iter().filter(move |b| b.feature == feature)
+    }
+
+    /// The report of the import where it keeps these bodies: the holes its file describes on
+    /// them. What was wrong with the file as read then is not said of it now.
+    fn kept_report(&self) -> Option<Arc<kernel::ImportReport>> {
+        let report = self.report.as_ref().filter(|report| !report.holes.is_empty())?;
+        Some(Arc::new(kernel::ImportReport { issues: Vec::new(), checks: Default::default(), ..(**report).clone() }))
     }
 }
 
@@ -13022,7 +13031,7 @@ impl Model {
         self.results
             .iter()
             .filter(|r| r.stands())
-            .filter_map(|r| Some((r.id, LastImport { of: self.import_digests.source(r.id)?, state: r.state.clone() })))
+            .filter_map(|r| Some((r.id, LastImport { of: self.import_digests.source(r.id)?, state: r.state.clone(), report: r.import_report.clone() })))
             .collect()
     }
 
@@ -41438,6 +41447,7 @@ fn eval_feature_kind(
                     Err(e) => match last.as_ref().and_then(|last| keep_import(last, f, &e, st)) {
                         Some(said) => {
                             *warning = Some(said);
+                            *import_report = last.as_ref().and_then(LastImport::kept_report);
                             return Ok(());
                         }
                         None => return Err(e),

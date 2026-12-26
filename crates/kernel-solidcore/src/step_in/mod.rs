@@ -402,11 +402,12 @@ struct Reader {
     /// mapped item whose representation is another part's own shape (a mapped-item assembly)
     /// while that is read; `None` outside every product.
     walk_owner: Option<u64>,
-    /// The place the walk is at, of all the places the file puts its parts: two occurrences of a
-    /// part are two, even with one name at one place in space.
+    /// The place the walk is at (an index into `places`): two occurrences of a part are two, even
+    /// with one name at one place in space.
     walk_place: usize,
-    /// How many places the walk has come to.
-    places: usize,
+    /// The places the walk has come to: where the file puts the part itself, which is not where a
+    /// mapped item of its shape puts a solid.
+    places: Vec<M4>,
     /// In an import of one body: how many of its part's bodies the file has before it and after
     /// it at that place.
     beside_selected: [usize; 2],
@@ -517,7 +518,7 @@ impl Reader {
             owners: Vec::new(),
             walk_owner: None,
             walk_place: 0,
-            places: 0,
+            places: Vec::new(),
             beside_selected: [0; 2],
             unreadable: HashMap::new(),
             shown_exactly: HashMap::new(),
@@ -1308,8 +1309,8 @@ impl Reader {
                                 && !outer.is_some_and(|pd| owners.contains(&pd))
                             {
                                 self.walk_owner = owners.first().copied();
-                                self.places += 1;
-                                self.walk_place = self.places;
+                                self.walk_place = self.places.len();
+                                self.places.push(mm);
                             }
                             for r in self.rep_closure(&[map.rep]) {
                                 self.rep_bodies(r, &mm, path, product, instance, out, depth + 1);
@@ -2024,8 +2025,8 @@ impl Reader {
         self.node_items.clear();
         self.node_placed.clear();
         self.walk_owner = Some(pd);
-        self.places += 1;
-        self.walk_place = self.places;
+        self.walk_place = self.places.len();
+        self.places.push(world);
         for r in &reps {
             self.rep_bodies(*r, &world, &path, &name, instance, &mut bodies, 0);
         }

@@ -17,13 +17,13 @@
 //! `ITEM_IDENTIFIED_REPRESENTATION_USAGE` it is a kind of) of the hole or its definition, or those
 //! its own shape representation lists (`PROPERTY_DEFINITION` and `SHAPE_DEFINITION_REPRESENTATION`).
 //!
-//! A stated diameter is compared with the cylinders the file has for the hole's faces, and nothing
-//! else of the shape is looked at.
+//! A stated diameter is compared with the cylinders the file has for the hole's faces, each in the
+//! units of the representation its solid is in, and nothing else of the shape is looked at.
 //!
-//! The entities are gone over once to find the hole records, and once more to index what refers to
-//! them when there are any. Input is hostile: every reference is checked and the counts are
-//! capped. Nothing here fails: what cannot be read is said in the hole's findings, or in
-//! [`FileHoles::not_read`] when there is no hole to say it of.
+//! The entities are gone over once to find the hole records, and once more for the units of the
+//! file's solids when a hole has a cylinder. Input is hostile: every reference is checked and the
+//! counts are capped. Nothing here fails: what cannot be read is said in the hole's findings, or
+//! in [`FileHoles::not_read`] when there is no hole to say it of.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -35,6 +35,7 @@ pub use solidcore_record::step::holes::{
 use crate::material::part;
 use crate::p21::{Entity, Exchange, Param};
 use crate::read::{Reader, Units};
+use crate::topology::is_solid_item;
 use crate::units::{self, UnitKind};
 
 mod profiles;
@@ -304,6 +305,9 @@ pub fn read(ex: &Exchange, contexts: &mut dyn FnMut(u64) -> Vec<u64>) -> FileHol
         uses: HashMap::new(),
         parts: HashMap::new(),
         units: HashMap::new(),
+        part_mm: HashMap::new(),
+        lengths: None,
+        placements: HashMap::new(),
         face_work: 0,
         faces_cut: false,
     };
@@ -321,6 +325,10 @@ pub fn read(ex: &Exchange, contexts: &mut dyn FnMut(u64) -> Vec<u64>) -> FileHol
     }
     if book.faces_cut {
         not_read.push("the holes list more faces than are read: some holes miss some of theirs".into());
+    }
+    if matches!(book.lengths, Some(Lengths::TooMany)) {
+        not_read
+            .push("the file's solids are in several length units and have more faces than are read: no diameter is compared with a cylinder".into());
     }
     holes.sort_by_key(|(_, hole)| hole.id);
     note_shared_faces(&mut holes);
@@ -382,6 +390,18 @@ struct OnPart {
     part: u64,
 }
 
+/// How long the length units of the representations are that the file's solids are in.
+enum Lengths {
+    /// It has no solids.
+    None,
+    /// All the same, so many millimetres.
+    One(f64),
+    /// By face, the millimetres; `None` for a face in several that differ.
+    Several(HashMap<u64, Option<f64>>),
+    /// They differ, and there are too many faces to say which has which.
+    TooMany,
+}
+
 /// What reading the holes of one file needs.
 struct Book<'a> {
     ex: &'a Exchange,
@@ -394,6 +414,13 @@ struct Book<'a> {
     parts: HashMap<u64, Vec<u64>>,
     /// Context → its units.
     units: HashMap<u64, Units>,
+    /// Part → the millimetres of its contexts' length unit, where they have one.
+    part_mm: HashMap<u64, Option<f64>>,
+    /// What [`Book::lengths_of_solids`] found, once it was asked for.
+    lengths: Option<Lengths>,
+    /// Representation → what [`Book::placement_in`] found there: many holes can be of one
+    /// definition, whose representation can hold anything.
+    placements: HashMap<u64, Option<(u64, Option<u64>)>>,
     face_work: usize,
     faces_cut: bool,
 }
@@ -671,7 +698,8 @@ impl Book<'_> {
     /// Where the hole is: the placement of its own shape (`aspects`' first that has one), else its
     /// definition's.
     fn place(&mut self, on: &OnPart, aspects: &[u64], shared: usize, hole: &mut StatedHole) {
-        let own = aspects.iter().flat_map(|a| self.index.shapes(*a)).find_map(|r| self.placement_in(r));
+        let index = self.index;
+        let own = aspects.iter().flat_map(|a| index.shapes(*a)).find_map(|r| self.placement_in(r));
         let definitions = match on.kind {
             Definition::Profile | Definition::Compound => None,
             _ => self.ex.get(on.definition).and_then(|e| definition_placement(e, on.kind)).and_then(|r| self.placement_in(r)),
@@ -706,6 +734,71 @@ impl Book<'_> {
         *self.units.entry(context).or_insert_with(|| units::context(self.ex, context).units)
     }
 
+    /// How many millimetres a length unit of face `#face` of `part` is: that of the representation
+    /// its solid is in, which need not be the part's first. `None` where it is not known.
+    fn face_mm(&mut self, part: u64, face: u64) -> Option<f64> {
+        let lengths = match self.lengths.take() {
+            Some(lengths) => lengths,
+            None => self.lengths_of_solids(),
+        };
+        let mm = match &lengths {
+            Lengths::One(mm) => Some(*mm),
+            Lengths::Several(by_face) => by_face.get(&face).copied().flatten(),
+            Lengths::TooMany => None,
+            // A face that is in no solid is in the units of its part, where that has one.
+            Lengths::None => match self.part_mm.get(&part) {
+                Some(mm) => *mm,
+                None => {
+                    let contexts = self.contexts_of(part).to_vec();
+                    let mut all = contexts.into_iter().map(|context| self.units_of(context).len);
+                    let mm = all.next().filter(|mm| all.all(|other| other == *mm));
+                    self.part_mm.insert(part, mm);
+                    mm
+                }
+            },
+        };
+        self.lengths = Some(lengths);
+        mm
+    }
+
+    /// The length units of the representations that list the file's solids. Each solid's faces are
+    /// gone through only where those differ.
+    fn lengths_of_solids(&mut self) -> Lengths {
+        let ex = self.ex;
+        let solid = |item: &Param| item.as_ref_id().filter(|id| ex.get(*id).is_some_and(|e| is_solid_item(e.name())));
+        let mut solids: Vec<(u64, f64)> = Vec::new();
+        for e in ex.entities.values() {
+            let Some((items, context)) = representation(e) else { continue };
+            let mut items = items.iter().filter_map(solid).peekable();
+            if items.peek().is_some() {
+                let mm = context.map_or(1.0, |context| self.units_of(context).len);
+                solids.extend(items.map(|item| (item, mm)));
+            }
+        }
+        let Some(first) = solids.first().map(|(_, mm)| *mm) else { return Lengths::None };
+        if solids.iter().all(|(_, mm)| *mm == first) {
+            return Lengths::One(first);
+        }
+        // The work of this is not the holes'.
+        let work = (std::mem::take(&mut self.face_work), std::mem::take(&mut self.faces_cut));
+        let mut by_face: HashMap<u64, Option<f64>> = HashMap::new();
+        let mut seen: HashMap<u64, HashSet<u64>> = HashMap::new();
+        for (solid, mm) in solids {
+            let seen = seen.entry(mm.to_bits()).or_default();
+            let Some(e) = ex.get(solid).filter(|_| seen.insert(solid)) else { continue };
+            let mut faces = Vec::new();
+            for shells in e.params().iter().skip(1) {
+                self.faces_of(shells, seen, &mut faces, 0);
+            }
+            for face in faces {
+                by_face.entry(face).and_modify(|known| *known = known.filter(|known| *known == mm)).or_insert(Some(mm));
+            }
+        }
+        let too_many = std::mem::replace(&mut self.faces_cut, work.1);
+        self.face_work = work.0;
+        if too_many { Lengths::TooMany } else { Lengths::Several(by_face) }
+    }
+
     /// Says of each cylinder among the hole's faces that is as wide as none of the diameters the
     /// file states for the hole.
     fn compare_cylinders(&mut self, part: u64, hole: &mut StatedHole) {
@@ -719,10 +812,9 @@ impl Book<'_> {
         if radii.is_empty() || stated.is_empty() {
             return;
         }
-        let Some(context) = self.contexts_of(part).first().copied() else { return };
-        let mm = self.units_of(context).len;
         let mut differing: Vec<(u64, f64)> = Vec::new();
         for (face, radius) in radii {
+            let Some(mm) = self.face_mm(part, face) else { continue };
             let d = 2.0 * radius * mm;
             // The halves of one wall say so once.
             let said = differing.iter().any(|(_, other)| (other - d).abs() <= SAME_LENGTH_MM);
@@ -740,11 +832,15 @@ impl Book<'_> {
     }
 
     /// The one `AXIS2_PLACEMENT_3D` of representation `#id`, and the representation's context.
-    fn placement_in(&self, id: u64) -> Option<(u64, Option<u64>)> {
-        let (items, context) = representation(self.ex.get(id)?)?;
-        let mut placements = items.iter().filter_map(Param::as_ref_id).filter(|i| self.ex.get(*i).is_some_and(|e| e.name() == "AXIS2_PLACEMENT_3D"));
-        let at = placements.next()?;
-        placements.next().is_none().then_some((at, context))
+    fn placement_in(&mut self, id: u64) -> Option<(u64, Option<u64>)> {
+        let ex = self.ex;
+        let look = || {
+            let (items, context) = representation(ex.get(id)?)?;
+            let mut placements = items.iter().filter_map(Param::as_ref_id).filter(|i| ex.get(*i).is_some_and(|e| e.name() == "AXIS2_PLACEMENT_3D"));
+            let at = placements.next()?;
+            placements.next().is_none().then_some((at, context))
+        };
+        *self.placements.entry(id).or_insert_with(look)
     }
 
     /// The faces the file ties to the hole: those of `aspects` and of the parts they are made of.
