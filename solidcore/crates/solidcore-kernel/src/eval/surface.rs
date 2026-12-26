@@ -486,6 +486,12 @@ impl SurfaceEval {
     /// The parameters of `p`, a point within `accept` of the surface, from `near` when given
     /// (not unwrapped to it).
     pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        if let SurfaceEval::Eval(e @ EvalSurface::Nurbs(n), dom) = self {
+            // The spline's kept grid is over its own domain ([`uv::project`]).
+            if *dom == uv::domain(e) {
+                return uv::project_with(e, dom, n.starts(), p, near, accept);
+            }
+        }
         self.project_with(&uv::Starts::default(), p, near, accept)
     }
 
@@ -737,6 +743,25 @@ impl SurfaceEval {
         }
     }
 
+    /// A certified bound on how far the surface moves when a point of the strip `along` ×
+    /// `across` moves along `d` by at most `o` within it, taken on each knot span the strip
+    /// meets by itself ([`super::collapse::piece_shift_bound`]); a spline's only, any other
+    /// surface refused.
+    pub fn piece_shift_bound(
+        &self,
+        d: usize,
+        along: [f64; 2],
+        across: [f64; 2],
+        o: f64,
+    ) -> Result<f64, EvalError> {
+        match self {
+            SurfaceEval::Eval(e, _) => super::collapse::piece_shift_bound(e, d, along, across, o),
+            _ => Err(EvalError::Unevaluable(
+                "a shift bound of a surface that is not a spline".into(),
+            )),
+        }
+    }
+
     /// A pcurve whose control points run a little past the knot range put on it, with a
     /// certified bound on how far that moves the surface under it, refused past `tolerance`
     /// ([`super::collapse::pcurve_onto_knots`]); `None` when it is on the range. A spline's
@@ -816,21 +841,8 @@ const GAUSS4: [(f64, f64); 4] = [
 /// surface and an axis of no length.
 #[must_use]
 pub fn turns_about(surface: &Surface, origin: Vec3, axis: Vec3, tol: f64, reach: f64) -> bool {
-    let (own_origin, own_axis) = match surface {
-        Surface::Cylinder { frame, .. }
-        | Surface::Cone { frame, .. }
-        | Surface::Sphere { frame, .. }
-        | Surface::Torus { frame, .. } => {
-            let own = Axis2Placement::new(v3(frame.origin), v3(frame.x_axis), v3(frame.y_axis));
-            (own.origin(), own.z_axis())
-        }
-        Surface::PlacedRevolution {
-            origin,
-            axis,
-            matrix,
-            ..
-        } => Transform { m: *matrix }.transform_line(v3(*origin), v3(*axis)),
-        _ => return false,
+    let Some((own_origin, own_axis)) = turning_line(surface) else {
+        return false;
     };
     let line = |origin: Vec3, axis: Vec3| {
         let mut line = Axis2Placement::from_plane(axis.unit_axis_direction(0.0)?, 0.0);
@@ -841,6 +853,68 @@ pub fn turns_about(surface: &Surface, origin: Vec3, axis: Vec3, tol: f64, reach:
         (Some(own), Some(line)) => own.are_coaxial(&line, tol, reach),
         _ => false,
     }
+}
+
+/// A point on the line `surface` is turned about, and the line's direction (any length): the
+/// frame's z of a cylinder, cone, sphere or torus, or a placed revolution's axis mapped by its
+/// matrix. `None` for any other surface.
+fn turning_line(surface: &Surface) -> Option<(Vec3, Vec3)> {
+    match surface {
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Sphere { frame, .. }
+        | Surface::Torus { frame, .. } => {
+            let own = Axis2Placement::new(v3(frame.origin), v3(frame.x_axis), v3(frame.y_axis));
+            Some((own.origin(), own.z_axis()))
+        }
+        Surface::PlacedRevolution {
+            origin,
+            axis,
+            matrix,
+            ..
+        } => Some(Transform { m: *matrix }.transform_line(v3(*origin), v3(*axis))),
+        _ => None,
+    }
+}
+
+/// Whether the curve through `points` (in order, on `surface`) runs down it as the line that closes
+/// a turned or an extruded face does: every point lies within `tol` of the line from the first to
+/// the last, or of one half plane from the line the surface is turned about. A helix round a coil
+/// and the long way round a bent pipe do neither. `false` for fewer than two points, or a curve
+/// that starts and ends at one point and is in no such half plane.
+#[must_use]
+pub fn runs_down(surface: &Surface, points: &[Vec3], tol: f64) -> bool {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let straight = (*last - *first)
+        .unit_axis_direction(0.0)
+        .is_some_and(|along| {
+            points
+                .iter()
+                .all(|p| (*p - *first).cross(along).length() <= tol)
+        });
+    straight || points.len() > 1 && in_a_half_plane(surface, points, tol) == Some(true)
+}
+
+/// Whether `points` lie within `tol` of one half plane from the line `surface` is turned about:
+/// that of the point farthest from the line. `None` where it is not turned, or all are on the line.
+fn in_a_half_plane(surface: &Surface, points: &[Vec3], tol: f64) -> Option<bool> {
+    let (origin, axis) = turning_line(surface)?;
+    let axis = axis.unit_axis_direction(0.0)?;
+    let out = |p: &Vec3| {
+        let from = *p - origin;
+        from - axis * from.dot(axis)
+    };
+    let far = points
+        .iter()
+        .map(out)
+        .max_by(|a, b| a.length().total_cmp(&b.length()))?;
+    let way = far.unit_axis_direction(tol)?;
+    Some(points.iter().map(out).all(|w| {
+        let along = w.dot(way);
+        (w - way * along).length() <= tol && along >= -tol
+    }))
 }
 
 /// Pieces each pcurve is integrated in, and how many Gauss panels cover a v range.

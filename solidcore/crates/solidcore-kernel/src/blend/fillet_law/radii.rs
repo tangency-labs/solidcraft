@@ -20,11 +20,39 @@ const OP: &str = "blend::fillet_executive::FilletLaw::of_radii";
 const OP_CHAIN: &str = "blend::fillet_executive::FilletLaw::chain_of_radii";
 
 impl FilletLaw {
+    /// `knots` and `radii` of a law of `degree` without the control radii that have no effect:
+    /// an end knot repeated more than `degree + 1` times carries, per knot too many, an
+    /// outermost control radius whose basis function has no length to act over. Each goes with
+    /// one of those knots, which leaves the radius as it was at every position, so the law is a
+    /// part of the slices given: all of them for a law without such knots.
+    ///
+    /// The curve's own construction reduces such an end knot too, but keeps the outermost
+    /// control point and drops the ones inside it, which is another radius (#38536).
+    #[must_use]
+    pub fn without_idle_ends<'a>(
+        degree: usize,
+        knots: &'a [f64],
+        radii: &'a [f64],
+    ) -> (&'a [f64], &'a [f64]) {
+        let order = degree.saturating_add(1);
+        let first = knots.iter().take_while(|&u| Some(u) == knots.first());
+        let last = knots.iter().rev().take_while(|&u| Some(u) == knots.last());
+        let from = first.count().saturating_sub(order);
+        let idle_after = last.count().saturating_sub(order);
+        let kept_knots = knots.get(from..knots.len().saturating_sub(idle_after));
+        let kept_radii = radii.get(from..radii.len().saturating_sub(idle_after));
+        match (kept_knots, kept_radii) {
+            (Some(k), Some(r)) => (k, r),
+            _ => (knots, radii),
+        }
+    }
+
     /// The law of a clamped B-spline radius of `degree` over `knots` (from 0 to 1, `n +
     /// degree + 1` of them) with the control radii `radii` (`n` of them): its curve's control
     /// points are `(r_i, g_i, 0)`, `g_i` the Greville abscissa of control point i. `reversed`
     /// runs it from the edge's end: the knots mirrored about 1/2 and the radii taken from
-    /// the last. The law's edge map is the whole curve, 0 to 1.
+    /// the last. The law's edge map is the whole curve, 0 to 1. Control radii that have no
+    /// effect are left out first ([`Self::without_idle_ends`]).
     ///
     /// # Errors
     /// [`SolidError::InvalidInput`] for knots and radii whose counts do not make a B-spline of
@@ -40,6 +68,7 @@ impl FilletLaw {
                 "a law has degree + 1 to n control radii and n + degree + 1 knots",
             ));
         }
+        let (knots, radii) = Self::without_idle_ends(degree, knots, radii);
         let kv: Vec<f64> = if reversed {
             knots.iter().rev().map(|&u| 1.0 - u).collect()
         } else {
@@ -111,47 +140,9 @@ impl FilletLaw {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
-        // each edge's share of the chain, in the chain's order: its parameter interval as the
-        // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
-        // curve's speed agrees where two edges meet, so the law is one function of the
-        // joined curve's parameter and as smooth along it as its own curve
-        let mut lengths = Vec::new();
-        let (mut stretch, mut exit_speed) = (1.0, None);
-        for &(i, reversed) in &path {
-            let Some(&e) = edges.get(i) else {
-                return Ok(None);
-            };
-            let curve =
-                b.edge(e)?.curve.as_ref().ok_or_else(|| {
-                    SolidError::invalid_input(OP_CHAIN, "an edge without a curve")
-                })?;
-            let interval = topo_edge::interval(b, e)?;
-            let length = curve.length(k, &interval, EFF_ZERO)?;
-            if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
-                return Ok(None);
-            }
-            let speed = |t: f64| -> Result<f64> {
-                Ok(curve
-                    .evaluate(k, t, 1, false, true)?
-                    .get(1)
-                    .copied()
-                    .map_or(0.0, Vec3::length))
-            };
-            let (lo, hi) = (speed(interval.min())?, speed(interval.max())?);
-            let (entry, exit) = if reversed { (hi, lo) } else { (lo, hi) };
-            if !(entry.is_finite() && exit.is_finite() && entry > EFF_ZERO && exit > EFF_ZERO) {
-                return Ok(None);
-            }
-            if let Some(before) = exit_speed {
-                stretch *= entry / before;
-            }
-            exit_speed = Some(exit);
-            let share = interval.length() * stretch;
-            if !(share.is_finite() && share > 0.0) {
-                return Ok(None);
-            }
-            lengths.push(share);
-        }
+        let Some((lengths, short_proof)) = chain_shares(k, b, edges, &path)? else {
+            return Ok(None);
+        };
         let total: f64 = lengths.iter().sum();
         if !(total.is_finite() && total > 0.0) {
             return Err(SolidError::invalid_input(
@@ -172,12 +163,84 @@ impl FilletLaw {
             };
             let mut law = Self::of_radii(degree, knots, radii, reversed)?;
             law.edge_map = chain_law_map(from, to, reversed)?;
+            law.short_proof = short_proof;
             if let Some(slot) = laws.get_mut(i) {
                 *slot = Some(law);
             }
         }
         Ok(laws.into_iter().collect())
     }
+}
+
+impl FilletLaw {
+    /// This law as one read off its edge (a hold line's, [`FilletLaw::hold_line_radii`]): the
+    /// radius at a point of the edge is the law's at the edge's own parameter there, never at the
+    /// share of its length ([`FilletLaw::along_arc_length`]).
+    #[must_use]
+    pub const fn measured_along_its_edge(mut self) -> Self {
+        self.measured = true;
+        self
+    }
+}
+
+/// Each edge's share of the chain `path` (of `edges`, as [`chain_path`] gives it), in the
+/// chain's order: its parameter interval as the smooth sequence joins it, stretched so the
+/// joined curve's speed agrees where two edges meet ([`FilletLaw::chain_of_radii`]); and whether
+/// an edge's own curve cannot be measured without its edge's tolerance, so that the chain was
+/// refused before #32976 (`FilletLaw::short_proof`). `None` for an edge no longer than the zone
+/// tolerance or one that stops at an end.
+pub(super) fn chain_shares(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    path: &[(usize, bool)],
+) -> Result<Option<(Vec<f64>, bool)>> {
+    // each edge's share of the chain, in the chain's order: its parameter interval as the
+    // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
+    // curve's speed agrees where two edges meet, so the law is one function of the
+    // joined curve's parameter and as smooth along it as its own curve
+    let mut lengths = Vec::new();
+    let (mut stretch, mut exit_speed) = (1.0, None);
+    let mut short_proof = false;
+    for &(i, reversed) in path {
+        let Some(&e) = edges.get(i) else {
+            return Ok(None);
+        };
+        // with the edge's tolerance, which a B-spline's length is measured to
+        let curve = topo_edge::evaluation_curve(b, e)?
+            .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
+        let interval = topo_edge::interval(b, e)?;
+        let length = curve.length(k, &interval, EFF_ZERO)?;
+        short_proof |= b.edge(e)?.curve.as_ref().is_some_and(|own| {
+            own.length(k, &interval, EFF_ZERO)
+                .is_err_and(|e| e.is_unported())
+        });
+        if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
+            return Ok(None);
+        }
+        let speed = |t: f64| -> Result<f64> {
+            Ok(curve
+                .evaluate(k, t, 1, false, true)?
+                .get(1)
+                .copied()
+                .map_or(0.0, Vec3::length))
+        };
+        let (lo, hi) = (speed(interval.min())?, speed(interval.max())?);
+        let (entry, exit) = if reversed { (hi, lo) } else { (lo, hi) };
+        if !(entry.is_finite() && exit.is_finite() && entry > EFF_ZERO && exit > EFF_ZERO) {
+            return Ok(None);
+        }
+        if let Some(before) = exit_speed {
+            stretch *= entry / before;
+        }
+        exit_speed = Some(exit);
+        let share = interval.length() * stretch;
+        if !(share.is_finite() && share > 0.0) {
+            return Ok(None);
+        }
+        lengths.push(share);
+    }
+    Ok(Some((lengths, short_proof)))
 }
 
 /// Normalization and mirroring must both preserve a positive parameter width.
@@ -199,7 +262,11 @@ fn chain_law_map(from: f64, to: f64, reversed: bool) -> Result<Extent1d> {
 /// The edges of `edges` (of `b`) as one open chain from its end nearest `start`: each edge's
 /// index in `edges` and whether its curve runs back along the chain (from its end vertex).
 /// `None` for edges that are not one open chain.
-fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usize, bool)>>> {
+pub(super) fn chain_path(
+    b: &Brep,
+    edges: &[EdgeId],
+    start: Vec3,
+) -> Result<Option<Vec<(usize, bool)>>> {
     let mut ends = Vec::new();
     for (n, &e) in edges.iter().enumerate() {
         if edges.get(..n).is_some_and(|before| before.contains(&e)) {
@@ -257,8 +324,24 @@ fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::fillet_law::RunOn;
     use crate::geom::extent1d::Extent1d;
     use crate::math::det;
+
+    /// #32976: a law's round is proved as it always was, unless its trace runs on per end or
+    /// its chain was refused before.
+    #[test]
+    fn only_a_round_not_tried_before_is_proved_shortly() {
+        let law = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], false).unwrap();
+        assert!(!law.proves_shortly());
+        assert!(!law.clone().with_run_on(RunOn::Held).proves_shortly());
+        assert!(law.clone().with_run_on(RunOn::PerEnd).proves_shortly());
+        let chain = FilletLaw {
+            short_proof: true,
+            ..law
+        };
+        assert!(chain.with_run_on(RunOn::Held).proves_shortly());
+    }
 
     #[test]
     fn chain_radius_maps_reject_collapsed_normalization() {
@@ -316,5 +399,54 @@ mod tests {
             FilletLaw::of_radii(1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 1.5, 2.0], false).unwrap();
         assert!(straight.corner_parameters(&edge, false).unwrap().is_empty());
         assert!(FilletLaw::of_radii(1, &[0.0, 0.0, 1.0], &[1.0, 2.0], false).is_err());
+    }
+
+    /// #38536: a degree 2 law needs each end knot three times. Given four times, the outermost
+    /// control radius there has no effect, and the law is the shorter one without it, at one end
+    /// or both, from either side. By hand the shorter law is 0.6 at its start, 2.081 at its end
+    /// and, at its one inner knot, halfway between 2.417 and 0.9: 1.6585.
+    #[test]
+    fn a_law_with_an_end_knot_too_many_is_the_law_without_it() {
+        let short_knots = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let short_radii = [0.6, 2.417, 0.9, 2.081];
+        let radius = |knots: &[f64], radii: &[f64], reversed: bool, t: f64| {
+            let law = FilletLaw::of_radii(2, knots, radii, reversed).unwrap();
+            law.law_curve()
+                .unwrap()
+                .evaluate(t, 0, false, false)
+                .unwrap()[0]
+                .x
+        };
+        for (t, r) in [(0.0, 0.6), (0.5, 1.6585), (1.0, 2.081)] {
+            assert!((radius(&short_knots, &short_radii, false, t) - r).abs() < 1e-12);
+        }
+        let start = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let end = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let both = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let cases: [(&[f64], &[f64]); 3] = [
+            (&start, &[2.35, 0.6, 2.417, 0.9, 2.081]),
+            (&end, &[0.6, 2.417, 0.9, 2.081, 2.351]),
+            (&both, &[2.35, 0.6, 2.417, 0.9, 2.081, 2.351]),
+        ];
+        for (knots, radii) in cases {
+            assert_eq!(
+                FilletLaw::without_idle_ends(2, knots, radii),
+                (&short_knots[..], &short_radii[..])
+            );
+            for reversed in [false, true] {
+                for t in [0.0, 0.125, 0.25, 0.5, 0.75, 1.0] {
+                    assert_eq!(
+                        radius(knots, radii, reversed, t),
+                        radius(&short_knots, &short_radii, reversed, t),
+                        "{knots:?} reversed {reversed} at {t}"
+                    );
+                }
+            }
+        }
+        // a law without such knots is given back whole
+        assert_eq!(
+            FilletLaw::without_idle_ends(2, &short_knots, &short_radii),
+            (&short_knots[..], &short_radii[..])
+        );
     }
 }

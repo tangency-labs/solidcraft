@@ -20,6 +20,11 @@ impl Element {
 }
 pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(form) = &app.session.forms_prototype else { return false };
+    let (mesh, index) = live_cad::occlusion(app).unwrap_or((&form.surface.mesh, &form.surface.index));
+    visible_on(app, proj, point, mesh, index)
+}
+/// [`visible`] in front of `mesh`, the Form as drawn.
+pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex) -> bool {
     let Some(p) = proj.to_screen(point) else { return false };
     let (o, d) = proj.ray(p);
     // The CAD tessellation and exact limit samples differ by their display/fit tolerances.
@@ -29,19 +34,22 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
         return false;
     };
-    let hit = if let Some((mesh, index)) = live_cad::occlusion(app) {
-        index.face_hit(mesh, o, d)
-    } else {
-        form.surface.index.face_hit(&form.surface.mesh, o, d)
-    };
+    let hit = index.face_hit(mesh, o, d);
     // Test the exact world point rather than a ray quantized through f32 screen
     // coordinates: a touching support rim must not become a false nearer wall.
     let (context_origin, context_direction, context_depth) = visibility.context_ray();
     visibility.own_surface_visible(hit.map(|(depth, _)| depth)) && !context::occludes(app, context_origin, context_direction, context_depth)
 }
+/// The element under `pos` that a press picks: of the control cage with Cage chosen, else of the
+/// surface.
 pub(super) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Element> {
+    if cage::on(app) {
+        return cage::nearest(app, proj, pos);
+    }
     nearest_with(app, proj, pos, app.forms_prototype.pick)
 }
+/// The element of the surface under `pos`, whatever the panel's choice: what the tools that work on
+/// the surface pick.
 pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -> Option<Element> {
     let form = app.session.forms_prototype.as_ref()?;
     let retained_collapse = form.hierarchy.as_ref().is_some_and(|h| h.has_boundary_collapse());
@@ -172,6 +180,10 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         app.forms_prototype.projected.clear();
         return;
     }
+    if cage::on(app) && !(form.pipe.is_some() && tool_panel::active(app)) {
+        cage::overlay(app, ui, proj);
+        return;
+    }
     app.forms_prototype.projected = form
         .surface
         .vertices
@@ -183,16 +195,6 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             visible(app, proj, p).then(|| proj.to_screen(p).map(|screen| (i, p, screen))).flatten()
         })
         .collect();
-    if app.forms_prototype.cage {
-        for ([a, b], _) in &form.surface.boundaries {
-            if let (Some(a), Some(b)) = (
-                form.logical.points.get(*a).and_then(|p| proj.to_screen(form.world_point(*p))),
-                form.logical.points.get(*b).and_then(|p| proj.to_screen(form.world_point(*p))),
-            ) {
-                ui.painter().line_segment([a, b], Stroke::new(0.8, tokens.grid_major));
-            }
-        }
-    }
     for (i, (edge, initial)) in form.surface.boundaries.iter().enumerate() {
         let curve = boundary_curve(app, i, initial);
         let selected = app.forms_prototype.elements.contains(&Element::Edge(*edge));

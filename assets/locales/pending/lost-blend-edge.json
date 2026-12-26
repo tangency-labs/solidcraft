@@ -1,0 +1,98 @@
+{
+  "en": {
+    "diagnostic.edge_between_faces": "edge where {first} meets {second}",
+    "diagnostic.edge_deleted_source": "edge from a deleted feature",
+    "diagnostic.edge_face_base": "base face of {feature}",
+    "diagnostic.edge_face_bottom": "bottom face of {feature}",
+    "diagnostic.edge_face_end": "end face of {feature}",
+    "diagnostic.edge_face_side": "side face of {feature}",
+    "diagnostic.edge_face_start": "start face of {feature}",
+    "diagnostic.edge_face_top": "top face of {feature}",
+    "diagnostic.edge_made_by": "edge made by {features}",
+    "diagnostic.edge_picked": "a picked edge"
+  },
+  "ar": {
+    "diagnostic.edge_between_faces": "الحافة حيث يلتقي {first} مع {second}",
+    "diagnostic.edge_deleted_source": "حافة من ميزة محذوفة",
+    "diagnostic.edge_face_base": "وجه القاعدة لـ {feature}",
+    "diagnostic.edge_face_bottom": "الوجه السفلي لـ {feature}",
+    "diagnostic.edge_face_end": "وجه النهاية لـ {feature}",
+    "diagnostic.edge_face_side": "الوجه الجانبي لـ {feature}",
+    "diagnostic.edge_face_start": "وجه البداية لـ {feature}",
+    "diagnostic.edge_face_top": "الوجه العلوي لـ {feature}",
+    "diagnostic.edge_made_by": "حافة أنشأتها {features}",
+    "diagnostic.edge_picked": "حافة محددة"
+  },
+  "de": {
+    "diagnostic.edge_between_faces": "Kante, an der {first} auf {second} trifft",
+    "diagnostic.edge_deleted_source": "Kante eines gelöschten Merkmals",
+    "diagnostic.edge_face_base": "Basisfläche von {feature}",
+    "diagnostic.edge_face_bottom": "Unterseite von {feature}",
+    "diagnostic.edge_face_end": "Endfläche von {feature}",
+    "diagnostic.edge_face_side": "Seitenfläche von {feature}",
+    "diagnostic.edge_face_start": "Startfläche von {feature}",
+    "diagnostic.edge_face_top": "Oberseite von {feature}",
+    "diagnostic.edge_made_by": "Kante, erstellt von {features}",
+    "diagnostic.edge_picked": "eine ausgewählte Kante"
+  },
+  "he": {
+    "diagnostic.edge_between_faces": "המקצוע שבו {first} פוגשת את {second}",
+    "diagnostic.edge_deleted_source": "מקצוע מתכונה שנמחקה",
+    "diagnostic.edge_face_base": "פאת הבסיס של {feature}",
+    "diagnostic.edge_face_bottom": "הפאה התחתונה של {feature}",
+    "diagnostic.edge_face_end": "פאת הסיום של {feature}",
+    "diagnostic.edge_face_side": "הפאה הצדדית של {feature}",
+    "diagnostic.edge_face_start": "פאת ההתחלה של {feature}",
+    "diagnostic.edge_face_top": "הפאה העליונה של {feature}",
+    "diagnostic.edge_made_by": "מקצוע שנוצר על ידי {features}",
+    "diagnostic.edge_picked": "מקצוע שנבחר"
+  },
+  "ja": {
+    "diagnostic.edge_between_faces": "{first}と{second}が接するエッジ",
+    "diagnostic.edge_deleted_source": "削除されたフィーチャーのエッジ",
+    "diagnostic.edge_face_base": "{feature}のベース面",
+    "diagnostic.edge_face_bottom": "{feature}の底面",
+    "diagnostic.edge_face_end": "{feature}の終了面",
+    "diagnostic.edge_face_side": "{feature}の側面",
+    "diagnostic.edge_face_start": "{feature}の開始面",
+    "diagnostic.edge_face_top": "{feature}の上面",
+    "diagnostic.edge_made_by": "{features}で作成されたエッジ",
+    "diagnostic.edge_picked": "選択されたエッジ"
+  },
+  "ko": {
+    "diagnostic.edge_between_faces": "{first}와(과) {second}이(가) 만나는 모서리",
+    "diagnostic.edge_deleted_source": "삭제된 피처의 모서리",
+    "diagnostic.edge_face_base": "{feature}의 기준 면",
+    "diagnostic.edge_face_bottom": "{feature}의 아랫면",
+    "diagnostic.edge_face_end": "{feature}의 끝 면",
+    "diagnostic.edge_face_side": "{feature}의 옆면",
+    "diagnostic.edge_face_start": "{feature}의 시작 면",
+    "diagnostic.edge_face_top": "{feature}의 윗면",
+    "diagnostic.edge_made_by": "{features}(으)로 만든 모서리",
+    "diagnostic.edge_picked": "선택한 모서리"
+  },
+  "vi": {
+    "diagnostic.edge_between_faces": "cạnh nơi {first} gặp {second}",
+    "diagnostic.edge_deleted_source": "cạnh từ một tính năng đã xóa",
+    "diagnostic.edge_face_base": "mặt đế của {feature}",
+    "diagnostic.edge_face_bottom": "mặt dưới của {feature}",
+    "diagnostic.edge_face_end": "mặt cuối của {feature}",
+    "diagnostic.edge_face_side": "mặt bên của {feature}",
+    "diagnostic.edge_face_start": "mặt đầu của {feature}",
+    "diagnostic.edge_face_top": "mặt trên của {feature}",
+    "diagnostic.edge_made_by": "cạnh do {features} tạo ra",
+    "diagnostic.edge_picked": "một cạnh đã chọn"
+  },
+  "zh": {
+    "diagnostic.edge_between_faces": "{first}与{second}相交的边",
+    "diagnostic.edge_deleted_source": "来自已删除特征的边",
+    "diagnostic.edge_face_base": "{feature}的基准面",
+    "diagnostic.edge_face_bottom": "{feature}的底面",
+    "diagnostic.edge_face_end": "{feature}的终止面",
+    "diagnostic.edge_face_side": "{feature}的侧面",
+    "diagnostic.edge_face_start": "{feature}的起始面",
+    "diagnostic.edge_face_top": "{feature}的顶面",
+    "diagnostic.edge_made_by": "由{features}创建的边",
+    "diagnostic.edge_picked": "所选的边"
+  }
+}

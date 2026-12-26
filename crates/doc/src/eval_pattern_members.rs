@@ -39,12 +39,17 @@ fn role_curves(lineage: &crate::lineage::Lineage, curves: &mut BTreeSet<String>)
 pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Option<PatternMemberKey>>> {
     match &src.kind {
         FeatureKind::Hole { .. } => Ok(hole_keys(st, src)),
-        FeatureKind::Fillet { .. }
+        FeatureKind::Combine { .. } => combine_keys(doc, st, src),
+        // A separate rib or web is one fitted tool, however many walls it has. It is not built here:
+        // a Combine may have joined it to the part since, and it would then lie inside the part.
+        FeatureKind::Rib { new_body: true, .. }
+        | FeatureKind::Fillet { .. }
         | FeatureKind::Chamfer { .. }
         | FeatureKind::OffsetFace { .. }
         | FeatureKind::Thread { .. }
         | FeatureKind::Draft { .. }
         | FeatureKind::DeleteFace { .. }
+        | FeatureKind::SheetFlange { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
         | FeatureKind::Remove { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
@@ -73,6 +78,24 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
             Ok(tool_keys(st, src, &one_body_tools(src, tools)?))
         }
     }
+}
+
+/// One key per tool Combine `src` combines, none of them selectable on its own (as for any
+/// constructor of several tools). They are counted, not built: `st` comes after the Combine,
+/// which has removed the tools it did not keep, and the copies take them from before it ran.
+/// The tools its copies leave out are not counted, and a Combine its copies refuse is refused
+/// here too, with the same message ([`combine_copy_refusal`], [`combine_copy_leaves_out`]).
+pub(super) fn combine_keys(doc: &Document, st: &ModelState, src: &Feature) -> Result<Vec<Option<PatternMemberKey>>> {
+    combine_copy_refusal(src)?;
+    let FeatureKind::Combine { tools, tool_features, .. } = &src.kind else { return Ok(Vec::new()) };
+    let named = tools.iter().filter(|t| st.body(&t.0).is_some() || !combine_copy_leaves_out(doc, src, st, &t.0));
+    let mut names: BTreeSet<&str> = named.map(|t| t.0.as_str()).collect();
+    // The bodies of a feature picked as a tool, by the names it recorded, without repeats, as
+    // `resolve_body_inputs` takes them.
+    for id in tool_features.iter().filter(|id| doc.feature(id.0).is_some_and(|feature| !feature.suppressed)) {
+        names.extend(st.feature_bodies.get(&id.0).into_iter().flatten().map(String::as_str));
+    }
+    Ok(vec![None; names.len()])
 }
 
 /// Exact constructor roles must match one complete source boundary. Partial intersection
@@ -169,7 +192,7 @@ pub fn pattern_member_catalogue_at(
     copier: Option<usize>,
 ) -> Result<crate::PatternCatalogue> {
     let vals = doc.evaluation_values();
-    let sources = super::PatternSources { features, bodies, placements, seed: None, copier };
+    let sources = super::PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();

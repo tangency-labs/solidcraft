@@ -77,11 +77,11 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
-    /// A union of solids whose result leaves the vertex `at` of an operand outside its
+    /// A union of solids whose result leaves the point `at` of an operand's boundary outside its
     /// material, though a union holds all of both: the result lost material of that operand,
     /// and an intersection of the operands was missed (#35905).
     UnionLostMaterial {
-        /// The operand's vertex the result must hold.
+        /// The operand's vertex, or the middle of its closed edge, the result must hold.
         at: [f64; 3],
     },
     /// A difference or intersection of solids that came back as its first operand whole, though
@@ -89,6 +89,13 @@ pub enum Error {
     /// must run: an intersection of the operands was missed (tangency-labs/solidcraft#37976).
     ToolMissed {
         /// The second operand's vertex inside the result.
+        at: [f64; 3],
+    },
+    /// A difference or intersection of solids that lost a whole piece: the vertex `at` of an
+    /// operand, clear of the other and on the side the operation keeps, lies on a piece that the
+    /// result marks as void (tangency-labs/solidcraft#39048).
+    PieceLost {
+        /// The operand's vertex on the lost piece.
         at: [f64; 3],
     },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
@@ -213,6 +220,13 @@ pub enum Error {
     /// though that edge would be left sharp or one ball fits both: that edge.
     StripEdgeLeftSharp {
         /// The middle of the edge that would be left sharp.
+        at: Option<[f64; 3]>,
+    },
+    /// A round of an end edge of a narrow strip whose two long edges are rounded with it, where
+    /// their rounds take the strip away and leave some of what the end edge's own round would
+    /// take: that end edge.
+    StripEndLeftOver {
+        /// The middle of the end edge.
         at: Option<[f64; 3]>,
     },
     /// Chamfers of the two long edges of a narrow strip that would take away all the material a
@@ -527,6 +541,26 @@ pub enum Error {
     /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
     /// the profile (#31048). Status `SM_ERR`.
     AxisNormalToProfile,
+    /// A partial revolution that brings a straight profile edge back within the intersection
+    /// tolerance of where it started, along its whole length (the kernel's
+    /// `PrimitiveFailure::TurnClosesInsideTolerance`): that edge's side face would have its start
+    /// and end boundaries coincident, which the surface check refuses, so no valid solid of that
+    /// angle exists. The turn named by `builds`, or a whole turn, builds (#32255). Status
+    /// `SM_ERR`.
+    TurnClosesInsideTolerance {
+        /// The caller's angle, in degrees.
+        angle: f64,
+        /// The distance from the axis of the edge's farther end.
+        distance: f64,
+        /// How far that end comes back from where it started.
+        gap: f64,
+        /// The tolerance the gap is within: the two boundaries' zone tolerances summed.
+        tolerance: f64,
+        /// The angle, in degrees and with its sign, from which the edge comes back farther than
+        /// the tolerance: at most this near a whole turn, at least this near none, either way
+        /// round. 360 (with the caller's sign) when no partial turn does.
+        builds: f64,
+    },
     /// A loft between sections that have different numbers of loops (the kernel's
     /// `PrimitiveFailure::SectionLayersDiffer`): a section with a hole cannot be skinned to one
     /// without (#31048). Status `SM_ERR`.
@@ -803,6 +837,46 @@ impl Error {
         )
     }
 
+    /// True where the error stands for status 1007 (`SM_ERR_INVALID_INPUT`) and says no more: an
+    /// input the kernel, or one of ops' own checks (a measure or a box that is not finite),
+    /// rejected without a reason. [`Error::Refused`] is the same answer with its reason. A
+    /// caller that words this case itself asks this rather than comparing with
+    /// [`INVALID_INPUT`], so it stays correct when the status leaves the error (RFC 0024 §7.3,
+    /// §7.4).
+    #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
+    pub const fn is_input_rejected_without_reason(&self) -> bool {
+        matches!(self, Error::Status(INVALID_INPUT))
+    }
+
+    /// True where the error stands for status 1001 (`SM_ERR`): the operation failed, as a bare
+    /// status, as a kernel failure that names where the kernel stopped
+    /// ([`Error::NoSectorForNewEdgeuse`]) or as a blend failure that keeps the kernel's statement
+    /// ([`Error::BlendFailed`]), and no size or input to change is named. A caller that then
+    /// looks for a size that does build (a chamfer too large for the faces beside its edges can
+    /// fail this way) asks this rather than matching the number, so it stays correct when the
+    /// status leaves the error (RFC 0024 §7.3, §7.4).
+    #[must_use]
+    #[allow(deprecated)] // the status variant this predicate stands in for
+    pub const fn is_failed_operation(&self) -> bool {
+        use solidcore::error::SM_ERR;
+        matches!(self.generic_status(), Some(SM_ERR))
+            || matches!(self, Error::BlendFailed { status: SM_ERR, .. })
+    }
+
+    /// The status a caller whose own error still has a status variant passes on for this error,
+    /// or `None` where the error has a type of its own: [`passed_status`] with ops' error in
+    /// hand instead of the kernel's. It is for carrying the status on, never for deciding by it
+    /// (the predicates above do that), and goes when the status variant goes (RFC 0024 §7.4).
+    #[must_use]
+    #[allow(deprecated)] // the status variant this reads for a caller
+    pub const fn passed_status(&self) -> Option<i32> {
+        match self {
+            Error::Status(status) => Some(*status),
+            _ => None,
+        }
+    }
+
     /// The code of the ops call `call` failing with this error, a failure ops decided itself:
     /// kind [`FailureCode::OPS`], the variant's [`Error::name`] as its operation, unclassed.
     #[must_use]
@@ -835,6 +909,7 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
+            Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -848,6 +923,7 @@ impl Error {
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
@@ -891,6 +967,7 @@ impl Error {
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::AxisNormalToProfile => "AxisNormalToProfile",
+            Error::TurnClosesInsideTolerance { .. } => "TurnClosesInsideTolerance",
             Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
@@ -966,6 +1043,7 @@ impl Error {
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
+            | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1013,8 +1091,10 @@ impl Error {
             }
             // a thinner wall (the largest a fold leaves is a radius the kernel found, not one it
             // proved), a shallower draft, a section within its arc's radius; an angle's bound
-            // names no measure yet
+            // names no measure yet; a revolve's turn: another angle, which the refusal names, or
+            // a whole turn
             Error::StripEdgeLeftSharp { .. }
+            | Error::StripEndLeftOver { .. }
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
@@ -1024,7 +1104,8 @@ impl Error {
                 ..
             }
             | Error::SectionPastCorner { .. }
-            | Error::ChamferAngleTooLarge { .. } => SOME_SIZE,
+            | Error::ChamferAngleTooLarge { .. }
+            | Error::TurnClosesInsideTolerance { .. } => SOME_SIZE,
             Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
                 what: InputChange::AlsoBlend {
                     edge: Some(*continues_into),
@@ -1047,6 +1128,7 @@ impl Error {
                 | OffsetRefusal::FaceCloses { .. }
                 | OffsetRefusal::DraftClosesWall { .. }
                 | OffsetRefusal::LoopGapUncertified
+                | OffsetRefusal::LoopGapOpen { .. }
                 | OffsetRefusal::TangentGapUncertified
                 | OffsetRefusal::VoidsTouch { .. }
                 | OffsetRefusal::Unsound { .. }
@@ -1081,7 +1163,9 @@ impl Error {
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
                 | OffsetRefusal::SheetOffsetEmpty { .. }
-                | OffsetRefusal::DraftConeCloses => SOME_SIZE,
+                | OffsetRefusal::DraftConeCloses
+                | OffsetRefusal::DraftBeyondHinge { .. }
+                | OffsetRefusal::DraftLeansPastSquare { .. } => SOME_SIZE,
                 // no wall size helps (the face bends nowhere the kernel's sizing looked); the
                 // extension is the kernel's, not a size the caller asks
                 OffsetRefusal::NotCertified { .. }
@@ -1149,7 +1233,7 @@ impl Error {
 }
 
 /// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
-/// Both read the same message; which a cut reaches first can differ by platform.
+/// The first two read the same message; which a cut reaches first can differ by platform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OpenLoop {
@@ -1164,6 +1248,16 @@ pub enum OpenLoop {
         edge: u32,
         /// Whether they are the second operand's.
         in_other: bool,
+        /// Whether the Boolean left out an edge of the intersection it could not place on
+        /// its faces before it refused ([`OpenLoop::edge_left_out`]).
+        edge_left_out: bool,
+    },
+    /// The loop closes, but round one piece of the cut only: a separate piece of one operand is
+    /// on the wrong side of the other, and the result is wrong at `at`
+    /// (tangency-labs/solidcraft#39067). It has its own message.
+    PieceMisplaced {
+        /// The point, on the piece.
+        at: [f64; 3],
     },
     /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
     /// face imprint certifies, or give the edge a tolerance that covers its length (the
@@ -1175,7 +1269,31 @@ pub enum OpenLoop {
         /// certified upper bound on the edge's covered length (the tolerance that would
         /// cover it, not its measured length).
         limit: f64,
+        /// Whether the Boolean left out an edge of the intersection it could not place on
+        /// its faces before it refused ([`OpenLoop::edge_left_out`]).
+        edge_left_out: bool,
     },
+}
+
+impl OpenLoop {
+    /// Not upstream (#35699): what [`Error::LoopLeftOpen`] adds to its message when the
+    /// Boolean had left out an edge of the intersection it could not place on its faces (the
+    /// kernel's `BooleanFailure::IntersectionEdgeLeftOut` in the refusal's causes): where
+    /// the loop was left open.
+    pub const EDGE_LEFT_OUT: &'static str = "it was left open where an edge of the \
+        intersection could not be placed on the faces it lies in, so that edge was left out \
+        of the cut";
+
+    /// Whether the Boolean had left out an edge of the intersection it could not place on
+    /// its faces when it refused: the gap the loop is left open at is that edge.
+    #[must_use]
+    pub const fn edge_left_out(&self) -> bool {
+        match *self {
+            OpenLoop::SectorsDisagree { edge_left_out, .. }
+            | OpenLoop::EdgeOverreaches { edge_left_out, .. } => edge_left_out,
+            OpenLoop::PieceMisplaced { .. } => false,
+        }
+    }
 }
 
 /// Why the kernel refuses an offset or a draft ([`Error::OffsetRefused`]), as its
@@ -1290,6 +1408,24 @@ pub enum OffsetRefusal {
     /// A drafted cone whose neutral plane is at or past its apex, so its radius on the neutral
     /// plane is not positive and there is no hinge circle.
     DraftNeutralPlanePastApex,
+    /// A drafted plane whose line on the neutral plane (its hinge) makes too small an angle
+    /// with the pull for the draft: no turn about it gives the face its own lean plus the
+    /// draft angle. `largest` is the largest draft angle it can turn by, radians, signed as
+    /// asked: an upper limit for the face, not shown to build the body.
+    DraftBeyondHinge {
+        /// The largest draft angle the face can turn by about its hinge, radians, signed as
+        /// asked.
+        largest: f64,
+    },
+    /// A drafted plane whose own lean plus the draft angle reaches a right angle to the pull,
+    /// so the face would tip past square to it. `largest` is the largest draft angle that
+    /// keeps it below, radians, signed as asked: an upper limit for the face, not shown to
+    /// build the body.
+    DraftLeansPastSquare {
+        /// The largest draft angle that keeps the face below square to the pull, radians,
+        /// signed as asked.
+        largest: f64,
+    },
     /// How far the surfaces beside an edge or at a vertex of the face must be extended to
     /// meet has no certified bound (a pair or corner of kinds it does not bound yet): refused
     /// before anything changed.
@@ -1297,6 +1433,18 @@ pub enum OffsetRefusal {
     /// An offset face has a gap in its loops, and the segment that would bridge it is not
     /// established within tolerance.
     LoopGapUncertified,
+    /// Two faces that meet at a corner have offsets that do not: the segment across the gap
+    /// between them lies `off` from the refused face's offset, more than `tolerance`
+    /// (solidcraft#37063).
+    LoopGapOpen {
+        /// The face across the edge that stops at the gap, by its record index, `None` where
+        /// the call's order does not hold it.
+        beside: Option<usize>,
+        /// How far the segment lies from the refused face's offset.
+        off: f64,
+        /// How far it may lie.
+        tolerance: f64,
+    },
     /// The moved face's new surface and a face beside it that stays (`side`) have no common
     /// point within `clear` of `vertex`, where their edge ends: their meeting turns back short
     /// of it (a notch's wall passed by a drafted side), so no extension of that face reaches
@@ -1587,10 +1735,36 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::DraftNeutralPlanePastApex => {
                 write!(f, "the neutral plane is at or past a drafted cone's apex")
             }
+            OffsetRefusal::DraftBeyondHinge { largest } => write!(
+                f,
+                "a drafted plane's line on the neutral plane is too near the pull for the draft \
+                 angle; the face can turn by at most {largest} rad"
+            ),
+            OffsetRefusal::DraftLeansPastSquare { largest } => write!(
+                f,
+                "a drafted plane's own lean plus the draft angle reaches a right angle to the \
+                 pull; a draft angle of at most {largest} rad keeps it below"
+            ),
             OffsetRefusal::ReachUncertified => {
                 write!(
                     f,
                     "how far its neighbours extend to meet it has no certified bound"
+                )
+            }
+            OffsetRefusal::LoopGapOpen {
+                beside,
+                off,
+                tolerance,
+            } => {
+                write!(f, "its offset no longer meets the offset of ")?;
+                match beside {
+                    Some(beside) => write!(f, "face {beside}")?,
+                    None => write!(f, "the face beside it")?,
+                }
+                write!(
+                    f,
+                    " at their corner: a bridge across the gap is {off} off, past the \
+                     tolerance {tolerance}"
                 )
             }
             OffsetRefusal::LoopGapUncertified => {
@@ -1795,6 +1969,15 @@ pub enum Unsoundness {
         /// The largest tolerance its certificate allows.
         bound: f64,
     },
+    /// A face of the body has a parameter domain of no area (a point, or no width in u or v),
+    /// on a surface of the kind `surface` names ("cylinder", "plane", ...): no record of the
+    /// body is valid (solidcraft#35746).
+    FaceWithoutArea {
+        /// The face's surface kind, in words.
+        surface: &'static str,
+    },
+    /// An edge of the body has an empty parameter interval: no record of the body is valid.
+    EdgeWithoutInterval,
 }
 
 impl std::fmt::Display for Unsoundness {
@@ -1809,6 +1992,8 @@ impl std::fmt::Display for Unsoundness {
             Unsoundness::NotManifoldSolid => K::NotManifoldSolid,
             Unsoundness::VolumeNotPositive => K::VolumeNotPositive,
             Unsoundness::VolumeUndecided => K::VolumeUndecided,
+            Unsoundness::FaceWithoutArea { surface } => K::FaceWithoutArea { surface },
+            Unsoundness::EdgeWithoutInterval => K::EdgeWithoutInterval,
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,
@@ -2043,11 +2228,15 @@ impl std::fmt::Display for Error {
             ),
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
-                "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
+                "the union lost material: the operand's point ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
             ),
             Error::ToolMissed { at: [x, y, z] } => write!(
                 f,
                 "the result is the first body unchanged, but the second body's vertex ({x}, {y}, {z}) lies inside it: an intersection was missed"
+            ),
+            Error::PieceLost { at: [x, y, z] } => write!(
+                f,
+                "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
@@ -2156,6 +2345,13 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::StripEndLeftOver { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the long edges of the narrow face it ends: their rounds take that face away and leave a piece of this edge sharp; leave this edge out, or use a smaller radius")
             }
             Error::ChamferUnderBoss { at } => {
                 write!(f, "the chamfer would take away all the material under the boss")?;
@@ -2280,14 +2476,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
-            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+            Error::BandFeatureLost { kind, at } => {
+                // rounding only (3.7e-16) reads as 0, not as a coordinate or -0.000
+                let [x, y, z] = at.map(|c| if c.abs() < 1e-9 { 0.0 } else { c });
                 let what = match kind {
                     crate::blend::BandFeatureKind::Hole => "hole",
                     crate::blend::BandFeatureKind::Boss => "boss",
                 };
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the round would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: round it smaller, or make the {what} after the round"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),
@@ -2304,10 +2502,18 @@ impl std::fmt::Display for Error {
                 "the body was changed by another call while this one was built: nothing was changed"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
-            // one message for both: which a cut reaches first can differ by platform
-            Error::LoopLeftOpen(_) => f.write_str(
-                solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
+            Error::LoopLeftOpen(OpenLoop::PieceMisplaced { at: [x, y, z] }) => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at ({x:.4}, {y:.4}, {z:.4}): the result would keep or lose it whole. Move one of the bodies very slightly and try again"
             ),
+            // one message for both others: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(open) => {
+                f.write_str(solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN)?;
+                if open.edge_left_out() {
+                    write!(f, "; {}", OpenLoop::EDGE_LEFT_OUT)?;
+                }
+                Ok(())
+            }
             Error::OperandSelfIntersects {
                 face_a,
                 face_b,
@@ -2339,6 +2545,31 @@ impl std::fmt::Display for Error {
                 "the revolution axis is square to the profile's plane, so the turn keeps \
                  the profile in that plane and encloses no volume",
             ),
+            Error::TurnClosesInsideTolerance {
+                angle,
+                distance,
+                gap,
+                tolerance,
+                builds,
+            } => {
+                write!(
+                    f,
+                    "turning {angle} degrees brings a profile edge {distance} from the axis back \
+                     {gap:.7} from where it started, within the tolerance {tolerance}: "
+                )?;
+                // the angle's sign is the caller's: the bound is the same either way round
+                let turn = builds.abs();
+                if turn >= 360.0 {
+                    f.write_str(
+                        "no partial turn builds: the edge is too near the axis to come back past \
+                         the tolerance",
+                    )
+                } else if turn < angle.abs() {
+                    write!(f, "turn at most {turn} degrees either way, or a whole turn")
+                } else {
+                    write!(f, "turn at least {turn} degrees either way")
+                }
+            }
             Error::SectionLayersDiffer { first, this } => write!(
                 f,
                 "the sections have different numbers of loops: {first} in the first, {this} in this one"
@@ -2620,10 +2851,27 @@ fn typed(e: SolidError) -> Error {
             )
         ) =>
         {
+            // an edge of the intersection left out before the refusal (#35699)
+            let edge_left_out = std::iter::successors(Some(&e), |e| e.cause()).any(|c| {
+                matches!(
+                    c.boolean_failure(),
+                    Some(BooleanFailure::IntersectionEdgeLeftOut)
+                )
+            });
             match e.boolean_failure() {
                 Some(&BooleanFailure::EdgeMergeOverreaches { needed, limit }) => {
-                    Error::LoopLeftOpen(OpenLoop::EdgeOverreaches { needed, limit })
+                    Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                        needed,
+                        limit,
+                        edge_left_out,
+                    })
                 }
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    misplaced: Some(at),
+                    ..
+                }) => Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                }),
                 Some(&BooleanFailure::LoopLeftOpenAcrossCut {
                     face,
                     edge,
@@ -2633,6 +2881,7 @@ fn typed(e: SolidError) -> Error {
                     face: face.index(),
                     edge: edge.index(),
                     in_other,
+                    edge_left_out,
                 }),
                 _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
             }
@@ -2671,6 +2920,7 @@ fn typed(e: SolidError) -> Error {
             Some(
                 PrimitiveFailure::AxisNormalToProfile
                     | PrimitiveFailure::SectionLayersDiffer { .. }
+                    | PrimitiveFailure::TurnClosesInsideTolerance { .. }
             )
         ) =>
         {
@@ -2678,6 +2928,19 @@ fn typed(e: SolidError) -> Error {
                 Some(&PrimitiveFailure::SectionLayersDiffer { first, this }) => {
                     Error::SectionLayersDiffer { first, this }
                 }
+                Some(&PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                }) => Error::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                },
                 _ => Error::AxisNormalToProfile,
             }
         }
@@ -2833,6 +3096,47 @@ mod named_primitive_refusal_tests {
             )
             .into_error(),
         )
+    }
+
+    #[test]
+    fn a_turn_closing_inside_the_tolerance_at_some_corners_is_refused_by_name() {
+        let e = typed(PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: 359.9999,
+            distance: 10.0,
+            gap: 1.75e-5,
+            tolerance: 2e-5,
+            builds: 359.999885,
+        });
+        assert_eq!(
+            e,
+            Error::TurnClosesInsideTolerance {
+                angle: 359.9999,
+                distance: 10.0,
+                gap: 1.75e-5,
+                tolerance: 2e-5,
+                builds: 359.999885,
+            }
+        );
+        assert!(!e.is_generic_kernel_failure());
+        assert_eq!(
+            e.to_string(),
+            "turning 359.9999 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+             where it started, within the tolerance 0.00002: turn at most 359.999885 degrees \
+             either way, or a whole turn"
+        );
+        let turned_back = typed(PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: -0.0001,
+            distance: 10.0,
+            gap: 1.75e-5,
+            tolerance: 2e-5,
+            builds: -0.000115,
+        });
+        assert_eq!(
+            turned_back.to_string(),
+            "turning -0.0001 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+             where it started, within the tolerance 0.00002: turn at least 0.000115 degrees either \
+             way"
+        );
     }
 
     #[test]
@@ -3245,6 +3549,44 @@ mod no_answer_tests {
         assert_eq!(is_no_answer(&stage(mid.clone())), by_status(&stage(mid)));
     }
 
+    /// The two causes a caller acts on that are still a status number, and the status a caller
+    /// passes on: each true of its own number alone, bare or, for a failed operation, on a blend
+    /// failure, and none of a typed refusal.
+    #[test]
+    #[allow(deprecated)] // the predicates are tested on the variant they stand in for
+    fn a_rejected_input_and_a_failed_operation_are_told_by_their_own_status() {
+        let blend = |status| Error::BlendFailed {
+            class: solidcore::error::ErrorKind::Failed,
+            status,
+            phrase: "x".into(),
+        };
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT, 1006, 1025, -1, 0] {
+            let bare = Error::Status(code);
+            assert_eq!(bare.passed_status(), Some(code));
+            assert_eq!(
+                bare.is_input_rejected_without_reason(),
+                code == SM_ERR_INVALID_INPUT
+            );
+            assert_eq!(bare.is_failed_operation(), code == SM_ERR);
+            assert_eq!(blend(code).passed_status(), None);
+            assert!(!blend(code).is_input_rejected_without_reason());
+            assert_eq!(blend(code).is_failed_operation(), code == SM_ERR);
+        }
+        // named by where the kernel stopped, and still a failed operation
+        let named = Error::NoSectorForNewEdgeuse;
+        assert!(named.is_failed_operation() && !named.is_input_rejected_without_reason());
+        assert_eq!(named.passed_status(), None);
+        let refused = Error::Refused {
+            operation: OP,
+            reason: "x",
+        };
+        for e in [refused, Error::NoRoom, Error::NotSolid, Error::Cancelled] {
+            assert_eq!(e.passed_status(), None, "{e:?}");
+            assert!(!e.is_input_rejected_without_reason(), "{e:?}");
+            assert!(!e.is_failed_operation(), "{e:?}");
+        }
+    }
+
     #[test]
     #[allow(deprecated)] // the predicate is tested on the variant it stands in for
     fn a_generic_kernel_failure_is_the_status_variant_and_nothing_else() {
@@ -3569,6 +3911,8 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
+            // a piece was marked as void: the kernel's fault
+            (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
@@ -3666,6 +4010,7 @@ mod remedy_tests {
                 None,
             ),
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
@@ -3930,11 +4275,28 @@ mod remedy_tests {
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
             (Error::AxisNormalToProfile, None),
+            (
+                Error::TurnClosesInsideTolerance {
+                    angle: 359.9999,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: 359.999885,
+                },
+                SOME_SIZE,
+            ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
+            (
+                Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [1.0, 2.0, 3.0],
+                }),
+                None,
+            ),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,
                     limit: 0.01,
+                    edge_left_out: false,
                 }),
                 None,
             ),
@@ -4092,9 +4454,25 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (offset(OffsetRefusal::DraftConeCloses), SOME_SIZE),
+            (
+                offset(OffsetRefusal::DraftBeyondHinge { largest: 0.1 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::DraftLeansPastSquare { largest: 0.2 }),
+                SOME_SIZE,
+            ),
             (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
             (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
             (offset(OffsetRefusal::LoopGapUncertified), UNSUPPORTED),
+            (
+                offset(OffsetRefusal::LoopGapOpen {
+                    beside: Some(1),
+                    off: 2e-3,
+                    tolerance: 1e-3,
+                }),
+                UNSUPPORTED,
+            ),
             (
                 offset(OffsetRefusal::SideMissesFace {
                     side: Some(2),
@@ -4392,5 +4770,85 @@ mod chamfer_angle_message_tests {
                 "{w}"
             );
         }
+    }
+}
+
+/// #35699: a Boolean refusal whose chain ends in an edge of the intersection the Boolean left
+/// out keeps ops' type and status (so the retries that read them run as before), and an open
+/// loop says where it was left open.
+#[cfg(test)]
+mod left_out_edge_tests {
+    use super::{status, Error, OpenLoop};
+    use solidcore::error::boolean::BooleanFailure;
+    use solidcore::error::topology::TopologyFailure;
+    use solidcore::error::Failure;
+    use solidcore::SolidError;
+
+    const OP: &str = "boolean::merge::p4::manifold_boolean";
+
+    /// `later` with the left-out edge at the root of its chain, as the merge keeps it.
+    fn rooted(later: Failure) -> SolidError {
+        let dropped = SolidError::topology(
+            "topology::proto_topology::p2::imprint_edge_definition",
+            TopologyFailure::NoFinalVertexAtEnd,
+        );
+        later
+            .caused_by(
+                Failure::new(OP, BooleanFailure::IntersectionEdgeLeftOut)
+                    .caused_by(dropped)
+                    .into_error(),
+            )
+            .into_error()
+    }
+
+    #[test]
+    fn an_open_loop_after_a_left_out_edge_says_where_it_was_left_open() {
+        let overreach = BooleanFailure::EdgeMergeOverreaches {
+            needed: 0.1,
+            limit: 0.01,
+        };
+        let plain = status(Failure::new(OP, overreach).into_error());
+        let named = status(rooted(Failure::new(OP, overreach)));
+        assert!(matches!(
+            plain,
+            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                edge_left_out: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            named,
+            Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
+                edge_left_out: true,
+                ..
+            })
+        ));
+        assert_eq!(plain.to_string(), BooleanFailure::LOOP_LEFT_OPEN);
+        assert_eq!(
+            named.to_string(),
+            format!(
+                "{}; {}",
+                BooleanFailure::LOOP_LEFT_OPEN,
+                OpenLoop::EDGE_LEFT_OUT
+            )
+        );
+        assert_eq!(
+            named.is_generic_kernel_failure(),
+            plain.is_generic_kernel_failure()
+        );
+    }
+
+    #[test]
+    fn a_bare_status_after_a_left_out_edge_stays_that_status() {
+        let later = || {
+            Failure::new(
+                "boolean::merge::p2::make_faceuse",
+                BooleanFailure::NoRadialEdgeUse,
+            )
+        };
+        let plain = status(later().into_error());
+        let named = status(rooted(later()));
+        assert_eq!(named, plain);
+        assert!(named.is_generic_kernel_failure());
     }
 }

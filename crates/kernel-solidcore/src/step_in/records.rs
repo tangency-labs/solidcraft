@@ -525,6 +525,24 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     Ok((records, noted))
 }
 
+/// `records` with the tolerance of each edge raised to a proved bound of the gap its record
+/// really has between the edge and a face it bounds, where that is more than its tolerance and at
+/// most `most` mm, and the edge's vertices raised with it
+/// ([`solidcore_ops::curve_gap::state_pcurve_gaps`]). For a body an earlier version built and saved
+/// with such a gap (#39228): the reader ([`checked_record_brep`]) takes a gap the record states,
+/// and refuses one it does not. `None` where nothing is to be raised, and where something else is
+/// wrong with the records, a gap has no proved bound or a larger one, or a vertex would reach its
+/// limit.
+#[must_use]
+pub fn records_stating_their_gaps(records: &ImportRecords, most: f64) -> Option<SharedRecords> {
+    let mut stated = records.clone();
+    let mut raised = 0usize;
+    for brep in stated.bodies.iter_mut().filter_map(|b| b.brep.as_mut()) {
+        raised = raised.saturating_add(solidcore_ops::curve_gap::state_pcurve_gaps(brep, most).ok()??);
+    }
+    (raised > 0).then(|| SharedRecords::new(stated))
+}
+
 /// Zero-allocation streaming sink that computes the `DefaultHasher` key, exact byte length and
 /// SHA-256 digest of serialised [`ImportRecords`] JSON in a single pass.
 struct DigestWriter {
