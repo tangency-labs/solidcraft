@@ -1057,18 +1057,39 @@ fn call_with_copy(
             };
             let mut s = copy_for_edit(&first()?)?;
             let (edges, order) = faces(&mut s, &p["edges"])?;
-            let flips: Option<Vec<bool>> = if p["flips"].is_null() {
-                None
+            let (edges, flips) = if p["flips"].is_null() {
+                (edges, None)
             } else {
-                let arr = p["flips"].as_array().ok_or_else(|| bad("flips"))?;
-                let mut v = Vec::with_capacity(arr.len());
-                for item in arr {
-                    v.push(item.as_bool().ok_or_else(|| bad("flips"))?);
+                let supplied = p["flips"]
+                    .as_array()
+                    .filter(|arr| arr.len() == edges.len())
+                    .and_then(|arr| arr.iter().map(Value::as_bool).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| bad("flips"))?;
+                if edges.iter().any(|&edge| edge >= order.edges.len()) {
+                    return Err(bad("edge outside record order"));
                 }
-                if v.len() != edges.len() {
-                    return Err(bad("flips"));
+                // The trace keeps every pick. The wrapper sends each edge once, in first-pick
+                // order, and refuses a repeat that asks for the other face.
+                let mut seen = BTreeMap::new();
+                let mut unique = Vec::new();
+                let mut flags = Vec::new();
+                for (edge, flip) in edges.into_iter().zip(supplied) {
+                    match seen.insert(edge, flip) {
+                        None => {
+                            unique.push(edge);
+                            flags.push(flip);
+                        }
+                        Some(was) if was != flip => {
+                            let e = solidcore_ops::Error::ChamferChainFlipDisagreement {
+                                edge,
+                                other: edge,
+                            };
+                            return Ok(Err(e.to_string()));
+                        }
+                        Some(_) => {}
+                    }
                 }
-                Some(v)
+                (unique, Some(flags))
             };
             let mut along = Vec::new();
             if let Some(flips) = flips {
@@ -6354,21 +6375,18 @@ fn chamfer_sides_replay_applies_flips_along_tangent_chain() {
     let back = edge_at(&rec, &|p| {
         (p[1] - 20.0).abs() < 1e-6 && (p[2] - 10.0).abs() < 1e-6
     });
-    let out = call(
-        &serde_json::json!({"op": "chamfer_sides", "params": {
-            "edges": {"picked": [{"index": front}, {"index": back}]},
-            "first": [0.0, 0.0, 1.0],
-            "distance": 1.0,
-            "second": {"distance": 3.0},
-            "flips": [false, true]
-        }}),
-        &mut [Slot {
-            body: block.clone(),
-            order: Some(order),
-        }],
-    )
-    .unwrap()
-    .unwrap();
+    let input = Slot {
+        body: block.clone(),
+        order: Some(order),
+    };
+    let mut step = serde_json::json!({"op": "chamfer_sides", "params": {
+        "edges": {"picked": [{"index": front}, {"index": back}]},
+        "first": [0.0, 0.0, 1.0],
+        "distance": 1.0,
+        "second": {"distance": 3.0},
+        "flips": [false, true]
+    }});
+    let out = call(&step, &mut [input.clone()]).unwrap().unwrap();
     let (made, _) = out.body.to_record().unwrap();
     let top_y: Vec<f64> = made
         .vertices
@@ -6382,6 +6400,19 @@ fn chamfer_sides_replay_applies_flips_along_tangent_chain() {
         (ymin - 1.0).abs() < 1e-6 && (ymax - 17.0).abs() < 1e-6,
         "top y bounds: ({ymin}, {ymax})"
     );
+
+    // Repeating the front pick must leave the back edge's flip with the back edge.
+    step["params"]["edges"]["picked"] =
+        serde_json::json!([{"index": front}, {"index": front}, {"index": back}]);
+    step["params"]["flips"] = serde_json::json!([false, false, true]);
+    let repeated = call(&step, &mut [input.clone()]).unwrap().unwrap();
+    assert_eq!(repeated.body.to_record().unwrap().0, made);
+    step["params"]["flips"][1] = serde_json::json!(true);
+    let refusal = solidcore_ops::Error::ChamferChainFlipDisagreement {
+        edge: front,
+        other: front,
+    };
+    assert!(matches!(call(&step, &mut [input]), Ok(Err(why)) if why == refusal.to_string()));
 
     // 2. Tangent chain across a rounded vertical corner with an equal-lean direction [1, 0, 0]:
     // on the front edge both top (+Z) and front (-Y) have 0 lean, while on the left edge top (+Z)

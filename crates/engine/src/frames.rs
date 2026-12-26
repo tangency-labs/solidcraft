@@ -1397,8 +1397,7 @@ struct Pick {
     frame: Mat,
 }
 
-/// How many picks of one command are remembered (a command takes few; a rebuild takes at most
-/// this many faces, so each of its picks is remembered).
+/// The default limit on remembered picks per command. A rebuild takes at most this many faces.
 pub(crate) const MAX_PICKS: usize = 4096;
 /// How many bodies may meet at one pick (an ambiguous pick names them).
 const MAX_PICK_BODIES: usize = 64;
@@ -1409,7 +1408,10 @@ fn remember(key: &'static str, local: Vec3, world: Vec3, names: Vec<String>, fra
     let bodies: Vec<String> = names.into_iter().take(MAX_PICK_BODIES).collect();
     PICKS.with(|picks| {
         let mut picks = picks.borrow_mut();
-        if picks.len() < MAX_PICKS {
+        // Chamfer maps `edges` first. Even a full selection can name every edge again in
+        // `flip_edges`, each with its own world point on the placed part.
+        let limit = if key == "flip_edges" { MAX_PICKS + crate::schema::MAX_EDGE_PICKS } else { MAX_PICKS };
+        if picks.len() < limit {
             picks.push(Pick { key, local, world, bodies, frame });
         }
     });

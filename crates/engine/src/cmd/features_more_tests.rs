@@ -8109,6 +8109,14 @@ fn chamfer_flip_edges_flips_picked_edges_individually() {
         .unwrap_err();
     assert!(err.to_string().contains("not one of `edges`"), "unexpected error: {err}");
 
+    // A full selection must leave room to remember B's flip pick. Without its world point
+    // the front edge at local [15, 0, 10] is ambiguous between A and B.
+    let front = [115.0, 0.0, 10.0];
+    let full = json!({"edges": vec![front; crate::schema::MAX_EDGE_PICKS], "distance": 1, "distance2": 3, "flip_edges": [front]});
+    s.execute("solid.chamfer", &full).unwrap();
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 3.0).abs() < 1e-4 && (ymax - 20.0).abs() < 1e-4, "full selection on B: ({ymin}, {ymax})");
+
     // 8. timeline.edit refuses changing `flip` on a chamfer with per-edge flips, and remaps
     // `edge_flips` when `edges` is reordered or trimmed without replacement flags.
     let mut s = Session::default();

@@ -1151,7 +1151,8 @@ pub fn list_row_flipped(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, 
     let label = egui::Rect::from_min_max(rect.min, egui::pos2((flip.left() - t.space_8).max(rect.left()), rect.bottom()));
     let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
     let row = if elided { row.backing_on_hover_text(text) } else { row };
-    let toggle = ui.push_id((key, "flip"), |ui| flip_side_button_at(ui, flip, flipped, tip)).inner;
+    // A second layout scope would add another gap to every row in the scrolling list.
+    let toggle = flip_side_button_at(ui, ui.scope_id().with(("flip_side", key)), flip, flipped, tip);
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
@@ -1170,9 +1171,9 @@ pub fn list_row_flipped(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, 
 
 /// A toggle button showing opposing horizontal swap arrows (⇄), painted in `accent` when active.
 /// Tokens: `hover, accent, accent_soft, control_radius, form_icon_inset, space_2, form_ink, form_dim`.
-fn flip_side_button_at(ui: &mut Ui, rect: egui::Rect, flipped: bool, label: &str) -> Response {
+fn flip_side_button_at(ui: &mut Ui, id: egui::Id, rect: egui::Rect, flipped: bool, label: &str) -> Response {
     let t = Tokens::get();
-    let response = ui.interact(rect, ui.scope_id().with("flip_side"), egui::Sense::click());
+    let response = ui.interact(rect, id, egui::Sense::click());
     if flipped {
         ui.painter().rect_filled(rect.shrink(1.0), t.control_radius, t.accent_soft);
     } else if response.hovered() {
