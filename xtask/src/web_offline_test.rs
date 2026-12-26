@@ -43,6 +43,10 @@
 //! 20. a sign-in in front of the app (everything redirects to another origin) while v6 is kept:
 //!     the launch shows the sign-in page, not the kept v6.
 //!
+//! Last, the page's own loading screen, with a wasm whose download breaks off halfway: twice, and
+//! the page puts the file together from the next download; every time, and it says so and offers
+//! **Try again**, which starts it once the network is back.
+//!
 //! The site is a small stand-in app (default) or a real web build (`--site dist/web`, after
 //! `trunk build --release`); a real build must hold the `sw.js` and `build.json` the generator
 //! writes for its files. Each build then gets its own `sw.js` and `build.json` from
@@ -1243,6 +1247,28 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     let t = launch(&mut cdp, "dev")?;
     wait_for(&mut cdp, &state_js, "no worker", |s| s["controlled"] == false && s["registered"] == 0)?;
     step("development build: starts from the network", t);
+
+    let broken = work.0.join("broken");
+    loading_page(root, &broken)?;
+    server.set(Mode::Breaks(broken.clone(), Arc::new(AtomicUsize::new(2))));
+    let t = Instant::now();
+    cdp.call("Page.navigate", json!({ "url": format!("http://127.0.0.1:{}{PREFIX}?broken=2", server.port) }))?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen says that it tries again", |s| {
+        s["search"] == "?broken=2" && s["text"].as_str().is_some_and(|text| text.contains("Trying again"))
+    })?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the wasm is whole after two broken downloads", |s| s["search"] == "?broken=2" && s["whole"] == true)?;
+    step("the wasm's download breaks off twice: the page asks again and has the whole file", t.elapsed());
+
+    server.set(Mode::Breaks(broken.clone(), Arc::new(AtomicUsize::new(usize::MAX))));
+    let t = Instant::now();
+    cdp.call("Page.navigate", json!({ "url": format!("http://127.0.0.1:{}{PREFIX}?broken=all", server.port) }))?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen gives up and offers Try again", |s| {
+        s["search"] == "?broken=all" && s["retry"] == true && s["text"].as_str().is_some_and(|text| text.contains("failed to start"))
+    })?;
+    server.set(Mode::Serve(broken));
+    cdp.eval("document.getElementById('solidcraft_retry').click()")?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "Try again starts it", |s| s["whole"] == true && s["retry"] == false)?;
+    step("it breaks off every time: the page says so, and Try again starts it", t.elapsed());
     println!("web-offline-test: passed");
     Ok(())
 }
@@ -1275,6 +1301,42 @@ const STATE_JS: &str = "(async () => {
     settled: await navigator.serviceWorker.getRegistration(scope).then((r) => Boolean(r && r.active && r.active.state === 'activated'
       && !r.installing && !r.waiting && navigator.serviceWorker.controller && navigator.serviceWorker.controller.state === 'activated')) };
 })()";
+
+/// What the page of [`loading_page`] shows, and whether it has the whole wasm (null until then).
+const LOADING_STATE_JS: &str = "({ search: location.search, whole: window.wholeWasm ?? null,
+    text: document.getElementById('solidcraft_progress_text').textContent, retry: !document.getElementById('solidcraft_retry').hidden })";
+
+/// The wasm of [`loading_page`]: named `app-` so that the browser keeps no copy of it (see `answer`),
+/// and every launch downloads it.
+const BREAKING_WASM: &str = "app-0123456789abcdef_bg.wasm";
+
+/// A page with the loading screen and scripts of the web app's own index.html, whose wasm is long
+/// enough to break off in the middle: an empty module with a custom section of known bytes.
+fn loading_page(root: &Path, dir: &Path) -> Result<(), String> {
+    const LENGTH: usize = 400_000;
+    let path = root.join("apps/solidcraft-web/index.html");
+    let html = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let screen = html.split_once("<div id=\"solidcraft_loading\">").and_then(|(_, rest)| rest.split_once("</body>"));
+    let (screen, _) = screen.ok_or("apps/solidcraft-web/index.html has no loading screen")?;
+    let app = format!(
+        "<script type=\"module\">
+          const bytes = new Uint8Array(await (await fetch('{BREAKING_WASM}')).arrayBuffer());
+          await WebAssembly.instantiate(bytes);
+          window.wholeWasm = bytes.length === {} && bytes.subarray(15).every((b, i) => b === i % 251);
+        </script>",
+        LENGTH + 15
+    );
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let page = format!("<!DOCTYPE html>\n<html lang=\"en\">\n<body>\n<div id=\"solidcraft_loading\">{screen}{app}\n</body>\n</html>\n");
+    std::fs::write(dir.join("index.html"), page).map_err(|e| format!("index.html: {e}"))?;
+    // The section's length counts its two bytes of name; in LEB128, padded to four bytes.
+    let length = LENGTH + 2;
+    let mut wasm = b"\0asm\x01\0\0\0\0".to_vec();
+    wasm.extend((0..4).map(|i| ((length >> (7 * i)) & 0x7f) as u8 | if i < 3 { 0x80 } else { 0 }));
+    wasm.extend([1, b'x']);
+    wasm.extend((0..LENGTH).map(|i| (i % 251) as u8));
+    std::fs::write(dir.join(BREAKING_WASM), wasm).map_err(|e| format!("{BREAKING_WASM}: {e}"))
+}
 
 /// How many files of `build` `next` changes: has with other bytes, or doesn't have.
 fn changed_by(build: &Path, next: &Path) -> Result<usize, String> {
@@ -1456,6 +1518,8 @@ enum Mode {
     SlowFiles(PathBuf, PathBuf),
     /// Like SlowFiles, but `index.html` fails at once (and isn't counted as asked for).
     FailFast(PathBuf),
+    /// Online, serving this build, but the connection drops halfway through a wasm this many times.
+    Breaks(PathBuf, Arc<AtomicUsize>),
     /// A sign-in in front of the app (an expired session): every request is redirected to
     /// SIGN_IN on another origin.
     SignIn,
@@ -1613,8 +1677,13 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     // connections ahead of use.
     let mode = if other { Mode::Serve(elsewhere.to_path_buf()) } else { shared.lock().map(|m| m.clone()).unwrap_or(Mode::Refuse) };
     let small = file.is_some_and(|f| ["build.json", "sw.js"].contains(&f));
+    let mut breaks = false;
     let (dir, flaky, slow_check) = match mode {
         Mode::Serve(dir) => (dir, false, false),
+        Mode::Breaks(dir, left) => {
+            breaks = file.is_some_and(|f| f.ends_with(".wasm")) && left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            (dir, false, false)
+        }
         Mode::Flaky(dir) => (dir, true, false),
         Mode::SlowCheck(dir) => (dir, false, true),
         Mode::SlowFiles(dir, next) => {
@@ -1688,7 +1757,8 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     };
     let head =
         format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n", body.len());
-    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+    let sent = if breaks { body.get(..body.len() / 2).unwrap_or_default() } else { &body };
+    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(sent));
 }
 
 // ---- Headless Chrome ----------------------------------------------------------------------------
