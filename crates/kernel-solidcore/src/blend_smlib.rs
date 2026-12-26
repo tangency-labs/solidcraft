@@ -988,6 +988,20 @@ mod imp {
                     ))
                 }
                 SmError::NoRoom => KernelError::TooLarge(format!("the {what} is larger than the faces beside its edges allow")),
+                // The same refusal, where the kernel names the corner no patch builds and the cause: the
+                // same first words, which the Fillet dialog and the search for a smaller radius read.
+                SmError::Refused(solidcore_ops::Error::SetbackUncertified { at, why, .. }) => {
+                    let corner = at.map(|[x, y, z]| format!("the corner at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_else(|| "a corner".into());
+                    let reach = match why {
+                        solidcore_ops::UncertifiedWhy::RailsReach { reach } => format!(" to {} mm", crate::blend::trimmed_mm(reach)),
+                        _ => String::new(),
+                    };
+                    KernelError::TooLarge(format!(
+                        "the {what} is larger than the faces beside its edges allow at {corner}: its rounds stop short of it for a patch that \
+                         joins them, and {}{reach}",
+                        why.words()
+                    ))
+                }
                 // Not a size a smaller radius fixes: solidcore builds no swept turn there.
                 SmError::TurnRefused { why, at, .. } => {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();

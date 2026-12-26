@@ -300,6 +300,7 @@ pub use error::Result;
 pub use error::RoomReason;
 pub use error::SolidTest;
 pub use error::Unblendable;
+pub use error::UncertifiedWhy;
 pub use error::Unsoundness;
 pub use faceted::faceted_volume;
 pub use foot_blend::foot_blend_body;

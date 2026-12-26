@@ -35,6 +35,58 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
     );
 }
 
+/// #13832: each cause the kernel gives for a corner no setback builds is the operation's own of
+/// that name, with the corner's vertex by its place; another refusal is none.
+#[test]
+fn a_corner_no_setback_builds_keeps_the_kernels_cause() {
+    use solidcore::blend::blend_refusal::SetbackUncertifiedWhy as Kernels;
+    use solidcore::error::SM_ERR;
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, solidcore::Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+    let vertex = b.vertex_list()[3];
+    let of =
+        |refusal: BlendRefusal| uncertified_corner(Names::of(&b), &refusal.error("op", SM_ERR));
+    for (why, want) in [
+        (Kernels::ConcaveFill, UncertifiedWhy::ConcaveFill),
+        (Kernels::ConvexFill, UncertifiedWhy::ConvexFill),
+        (Kernels::PastRoom, UncertifiedWhy::PastRoom),
+        (Kernels::PieceHoldsEdge, UncertifiedWhy::PieceHoldsEdge),
+        (Kernels::SpringLeaves, UncertifiedWhy::SpringLeaves),
+    ] {
+        let refusal = BlendRefusal::SetbackUncertified { vertex, why };
+        assert_eq!(of(refusal), Some((Some(3), want)));
+    }
+    assert_eq!(
+        of(BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach: 2.5 }),
+        Some((Some(3), UncertifiedWhy::RailsReach { reach: 2.5 }))
+    );
+    let least = BlendRefusal::SetbackTooShort {
+        vertex,
+        least: 2.5,
+        why: SetbackTooShortWhy::RailsCross,
+    };
+    assert_eq!(of(least), None);
+}
+
+/// #13832: of two sides refused without room, the answer is the first that names its corner,
+/// whichever side it is; where neither names one, the first.
+#[test]
+fn of_two_refusals_without_room_the_one_naming_its_corner_is_kept() {
+    let named = |vertex| Error::SetbackUncertified {
+        vertex: Some(vertex),
+        at: None,
+        why: UncertifiedWhy::ConvexFill,
+    };
+    let of = |first: Error, second: Error| {
+        clearer_no_room(Some(clearer_no_room(None, (first, 1))), (second, 2))
+    };
+    assert_eq!(of(Error::NoRoom, named(7)), (named(7), 2));
+    assert_eq!(of(named(7), Error::NoRoom), (named(7), 1));
+    assert_eq!(of(named(7), named(8)), (named(7), 1));
+    assert_eq!(of(Error::NoRoom, Error::NoRoom), (Error::NoRoom, 1));
+}
+
 /// A blend certificate that ran out of its work budget (the kernel's
 /// `BlendFailure::NotCertified`) is the operation's own refusal, naming no size: neither a bare
 /// status nor a fit.
