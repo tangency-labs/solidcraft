@@ -5009,7 +5009,7 @@ M30
         });
         let row = running(progress.clone());
         let status = row.importer_status.expect("a running importer has a status");
-        assert_eq!(status.text, "Importing with Dutchman...");
+        assert_eq!(status.text, "Importing with Dutchman…");
         assert_eq!(status.fraction, None);
 
         solidcraft_engine::doc::progress::watch(progress.clone(), || {
