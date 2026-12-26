@@ -126,12 +126,12 @@ fn a_sheet_trimmed_by_a_spline_thickens_to_six_faces() {
     assert_eq!(faces_volume(&mut s, "P").0, 6);
 }
 
-/// A wavy trim whose one side wall the check refuses: the wall is ruled between the cut's edge
-/// and its offset, and turns sharply at a span's end. It thickens with a wall per span. The
-/// sheet is flat, so the slab's volume is exactly its area, measured before Thicken, times the
-/// thickness.
+/// A wavy trim: ruled between the cut's edge and its offset, the side wall turned sharply at a
+/// span's end and was refused. The sheet is flat, so the wall is the edge moved straight along the
+/// thickness, one face, and the slab's volume is exactly its area, measured before Thicken, times
+/// the thickness.
 #[test]
-fn a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span() {
+fn a_wavy_trim_of_a_flat_sheet_thickens_with_one_wall_along_the_cut() {
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
     run(&mut s, "sketch.line", json!({"points": [[-25.35, 0], [25.35, 0]]}));
@@ -157,8 +157,8 @@ fn a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span() {
     let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
     run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": 2.47, "body_name": "P"}));
     let (faces, volume) = faces_volume(&mut s, "P");
-    // Two caps and the sheet's three straight sides are five faces; the cut has a wall per span.
-    assert!(faces > 6, "{faces}");
+    // Two caps, the sheet's three straight sides and the cut's one wall.
+    assert_eq!(faces, 6);
     assert!((volume - area * 2.47).abs() < 1e-6 * volume, "{volume} {area}");
 }
 
@@ -923,6 +923,26 @@ fn a_split_face_on_a_moved_part_saved_by_0_62_0_says_it_came_out_differently() {
     run(&mut opened, "edit.undo", json!({}));
     let a = body_faces(&mut opened, "Plate");
     assert!(a.len() == 7 && close(a[5], 2400.0) && close(a[6], 3600.0), "{a:?}");
+}
+
+/// `split-face-3d-arc-short-end-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// sheet above split by its cross-section at z = 15, drawn as a 3D arc stopping 0.005 mm short of
+/// each straight edge, which left a 0.005 mm edge at each end (#37174). Rebuilt, the cut is one
+/// edge of 29 · 2 asin(20/29) = 44.139 mm: with the two straight edges cut in two and the two end
+/// arcs, 7 edges, none shorter than the 15 mm half of a side.
+#[test]
+fn a_3d_split_curve_saved_just_short_by_0_69_0_rebuilds_without_slivers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-face-3d-arc-short-end-0.69.0.sc");
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    rebuilt.refresh();
+    let edges = run(&mut rebuilt, "model.edges", json!({"body": "Sheet"}))["edges"].as_array().cloned().unwrap_or_default();
+    let lengths: Vec<f64> = edges.iter().filter_map(|e| e["length"].as_f64()).collect();
+    assert_eq!(lengths.len(), 7, "{lengths:?}");
+    assert!(lengths.iter().all(|l| *l > 14.9), "{lengths:?}");
+    let cut = R * 2.0 * half();
+    assert_eq!(lengths.iter().filter(|l| close(**l, cut)).count(), 3, "{lengths:?}");
 }
 
 /// The areas of body `b`'s faces, smallest first.
