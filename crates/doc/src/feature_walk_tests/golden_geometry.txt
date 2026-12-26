@@ -8,6 +8,15 @@ frame_end_plate_mating
 frame_member_turn
 form
   moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
+surface_tspline
+  moves: attached[0].edges[0][0], attached[0].edges[0][1], attached[0].edges[0][2], attached[0].pins[0].edge[0], attached[0].pins[0].edge[1], attached[0].pins[0].edge[2], attached[0].pins[0].face[0], attached[0].pins[0].face[1], attached[0].pins[0].face[2], definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
+surface_tspline_curves
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
+surface_tspline_fill
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2], start.rim.corners[0].at[0], start.rim.corners[0].at[1], start.rim.corners[0].at[2], start.rim.edge_orders[0].edge[0], start.rim.edge_orders[0].edge[1], start.rim.edge_orders[0].edge[2], start.rim.edges[0][0], start.rim.edges[0][1], start.rim.edges[0][2], start.rim.edges[1][0], start.rim.edges[1][1], start.rim.edges[1][2]
+surface_tspline_replace
+  moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2], sewn.face.at[0], sewn.face.at[1], sewn.face.at[2], start.edge_orders[0].edge[0], start.edge_orders[0].edge[1], start.edge_orders[0].edge[2]
+  face points: [5, 5, 0]
 dogbone
   moves: along[0], along[2], edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
@@ -121,6 +130,9 @@ dome
 draft
   moves: faces[0][0], faces[0][1], faces[0][2], neutral.axis_dir[0], neutral.axis_dir[1], neutral.axis_origin[0], neutral.axis_origin[1], neutral.axis_origin[2], pull[0], pull[2]
   face points: [0, 0, 0]
+parting_draft
+  moves: exclude[0][0], exclude[0][1], exclude[0][2], normal[0], normal[2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
+  face points: [0, 0, 0]
 construction_plane
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
 construction_plane_square_to_line
@@ -138,7 +150,7 @@ construction_point_along
   moves: def.path.at[0], def.path.at[1], def.path.at[2]
 split_face
   moves: direction[0], direction[1], direction[2], faces[0][0], faces[0][1], faces[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
-  face points: [0, 0, 0]
+  face points: [0, 0, 0], [0, 0, 0]
 scale
   moves: origin[0], origin[1], origin[2]
 offset_face
@@ -154,6 +166,9 @@ delete_face
 bounding_solid
 pipe
 cable_body
+solid_sweep
+  moves: axis[0], axis[1], axis[2], origin[0], origin[1], origin[2]
+  placement: solid_sweep.x, solid_sweep.y, solid_sweep.z
 frame_member
   moves: pairs[0].b.at[0], pairs[0].b.at[1], pairs[0].b.at[2]
 frame_member_sketch
@@ -276,11 +291,16 @@ surface_fair
 surface_rebuild
   moves: faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
+surface_from_net
+  moves: net.control_points[0][0][0], net.control_points[0][0][1], net.control_points[0][0][2], net.control_points[0][1][0], net.control_points[0][1][1], net.control_points[0][1][2], net.control_points[1][0][0], net.control_points[1][0][1], net.control_points[1][0][2], net.control_points[1][1][0], net.control_points[1][1][1], net.control_points[1][1][2]
+edit_face
+  moves: driven[0].by[0], driven[0].by[1], driven[0].by[2], face[0], face[1], face[2], field.vectors[2][0], field.vectors[2][2], field.vectors[3][0], field.vectors[3][2]
+  face points: [0, 0, 0]
 surface_morph
   moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2], projection.dir[0], projection.dir[1]
   face points: [0, 0, 0]
 unstitch
-  moves: faces[0][0], faces[0][1], faces[0][2]
+  moves: edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
 reverse_normal
   moves: faces[0][0], faces[0][1], faces[0][2]
 surface_untrim
@@ -292,6 +312,7 @@ surface_extend_to_plane
   moves: edges[0][0], edges[0][1], edges[0][2], up_to.plane.axis_dir[0], up_to.plane.axis_dir[1], up_to.plane.axis_origin[0], up_to.plane.axis_origin[1], up_to.plane.axis_origin[2]
 surface_extend_to_face
   moves: edges[0][0], edges[0][1], edges[0][2], up_to.face.point[0], up_to.face.point[1], up_to.face.point[2]
+  face points: [0, 0, 0]
 surface_extend_law
   moves: edges[0][0], edges[0][1], edges[0][2]
 surface_ruled
@@ -299,10 +320,13 @@ surface_ruled
   face points: [1, 0, 0]
 surface_trim
   moves: keep[0], keep[1], keep[2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2], tool.point[0], tool.point[1], tool.point[2]
+  face points: [0, 0, 0]
 surface_trim_curves
   moves: curves.direction[0], curves.direction[2], keep[0], keep[1], keep[2], keep_more[0][0], keep_more[0][1], keep_more[0][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
 surface_trim_mutual
   moves: keep[0], keep[1], keep[2], keep_with[0][0], keep_with[0][1], keep_with[0][2], keep_with[1][0], keep_with[1][1], keep_with[1][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
+surface_inset
+  moves: keep[0][0], keep[0][1], keep[0][2]
 move
   moves: rotate_axis[1], rotate_axis[2], translate[0], translate[1], translate[2]
 capture_position

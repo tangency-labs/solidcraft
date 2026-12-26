@@ -12,6 +12,7 @@ use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
+use super::edit::FailingFeature;
 use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
 use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
 use crate::params;
@@ -321,6 +322,22 @@ pub struct OccurrenceAlignParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "AlignPlaneParam")]
     pub to_plane: Option<AlignPlaneParam>,
+    /// Match a pair of joint origins in world coordinates with `match_axes`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::joints::JointOriginArg")]
+    pub from_frame: Option<super::joints::JointOriginArg>,
+    /// Destination joint origin when matching frames.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "super::joints::JointOriginArg")]
+    pub to_frame: Option<super::joints::JointOriginArg>,
+    /// Local movements in source X/Y/Z order, translation then rotation.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[bool;6]")]
+    pub match_axes: Option<[bool; 6]>,
+    /// Extra turn about the target frame's Z direction in degrees or as an expression.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AngleExpr")]
+    pub angle: Option<AngleExpr>,
     /// Flip face/plane normal alignment so normals point the same way instead of meeting opposite.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -347,10 +364,17 @@ pub struct OccurrenceAlignResult {
     pub occurrences: Vec<u64>,
     /// Exact placement paths aligned, in order.
     pub paths: Vec<Vec<u64>>,
-    /// World-space rigid transform applied (column-major 4×4 matrix).
+    /// World-space rigid transform asked for (column-major 4×4 matrix). With `reverted`, joints
+    /// put some placement back, so not all of it happened.
     pub world_transform: [[f64; 4]; 4],
     /// True when `capture: false` kept the aligned positions as pending moves.
     pub pending: bool,
+    /// Present, and `true`, when joints hold a placement to something fixed and put it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverted: bool,
+    /// With `reverted`: the joint that holds it and what to change instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Aligned paths that sit inside a component placed more than once: they moved in every
     /// placement of it. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1170,7 +1194,8 @@ pub struct RenameResult {
 }
 
 /// Delete a component with its subcomponents, placements and features. Refused for the design
-/// itself, and for a tree that supplies a body transfer recorded outside it.
+/// itself, and for a tree that supplies a body transfer recorded outside it. Features outside it
+/// that fail without it stay and are named in `failing`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct DeleteParams {
@@ -1188,6 +1213,10 @@ pub struct DeleteResult {
     pub deleted: Vec<u64>,
     /// The features that were inside them, by id.
     pub features: Vec<u64>,
+    /// Features outside them that worked before and fail now (a plane made on the component's
+    /// origin, a sketch on that plane, an extrude of the sketch). Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Vec<FailingFeature>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2771,6 +2800,37 @@ pub struct BodyCollisionResult {
     pub bodies: Vec<String>,
     /// The shape they now have.
     pub shape: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Count bodies in the mass, or leave them out of it (a body there only to be seen).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyMassParams {
+    /// The body, by name. Give this, `bodies` or `component`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this, `body` or `component`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// The component whose own bodies to set, by id or name. Give this, `body` or `bodies`.
+    #[serde(default)]
+    pub component: Option<IdOrName>,
+    /// `false` leaves the bodies out of the mass: they add no mass, centre of mass or inertia to
+    /// physical properties, the bill of materials' weight or a physics export, and are still
+    /// drawn and exported as geometry. `true` counts them again.
+    pub include: bool,
+}
+
+/// What `body.mass` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyMassResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now add their mass.
+    pub include: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

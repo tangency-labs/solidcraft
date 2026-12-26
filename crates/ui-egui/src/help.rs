@@ -31,7 +31,7 @@ pub const DOCS_URL: &str = "https://docs.solidcraft.io/";
 const ATTRIBUTION: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/ATTRIBUTION.md"));
 /// ATTRIBUTION.md as Markdown, parsed once: its tables run to a thousand rows (#7776).
 static ATTRIBUTION_BLOCKS: std::sync::LazyLock<Vec<crate::update::Block>> = std::sync::LazyLock::new(|| crate::update::parse_markdown(ATTRIBUTION));
-use solidcraft_engine::licences::{LICENSE_APACHE, LICENSE_MIT, NOTICE, THIRD_PARTY};
+use solidcraft_engine::licences;
 
 #[derive(Default)]
 pub struct HelpState {
@@ -330,6 +330,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context, anchor: egui::Pos2) {
     crate::messages::show(app, ctx);
 }
 
+/// SolidCraft's own licences in About: each section's id, its title's message id and its text.
+const LICENCES: [(&str, &str, fn() -> solidcraft_engine::Result<&'static str>); 3] =
+    [("notice", "help.notice", licences::notice), ("mit", "help.mit", licences::license_mit), ("apache", "help.apache", licences::license_apache)];
+
+/// A licence text, or why it can't be read.
+fn text_or_error(text: solidcraft_engine::Result<&'static str>) -> std::borrow::Cow<'static, str> {
+    text.map_or_else(|e| e.to_string().into(), Into::into)
+}
+
 fn about(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.help.about {
         return;
@@ -370,18 +379,20 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
                     // Indented, so the licences read as the children of Licences (#14388).
                     ui.spacing_mut().indent = solidcraft_theme::Tokens::get().space_14;
                     ui.indent("licence_list", |ui| {
-                        for (id, title, text) in
-                            [("notice", "help.notice", NOTICE), ("mit", "help.mit", LICENSE_MIT), ("apache", "help.apache", LICENSE_APACHE)]
-                        {
+                        for (id, title, text) in LICENCES {
                             ui_kit::section(ui, id, solidcraft_ui_text::tr_by_id(title), false, |ui| {
-                                ui_kit::text(ui, text, ui_kit::Text::Report(id, false));
+                                ui_kit::text(ui, &text_or_error(text()), ui_kit::Text::Report(id, false));
                             });
                         }
                         ui_kit::section(ui, "third_party", tr!("help.third_party"), false, |ui| {
                             if ui_kit::button(ui, solidcraft_ui_text::tr_label("Copy all licences"), ui_kit::Button::Normal).clicked() {
-                                ctx.copy_text(solidcraft_engine::licences::all());
+                                // A text that can't be read is reported, and the clipboard keeps what it held.
+                                match licences::all() {
+                                    Ok(text) => ctx.copy_text(text),
+                                    Err(e) => app.set_status(e.to_string(), true),
+                                }
                             }
-                            ui_kit::text_lines(ui, "sc_third_party", THIRD_PARTY);
+                            ui_kit::text_lines(ui, "sc_third_party", &text_or_error(licences::third_party()));
                         });
                     });
                 });

@@ -32,9 +32,15 @@ pub(crate) mod cell_grid {
     mod tests;
 }
 mod chamfer_smooth_pick_tests;
+mod off_body_pick_tests;
 #[path = "."]
 pub(crate) mod living_hinge {
     #[path = "living_hinge_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod solid_sweep {
+    #[path = "solid_sweep_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -92,11 +98,17 @@ pub(crate) mod fastener_rationalize {
 }
 #[path = "."]
 pub(crate) mod features {
+    mod chamfered_notch_round_tests;
     mod finger_joint_tests;
     mod lineage_face_tests;
+    mod loft_ball_cut_tests;
     mod loft_centerline_tests;
+    mod loft_halves_tests;
     mod loft_rails_tests;
+    mod loft_shell_tests;
+    mod loft_spacing_tests;
     mod model_axis_tests;
+    mod nicked_wall_round_tests;
     mod offset_chain_tangent_tests;
     mod offset_edit_guard_tests;
     mod offset_ends_tests;
@@ -107,11 +119,14 @@ pub(crate) mod features {
     mod revolve_axis_sketch_tests;
     mod revolve_convention_tests;
     mod ring_default_tests;
+    mod shelled_ring_round_tests;
     mod single_hole_tests;
+    mod split_body_cavity_tests;
     mod stable_profiles_sides_tests;
     mod stacked_face_tests;
     mod sweep_options_tests;
     mod sweep_rails_tests;
+    mod thickened_loft_round_tests;
     mod thin_extrude_tests;
 }
 #[path = "."]
@@ -180,6 +195,8 @@ pub(crate) mod parameter_sweep {
 pub(crate) mod parts {
     #[path = "countersunk_insert_tests.rs"]
     mod countersunk_insert_tests;
+    #[path = "parts_library_tests.rs"]
+    mod library_tests;
 }
 pub(crate) mod render {
     mod light_union_tests;
@@ -259,6 +276,11 @@ pub(crate) mod sketch_divide {
 #[path = "."]
 pub(crate) mod sketch_ends {
     #[path = "sketch_ends_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod sketch_helix {
+    #[path = "sketch_helix_tests.rs"]
     mod tests;
 }
 #[path = "."]

@@ -100,6 +100,13 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
                 tr!(app, "ui.sketch_link_source.iso", body = &name(body))
             }
         }
+        LinkSource::Helix { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.helix_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.helix", body = &name(body))
+            }
+        }
         LinkSource::FaceOffset { body, distance, .. } => {
             let distance = format!("{distance}");
             if body.is_empty() {
@@ -205,6 +212,7 @@ fn act(app: &mut SolveApp, sketch: u64, entry: Entry, (eye, clicked, secondary):
         let _ = app.run("sketch.link_visibility", json!({"sketch":sketch,"link":entry.link,"visible":entry.hidden}));
     } else if clicked {
         let items = if app.session.active_sketch == Some(sketch) { entry.members } else { vec![Sel::Feature { id: sketch }] };
+        crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({"items":items}));
     }
     if let Some(at) = secondary {

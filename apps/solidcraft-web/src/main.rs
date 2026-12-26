@@ -8,6 +8,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
+mod ahead_worker;
+#[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod channel;
@@ -39,6 +41,8 @@ mod pointer_stream;
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
+#[cfg(any(target_arch = "wasm32", test))]
+mod unnamed_keys;
 #[cfg(all(target_arch = "wasm32", feature = "usage-stats"))]
 mod usage;
 #[cfg(target_arch = "wasm32")]
@@ -66,6 +70,12 @@ fn browser_switches_tabs(key: &str, ctrl: bool) -> bool {
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_owns_key(key: &str, ctrl: bool) -> bool {
     browser_switches_tabs(key, ctrl) || key == "F11"
+}
+
+/// An input event that only moves the pointer: it changes no setting (`store_prefs`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn pointer_motion_only(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -114,6 +124,38 @@ impl Launch {
         }
         url.to_string()
     }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
+    let error = reply["error"].as_str().unwrap_or("the file could not be opened");
+    if reply["ok"].as_bool() == Some(true) || error.contains("cancelled") {
+        return None;
+    }
+    let message = if solidcraft_engine::io::is_design_ext(path.rsplit('.').next().unwrap_or_default()) {
+        "the downloaded file is not a valid SolidCraft design"
+    } else {
+        error
+    };
+    Some(format!("Could not open design link: {message}"))
+}
+
+/// Choose the display name and loader extension from the URL path, never its query.
+#[cfg(any(target_arch = "wasm32", test))]
+fn linked_file(url: &url::Url) -> (String, String) {
+    let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
+    let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+    let (stem, extension) = match decoded.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (solidcraft_engine::io::is_design_ext(ext)
+                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
+        {
+            (stem, ext.to_ascii_lowercase())
+        }
+        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
+    };
+    (stem.chars().take(255).collect(), extension)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -192,6 +234,24 @@ fn suppress_recovery_after_leave(prefs: &solidcraft_ui_egui::prefs::Prefs) -> bo
     !prefs.recover_after_browser_leave && !prefs.keep_unsaved_in_browser
 }
 
+/// Seconds until the autosave may be written (`remove` false) or taken away, `now` in seconds.
+/// Writes keep their interval, whatever was taken away meanwhile. A saved design's leftover goes
+/// at once: a page closed soon after Save must not offer to recover it. Only a removal that failed
+/// waits, from when it was tried.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_wait(every: f64, now: f64, written_at: f64, removal_failed_at: Option<f64>, remove: bool) -> f64 {
+    let last = if remove { removal_failed_at } else { Some(written_at) };
+    last.map_or(0.0, |at| every - (now - at))
+}
+
+/// Whether the autosave this `meta` describes was written by a page other than `page`: tabs share
+/// the one archive, and a design saved in one tab leaves another tab's unsaved work there.
+/// Metadata that names no page is nobody else's.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_of_another_page(meta: &[u8], page: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(meta).is_ok_and(|meta| recovery_owner(&meta).is_some_and(|owner| owner != page))
+}
+
 /// Suppress only coherent recovery from the page that left. No files are deleted: another tab
 /// may write the shared recovery while this page is starting. Reload exempts only its own prior
 /// page, identified by this tab's session storage, rather than every abandoned recovery.
@@ -247,6 +307,11 @@ fn next_leave_marker(markers: &[Option<LeaveMarker>], owner: &str) -> Option<(us
 #[derive(Default, Debug)]
 struct PrefsWriter {
     written: Option<String>,
+    /// The next frame saves too, whatever its input: the frame after one with input, or after a
+    /// save that changed the settings. Some settings are recorded a frame after the input that
+    /// changed them (recent colours are shared at the start of the next frame), and that frame
+    /// may have only pointer motion.
+    trailing: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -258,7 +323,31 @@ impl PrefsWriter {
             return None;
         }
         self.written = Some(prefs.clone());
+        self.trailing = true;
         Some(prefs)
+    }
+
+    /// Whether this frame compares the settings with those written (`store_prefs`): a frame with
+    /// input does, and so does the one after it or after a changed save ([`Self::trailing`]). A
+    /// frame with nothing but pointer motion otherwise doesn't: writing the settings out to
+    /// compare them took about a tenth of every frame while the pointer moved over the window.
+    fn due(&mut self, motion_only: bool) -> bool {
+        let trailing = std::mem::take(&mut self.trailing);
+        if motion_only {
+            return trailing;
+        }
+        self.trailing = true;
+        true
+    }
+
+    /// The settings changed without input: the next frame saves.
+    fn changed(&mut self) {
+        self.trailing = true;
+    }
+
+    /// The browser's storage refused the settings: write them again at the next chance.
+    fn refused(&mut self) {
+        *self = Self { written: None, trailing: true };
     }
 
     /// The settings the tab holds after loading another tab's: the tab doesn't write them back.
@@ -466,6 +555,8 @@ mod web {
 
     struct PendingAutosave {
         revision: Option<AutosaveRevision>,
+        /// When it was started (seconds).
+        started: f64,
         done: std::sync::mpsc::Receiver<bool>,
     }
 
@@ -506,8 +597,9 @@ mod web {
     const CHINESE_SC_FONT_PATH: &str = "./fonts/CraftUI-SC.otf";
     const CHINESE_TC_FONT_PATH: &str = "./fonts/CraftUI-TC.otf";
     const KOREAN_FONT_PATH: &str = "./fonts/CraftUI-KR.otf";
+    const PERSIAN_FONT_PATH: &str = "./fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf";
 
-    type FontLoadResult = Rc<std::cell::RefCell<Option<Result<(String, Vec<u8>), String>>>>;
+    type FontLoadResult = Rc<std::cell::RefCell<Vec<(&'static str, Result<(String, Vec<u8>), String>)>>>;
     /// The fetches of drawing fonts that have finished, for the next frame to hand on.
     type DrawingFontsDone = Rc<std::cell::RefCell<Vec<(solidcraft_engine::sketch::fallback::WebFont, Result<Vec<u8>, String>)>>>;
 
@@ -527,9 +619,12 @@ mod web {
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
+        ahead_worker: Rc<crate::ahead_worker::AheadWorker>,
         files: Rc<Files>,
-        /// When the last autosave attempt was made (seconds).
+        /// When the autosave was last written, or tried (seconds).
         autosaved_at: f64,
+        /// When taking the autosave away was tried, if the last try failed (seconds).
+        autosave_removal_failed_at: Option<f64>,
         autosaved: Option<AutosaveRevision>,
         /// The write or deletion in flight, which must succeed before tracking changes.
         autosave_pending: Option<PendingAutosave>,
@@ -546,7 +641,7 @@ mod web {
         recents_synced: bool,
         /// The recent designs last checked for one file on the computer listed twice.
         recents_checked: Vec<String>,
-        /// On-demand script fonts: fetched only when a CJK language is selected.
+        /// On-demand interface fonts, including the Arabic-script face for Persian.
         font: solidcraft_ui_egui::ui_kit::type_face::CjkFontLoader,
         font_result: FontLoadResult,
         /// The fetched Japanese font's bytes: kept so a language change can re-order the fallbacks.
@@ -557,8 +652,8 @@ mod web {
         chinese_kind: Option<&'static str>,
         /// The fetched Korean font's bytes: kept so a language change can re-order the fallbacks.
         korean_bytes: Option<Vec<u8>>,
-        /// Kind requested by the in-flight fetch (`"ja"`, `"zh"`, `"zh-TW"` or `"ko"`).
-        font_fetch_kind: Option<&'static str>,
+        /// The existing Arabic-script face, fetched when Persian is selected.
+        persian_bytes: Option<Vec<u8>>,
         /// The language the fonts were last set up for (a CJK UI leads with the CJK face).
         font_language: String,
         /// The fonts a drawing's text asked for, other than Japanese, each fetched once a session.
@@ -574,6 +669,8 @@ mod web {
         pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
+        /// The recent designs as `store_prefs` last saw them.
+        recent_seen: Vec<String>,
         prefs_warning: Option<String>,
         other_tab_prefs: PrefsInbox,
         /// The open designs followed for their kept copy, by `Session::uid` (#10220).
@@ -619,10 +716,19 @@ mod web {
         }
 
         /// A settings change goes to the browser's storage in the frame it is made, and from
-        /// there to the other open tabs (#8644). Input is what changes settings, so a frame
-        /// without any is skipped; eframe's own save still catches anything else.
+        /// there to the other open tabs (#8644). Input is what changes settings, so a frame with
+        /// none, or with only pointer motion, is skipped unless it follows one with input or a
+        /// changed save ([`crate::PrefsWriter::due`]): a setting recorded a frame late is saved in
+        /// that frame. eframe's own save still catches anything else.
         fn store_prefs(&mut self, ctx: &egui::Context) {
-            if !self.launch.persists() || ctx.input(|i| i.events.is_empty()) {
+            // A save ends some frames after the click that started it: its Recent entry is stored
+            // then, not with the next input, which may never come before the page closes.
+            if self.recent_seen != self.app.home.recent {
+                self.recent_seen.clone_from(&self.app.home.recent);
+                self.prefs_writer.changed();
+            }
+            let motion_only = ctx.input(|i| i.events.iter().all(crate::pointer_motion_only));
+            if !self.launch.persists() || !self.prefs_writer.due(motion_only) {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
@@ -630,7 +736,7 @@ mod web {
             let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
             if !matches!(stored, Some(Ok(()))) {
                 log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer = crate::PrefsWriter::default();
+                self.prefs_writer.refused();
             }
         }
 
@@ -751,19 +857,22 @@ mod web {
                 let design = solidcraft_engine::io::is_design_path(&name);
                 let path = if design && intent == Intent::Open {
                     // A design from the computer is kept in the browser (a copy), so Save works.
-                    let path = files::free_name(&name);
-                    if let Err(e) = vfs::write(&path, &bytes) {
+                    // It comes round again once the storage has given it an unused path.
+                    files::keep_arrival(&self.files, name, bytes);
+                    continue;
+                } else if intent == Intent::Kept {
+                    if let Err(e) = vfs::write(&name, &bytes) {
                         self.app.set_status(e.to_string(), true);
                     }
                     files::flush(&self.files);
-                    path
+                    name
                 } else {
                     let path = format!("{}{name}", files::UPLOAD);
                     vfs::insert(&path, bytes);
                     path
                 };
                 match intent {
-                    Intent::Open => self.app.open_path_async(&path),
+                    Intent::Open | Intent::Kept => self.app.open_path_async(&path),
                     Intent::Insert | Intent::Theme => self.app.drop_path(&path),
                 }
                 self.files.panel.set(false);
@@ -771,9 +880,14 @@ mod web {
             if self.files.ready.get() && !self.recents_synced {
                 self.recents_synced = true;
                 self.sync_recents();
+                // The start page may have drawn before the storage loaded, and kept "missing".
+                self.app.home.recheck_recent();
             }
             if !self.files.ready.get() || !self.files.incoming.borrow().is_empty() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if self.files.incoming.borrow().is_empty() && !self.app.imports_waiting() {
+                files::let_go_of_passing(&self.files);
             }
             self.all_kept = self.keep_tick(Some(ctx), false);
             self.autosave_tick(ctx);
@@ -832,6 +946,9 @@ mod web {
                     Err(std::sync::mpsc::TryRecvError::Empty) => return,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
                 };
+                if pending.revision.is_none() {
+                    self.autosave_removal_failed_at = (!result).then_some(pending.started);
+                }
                 if result {
                     self.autosave_exists = pending.revision.is_some();
                     self.autosaved = pending.revision.take();
@@ -857,16 +974,18 @@ mod web {
             if !remove && (desired.is_none() || self.autosaved == desired) {
                 return;
             }
-            let wait = AUTOSAVE_S - (now - self.autosaved_at);
+            let wait = crate::autosave_wait(AUTOSAVE_S, now, self.autosaved_at, self.autosave_removal_failed_at, remove);
             if wait > 0.0 {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             } else {
                 let (finished, done) = std::sync::mpsc::channel();
                 files::autosave(&self.files, desired.as_ref().map(|_| session), finished);
                 // If the archive succeeds and its metadata fails, it still needs removal later.
-                self.autosave_exists |= desired.is_some();
-                self.autosave_pending = Some(PendingAutosave { revision: desired, done });
-                self.autosaved_at = now;
+                if desired.is_some() {
+                    self.autosave_exists = true;
+                    self.autosaved_at = now;
+                }
+                self.autosave_pending = Some(PendingAutosave { revision: desired, started: now, done });
                 ctx.request_repaint();
             }
         }
@@ -1102,6 +1221,13 @@ mod web {
                     self.app.session.path = path;
                     self.app.session.doc_mut().name = name;
                     self.app.session.mark_unsaved();
+                    self.app.home.recent.retain(|p| p.strip_prefix(files::OPFS) != Some(disk::RECOVERY));
+                    // Opening the backup may have pushed the design's own entry off a full list.
+                    if let Some(own) = self.app.session.path.as_deref()
+                        && (vfs::exists(own) || disk::parse(own).is_some())
+                    {
+                        self.app.home.add_recent(own);
+                    }
                     self.app.home.open = false;
                     *self.files.recovery.borrow_mut() = None;
                     self.autosave_exists = true;
@@ -1419,60 +1545,69 @@ mod web {
                 Some("zh-TW") => self.chinese_bytes.is_some() && self.chinese_kind == Some("zh-TW"),
                 Some("ja") => self.cjk_bytes.is_some(),
                 Some("ko") => self.korean_bytes.is_some(),
+                Some("fa") => self.persian_bytes.is_some(),
                 _ => true,
             }
         }
 
-        /// Fetch and install a script font when a CJK language is selected. If that fails, this
+        /// Fetch and install a script font when a language needs one. If that fails, this
         /// session falls back to English (no tofu); the saved language preference is kept.
         fn tick_font(&mut self, ctx: &egui::Context) {
-            let done = self.font_result.borrow_mut().take();
-            if let Some(res) = done {
-                let kind = self.font_fetch_kind.take();
+            let done = std::mem::take(&mut *self.font_result.borrow_mut());
+            for (kind, res) in done {
                 let installed = match res {
                     Ok((path, bytes)) => {
-                        match kind {
-                            Some("zh") => {
+                        let installed = match kind {
+                            "zh" | "zh-TW" => {
                                 self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh");
+                                self.chinese_kind = Some(kind);
+                                true
                             }
-                            Some("zh-TW") => {
-                                self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh-TW");
-                            }
-                            Some("ko") => {
+                            "ko" => {
                                 self.korean_bytes = Some(bytes);
+                                true
                             }
-                            _ => {
+                            "fa" => {
+                                let language = solidcraft_ui_text::effective_language(&self.app.preferences.language);
+                                if solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes.clone(), language) {
+                                    self.persian_bytes = Some(bytes);
+                                    true
+                                } else {
+                                    log::warn!("Persian interface font does not cover Persian letters: {path}");
+                                    false
+                                }
+                            }
+                            "ja" => {
                                 solidcraft_engine::sketch::fallback::provide_web_font(
                                     solidcraft_engine::sketch::fallback::WebFont::Japanese,
                                     bytes.clone(),
                                 );
                                 self.cjk_bytes = Some(bytes);
+                                true
                             }
+                            _ => {
+                                log::warn!("unrecognized script font kind: {kind}");
+                                false
+                            }
+                        };
+                        if installed {
+                            log::info!("loaded web script font from {path}");
                         }
-                        log::info!("loaded web script font from {path}");
-                        true
+                        installed
                     }
                     Err(err) => {
-                        let path = match kind {
-                            Some("zh") => CHINESE_SC_FONT_PATH,
-                            Some("zh-TW") => CHINESE_TC_FONT_PATH,
-                            Some("ko") => KOREAN_FONT_PATH,
-                            _ => JAPANESE_FONT_PATH,
-                        };
-                        log::warn!("failed to fetch script font from {path}: {err}");
-                        if !matches!(kind, Some("zh" | "zh-TW")) {
+                        log::warn!("failed to fetch script font {kind}: {err}");
+                        if kind == "ja" {
                             solidcraft_engine::sketch::fallback::web_font_failed(solidcraft_engine::sketch::fallback::WebFont::Japanese);
                         }
                         false
                     }
                 };
                 let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
-                if !installed && solidcraft_ui_egui::ui_kit::type_face::needs_cjk_font(effective) {
+                if !installed && effective == kind {
                     log::warn!("script font unavailable; showing English for this session");
                 }
-                self.font.finished(installed, &mut self.app.preferences.language);
+                self.font.finished_for(kind, installed, &mut self.app.preferences.language);
                 self.apply_fonts(ctx);
                 ctx.request_repaint();
             }
@@ -1504,6 +1639,9 @@ mod web {
                     effective,
                 );
             }
+            if let Some(bytes) = self.persian_bytes.clone() {
+                solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes, effective);
+            }
             self.font_language = effective.to_owned();
         }
 
@@ -1522,15 +1660,15 @@ mod web {
                 "zh" => CHINESE_SC_FONT_PATH,
                 "zh-TW" => CHINESE_TC_FONT_PATH,
                 "ko" => KOREAN_FONT_PATH,
+                "fa" => PERSIAN_FONT_PATH,
                 _ => JAPANESE_FONT_PATH,
             };
-            self.font_fetch_kind = Some(kind);
             let slot = self.font_result.clone();
             let ctx = ctx.clone();
             let path = path.to_owned();
             wasm_bindgen_futures::spawn_local(async move {
                 let res = fetch_font_bytes(&path).await.map(|bytes| (path, bytes));
-                *slot.borrow_mut() = Some(res);
+                slot.borrow_mut().push((kind, res));
                 ctx.request_repaint();
             });
         }
@@ -1575,6 +1713,7 @@ mod web {
             self.fetch_drawing_fonts(ctx);
             self.app.logic(ctx);
             self.form_check_worker.poll(ctx);
+            self.ahead_worker.poll();
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
@@ -1699,6 +1838,7 @@ mod web {
         let drawn = app.set_wgpu_split(rs, DEPTH_BITS, 0, requested);
         // The scene's counts (with its depth buffer), less those WebGL would draw at 1x.
         app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
+        app.msaa_at_setup = Some(app.preferences.msaa);
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
@@ -1764,7 +1904,10 @@ mod web {
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        // The saving design's own files, which the browser's storage may replace.
+                        let own = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
                         let mut services = if !launch.persists() { Services::default() } else { Services {
+                            save_dialog_own: own.clone(),
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
                             // browser's files window. A command that reads another kind of file
@@ -1808,7 +1951,11 @@ mod web {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
                                         saver.say("This browser saves designs in browser storage. File > Download design makes a copy on your computer.", false);
-                                        Box::pin(std::future::ready(Some(format!("{}{name}", files::OPFS))))
+                                        let (files, name, own) = (saver.clone(), name.to_string(), own.borrow().clone());
+                                        Box::pin(async move {
+                                            let path = files::unused_save_path(&files, &name, &own).await;
+                                            path.map_err(|e| files.say(format!("save: {e}"), true)).ok()
+                                        })
                                     }
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }
@@ -1836,9 +1983,11 @@ mod web {
                         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                         let (sender, receiver) = std::sync::mpsc::channel();
                         let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
+                        let ahead_worker = Rc::new(crate::ahead_worker::AheadWorker::new(&cc.egui_ctx));
                         let mut app = SolveApp::new(Session::default(), services)
                             .with_control(receiver)
-                            .with_browser_form_check(form_check_worker.clone());
+                            .with_browser_form_check(form_check_worker.clone())
+                            .with_browser_ahead(ahead_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
                         // Listening before reading: settings another tab writes from now on are
@@ -1887,6 +2036,7 @@ mod web {
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
                         crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
+                        crate::unnamed_keys::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);
@@ -1899,8 +2049,10 @@ mod web {
                             full_url,
                             api,
                             form_check_worker,
+                            ahead_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
+                            autosave_removal_failed_at: None,
                             autosaved: None,
                             autosave_pending: None,
                             autosave_exists: false,
@@ -1911,12 +2063,12 @@ mod web {
                             recents_synced: false,
                             recents_checked: Vec::new(),
                             font: Default::default(),
-                            font_result: Rc::new(std::cell::RefCell::new(None)),
+                            font_result: Default::default(),
                             cjk_bytes: None,
                             chinese_bytes: None,
                             chinese_kind: None,
                             korean_bytes: None,
-                            font_fetch_kind: None,
+                            persian_bytes: None,
                             font_language,
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
@@ -1926,6 +2078,7 @@ mod web {
                             mouse_buttons,
                             pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
+                            recent_seen: Vec::new(),
                             prefs_warning: None,
                             other_tab_prefs,
                             keep_track: Default::default(),
@@ -1972,6 +2125,10 @@ fn main() {
     if compute_worker::start() {
         return;
     }
+    // The page shows an import once its parts are read, as the desktop does, and the window runs
+    // SMLib's check of them and their heal between frames (the desktop runs them on a thread).
+    // Not in a worker: it has no frames to run them in.
+    solidcraft_engine::kernel::ImportChecks::defer_on_this_thread(true);
     web::start();
 }
 
@@ -1983,6 +2140,120 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_files_choose_the_name_and_loader_from_the_url_path() {
+        for (url, name, extension) in [
+            ("https://x/y/bracket.STEP?raw=1", "bracket", "step"),
+            ("https://x/arm.sc", "arm", "sc"),
+            ("https://x/arm.solidcraft", "arm", "solidcraft"),
+            ("https://x/part.igs#frag", "part", "igs"),
+            ("https://x/part", "part", "sc"),
+            ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+        ] {
+            assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
+        }
+    }
+
+    #[test]
+    fn linked_import_errors_reach_the_status() {
+        for path in ["/linked/part.igs", "/linked/part.stl"] {
+            let reply = serde_json::json!({"ok": false, "error": "invalid imported data"});
+            assert_eq!(linked_open_error(&reply, path).as_deref(), Some("Could not open design link: invalid imported data"));
+            assert!(linked_open_error(&serde_json::json!({"ok": false, "error": "cancelled"}), path).is_none());
+            assert!(linked_open_error(&serde_json::json!({"ok": true}), path).is_none());
+        }
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.igs").as_deref(),
+            Some("Could not open design link: the file could not be opened")
+        );
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.sc").as_deref(),
+            Some("Could not open design link: the downloaded file is not a valid SolidCraft design")
+        );
+    }
+
+    #[test]
+    fn linked_synchronous_imports_are_clean_named_copies() {
+        let dir = std::env::temp_dir().join(format!("sc-linked-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("a_b.stl");
+        let path = path_buf.to_str().unwrap();
+        let bytes =
+            b"solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
+        solidcraft_engine::io::vfs::write(path, bytes).unwrap();
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.open_linked_path_with(path, &Default::default(), "a/b".into()).unwrap();
+        assert_eq!(app.session.doc.name, "a/b");
+        assert!(app.session.path.is_none());
+        assert!(!app.session.is_dirty());
+        app.session.doc_mut().name = "edited".into();
+        assert!(app.session.is_dirty());
+        let _ = solidcraft_engine::io::vfs::remove(path);
+    }
+
+    #[test]
+    fn linked_synchronous_reuse_keeps_unsaved_edits() {
+        let dir = std::env::temp_dir().join(format!("sc-linked-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("reused.sc");
+        let path = path_buf.to_str().unwrap();
+        solidcraft_engine::io::vfs::write(path, &[]).unwrap();
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.session.path = Some(path.into());
+        app.session.doc_mut().name = "unsaved edits".into();
+        assert!(app.session.is_dirty());
+        app.open_linked_path_with(path, &Default::default(), "replacement".into()).unwrap();
+        assert_eq!(app.session.doc.name, "unsaved edits");
+        assert!(app.session.is_dirty());
+        assert_eq!(app.session.path.as_deref(), Some(path));
+        let _ = solidcraft_engine::io::vfs::remove(path);
+    }
+
+    /// The frames that compare the settings: those with input, the frame after each, and every
+    /// frame after a save that changed them; not a run of pointer motion. A setting recorded a
+    /// frame after the click that made it (as recent colours are) is still saved in that frame,
+    /// with only pointer motion in it.
+    #[test]
+    fn a_setting_recorded_a_frame_late_is_saved_on_the_next_motion_frame() {
+        let mut writer = PrefsWriter::default();
+        let mut stored = Vec::new();
+        // Each frame: whether it had only pointer motion, and the settings as the app holds them.
+        let frames = [(true, "a"), (false, "a"), (true, "b"), (true, "b"), (true, "b"), (true, "c"), (false, "c"), (true, "c")];
+        let mut compared = Vec::new();
+        for (motion_only, prefs) in frames {
+            let due = writer.due(motion_only);
+            compared.push(due);
+            if due && let Some(written) = writer.take(prefs.to_string()) {
+                stored.push(written);
+            }
+        }
+        // The first frame is motion only and nothing went before it; the click (frame 2) writes
+        // "a"; frame 3 follows it and writes the late "b"; frame 4 follows that changed save and
+        // finds nothing new; frame 5 is skipped. "c", changed with nothing but motion and no
+        // input since, waits for the next frame with input (frame 7), as eframe's save would.
+        assert_eq!(compared, [false, true, true, true, false, false, true, true]);
+        assert_eq!(stored, ["a", "b", "c"]);
+        // A refused write is tried again in the next frame, motion or not.
+        writer.refused();
+        assert!(writer.due(true));
+        assert_eq!(writer.take("c".to_string()).as_deref(), Some("c"));
+    }
+
+    /// Only a frame with nothing but pointer motion (or the pointer leaving) counts as one; a
+    /// button, a key or a zoom doesn't, also among motion in the same frame.
+    #[test]
+    fn only_pointer_motion_skips_the_settings_save() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
+        let motion = [Event::PointerMoved(Pos2::new(1.0, 2.0)), Event::MouseMoved(Vec2::new(3.0, 4.0)), Event::PointerGone];
+        assert!(motion.iter().all(pointer_motion_only));
+        let press = Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        assert!(!pointer_motion_only(&press), "a drag's release saves");
+        assert!(!pointer_motion_only(&Event::Text("a".into())));
+        assert!(!pointer_motion_only(&Event::Zoom(1.1)));
+        let frame = [Event::PointerMoved(Pos2::ZERO), press];
+        assert!(!frame.iter().all(pointer_motion_only), "motion with a release in the same frame saves");
+    }
 
     #[test]
     fn link_query_decodes_once_and_embed_disables_persistence() {
@@ -2136,6 +2407,37 @@ mod tests {
             !autosave_given_up(&meta, b"abc", Some("a1"), None, suppress_recovery_after_leave(&prefs)),
             "turning recovery back on ignores a prior departure"
         );
+    }
+
+    #[test]
+    fn a_change_without_input_is_saved_on_the_next_frame() {
+        let mut writer = PrefsWriter::default();
+        assert!(!writer.due(true), "nothing changed");
+        writer.changed();
+        assert!(writer.due(true));
+        assert!(!writer.due(true), "once is enough");
+    }
+
+    #[test]
+    fn a_saved_designs_autosave_is_removed_without_waiting() {
+        let (written, failed) = (100.0, Some(110.0));
+        assert_eq!(autosave_wait(30.0, 104.0, written, None, true), 0.0, "soon after a write");
+        assert_eq!(autosave_wait(30.0, 114.0, written, failed, true), 26.0, "a removal that failed");
+        assert!(autosave_wait(30.0, 141.0, written, failed, true) <= 0.0);
+        // The next write is due by the last one, also when the archive went meanwhile.
+        assert_eq!(autosave_wait(30.0, 129.5, written, None, false), 0.5);
+        assert_eq!(autosave_wait(30.0, 129.5, written, failed, false), 0.5);
+        assert!(autosave_wait(30.0, 0.0, f64::NEG_INFINITY, None, false) <= 0.0, "nothing written yet");
+    }
+
+    #[test]
+    fn a_save_leaves_the_autosave_another_tab_wrote() {
+        let by = |owner: &str| serde_json::json!({"name": "Part", "recovery_owner": owner}).to_string();
+        assert!(autosave_of_another_page(by("b2").as_bytes(), "a1"));
+        assert!(!autosave_of_another_page(by("a1").as_bytes(), "a1"));
+        for meta in ["", "null", "{}", r#"{"recovery_owner":"../b2"}"#] {
+            assert!(!autosave_of_another_page(meta.as_bytes(), "a1"), "{meta}");
+        }
     }
 
     /// With recovery explicitly disabled, a non-cached departure suppresses its own autosave offer.

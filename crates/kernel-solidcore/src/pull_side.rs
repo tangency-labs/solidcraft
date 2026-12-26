@@ -7,7 +7,7 @@
 use solidcore_ops::face_surface::Analytic;
 use solidcore_ops::pull_side as ps;
 use solidcore_record::Vec3;
-use solidcraft_kernel_api::pull_side::{Catch, FaceFacts, Lie, PlaneFaces, Pull, Shape, Tangent};
+use solidcraft_kernel_api::pull_side::{Catch, FaceFacts, Lie, NormalsPast, PlaneFaces, Pull, Shape, Tangent};
 
 use crate::{Body, FaceSurface, KernelError, Result};
 
@@ -93,4 +93,27 @@ pub fn faces_on_pull_plane(b: &Body, pull: &Pull) -> Result<PlaneFaces> {
     let on = body.faces_on_plane(order, &surfaces(b), &ops_pull(pull, b.size())).map_err(|e| crate::body::ops_failure("pull side", e))?;
     let faces = on.faces.ok_or_else(|| KernelError::Invalid("pull side: a pull with no direction".into()))?;
     Ok(PlaneFaces { count: faces.count(), along: faces.along, against: faces.against })
+}
+
+/// Whether each face of `b` in `faces` (record face indices) has an outward normal that turns
+/// more than `angle` (radians) from `pull`'s direction anywhere on it, in order: solidcore's
+/// [`solidcore_ops::Body::normals_past`], a face it proves neither for [`NormalsPast::Unknown`].
+///
+/// # Errors
+/// [`KernelError::Failed`] for a mesh body; why solidcore can't take an exact body's record;
+/// solidcore's refusal of a face the body doesn't have, a pull with no direction or an angle
+/// outside a half turn, and its failure, a caught panic as [`KernelError::Internal`].
+pub fn normals_past(b: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Result<Vec<NormalsPast>> {
+    let form = b.ops_body_result("pull side", || KernelError::Failed("pull side: the body has no exact faces".into()))?;
+    let (body, order) = &*form;
+    let found = body.normals_past(order, faces, arr(pull.direction), angle).map_err(|e| crate::body::ops_failure("pull side", e))?;
+    Ok(found
+        .faces
+        .into_iter()
+        .map(|p| match p {
+            Some(ps::NormalPast::Somewhere { point }) => NormalsPast::Somewhere { point: Vec3::new(point[0], point[1], point[2]) },
+            Some(ps::NormalPast::Nowhere) => NormalsPast::Nowhere,
+            None => NormalsPast::Unknown,
+        })
+        .collect())
 }

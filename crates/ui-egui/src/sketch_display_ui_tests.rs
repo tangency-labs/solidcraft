@@ -274,7 +274,7 @@ fn pixel_frame_budget_does_not_cache_unbounded_empty_curve_results() {
     let mut plane = state.sketch(sid).unwrap().plane;
     let proj = projection(&h.app, h.app.viewport.rect.unwrap());
     let mut limited = 0;
-    for i in 0..5000 {
+    for i in 0..25_000 {
         // Distinct legal placement keys of one source avoid manufacturing a huge
         // document. Even exhausted samples must not add entries forever.
         plane.origin.x = i as f64 * 1e-7;
@@ -285,8 +285,32 @@ fn pixel_frame_budget_does_not_cache_unbounded_empty_curve_results() {
         }
     }
     assert!(limited > 0, "fixture must actually exhaust the shared frame budget");
-    assert!(h.app.viewport.display.lock().unwrap().len() <= 4096);
+    assert!(h.app.viewport.display.lock().unwrap().len() <= 20_000);
     assert_eq!(h.app.session.doc.to_json(), baseline);
+}
+
+/// #38984: a sketch of more than 4,096 curves draws every one of them, the newest included.
+#[test]
+fn every_curve_of_a_sketch_of_more_than_4096_is_drawn() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    for i in 0..4700 {
+        let (x, y) = (f64::from(i % 100) * 2.0, f64::from(i / 100) * 2.0);
+        dxf.push_str(&format!("0\nLINE\n8\n0\n10\n{x}\n20\n{y}\n11\n{}\n21\n{y}\n", x + 1.5));
+    }
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    h.app.run("sketch.insert_dxf", json!({"text": dxf, "plane": "XY", "name": "Drawing"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let drawing = state.sketches.iter().find(|s| s.name == "Drawing").unwrap().clone();
+    drop(state);
+    for i in 0..drawing.sketch.curves.len() {
+        let path = curve_sample(&h.app, drawing.feature, i, &drawing.plane, &proj);
+        assert_eq!(path.quality, SamplingQuality::Complete, "curve {i}");
+    }
 }
 
 /// #6524: an imported drawing of 5000 lines, shown and sampled first (sketches are drawn in
@@ -315,8 +339,13 @@ fn a_large_sketch_drawn_first_leaves_a_later_sketch_its_curves() {
     assert_eq!(drawing.sketch.curves.len(), 5000);
     // A fresh frame that samples the drawing first, as the viewport does.
     *h.app.viewport.display.lock().unwrap() = Default::default();
-    let limited = (0..drawing.sketch.curves.len())
-        .filter(|&i| curve_sample(&h.app, drawing.feature, i, &drawing.plane, &proj).quality == SamplingQuality::BudgetLimited)
+    // Distinct placements of its curves use up what the drawing's sketch may cache.
+    let mut plane = drawing.plane;
+    let limited = (0..25_000)
+        .filter(|&i| {
+            plane.origin.z = f64::from(i) * 1e-7;
+            curve_sample(&h.app, drawing.feature, i as usize % drawing.sketch.curves.len(), &plane, &proj).quality == SamplingQuality::BudgetLimited
+        })
         .count();
     assert!(limited > 0, "the drawing must exceed one sketch's budget for this to test anything");
     let line = after.sketch.curve_index("new").unwrap();

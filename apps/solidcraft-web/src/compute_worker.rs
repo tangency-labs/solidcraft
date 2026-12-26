@@ -8,6 +8,7 @@
 use solidcraft_engine::forms_prototype::BrowserTransform;
 use solidcraft_engine::forms_prototype::validation::BrowserCheck;
 use solidcraft_ui_egui::forms_prototype::BrowserPreview;
+use solidcraft_ui_egui::preview::BrowserGearPreview;
 use solidcraft_web::{Kind, frame, frame_bytes, read};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
@@ -15,6 +16,9 @@ use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 /// Run as the compute worker when this wasm was started in a dedicated worker; false in a page.
 pub(crate) fn start() -> bool {
     let Ok(scope) = js_sys::global().dyn_into::<DedicatedWorkerGlobalScope>() else { return false };
+    // History commands evaluated ahead of the page keep one session here from request to request
+    // (`ahead_worker.rs` gives them a worker of their own).
+    let mut mirror = solidcraft_engine::browser_ahead::Mirror::default();
     let reply = scope.clone();
     let receive = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         let handled = (|| -> Result<Vec<u8>, String> {
@@ -25,6 +29,8 @@ pub(crate) fn start() -> bool {
                 Kind::Check => (Kind::Checked, BrowserCheck::run(input).map_err(|error| error.to_string())?),
                 Kind::Preview => (Kind::Previewed, BrowserPreview::run(input)?),
                 Kind::Transform => (Kind::Transformed, BrowserTransform::run(input).map_err(|error| error.to_string())?),
+                Kind::Gear => (Kind::GearPreviewed, BrowserGearPreview::run(input)?),
+                Kind::Ahead => (Kind::Aheaded, mirror.answer(input).map_err(|error| error.to_string())?),
                 _ => return Err("unexpected Form CAD worker request".into()),
             };
             frame(kind, id, &response).map_err(str::to_owned)

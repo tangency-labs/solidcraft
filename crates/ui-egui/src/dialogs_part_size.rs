@@ -5,7 +5,7 @@ use crate::tool_form::Field;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcraft_engine::{Sel, doc::Document};
+use solidcraft_engine::{Sel, cmd::part_diameter_mm, doc::Document};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -129,14 +129,10 @@ impl Resize {
                 *label = diameter.to_string();
             }
         }
-        let size = family.sizes.iter().position(|(s, row)| match family.id.as_str() {
-            "dowel_pin" => part
-                .size
-                .trim_start_matches(['d', 'D', 'Ø'])
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_some_and(|d| row.get("d").and_then(Value::as_f64) == Some(d)),
+        let size = family.sizes.iter().position(|(s, _)| match family.id.as_str() {
+            "dowel_pin" | "dowel_pin_gost" | "shoulder_screw" | "wood_screw" => {
+                part_diameter_mm(&part.size).is_some_and(|v| part_diameter_mm(s) == Some(v))
+            }
             "bearing" => s == part.size.trim(),
             _ => s.eq_ignore_ascii_case(&part.size),
         })?;
@@ -163,11 +159,14 @@ impl Resize {
     fn lengths(&self) -> Option<Vec<f64>> {
         // A future library family may give each size its own lengths.
         let row = &self.family.sizes.get(self.size)?.1;
-        let mut lengths: Vec<f64> = match row.get("lengths").and_then(Value::as_array) {
+        let own = row.get("lengths").and_then(Value::as_array);
+        let mut lengths: Vec<f64> = match own {
             Some(values) => values.iter().filter_map(|v| v.as_f64().or_else(|| v.get("length").and_then(Value::as_f64))).collect(),
             None => self.family.lengths.clone()?,
         };
-        if let Some(current) = self.length {
+        // A size with its own lengths takes only those: a length carried over from another size
+        // (an M6 tee nut's 13.3 for an M8) is not one of them, and the list falls back to its first.
+        if let Some(current) = self.length.filter(|_| own.is_none() || self.size == self.original_size) {
             lengths.push(current);
         }
         lengths.retain(|l| l.is_finite() && *l > 0.0 && *l <= 2000.0);
@@ -590,10 +589,14 @@ mod tests {
             ("washer_gost", "M6", None),
             ("washer_large_gost", "M6", None),
             ("dowel_pin_gost", "6", Some(20.0)),
+            ("hex_nut_thin", "M6", None),
+            ("parallel_pin_unhardened", "2", Some(10.0)),
             ("hex_cap_screw_inch", "1/2-13 UNC", Some(2.0 * 25.4)),
             ("hex_nut_inch", "1/2-13 UNC", None),
             ("washer_sae", "1/2", None),
             ("washer_uss", "1/2", None),
+            ("wood_screw", "4", Some(30.0)),
+            ("tee_nut", "M6", Some(13.3)),
         ] {
             let (app, id) = part(family, size, length);
             let k = Resize::new(&app, id).unwrap();
@@ -602,6 +605,24 @@ mod tests {
             assert_eq!(k.length, length);
             assert!(commands(&app, &k).unwrap().is_empty(), "confirming unchanged values does not rebuild");
         }
+    }
+
+    /// A tee nut's heights are its size's own: an M6's 13.3 is not offered for an M8, whose
+    /// list falls back to its first height, which the engine takes.
+    #[test]
+    fn part_size_drops_a_height_the_new_tee_nut_size_does_not_have() {
+        let (mut app, id) = part("tee_nut", "M6", Some(13.3));
+        let mut k = Resize::new(&app, id).unwrap();
+        assert!(k.lengths().unwrap().contains(&13.3));
+        k.size = k.family.sizes.iter().position(|(s, _)| s == "M8").unwrap();
+        assert_eq!(k.lengths().unwrap(), [12.75, 16.75]);
+        k.length = k.lengths().unwrap().first().copied();
+        let commands = commands(&app, &k).unwrap();
+        assert_eq!((commands[0].1["size"].as_str(), commands[0].1["length"].as_f64()), (Some("M8"), Some(12.75)));
+        for (id, params) in commands {
+            app.run(&id, params).unwrap();
+        }
+        assert_eq!(app.session.doc.parts[&id].length, Some(12.75));
     }
 
     #[test]
@@ -622,8 +643,12 @@ mod tests {
         for (family, size, canonical, length) in [
             ("dowel_pin", "D6", "6", Some(20.0)),
             ("dowel_pin", "Ø6", "6", Some(20.0)),
+            ("dowel_pin", "⌀6", "6", Some(20.0)),
             ("dowel_pin", "6.0", "6", Some(20.0)),
+            ("dowel_pin_gost", "Ø6", "6", Some(40.0)),
+            ("shoulder_screw", "D6", "6", Some(40.0)),
             ("bearing", " 608 ", "608", None),
+            ("wood_screw", "4.0", "4", Some(30.0)),
         ] {
             let (mut app, id) = part(family, size, length);
             let before = app.session.doc.clone();
@@ -635,7 +660,9 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            assert_eq!(app.session.doc.parts[&id].size, size.trim());
+            // Copied diameters and wood screws save the catalogue spelling.
+            let saved = if family == "wood_screw" || size.starts_with('⌀') { canonical } else { size.trim() };
+            assert_eq!(app.session.doc.parts[&id].size, saved);
         }
     }
 

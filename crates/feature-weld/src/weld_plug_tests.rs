@@ -276,3 +276,26 @@ fn parts_that_overlap_under_the_hole_are_refused() {
     let top = upper(0.0, vec![round_hole()]);
     assert!(matches!(weld(&top, &raised, IN, X, PlugStyle::default()), Err(PlugRefusal::PartsOverlap { .. })));
 }
+
+/// F12 ruling (19 Dec, guide TS03): a tab standing through its slot, its top flush with the
+/// plate's and nothing under the slot, is filled round: the clearance through the plate, one body,
+/// flush or partly; convex and concave are refused, as a dome takes one outline.
+#[test]
+fn a_tab_standing_in_its_slot_is_filled_round_slottab() {
+    let plate = cut(cuboid([-50.0, -45.0, 34.0], [50.0, 45.0, 40.0]), cuboid([-20.8, -3.8, 33.0], [20.8, 3.8, 41.0]));
+    let tab = cuboid([-20.0, -3.0, 0.0], [20.0, 3.0, 40.0]);
+    assert_eq!(plug_holes(&plate, &tab).unwrap().len(), 1, "the slot once");
+    let at = [0.0, 0.0, 37.0];
+    let side = [0.0, -1.0, 0.0];
+    let flush = weld(&plate, &tab, at, side, PlugStyle::default()).unwrap();
+    assert_eq!(flush.gap, None);
+    assert_eq!(flush.body.lumps().unwrap().len(), 1, "one body round the tab");
+    let ring = 41.6 * 7.6 - 40.0 * 6.0;
+    close(volume(&flush), ring * 6.0);
+    let two = PlugStyle { fill: PlugFill::Partial { depth: 2.0 }, ..PlugStyle::default() };
+    close(volume(&weld(&plate, &tab, at, side, two).unwrap()), ring * 2.0);
+    for face in [PlugFace::Convex { height: 1.0, shape: None }, PlugFace::Concave { depth: 1.0, shape: None }] {
+        let got = weld(&plate, &tab, at, side, PlugStyle { face, ..PlugStyle::default() });
+        assert!(matches!(got, Err(PlugRefusal::Dome(DomeRefusal::Holes))), "{face:?}: {got:?}");
+    }
+}

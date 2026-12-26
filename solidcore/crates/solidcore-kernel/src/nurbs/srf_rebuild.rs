@@ -8,19 +8,26 @@
 //! constants (its end points are interpolated and its basis sums to one), so a boundary row of
 //! the fit depends only on that boundary's samples, and every control point of the fit is an
 //! affine combination of samples: a boundary in a plane, or on a line, is refitted in that plane
-//! or on that line. How close the fit is, is not claimed here: a caller certifies it
-//! ([`crate::nurbs::srf_deviation::certified_distance`]), which the fit's domain allows directly,
-//! since the fit is on the surface's own domain, its ends the very same numbers.
+//! or on that line. The fit is non-rational whatever the surface is: a rational surface is sampled
+//! at its points (its homogeneous points over its weights), and the fit of those is a polynomial
+//! net. How close the fit is, is not claimed here: a caller certifies it
+//! ([`crate::nurbs::srf_deviation::certified_distance`], or
+//! [`crate::nurbs::srf_deviation::certified_rational_distance`] for a rational surface), which
+//! the fit's domain allows directly, since the fit is on the surface's own domain, its ends the
+//! very same numbers.
 //!
-//! A side the surface closes to one point (a pole: its boundary row one point) is that point in
-//! the refit too, exactly.
+//! A side the surface closes to one point (a pole: its boundary row one point, or for a rational
+//! surface one point projectively) is that point in the refit too, exactly: the row's first
+//! Euclidean point.
 //!
 //! [`held_row`] answers whether a boundary row of the surface lies in the space of a refit
 //! along that boundary, and gives it there: the boundary raised to the refit's degree and refined
 //! to its knots, exactly ([`elevate_degree`], [`insert_knots`]), when its knots are a part of
 //! the refit's. Whether they are is read from the knots alone, before anything is raised, and
 //! only the boundary is raised, never the whole net. A refit that takes that row for its own
-//! boundary leaves the boundary where it was.
+//! boundary leaves the boundary where it was. A rational surface's boundary row is a polynomial
+//! curve with the very same numbers only where every weight along it is exactly 1 (its points are
+//! then its Euclidean points): such a row is held as a non-rational one, any other is not.
 //!
 //! Deviations: none (no upstream counterpart).
 
@@ -30,7 +37,7 @@ use crate::math::{Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::crv_basic::Boundary;
 use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::knots::{clamped_uniform, KnotVector, Side, MAX_DEGREE};
-use crate::nurbs::math::CPoint;
+use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::nurbs_crv::is_clamped as clamped;
 use crate::nurbs::srf_basic::{clamped_collapsed_side_cpoint, CollapseBound, Direction, Surface};
 use crate::nurbs::srf_deviation::patch_points;
@@ -210,9 +217,9 @@ pub fn refit_certificate(
 /// polls `k`'s cancel token at each column and row it fits.
 ///
 /// # Errors
-/// `InvalidInput` for a rational surface, knots not clamped, a degree or span count
-/// [`refit_count`] refuses, more samples than `max_samples` (rows times columns); `Cancelled`
-/// when `k` is cancelled; those of the evaluation and the fits.
+/// `InvalidInput` for knots not clamped, a degree or span count [`refit_count`] refuses, more
+/// samples than `max_samples` (rows times columns); `Cancelled` when `k` is cancelled; those of
+/// the evaluation and the fits.
 pub fn refit(
     k: &Kernel,
     s: &Surface,
@@ -220,9 +227,6 @@ pub fn refit(
     spans: [usize; 2],
     max_samples: usize,
 ) -> Result<Surface> {
-    if s.is_rational() {
-        return Err(SolidError::invalid_input(OP, "a rational surface"));
-    }
     if !(clamped(s.u_knots(), s.p()) && clamped(s.v_knots(), s.q())) {
         return Err(SolidError::invalid_input(OP, "knots not clamped"));
     }
@@ -282,8 +286,9 @@ pub fn refit(
         net.push(fit.cpts().to_vec());
     }
     let mut out = Surface::new(net, du, dv, uk, vk)?;
-    // a side the surface closes to one point (a pole: its boundary row the very same numbers)
-    // stays one point: the fit of its constant samples is that point only to rounding
+    // a side the surface closes to one point (a pole: its boundary row the very same numbers, or
+    // projectively one point) stays one point: the fit of its constant samples is that point only
+    // to rounding
     let [u_min, v_min, u_max, v_max] = exact_poles(s);
     let (n, m) = (out.n(), out.m());
     for (pole, at_u, index) in [
@@ -307,9 +312,10 @@ pub fn refit(
 }
 
 /// The point each clamped side of `s` closes to, in `[UMin, VMin, UMax, VMax]` order: where
-/// every control point of the side's boundary row is the very same numbers
-/// ([`CollapseBound::ExactReal`]). Not within a tolerance: a distance's square underflows to 0
-/// for rows apart by less than about 1e-154, which are no pole.
+/// every control point of the side's boundary row is the very same numbers, or for a rational
+/// surface the very same point projectively ([`CollapseBound::ExactReal`]): its first Euclidean
+/// point (the homogeneous point over its weight). Not within a tolerance: a distance's square
+/// underflows to 0 for rows apart by less than about 1e-154, which are no pole.
 fn exact_poles(s: &Surface) -> [Option<Vec3>; 4] {
     let (n, m) = (s.n(), s.m());
     let rational = s.is_rational();
@@ -328,7 +334,13 @@ fn exact_poles(s: &Surface) -> [Option<Vec3>; 4] {
             rational,
             CollapseBound::ExactReal,
         )
-        .map(|c| Vec3::new(c.x, c.y, c.z))
+        .map(|c| {
+            if c.w == NOW {
+                Vec3::new(c.x, c.y, c.z)
+            } else {
+                Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w)
+            }
+        })
     };
     let (rows, columns) = (m.saturating_add(1), n.saturating_add(1));
     [
@@ -400,20 +412,18 @@ pub struct HeldRow {
 /// which are `knots` with those values in place of the ones they matched. A caller installs the
 /// row on those knots, never on `knots`. `None` when the space does not hold the row: a degree
 /// of `s` above `degree`, a knot of `s` that `knots` lacks, or one more often in `s` once raised
-/// than in `knots`.
+/// than in `knots`; and for a rational `s`, a row with a weight other than exactly 1 (no
+/// polynomial row is that curve with the very same numbers). A rational row of weights 1 comes
+/// back non-rational, its points the very same numbers.
 ///
 /// # Errors
-/// `InvalidInput` for a rational surface or knots not clamped; those of the elevation and the
-/// refinement.
+/// `InvalidInput` for knots not clamped; those of the elevation and the refinement.
 pub fn held_row(
     s: &Surface,
     side: Boundary,
     degree: usize,
     knots: &[f64],
 ) -> Result<Option<HeldRow>> {
-    if s.is_rational() {
-        return Err(SolidError::invalid_input(OP, "a rational surface"));
-    }
     let dir = along(side);
     let own_degree = match dir {
         Direction::V => s.q(),
@@ -423,7 +433,7 @@ pub fn held_row(
     if !(clamped(s.u_knots(), s.p()) && clamped(s.v_knots(), s.q()) && clamped(knots, degree)) {
         return Err(SolidError::invalid_input(OP, "knots not clamped"));
     }
-    if own_degree > degree {
+    if own_degree > degree || !weights_one(s, side)? {
         return Ok(None);
     }
     let raise = degree - own_degree;
@@ -602,7 +612,7 @@ fn boundary_strip(s: &Surface, side: Boundary) -> Result<Surface> {
     match side {
         Boundary::Left | Boundary::Right => {
             let i = if side == Boundary::Left { 0 } else { s.n() };
-            let row = s.row(i)?.to_vec();
+            let row: Vec<CPoint> = s.row(i)?.iter().map(polynomial).collect();
             Surface::new(
                 vec![row.clone(), row],
                 1,
@@ -614,10 +624,33 @@ fn boundary_strip(s: &Surface, side: Boundary) -> Result<Surface> {
         Boundary::Bottom | Boundary::Top => {
             let j = if side == Boundary::Bottom { 0 } else { s.m() };
             let net = (0..=s.n())
-                .map(|i| s.cpt(i, j).map(|c| vec![c, c]))
+                .map(|i| s.cpt(i, j).map(|c| vec![polynomial(&c), polynomial(&c)]))
                 .collect::<Result<Vec<_>>>()?;
             Surface::new(net, s.p(), 1, s.u_knots().to_vec(), across(s.v_knots())?)
         }
+    }
+}
+
+/// `c` as a non-rational point: itself where it is one, and its homogeneous coordinates (the very
+/// same numbers as its Euclidean ones) where its weight is exactly 1. Only rows
+/// [`weights_one`] passes are read through it.
+fn polynomial(c: &CPoint) -> CPoint {
+    if c.w == 1.0 {
+        CPoint::new(c.x, c.y, c.z, NOW)
+    } else {
+        *c
+    }
+}
+
+/// Whether every control point of `s`'s boundary row along `side` is non-rational or of weight
+/// exactly 1, so the row is a polynomial curve with the very same numbers ([`held_row`]).
+fn weights_one(s: &Surface, side: Boundary) -> Result<bool> {
+    let one = |c: &CPoint| c.w == NOW || c.w == 1.0;
+    match side {
+        Boundary::Left => Ok(s.row(0)?.iter().all(one)),
+        Boundary::Right => Ok(s.row(s.n())?.iter().all(one)),
+        Boundary::Bottom => (0..=s.n()).try_fold(true, |all, i| Ok(all && one(&s.cpt(i, 0)?))),
+        Boundary::Top => (0..=s.n()).try_fold(true, |all, i| Ok(all && one(&s.cpt(i, s.m())?))),
     }
 }
 
@@ -1200,5 +1233,97 @@ mod tests {
         assert!(held_row(&with_knot, Boundary::Right, 3, &three)
             .unwrap()
             .is_none());
+    }
+
+    /// `bent()` made rational: every point of weight 1 but the interior ones (rows and columns
+    /// 1 and 2), of weight 3 there; each homogeneous point its weight times the point, so the
+    /// boundary rows are the polynomial's.
+    fn bent_weighted() -> Surface {
+        let mut s = bent();
+        for i in 0..=s.n() {
+            for j in 0..=s.m() {
+                let w = if (1..=2).contains(&i) && (1..=2).contains(&j) {
+                    3.0
+                } else {
+                    1.0
+                };
+                let c = s.cpt_mut(i, j).unwrap();
+                *c = CPoint::new(c.x * w, c.y * w, c.z * w, w);
+            }
+        }
+        s
+    }
+
+    /// solidcraft#34063: a rational surface is refitted to a non-rational net on its own domain,
+    /// and the refit of a space that holds the polynomial with the same points (a bicubic
+    /// Bézier) is not the rational surface: the rational bound says how far it is, at least
+    /// every sampled gap.
+    #[test]
+    fn a_rational_surface_is_refitted_to_a_polynomial_net() {
+        use crate::nurbs::srf_deviation::certified_rational_distance;
+        let s = bent_weighted();
+        let r = refit(&Kernel::default(), &s, [3, 3], [4, 4], 1 << 20).unwrap();
+        assert!(!r.is_rational());
+        assert!(r.rows().flatten().all(|c| c.w == NOW));
+        assert_eq!(
+            (r.u_knots().first(), r.u_knots().last()),
+            (Some(&0.0), Some(&2.0))
+        );
+        let d = certified_rational_distance(&s, &r, 0.0).unwrap();
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let (u, v) = (0.1 * f64::from(i), 1.0 + 0.15 * f64::from(j));
+                let p = s.eval(u, v, Side::Left, Side::Left).unwrap();
+                let q = r.eval(u, v, Side::Left, Side::Left).unwrap();
+                assert!((p - q).length() <= d, "at ({u}, {v}): {p:?} {q:?} past {d}");
+            }
+        }
+    }
+
+    /// solidcraft#34063: a rational side that closes projectively to one point (each homogeneous
+    /// point its weight times the apex, weights 1, 2, 4, 1: every quotient exact) is that point
+    /// in the refit, exactly.
+    #[test]
+    fn a_rational_pole_stays_its_point() {
+        let mut s = bent_weighted();
+        let apex = bent().cpt(0, 0).unwrap();
+        for (j, w) in [1.0, 2.0, 4.0, 1.0].into_iter().enumerate() {
+            *s.cpt_mut(0, j).unwrap() = CPoint::new(apex.x * w, apex.y * w, apex.z * w, w);
+        }
+        let r = refit(&Kernel::default(), &s, [2, 3], [3, 2], 1 << 20).unwrap();
+        for j in 0..=r.m() {
+            assert_eq!(r.cpt(0, j).unwrap(), apex, "point {j} of the pole row");
+        }
+    }
+
+    /// solidcraft#34063: a rational surface's boundary row of weights all 1 is the polynomial
+    /// curve on those very points, held as a non-rational row (the same numbers as the
+    /// polynomial surface's row); a row with a weight other than 1 is a rational curve no
+    /// polynomial row is, and is not held.
+    #[test]
+    fn a_rational_row_is_held_only_where_its_weights_are_one() {
+        let s = bent_weighted();
+        let plain = bent();
+        let knots = uniform_on(5, 3, [1.0, 4.0]).unwrap();
+        let held = held_row(&s, Boundary::Left, 3, &knots).unwrap().unwrap();
+        let same = held_row(&plain, Boundary::Left, 3, &knots)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held, same);
+        assert!(held.points.iter().all(|c| c.w == NOW));
+        let along_u = uniform_on(4, 3, [0.0, 2.0]).unwrap();
+        assert_eq!(
+            held_row(&s, Boundary::Bottom, 3, &along_u).unwrap(),
+            held_row(&plain, Boundary::Bottom, 3, &along_u).unwrap()
+        );
+        let mut heavy = s.clone();
+        let c = heavy.cpt_mut(0, 1).unwrap();
+        *c = CPoint::new(c.x * 2.0, c.y * 2.0, c.z * 2.0, 2.0);
+        assert!(held_row(&heavy, Boundary::Left, 3, &knots)
+            .unwrap()
+            .is_none());
+        assert!(held_row(&heavy, Boundary::Right, 3, &knots)
+            .unwrap()
+            .is_some());
     }
 }

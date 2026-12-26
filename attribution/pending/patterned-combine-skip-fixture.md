@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/patterned-combine-skip-refused-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with a box wall joined to it and a pattern of both, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

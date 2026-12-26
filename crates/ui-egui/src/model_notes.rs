@@ -7,6 +7,7 @@
 use egui::{Pos2, Rect, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -27,7 +28,7 @@ const POINT: selection::Accept = selection::FACES | selection::EDGES | selection
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     /// The note whose text is edited; `None` while a new one is written.
-    pub note: Option<u64>,
+    pub note: Option<ObjectId>,
     /// The exact point the note is anchored at. A picked edge records its middle as the pick;
     /// the note goes where the edge was clicked, so the point clicked is kept here.
     pub anchor: Option<[f64; 3]>,
@@ -42,12 +43,12 @@ pub struct Draft {
 /// tile (for clicks and the right-click menu).
 #[derive(Default)]
 pub(crate) struct State {
-    pub(crate) selected: Option<u64>,
+    pub(crate) selected: Option<ObjectId>,
     /// The session the selected note belongs to: another design's note of the same id is not it.
     owner: u64,
-    pub(crate) hovered: Option<u64>,
+    pub(crate) hovered: Option<ObjectId>,
     /// (tile, note, callout box), screen space.
-    drawn: Vec<(Rect, u64, Rect)>,
+    drawn: Vec<(Rect, ObjectId, Rect)>,
 }
 
 /// The Add Note tool: one pick for the point, then the text at the callout.
@@ -69,7 +70,7 @@ pub(crate) fn start_at(app: &mut SolveApp, at: [f64; 3]) {
 }
 
 /// Edit a note's text in place, in the box at its callout (a double-click on it, or Edit Note).
-pub(crate) fn edit(app: &mut SolveApp, note: u64) {
+pub(crate) fn edit(app: &mut SolveApp, note: ObjectId) {
     let Some(n) = app.session.doc.notes.iter().find(|n| n.id == note) else { return };
     let (anchor, text) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone());
     select(app, Some(note));
@@ -162,7 +163,7 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
 }
 
 /// The note whose callout is drawn at `p` (screen), the top one where callouts overlap.
-pub(crate) fn callout_at(app: &SolveApp, p: Pos2) -> Option<u64> {
+pub(crate) fn callout_at(app: &SolveApp, p: Pos2) -> Option<ObjectId> {
     app.viewport.notes.drawn.iter().rev().find(|(tile, _, rect)| tile.contains(p) && rect.contains(p)).map(|(_, id, _)| *id)
 }
 
@@ -206,7 +207,7 @@ pub(crate) fn delete_selected(app: &mut SolveApp) -> bool {
 }
 
 /// Hide a note: it is kept with the design and no longer drawn.
-pub(crate) fn hide(app: &mut SolveApp, note: u64) {
+pub(crate) fn hide(app: &mut SolveApp, note: ObjectId) {
     if app.viewport.notes.selected == Some(note) {
         app.viewport.notes.selected = None;
     }
@@ -216,13 +217,13 @@ pub(crate) fn hide(app: &mut SolveApp, note: u64) {
 }
 
 /// Delete a note (its right-click menu).
-pub(crate) fn delete(app: &mut SolveApp, note: u64) {
+pub(crate) fn delete(app: &mut SolveApp, note: ObjectId) {
     select(app, Some(note));
     delete_selected(app);
 }
 
 /// The note edited in the open Add Note tool, whose own callout gives way to the text box.
-pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
+pub(crate) fn editing(app: &SolveApp) -> Option<ObjectId> {
     match app.dialog.as_ref().map(|d| &d.kind) {
         Some(Kind::Note(k)) => k.note,
         _ => None,
@@ -230,7 +231,7 @@ pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
 }
 
 /// Select the note `note` (or none): a note is picked on its own, as a body or a face is.
-pub(crate) fn select(app: &mut SolveApp, note: Option<u64>) {
+pub(crate) fn select(app: &mut SolveApp, note: Option<ObjectId>) {
     if note.is_some() && !app.session.selection.is_empty() {
         let _ = app.run("select.clear", json!({}));
     }
@@ -261,7 +262,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     }
     app.viewport.notes.hovered = pointer.filter(|_| app.tool.is_none() && app.dialog.is_none()).and_then(|p| callout_at(app, p));
     // Something else selected, the note gone or hidden (undo, a script), or Esc: it is let go.
-    let shown = |id: u64| app.session.doc.notes.iter().any(|n| n.id == id && !n.hidden);
+    let shown = |id: ObjectId| app.session.doc.notes.iter().any(|n| n.id == id && !n.hidden);
     if app.viewport.notes.selected.is_some_and(|id| !shown(id))
         || app.viewport.notes.owner != app.session.uid
         || !app.session.selection.is_empty()
@@ -357,7 +358,7 @@ mod tests {
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([5.0, 0.0, 10.0]), "a new pick, its own point");
         inputs[0].items = vec![face(1.0)];
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([1.0, 0.0, 10.0]));
-        let edit = Draft { note: Some(7), anchor: Some([0.0; 3]), picked: None, text: "New text".into() };
+        let edit = Draft { note: Some(ObjectId::numbered(7)), anchor: Some([0.0; 3]), picked: None, text: "New text".into() };
         assert_eq!(commands(app, &edit, &[]).unwrap_or_default(), vec![("note.update".to_string(), json!({"note": 7, "text": "New text"}))]);
     }
 }
