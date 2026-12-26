@@ -433,8 +433,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         // none. The refusal is then as often a corner measured open or a result the check refuses.
         let misplaced =
             refusal.1.as_ref().map_or_else(|| crate::validation::is_result_only_check_refusal(&refusal.0), |e| gap_left_open(e).is_some());
-        let touching = curable && tagged.curved_wall_at_four_face_corner().unwrap_or(false);
-        let smooth = (curable || misplaced) && tagged.smooth_walls_at_four_face_corner().unwrap_or(false);
+        // Work stopped while a corner is read is passed on as a stop; any other failure to read it
+        // leaves the first refusal.
+        let has = |corner: std::result::Result<bool, SmError>| match corner.map_err(|e| failed("shell", "corner", e)) {
+            Err(e) if crate::smlib_boolean::stopped(&e) => Err(Box::new((e, None))),
+            read => Ok(read.unwrap_or(false)),
+        };
+        let touching = curable && has(tagged.curved_wall_at_four_face_corner())?;
+        let smooth = (curable || misplaced) && has(tagged.smooth_walls_at_four_face_corner())?;
         if !touching && !smooth {
             return first;
         }
