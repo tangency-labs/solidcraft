@@ -97,6 +97,7 @@ pub mod library_origin;
 mod lineage;
 pub mod lost_edge;
 pub mod markup_image;
+pub mod measurements;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;

@@ -478,6 +478,55 @@ pub(super) fn admit(top_name: &str, source: &SourceTree) -> Result<()> {
     Ok(())
 }
 
+/// Kept measurements of parts in the occurrences `moved` inside linked component `top` take the
+/// way down to them as it is now, where there was one way before and there is one now.
+/// `moved_parents` has each one's place in the list, the component it was in and the one it is in.
+/// The list has the occurrences gained and still those that go: the ways before are through those
+/// that `was` there, the ways now through those `placed`. With several ways, which of the placements
+/// was measured can't be told: the measurement keeps its way, which is no longer there, and is lost.
+fn reroute_measurements(
+    d: &mut Document,
+    top: u64,
+    moved: &BTreeSet<u64>,
+    moved_parents: &[(usize, u64, u64)],
+    was: &BTreeSet<u64>,
+    placed: &BTreeSet<u64>,
+) {
+    if !d.measurements.iter().flat_map(|m| &m.items).any(|item| item.path.iter().any(|id| moved.contains(id))) {
+        return;
+    }
+    let ways = |d: &Document, without: &BTreeSet<u64>| {
+        let mut ways: BTreeMap<u64, Option<Vec<u64>>> = BTreeMap::new();
+        for (_, path, _) in d.placements_within(top) {
+            if path.iter().any(|id| without.contains(id)) {
+                continue;
+            }
+            if let Some(id) = path.last().copied().filter(|id| moved.contains(id)) {
+                ways.entry(id).and_modify(|way| *way = None).or_insert(Some(path));
+            }
+        }
+        ways
+    };
+    let now = ways(d, &(was - placed));
+    let place = |d: &mut Document, old: bool| {
+        for &(at, before, after) in moved_parents {
+            if let Some(o) = d.occurrences.get_mut(at) {
+                o.parent = if old { before } else { after };
+            }
+        }
+    };
+    place(d, true);
+    let before = ways(d, &(placed - was));
+    place(d, false);
+    for item in d.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        let Some(last) = item.path.iter().rposition(|id| moved.contains(id)) else { continue };
+        let Some((down, below)) = item.path.split_at_checked(last + 1) else { continue };
+        let Some((Some(Some(was)), Some(Some(is)))) = down.last().map(|id| (before.get(id), now.get(id))) else { continue };
+        let Some(above) = down.strip_suffix(was.as_slice()) else { continue };
+        item.path = above.iter().chain(is).chain(below).copied().collect();
+    }
+}
+
 /// The way from linked component `top` down to occurrence `inner`: the occurrences from the one
 /// placed in `top` to `inner`, each placed in the component of the one before. A component on
 /// the way is reached through the occurrence of it among `named`, when there is one, else
@@ -801,6 +850,7 @@ fn sync_doc_inner(
         occurrences.insert(o.id, id);
     }
 
+    reroute_measurements(d, top, &moved, &moved_parents, &was_placed, &placed);
     // A joint side or a joint origin of this design that reaches a part through an occurrence
     // the design has moved names the way down to it, and that is another way now. It is given
     // the way there is: through the occurrences it named where they still lead there, else

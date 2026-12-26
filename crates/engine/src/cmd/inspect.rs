@@ -424,7 +424,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         if ["count_only", "limit", "offset"].iter().any(|k| p.get(k).is_some()) {
             return Err(bad(cmd, MEASURE_ITEMS_NO_PAGING));
         }
-        return super::measure_sel::measure_items(s, items);
+        return super::measure_sel::measure_selections(s, items);
     }
     let region = measure_region(p, cmd)?;
     let limit = read_limit(p.get("limit")).map_err(|e| bad(cmd, e))?;

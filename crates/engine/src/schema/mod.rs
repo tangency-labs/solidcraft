@@ -148,6 +148,7 @@ pub mod markups;
 pub mod mass_properties;
 pub mod material_properties;
 pub mod materials;
+pub mod measurements;
 pub mod mesh;
 pub mod metadata;
 pub mod model_select;

@@ -273,6 +273,10 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
         flat.welds.clear();
         flat.weld_sequence.clear();
     }
+    if !doc.measurements.is_empty() {
+        left_out.push(format!("{} kept measurements: their faces and edges are named by the history", doc.measurements.len()));
+        flat.measurements.clear();
+    }
     if !doc.design_notes.entries.is_empty() {
         left_out.push("the Assistant's saved notes: they are about the history".into());
     }

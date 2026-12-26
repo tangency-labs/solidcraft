@@ -1394,6 +1394,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         named_views,
         // What is selected again never feeds geometry (#18716).
         named_selections: _,
+        // Measured from the geometry, never an input to it.
+        measurements: _,
         home_view,
         saved_sections,
         visibility,

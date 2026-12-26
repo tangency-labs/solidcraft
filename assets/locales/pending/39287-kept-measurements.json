@@ -1,0 +1,56 @@
+{
+  "en": {
+    "cmd.measurement_add": "Keep Measurement",
+    "cmd.measurement_delete": "Delete Kept Measurement",
+    "cmd.measurement_edit": "Edit Kept Measurement",
+    "cmd.measurement_list": "List Kept Measurements"
+  },
+  "de": {
+    "cmd.measurement_add": "Messung behalten",
+    "cmd.measurement_delete": "Behaltene Messung löschen",
+    "cmd.measurement_edit": "Behaltene Messung bearbeiten",
+    "cmd.measurement_list": "Behaltene Messungen auflisten"
+  },
+  "fr": {
+    "cmd.measurement_add": "Conserver la mesure",
+    "cmd.measurement_delete": "Supprimer la mesure conservée",
+    "cmd.measurement_edit": "Modifier la mesure conservée",
+    "cmd.measurement_list": "Lister les mesures conservées"
+  },
+  "ko": {
+    "cmd.measurement_add": "측정 유지",
+    "cmd.measurement_delete": "유지된 측정 삭제",
+    "cmd.measurement_edit": "유지된 측정 편집",
+    "cmd.measurement_list": "유지된 측정 목록"
+  },
+  "ar": {
+    "cmd.measurement_add": "الاحتفاظ بالقياس",
+    "cmd.measurement_delete": "حذف القياس المحفوظ",
+    "cmd.measurement_edit": "تحرير القياس المحفوظ",
+    "cmd.measurement_list": "سرد القياسات المحفوظة"
+  },
+  "he": {
+    "cmd.measurement_add": "שמירת המדידה",
+    "cmd.measurement_delete": "מחיקת מדידה שמורה",
+    "cmd.measurement_edit": "עריכת מדידה שמורה",
+    "cmd.measurement_list": "רשימת המדידות השמורות"
+  },
+  "ja": {
+    "cmd.measurement_add": "測定を保持",
+    "cmd.measurement_delete": "保持した測定を削除",
+    "cmd.measurement_edit": "保持した測定を編集",
+    "cmd.measurement_list": "保持した測定を一覧表示"
+  },
+  "vi": {
+    "cmd.measurement_add": "Giữ số đo",
+    "cmd.measurement_delete": "Xóa số đo đã giữ",
+    "cmd.measurement_edit": "Chỉnh sửa số đo đã giữ",
+    "cmd.measurement_list": "Liệt kê các số đo đã giữ"
+  },
+  "zh": {
+    "cmd.measurement_add": "保留测量",
+    "cmd.measurement_delete": "删除保留的测量",
+    "cmd.measurement_edit": "编辑保留的测量",
+    "cmd.measurement_list": "列出保留的测量"
+  }
+}

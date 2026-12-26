@@ -455,6 +455,10 @@ material.inspect                  materials and their properties
 material.list                     materials and their properties
 material.properties.directional   materials and their properties
 material.properties.validate      materials and their properties
+measurement.add                   kept measurements: crates/engine/src/cmd/markups_tests.rs
+measurement.delete                kept measurements: crates/engine/src/cmd/markups_tests.rs
+measurement.edit                  kept measurements: crates/engine/src/cmd/markups_tests.rs
+measurement.list                  kept measurements: crates/engine/src/cmd/markups_tests.rs
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
