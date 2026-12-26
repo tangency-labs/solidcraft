@@ -181,3 +181,63 @@ fn a_blend_0_72_0_opened_straight_over_a_leaning_hole_is_kept_as_saved_and_right
         });
     }
 }
+
+/// A round at the edge of an oval hole at an angle, whose way is not known, builds as it does with
+/// the round made first: it ends beside the first hole's mouth, and lies over the second's edge by
+/// 0.03, where it is thinner than 0.0002.
+#[test]
+fn a_round_that_only_grazes_an_oval_hole_at_an_angle_builds() {
+    let clear =
+        ([17.988351, -2.010735, -16.778755], [0.969628, 0.0, 0.244585], [-0.095521, 0.920585, 0.37868], [0.4315, 0.286], -15.8579, 2.6164, 3.3579);
+    let grazed = (
+        [18.336430264584262, -4.00873858475156, -18.517033178623418],
+        [0.9999167601488386, 0.0, -0.01290243285004621],
+        [0.004003300016934552, 0.9506469043276038, 0.31024899174907555],
+        [0.4993, 0.2366],
+        -15.5981,
+        2.865,
+        3.0981,
+    );
+    for (origin, x_dir, y_dir, [major, minor], from, depth, radius) in [clear, grazed] {
+        let round = json!({"edges": [[3, -10, 10]], "radius": radius});
+        let made = [false, true].map(|round_first| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "S"}));
+            run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+            if round_first {
+                run(&mut s, "solid.fillet", round.clone());
+            }
+            run(&mut s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}, "name": "Q"}));
+            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 60, "operation": "cut"}));
+            run(&mut s, "solid.box", json!({"corner": [30, from, 6], "length": 3, "width": depth, "height": 40, "operation": "cut"}));
+            if !round_first {
+                run(&mut s, "solid.fillet", round.clone());
+            }
+            volume(&mut s)
+        });
+        assert!((made[0] - made[1]).abs() < 1e-5, "{radius}: {made:?}");
+    }
+}
+
+/// A chamfer at the foot of a wall that leans over it covers a low boss with a blind hole in it. The
+/// hole, 0.2 in radius from 0.4 over the floor, goes on up through the chamfer and the wall, which
+/// has material all the way from there to its top 10 over the floor. Up to 0.73.0 it was refused.
+#[test]
+fn a_chamfer_over_a_low_boss_leaves_its_blind_hole_open_into_a_leaning_wall() {
+    let made = [false, true].map(|bored| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [0, 0], [0, 20], [-13.6, 20], [-10, 10], [-20, 10]], "closed": true}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "B"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 0.3, "height": 2.2, "base": [10, -10.6, 9], "axis": [0, 0, 1], "operation": "join"}));
+        if bored {
+            run(&mut s, "solid.cylinder", json!({"radius": 0.2, "height": 50, "base": [10, -10.6, 10.4], "axis": [0, 0, 1], "operation": "cut"}));
+        }
+        run(&mut s, "solid.chamfer", json!({"edges": [[1, -10, 10]], "distance": 3.3}));
+        volume(&mut s)
+    });
+    let open = PI * 0.04 * 9.6;
+    assert!((made[0] - made[1] - open).abs() < 1e-5, "{made:?} against {open}");
+}

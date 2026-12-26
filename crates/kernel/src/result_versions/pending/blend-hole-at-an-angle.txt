@@ -1,1 +1,1 @@
-blend: a chamfer or round built past the end of its flat face leaves a hole that runs at an angle to that face open along the hole's own way, instead of straight over its mouth, and fills the space above a short pin beside such a hole
+blend: a chamfer or round built past the end of its flat face leaves a hole that runs at an angle to that face open along the hole's own way, instead of straight over its mouth, and fills the space above a short pin beside such a hole, and goes on along a blind hole in a low boss at the foot of a leaning wall instead of filling it
