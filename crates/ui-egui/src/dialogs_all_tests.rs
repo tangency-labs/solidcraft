@@ -111,6 +111,44 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
+/// A saved curve pick whose region split at a line-arc touch refills with every recovered piece,
+/// so accepting the unchanged edit dialog does not drop the disc (#40159).
+#[test]
+fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [0, 0], "start": [5, -0.002], "end": [-5, 0]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[5, -10], [5, 0]]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sketch).unwrap();
+    let mut refilled = profile_indices(ss, &selection);
+    refilled.sort_unstable();
+    let disc = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::ZERO).unwrap();
+    let plate = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(10.0, 0.0)).unwrap();
+    let mut expected = vec![disc, plate];
+    expected.sort_unstable();
+    assert_eq!(refilled, expected);
+    // Round-tripping the refilled indices through timeline.redefine keeps both pieces.
+    let made = h.app.run("solid.extrude", json!({"sketch": sketch, "profiles": [plate], "distance": 5})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    h.app
+        .run(
+            "timeline.redefine",
+            json!({"feature": feature, "command": "solid.extrude", "params": {"sketch": sketch, "profiles": refilled, "distance": 5}}),
+        )
+        .unwrap();
+    let measure = h.app.run("inspect.measure", json!({})).unwrap();
+    let volume = measure["total"]["volume_mm3"].as_f64().unwrap();
+    let disc_area = 25.0 * std::f64::consts::PI;
+    let want = 5.0 * (175.0 - disc_area / 4.0 + disc_area);
+    assert!((volume - want).abs() < 1e-3, "got {volume}, want {want}");
+}
+
 #[test]
 fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
     for command in ["solid.extrude", "solid.sweep"] {
@@ -714,6 +752,55 @@ fn new_fillet_opens_at_the_last_applied_radius_without_remember_dialog_values() 
     assert_ne!(shipped, "5 mm");
 }
 
+/// Allow acceptance of failed features (#34504): with it on, OK in a fillet's Edit Feature window
+/// stays enabled while the preview fails, and keeps the edit with the fillet in its failed state,
+/// saying so; off, OK is refused and the design stays as it was.
+#[test]
+fn ok_keeps_a_failing_fillet_only_with_allow_acceptance_of_failed_features() {
+    for keep in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let id = h.app.run("solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 2})).unwrap()["feature"].as_u64().unwrap();
+        h.app.preferences.accept_failed_features = keep;
+        h.app.edit_feature(id);
+        h.frames(2);
+        let Some(Kind::Fillet { radius, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a fillet window") };
+        *radius = "100 mm".into();
+        for _ in 0..500 {
+            if h.app.preview.error.is_some() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.app.preview.error.is_some(), "the preview fails");
+        let before = h.app.session.doc.clone();
+        // Off, OK is disabled: the click does nothing.
+        let _ = h.step(&json!({"widget": "OK"}));
+        for _ in 0..500 {
+            if h.app.dialog.is_none() && h.app.applying.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if keep {
+            assert!(h.app.dialog.is_none(), "OK applies: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_ne!(h.app.session.doc, before, "the edit is kept");
+            assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_some()), "the fillet is kept failing");
+            assert!(
+                h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("Feature kept, though it fails: ")),
+                "{:?}",
+                h.app.status
+            );
+        } else {
+            assert!(h.app.dialog.is_some(), "off, OK applies nothing");
+            assert_eq!(h.app.session.doc, before, "off, the design stays as it was");
+        }
+    }
+}
+
 fn fixture() -> Harness {
     let mut h = Harness::new();
     for (name, x) in [("A", 0), ("B", 30), ("C", 60), ("D", 90)] {
@@ -825,7 +912,7 @@ fn extrude_target_bodies_follow_operation_in_the_form() {
             *op = operation;
             *auto_op = false;
         }
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation, true);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
         for _ in 0..2 {
             scenario::clear_handles();
             let mut out = h.ctx.run_ui(
@@ -905,7 +992,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
             *operation = 1;
         }
         d.op_auto.manual = true;
-        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1, true);
+        super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
     };
     let cases: [(&str, &str, &str, Set); 16] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
@@ -1146,7 +1233,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
-        "Chamfer Type" | "ui.trim" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
+        "Chamfer Type" | "ui.trim" | "ui.surface_chamfer_reference" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -1443,6 +1530,10 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
     let mut d = Dialog::for_command(&h.app, "mesh.reduce").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Mesh".into() }];
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":50.0}));
+    if let Kind::MeshReduce { percentage, .. } = &mut d.kind {
+        *percentage = "12,5".into();
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":12.5}), "a decimal comma");
     if let Kind::MeshReduce { mode, count, percentage } = &mut d.kind {
         *percentage = "100".into();
         *count = "42".into();
@@ -2416,6 +2507,20 @@ form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iteration
 form_case!(surface_match, "surface.match", ["Continuity"]);
 form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
+/// Surface Chamfer asks which surface is the reference only where its two sizes differ (#32436).
+#[test]
+fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
+    let of_type = |to: usize| {
+        move |d: &mut Dialog| {
+            let Kind::Surface(crate::dialogs_surface::Surf::Chamfer { ctype, .. }) = &mut d.kind else { panic!("a Surface Chamfer dialog") };
+            *ctype = to;
+        }
+    };
+    let reference = "ui.surface_chamfer_reference";
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance", "ui.trim"], &[reference, "ui.distance_2", "ui.angle"], of_type(0));
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance 1", "ui.distance_2", reference, "ui.trim"], &["ui.angle"], of_type(1));
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance 1", "ui.angle", reference, "ui.trim"], &["ui.distance_2"], of_type(2));
+}
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
@@ -3094,6 +3199,120 @@ fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
     }
 }
 
+/// Edit Feature of a trim by a solid whose points to keep are not all on a face: the box can't show
+/// those, and OK without a change still keeps what the trim kept. The 40 x 40 sheet at z = 10 is
+/// cut by the cube (0..20)³: 400 inside, 1200 outside. Dropping the point 50 above the sheet would
+/// leave one point, which keeps the inside alone; the list of one point above the cube picks the
+/// square under it, and the same point by itself keeps the outside. A new pick replaces them, and
+/// taking it out again does not bring them back: OK then keeps what the box shows, the inside (400)
+/// for the point still there, and asks for a point where the box is empty.
+#[test]
+fn trim_editor_keeps_points_that_are_on_no_face() {
+    for (keep, shown, kept) in [(json!([[5, 5, 10], [-5, -5, 60]]), 1, 1600.0), (json!([[10, 10, 21]]), 0, 400.0), (json!([10, 10, 21]), 0, 1200.0)] {
+        for change in ["none", "pick", "pick and unpick", "box and remove", "box and clear", "Esc and pick"] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane": "XY", "offset": 10, "name": "S"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [30, 30]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+            let trim = json!({"body": "Sheet", "tool": {"body": "Cube"}, "keep": keep});
+            let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+            let area = |h: &mut Harness| {
+                let measured = h.app.run("inspect.measure", json!({})).unwrap();
+                let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+                sheet["area_mm2"].as_f64().unwrap()
+            };
+            assert!((area(&mut h) - kept).abs() < 1e-6, "{keep}: new trim");
+            h.app.edit_feature(id);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items.len(), shown, "{keep}: the points on a face are shown");
+            let outside = crate::dialogs::face_sel_on(&h.app.session, Some("Sheet"), Vec3::new(-5.0, 15.0, 10.0)).unwrap();
+            let s = &h.app.session;
+            let d = h.app.dialog.as_mut().unwrap();
+            d.active = 2;
+            // The area after OK; none where the box is left empty, which OK refuses.
+            let want = match change {
+                "none" => Some(kept),
+                "pick" => {
+                    d.pick(s, outside);
+                    // Beside the point still shown inside the cube, it keeps both parts.
+                    Some(if shown == 1 { 1600.0 } else { 1200.0 })
+                }
+                "pick and unpick" => {
+                    d.pick(s, outside.clone());
+                    d.pick(s, outside);
+                    (shown == 1).then_some(400.0)
+                }
+                "box and remove" => {
+                    d.take_box(s, vec![outside.clone()], false);
+                    d.remove_listed(s, 2, 0, &outside);
+                    None
+                }
+                "box and clear" => {
+                    d.take_box(s, vec![outside], false);
+                    crate::dialogs::clear_input(d, 2);
+                    None
+                }
+                // Esc empties a box that shows points; the same point picked again is a new pick.
+                _ if shown == 1 => {
+                    let was = d.inputs[2].items[0].clone();
+                    assert!(d.cancel_pending_places());
+                    d.pick(s, was);
+                    Some(400.0)
+                }
+                _ => continue,
+            };
+            assert_eq!(d.extra.contains_key("saved_keep_points"), change == "none", "{keep}, {change}");
+            let made = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+            let Some(want) = want else {
+                assert!(made.is_err(), "{keep}, {change}: an empty box must ask for a point: {made:?}");
+                continue;
+            };
+            let commands = made.unwrap_or_else(|e| panic!("{keep}, {change}: {e}"));
+            crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+            for (name, sent) in commands {
+                assert!(sent.get("saved_keep_points").is_none(), "{sent}");
+                h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+            }
+            let after = area(&mut h);
+            assert!((after - want).abs() < 1e-6, "{keep}, {change}: {after}, not {want}, after OK");
+        }
+    }
+}
+
+/// A mutual trim has two boxes to keep, and a change to one drops its saved points alone: two
+/// crossing 40 x 40 sheets, each kept by a point 3 off it.
+#[test]
+fn trim_editor_drops_the_saved_points_of_the_changed_box_alone() {
+    for (changed, body, on, saved, other) in [
+        (2, "Z0", [5.0, 5.0, 0.0], "saved_keep_points", "saved_keep_with_points"),
+        (4, "X0", [0.0, 5.0, 5.0], "saved_keep_with_points", "saved_keep_points"),
+    ] {
+        let mut h = Harness::new();
+        for (plane, name) in [("XY", "Z0"), ("YZ", "X0")] {
+            let sketch = format!("{name} sketch");
+            h.app.run("sketch.create", json!({"plane": plane, "name": sketch})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": sketch, "body_name": name})).unwrap();
+        }
+        let trim = json!({"body": "Z0", "keep": [5, 5, 3], "with": "X0", "keep_with": [3, 5, 5]});
+        let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+        h.app.edit_feature(id);
+        let pick = crate::dialogs::face_sel_on(&h.app.session, Some(body), Vec3::new(on[0], on[1], on[2])).unwrap();
+        let s = &h.app.session;
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(d.extra.contains_key(saved) && d.extra.contains_key(other), "{body}: both points are off their sheets");
+        d.active = changed;
+        d.pick(s, pick.clone());
+        d.pick(s, pick);
+        assert!(d.inputs[changed].items.is_empty(), "{body}: the pick was taken out");
+        assert!(!d.extra.contains_key(saved), "{body}: its saved points are gone");
+        assert!(d.extra.contains_key(other), "{body}: the other box is as it was");
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "{body}: an empty box must ask for a point");
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
@@ -3484,6 +3703,23 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     ));
 }
 
+/// Draft's Angle says that it adds to the slope a wall already has (#29743), and the command's own
+/// help says so in the same words. With Tangent on it does not, so there is no tip.
+#[test]
+fn drafts_angle_says_it_adds_to_the_walls_own_slope() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
+    let fields = super::tool_definitions::fields(&mut d).unwrap();
+    let tip = fields.iter().find(|field| field.id == "angle").and_then(|field| field.help).unwrap();
+    assert_eq!(tip, "Added to the wall's own slope.");
+    let schema = solidcraft_engine::find_command("solid.draft").unwrap().contract.unwrap().input_schema().to_value();
+    assert!(schema["properties"]["angle"].to_string().contains(tip), "{schema}");
+    let Kind::Draft { tangent, .. } = &mut d.kind else { panic!("expected Draft") };
+    *tangent = true;
+    let fields = super::tool_definitions::fields(&mut d).unwrap();
+    assert_eq!(fields.iter().find(|field| field.id == "angle").unwrap().help, None);
+}
+
 #[test]
 fn tangent_draft_is_optional_in_preview_and_when_editing() {
     let mut h = Harness::new();
@@ -3541,6 +3777,38 @@ fn a_reopened_parting_draft_keeps_its_explicit_plane_and_moved_kept_wall() {
     assert!(sent.get("origin").is_some(), "the explicit plane is sent as it was: {params}");
     h.app.run(command, params.clone()).unwrap();
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+}
+
+#[test]
+fn parting_draft_dialog_shares_the_angle_until_the_other_side_is_set() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, -10]})).unwrap();
+    h.app.start("solid.parting_draft");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Plane { name: "XY".into(), feature: None });
+    h.frames(4);
+    let shared = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(shared[0].1.get("angle2").is_none());
+
+    h.step(&json!({"click": {"handle": "dialog:ui.parting_draft.other_side"}})).unwrap();
+    h.step(&json!({"text": "2 * 3 deg"})).unwrap();
+    let d = h.app.dialog.take().unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+    let (command, params) = &commands[0];
+    assert_eq!(params["angle"], shared[0].1["angle"]);
+    assert_eq!(params["angle2"], "2 * 3 deg");
+    let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+
+    let mut edit = for_feature(&h.app, id, None).unwrap();
+    let Kind::PartingDraft { angle2, .. } = &mut edit.kind else { panic!("expected Parting Draft") };
+    assert_eq!(angle2.as_str(), "2 * 3 deg");
+    angle2.clear();
+    let commands = apply_commands(&h.app, &edit).unwrap();
+    let (command, params) = &commands[0];
+    assert!(params["params"].get("angle2").is_none());
+    h.app.run(command, params.clone()).unwrap();
+    assert!(matches!(h.app.session.doc.feature(id).unwrap().kind, FeatureKind::PartingDraft { angle2: None, .. }));
 }
 
 /// With several bodies, a planar face selected before starting Parting Draft is the parting
@@ -3682,6 +3950,25 @@ fn offset_face_dialog_moves_the_body_clicked_where_two_bodies_touch_flush() {
     // Small grows to 10 × 12 × 5; Big keeps 40 × 30 × 20.
     assert!((volume("Small") - 600.0).abs() < 1e-6, "{}", volume("Small"));
     assert!((volume("Big") - 24000.0).abs() < 1e-6, "{}", volume("Big"));
+}
+
+/// #38788: a face picked before its body was hidden is not taken, and faces of two bodies are
+/// refused by naming the bodies.
+#[test]
+fn offset_face_dialog_leaves_hidden_picks_and_names_several_bodies() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "A"})).unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body", "body_name": "B"}))
+        .unwrap();
+    let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: Vec3::ZERO };
+    h.app.session.selection = vec![face("A"), face("B")];
+    let d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap_err(), "The faces are on A, B. Pick faces of one body.");
+    h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
+    h.app.session.selection = vec![face("A"), face("B")];
+    let d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["body"], "A");
 }
 
 /// Mouse hits on curved faces are triangle points. The dialog keeps their face identity so
@@ -3898,6 +4185,38 @@ fn path_pattern_dialog_sends_the_start_point_orientation_and_flip_and_reopens_wi
     }
 }
 
+/// A Pattern on Path made with `even_spacing`, opened in its dialog and OK'd, stays evenly
+/// spaced: the dialog has no step to type, and sends `even_spacing` instead of a spacing or a
+/// distance (the command refuses both together).
+#[test]
+fn path_pattern_dialog_edit_keeps_even_spacing() {
+    let mut h = fixture();
+    let d = representative(&h, "solid.pattern.path");
+    let (_, mut p) = apply_commands(&h.app, &d).unwrap().first().cloned().unwrap();
+    if let Value::Object(m) = &mut p {
+        m.remove("spacing");
+        m.remove("distance");
+        m.insert("even_spacing".into(), json!(true));
+    }
+    h.app.run("solid.pattern.path", p).unwrap();
+    let id = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+    let even = |app: &SolveApp| {
+        matches!(
+            app.session.doc.feature(id).map(|f| &f.kind),
+            Some(FeatureKind::Pattern { pattern: PatternKind::Path { even_spacing: true, .. }, .. })
+        )
+    };
+    assert!(even(&h.app), "made evenly spaced");
+    let mut reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(reopened.primary().is_none(), "no step to type");
+    let (cmd, full) = apply_commands(&h.app, &reopened).unwrap().first().cloned().unwrap();
+    let sent = if cmd == "timeline.redefine" { full["params"].clone() } else { full.clone() };
+    assert_eq!(sent["even_spacing"], json!(true), "{sent}");
+    assert!(sent.get("spacing").is_none() && sent.get("distance").is_none(), "{sent}");
+    h.app.run(&cmd, full).unwrap();
+    assert!(even(&h.app), "still evenly spaced after the edit");
+}
+
 /// A Pattern on Path saved before the rotation-minimising frame (no `follow_frame`), opened in
 /// its dialog and OK'd unchanged, keeps building what it built: the edit does not give it the
 /// frame. Choosing Identical there is a new choice, and gives it.
@@ -4014,7 +4333,16 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
+                listed: expanded.then_some(PickList {
+                    count,
+                    label: &label,
+                    detail: None,
+                    tone: None,
+                    missing: 0,
+                    lit: None,
+                    turn: None,
+                    rows: None,
+                }),
                 colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
@@ -6560,7 +6888,7 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
     let params_for = |h: &Harness, path: Vec<u64>| {
         let mut p = json!({});
-        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], false, &mut p);
+        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], None, &mut p);
         p
     };
     let p = params_for(&h, vec![first]);
@@ -6605,6 +6933,51 @@ fn the_placed_once_note_follows_the_active_components_frame() {
     assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
 }
 
+/// #34928: editing a pattern of two placements of one part, with the second placement taken out
+/// of its window, sends the placement left (`occurrences`), so the pattern then copies only it.
+/// Before, OK sent the part's name (`components: ["Peg"]`), the same as with both placements in,
+/// and the engine kept copying both. A pattern of a part's first placement, copied from no
+/// placement it names, is still sent by the part's name.
+#[test]
+fn editing_a_pattern_of_two_placements_sends_the_placements_left() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    let second = h.app.run("occurrence.copy", json!({"component": comp, "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let made = h
+        .app
+        .run("solid.pattern.rectangular", json!({"occurrences": [[first], [second]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}))
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {made}"));
+    let copies = |h: &Harness| match h.app.session.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
+        _ => Vec::new(),
+    };
+    let before = copies(&h);
+    assert_eq!(before.len(), 4, "{made}");
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![first] }, Sel::Occurrence { path: vec![second] }]);
+    d.inputs[0].items.truncate(1);
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["occurrences"], json!([[first]]), "{params}");
+    assert!(params.get("components").is_none(), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(copies(&h), before[..2], "only the first placement's copies are left");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == second), "the second placement itself stays");
+
+    // A pattern of the first placement alone, by the part's name, is still edited by name.
+    h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 30, "name": "Up"})).unwrap();
+    let up = h.app.session.doc.features.iter().find(|f| f.name == "Up").map(|f| f.id).unwrap();
+    let d = crate::dialogs::for_feature(&h.app, up, None).unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["params"]["components"], json!(["Peg"]), "{}", commands[0].1);
+}
+
 /// #35218: the Pattern window does not say a placement inside a subassembly's first placement is
 /// placed once, as the engine now keeps a pattern of it; in the subassembly's second placement it
 /// still is.
@@ -6624,7 +6997,7 @@ fn the_placed_once_note_is_not_shown_for_a_placement_in_a_subassembly() {
 }
 
 /// #35218: a pattern of a placement inside a subassembly, opened for editing, shows that placement
-/// by its whole path, so a Quantity change sends its component and places the copies again.
+/// by its whole path, so a Quantity change sends that placement (#34928) and keeps its component.
 /// Before, the window showed it by its own id alone, which names no placement from the root: OK
 /// sent `components: []`.
 #[test]
@@ -7518,6 +7891,13 @@ fn parting_draft_s_advice_names_the_features_to_move_it_before() {
     // The 12-22 wording review (#32671) reworded these two; they read "Keep them undrafted." and "Keep them
     // undrafted if the mold won't lock the pattern, or check the parting plane." (C55, #35612: before that,
     // "Keep them undrafted, or check the parting plane.")
+    let sides = RefusedHead::Parting { positive_groups: 1, positive: 3.0, negative: 7.0 };
+    let text = |why, index| crate::dialogs::refused_group_text(&plain(why), sides, index);
+    assert_eq!(text(RefusedWhy::DraftedLess, 0).1, advice(plain(RefusedWhy::DraftedLess)));
+    assert!(text(RefusedWhy::DraftedLess, 1).1.contains("at least 7°"));
+    let (reason, help) = text(RefusedWhy::KeptTangent, 1);
+    assert!(!reason.contains('°'));
+    assert!(help.contains("Remove the listed faces from Keep undrafted"), "{help}");
     assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep undrafted.");
     assert_eq!(
         advice(plain(RefusedWhy::Undercut)),

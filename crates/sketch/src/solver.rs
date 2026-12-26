@@ -937,6 +937,8 @@ fn line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// Residual rows of one constraint.
 fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
     use ConstraintKind::*;
+    #[cfg(test)]
+    crate::tests::count_constraint_check();
     match *k {
         PatternPoint { p, q, center, angle, mut offset, directions } => {
             for (l, distance) in directions.into_iter().flatten() {
@@ -2678,15 +2680,22 @@ pub(crate) mod lm_work {
 
     thread_local! {
         static WORK: Cell<usize> = const { Cell::new(0) };
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn add(n: usize) {
         WORK.with(|c| c.set(c.get() + n));
+        LARGEST.with(|c| c.set(c.get().max(n)));
     }
 
     /// The work since the last call.
     pub(crate) fn take() -> usize {
         WORK.with(|c| c.replace(0))
+    }
+
+    /// The variables of the largest system since the last call: a step costs more than its share there.
+    pub(crate) fn take_largest() -> usize {
+        LARGEST.with(|c| c.replace(0))
     }
 }
 

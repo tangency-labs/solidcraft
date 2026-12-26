@@ -91,6 +91,13 @@ pub enum Error {
         /// The second operand's vertex inside the result.
         at: [f64; 3],
     },
+    /// A difference or intersection of solids that lost a whole piece: the vertex `at` of an
+    /// operand, clear of the other and on the side the operation keeps, lies on a piece that the
+    /// result marks as void (tangency-labs/solidcraft#39048).
+    PieceLost {
+        /// The operand's vertex on the lost piece.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -527,6 +534,26 @@ pub enum Error {
     /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
     /// the profile (#31048). Status `SM_ERR`.
     AxisNormalToProfile,
+    /// A partial revolution that brings a straight profile edge back within the intersection
+    /// tolerance of where it started, along its whole length (the kernel's
+    /// `PrimitiveFailure::TurnClosesInsideTolerance`): that edge's side face would have its start
+    /// and end boundaries coincident, which the surface check refuses, so no valid solid of that
+    /// angle exists. The turn named by `builds`, or a whole turn, builds (#32255). Status
+    /// `SM_ERR`.
+    TurnClosesInsideTolerance {
+        /// The caller's angle, in degrees.
+        angle: f64,
+        /// The distance from the axis of the edge's farther end.
+        distance: f64,
+        /// How far that end comes back from where it started.
+        gap: f64,
+        /// The tolerance the gap is within: the two boundaries' zone tolerances summed.
+        tolerance: f64,
+        /// The angle, in degrees and with its sign, from which the edge comes back farther than
+        /// the tolerance: at most this near a whole turn, at least this near none, either way
+        /// round. 360 (with the caller's sign) when no partial turn does.
+        builds: f64,
+    },
     /// A loft between sections that have different numbers of loops (the kernel's
     /// `PrimitiveFailure::SectionLayersDiffer`): a section with a hole cannot be skinned to one
     /// without (#31048). Status `SM_ERR`.
@@ -875,6 +902,7 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
+            Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -931,6 +959,7 @@ impl Error {
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::AxisNormalToProfile => "AxisNormalToProfile",
+            Error::TurnClosesInsideTolerance { .. } => "TurnClosesInsideTolerance",
             Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
@@ -1006,6 +1035,7 @@ impl Error {
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
+            | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1053,7 +1083,8 @@ impl Error {
             }
             // a thinner wall (the largest a fold leaves is a radius the kernel found, not one it
             // proved), a shallower draft, a section within its arc's radius; an angle's bound
-            // names no measure yet
+            // names no measure yet; a revolve's turn: another angle, which the refusal names, or
+            // a whole turn
             Error::StripEdgeLeftSharp { .. }
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
@@ -1064,7 +1095,8 @@ impl Error {
                 ..
             }
             | Error::SectionPastCorner { .. }
-            | Error::ChamferAngleTooLarge { .. } => SOME_SIZE,
+            | Error::ChamferAngleTooLarge { .. }
+            | Error::TurnClosesInsideTolerance { .. } => SOME_SIZE,
             Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
                 what: InputChange::AlsoBlend {
                     edge: Some(*continues_into),
@@ -1122,7 +1154,9 @@ impl Error {
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
                 | OffsetRefusal::SheetOffsetEmpty { .. }
-                | OffsetRefusal::DraftConeCloses => SOME_SIZE,
+                | OffsetRefusal::DraftConeCloses
+                | OffsetRefusal::DraftBeyondHinge { .. }
+                | OffsetRefusal::DraftLeansPastSquare { .. } => SOME_SIZE,
                 // no wall size helps (the face bends nowhere the kernel's sizing looked); the
                 // extension is the kernel's, not a size the caller asks
                 OffsetRefusal::NotCertified { .. }
@@ -1190,7 +1224,7 @@ impl Error {
 }
 
 /// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
-/// Both read the same message; which a cut reaches first can differ by platform.
+/// The first two read the same message; which a cut reaches first can differ by platform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OpenLoop {
@@ -1208,6 +1242,13 @@ pub enum OpenLoop {
         /// Whether the Boolean left out an edge of the intersection it could not place on
         /// its faces before it refused ([`OpenLoop::edge_left_out`]).
         edge_left_out: bool,
+    },
+    /// The loop closes, but round one piece of the cut only: a separate piece of one operand is
+    /// on the wrong side of the other, and the result is wrong at `at`
+    /// (tangency-labs/solidcraft#39067). It has its own message.
+    PieceMisplaced {
+        /// The point, on the piece.
+        at: [f64; 3],
     },
     /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
     /// face imprint certifies, or give the edge a tolerance that covers its length (the
@@ -1241,6 +1282,7 @@ impl OpenLoop {
         match *self {
             OpenLoop::SectorsDisagree { edge_left_out, .. }
             | OpenLoop::EdgeOverreaches { edge_left_out, .. } => edge_left_out,
+            OpenLoop::PieceMisplaced { .. } => false,
         }
     }
 }
@@ -1357,6 +1399,24 @@ pub enum OffsetRefusal {
     /// A drafted cone whose neutral plane is at or past its apex, so its radius on the neutral
     /// plane is not positive and there is no hinge circle.
     DraftNeutralPlanePastApex,
+    /// A drafted plane whose line on the neutral plane (its hinge) makes too small an angle
+    /// with the pull for the draft: no turn about it gives the face its own lean plus the
+    /// draft angle. `largest` is the largest draft angle it can turn by, radians, signed as
+    /// asked: an upper limit for the face, not shown to build the body.
+    DraftBeyondHinge {
+        /// The largest draft angle the face can turn by about its hinge, radians, signed as
+        /// asked.
+        largest: f64,
+    },
+    /// A drafted plane whose own lean plus the draft angle reaches a right angle to the pull,
+    /// so the face would tip past square to it. `largest` is the largest draft angle that
+    /// keeps it below, radians, signed as asked: an upper limit for the face, not shown to
+    /// build the body.
+    DraftLeansPastSquare {
+        /// The largest draft angle that keeps the face below square to the pull, radians,
+        /// signed as asked.
+        largest: f64,
+    },
     /// How far the surfaces beside an edge or at a vertex of the face must be extended to
     /// meet has no certified bound (a pair or corner of kinds it does not bound yet): refused
     /// before anything changed.
@@ -1666,6 +1726,16 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::DraftNeutralPlanePastApex => {
                 write!(f, "the neutral plane is at or past a drafted cone's apex")
             }
+            OffsetRefusal::DraftBeyondHinge { largest } => write!(
+                f,
+                "a drafted plane's line on the neutral plane is too near the pull for the draft \
+                 angle; the face can turn by at most {largest} rad"
+            ),
+            OffsetRefusal::DraftLeansPastSquare { largest } => write!(
+                f,
+                "a drafted plane's own lean plus the draft angle reaches a right angle to the \
+                 pull; a draft angle of at most {largest} rad keeps it below"
+            ),
             OffsetRefusal::ReachUncertified => {
                 write!(
                     f,
@@ -1890,6 +1960,15 @@ pub enum Unsoundness {
         /// The largest tolerance its certificate allows.
         bound: f64,
     },
+    /// A face of the body has a parameter domain of no area (a point, or no width in u or v),
+    /// on a surface of the kind `surface` names ("cylinder", "plane", ...): no record of the
+    /// body is valid (solidcraft#35746).
+    FaceWithoutArea {
+        /// The face's surface kind, in words.
+        surface: &'static str,
+    },
+    /// An edge of the body has an empty parameter interval: no record of the body is valid.
+    EdgeWithoutInterval,
 }
 
 impl std::fmt::Display for Unsoundness {
@@ -1904,6 +1983,8 @@ impl std::fmt::Display for Unsoundness {
             Unsoundness::NotManifoldSolid => K::NotManifoldSolid,
             Unsoundness::VolumeNotPositive => K::VolumeNotPositive,
             Unsoundness::VolumeUndecided => K::VolumeUndecided,
+            Unsoundness::FaceWithoutArea { surface } => K::FaceWithoutArea { surface },
+            Unsoundness::EdgeWithoutInterval => K::EdgeWithoutInterval,
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,
@@ -2144,6 +2225,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the result is the first body unchanged, but the second body's vertex ({x}, {y}, {z}) lies inside it: an intersection was missed"
             ),
+            Error::PieceLost { at: [x, y, z] } => write!(
+                f,
+                "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
+            ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
                 write!(f, "the body is not a closed solid facing out: {test}")
@@ -2375,14 +2460,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
-            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+            Error::BandFeatureLost { kind, at } => {
+                // rounding only (3.7e-16) reads as 0, not as a coordinate or -0.000
+                let [x, y, z] = at.map(|c| if c.abs() < 1e-9 { 0.0 } else { c });
                 let what = match kind {
                     crate::blend::BandFeatureKind::Hole => "hole",
                     crate::blend::BandFeatureKind::Boss => "boss",
                 };
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the round would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: round it smaller, or make the {what} after the round"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),
@@ -2399,7 +2486,11 @@ impl std::fmt::Display for Error {
                 "the body was changed by another call while this one was built: nothing was changed"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
-            // one message for both: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(OpenLoop::PieceMisplaced { at: [x, y, z] }) => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at ({x:.4}, {y:.4}, {z:.4}): the result would keep or lose it whole. Move one of the bodies very slightly and try again"
+            ),
+            // one message for both others: which a cut reaches first can differ by platform
             Error::LoopLeftOpen(open) => {
                 f.write_str(solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN)?;
                 if open.edge_left_out() {
@@ -2438,6 +2529,31 @@ impl std::fmt::Display for Error {
                 "the revolution axis is square to the profile's plane, so the turn keeps \
                  the profile in that plane and encloses no volume",
             ),
+            Error::TurnClosesInsideTolerance {
+                angle,
+                distance,
+                gap,
+                tolerance,
+                builds,
+            } => {
+                write!(
+                    f,
+                    "turning {angle} degrees brings a profile edge {distance} from the axis back \
+                     {gap:.7} from where it started, within the tolerance {tolerance}: "
+                )?;
+                // the angle's sign is the caller's: the bound is the same either way round
+                let turn = builds.abs();
+                if turn >= 360.0 {
+                    f.write_str(
+                        "no partial turn builds: the edge is too near the axis to come back past \
+                         the tolerance",
+                    )
+                } else if turn < angle.abs() {
+                    write!(f, "turn at most {turn} degrees either way, or a whole turn")
+                } else {
+                    write!(f, "turn at least {turn} degrees either way")
+                }
+            }
             Error::SectionLayersDiffer { first, this } => write!(
                 f,
                 "the sections have different numbers of loops: {first} in the first, {this} in this one"
@@ -2735,6 +2851,12 @@ fn typed(e: SolidError) -> Error {
                     })
                 }
                 Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    misplaced: Some(at),
+                    ..
+                }) => Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                }),
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
                     face,
                     edge,
                     in_other,
@@ -2782,6 +2904,7 @@ fn typed(e: SolidError) -> Error {
             Some(
                 PrimitiveFailure::AxisNormalToProfile
                     | PrimitiveFailure::SectionLayersDiffer { .. }
+                    | PrimitiveFailure::TurnClosesInsideTolerance { .. }
             )
         ) =>
         {
@@ -2789,6 +2912,19 @@ fn typed(e: SolidError) -> Error {
                 Some(&PrimitiveFailure::SectionLayersDiffer { first, this }) => {
                     Error::SectionLayersDiffer { first, this }
                 }
+                Some(&PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                }) => Error::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                },
                 _ => Error::AxisNormalToProfile,
             }
         }
@@ -2944,6 +3080,47 @@ mod named_primitive_refusal_tests {
             )
             .into_error(),
         )
+    }
+
+    #[test]
+    fn a_turn_closing_inside_the_tolerance_at_some_corners_is_refused_by_name() {
+        let e = typed(PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: 359.9999,
+            distance: 10.0,
+            gap: 1.75e-5,
+            tolerance: 2e-5,
+            builds: 359.999885,
+        });
+        assert_eq!(
+            e,
+            Error::TurnClosesInsideTolerance {
+                angle: 359.9999,
+                distance: 10.0,
+                gap: 1.75e-5,
+                tolerance: 2e-5,
+                builds: 359.999885,
+            }
+        );
+        assert!(!e.is_generic_kernel_failure());
+        assert_eq!(
+            e.to_string(),
+            "turning 359.9999 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+             where it started, within the tolerance 0.00002: turn at most 359.999885 degrees \
+             either way, or a whole turn"
+        );
+        let turned_back = typed(PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: -0.0001,
+            distance: 10.0,
+            gap: 1.75e-5,
+            tolerance: 2e-5,
+            builds: -0.000115,
+        });
+        assert_eq!(
+            turned_back.to_string(),
+            "turning -0.0001 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+             where it started, within the tolerance 0.00002: turn at least 0.000115 degrees either \
+             way"
+        );
     }
 
     #[test]
@@ -3718,6 +3895,8 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
+            // a piece was marked as void: the kernel's fault
+            (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
@@ -4079,7 +4258,23 @@ mod remedy_tests {
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
             (Error::AxisNormalToProfile, None),
+            (
+                Error::TurnClosesInsideTolerance {
+                    angle: 359.9999,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: 359.999885,
+                },
+                SOME_SIZE,
+            ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
+            (
+                Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [1.0, 2.0, 3.0],
+                }),
+                None,
+            ),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,
@@ -4242,6 +4437,14 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (offset(OffsetRefusal::DraftConeCloses), SOME_SIZE),
+            (
+                offset(OffsetRefusal::DraftBeyondHinge { largest: 0.1 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::DraftLeansPastSquare { largest: 0.2 }),
+                SOME_SIZE,
+            ),
             (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
             (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
             (offset(OffsetRefusal::LoopGapUncertified), UNSUPPORTED),

@@ -33,7 +33,7 @@
 use crate::UnitVec3;
 use crate::det;
 use cad_values::Vec3;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, PI, TAU};
 
 /// A frame: its origin, its x axis and its y axis (z = x × y), not necessarily of unit length.
 pub type Axes = [[f64; 3]; 3];
@@ -323,6 +323,76 @@ pub fn line(start: [f64; 3], end: [f64; 3], [t0, t1]: [f64; 2]) -> (Vec<f64>, Ve
     let (a, d) = (v3(start), v3(end) - v3(start));
     let (p0, p1) = (a + d * t0, a + d * t1);
     (vec![t0, t0, t1, t1], vec![arr(p0), arr(p1)])
+}
+
+/// The furthest, in mm, that keeping a line by two points may move a point of its edge
+/// ([`line_reach`]): under what a face's check takes for an edge beside its seam (1e-9).
+pub const LINE_DRIFT: f64 = 1e-9;
+
+/// How many times `direction` from `origin` a line's second point is to lie, for the line
+/// `origin + t * direction` over the parameters `interval` to be kept by those two points: 1
+/// where that keeps the edge within [`LINE_DRIFT`], else the greatest power of two that stays on
+/// the edge's side of its furthest parameter.
+///
+/// The second point is rounded to the size of its coordinates, and the direction read back from
+/// the two points is off by that rounding over their distance. One direction of 1 mm at 70,000 mm
+/// from the origin loses 1e-11 of it, and an edge 100,000 mm long then ends 2e-7 mm beside where
+/// it did: a cylinder's seam no longer lies on the cylinder. From a point as far off as the edge
+/// is long, the end is off by a rounding or two. A power of two divides the edge's parameters
+/// exactly.
+#[must_use]
+pub fn line_reach(origin: [f64; 3], direction: [f64; 3], [t0, t1]: [f64; 2]) -> f64 {
+    let far = t0.abs().max(t1.abs());
+    let lost = origin
+        .iter()
+        .zip(direction)
+        .map(|(o, d)| ((o + d - o) - d).abs())
+        .fold(0.0, f64::max);
+    if !(far.is_finite() && lost * far > LINE_DRIFT) {
+        return 1.0;
+    }
+    let mut reach = 1.0;
+    while reach * 2.0 <= far {
+        reach *= 2.0;
+    }
+    reach
+}
+
+/// The piece of the ellipse on `frame` with `radii` from `ends[0]` to `ends[1]`, the short way
+/// (at most a quarter turn): one rational quadratic arc on the knots 0 and 1, built from its
+/// ends. For an ellipse far larger than the piece (a plane almost along a cylinder's axis cuts
+/// one more than 10⁹ mm long), whose centre, radii and whole quarters lie far outside the body:
+/// no control point here is a difference of numbers that size.
+///
+/// With `h` half the angle between the ends and `e` the ellipse's point from its centre at the
+/// angle half way, the arc's middle control point is `centre + e / cos h` and the middle of its
+/// chord is `centre + e cos h`: they are `e sin² h / cos h` apart, and the middle weight is
+/// `cos h`.
+///
+/// `None` for a frame without axes, radii that are not positive, or an arc that is empty or more
+/// than a quarter turn.
+#[must_use]
+pub fn conic_piece(frame: &Axes, [rx, ry]: [f64; 2], ends: [[f64; 3]; 2]) -> Option<RationalCurve> {
+    let (origin, x, y, _) = axes(frame)?;
+    if !(rx > 0.0 && ry > 0.0) {
+        return None;
+    }
+    let [a, b] = ends.map(v3);
+    let [t0, t1] = [a, b].map(|p| det::atan2((p - origin).dot(y) / ry, (p - origin).dot(x) / rx));
+    // the turn from one end to the other, within half a turn either way
+    let turn = (t1 - t0 + PI).rem_euclid(TAU) - PI;
+    let half = 0.5 * turn.abs();
+    if !(half > 0.0 && half <= 0.5 * FRAC_PI_2) {
+        return None;
+    }
+    let (sin_h, cos_h) = det::sin_cos(half);
+    let (sin_m, cos_m) = det::sin_cos(t0 + 0.5 * turn);
+    let out = x * (rx * cos_m) + y * (ry * sin_m);
+    let middle = (a + b) * 0.5 + out * (sin_h * sin_h / cos_h);
+    Some(RationalCurve {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![hom(a, 1.0), hom(middle, cos_h), hom(b, 1.0)],
+    })
 }
 
 /// The NURBS form of the ellipse on `frame` with `radii` (x, y; a circle has two equal) over the
@@ -1038,5 +1108,56 @@ mod tests {
         let bad = params([0.0, 1.0], (f64::NAN, 1));
         assert!(bad.iter().all(|v| v.is_nan()));
         assert_eq!(params([0.0, FRAC_PI_2], (0.0, 1)), [0.0, 1.0]);
+    }
+
+    /// A plane leaning `lean` = 2·10⁻⁷ against the axis of a cylinder of radius 300 cuts an ellipse
+    /// with radii (300 / lean, 300). Its piece over 110 mm of the axis keeps the ends it is given,
+    /// and its middle lies on the ellipse: about the ellipse's centre, (x / rx)² + (y / ry)² = 1.
+    #[test]
+    fn a_short_piece_of_a_very_long_ellipse() {
+        let radii = [1.5e9, 300.0];
+        // near the angle π / 3, where x = rx cos t falls by rx sin t per radian
+        let t0 = std::f64::consts::FRAC_PI_3;
+        let t1 = t0 + 110.0 / (radii[0] * det::sin(t0));
+        let at = |t: f64| [radii[0] * det::cos(t), radii[1] * det::sin(t), 0.0];
+        let frame = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let arc = conic_piece(&frame, radii, [at(t0), at(t1)]).unwrap();
+        let [p, q, r] = arc.homogeneous[..] else {
+            panic!("one arc");
+        };
+        assert_eq!([p, r], [at(t0), at(t1)].map(|a| [a[0], a[1], a[2], 1.0]));
+        // the point half way along a quadratic: the control points by 1, 2 and 1
+        let w = 0.25 * p[3] + 0.5 * q[3] + 0.25 * r[3];
+        let [x, y] = [0, 1].map(|i| (0.25 * p[i] + 0.5 * q[i] + 0.25 * r[i]) / w);
+        let off = (x / radii[0]) * (x / radii[0]) + (y / radii[1]) * (y / radii[1]) - 1.0;
+        assert!(off.abs() < 1e-9, "{off}");
+        assert!(conic_piece(&frame, radii, [at(t0), at(t0)]).is_none());
+        assert!(conic_piece(&frame, radii, [at(0.0), at(3.0)]).is_none());
+    }
+
+    /// A line kept by two points has its second point 1 mm on where that keeps its edge within
+    /// [`LINE_DRIFT`], and at the greatest power of two within the edge where it does not. The
+    /// direction read back over the two points is then within a rounding of the largest coordinate
+    /// over the edge's length: at 70 m off and 100 m long, 2^-53 * 2^17 / 2^16 a coordinate.
+    #[test]
+    fn a_long_far_line_has_its_second_point_far_on() {
+        let d = [2. / 7., 3. / 7., 6. / 7.];
+        assert_eq!(line_reach([10., 20., 30.], d, [0., 500.]), 1.);
+        // on whole and half millimetres nothing is rounded, however far
+        assert_eq!(line_reach([70_000.5, 0., 0.], [0.5, 0., 0.], [0., 1e6]), 1.);
+        // a short edge far out stays as it is
+        assert_eq!(line_reach([70_000.1, 0.1, 0.1], d, [0., 10.]), 1.);
+        // the edge may lie before the line's origin
+        let o = [-30_000.1, 50_000.3, 70_000.7];
+        for r in [[0., 100_000.], [-100_000., 0.], [-100_000., 7.]] {
+            let n = line_reach(o, d, r);
+            assert_eq!(n, 65_536.);
+            for (o, d) in o.into_iter().zip(d) {
+                let back = (o + d * n - o) / n;
+                assert!((back - d).abs() <= f64::EPSILON, "{back} {d}");
+            }
+        }
+        assert_eq!(line_reach(o, d, [0., f64::INFINITY]), 1.);
+        assert_eq!(line_reach([f64::NAN; 3], d, [0., 1.]), 1.);
     }
 }
