@@ -6944,6 +6944,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *whole_curves = *was;
         }
+        // And whether 3D curves that close end to end cut as one: a split saved with each cutting
+        // on its own keeps its pieces.
+        if let (FeatureKind::SplitFace { sketch: Some(_), closed_loops: was, .. }, FeatureKind::SplitFace { sketch: Some(_), closed_loops, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *closed_loops = *was;
+        }
         if let (FeatureKind::SurfaceTrim { curves: Some(was), .. }, FeatureKind::SurfaceTrim { curves: Some(now), .. }) = (&old.kind, &mut kind) {
             now.whole_curves = was.whole_curves;
         }

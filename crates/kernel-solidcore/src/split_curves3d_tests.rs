@@ -435,3 +435,79 @@ fn a_loop_round_a_ring_is_cut_along_its_top_only() {
         assert!(rel(areas(s).iter().sum(), 4.0 * PI * PI * 300.0) < 1e-6, "{:?}", areas(s));
     }
 }
+
+/// Four curves on the front of a cylinder of radius 40 and height 100, two rulings and two arcs
+/// about its axis, that close end to end, given in no order and one of them backwards: joined they
+/// cut one patch out of the side, 40 · 2 asin(11.2/40) · 60 mm², and leave the rest in one piece. Each
+/// on its own, run on past its ends, they cut the side into a grid (#37971). The side's seam lies
+/// 35° round from +X, clear of the patch: a loop over it leaves the patch in two pieces.
+#[test]
+fn four_curves_that_close_end_to_end_cut_one_patch() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
+    let side = b.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
+    let turn = 2.0 * 0.28f64.det_asin();
+    let arc = |z: f64| vec![PathSeg::Arc { a: Vec3::new(38.4, -11.2, z), center: Vec3::new(0.0, 0.0, z), axis: Vec3::Z, angle: turn }];
+    let ruling = |y: f64| vec![PathSeg::Line { a: Vec3::new(38.4, y, 20.0), b: Vec3::new(38.4, y, 80.0) }];
+    let sides = vec![arc(20.0), arc(80.0), ruling(11.2), ruling(-11.2)];
+    let count = |tool: &SplitTool| match tool {
+        SplitTool::Curves3d { wires } => wires.len(),
+        _ => 0,
+    };
+    let apart = curves3d_tool(&b, &[side], sides.clone(), None).unwrap();
+    let joined = curves3d_joined(&b, &[side], &apart, None).unwrap().unwrap();
+    assert_eq!((count(&apart), count(&joined)), (4, 1));
+    let held = curves3d_on_faces(&b, &[side], &joined).unwrap().unwrap();
+
+    let patch = 40.0 * turn * 60.0;
+    let pieces = |tool: &SplitTool| {
+        let (split, from) = split_faces_with_map(&b, &[side], tool).unwrap();
+        let form = split.ops_body().unwrap();
+        let mut a: Vec<(f64, usize)> =
+            (0..split.face_count()).filter(|f| from.get(*f) == Some(&side)).map(|f| (form.0.face_area(&form.1, f, 1e-9).unwrap(), f)).collect();
+        a.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let faces: Vec<usize> = a.iter().map(|x| x.1).collect();
+        (a.iter().map(|x| x.0).collect::<Vec<f64>>(), split_piece_sides(&split, &faces, tool).unwrap().sides)
+    };
+    assert!(pieces(&apart).0.len() > 3, "each on its own they make a grid");
+    let (areas, sides_of) = pieces(&held);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!(rel(areas[0], patch) < 1e-6 && rel(areas[1], 80.0 * PI * 100.0 - patch) < 1e-6, "{areas:?} against {patch}");
+    assert_eq!(sides_of, vec![vec![Some(true)], vec![Some(false)]], "the patch is inside, the rest outside");
+    // A direction given sweeps the one closed curve through the back too: two patches and the rest.
+    let through = curves3d_joined(&b, &[side], &curves3d_tool(&b, &[side], sides.clone(), Some(Vec3::X)).unwrap(), Some(Vec3::X)).unwrap().unwrap();
+    let (areas, _) = pieces(&through);
+    assert_eq!(areas.len(), 3, "{areas:?}");
+    assert!(rel(areas[0], patch) < 1e-6 && rel(areas[1], patch) < 1e-6, "{areas:?} against {patch}");
+
+    // Another curve beside the loop stays its own, after it.
+    let mut beside = sides.clone();
+    beside.push(vec![PathSeg::Line { a: Vec3::new(40.0, 0.0, 85.0), b: Vec3::new(40.0, 0.0, 95.0) }]);
+    let beside = curves3d_tool(&b, &[side], beside, None).unwrap();
+    assert_eq!(count(&curves3d_joined(&b, &[side], &beside, None).unwrap().unwrap()), 2);
+}
+
+/// Curves that make no loop with an inside stay apart: three sides of a loop, a loop with a fifth
+/// curve ending at its corner, and two half circles round a cylinder, whose normals cancel out.
+#[test]
+fn curves_that_make_no_loop_with_an_inside_stay_apart() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
+    let side = b.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
+    let arc = |y: f64, z: f64, angle: f64| {
+        let x = (1600.0 - y * y).sqrt();
+        vec![PathSeg::Arc { a: Vec3::new(x, y, z), center: Vec3::new(0.0, 0.0, z), axis: Vec3::Z, angle }]
+    };
+    let ruling = |y: f64, from: f64, to: f64| vec![PathSeg::Line { a: Vec3::new(32.0, y, from), b: Vec3::new(32.0, y, to) }];
+    let joins = |wires: Vec<Vec<PathSeg>>| {
+        let tool = curves3d_tool(&b, &[side], wires, None).unwrap();
+        curves3d_joined(&b, &[side], &tool, None).unwrap().is_some()
+    };
+    let turn = 2.0 * 0.6f64.det_asin();
+    let mut sides = vec![arc(-24.0, 20.0, turn), ruling(24.0, 20.0, 80.0), arc(-24.0, 80.0, turn)];
+    assert!(!joins(sides.clone()));
+    sides.push(ruling(-24.0, 20.0, 80.0));
+    assert!(joins(sides.clone()));
+    sides.push(ruling(24.0, 80.0, 95.0));
+    assert!(!joins(sides));
+    let back = vec![PathSeg::Arc { a: Vec3::new(-40.0, 0.0, 50.0), center: Vec3::new(0.0, 0.0, 50.0), axis: Vec3::Z, angle: PI }];
+    assert!(!joins(vec![arc(0.0, 50.0, PI), back]));
+}

@@ -1,6 +1,7 @@
 //! Maths on a straight run between two points, such as a weld joint's: where a piece lies along
 //! it, the piece between two fractions of it, the way across it, the points beside its middle, how
-//! far an inside corner's run stands off its faces, and runs joined end to end. Points are
+//! far an inside corner's run stands off its faces, and runs joined end to end or into closed
+//! loops. Points are
 //! `[x, y, z]`.
 
 use crate::vector::{add, cross, dot, sub};
@@ -167,6 +168,73 @@ pub fn joined(runs: &[[[f64; 3]; 2]], tol: f64) -> Vec<Vec<(usize, bool)>> {
     out
 }
 
+/// The closed loops `runs` (each its two ends) make end to end, where `meet` says two ends are one
+/// point: each loop as `(run, reversed)` in order round it, from its lowest run the way that one
+/// runs, the loops in the order of those runs. At every joint of a loop two ends meet and no
+/// third, so a loop with a run branching off it is none: which way round it goes is not told. A
+/// run that closes on itself is neither a loop here nor a branch of one.
+#[must_use]
+pub fn loops(
+    runs: &[[[f64; 3]; 2]],
+    meet: impl Fn([f64; 3], [f64; 3]) -> bool,
+) -> Vec<Vec<(usize, bool)>> {
+    // The ends of the open runs, two by two: the run, whether this is its second end, the point.
+    // The other end of the run of end `k` is `k ^ 1`.
+    let ends: Vec<(usize, bool, [f64; 3])> = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, [a, b])| !meet(*a, *b))
+        .flat_map(|(i, &[a, b])| [(i, false, a), (i, true, b)])
+        .collect();
+    // The one other end that meets each end: none where none does, or several.
+    let only: Vec<Option<usize>> = ends
+        .iter()
+        .enumerate()
+        .map(|(k, &(_, _, p))| {
+            let mut met = ends
+                .iter()
+                .enumerate()
+                .filter(|&(m, &(_, _, q))| m != k && meet(p, q))
+                .map(|(m, _)| m);
+            let one = met.next();
+            one.filter(|_| met.next().is_none())
+        })
+        .collect();
+    let partner = |k: usize| only.get(k).copied().flatten();
+    let mut taken = vec![false; runs.len()];
+    let mut out = Vec::new();
+    for first in (0..ends.len()).step_by(2) {
+        if ends.get(first).and_then(|e| taken.get(e.0)) != Some(&false) {
+            continue;
+        }
+        let mut chain = Vec::new();
+        // The end the walk enters each run at. Partners are mutual, so it comes back to where it
+        // started before it meets any other end twice.
+        let mut at = first;
+        let closed = loop {
+            let Some(&(i, second, _)) = ends.get(at) else {
+                break false;
+            };
+            chain.push((i, second));
+            let out_at = at ^ 1;
+            match partner(out_at).filter(|&n| partner(n) == Some(out_at)) {
+                Some(next) if next == first => break true,
+                Some(next) => at = next,
+                None => break false,
+            }
+        };
+        if closed {
+            for (i, _) in &chain {
+                if let Some(t) = taken.get_mut(*i) {
+                    *t = true;
+                }
+            }
+            out.push(chain);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +273,43 @@ mod tests {
         ];
         assert_eq!(joined(&apart, 1e-6).len(), 2);
         assert!(joined(&[], 1e-6).is_empty());
+    }
+
+    #[test]
+    fn loops_are_the_runs_that_close_with_two_ends_at_every_joint() {
+        let p = |x: f64, y: f64| [x, y, 0.0];
+        let meet = |a: [f64; 3], b: [f64; 3]| a == b;
+        // A square, its third side given backwards and its sides out of order, between a line apart
+        // and a triangle's two open sides.
+        let runs = [
+            [p(9.0, 9.0), p(8.0, 9.0)],
+            [p(0.0, 0.0), p(1.0, 0.0)],
+            [p(0.0, 1.0), p(1.0, 1.0)],
+            [p(5.0, 0.0), p(6.0, 0.0)],
+            [p(1.0, 0.0), p(1.0, 1.0)],
+            [p(6.0, 0.0), p(5.0, 1.0)],
+            [p(0.0, 1.0), p(0.0, 0.0)],
+        ];
+        let square = vec![(1, false), (4, false), (2, true), (6, false)];
+        assert_eq!(loops(&runs, meet), vec![square.clone()]);
+        // The triangle closed too, by a side that runs the other way.
+        let mut both = runs.to_vec();
+        both.push([p(5.0, 0.0), p(5.0, 1.0)]);
+        let triangle = vec![(3, false), (5, false), (7, true)];
+        assert_eq!(loops(&both, meet), vec![square.clone(), triangle]);
+        // A run that closes on itself at a corner is no branch; one that leaves the corner is.
+        let mut touched = runs.to_vec();
+        touched.push([p(1.0, 1.0), p(1.0, 1.0)]);
+        assert_eq!(loops(&touched, meet), vec![square]);
+        touched.push([p(1.0, 1.0), p(2.0, 2.0)]);
+        assert!(loops(&touched, meet).is_empty());
+        // Two runs between the same two points close; one there and nothing back does not.
+        let there = [p(0.0, 0.0), p(1.0, 0.0)];
+        assert_eq!(
+            loops(&[there, there], meet),
+            vec![vec![(0, false), (1, true)]]
+        );
+        assert!(loops(&[there], meet).is_empty() && loops(&[], meet).is_empty());
     }
 
     fn close(got: f64, want: f64) {

@@ -40037,6 +40037,7 @@ fn eval_feature_kind(
             drawn_polylines,
             whole_curves,
             swept_through,
+            closed_loops,
         } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
@@ -40074,7 +40075,8 @@ fn eval_feature_kind(
                     crate::mat_inverse(&body_world(doc, &mb))
                         .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))
                 };
-                let mut on_faces = None;
+                // 3D curves: the tools tried before `split_tool`, the first that divides the faces taken.
+                let mut nearer: Vec<kernel::SplitTool<'static>> = Vec::new();
                 let split_tool = match (tool, sketch) {
                     (Some(t), _) => {
                         let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
@@ -40108,13 +40110,19 @@ fn eval_feature_kind(
                         let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
                         let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
                         let picked_wires = split_wires(&ss, wires)?;
-                        let unit = split_face_direction(direction)?;
-                        let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
+                        let unit = split_face_direction(direction)?.map(|d| crate::apply_vector(&along, d));
+                        let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit)?;
                         // With no direction given, a closed curve on the faces cuts along itself
                         // only; a given direction sweeps it through all of them.
-                        if unit.is_none() && !*swept_through {
-                            on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
+                        let on_faces = |tool: &kernel::SplitTool<'static>| {
+                            if unit.is_none() && !*swept_through { kernel::curves3d_on_faces(&mb.body, &picked, tool) } else { Ok(None) }
+                        };
+                        // Curves that close end to end cut as the closed curve they make.
+                        if *closed_loops && let Some(joined) = kernel::curves3d_joined(&mb.body, &picked, &swept, unit)? {
+                            nearer.extend(on_faces(&joined)?);
+                            nearer.push(joined);
                         }
+                        nearer.extend(on_faces(&swept)?);
                         swept
                     }
                     (None, Some(sid)) => {
@@ -40166,13 +40174,20 @@ fn eval_feature_kind(
                 };
                 // A picked face the tool misses is left whole, with a warning, as long as the tool
                 // crosses one of them (#15583).
-                // Where that divides nothing the curve is swept through, so no split that worked is refused.
-                let near = match on_faces.map(|t| (kernel::split_faces_where_crossed(&mb.body, &picked, &t), t)) {
-                    Some((Ok(split), t)) => Some((t, split)),
-                    // Stopped work is no answer: it is passed on, not started again.
-                    Some((Err(e @ kernel::KernelError::Stopped(_)), _)) => return Err(e.into()),
-                    Some((Err(_), _)) | None => None,
-                };
+                // Where a closed curve divides nothing along itself it is swept through, and where curves
+                // joined divide nothing each cuts on its own, so no split that worked is refused.
+                let mut near = None;
+                for t in nearer {
+                    match kernel::split_faces_where_crossed(&mb.body, &picked, &t) {
+                        Ok(split) => {
+                            near = Some((t, split));
+                            break;
+                        }
+                        // Stopped work is no answer: it is passed on, not started again.
+                        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                        Err(_) => {}
+                    }
+                }
                 let (split_tool, (nb, from, missed)) = match near {
                     Some(near) => near,
                     None => {
@@ -47484,6 +47499,7 @@ mod blend_failing_edge_diagnostic_tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    closed_loops: false,
                 },
                 Some("SplitFace1"),
             )
