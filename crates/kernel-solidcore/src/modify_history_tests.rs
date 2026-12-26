@@ -632,12 +632,11 @@ fn a_face_picked_where_two_solids_touch_moves_only_where_it_does_not_matter_whic
     let moved = |b: &Body, z: f64| crate::offset_faces(b, &[Vec3::new(x, 2.0, z)], 0.25);
     let grew = |b: &Body, r: &Body| r.measured_volume().unwrap() - b.measured_volume().unwrap();
     let one = moved(&steps, 9.0).unwrap();
-    // the space of the notch at the face is not filled: the face goes round it
     assert!((grew(&steps, &one) - 0.25 * y * (11.507 - 4.927)).abs() < 1e-6, "{}", grew(&steps, &one));
     let two = moved(&steps, 1.0).unwrap_err().to_string();
     assert!(two.contains("two faces of the body lie on each other at the picked point"), "{two}");
     let either = moved(&same, 1.0).unwrap();
-    println!("either {}", grew(&same, &either));
+    assert!(grew(&same, &either).abs() < 1e-6, "{}", grew(&same, &either));
 }
 
 /// #37519 with #38507: a round beside a face moved over a separate piece. In the hollow of the test
