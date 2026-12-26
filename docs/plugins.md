@@ -833,9 +833,9 @@ themselves; to show words instead, list the options as `oneOf`, each `{"const": 
 ]}
 ```
 
-### Headings, folding sections, units and help links
+### Headings, folding sections, units, presets and help links
 
-A long dialog can be grouped and explained with five annotations. They change only how the dialog
+A long dialog can be grouped and explained with six annotations. They change only how the dialog
 is drawn: input checks, tool schemas and the values the plugin receives stay the same.
 
 ```json
@@ -843,9 +843,10 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   "properties": {
     "units": {"type": "string", "enum": ["mm", "in"], "default": "mm", "x-solidcraft-section": "Carcass"},
     "width": {"type": "number", "title": "Width", "default": 600, "x-solidcraft-unit-from": "units",
+              "x-solidcraft-presets": [300, 450, 600, 900],
               "x-solidcraft-help": "https://example.com/woodwork/width"},
     "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers",
-                "x-solidcraft-section-open": false}
+                "x-solidcraft-section-open": false, "x-solidcraft-presets": [1, 2, 3, 4]}
   }}
 ```
 
@@ -864,6 +865,9 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 - A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
   the built-in tools draw theirs: in the design's units, and it takes typed arithmetic and units
   (`2*3`, `1/4 in`). The plugin still gets millimetres.
+- `x-solidcraft-presets` on a `number` or `integer` field lists up to 16 usual values as a row of
+  quick-pick chips under the field. The chip matching the current value is highlighted. Clicking a
+  chip sets the value, and any other number can still be typed. For lengths, list values in millimetres.
 - `x-solidcraft-help` on a field adds a "More about this field" link under it, opening the page
   in the browser. It must be an https URL with a domain name (not an IP address), and nothing opens
   until the link is clicked.
@@ -871,8 +875,9 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 The manifest is refused when a heading is not text or is longer than 80 characters, when
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
 boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
-`x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, or
-when a help link is not an https URL with a domain name.
+`x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, when
+`x-solidcraft-presets` is not a non-empty list of up to 16 unique finite numbers (whole numbers on an
+integer field) on a number or integer field, or when a help link is not an https URL with a domain name.
 
 ### Command button label
 
