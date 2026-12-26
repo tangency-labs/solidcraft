@@ -480,12 +480,16 @@ crate::dialog_descriptor::dialog_descriptors! {
                 method: usize,
                 /// Repair the mesh before converting it (holes, doubled, flipped and stray facets).
                 repair: bool,
+                /// The solid takes the mesh body's place.
+                replace_source: bool,
             },
-            /// A separate reduced copy of a mesh.
+            /// A reduced copy of a mesh, or the reduced mesh in the source's place.
             MeshReduce {
                 mode: usize,
                 count: String,
                 percentage: String,
+                /// The reduced mesh takes the source body's place.
+                replace_source: bool,
             },
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
@@ -1876,11 +1880,11 @@ impl Dialog {
                 path_pattern_inputs(),
             ),
             "mesh.convert" => Dialog::new(
-                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false },
+                Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false, replace_source: true },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
-                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into() },
+                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), replace_source: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.section_stack" => Dialog::new(
@@ -12757,7 +12761,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.offset", p)
         }
-        Kind::MeshConvert { tolerance, method, repair } => {
+        Kind::MeshConvert { tolerance, method, repair, replace_source } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
@@ -12769,27 +12773,36 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *repair {
                 params["repair"] = json!(true);
             }
+            // Likewise `replace_source` only when unticked.
+            if !*replace_source {
+                params["replace_source"] = json!(false);
+            }
             ("mesh.convert", params)
         }
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, replace_source } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
                 _ => return Err("pick the mesh body to reduce".into()),
             };
-            if *mode == 0 {
+            let mut params = if *mode == 0 {
                 let value = crate::ui_kit::parse_number(percentage).ok_or("enter a retained percentage between 0 and 100")?;
                 if !value.is_finite() || value <= 0.0 || value >= 100.0 {
                     return Err("enter a retained percentage between 0 and 100".into());
                 }
-                ("mesh.reduce", json!({"body": body, "percentage": value}))
+                json!({"body": body, "percentage": value})
             } else {
                 let value = count.trim().parse::<usize>().map_err(|_| "enter a positive triangle count")?;
                 if value == 0 {
                     return Err("enter a positive triangle count".into());
                 }
-                ("mesh.reduce", json!({"body": body, "triangle_count": value}))
+                json!({"body": body, "triangle_count": value})
+            };
+            // `replace_source` only when ticked: off is the command's default, so the call is as before.
+            if *replace_source {
+                params["replace_source"] = json!(true);
             }
+            ("mesh.reduce", params)
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => {
             need(0, "the mesh body")?;

@@ -83,19 +83,28 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::MeshConvert { tolerance, method, repair } => vec![
+        Kind::MeshConvert { tolerance, method, repair, replace_source } => vec![
             Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
                 .with_help(tr!("ui.mesh_convert.method_tip")),
             Field::expr("tolerance", "Tolerance", tolerance, ""),
-            Field::section("mesh_convert_options", "Options", true, vec![Field::toggle("repair", "Repair mesh first", repair)]),
+            Field::section(
+                "mesh_convert_options",
+                "Options",
+                true,
+                vec![Field::toggle("repair", "Repair mesh first", repair), Field::toggle("replace_source", "Replace source mesh", replace_source)],
+            ),
         ],
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, replace_source } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")
             } else {
                 Field::expr("count", "Triangle count", count, "")
             };
-            vec![Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]), target]
+            vec![
+                Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]),
+                target,
+                Field::section("mesh_reduce_options", "Options", true, vec![Field::toggle("replace_source", "Replace source mesh", replace_source)]),
+            ]
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => vec![
             Field::expr("spacing", "Spacing", spacing, ""),

@@ -6176,6 +6176,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 tolerance: "0.01 mm".into(),
                 method: Default::default(),
                 repair: false,
+                keep_mesh: false,
                 parts_apart: false,
             },
             None,

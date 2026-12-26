@@ -10999,6 +10999,17 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.all = true;
             }
         }
+        // A solid added beside a kept mesh carries the mesh's placement, unless it has its own,
+        // as a reduced copy does: both are read.
+        FeatureKind::MeshConvert { body, keep_mesh: true, .. } => {
+            reads.placed_body(st, body);
+            if let Some(st) = st {
+                let name = mesh_convert_copy_name(st, f, body);
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
         // A Midsurface carries its source's offset into the sheets it builds, unless a sheet has
         // a placement of its own: both are read, as a reduced mesh reads them.
         FeatureKind::SurfaceMidsurface { body, .. } => {
@@ -16184,6 +16195,13 @@ fn join_pattern_copies(
         }
     }
     joined_threads(st, &sources, &outputs)
+}
+
+/// The name of the solid Convert Mesh adds beside a kept mesh: its stored name unless that is
+/// the mesh's own, else `<mesh> Solid`, made unique. The evaluation and the fingerprint share it.
+fn mesh_convert_copy_name(state: &ModelState, f: &Feature, body: &str) -> String {
+    let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != body);
+    unique_body_name(state, stored.map_or_else(|| format!("{body} Solid"), str::to_owned).as_str())
 }
 
 /// Where in `f.body_names` the names of the `made` separate pieces a pattern's Join leaves are
@@ -41510,7 +41528,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair, parts_apart } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, keep_mesh, parts_apart } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -41609,18 +41627,32 @@ fn eval_feature_kind(
                     crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
                 }
             };
+            let stored = f.body_names.first().map(|n| n.trim()).filter(|n| !n.is_empty() && *n != source.name);
+            if *keep_mesh {
+                // The mesh stays, so the solid is a new body beside it. As Reduce Mesh's copy
+                // does, a stored placement for the new body wins; otherwise the mesh's placement
+                // is materialized in the solid's geometry, so the solid shows where the mesh does.
+                let name = mesh_convert_copy_name(st, f, body);
+                let converted = match doc.model_body_offset(source).copied().filter(|_| !doc.body_offsets.contains_key(&name)) {
+                    Some(offset) => crate::lineage::Traced { body: kernel::transform_matrix(&converted.body, offset)?, ..converted },
+                    None => converted,
+                };
+                st.bodies.push(ModelBody::traced_new(name, converted, f.id));
+                return Ok(());
+            }
             // The solid takes the mesh's place, so the mesh's own name is free for it.
-            let name = match f.body_names.first().map(|n| n.trim()) {
-                Some(stored) if !stored.is_empty() && stored != source.name => unique_body_name(st, stored),
-                _ => source.name.clone(),
+            let name = match stored {
+                Some(stored) => unique_body_name(st, stored),
+                None => source.name.clone(),
             };
             let result = ModelBody::traced_new(name, converted, f.id);
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = result;
             Ok(())
         }
-        FeatureKind::MeshReduce { body, triangle_count, percentage } => {
-            let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+        FeatureKind::MeshReduce { body, triangle_count, percentage, replace_source } => {
+            let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the mesh body's component before reducing it".into()));
             }
@@ -41649,6 +41681,15 @@ fn eval_feature_kind(
                     Some(other) => format!("{cleanup}; {other}"),
                     None => cleanup,
                 });
+            }
+            if *replace_source {
+                // The reduced mesh takes the source's place and name, as Repair does: no name is
+                // freed for a later body, and the source's placement and component keep applying
+                // to it. The source stays in the timeline only.
+                let reduced = ModelBody::new(source.name.clone(), result, source.feature);
+                let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                *target = reduced;
+                return Ok(());
             }
             let source_offset = doc.model_body_offset(source).copied();
             let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));

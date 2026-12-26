@@ -1534,7 +1534,7 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *percentage = "12,5".into();
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":12.5}), "a decimal comma");
-    if let Kind::MeshReduce { mode, count, percentage } = &mut d.kind {
+    if let Kind::MeshReduce { mode, count, percentage, .. } = &mut d.kind {
         *percentage = "100".into();
         *count = "42".into();
         assert_eq!(*mode, 0);
@@ -1544,11 +1544,32 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *mode = 1;
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42}));
+    // Replace source mesh is sent only when ticked.
+    if let Kind::MeshReduce { replace_source, .. } = &mut d.kind {
+        *replace_source = true;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42,"replace_source":true}));
     if let Kind::MeshReduce { count, .. } = &mut d.kind {
         *count = "0".into();
     }
     assert!(apply_commands(&h.app, &d).is_err());
 }
+
+/// Convert Mesh's Replace source mesh starts ticked, the command's default, and is sent only
+/// when unticked.
+#[test]
+fn mesh_convert_sends_replace_source_only_when_unticked() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "mesh.convert").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Mesh".into() }];
+    assert!(apply_commands(&h.app, &d).unwrap()[0].1.get("replace_source").is_none());
+    if let Kind::MeshConvert { replace_source, .. } = &mut d.kind {
+        assert!(*replace_source);
+        *replace_source = false;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["replace_source"], json!(false));
+}
+
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);
