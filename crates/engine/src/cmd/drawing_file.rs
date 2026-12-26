@@ -78,6 +78,23 @@ pub fn design_of(file: &str) -> Option<String> {
     drawn_design(&drawing, file).filter(|design| solidcraft_io::is_design_path(design))
 }
 
+/// The design file `drawing`, read from the drawing file at `file`, draws, for `cmd` to open. The
+/// path is stored in the file, so it is judged like a linked design's before it is opened: as stored
+/// and as resolved against the drawing file, from its text, before any disk or network call. A
+/// network location not allowed or a device is refused.
+pub(crate) fn design_to_open(cmd: &str, drawing: &Drawing, file: &str) -> Result<String> {
+    let design = drawn_design(drawing, file)
+        .filter(|design| solidcraft_io::is_design_path(design))
+        .ok_or_else(|| bad(cmd, format!("{file}: the drawing names no design file to draw")))?;
+    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
+    for named in [stored, design.as_str()] {
+        if solidcraft_io::vfs::design_path_refusal(named, Some(file)).is_some() {
+            solidcraft_io::vfs::check_design_path(named, Some(file)).map_err(|e| bad(cmd, format!("{file}: the design it draws: {e}")))?;
+        }
+    }
+    Ok(design)
+}
+
 /// Read the drawing file at `file`.
 pub(crate) fn read(cmd: &str, file: &str) -> Result<Drawing> {
     solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;

@@ -738,3 +738,331 @@ fn a_pattern_under_round_caps_keeps_each_dash_where_it_was() {
     // A width past every dash leaves only dots, and the period whole.
     close(&under(&[1.0, 1.0], 0.0, 5.0), &[0.0, 2.0], 1.5);
 }
+
+/// What [`compare`](super::compare) finds between two sheets drawn by hand.
+mod comparing {
+    use std::f64::consts::PI;
+
+    use super::super::compare::*;
+    use super::super::text::{PlacedGlyph, TextRun};
+    use super::super::{Dashes, Group, Item, ObjectKind, Picture, Scene};
+    use crate::Aabb2;
+    use crate::prelude::*;
+    use cad_values::{Seg2, Vec2};
+
+    const TOL: f64 = 0.02;
+    const VIEW: u64 = 1;
+
+    fn p(x: f64, y: f64) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    fn stroke(path: Vec<Seg2>) -> Item {
+        Item::Stroke { path, closed: false, width_mm: 0.35, pattern: None }
+    }
+
+    fn line(a: Vec2, b: Vec2) -> Item {
+        stroke(vec![Seg2::Line { a, b }])
+    }
+
+    fn circle(center: Vec2, radius: f64) -> Item {
+        stroke((0..2).map(|k| Seg2::Arc { center, radius, start: PI * f64::from(k), sweep: PI }).collect())
+    }
+
+    /// A run about 2.5 mm high whose characters are 2 mm wide, its middle at `middle`.
+    fn text(said: &str, middle: Vec2) -> Item {
+        let glyphs = (0..said.chars().count()).map(|k| PlacedGlyph { id: 1, x: 2.0 * k as f64, rise: 0.0, advance: 2.0 }).collect::<Vec<_>>();
+        let origin = middle - p(glyphs.len() as f64, 0.0);
+        let run =
+            TextRun { font: [0; 32], scale: 0.0025, origin, angle: 0.0, slant: 0.0, glyphs, text: said.into(), clusters: Vec::new(), rtl: false };
+        Item::Text(run)
+    }
+
+    fn group(object: u64, kind: ObjectKind, items: Vec<Item>) -> Group {
+        Group { object, kind, items }
+    }
+
+    /// The outline of a plate `width` by 40 with its lower-left corner at `at`, a hole of `radius` 10 mm
+    /// into it, and the cross a view draws in one, 2 mm larger.
+    fn plate(view: u64, at: Vec2, width: f64, radius: f64) -> Vec<Group> {
+        let corners = [at, at + p(width, 0.0), at + p(width, 40.0), at + p(0.0, 40.0), at];
+        let mut items: Vec<Item> = corners.windows(2).map(|w| line(w[0], w[1])).collect();
+        let (hole, arm) = (at + p(10.0, 10.0), radius + 2.0);
+        items.push(circle(hole, radius));
+        let cross = vec![line(hole - p(arm, 0.0), hole + p(arm, 0.0)), line(hole - p(0.0, arm), hole + p(0.0, arm))];
+        vec![group(view, ObjectKind::View, items), group(view, ObjectKind::CentreMark, cross)]
+    }
+
+    /// A dimension that reads `said` on a line 30 mm long, its text on its middle.
+    fn dimension(id: u64, said: &str, middle: Vec2) -> Group {
+        group(id, ObjectKind::Dimension, vec![line(middle - p(15.0, 0.0), middle + p(15.0, 0.0)), text(said, middle)])
+    }
+
+    fn note(id: u64, said: &str, middle: Vec2) -> Group {
+        group(id, ObjectKind::Note, vec![text(said, middle)])
+    }
+
+    fn of_view(id: u64, kind: ObjectKind) -> Known {
+        Known::new(id, kind, Some(VIEW))
+    }
+
+    fn known() -> Vec<Known> {
+        vec![of_view(10, ObjectKind::Dimension), of_view(11, ObjectKind::Dimension)]
+    }
+
+    fn differences_with(old: (&[Group], Vec<Known>), new: (&[Group], Vec<Known>), same: Option<bool>) -> Differences {
+        let sheet = |(groups, known)| Sheet { size_mm: p(297.0, 210.0), groups, known };
+        compare(&sheet(old), &sheet(new), TOL, &|_, _| same, &mut Work::new(50_000_000)).unwrap()
+    }
+
+    fn differences(old: &[Group], new: &[Group]) -> Differences {
+        differences_with((old, known()), (new, known()), None)
+    }
+
+    /// Each change as `state kind was > is`, and how far it moved.
+    fn told(found: &Differences) -> Vec<String> {
+        let one = |change: &Change| {
+            let mut out = format!("{:?} {}", change.state, change.kind.layer().to_lowercase());
+            if change.was.is_some() || change.is.is_some() {
+                out += &format!(" {} > {}", change.was.as_deref().unwrap_or("-"), change.is.as_deref().unwrap_or("-"));
+            }
+            if let Some(by) = change.moved {
+                out += &format!(" by {:.1},{:.1}", by.x, by.y);
+            }
+            if let Some(Lines { removed, added, restyled }) = change.lines {
+                out += &format!(" lines -{removed} +{added} ~{restyled}");
+            }
+            if let Some((removed, added)) = change.marks {
+                out += &format!(" marks -{removed} +{added}");
+            }
+            for text in &change.texts {
+                out += &format!(" [{} > {}]", text.was.as_deref().unwrap_or("-"), text.is.as_deref().unwrap_or("-"));
+            }
+            out + if change.picture { " picture" } else { "" }
+        };
+        found.changes.iter().map(one).collect()
+    }
+
+    /// The issue's example (#39285): the hole ⌀6 and ⌀8, its dimension, the width moved 5 mm up, a note.
+    fn example() -> (Vec<Group>, Vec<Group>) {
+        let at = p(100.0, 100.0);
+        let mut old = plate(VIEW, at, 60.0, 3.0);
+        old.extend([dimension(10, "⌀6", p(90.0, 90.0)), dimension(11, "60", p(130.0, 150.0))]);
+        let mut new = plate(VIEW, at, 60.0, 4.0);
+        new.extend([dimension(10, "⌀8", p(90.0, 90.0)), dimension(11, "60", p(130.0, 155.0)), note(12, "Deburr all edges", p(20.0, 40.0))]);
+        (old, new)
+    }
+
+    #[test]
+    fn the_example_gives_its_four_changes_and_nothing_else() {
+        let (old, new) = example();
+        let found = differences(&old, &new);
+        let expected =
+            ["Changed view lines -1 +1 ~0", "Changed dimension ⌀6 > ⌀8", "Added note - > Deburr all edges", "Moved dimension - > 60 by 0.0,5.0"];
+        assert_eq!(told(&found), expected);
+        assert_eq!(found.uncompared, []);
+        // Each says where to look: the hole, the text, the note and the text again.
+        let at: Vec<Vec2> = found.changes.iter().map(|change| change.at.unwrap()).collect();
+        for (at, expected) in at.iter().zip([p(110.0, 110.0), p(90.0, 90.0), p(20.0, 40.0), p(130.0, 155.0)]) {
+            assert!(at.dist(expected) < 1e-9, "{at:?} {expected:?}");
+        }
+        // The other way round what came went.
+        let back = differences(&new, &old);
+        let expected =
+            ["Changed view lines -1 +1 ~0", "Changed dimension ⌀8 > ⌀6", "Removed note Deburr all edges > -", "Moved dimension - > 60 by 0.0,-5.0"];
+        assert_eq!(told(&back), expected);
+    }
+
+    #[test]
+    fn a_sheet_is_the_same_as_itself_however_its_lines_are_cut() {
+        let (old, _) = example();
+        assert_eq!(differences(&old, &old), Differences::default());
+        let mut cut = old.clone();
+        cut[0].items[0] = line(p(100.0, 100.0), p(123.0, 100.0));
+        cut[0].items.push(stroke(vec![Seg2::Line { a: p(160.0, 100.0), b: p(140.0, 100.0) }, Seg2::Line { a: p(140.0, 100.0), b: p(123.0, 100.0) }]));
+        cut[0].items[4] = stroke(vec![Seg2::Arc { center: p(110.0, 110.0), radius: 3.0, start: 1.0, sweep: -2.0 * PI }]);
+        // The cross makes room for a text on it.
+        cut[1].items[0] = line(p(105.0, 110.0), p(108.0, 110.0));
+        cut[1].items.push(line(p(112.0, 110.0), p(115.0, 110.0)));
+        assert_eq!(differences(&old, &cut), Differences::default());
+    }
+
+    #[test]
+    fn a_value_that_changed_and_a_dimension_that_moved_are_told_apart() {
+        let one = |said, at| vec![dimension(10, said, at)];
+        let old = one("60", p(50.0, 50.0));
+        assert_eq!(told(&differences(&old, &one("61", p(50.0, 50.0)))), ["Changed dimension 60 > 61"]);
+        assert_eq!(told(&differences(&old, &one("60", p(50.0, 53.0)))), ["Moved dimension - > 60 by 0.0,3.0"]);
+        // Both: one row that says both. Longer, the text keeps its middle.
+        assert_eq!(told(&differences(&old, &one("160.5", p(50.0, 53.0)))), ["Changed dimension 60 > 160.5 by 0.0,3.0"]);
+        // The same text in the same place on another line.
+        let mut longer = old.clone();
+        longer[0].items[0] = line(p(30.0, 50.0), p(65.0, 50.0));
+        assert_eq!(told(&differences(&old, &longer)), ["Changed dimension - > 60 lines -0 +1 ~0"]);
+    }
+
+    #[test]
+    fn a_view_that_moved_is_one_move_and_takes_what_is_drawn_for_it_along() {
+        let by = p(30.0, -20.0);
+        let sheet = |by: Vec2, radius: f64, dimension_by: Vec2| {
+            let mut groups = plate(VIEW, p(100.0, 100.0) + by, 60.0, radius);
+            groups.push(group(VIEW, ObjectKind::ViewLabel, vec![text("A", p(130.0, 160.0) + by)]));
+            groups.push(dimension(10, "60", p(130.0, 150.0) + dimension_by));
+            groups
+        };
+        let old = sheet(Vec2::ZERO, 3.0, Vec2::ZERO);
+        let moved = "view by 30.0,-20.0";
+        assert_eq!(told(&differences(&old, &sheet(by, 3.0, by))), [format!("Moved {moved}")]);
+        assert_eq!(told(&differences(&old, &sheet(by, 4.0, by))), [format!("Changed {moved} lines -1 +1 ~0")]);
+        // One that stayed on paper hasn't moved; one that went elsewhere has, apart from its view.
+        assert_eq!(told(&differences(&old, &sheet(by, 3.0, Vec2::ZERO))), [format!("Moved {moved}")]);
+        let further = differences(&old, &sheet(by, 3.0, by + p(0.0, 7.0)));
+        assert_eq!(told(&further), [format!("Moved {moved}"), "Moved dimension - > 60 by 0.0,7.0".into()]);
+    }
+
+    #[test]
+    fn what_a_sheet_could_not_draw_is_never_removed_or_added() {
+        let (old, new) = example();
+        let missing = |mut known: Vec<Known>| {
+            known.push(Known { missing: Some("Hole1 fails".into()), ..Known::new(VIEW, ObjectKind::View, None) });
+            known
+        };
+        let rest = [old[2].clone(), old[3].clone()];
+        let found = differences_with((&rest, missing(known())), (&new, known()), None);
+        // Nothing of the view is compared: its dimensions neither. The note on the sheet is.
+        assert_eq!(told(&found), ["Added note - > Deburr all edges"]);
+        let left_out = |older: Option<&str>, newer: Option<&str>| Uncompared {
+            kind: ObjectKind::View,
+            old: Some(VIEW),
+            new: Some(VIEW),
+            view: None,
+            why: Why::Missing { older: older.map(Into::into), newer: newer.map(Into::into) },
+        };
+        assert_eq!(found.uncompared, [left_out(Some("Hole1 fails"), None)]);
+        let found = differences_with((&old, known()), (&new[2..], missing(known())), None);
+        assert_eq!(told(&found), ["Added note - > Deburr all edges"]);
+        assert_eq!(found.uncompared, [left_out(None, Some("Hole1 fails"))]);
+        // A view the newer drawing no longer has and the older couldn't draw isn't "removed" either.
+        let found = differences_with((&[], missing(vec![])), (&new[4..], vec![]), None);
+        assert_eq!(told(&found), ["Added note - > Deburr all edges"]);
+        assert_eq!(found.uncompared, [Uncompared { new: None, ..left_out(Some("Hole1 fails"), None) }]);
+    }
+
+    /// The example drawn again by hand in another file, so no id is the same.
+    #[test]
+    fn sheets_without_a_shared_history_pair_by_text_look_and_place() {
+        let (old, new) = example();
+        let renamed = |groups: Vec<Group>| groups.into_iter().map(|g| Group { object: g.object + 100, ..g }).collect::<Vec<_>>();
+        let of = |known: Vec<Known>| known.into_iter().map(|k| Known { object: k.object + 100, view: Some(VIEW + 100), ..k }).collect::<Vec<_>>();
+        let expected =
+            ["Changed view lines -1 +1 ~0", "Changed dimension ⌀6 > ⌀8", "Added note - > Deburr all edges", "Moved dimension - > 60 by 0.0,5.0"];
+        let (new, known_new) = (renamed(new), of(known()));
+        assert_eq!(told(&differences_with((&old, known()), (&new, known_new.clone()), None)), expected);
+        // A view the other file couldn't draw may be the one that is left over.
+        let missing = Known { missing: Some("no body".into()), ..Known::new(VIEW, ObjectKind::View, None) };
+        let found = differences_with((&[], vec![missing]), (&new, known_new), None);
+        assert_eq!(told(&found), ["Added note - > Deburr all edges"]);
+        assert_eq!((found.uncompared[0].old, found.uncompared[0].new), (Some(VIEW), Some(VIEW + 100)));
+    }
+
+    /// In one drawing, a note deleted and made again just as it was is no change, though its id is
+    /// another. Made again elsewhere it is another note.
+    #[test]
+    fn an_object_made_again_as_it_was_is_no_change() {
+        let old = [note(20, "Deburr all edges", p(20.0, 40.0)), note(21, "Paint", p(20.0, 30.0))];
+        let new = [note(20, "Deburr all edges", p(20.0, 40.0)), note(22, "Paint", p(20.0, 30.0))];
+        assert_eq!(told(&differences(&old, &new)), [""; 0]);
+        let elsewhere = [new[0].clone(), note(22, "Paint", p(60.0, 30.0))];
+        assert_eq!(told(&differences(&old, &elsewhere)), ["Added note - > Paint", "Removed note Paint > -"]);
+    }
+
+    #[test]
+    fn a_view_that_lost_its_centre_marks_says_so() {
+        let old = plate(VIEW, p(100.0, 100.0), 60.0, 3.0);
+        assert_eq!(told(&differences(&old, &old[..1])), ["Changed view marks -1 +0"]);
+        // Longer arms on the same circle don't follow it.
+        let mut longer = old.clone();
+        longer[1].items[0] = line(p(100.0, 110.0), p(120.0, 110.0));
+        assert_eq!(told(&differences(&old, &longer)), ["Changed view marks -1 +1"]);
+    }
+
+    #[test]
+    fn another_style_in_the_same_place_is_told_from_a_line_that_went() {
+        let old = plate(VIEW, p(100.0, 100.0), 60.0, 3.0);
+        let mut hidden = old.clone();
+        if let Item::Stroke { pattern, .. } = &mut hidden[0].items[4] {
+            *pattern = Some(Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 });
+        }
+        assert_eq!(told(&differences(&old, &hidden)), ["Changed view lines -0 +0 ~1"]);
+    }
+
+    #[test]
+    fn a_table_tells_the_texts_that_differ() {
+        let table = |cells: &[(&str, f64, f64)]| {
+            let mut items = vec![line(p(200.0, 20.0), p(280.0, 20.0))];
+            items.extend(cells.iter().map(|(said, x, y)| text(said, p(*x, *y))));
+            [group(30, ObjectKind::TitleBlock, items)]
+        };
+        let old = table(&[("Bracket", 220.0, 30.0), ("A", 260.0, 30.0), ("1:1", 220.0, 24.0)]);
+        let new = table(&[("Bracket", 220.0, 30.0), ("B", 260.0, 30.0), ("1:1", 220.0, 24.0), ("Steel", 260.0, 24.0)]);
+        assert_eq!(told(&differences(&old, &new)), ["Changed title_block [A > B] [- > Steel]"]);
+        assert_eq!(told(&differences(&new, &old)), ["Changed title_block [B > A] [Steel > -]"]);
+        assert_eq!(told(&differences(&old, &old)), [""; 0]);
+    }
+
+    #[test]
+    fn sheets_of_two_sizes_say_so_once() {
+        let sheet = |size_mm| Sheet { size_mm, groups: &[], known: vec![] };
+        let found = compare(&sheet(p(297.0, 210.0)), &sheet(p(420.0, 297.0)), TOL, &|_, _| None, &mut Work::new(1000)).unwrap();
+        assert_eq!(told(&found), ["Changed sheet_border 297 × 210 mm > 420 × 297 mm"]);
+    }
+
+    #[test]
+    fn a_picture_is_changed_the_same_or_not_told() {
+        let shaded = |side: f64, by: f64| {
+            let rect = Aabb2 { min: p(50.0 + by, 50.0), max: p(50.0 + by + side, 90.0) };
+            [group(VIEW, ObjectKind::SheetImage, vec![Item::Picture(Picture { source: 1, rect, opacity: 1.0, clip: None })])]
+        };
+        let found = |new: &[Group], same| differences_with((&shaded(40.0, 0.0), vec![]), (new, vec![]), same);
+        assert_eq!(found(&shaded(40.0, 0.0), Some(true)), Differences::default());
+        assert_eq!(told(&found(&shaded(40.0, 0.0), Some(false))), ["Changed sheet_image picture"]);
+        assert_eq!(told(&found(&shaded(40.0, 5.0), Some(true))), ["Moved sheet_image by 5.0,0.0"]);
+        assert_eq!(told(&found(&shaded(45.0, 0.0), Some(true))), ["Changed sheet_image picture"]);
+        let untold = found(&shaded(40.0, 0.0), None);
+        assert!(untold.changes.is_empty() && untold.uncompared[0].why == Why::Picture);
+    }
+
+    /// A sheet at the record limit: 100 views of 249 lines each, one line of each 0.5 mm longer in the
+    /// newer one, and 16,000 short lines that look alike, each an object of its own. It is told within
+    /// the work a command allows, and one that isn't is refused.
+    #[test]
+    fn a_full_sheet_is_compared_within_its_work() {
+        let full = |by: f64| {
+            let view = |n: u64| {
+                let at = p(20.0 * (n % 20) as f64, 25.0 * (n / 20) as f64);
+                let bar = |k: u64| line(at + p(0.0, 0.08 * k as f64), at + p(if k == 7 { 15.0 + by } else { 15.0 }, 0.08 * k as f64));
+                group(n + 1, ObjectKind::View, (0..249).map(bar).collect())
+            };
+            let mark = |n: u64| {
+                let at = p((n % 400) as f64, 150.0 + (n / 400) as f64);
+                group(1000 + n, ObjectKind::Fill, vec![line(at, at + p(0.4, 0.0))])
+            };
+            (0..100).map(view).chain((0..16_000).map(mark)).collect::<Vec<Group>>()
+        };
+        let (old, new) = (full(0.0), full(0.5));
+        Scene::new(p(420.0, 297.0), new.clone()).validate().unwrap();
+        assert!(new.iter().map(Group::records).sum::<usize>() > 95_000);
+        fn sheet(groups: &[Group]) -> Sheet<'_> {
+            Sheet { size_mm: p(420.0, 297.0), groups, known: vec![] }
+        }
+        let found = |new: &[Group], work| compare(&sheet(&old), &sheet(new), TOL, &|_, _| None, &mut Work::new(work));
+        // The same drawing, and one that shares no id with it.
+        let other: Vec<Group> = new.iter().map(|g| Group { object: g.object + 1_000_000, ..g.clone() }).collect();
+        for new in [&new, &other] {
+            let changes = found(new, 100_000_000).unwrap().changes;
+            assert_eq!(changes.len(), 100);
+            assert!(changes.iter().all(|change| change.lines == Some(Lines { removed: 0, added: 1, restyled: 0 })), "{:?}", changes[0]);
+        }
+        assert_eq!(found(&new, 100_000), Err(TooDetailed));
+    }
+}

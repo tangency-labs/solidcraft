@@ -98,6 +98,7 @@ mod drawing_centre_circle;
 mod drawing_centre_line;
 mod drawing_centre_mark;
 mod drawing_check;
+mod drawing_compare;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
 pub mod drawing_file;
@@ -1134,6 +1135,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
+    v.extend(drawing_compare::COMMANDS.iter());
     v.extend(drawing_gdt::COMMANDS.iter());
     v.extend(drawing_manual_weld::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());

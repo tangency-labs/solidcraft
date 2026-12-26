@@ -263,6 +263,36 @@ impl<'a> ViewPictures<'a> {
         Ok(ViewPictures { session: s, pictures, scene: OnceCell::new(), spent, max_pixel_tests: MAX_PICTURE_PIXEL_TESTS })
     }
 
+    /// Whether its picture `own` certainly shows what `theirs`, one of `other`'s, does: the same
+    /// bodies drawn from the same triangles in the same colours, looked at the same way and placed
+    /// the same in their rectangles, within `tolerance_mm`. Pictures that fail this may still look the
+    /// same.
+    pub(crate) fn shows_the_same(&self, own: &Picture, other: &ViewPictures<'_>, theirs: &Picture, tolerance_mm: f64) -> bool {
+        use solidcraft_geom::prelude::*;
+        let (Some(a), Some(b)) = (self.pictures.get(&own.source), other.pictures.get(&theirs.source)) else { return false };
+        let placed = |picture: &ViewPicture, item: &Picture| picture.frame.shift - item.rect.min;
+        if (a.frame.basis, a.frame.scale) != (b.frame.basis, b.frame.scale)
+            || placed(a, own).dist(placed(b, theirs)) > tolerance_mm
+            || a.bodies.len() != b.bodies.len()
+        {
+            return false;
+        }
+        let (Ok(ours), Ok(others)) = (self.whole(), other.whole()) else { return false };
+        a.bodies.iter().zip(&b.bodies).all(|((i, role), (j, other_role))| {
+            let (Some(x), Some(y)) = (ours.meshes.get(*i), others.meshes.get(*j)) else { return false };
+            role == other_role
+                && (x.color, x.opacity, x.surface, x.transmission) == (y.color, y.opacity, y.surface, y.transmission)
+                && x.faces == y.faces
+                && x.mesh.shades_like(&y.mesh)
+        })
+    }
+
+    /// Every body the design places.
+    fn whole(&self) -> &std::result::Result<ProductScene, String> {
+        let extract = || crate::product_scene::extract_where(self.session, |_| true).map_err(|e| e.to_string());
+        self.scene.get_or_init(extract)
+    }
+
     /// Whether `source` is one of these pictures.
     pub fn has(&self, source: u64) -> bool {
         self.pictures.contains_key(&source)
@@ -279,8 +309,7 @@ impl Pictures for ViewPictures<'_> {
     fn rows(&self, source: u64, grid: &PixelGrid, window: GridWindow) -> std::result::Result<Vec<u8>, String> {
         let picture = self.pictures.get(&source).ok_or_else(|| format!("no pixels for picture {source}"))?;
         let named = |why: String| format!("view {}: {why}", ids::encode(picture.view));
-        let extract = || crate::product_scene::extract_where(self.session, |_| true).map_err(|e| e.to_string());
-        let whole = self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?;
+        let whole = self.whole().as_ref().map_err(|why| named(why.clone()))?;
         let mut rows = PictureRows::new(whole, picture, grid, window).map_err(named)?;
         let spent = self.spent.get(&picture.view).ok_or_else(|| named("no count for its view".into()))?;
         spent.set(spent.get().saturating_add(rows.pixel_tests()));

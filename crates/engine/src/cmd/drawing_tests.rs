@@ -6042,3 +6042,306 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
 }
+
+/// `drawing.compare` (#39285).
+mod compare {
+    use super::*;
+    use crate::drawing_scene::tests::{NOT_DRAWABLE_YET, not_drawable_yet, with_the_model};
+    use crate::schema::drawing_compare::CompareResult;
+    use crate::schema::tests::conforms;
+
+    /// The reply, held to its schema and to its own counts.
+    fn compared(s: &mut Session, p: Value) -> Value {
+        let (steps, drawing) = (s.undo.len(), s.open_drawing);
+        let reply = run(s, "drawing.compare", p);
+        assert_eq!((s.undo.len(), s.open_drawing), (steps, drawing), "read-only");
+        let schema = output_schema_for::<CompareResult>();
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+        let count = |state: &str| reply["changes"].as_array().unwrap().iter().filter(|change| change["state"] == state).count();
+        for state in ["changed", "added", "removed", "moved"] {
+            assert_eq!(reply["counts"][state], json!(count(state)), "{reply}");
+        }
+        reply
+    }
+
+    fn identical(reply: &Value) {
+        assert_eq!((&reply["identical"], &reply["changes"], &reply["not_compared"]), (&json!(true), &json!([]), &json!([])), "{reply}");
+    }
+
+    /// Each change without the ids, which differ from run to run.
+    fn rows(reply: &Value) -> Vec<Value> {
+        let mut rows = reply["changes"].as_array().unwrap().clone();
+        for row in &mut rows {
+            for id in ["object", "view"] {
+                row.as_object_mut().unwrap().remove(id);
+            }
+        }
+        rows
+    }
+
+    /// The issue's example at Rev A, saved to `path`: a 60 x 40 mm plate with a hole of 6 at (10, 10),
+    /// drawn from above at 1:1 on A4, the hole's diameter and the plate's width dimensioned. The
+    /// session, with the view's id and the width dimension's.
+    fn plate(path: &str) -> (Session, Value, Value) {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "6 mm"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "body_name": "Plate"}));
+        let hole = json!({"radius": "D / 2", "height": 10, "base": [10, 10, -1], "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.cylinder", hole);
+        run(&mut s, "drawing.create", json!({"name": "Bracket"}));
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "size": {"standard": "a4"}}));
+        let view = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 120]});
+        let view = run(&mut s, "drawing.view.base", view)["view"].clone();
+        let add =
+            |s: &mut Session, kind: Value| run(s, "drawing.dimension.add", json!({"view": view, "kind": kind, "decimals": 0}))["dimension"].clone();
+        add(&mut s, json!({"radial": {"edge": [13, 10, 8]}}));
+        let width = add(&mut s, json!({"length": {"edge": [30, 40, 8]}}));
+        run(&mut s, "file.save_as", json!({"path": path}));
+        (s, view, width)
+    }
+
+    /// Rev B: the hole is 8, the width dimension stands 5 mm higher, and there is a note.
+    fn revise(s: &mut Session, width: &Value) {
+        with_the_model(s, |s| run(s, "parameters.change", json!({"name": "D", "expression": "8 mm"})));
+        run(s, "drawing.object.move", json!({"objects": [width], "by_mm": [0, 5]}));
+        let sheet = ids::encode(open_one(s).sheets[0].id);
+        run(s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, 40], "content": "Deburr all edges"}));
+    }
+
+    /// The issue's example: exactly its four rows. The older sheet is the last saved state when no
+    /// file is named, and a file named reads the same. Its bytes stay as they are, and the open
+    /// design keeps its path, its drawings and its undo steps.
+    #[test]
+    fn the_example_gives_its_four_rows() {
+        let folder = Folder::new("compare-example");
+        let path = folder.path("bracket-A.sc");
+        let (mut s, _, width) = plate(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        identical(&compared(&mut s, json!({})));
+        revise(&mut s, &width);
+        let reply = compared(&mut s, json!({}));
+        assert_eq!(reply["identical"], json!(false));
+        assert_eq!(reply["counts"], json!({"changed": 2, "added": 1, "removed": 0, "moved": 1}), "{reply:#}");
+        let found = rows(&reply);
+        let view = json!({"kind": "view", "state": "changed", "view_number": 1, "at_mm": [130.0, 110.0], "lines_removed": 1, "lines_added": 1});
+        assert_eq!(found[0], view, "{reply:#}");
+        assert_eq!((&found[1]["kind"], &found[1]["was"], &found[1]["is"]), (&json!("dimension"), &json!("⌀6"), &json!("⌀8")), "{reply:#}");
+        assert_eq!(
+            (&found[2]["kind"], &found[2]["state"], &found[2]["is"]),
+            (&json!("note"), &json!("added"), &json!("Deburr all edges")),
+            "{reply:#}"
+        );
+        let moved = (&found[3]["kind"], &found[3]["is"], &found[3]["moved_mm"], &found[3]["moved_by_mm"]);
+        assert_eq!(moved, (&json!("dimension"), &json!("60"), &json!(5.0), &json!([0.0, 5.0])), "{reply:#}");
+        assert_eq!(reply["not_compared"], json!([]));
+        let named =
+            compared(&mut s, json!({"sheet": "Sheet 1", "with": {"path": path, "drawing": "Bracket", "sheet": "Sheet 1"}, "tolerance_mm": 0.02}));
+        assert_eq!(named, reply);
+        assert_eq!((&named["older"]["path"], &named["newer"]["path"]), (&json!(path), &Value::Null));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the older file is only read");
+        assert_eq!((s.path.as_deref(), s.doc.drawings.len()), (Some(path.as_str()), 1));
+        // Saved to a second file and compared the other way round, what was added is what is missing.
+        // The title blocks print the names of the two files.
+        let newer = folder.path("bracket-B.sc");
+        run(&mut s, "file.save_as", json!({"path": newer}));
+        identical(&compared(&mut s, json!({})));
+        let mut older = Session::default();
+        run(&mut older, "doc.open", json!({"path": path}));
+        run(&mut older, "drawing.open", json!({"drawing": "Bracket"}));
+        let back = compared(&mut older, json!({"with": {"path": newer}}));
+        assert_eq!(back["counts"], json!({"changed": 3, "added": 0, "removed": 1, "moved": 1}), "{back:#}");
+        let title = rows(&back).into_iter().find(|row| row["kind"] == "title_block").unwrap();
+        assert_eq!((&title["texts"][0]["was"], &title["texts"][0]["is"]), (&json!("bracket-B"), &json!("bracket-A")), "{back:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// A sheet with every kind of thing a new one has, title block and border, a shaded view and an
+    /// automatic label, is the same as itself after it is saved, and after it is opened again.
+    #[test]
+    fn a_sheet_is_the_same_as_itself_after_saving_and_opening() {
+        let folder = Folder::new("compare-same");
+        for file in ["part.sc", "part.json"] {
+            let path = folder.path(file);
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "body_name": "Plate"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [10, 10, -1], "operation": "cut", "targets": ["Plate"]}));
+            run(&mut s, "drawing.create", json!({"standard_views": true}));
+            let shaded = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [60, 60], "visual_style": "shaded"});
+            run(&mut s, "drawing.view.base", shaded);
+            assert!(refused(&mut s, "drawing.compare", json!({})).contains("has not been saved yet"));
+            run(&mut s, "file.save_as", json!({"path": path}));
+            identical(&compared(&mut s, json!({})));
+            let drawing = ids::encode(open_one(&s).id);
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": path}));
+            run(&mut opened, "drawing.open", json!({"drawing": drawing}));
+            identical(&compared(&mut opened, json!({})));
+        }
+    }
+
+    /// A shaded view of a model that changed: its lines are told, its picture is not compared.
+    #[test]
+    fn a_shaded_picture_that_may_have_changed_is_not_compared() {
+        let folder = Folder::new("compare-shaded");
+        let (mut s, view, _) = plate(&folder.path("a.sc"));
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded_visible"}}));
+        run(&mut s, "file.save", json!({}));
+        identical(&compared(&mut s, json!({})));
+        with_the_model(&mut s, |s| run(s, "parameters.change", json!({"name": "D", "expression": "8 mm"})));
+        let reply = compared(&mut s, json!({}));
+        assert_eq!(rows(&reply).iter().filter(|row| row["kind"] == "view").count(), 1, "{reply:#}");
+        assert_eq!(reply["not_compared"].as_array().unwrap().len(), 1, "{reply:#}");
+        assert!(reply["not_compared"][0]["why"].as_str().unwrap().starts_with("Shaded pictures are not compared."), "{reply:#}");
+    }
+
+    /// A view that moved on the sheet is one move, and what is drawn for it goes along unsaid. A
+    /// change of the model is then still told, once.
+    #[test]
+    fn a_moved_view_is_one_move() {
+        let folder = Folder::new("compare-moved");
+        let (mut s, view, _) = plate(&folder.path("a.sc"));
+        run(&mut s, "drawing.view.move", json!({"view": view, "to_mm": [140, 130]}));
+        let reply = compared(&mut s, json!({}));
+        let found = rows(&reply);
+        assert_eq!(found.len(), 1, "{reply:#}");
+        assert_eq!((&found[0]["kind"], &found[0]["state"], &found[0]["moved_by_mm"]), (&json!("view"), &json!("moved"), &json!([-10.0, 10.0])));
+        assert_eq!((&found[0]["lines_removed"], &found[0]["lines_added"]), (&Value::Null, &Value::Null), "{reply:#}");
+        with_the_model(&mut s, |s| run(s, "parameters.change", json!({"name": "D", "expression": "8 mm"})));
+        let reply = compared(&mut s, json!({}));
+        let found = rows(&reply);
+        assert_eq!(found.len(), 2, "{reply:#}");
+        assert_eq!(
+            (&found[0]["moved_mm"], &found[0]["lines_removed"], &found[0]["lines_added"]),
+            (&json!(14.142), &json!(1), &json!(1)),
+            "{reply:#}"
+        );
+    }
+
+    /// A view the older file can't draw is not compared, nor is what is drawn for it, and neither is
+    /// ever said to be removed or added. So with a design whose features no longer rebuild.
+    #[test]
+    fn what_the_older_file_cannot_draw_is_not_compared() {
+        let folder = Folder::new("compare-undrawn");
+        let (mut s, view, _) = plate(&folder.path("a.sc"));
+        let drawn = open_one(&s);
+        not_drawable_yet(&mut s, ids::decode(view.as_str().unwrap()).unwrap());
+        run(&mut s, "file.save", json!({}));
+        s.doc_mut().put_drawing(drawn);
+        let reply = compared(&mut s, json!({}));
+        assert_eq!((&reply["identical"], &reply["changes"]), (&json!(false), &json!([])), "{reply:#}");
+        let left = reply["not_compared"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "{reply:#}");
+        assert_eq!((&left[0]["kind"], &left[0]["view"], &left[0]["view_number"]), (&json!("view"), &view, &json!(1)));
+        let why = left[0]["why"].as_str().unwrap();
+        assert!(why.starts_with("View 1 couldn't be drawn in the older file. It is not compared.") && why.contains(NOT_DRAWABLE_YET), "{why}");
+
+        let (mut s, _, _) = plate(&folder.path("b.sc"));
+        with_the_model(&mut s, |s| {
+            run(s, "parameters.change", json!({"name": "D", "expression": "0 mm"}));
+            assert!(s.model.results.iter().any(|result| result.error.is_some()), "a hole of no size doesn't rebuild");
+        });
+        let reply = compared(&mut s, json!({}));
+        assert_eq!(reply["changes"], json!([]), "{reply:#}");
+        let why = reply["not_compared"][0]["why"].as_str().unwrap();
+        assert!(why.starts_with("View 1 couldn't be drawn in the open drawing."), "{reply:#}");
+    }
+
+    /// Sheets of two sizes say so and are laid on each other's lower left corner, so a note at one
+    /// place on both hasn't moved.
+    #[test]
+    fn sheets_of_two_sizes_share_their_lower_left_corner() {
+        let folder = Folder::new("compare-sizes");
+        let (mut s, ..) = plate(&folder.path("a.sc"));
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "size": {"standard": "a3"}}));
+        let reply = compared(&mut s, json!({}));
+        let note = "The sheets have different sizes (A4 and A3). They are laid on top of each other at the lower left corner.";
+        assert_eq!(reply["notes"], json!([note]), "{reply:#}");
+        let kinds: Vec<&str> = reply["changes"].as_array().unwrap().iter().filter_map(|row| row["kind"].as_str()).collect();
+        assert!(kinds.contains(&"sheet_border") && !kinds.contains(&"view") && !kinds.contains(&"dimension"), "{reply:#}");
+    }
+
+    /// A drawing kept in a file of its own is compared with that file, and any drawing file can be
+    /// named: it is drawn from the design it names.
+    #[test]
+    fn a_drawing_file_is_compared_with_the_design_it_draws() {
+        let folder = Folder::new("compare-drawing-file");
+        let (path, file) = (folder.path("a.sc"), folder.path("a.scdwg"));
+        let (mut s, _, width) = plate(&path);
+        run(&mut s, "drawing.save_file", json!({"path": file}));
+        run(&mut s, "file.save", json!({}));
+        identical(&compared(&mut s, json!({})));
+        run(&mut s, "drawing.object.move", json!({"objects": [width], "by_mm": [0, 5]}));
+        let reply = compared(&mut s, json!({}));
+        assert_eq!((&reply["older"]["path"], &reply["counts"]["moved"], rows(&reply).len()), (&json!(file), &json!(1), 1), "{reply:#}");
+        assert_eq!(compared(&mut s, json!({"with": {"path": file}})), reply);
+        assert!(refused(&mut s, "drawing.compare", json!({"with": {"path": path}})).contains("has no drawing"));
+        // A design it names on another machine is refused before anything is read there.
+        let mut drawing = solidcraft_io::read_drawing_file(&file).unwrap();
+        drawing.sources[0].path = Some("//server/share/a.sc".into());
+        let crafted = folder.path("crafted.scdwg");
+        std::fs::write(&crafted, drawing.to_json().unwrap()).unwrap();
+        assert!(refused(&mut s, "drawing.compare", json!({"with": {"path": crafted}})).contains("network location"));
+    }
+
+    /// Two drawings with no id in common are compared by what they show, and one of several drawings
+    /// or sheets must be named.
+    #[test]
+    fn unrelated_drawings_are_compared_by_what_they_show() {
+        let folder = Folder::new("compare-unrelated");
+        std::fs::create_dir(folder.path("newer")).unwrap();
+        // Two files of one name, which the title blocks print.
+        let (path, other) = (folder.path("a.sc"), folder.path("newer/a.sc"));
+        plate(&path);
+        let (mut s, _, width) = plate(&other);
+        identical(&compared(&mut s, json!({"with": {"path": path}})));
+        revise(&mut s, &width);
+        let reply = compared(&mut s, json!({"with": {"path": path}}));
+        assert_eq!(reply["counts"], json!({"changed": 2, "added": 1, "removed": 0, "moved": 1}), "{reply:#}");
+        run(&mut s, "drawing.sheet.add", json!({"name": "Sheet 2"}));
+        assert!(refused(&mut s, "drawing.compare", json!({"with": {"path": path}})).contains("name one with `sheet` (Sheet 1, Sheet 2)"));
+        // A sheet the older drawing has none of its name for is held against its only one.
+        let reply = compared(&mut s, json!({"sheet": "Sheet 2", "with": {"path": path}}));
+        assert_eq!((&reply["older"]["sheet_name"], &reply["newer"]["sheet_name"]), (&json!("Sheet 1"), &json!("Sheet 2")));
+        assert!(reply["counts"]["removed"].as_u64().unwrap() >= 3, "{reply:#}");
+    }
+
+    /// A file that is no design, isn't there, or is cut short, and settings out of range, are errors
+    /// that name what is wrong, and the open drawing goes on.
+    #[test]
+    fn hostile_files_and_settings_are_refused() {
+        let folder = Folder::new("compare-hostile");
+        let path = folder.path("a.sc");
+        let (mut s, ..) = plate(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let written = |name: &str, bytes: &[u8]| {
+            let path = folder.path(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let mut flipped = bytes.clone();
+        for at in (40..flipped.len()).step_by(97) {
+            flipped[at] ^= 0x5a;
+        }
+        let files = [
+            written("empty.sc", b""),
+            written("short.sc", &bytes[..bytes.len() / 2]),
+            written("flipped.sc", &flipped),
+            written("text.json", b"{\"drawings\": 7}"),
+            written("text.scdwg", b"[[[["),
+            written("picture.png", &bytes),
+            folder.path("missing.sc"),
+            "//server/share/a.sc".into(),
+            String::new(),
+        ];
+        for file in files {
+            let error = refused(&mut s, "drawing.compare", json!({"with": {"path": file}}));
+            assert!(error.contains("drawing.compare"), "{file}: {error}");
+        }
+        for tolerance in [0.0, -1.0, 0.0009, 1.1, 1e300] {
+            assert!(refused(&mut s, "drawing.compare", json!({"tolerance_mm": tolerance})).contains("from 0.001 to 1"));
+        }
+        assert!(refused(&mut s, "drawing.compare", json!({"with": {"sheet": "Sheet 9"}})).contains("Sheet 9"));
+        assert!(refused(&mut s, "drawing.compare", json!({"with": {"drawing": "Bracke"}})).contains("no drawing `Bracke`"));
+        identical(&compared(&mut s, json!({})));
+    }
+}
