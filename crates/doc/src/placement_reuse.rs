@@ -1333,6 +1333,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Read from the evaluation, never an input.
         copied_bodies: _,
         body_name_log: _,
+        param_name_log: _,
         newer_file: _,
         render,
         format,

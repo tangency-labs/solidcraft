@@ -8447,17 +8447,68 @@ pub fn is_counted_body_name(name: &str) -> bool {
     name.strip_prefix("Body").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok())
 }
 
-const MAX_BODY_NAME_LOG: usize = 400;
+const MAX_NAME_LOG: usize = 400;
 
-static NEXT_BODY_NAME_LOG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static NEXT_NAME_LOG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Per-document log of simultaneous body renames (`Arc`-shared across unmodified clones, capped at
-/// [`MAX_BODY_NAME_LOG`] entries) so history steps and background copies compose renames without
-/// relying on document pointer addresses.
+/// Per-document log of simultaneous renames, of bodies or of parameters (`Arc`-shared across
+/// unmodified clones, capped at [`MAX_NAME_LOG`] entries) so history steps and background copies
+/// compose renames without relying on document pointer addresses.
 #[derive(Clone, Debug, Default)]
-pub struct BodyNameLog {
+pub struct NameLog {
     entries: std::sync::Arc<Vec<(u64, std::sync::Arc<[(String, String)]>)>>,
     truncated: bool,
+}
+
+impl NameLog {
+    /// Record one simultaneous rename step (`pairs`), assigning a unique process-wide ID and
+    /// evicting the oldest entries once the log reaches [`MAX_NAME_LOG`].
+    fn note(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
+        let pairs: Vec<(String, String)> = pairs.into_iter().filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty()).collect();
+        if pairs.is_empty() {
+            return;
+        }
+        let id = NEXT_NAME_LOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entries = std::sync::Arc::make_mut(&mut self.entries);
+        if entries.len() >= MAX_NAME_LOG {
+            let drop_count = entries.len() + 1 - MAX_NAME_LOG;
+            entries.drain(..drop_count);
+            self.truncated = true;
+        }
+        entries.push((id, pairs.into()));
+    }
+
+    /// Simultaneous rename map from the names at `self` to the names at `other`, keeping the
+    /// common log prefix by entry ID, undoing `self`'s suffix, and redoing `other`'s suffix.
+    /// Empty if no entry ID is shared and at least one non-empty log was truncated.
+    fn renames_to(&self, other: &NameLog) -> std::collections::BTreeMap<String, String> {
+        use std::collections::{BTreeMap, HashMap};
+        if std::sync::Arc::ptr_eq(&self.entries, &other.entries) {
+            return BTreeMap::new();
+        }
+        let mine = &self.entries;
+        let theirs = &other.entries;
+        let their_pos: HashMap<u64, usize> = theirs.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        let common = mine.iter().enumerate().rev().find_map(|(i, (id, _))| their_pos.get(id).map(|&j| (i, j)));
+        let (self_suffix, other_suffix) = match common {
+            Some((i, j)) => (&mine[i + 1..], &theirs[j + 1..]),
+            None => {
+                if (!mine.is_empty() && self.truncated) || (!theirs.is_empty() && other.truncated) {
+                    return BTreeMap::new();
+                }
+                (&mine[..], &theirs[..])
+            }
+        };
+        let mut composed = BTreeMap::new();
+        for (_, pairs) in self_suffix.iter().rev() {
+            let reversed: Vec<(String, String)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+            compose_rename_step(&mut composed, &reversed);
+        }
+        for (_, pairs) in other_suffix {
+            compose_rename_step(&mut composed, pairs);
+        }
+        composed
+    }
 }
 
 fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, step: &[(String, String)]) {
@@ -8475,7 +8526,7 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
             Some(_) => {
                 cur.remove(k);
             }
-            // The step gives this name to another body: the one that had it was gone.
+            // The step gives this name to something else: what had it was gone.
             None if targets.contains(mid.as_str()) => {
                 cur.remove(k);
             }
@@ -8527,7 +8578,10 @@ pub struct Document {
     pub joins_saved_as_one: std::collections::BTreeSet<u64>,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
-    pub body_name_log: BodyNameLog,
+    pub body_name_log: NameLog,
+    /// The same for parameters, whose names the sketches on a drawing's sheets use (#39397).
+    #[serde(skip)]
+    pub param_name_log: NameLog,
     /// Set when a newer SolidCraft saved the file this came from: what to tell the user, and what
     /// this build couldn't read and keeps for the next save ([`crate::newer_file`]).
     #[serde(skip)]
@@ -9394,7 +9448,8 @@ impl Document {
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
             joins_saved_as_one: Default::default(),
-            body_name_log: BodyNameLog::default(),
+            body_name_log: NameLog::default(),
+            param_name_log: NameLog::default(),
             newer_file: None,
             container_generator: None,
             weld_touches: Default::default(),
@@ -9668,53 +9723,25 @@ impl Document {
         }
     }
 
-    /// Record one simultaneous body rename step (`pairs`) on this design, assigning a unique
-    /// process-wide ID and evicting the oldest entries once the log reaches [`MAX_BODY_NAME_LOG`].
+    /// Record one simultaneous body rename step (`pairs`) on this design.
     pub fn note_body_renames(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
-        let pairs: Vec<(String, String)> = pairs.into_iter().filter(|(old, new)| old != new && !old.is_empty() && !new.is_empty()).collect();
-        if pairs.is_empty() {
-            return;
-        }
-        let id = NEXT_BODY_NAME_LOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let entries = std::sync::Arc::make_mut(&mut self.body_name_log.entries);
-        if entries.len() >= MAX_BODY_NAME_LOG {
-            let drop_count = entries.len() + 1 - MAX_BODY_NAME_LOG;
-            entries.drain(..drop_count);
-            self.body_name_log.truncated = true;
-        }
-        entries.push((id, pairs.into()));
+        self.body_name_log.note(pairs);
     }
 
-    /// Simultaneous body rename map from `self`'s body names to `other`'s body names, keeping the
-    /// common log prefix by entry ID, undoing `self`'s suffix, and redoing `other`'s suffix.
-    /// Returns an empty map if no entry ID is shared and at least one non-empty log was truncated.
+    /// Simultaneous body rename map from `self`'s body names to `other`'s body names. Empty if the
+    /// designs share no rename and at least one of their logs was truncated.
     pub fn body_renames_to(&self, other: &Document) -> std::collections::BTreeMap<String, String> {
-        use std::collections::{BTreeMap, HashMap};
-        if std::sync::Arc::ptr_eq(&self.body_name_log.entries, &other.body_name_log.entries) {
-            return BTreeMap::new();
-        }
-        let mine = &self.body_name_log.entries;
-        let theirs = &other.body_name_log.entries;
-        let their_pos: HashMap<u64, usize> = theirs.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
-        let common = mine.iter().enumerate().rev().find_map(|(i, (id, _))| their_pos.get(id).map(|&j| (i, j)));
-        let (self_suffix, other_suffix) = match common {
-            Some((i, j)) => (&mine[i + 1..], &theirs[j + 1..]),
-            None => {
-                if (!mine.is_empty() && self.body_name_log.truncated) || (!theirs.is_empty() && other.body_name_log.truncated) {
-                    return BTreeMap::new();
-                }
-                (&mine[..], &theirs[..])
-            }
-        };
-        let mut composed = BTreeMap::new();
-        for (_, pairs) in self_suffix.iter().rev() {
-            let reversed: Vec<(String, String)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-            compose_rename_step(&mut composed, &reversed);
-        }
-        for (_, pairs) in other_suffix {
-            compose_rename_step(&mut composed, pairs);
-        }
-        composed
+        self.body_name_log.renames_to(&other.body_name_log)
+    }
+
+    /// Record one simultaneous parameter rename step (`pairs`) on this design.
+    pub(crate) fn note_param_renames(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
+        self.param_name_log.note(pairs);
+    }
+
+    /// Like [`Document::body_renames_to`], for the parameters' names.
+    pub fn param_renames_to(&self, other: &Document) -> std::collections::BTreeMap<String, String> {
+        self.param_name_log.renames_to(&other.param_name_log)
     }
 
     /// `drawing`, saved with this design, as it reads in `other`: its references follow every
@@ -9912,6 +9939,7 @@ impl Document {
             // read from the evaluation, never an edit
             copied_bodies: _,
             body_name_log: _,
+            param_name_log: _,
             newer_file,
             container_generator,
             render,

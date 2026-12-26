@@ -9785,6 +9785,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         copied_bodies: _,
         body_name_log: _,
+        param_name_log: _,
         newer_file: _,
         render,
         format,
