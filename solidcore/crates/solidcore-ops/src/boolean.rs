@@ -303,9 +303,9 @@ fn sides_there(op: BooleanOp, of: &[Side]) -> Option<[bool; 2]> {
 /// that was missed shows so: a wave's crest left out of a union, or a groove left in a difference, is
 /// a closed valid solid all the same, and has no vertex of an operand on it. Of two bodies only the
 /// edges and faces in reach of both are asked. Points that cannot be made are no such proof, and a
-/// point that cannot be located shows nothing. Nor does one that a ray along another axis places
-/// otherwise ([`AlongAxis`]): beside two faces that nearly touch, a ray along them is not
-/// to be relied on.
+/// point that cannot be located shows nothing. One that speaks against the result is looked at again
+/// along each axis ([`AlongAxis`]), as a ray along two faces that nearly touch is not to be relied
+/// on: it is cleared where one axis places it as `op` says, and only so.
 ///
 /// # Errors
 /// A cancellation or a spent work budget; the kernel's error from a copy.
@@ -371,7 +371,7 @@ pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result
             let Some(at) = at.filter(|at| !holds(at, material)) else {
                 continue;
             };
-            let mut agree = 0;
+            let mut cleared = false;
             for axis in 0..3 {
                 let Some(Some(material)) = side(made_along.locate(k, p, axis)) else {
                     continue;
@@ -382,17 +382,13 @@ pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result
                     .zip(&mut of_along)
                     .map(|(at, b)| at.map_or(Some(None), |_| side(b.locate(k, p, axis))))
                     .collect();
-                match along {
-                    Some(along) if holds(&along, material) => {
-                        agree = 0;
-                        break;
-                    }
-                    Some(_) => agree += 1,
-                    None => {}
+                if along.is_some_and(|along| holds(&along, material)) {
+                    cleared = true;
+                    break;
                 }
             }
             k.check_cancelled("SmApiBoolean")?;
-            if agree > 0 {
+            if !cleared {
                 return Ok(false);
             }
         }
