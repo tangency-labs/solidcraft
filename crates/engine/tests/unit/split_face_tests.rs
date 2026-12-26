@@ -925,6 +925,26 @@ fn a_split_face_on_a_moved_part_saved_by_0_62_0_says_it_came_out_differently() {
     assert!(a.len() == 7 && close(a[5], 2400.0) && close(a[6], 3600.0), "{a:?}");
 }
 
+/// `split-face-3d-arc-short-end-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// sheet above split by its cross-section at z = 15, drawn as a 3D arc stopping 0.005 mm short of
+/// each straight edge, which left a 0.005 mm edge at each end (#37174). Rebuilt, the cut is one
+/// edge of 29 · 2 asin(20/29) = 44.139 mm: with the two straight edges cut in two and the two end
+/// arcs, 7 edges, none shorter than the 15 mm half of a side.
+#[test]
+fn a_3d_split_curve_saved_just_short_by_0_69_0_rebuilds_without_slivers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-face-3d-arc-short-end-0.69.0.sc");
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    rebuilt.refresh();
+    let edges = run(&mut rebuilt, "model.edges", json!({"body": "Sheet"}))["edges"].as_array().cloned().unwrap_or_default();
+    let lengths: Vec<f64> = edges.iter().filter_map(|e| e["length"].as_f64()).collect();
+    assert_eq!(lengths.len(), 7, "{lengths:?}");
+    assert!(lengths.iter().all(|l| *l > 14.9), "{lengths:?}");
+    let cut = R * 2.0 * half();
+    assert_eq!(lengths.iter().filter(|l| close(**l, cut)).count(), 3, "{lengths:?}");
+}
+
 /// The areas of body `b`'s faces, smallest first.
 fn body_faces(s: &mut Session, b: &str) -> Vec<f64> {
     let f = run(s, "model.faces", json!({"body": b}));

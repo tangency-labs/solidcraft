@@ -1474,7 +1474,13 @@ impl Sketch {
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
-        if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
+        if in_range(p) {
+            Ok(p)
+        } else if p.is_finite() {
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (+-{MAX_COORD} mm)", [p.x, p.y])))
+        } else {
+            Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
+        }
     }
 
     /// Add a free point (or reuse an existing one within `merge_tol` of `p` when `merge_tol > 0`).
@@ -2772,6 +2778,26 @@ impl Sketch {
             Some(segs) => segs,
             None => self.segs(ci),
         }
+    }
+
+    /// The unit direction from the corner point `point` into the corner that curves `sides` make
+    /// there: halfway between the ways the two leave the point, on their exact tangents. `None`
+    /// where they run straight on into each other, or where one does not end at the point.
+    pub fn corner_bisector(&self, point: usize, sides: (usize, usize)) -> Option<Vec2> {
+        let leaving = |ci: usize| {
+            let (a, b) = self.curves.get(ci)?.kind.ends()?;
+            let pieces = self.exact_pieces(ci);
+            if a == point {
+                Some(pieces.first()?.start_tangent())
+            } else if b == point {
+                Some(-pieces.last()?.end_tangent())
+            } else {
+                None
+            }
+        };
+        let way = leaving(sides.0)? + leaving(sides.1)?;
+        let [x, y, _] = (way.len() > 1e-6).then(|| cad_geom::vector::direction_between([0.0; 3], [way.x, way.y, 0.0])).flatten()?;
+        Some(Vec2::new(x, y))
     }
 
     /// Polyline of a free-form curve (ellipse, spline, conic); other curves: their segments'

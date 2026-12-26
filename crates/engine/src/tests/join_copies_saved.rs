@@ -78,6 +78,90 @@ fn a_bored_ring_shelled_by_0_69_0_takes_a_thicker_wall() {
     assert!(rel(volume(&mut s), 1_758.538_541_355) < 1e-9, "thicker: {}", volume(&mut s));
 }
 
+/// A 20 x 20 x 10 block (A) under a sleeve (B: radius 8, bore 5.05, z = 2 to 22) that stands 2 clear
+/// of it, and a pin 30 long from inside the block (z = -1) up through the bore, joined to
+/// whichever of the two it meets: a hexagonal pin with its corners at radius 5, or a round one of
+/// radius 5 that leans 1 in 1200.
+fn pin_through_a_sleeve(s: &mut Session, hexagonal: bool) {
+    run(s, "solid.box", json!({"corner": [-10, -10, -10], "length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "A"}));
+    run(s, "solid.cylinder", json!({"radius": 8, "height": 20, "base": [0, 0, 2], "operation": "new", "body_name": "B"}));
+    run(s, "solid.cylinder", json!({"radius": 5.05, "height": 20, "base": [0, 0, 2], "operation": "cut", "targets": ["B"]}));
+    if hexagonal {
+        let h = 2.5 * 3f64.sqrt();
+        run(s, "sketch.create", json!({"plane": "XY", "offset": -1, "name": "P"}));
+        run(s, "sketch.line", json!({"points": [[5, 0], [2.5, h], [-2.5, h], [-5, 0], [-2.5, -h], [2.5, -h]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "P", "distance": 30, "operation": "join", "name": "Pin"}));
+    } else {
+        run(s, "solid.cylinder", json!({"radius": 5, "axis": [1.0 / 1200.0, 0, 1], "height": 30, "base": [0, 0, -1], "operation": "join"}));
+    }
+}
+
+/// #34448: SolidCraft 0.70.0 saved `hex-pin-through-sleeve-0.70.0.sc` and
+/// `tilted-pin-through-sleeve-0.70.0.sc` from the design above. The pin clears the bore by at
+/// least 0.03, but 0.70.0's contact test left the two undecided, which a join of several targets
+/// takes as touching: one body A of two separate pieces. This build proves the gap (the boolean
+/// family's pending `boolean-contact-trim-hulls-piece-normals.txt`), so the pin joins the block
+/// alone and the sleeve stays its own body. Opened, the design is shown as saved, the rebuild
+/// says it came out differently and keeps it (the sleeve in A, as saved, and not once more as the
+/// body the rebuild makes of it), and Undo shows it rebuilt as built fresh here.
+///
+/// By hand: the sleeve is `pi (8^2 - 5.05^2) 20`; the block's body is 4000 and the pin above
+/// z = 0, `29 * 75 sqrt(3) / 2` for the hexagon and `25 pi (30 - sqrt(1 + 1 / 1200^2))` for the
+/// leaning round pin, whose axis crosses z = 0 that far from its middle at z = -1.
+#[test]
+fn a_pin_joined_through_a_sleeve_it_clears_saved_by_0_70_0_says_it_came_out_differently() {
+    let sleeve = PI * (64.0 - 5.05 * 5.05) * 20.0;
+    let hexagon = 29.0 * 37.5 * 3f64.sqrt();
+    let leaning = 25.0 * PI * (30.0 - (1.0 + 1.0 / (1200.0 * 1200.0_f64)).sqrt());
+    for (file, hexagonal, pin) in [("hex-pin-through-sleeve-0.70.0.sc", true, hexagon), ("tilted-pin-through-sleeve-0.70.0.sc", false, leaning)] {
+        let (saved, rebuilt) = ([4000.0 + pin + sleeve], [sleeve, 4000.0 + pin]);
+        let near = |got: Vec<f64>, want: &[f64], what: &str| {
+            assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| rel(*g, *w) < 1e-9), "{file}, {what}: {got:?} against {want:?}");
+        };
+
+        let mut fresh = Session::default();
+        pin_through_a_sleeve(&mut fresh, hexagonal);
+        near(volumes(&mut fresh), &rebuilt, "built here");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        near(volumes(&mut opened), &saved, "shown as 0.70.0 saved it at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently when this version of SolidCraft rebuilt the design"), "{file}: {said}");
+        assert!(said.contains("The body as it was saved is kept") && said.contains("Undo shows the rebuilt one"), "{file}: {said}");
+        near(volumes(&mut opened), &saved, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        near(volumes(&mut opened), &rebuilt, "rebuilt as built here");
+    }
+}
+
+/// An edit made before the rebuild of the hexagonal pin's design ended. The sleeve made thinner
+/// (radius 7) stays that way, though it still lies in the saved A, which has it 8: A is shown as
+/// rebuilt, which is said. A box beside them changes nothing of A, which is kept as saved, and the
+/// rebuild's own sleeve is not shown beside it.
+#[test]
+fn an_edit_of_the_sleeve_saved_in_the_pins_body_stays() {
+    let pinned = 4000.0 + 29.0 * 37.5 * 3f64.sqrt();
+    let sleeve = |radius: f64| PI * (radius * radius - 5.05 * 5.05) * 20.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hex-pin-through-sleeve-0.70.0.sc");
+    let thinner = ("timeline.edit", json!({"feature": "Cylinder1", "set": {"radius": 7}}));
+    let beside = ("solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}));
+    for ((command, params), want, told) in
+        [(thinner, [sleeve(7.0), pinned], "A is shown as rebuilt"), (beside, [125.0, pinned + sleeve(8.0)], "The body as it was saved is kept")]
+    {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(s.rechecking(), "{command}: the rebuild has not ended");
+        run(&mut s, command, params);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains(told), "{command}: {said}");
+        let got = volumes(&mut s);
+        assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-9), "{command}: {got:?} against {want:?}");
+    }
+}
+
 /// #37901: `patterned-combine-skip-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli
 /// run --save --allow-errors`): a 40 x 50 x 3 plate (6000 mm³), a 30 x 2 x 12 wall (720 mm³) joined
 /// to it by a Combine that does not keep its tools, and both patterned four times with the second
@@ -682,7 +766,8 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
     let dir = tempfile::tempdir().unwrap();
     let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
+    // Not from the model another test of this process kept for the same file: its pieces are named.
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
     s.drop_recheck();
     let on = |s: &mut Session, on: bool| {
         for join in ["J", "Pat"] {
@@ -719,8 +804,25 @@ fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them
     let saved = dir.path().join("saved.json");
     run(&mut s, "file.save_as", json!({"path": saved}));
     let mut design: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    let marks = design["format_pending"].as_array_mut().expect("changes no release has a number for");
-    marks.retain(|mark| mark != "join-piece-names-settled");
+    // Format 101 while it was pending, as that build wrote it: with every change but the one that
+    // settles the names (`join-piece-names-settled`). It says so before and after a release numbers it.
+    design["format"] = json!(solidcraft_doc::format::format_string(101));
+    design["format_pending"] = json!([
+        "design-notes",
+        "edit-face-driven",
+        "hole-reference-length-in-design-unit",
+        "joins-saved-as-one",
+        "kicad-stackup-dimensions",
+        "loft-section-loop-3d",
+        "numbered-edge-link-planes",
+        "rib-copy-side",
+        "scale-turned-directions",
+        "sketch-3d-blend-follows",
+        "sketch-copy-visibility",
+        "sketch-group-text",
+        "surface-chamfer-up",
+        "tangent-draft",
+    ]);
     // With both records, with the pattern's alone, with none.
     let on_them = "J splits Wheel into Wheel and Wheel (1)";
     let on_one = "check that Mv, made on one of them";

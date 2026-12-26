@@ -34,7 +34,17 @@ fn installed_fonts_id() -> egui::Id {
     egui::Id::unique("solidcraft_interface_fonts")
 }
 
-fn install(ctx: &egui::Context, fonts: FontDefinitions) {
+fn install(ctx: &egui::Context, mut fonts: FontDefinitions) {
+    // The Plex faces lack ⌀. Share the drawing face so even an offline sketch has the sign.
+    // Web font updates may reinstall definitions that already include it.
+    const SYMBOLS: &str = "drawing-symbols";
+    if !fonts.font_data.contains_key(SYMBOLS) {
+        let data = egui::FontData::from_static(solidcraft_engine::sketch::DRAWING_SYMBOL_FONT);
+        fonts.font_data.insert(SYMBOLS.into(), Arc::new(data));
+        for family in all_families() {
+            fonts.families.entry(family).or_default().push(SYMBOLS.into());
+        }
+    }
     let fonts = with_symbol_fallback(fonts);
     ctx.data_mut(|d| d.insert_temp(installed_fonts_id(), fonts.clone()));
     look::apply(ctx, fonts);
@@ -1033,6 +1043,23 @@ mod tests {
             .iter()
             .filter_map(|name| fonts.font_data.get(name))
             .any(|data| ttf_parser::Face::parse(data.bytes(), data.index).unwrap().glyph_index(c).is_some())
+    }
+
+    #[test]
+    fn the_bundled_interface_draws_diameters_in_every_weight_and_monospace() {
+        let ctx = egui::Context::default();
+        setup_bundled_fonts(&ctx);
+        let fonts = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap();
+        for family in all_families() {
+            let face = |c| {
+                fonts.families[&family].iter().find(|name| {
+                    let data = &fonts.font_data[*name];
+                    ttf_parser::Face::parse(data.bytes(), data.index).unwrap().glyph_index(c).is_some()
+                })
+            };
+            assert_eq!(face('⌀').map(String::as_str), Some("drawing-symbols"), "{family:?}");
+            assert_eq!(face('Ø'), fonts.families[&family].first(), "{family:?}");
+        }
     }
 
     /// The symbols the built-in Latin faces lack draw through the built-in Hack (#2955), which
