@@ -671,7 +671,13 @@ fn keep_lines_at_rounds(s: &mut Session) {
     for (id, _) in sized.iter().filter(|(_, radii)| radii.iter().any(differs)) {
         let Ok(stored) = sketch_store::read(&s.doc, *id) else { continue };
         let mut fitted = stored.clone();
-        if s.doc.apply_dimension_values(&vals, &mut fitted).is_err() || !fitted.fit_rounds_to_radii() {
+        if s.doc.apply_dimension_values(&vals, &mut fitted).is_err() {
+            continue;
+        }
+        // The same edit may take copies out of a pattern, or add some to another: the places then
+        // belong to other points than the stored ones at their positions in the list.
+        let same = stored.points.len() == fitted.points.len() && stored.points.iter().zip(&fitted.points).all(|(p, q)| p.id == q.id);
+        if !same || !fitted.fit_rounds_to_radii() {
             continue;
         }
         let places: Vec<_> = fitted.points.iter().map(|p| p.pos).collect();
@@ -687,8 +693,15 @@ fn keep_lines_at_rounds(s: &mut Session) {
     }
 }
 
-/// The parameter of each driving radius or diameter of an arc, and the value the arc has now.
+/// The parameter of each driving radius or diameter of an arc, or of a curve an arc may take its
+/// radius from through Equal, and the value that curve has now.
 fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
+    let equal: std::collections::BTreeSet<usize> = sketch
+        .constraints
+        .iter()
+        .filter_map(|c| if let (ConstraintKind::Equal { a, b }, false) = (&c.kind, c.driven) { Some([*a, *b]) } else { None })
+        .flatten()
+        .collect();
     let dimensions = sketch.constraints.iter().filter(|c| !c.driven);
     dimensions
         .filter_map(|c| {
@@ -697,7 +710,7 @@ fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
                 ConstraintKind::Diameter { c, .. } => (c, 2.0),
                 _ => return None,
             };
-            let arc = matches!(sketch.curves.get(curve)?.kind, CurveKind::Arc { .. });
+            let arc = equal.contains(&curve) || matches!(sketch.curves.get(curve)?.kind, CurveKind::Arc { .. });
             arc.then(|| Some((c.param.clone()?, times * sketch.radius(curve)?)))?
         })
         .collect()

@@ -5,7 +5,7 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{DimFrame, Sketch, dim_frame, dim_layout};
+use solidcraft_sketch::{CurveKind, DimFrame, Sketch, dim_frame, dim_layout};
 
 use crate::Session;
 
@@ -3359,6 +3359,69 @@ fn a_changed_corner_radius_leaves_the_lines_where_they_are() {
     let sk = sketch(&s);
     let end = |p: &str| sk.point(sk.resolve_point(p).unwrap()).unwrap();
     assert!((end("l1.start").dist(end("l1.end")) - 37.0).abs() < 1e-6 && (sk.radius(4).unwrap() - 5.0).abs() < 1e-6, "{r}");
+}
+
+/// #40731: one edit gives the corners a new radius and takes a copy out of a pattern drawn before
+/// them, so the corners' points move up the list. The edit goes through as it did before, with the
+/// outline still square: by one formula, by two parameters, and with a second pattern growing by the
+/// copy the first loses, which leaves as many points as before.
+#[test]
+fn a_changed_corner_radius_goes_with_fewer_pattern_copies() {
+    let new_values = [json!({"n": "5"}), json!({"n": "5", "r": "4 mm"}), json!({"n": "5", "q": "4", "r": "4 mm"})];
+    for (radius, changes, r, circles) in [("n * 1 mm", 0, 5.0, 8), ("r", 1, 4.0, 8), ("r", 2, 4.0, 9)] {
+        let mut s = new_sketch();
+        for (name, expression, unit) in [("n", "6", ""), ("q", "3", ""), ("r", "6 mm", "mm")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": expression, "unit": unit}));
+        }
+        run(&mut s, "sketch.circle.center", json!({"center": [120, 60], "radius": 2}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [150, 60], "count": "n"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [120, 160], "radius": 2}));
+        run(&mut s, "sketch.pattern.circular", json!({"entities": ["c7"], "center": [150, 160], "count": "q"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [80, 0], [80, 60], [0, 60]], "closed": true}));
+        run(&mut s, "sketch.fillet", json!({"points": ["l1.end", "l2.end", "l3.end", "l4.end"], "radius": radius}));
+        run(&mut s, "parameters.change", json!({"changes": new_values[changes].clone()}));
+        let sk = sketch(&s);
+        let count = |arc: bool| {
+            sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. }) == arc && !matches!(c.kind, CurveKind::Line { .. })).count()
+        };
+        assert_eq!((count(true), count(false)), (4, circles), "{changes}");
+        for (i, c) in sk.curves.iter().enumerate().filter(|(_, c)| matches!(c.kind, CurveKind::Arc { .. })) {
+            assert!((sk.radius(i).unwrap() - r).abs() < 1e-6, "{changes}: {}", c.id);
+        }
+        // The solve that shares the change out moves these ends by about 2 mm.
+        for (end, [x, y]) in [
+            ("l1.start", [r, 0.0]),
+            ("l1.end", [80.0 - r, 0.0]),
+            ("l2.start", [80.0, r]),
+            ("l2.end", [80.0, 60.0 - r]),
+            ("l3.start", [80.0 - r, 60.0]),
+            ("l3.end", [r, 60.0]),
+            ("l4.start", [0.0, 60.0 - r]),
+            ("l4.end", [0.0, r]),
+        ] {
+            let at = sk.point(sk.resolve_point(end).unwrap()).unwrap();
+            assert!(at.dist(cad_values::Vec2::new(x, y)) < 2.5, "{changes}: {end} is at {at:?}, far from ({x}, {y})");
+        }
+    }
+}
+
+/// #40731: the lines beside a corner stay where they are too when the corner takes its new radius
+/// from a circle, through Equal.
+#[test]
+fn a_corner_equal_to_a_circle_leaves_its_lines_where_they_are() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 10], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius"}));
+    let made = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": 3}));
+    run(&mut s, "sketch.delete", json!({"entities": made["created"]["dimensions"]}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "c1", "b": "a1"}));
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "5 mm"}));
+    let sk = sketch(&s);
+    for (end, [x, y]) in [("l1.start", [0.0, 0.0]), ("l1.end", [35.0, 0.0]), ("l2.start", [40.0, 5.0]), ("l2.end", [40.0, 30.0])] {
+        let at = sk.point(sk.resolve_point(end).unwrap()).unwrap();
+        assert!(at.dist(cad_values::Vec2::new(x, y)) < 1e-6, "{end} is at {at:?}, not at ({x}, {y})");
+    }
 }
 
 /// #7912: a dimension can measure a model edge: the edge is projected into the sketch and the
