@@ -5,6 +5,7 @@
 //! Upstream: `source/SMLib/src/SmFace.cpp`, `source/SMLib/inc/SmFace.h`.
 
 pub mod assert_tests;
+pub(crate) mod cap_enclosure;
 pub mod curve_on;
 pub(crate) mod kept_loops;
 pub mod p1;

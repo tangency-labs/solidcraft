@@ -106,6 +106,39 @@ fn the_variable_hides_a_parameter_of_its_name_and_a_rename_leaves_it_alone() {
 }
 
 #[test]
+fn a_range_end_reads_a_parameter_named_as_the_variable_and_a_rename_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "2"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "t * t", "start": 0, "end": "t"}));
+    let id = r["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let users = run(&mut s, "parameters.users", json!({"name": "t"})).to_string();
+    assert!(users.contains("Curve End") && !users.contains("Curve X") && !users.contains("Curve Y"), "{users}");
+    run(&mut s, "parameters.rename", json!({"name": "t", "new_name": "span"}));
+    let f = s.doc.find_feature("S").unwrap().id;
+    let eq = s.doc.sketch(f).unwrap().equation_of(&id).unwrap().clone();
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.start.as_str(), eq.end.as_str()), (Some("t"), "t * t", "0", "span"));
+    no_trouble(&s);
+    run(&mut s, "parameters.change", json!({"name": "span", "expression": "3"}));
+    no_trouble(&s);
+    let end = *curve_points(&s, &id).last().unwrap();
+    assert!((end - Vec2::new(3.0, 9.0)).len() < 1e-9, "{end:?}");
+}
+
+#[test]
+fn a_parameter_only_the_variable_is_named_after_can_be_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "1000 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.equation_curve", json!({"explicit": true, "y": "x * x", "start": 0, "end": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.delete", json!({"name": "x"}));
+    assert!(s.doc.param("x").is_none());
+    no_trouble(&s);
+}
+
+#[test]
 fn a_full_turn_closes_smoothly_and_extrudes_as_a_disc() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -936,4 +969,77 @@ fn involute_tooth_profiles_follow_the_explicit_angle_unit() {
             assert!((got - 154.2654569115712).abs() < 1.561, "{got}");
         }
     }
+}
+
+/// An inch design's curves read its plain numbers as inches. Copied into a millimetre design they
+/// keep their size, as sizes typed without a unit do.
+#[test]
+fn curves_copied_from_an_inch_design_keep_their_size() {
+    let mut source = Session::default();
+    run(&mut source, "document.units", json!({"units": "in"}));
+    run(&mut source, "parameters.add", json!({"name": "h", "expression": "1 in"}));
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    // Each form, with plain numbers, a length added to one, and each way a range takes a unit.
+    let curves = [
+        json!({"x": "t", "y": "h + 2", "start": 0, "end": 3}),
+        json!({"explicit": true, "y": "x / 2 + 1", "start": 0, "end": 3}),
+        json!({"explicit": true, "y": "h + x", "start": "1 in", "end": "h + 2"}),
+        json!({"x": "t / 4", "y": "t", "start": "0 mm", "end": "h + 2"}),
+        json!({"x": "t", "y": "t * t / h", "start": 2, "end": "h", "variable_unit": "range"}),
+    ];
+    let ids: Vec<String> =
+        curves.iter().map(|c| run(&mut source, "sketch.equation_curve", c.clone())["curve"].as_str().unwrap().to_string()).collect();
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "timeline.copy", json!({"features": ["S"]}));
+    let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    let pasted = run(&mut target, "timeline.paste", json!({"from_design": true}))["pasted"][0]["id"].as_u64().unwrap();
+    let pasted_into_target = pasted;
+    no_trouble(&target);
+    let state = target.model.state();
+    let got = &state.sketch(pasted).unwrap().sketch;
+    let was = solved(&source);
+    let positions = |sk: &solidcraft_sketch::Sketch, i: usize| {
+        let c = &sk.curves[sk.curves.iter().position(|c| c.id == sk.equations[i].curve).unwrap()];
+        c.kind.point_ids().iter().map(|p| sk.points[*p].pos).collect::<Vec<_>>()
+    };
+    assert_eq!(got.equations.len(), ids.len());
+    for (i, curve) in curves.iter().enumerate() {
+        let (a, b) = (positions(&was, i), positions(got, i));
+        assert!(a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (*p - *q).len() < 1e-9), "{}: {a:?} {b:?}", curve);
+    }
+    // A part copied with its sketch keeps them too.
+    let mut part = Session::default();
+    run(&mut part, "document.units", json!({"units": "in"}));
+    let made = run(&mut part, "component.create", json!({"name": "Knob"}));
+    run(&mut part, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let id = run(&mut part, "sketch.equation_curve", json!({"x": "t", "y": "2", "start": 0, "end": 3}))["curve"].as_str().unwrap().to_string();
+    run(&mut part, "sketch.finish", json!({}));
+    let occurrence = part.doc.occurrence_of(made["component"].as_u64().unwrap()).unwrap().id;
+    let mut into = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&part, Vec::new(), vec![vec![occurrence]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut into, "component.paste_from_design", json!({}));
+    let state = into.model.state();
+    let brought = &state.sketches.iter().find(|k| k.sketch.equation_of(&id).is_some()).unwrap().sketch;
+    assert_eq!(brought.equations[0].units.as_deref(), Some("in"));
+    let c = &brought.curves[brought.curves.iter().position(|c| c.id == id).unwrap()];
+    let end = brought.points[*c.kind.point_ids().last().unwrap()].pos;
+    assert!((end - Vec2::new(76.2, 50.8)).len() < 1e-9, "{end:?}");
+    // Pasted into a second inch design, the formulas come as they were typed.
+    let mut inches = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut inches, "document.units", json!({"units": "in"}));
+    let pasted = run(&mut inches, "timeline.paste", json!({"from_design": true}))["pasted"][0]["id"].as_u64().unwrap();
+    assert_eq!(inches.model.state().sketch(pasted).unwrap().sketch.equations[0].units, None);
+    // The mark is saved, an edit keeps it, and a number typed then is still read as inches.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap());
+    no_trouble(&reopened);
+    let name = reopened.doc.feature(pasted_into_target).unwrap().name.clone();
+    run(&mut reopened, "sketch.edit", json!({"sketch": name}));
+    run(&mut reopened, "sketch.equation_curve.edit", json!({"curve": ids[0], "y": "h + 3"}));
+    let edited = &reopened.doc.sketch(pasted_into_target).unwrap();
+    assert_eq!(edited.equations[0].units.as_deref(), Some("in"));
+    let c = &edited.curves[edited.curves.iter().position(|c| c.id == ids[0]).unwrap()];
+    let end = edited.points[*c.kind.point_ids().last().unwrap()].pos;
+    assert!((end - Vec2::new(76.2, 101.6)).len() < 1e-9, "{end:?}");
 }
