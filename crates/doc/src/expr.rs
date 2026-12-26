@@ -405,7 +405,7 @@ impl Value {
     }
 }
 
-fn kind_word(k: Kind) -> &'static str {
+pub(crate) fn kind_word(k: Kind) -> &'static str {
     match k {
         Kind::Length => "a length",
         Kind::Angle => "an angle",
