@@ -225,6 +225,16 @@ fn prune_params(doc: &mut Document) {
             }
         }
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
+        // So do a motion study's curves, where `step` and `t` are their own variables, and its
+        // parameter keys.
+        used.extend(doc.assembly.study_curve_exprs().into_iter().flat_map(references).filter(|name| name != "step" && name != "t"));
+        for key in doc.assembly.studies.iter().flat_map(|study| &study.params) {
+            used.insert(key.name.clone());
+            used.extend(match solidcraft_doc::text_params::is_built(&key.value) {
+                true => solidcraft_doc::text_params::references(&key.value),
+                false => references(&key.value),
+            });
+        }
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
         // A quantity and a built part number name parameters too.
         for m in std::iter::once(&doc.metadata).chain(doc.components.iter().map(|c| &c.metadata)) {
@@ -1771,7 +1781,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
-        f.link_faces = faces;
+        f.link_faces = faces.into();
     }
     let path = stored(s.path.as_deref(), file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
@@ -2401,6 +2411,38 @@ mod tests {
         let cable = row(&mut new);
         assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
         assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
+    }
+
+    /// Motion study curves and parameter keys name parameters too.
+    #[test]
+    fn the_new_design_keeps_the_parameters_its_motion_study_curves_and_parameter_keys_name() {
+        let dir = folder("study-parameters");
+        let (mut s, plate, _) = assembly();
+        for (name, value) in [("lift", "2 mm"), ("sweep", "3 mm"), ("scale", "2")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+        }
+        run(&mut s, "component.activate", json!({"component": plate}));
+        let base = s.doc.occurrences.iter().find(|o| o.parent == plate).unwrap().id;
+        let slider = run(&mut s, "component.create", json!({"name": "Slide", "parent": plate, "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "SlideBody"}));
+        let rail = run(&mut s, "joint.as_built", json!({"type": "slider", "a": base, "b": slider, "name": "Rail"}))["joint"].as_u64().unwrap();
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name": "Travel", "steps": 10,
+                "keys": [{"joint": rail, "points": [[0, 0], [10, 4]], "curves": ["lift * t"]}],
+                "params": [{"step": 0, "name": "sweep", "value": "scale * 2"}]}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let path = dir.join("plate.solidcraft");
+        run(&mut s, "component.extract", json!({"component": plate, "path": path}));
+
+        let mut new = Session::default();
+        run(&mut new, "doc.open", json!({"path": path}));
+        let held: Vec<&str> = new.doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+        assert_eq!(held, ["plate_h", "lift", "sweep", "scale"], "what nothing names still stays behind");
+        run(&mut new, "motion.play", json!({"study": "Travel", "step": 5}));
+        assert_eq!(new.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values, vec![1.0]);
     }
 
     #[test]
@@ -3176,6 +3218,84 @@ mod tests {
         run(&mut s, "parameters.change", json!({"name": "gap_x_2", "expression": "10 mm"}));
         assert!((total_volume(&s) - 1000.0).abs() < 1e-6, "{}", total_volume(&s));
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The joints and motion studies a linked design brings follow its parameters, not this
+    /// design's parameters of the same names.
+    #[test]
+    fn break_link_brings_the_parameters_its_joints_and_motion_studies_follow() {
+        use solidcraft_doc::joints::Size;
+        let dir = folder("break-joint-parameters");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "parameters.add", json!({"name": "Gap", "expression": "10 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "Reach", "expression": "4 mm"}));
+        // A name the renamed `Gap` takes, and one only a study that does not come along reads.
+        run(&mut p, "parameters.add", json!({"name": "Gap_2", "expression": "2 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "Spare", "expression": "1 mm"}));
+        let fixed = run(&mut p, "component.create", json!({"name": "Support"}))["occurrence"].as_u64().unwrap();
+        run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "SupportBox"}));
+        run(&mut p, "occurrence.ground", json!({"occurrence": fixed, "grounded": true}));
+        run(&mut p, "component.activate", json!({"component": 0}));
+        let moving = run(&mut p, "component.create", json!({"name": "Slide"}))["occurrence"].as_u64().unwrap();
+        run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [0, 0, 5], "body_name": "SlideBox"}));
+        run(&mut p, "component.activate", json!({"component": 0}));
+        let rail = run(&mut p, "joint.as_built", json!({"type": "slider", "a": fixed, "b": moving, "name": "Rail"}))["joint"].as_u64().unwrap();
+        run(&mut p, "joint.edit", json!({"joint": rail, "offset": "Gap"}));
+        let mut wheel = |name: &str, x: i32| {
+            let made = run(&mut p, "component.create", json!({"name": name}))["occurrence"].as_u64().unwrap();
+            run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": "Gap_2", "corner": [x, 0, 0], "body_name": name}));
+            run(&mut p, "component.activate", json!({"component": 0}));
+            run(&mut p, "joint.as_built", json!({"type": "revolute", "a": fixed, "b": made}))["joint"].as_u64().unwrap()
+        };
+        let (driver, driven) = (wheel("Driver", 20), wheel("Driven", 40));
+        run(&mut p, "joint.gear", json!({"a": driver, "b": driven, "ra": "Gap", "rb": "Reach"}));
+        run(
+            &mut p,
+            "motion.study",
+            json!({"name": "Travel", "steps": 10, "keys": [{"joint": rail, "points": [[0, 0], [10, "Reach"]], "curves": ["Reach * t"]}],
+                "params": [{"step": 0, "name": "Gap", "value": "Reach + 6 mm"}]}),
+        );
+        run(&mut p, "motion.study", json!({"name": "Only", "steps": 2, "params": [{"step": 0, "name": "Spare", "value": "2 mm"}]}));
+        run(&mut p, "component.capture_position", json!({"joints": [{"joint": rail, "values": [10], "exprs": ["Gap"]}]}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let read = |s: &Session| {
+            let a = &s.doc.assembly;
+            let study = &a.studies[0];
+            let mut out = vec![a.joints[0].exprs.offset.clone().unwrap(), study.keys[0].exprs[1].clone().unwrap()];
+            out.extend(study.keys[0].curves.iter().flatten().cloned());
+            out.extend(study.params.iter().flat_map(|k| [k.name.clone(), k.value.clone()]));
+            for size in a.links[0].coupling.as_ref().unwrap().sizes() {
+                if let Size::Expr(e) = size {
+                    out.push(e.clone());
+                }
+            }
+            out
+        };
+        // This design has a `Gap` of its own, or none.
+        for (own, gap) in [(Some("100 mm"), "Gap_2"), (None, "Gap")] {
+            let mut s = Session::default();
+            if let Some(own) = own {
+                run(&mut s, "parameters.add", json!({"name": "Gap", "expression": own}));
+                run(&mut s, "parameters.add", json!({"name": "Reach", "expression": own}));
+            }
+            run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+            let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+            let shown = centroids(&s);
+            let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+            assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{own:?}: {r}");
+            assert_eq!(centroids(&s), shown, "{own:?}");
+            let reach = gap.replace("Gap", "Reach");
+            let expected = [gap, &reach, &format!("{reach} * t"), gap, &format!("{reach} + 6 mm"), gap, &reach].map(str::to_string);
+            assert_eq!(read(&s), expected, "{own:?}");
+            let captured = s.doc.features.iter().find_map(|f| match &f.kind {
+                FeatureKind::CapturePosition { joints, .. } => joints.first().and_then(|j| j.exprs.first().cloned().flatten()),
+                _ => None,
+            });
+            assert_eq!(captured.as_deref(), Some(gap), "{own:?}");
+            assert!(s.doc.params.iter().all(|p| p.name != "Spare"), "{own:?}: {r}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

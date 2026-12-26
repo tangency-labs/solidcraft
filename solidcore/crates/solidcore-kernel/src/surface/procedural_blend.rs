@@ -357,6 +357,11 @@ pub struct BlendDefinition {
     /// proves it on a certifying kernel and never refuses it (docs/definitions-and-certificates.md
     /// §4.7).
     pub(crate) uncertified: bool,
+    /// Not the fork's: `bound` was proved where the net was made, and with room: every span from
+    /// its own pieces, and none at the certificate's last level. A reader's proof of the same net
+    /// makes the same pieces, so it need not run (#38239). A net without this mark is proved again
+    /// where its record is read. Not part of the definition: its debug text and digest leave it out.
+    pub proved_with_room: bool,
     /// Not the fork's: the height profile both supports share, read from them where the
     /// definition is made and carried with its motions: its stations close on it
     /// ([`crate::blend::fillet_section::shared_profile`]).
@@ -365,7 +370,9 @@ pub struct BlendDefinition {
 
 /// As derived, but `uncertified` is written only when set: a certified definition prints as it
 /// did before the mark (its text is what tests and digests of a surface read), and so is
-/// `shared`, which only supports of one height profile have.
+/// `shared`, which only supports of one height profile have. `proved_with_room` is never written:
+/// it says how the bound was proved, and tests and digests read this text.
+#[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for BlendDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("BlendDefinition");
@@ -451,6 +458,8 @@ impl ProceduralBlend {
             swapped,
             identity: _,
             uncertified,
+            // (how the bound was proved, not what the surface is)
+            proved_with_room: _,
             // (the supports and the seeds give it)
             shared: _,
         } = def;
@@ -888,6 +897,7 @@ impl ProceduralBlend {
             swapped: false,
             identity: new_identity(),
             uncertified: false,
+            proved_with_room: false,
             shared,
         };
         Ok(Self {
@@ -1659,6 +1669,7 @@ impl ProceduralBlend {
             Proof::Rebounded(b) => {
                 self.def.bound = b;
                 self.def.uncertified = false;
+                self.def.proved_with_room = false;
             }
             Proof::NotProved => {}
         }
@@ -2191,6 +2202,7 @@ impl ProceduralBlend {
         // scales, and takes in the motion's own rounding where the round now lies
         self.def.bound = self.def.bound * factor
             + crate::blend::fillet_section::recertify::transform_rounding(&self.net)?;
+        self.def.proved_with_room = false;
         // (the old rule's plane is the unmoved supports': where deriving it again fails, as
         // on a cancel, the moved definition keeps the general system)
         match self.def.shared_again(k) {
@@ -2590,6 +2602,7 @@ impl BlendDefinition {
             swapped: self.swapped,
             identity: Arc::clone(&self.identity),
             uncertified: self.uncertified,
+            proved_with_room: self.proved_with_room,
             shared: self.shared,
         }
     }
