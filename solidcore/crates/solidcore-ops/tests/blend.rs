@@ -7419,6 +7419,141 @@ fn a_blend_at_the_radius_of_half_a_rod_against_a_wall_builds_or_names_its_size()
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// A block 30 by 30 by `top` beside one 6 high, their fronts in one plane.
+fn step_with_a_flush_front(top: f64) -> Body {
+    solidcore_ops::boolean::boolean(
+        make_box([0.0; 3], [30.0, 30.0, top]).unwrap(),
+        make_box([30.0, 0.0, 0.0], [30.0, 30.0, 6.0]).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// The tangent chain from `b`'s edge at `at` rounded at `r`.
+fn round_chain_at(b: &Body, at: [f64; 3], r: f64) -> Result<(), Error> {
+    let chain = tangent_chain(b, None, &[edge_at(b, at)], &[], 2f64.to_radians())
+        .unwrap()
+        .members;
+    let radii = vec![r; chain.len()];
+    blend(b, Blend::Round, &chain, &radii, &[], Corners::Filled).map(|_| ())
+}
+
+/// A step as high as the round ([`step_with_a_flush_front`], `6 + r` beside 6). The step's edge
+/// and the high block's front edge are rounded at `r`, one after the other, in both orders. The
+/// second round runs on over the arc the first one left on the wall or the front, down to the
+/// step's foot, where its ball's centre lies in the plane of the low block's top but past that
+/// face's edge. The front first was refused as a collapsed offset, naming a size 0.001 smaller;
+/// the step first built.
+///
+/// Closed form, the same for both orders: each round takes `(1 - PI/4) r^2` along the
+/// `30 - r` of its edge short of the corner, and the corner's cube `r^3` keeps one eighth of a
+/// ball, `PI r^3 / 6`.
+#[test]
+fn a_step_and_its_front_rounded_at_the_step_s_height_build_in_either_order() {
+    all_fixes();
+    for r in [0.5_f64, 2.0, 2.4, 3.0] {
+        let top = 6.0 + r;
+        let (step, front) = ([30.0, 15.0, top], [15.0, 0.0, top]);
+        let want = 900.0 * top + 900.0 * 6.0
+            - 2.0 * (30.0 - r) * (1.0 - PI / 4.0) * r * r
+            - (1.0 - PI / 6.0) * r.powi(3);
+        for order in [[step, front], [front, step]] {
+            let b = step_with_a_flush_front(top);
+            for at in order {
+                round_chain_at(&b, at, r)
+                    .unwrap_or_else(|x| panic!("r {r}, {order:?} at {at:?}: {x:?}"));
+            }
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "r {r}, {order:?}"
+            );
+            assert_eq!(b.counts().unwrap(), [10, 22, 14], "r {r}, {order:?}");
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "r {r}, {order:?}: {} vs {want}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// A step as high as the round between two rounded long edges: a block 30 by `wide` by `6 + r`
+/// beside one 6 high and as wide, both long top edges of the high one rounded at `r` first. The
+/// wall ends in a quarter arc at each side. With a straight piece between them the round builds:
+/// each quarter runs on over the straight piece, not back to the low block's top. With none the
+/// two arcs have one centre and both end at the ball's pole on that top, which keeps the refusal
+/// and the size it names, which builds.
+///
+/// Closed form with the straight piece: `(1 - PI/4) r^2` along the `30 - r` of each long edge
+/// and the `wide - 2 r` of the step's, and two corners' `(1 - PI/6) r^3`.
+#[test]
+fn a_step_between_two_rounds_of_its_height_builds_unless_they_meet_at_one_pole() {
+    all_fixes();
+    let r = 2.0_f64;
+    let top = 6.0 + r;
+    let rounded = |wide: f64| {
+        let b = solidcore_ops::boolean::boolean(
+            make_box([0.0; 3], [30.0, wide, top]).unwrap(),
+            make_box([30.0, 0.0, 0.0], [30.0, wide, 6.0]).unwrap(),
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        round_chain_at(&b, [15.0, 0.0, top], r).unwrap();
+        round_chain_at(&b, [15.0, wide, top], r).unwrap();
+        b
+    };
+    let wide = 2.0 * r + 5.0;
+    let b = rounded(wide);
+    round_chain_at(&b, [30.0, wide / 2.0, top], r).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let want = 30.0 * wide * (top + 6.0)
+        - (1.0 - PI / 4.0) * r * r * (2.0 * (30.0 - r) + wide - 2.0 * r)
+        - 2.0 * (1.0 - PI / 6.0) * r.powi(3);
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+
+    let b = rounded(2.0 * r);
+    let h = r * std::f64::consts::FRAC_1_SQRT_2;
+    let on_the_arc = [30.0, r - h, 6.0 + h];
+    let size = match round_chain_at(&b, on_the_arc, r) {
+        Err(Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::OffsetCollapses),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    assert!((1.9..r).contains(&size), "{size}");
+    round_chain_at(&b, on_the_arc, size).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The step of the test above a hair off the round's radius, within the body's tolerance: its
+/// foot misses the pole of the ball that would end on it. The front first, the step's edge is
+/// refused as before, naming a size just under the radius, which builds.
+#[test]
+fn a_step_a_hair_off_the_round_s_radius_names_a_size_that_builds() {
+    all_fixes();
+    let r = 2.0;
+    for off in [1e-5, 1e-6, -1e-6, -1e-5] {
+        let top = 6.0 + r + off;
+        let b = step_with_a_flush_front(top);
+        round_chain_at(&b, [15.0, 0.0, top], r).unwrap();
+        let size = match round_chain_at(&b, [30.0, 15.0, top], r) {
+            Err(Error::TooLarge {
+                size,
+                why: Some(solidcore_ops::RoomReason::OffsetCollapses),
+                ..
+            }) => size,
+            other => panic!("{off}: {other:?}"),
+        };
+        assert!((1.9..r).contains(&size), "{off}: {size}");
+        round_chain_at(&b, [30.0, 15.0, top], size).unwrap_or_else(|x| panic!("{off}: {x:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{off}");
+    }
+}
+
 /// A body the kernel sweeps along +z, `height` high, from a closed profile in z = 0.
 fn swept(profile: &[solidcore::curve::curve::Curve], height: f64) -> Body {
     swept_along(profile, Vec3::new(0.0, 0.0, 1.0), height)
