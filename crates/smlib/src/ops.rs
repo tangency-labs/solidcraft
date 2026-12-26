@@ -90,6 +90,8 @@ pub struct OverflowScope {
     kept_at: u64,
     /// [`solidcore_ops::edge_rides_left`] when the scope was made.
     rides_at: u64,
+    /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
+    cut_at: u64,
 }
 
 impl OverflowScope {
@@ -108,6 +110,14 @@ impl OverflowScope {
     pub fn left_a_ride(&self) -> bool {
         solidcore_ops::edge_rides_left() != self.rides_at
     }
+
+    /// Whether a chamfer made on this thread since the scope was made was to keep edges, was
+    /// wider than a face beside its edge and cut past that face's far edge all the same
+    /// ([`solidcore_ops::chamfers_cut_past`]).
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
+        solidcore_ops::chamfers_cut_past() != self.cut_at
+    }
 }
 
 impl Drop for OverflowScope {
@@ -118,7 +128,12 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept(), rides_at: solidcore_ops::edge_rides_left() }
+    OverflowScope {
+        before: OVERFLOW.with(|o| o.replace(overflow)),
+        kept_at: solidcore_ops::edges_kept(),
+        rides_at: solidcore_ops::edge_rides_left(),
+        cut_at: solidcore_ops::chamfers_cut_past(),
+    }
 }
 
 /// The [`Overflow`] this thread's blends take now.
@@ -747,12 +762,59 @@ impl Brep {
         r
     }
 
+    /// The points of the rolling-ball law along the edges nearest `edges` (each within
+    /// `tolerance`, one open chain between the same two faces), 0 at the chain's end nearest
+    /// `start`, whose round touches the one of the two faces nearer `on` along the hold line
+    /// `hold`, each `[position, radius, reach]` (the line's distance from the chain): the law [`Brep::fillet_variable_chain`] takes. A hold line no law follows is
+    /// [`Error::Unported`], naming why.
+    pub fn hold_line_radii(&self, edges: &[[f64; 3]], tolerance: f64, start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+        core::blend::hold_line_radii_near(self.core(), edges, tolerance, start, hold, on)
+    }
+
+    /// [`Brep::hold_line_radii`] taking edge indices directly in SMLib's edge order.
+    pub fn hold_line_radii_edges(&self, edges: &[usize], start: [f64; 3], hold: &[[f64; 3]], on: [f64; 3]) -> Result<Vec<[f64; 3]>> {
+        core::blend::hold_line_radii_edges(self.core(), edges, start, hold, on)
+    }
+
     /// [`Brep::fillet_variable_chain`] taking edge indices directly in SMLib's edge order instead
     /// of picking by 3D proximity.
     pub fn fillet_variable_chain_edges(&self, edges: &[usize], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
         let r = core::blend::fillet_variable_chain_edges(self.core(), edges, start, degree, knots, radii).map(Brep::made_core);
         trace::made(
             "fillet_variable_chain",
+            &[self],
+            &r,
+            || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// [`Brep::fillet_variable_chain`] with a law through the points of [`Brep::hold_line_radii`]:
+    /// each radius belongs to the edges' own parameter.
+    pub fn fillet_measured_chain(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_measured_chain(self.core(), edges, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_measured_chain",
+            &[self],
+            &r,
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+        );
+        r
+    }
+
+    /// [`Brep::fillet_measured_chain`] taking edge indices directly in SMLib's edge order.
+    pub fn fillet_measured_chain_edges(&self, edges: &[usize], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_measured_chain_edges(self.core(), edges, start, degree, knots, radii).map(Brep::made_core);
+        trace::made(
+            "fillet_measured_chain",
             &[self],
             &r,
             || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii}),
@@ -891,19 +953,27 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        self.shell_faces_with_walls(open, thickness).map(|(made, _)| made)
+        self.shell_faces_with_walls(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
     }
 
     /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
-    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells.
-    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<crate::ThickWall>)> {
+    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells. The
+    /// offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
+    /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
+    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, Vec<crate::ThickWall>)> {
         let mut walls = Vec::new();
-        let r = core::offset::shell_faces(self.core(), open, thickness).map(|(made, thick)| {
+        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, thick)| {
             walls = thick;
             Brep::made_core(made)
         });
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
         r.map(|made| (made, walls))
+    }
+
+    /// Whether four faces or more meet at a corner of this body, one of them curved: only then can
+    /// [`crate::ShellRules::TouchingWalls`] shell it otherwise than the usual rules.
+    pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
+        core::offset::curved_wall_at_four_face_corner(self.core())
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
@@ -919,9 +989,22 @@ impl Brep {
     /// [`Brep::offset_faces`] of the faces at the given indices in this body's face order, for an
     /// application that already knows which faces it means: no point is picked again, so a face
     /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still moves.
-    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<Brep> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(Brep::made_core);
-        trace::made("offset_faces", &[self], &r, || json!({"faces": traced_face_indices(faces), "distance": distance}));
+    /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
+    /// tori beside them that were extended and are on their own surface again.
+    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
+        self.offset_faces_keeping_rounds(faces, &[], distance)
+    }
+
+    /// [`Brep::offset_faces_by_index`], the faces at `rounds` being rounds made keeping the far
+    /// edges of the faces they are bigger than: one the move rolls again keeps them where it can.
+    pub fn offset_faces_keeping_rounds(
+        &self,
+        faces: &[usize],
+        rounds: &[usize],
+        distance: f64,
+    ) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, rounds, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
     }
 
@@ -950,6 +1033,20 @@ impl Brep {
         let r = core::offset::thicken(self.core(), thickness, symmetric).map(Brep::made_core);
         trace::made("thicken", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
         r
+    }
+
+    /// [`Brep::thicken`] with the sheet's rim edges first cut at the joints between their spans,
+    /// so each stretch gets a side wall of its own. Where no rim edge has such a joint the
+    /// kernel says it changes nothing.
+    pub fn thicken_by_joints(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_by_joints(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_by_joints", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
+    /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
+    pub fn has_rim_joints(&self) -> Result<bool> {
+        core::offset::has_rim_joints(self.core())
     }
 
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along

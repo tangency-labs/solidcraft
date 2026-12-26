@@ -238,6 +238,15 @@ pub enum BooleanFailure {
     /// B-spline copy for the intersection table (an unsupported curve kind; the curve is
     /// the intersector's own handle, not an entity of the caller's B-rep).
     IntersectionCurveNotCopyable,
+    /// Not upstream (#35699): an edge of the intersection could not be placed on the faces
+    /// it lies in (its imprint stopped before its first edit: no vertex at an end of it on
+    /// its source, no sector of a vertex that takes it, or its end continued off its faces),
+    /// so the Boolean left it out and went on, as upstream does. It is never the error a
+    /// Boolean returns: a merge that fails after leaving one out keeps it, with the
+    /// imprint's own error as its cause, as the cause at the root of its own error's chain
+    /// (`boolean::merge::p4`), so that error keeps its reason, status and class. Class
+    /// `failed`, which is unclassed, so it decides no class of the chain it ends.
+    IntersectionEdgeLeftOut,
     /// A vertex an intersection loop ends at, taken to close the loop or a gap, has no
     /// related vertex in the other B-rep (an earlier closing in the pass, whose failure
     /// the merge ignores, can have removed its relation).
@@ -418,6 +427,11 @@ pub enum BooleanFailure {
         in_other: bool,
         /// Whether the merge had deleted every face of the primary B-rep.
         result_empty: bool,
+        /// The loop is closed, but round one piece of the cut only, and the finished result is
+        /// wrong at this point in model space: a separate piece was kept or dropped whole that
+        /// should not be (tangency-labs/solidcraft#39067). It has its own message. `None` for a
+        /// loop left open.
+        misplaced: Option<Point3>,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.
@@ -498,6 +512,7 @@ impl BooleanFailure {
             | Self::NoRadialEdgeUse
             | Self::EmptyResult
             | Self::IntersectionCurveNotCopyable
+            | Self::IntersectionEdgeLeftOut
             | Self::ClassificationStepFailed { .. }
             | Self::ExistingRelationBetter
             | Self::CoincidenceUnresolved
@@ -543,6 +558,7 @@ impl BooleanFailure {
             | Self::FaceListLimit { .. }
             | Self::LoopLeftOpenAcrossCut { .. }
             | Self::IntersectionCurveNotCopyable
+            | Self::IntersectionEdgeLeftOut
             | Self::MergedVertexReaches { .. }
             | Self::NoCommonSubinterval
             | Self::NoRadialEdgeUse
@@ -596,6 +612,7 @@ impl BooleanFailure {
             | Self::EmptyResult
             | Self::ExistingRelationBetter
             | Self::FaceInNoRegion
+            | Self::IntersectionEdgeLeftOut
             | Self::LoopLeftOpenAcrossCut { .. }
             | Self::LoopVertexUnrelated
             | Self::MergedVertexReaches { .. }
@@ -678,6 +695,16 @@ impl core::fmt::Display for BooleanFailure {
                 f,
                 "the edges split off exceed the bound of {limit} edges on an edge list"
             ),
+            Self::LoopLeftOpenAcrossCut {
+                misplaced: Some(at),
+                ..
+            } => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at \
+                 ({:.4}, {:.4}, {:.4}): the result would keep or lose it whole. Move one of the \
+                 bodies very slightly and try again",
+                at.x, at.y, at.z
+            ),
             Self::EdgeMergeOverreaches { .. } | Self::LoopLeftOpenAcrossCut { .. } => {
                 f.write_str(Self::LOOP_LEFT_OPEN)
             }
@@ -708,6 +735,10 @@ impl core::fmt::Display for BooleanFailure {
             Self::IntersectionCurveNotCopyable => f.write_str(
                 "a registered intersection curve is not a B-spline curve or a conic, so it \
                  cannot be copied",
+            ),
+            Self::IntersectionEdgeLeftOut => f.write_str(
+                "an edge of the intersection could not be placed on the faces it lies in, so \
+                 it was left out of the cut",
             ),
             Self::LoopVertexUnrelated => f.write_str(
                 "the vertex the intersection loop ends at has no related vertex in the other \
@@ -1030,6 +1061,7 @@ mod tests {
             (F::SelfLoopLeavesReach { reach: 0.5 }, SM_ERR, K::Failed),
             (F::LoopVertexUnrelated, NULL, K::Failed),
             (F::IntersectionCurveNotCopyable, SM_ERR, K::Unsupported),
+            (F::IntersectionEdgeLeftOut, SM_ERR, K::Failed),
             (F::DegenerateCurveOnEdges, SM_ERR, K::Unsupported),
             (F::FaceListLimit { limit: 4 }, SM_ERR, K::Unsupported),
             (F::EdgeListLimit { limit: 4 }, SM_ERR, K::Unsupported),

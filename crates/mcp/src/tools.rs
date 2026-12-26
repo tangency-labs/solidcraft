@@ -585,8 +585,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Export",
             "Export bodies to STEP (.step/.stp), IGES (.iges/.igs), 3MF (.3mf), binary STL (.stl), ASCII STL (format stla), OBJ or GLB (.glb: binary glTF \
              in metres with Y up, with each body's colours, metallic, roughness and opacity, render-setup Glass as glTF transmission, and each \
-             occurrence a named node holding its part's bodies) or OpenUSD (.usda text, .usdc or .usd binary, .usdz package: in metres with Z up, \
-             each body, named, as its exact B-rep and its mesh, with its looks' colour, opacity, metallic and roughness, \
+             occurrence a named node holding its part's bodies) or OpenUSD (.usda text, .usdc or .usd binary, .usdz package: in metres \
+             with Z up, or meshes only with Y up with purpose distribution, as a .usdz for an iPhone needs; each body, named, as its exact B-rep and its mesh, with its looks' colour, opacity, metallic and roughness, \
              and the assembly as prims named after the occurrences, a part placed twice written once) or Rhino (.3dm, Rhino 8: \
              each body where the design shows it, as its exact shape, named and in its colour, when every face is planar and every \
              edge straight, else as its mesh, without its name or colour; warnings say what the file left out; FreeCAD .FCStd cannot be written yet). \
@@ -618,11 +618,16 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
-                    "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, for viewers and game engines); exact_brep and images override it (default interchange)"},
+                    "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, a grey material on each body with no colour and Y up, for viewers such as AR Quick Look on an iPhone, and game engines; Z up with physics); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "floating_base": {"type": "boolean", "description": "usd physics: leave grounded parts free, not fixed to the world; the articulation stays rooted there (default false)"},
+                    "physics_scene": {"type": "boolean", "description": "usd physics: write a physics scene (default true)"},
+                    "couplings": {"type": "string", "enum": ["joints", "mimic"], "description": "usd physics: motion links as PhysX gear and rack-and-pinion joints beside the articulation (joints, the default) or as mimic constraints on the driven joints, which Newton and Isaac Sim read (mimic)"},
+                    "follower_margin": {"type": "number", "minimum": 0, "maximum": 360, "description": "usd physics with couplings: mimic: how far past its driver's range a driven joint without limits may move, degrees (mm for a slider) (default 0)"},
+                    "link_names": {"type": "string", "enum": ["occurrence", "component"], "description": "usd: name each part placed once after its component (component) or as the design names the placement (occurrence, the default)"},
                     "tendons": {"anyOf": [{"type": "boolean"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "mjcf: the cable routes written as spatial tendons through a site at each anchor: true for every route, or a list of route names (default: none)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
-                    "name": string("sdf: the model's name (default: the folder's name)"),
+                    "name": string("sdf: the model's name (default: the folder's name); usd: the root prim's name (default: the design's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
                     "gravity": {"type": "boolean", "description": "sdf: false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down (default true)"},
                     "mesh_uris": {"type": "string", "enum": ["relative", "model", "file", "both"], "description": "sdf: how model.sdf names its meshes and images: relative to model.sdf (default), model://<folder>/<file> for Gazebo, file:// and the model folder's full path for RViz, or both (model.sdf with model://, model_file_uris.sdf with file://)"},
@@ -1049,7 +1054,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "skill": string("Skill name, such as solidcraft-modeling or solidcraft-conjure"),
-                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)", "default": "reference.md"},
+                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)"},
                 }),
                 &["skill"],
             ),
@@ -2552,6 +2557,11 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "floating_base",
+                    "physics_scene",
+                    "couplings",
+                    "follower_margin",
+                    "link_names",
                     "tendons",
                 ],
             ),
@@ -2978,6 +2988,11 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "floating_base",
+                    "physics_scene",
+                    "couplings",
+                    "follower_margin",
+                    "link_names",
                     "tendons",
                 ],
             ),
@@ -3296,7 +3311,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if a.contains_key("commands") {
         return Err("give `commands` or `path`, not both".into());
     }
-    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
+    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {}", vfs::reason(path, &e)))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
@@ -3353,6 +3368,19 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
+/// Go back to checkpoint `id`, also when the client's cancel is what ends the call (#39579). The
+/// app is told to cancel whatever this client has running, on a connection of its own: coming
+/// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
+/// asked once more; and waiting for it no longer looks at the call's cancel flag.
+fn restore(b: &mut dyn Backend, id: u64) -> Result<Value, String> {
+    b.set_cancel_flag(None);
+    let params = json!({"checkpoint": id});
+    match exec(b, "edit.restore_checkpoint", params.clone()) {
+        Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
+        back => back,
+    }
+}
+
 /// How a failed batch goes back to where it started.
 pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
@@ -3376,7 +3404,7 @@ impl Undo {
     /// for (#3242).
     pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         match self {
-            Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
+            Undo::Checkpoint(id) => match restore(b, id) {
                 Ok(_) => (true, steps as u64),
                 Err(_) => (false, 0),
             },
@@ -3463,6 +3491,8 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.send_to_slicer"
             | "file.open_in_easyprint"
             | "component.extract"
+            | "component.save_part"
+            | "component.split_all"
             | "doc.recovery_discard"
             | "drawing.export"
             | "drawing.print"
@@ -3470,6 +3500,11 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "drawing.template.save"
             | "frame.export_cope_dxf"
             | "library.export"
+            | "library.entry.favorite"
+            | "library.places.add"
+            | "library.places.remove"
+            | "library.places.set"
+            | "appearance.favorite"
             | "motion.export"
             | "motion.export_animation"
             | "render.export"
@@ -3537,7 +3572,7 @@ fn finish_dry_run(
         forget_checkpoint(b, Some(checkpoint_id));
         Ok(Value::Null)
     } else {
-        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+        restore(b, checkpoint_id)
     };
     match back {
         Ok(_) => {
@@ -4958,6 +4993,35 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
     }
 }
 
+/// Reading back a file the app writes for this server. An app a server follows without
+/// `--allow-path` judges the write with its open design's folder, which this server does not know
+/// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
+/// folder does not, and a server with `--allow-path` keeps to its own folders.
+///
+/// Where the path leads is taken before the app is asked to write, and only a file there counts: a
+/// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
+pub(crate) struct ReadBack(Option<std::path::PathBuf>);
+
+impl ReadBack {
+    pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
+    }
+
+    /// Whether the file is read only because the app wrote it: this server's own folders did not
+    /// hold it before the app was asked. Never judged again, as the path may lead elsewhere since.
+    pub(crate) fn needed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> T {
+        match (vfs::current_scope(), &self.0) {
+            (Some(scope), Some(file)) => vfs::scoped(Some(scope.with_file_to_read(file)), read),
+            _ => read(),
+        }
+    }
+}
+
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
     if let Some(path) = str_arg(a, "path").filter(|p| !p.trim().is_empty()) {
         return capture_to(b, a, path, true);
@@ -5033,6 +5097,7 @@ fn capture_to(b: &mut dyn Backend, a: &Map<String, Value>, path: &str, keep: boo
     if a.get("fit").and_then(Value::as_bool) == Some(true) && !str_arg(a, "view").is_some_and(|v| VIEWS.contains(&v) && v != "home") {
         b.call("ui.view", json!({"view": "fit"}))?;
     }
+    let back = ReadBack::before_writing(b, path);
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -5069,7 +5134,19 @@ fn capture_to(b: &mut dyn Backend, a: &Map<String, Value>, path: &str, keep: boo
     } else {
         (render(b)?, "model")
     };
-    let png = vfs::read(path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"))?;
+    let png = back
+        .run(|| vfs::read(path, MAX_IMAGE_BYTES))
+        .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
+        // The path may name another file here than it does for an app on another machine, so
+        // outside this server's folders only a picture is handed over. In them the app may have
+        // written another format, by the file's extension.
+        .and_then(|picture| {
+            if picture.starts_with(b"\x89PNG") || !back.needed() {
+                Ok(picture)
+            } else {
+                Err(format!("{path}: not a PNG picture (is the app on another machine?)"))
+            }
+        })?;
     let (w, h) = match source {
         "model" => (json!(size("width", 960)), json!(size("height", 600))),
         _ => (info.get("width").cloned().unwrap_or(Value::Null), info.get("height").cloned().unwrap_or(Value::Null)),

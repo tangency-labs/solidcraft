@@ -863,6 +863,26 @@ pub(crate) mod seeded {
     }
 }
 
+/// How often [`restore_decoded_attributes`] has gone through a B-rep's attributes, for the
+/// tests of the callers that must not do it for each edit they make. Counted as [`seeded`] is.
+#[cfg(test)]
+pub(crate) mod restored {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The calls on this thread since the last [`take`].
+    pub(crate) fn take() -> u64 {
+        CALLS.with(|c| c.replace(0))
+    }
+}
+
 impl NotifyArg {
     fn object_ref(self, env: &NotifyEnv<'_>) -> ObjectRef {
         match self {
@@ -1149,10 +1169,23 @@ impl ArenaNotifyState {
     /// ([`reseed_records`](crate::topology::brep::p3::reseed_records)). `serial` is `b`'s
     /// serial in the context the edit notifies through, if it has one.
     pub(crate) fn reusing(
-        mut records: crate::topology::topology::NotifyRecords,
+        records: crate::topology::topology::NotifyRecords,
         b: &mut Brep,
         serial: Option<u64>,
     ) -> Self {
+        let mut state = Self {
+            records,
+            attributes: AttributeStore::default(),
+        };
+        state.ready_for_next_edit(b, serial);
+        state
+    }
+
+    /// Makes the records those [`Self::new`] makes for `b` as it now is, visiting only what
+    /// changed ([`Self::reusing`]), and leaves the attributes held: for a run of edits of `b`
+    /// under one state, which gives `b` its attributes back once
+    /// ([`Self::restore_attributes`] looks at every attributed object).
+    pub(crate) fn ready_for_next_edit(&mut self, b: &mut Brep, serial: Option<u64>) {
         use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
         let scheme = crate::topology::brep::p3::KeyScheme {
             key_of: &notify_ref,
@@ -1160,11 +1193,7 @@ impl ArenaNotifyState {
             brep_key: notify_ref(EntityRef::Brep(BrepId::from_index(0))).key,
             serial,
         };
-        crate::topology::brep::p3::reseed_records(&mut records, b, &scheme);
-        Self {
-            records,
-            attributes: AttributeStore::default(),
-        }
+        crate::topology::brep::p3::reseed_records(&mut self.records, b, &scheme);
     }
 
     /// The records, for [`Self::with_attributes_of_reusing`].
@@ -1403,6 +1432,8 @@ pub(crate) fn restore_decoded_attributes(
     decode: &dyn Fn(ObjectKey) -> Option<EntityRef>,
 ) -> Result<()> {
     if !store.attributed_objects().is_empty() {
+        #[cfg(test)]
+        restored::note();
         let live = &*b;
         let listed = ListedFlags::of(live);
         store.retain_rekeyed(&|key| {
@@ -2241,7 +2272,8 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// `owner_of` as in [`BrepObjects`](crate::topology::brep_cache::BrepObjects)) and classifies
 /// the start point: the infinite region (or the first region when there is none) when
 /// nothing is hit, else the region [`local_curve_sector`] finds stepping back from the
-/// closest, lowest dimensional hit along the ray. `answer_limit` bounds the distance
+/// closest, lowest dimensional hit along the ray. A hit on a face within the B-rep's tolerance
+/// of its boundary is one on the boundary (not upstream). `answer_limit` bounds the distance
 /// searched (`pOptAnswerLimit`).
 ///
 /// # Errors
@@ -2362,7 +2394,7 @@ fn ray_fire_with_solver<'e>(
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     split_vote: SplitVertexVote,
-    solve: impl FnOnce(
+    solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2395,7 +2427,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    solve: impl FnOnce(
+    solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2423,7 +2455,7 @@ fn ray_fire_split_vote<'e>(
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     split_vote: SplitVertexVote,
-    solve: impl FnOnce(
+    mut solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2546,12 +2578,47 @@ fn ray_fire_split_vote<'e>(
         }
     }
 
+    // Not upstream: the same boundary where only one of the faces ending there reports the ray.
+    // A ray level with the lowest edge of a leaning wall passes it 1e-10 off: beyond the ray's own
+    // tolerance (1e-12 from a boolean), so the edge is no hit, and off both of its faces, one of
+    // which the solve still takes for met. That face alone says the start is on its material side,
+    // where the edge's sectors say it is beside the wall.
+    let mut hit_tol = ray_zone_tol_3d;
+    if intersection.point_class() == PointClassType::Face {
+        let tolerance_3d = ray_zone_tol_3d.max(b.tolerance());
+        let boundary = solve(
+            b.reborrow(),
+            start + best.start.solution_value * ray,
+            TopologySolveOptions {
+                operation: SolverOperation::Intersect,
+                requested: SolutionRequested::Single,
+                tolerance_3d,
+                best_answer_so_far_sq: 0.0,
+                opt_vectors: &[],
+            },
+        )?;
+        if let Some(on) = boundary.get(0) {
+            let object = cache_entity(on.objects[0].ok_or(null_deref("null solution object"))?)?;
+            if matches!(object, EntityRef::Edge(_) | EntityRef::Vertex(_)) {
+                intersection.load_from_intersection(
+                    ray_zone_tol_3d,
+                    object,
+                    &on.start,
+                    0,
+                    best.start.solution_value,
+                )?;
+                intersection.set_gap_3d(best.start.solution_value);
+                hit_tol = tolerance_3d;
+            }
+        }
+    }
+
     // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
     // sectors, and the next ray is fired instead.
     if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
         (intersection.point_class(), intersection.object())
     {
-        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, ray_zone_tol_3d)? {
+        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, hit_tol)? {
             return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
         }
     }

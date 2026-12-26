@@ -772,7 +772,7 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 1), "1.5");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 2), "1.50");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "in", 3), "1.500");
-    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "Ø1.5");
+    assert_eq!(reading_label(LabelKind::Diameter, inch_and_a_half, "in", 1), "⌀1.5");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 2), "3.15");
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
@@ -799,7 +799,7 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     ] {
         assert_eq!(reading_label(LabelKind::Length, inches * 25.4, "in", places), expected, "{inches} in at {places} places");
     }
-    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "Ø0.38");
+    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "⌀0.38");
     assert_eq!(reading_label(LabelKind::Radius, 0.375 * 25.4, "inch", 2), "R0.38");
     assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "-0.38", "a hyphen-minus, as before");
     assert_eq!(reading_label(LabelKind::Length, 1.015, "mm", 2), "1.02");
@@ -833,9 +833,9 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     let inch_and_three_eighths = 34.925;
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "in", 3, sixteenths), "1 3/8");
     assert_eq!(reading_label_in(LabelKind::Length, inch_and_three_eighths, "inch", 0, sixteenths), "1 3/8", "the decimals are not used");
-    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "Ø1/2");
+    assert_eq!(reading_label_in(LabelKind::Diameter, 12.7, "in", 2, sixteenths), "⌀1/2");
     assert_eq!(reading_label_in(LabelKind::Radius, 25.4, "in", 2, sixteenths), "R1");
-    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "SØ3/4");
+    assert_eq!(reading_label_in(LabelKind::SphericalDiameter, 19.05, "in", 2, FractionalInch { denominator: 4 }), "S⌀3/4");
     // Everything else is the decimal it was.
     for (kind, value, units, decimals) in [
         (LabelKind::Length, inch_and_three_eighths, "mm", 2),
@@ -858,12 +858,12 @@ fn fractional_inches_apply_to_inch_lengths_only() {
     );
 }
 
-/// A sphere's size reads SØ or SR, the diameter sign as a diameter's (ISO 129-1).
+/// A sphere's size reads S⌀ or SR, the diameter sign as a diameter's (ISO 129-1).
 #[test]
 fn a_spheres_label_is_sr_or_s_diameter() {
-    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "SØ20.00");
+    assert_eq!(reading_label(LabelKind::SphericalDiameter, 20.0, "mm", 2), "S⌀20.00");
     assert_eq!(reading_label(LabelKind::SphericalRadius, 10.0, "mm", 1), "SR10.0");
-    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "Ø20", "unchanged");
+    assert_eq!(reading_label(LabelKind::Diameter, 20.0, "mm", 0), "⌀20", "unchanged");
 }
 
 /// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
@@ -1189,7 +1189,7 @@ fn faces_lie_on_one_cone_by_its_apex_axis_and_half_angle() {
 /// drawing's text is carried over.
 #[test]
 fn a_text_template_fills_its_value_and_keeps_literal_braces() {
-    assert_eq!(text_shown("2× {value} THRU", Some("Ø6.00")), "2× Ø6.00 THRU");
+    assert_eq!(text_shown("2× {value} THRU", Some("⌀6.00")), "2× ⌀6.00 THRU");
     assert_eq!(text_shown("{value}", Some("6.00")), "6.00");
     assert_eq!(text_shown("{value} / {value}", Some("6")), "6 / 6");
     assert_eq!(text_shown("2× {value}", None), "2× ?", "nothing measured to show");
@@ -1611,6 +1611,14 @@ fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
     assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
     assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
 
+    let slot = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::SlotCentre), ..point });
+    let ends = slot(body_corner(&["F1:a|F1:top", "F1:b|F1:top"]));
+    let saved = serde_json::to_value(&ends).unwrap();
+    assert_eq!(saved["end_of_first"], "slot_centre", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), ends);
+    check_point(&ends).unwrap();
+    assert!(check_point(&slot(body_corner(&["a"]))).is_err(), "a slot's centre is of its two round ends");
+
     let (mut d, [linear, length, angle]) = measured();
     let i = d.dimension_index(linear).unwrap();
     if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[i]).kind {
@@ -1865,6 +1873,181 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
         .collect();
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
+}
+
+/// Regression for #34767: a slot-shaped plate (280 x 35 x 4) chamfered through its full 4 mm
+/// thickness turns both round ends into cones whose bottom circular edges bound the 280 mm overall
+/// width. `overall_kind` must measure 280 mm on both the top and front views, as well as when one
+/// end is flat and the other is a full-depth chamfered cone.
+#[test]
+fn overall_dimension_measures_full_depth_chamfered_cone_ends() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let region = cad_values::Region2 { outer: slot, holes: vec![] };
+    let plate = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 4.0).unwrap().pop().unwrap();
+    let picks = [Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.0, 17.5, 4.0)];
+    let chamfered = solidcraft_kernel::chamfer(&plate, &picks, 4.0).unwrap();
+
+    for frame in dimension_frames() {
+        let mut doc = Document::new("test");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), chamfered.clone(), feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        doc.body_offsets.insert(BODY.into(), frame);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+
+        let top = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Y)).unwrap();
+        let front = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        for (name, basis) in [("top", top), ("front", front)] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("{name}: {e}"))
+            else {
+                panic!("{name}: expected a face-to-face overall dimension");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "{name}: measured {:?}", got.measured);
+        }
+    }
+
+    // One flat end at x = 0 and one full-depth chamfered cone end reaching x = 280.
+    let d_shape = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(0.0, 35.0) },
+            cad_values::Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(0.0, 0.0) },
+        ],
+    };
+    let d_plate = solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: d_shape, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let d_chamfered = solidcraft_kernel::chamfer(&d_plate, &[Vec3::new(280.0, 17.5, 4.0)], 4.0).unwrap();
+    {
+        let mut doc = Document::new("d_shape");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), d_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("d_shape {name}: {e}"))
+            else {
+                panic!("d_shape {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "d_shape {name}: {:?}", got.measured);
+        }
+    }
+
+    // Kinked right end arc through (262.5, 0), (280.178, 17.5), (262.5, 35) meeting the straight
+    // sides at a slight kink.
+    let kink_r = (17.5 * 17.5 + 17.678 * 17.678) / (2.0 * 17.678);
+    let kink_cx = 280.178 - kink_r;
+    let kink_start = (-17.5_f64).det_atan2(262.5 - kink_cx);
+    let kink_end = 17.5_f64.det_atan2(262.5 - kink_cx);
+    let kink_slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(kink_cx, 17.5), radius: kink_r, start: kink_start, sweep: kink_end - kink_start },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let kink_plate =
+        solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer: kink_slot, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+    let kink_chamfered = solidcraft_kernel::chamfer(
+        &kink_plate,
+        &[Vec3::new(140.0, 0.0, 4.0), Vec3::new(140.0, 35.0, 4.0), Vec3::new(0.0, 17.5, 4.0), Vec3::new(280.178, 17.5, 4.0)],
+        4.0,
+    )
+    .unwrap();
+    {
+        let mut doc = Document::new("kink");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), kink_chamfered, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        for (name, basis) in [("top", Plane::XY), ("front", Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap())] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("kink {name}: {e}"))
+            else {
+                panic!("kink {name}: expected Faces");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.178).abs() < 1e-6, "kink {name}: {:?}", got.measured);
+        }
+    }
+
+    // An internal countersink cone (cavity) must be refused as a face bound.
+    let block = solidcraft_kernel::box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let countersink = less(block, cone_solid(2.0, 8.0, 10.0));
+    {
+        let mut doc = Document::new("cavity");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "8".into(),
+                    height: "10".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), countersink, feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        let cone_idx = curved_of(&b).iter().position(|c| matches!(c, Some(Curved::Cone(_)))).unwrap();
+        let cone_face = dimension_face(&b, cone_idx);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+        assert!(matches!(Lookup::new(&doc, &model).bound(&cone_face), Err(Status::Unmeasurable(_))));
+    }
 }
 
 /// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`
