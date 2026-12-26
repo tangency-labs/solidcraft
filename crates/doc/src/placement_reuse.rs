@@ -1240,7 +1240,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         // A construction plane given by numbers, or offset, flipped or turned from one, reads
         // nothing of the model and makes no body.
         FeatureKind::ConstructionPlane { plane } => no_attachments(f) && local_plane(plane, 0),
-        // Defined by faces, edges or points of the model, which may be any component's.
+        // Defined by faces, edges, points or whole bodies of the model, which may be any component's.
         FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { def: _ } => false,
         // Holds what a newer version wrote; this one cannot tell what it reads.
         FeatureKind::NewerFileFeature { .. } => false,
@@ -1381,7 +1381,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
         triangle_edge_bodies: _,
-        // Read only where mass is worked out: no feature's geometry depends on it.
+        // Read only where mass is worked out. A point at the centre of mass is the one feature
+        // that reads it, and keeps its design from being shared ([`placement_local`]).
         massless_bodies: _,
         user_materials,
         appearances,

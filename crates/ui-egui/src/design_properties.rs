@@ -787,6 +787,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     let mut copied = false;
+    let mut datum = None;
     let heading = window_title(&title, &v);
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
@@ -796,6 +797,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                 let name = format!("{label}: {value}");
                 ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
             }
+            datum = crate::properties_datums::buttons(ui, &v);
             if let Some(text) = &unmeasured_text {
                 ui_kit::text(ui, text, ui_kit::Text::Report("unmeasured_bodies", false));
             }
@@ -854,6 +856,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         });
     if copied {
         app.set_status(tr!("ui.properties.value_copied"), false);
+    }
+    if let Some(datum) = datum {
+        crate::properties_datums::create(app, &v, datum);
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
