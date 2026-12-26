@@ -1053,7 +1053,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
     {
         let (enter, escape) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape)));
         let mut over = ui.new_child(egui::UiBuilder::new().max_rect(label_rect(d, &view).expand2(vec2(14.0, 3.0))));
-        let field = crate::ui_kit::cell_editor(&mut over, edit_id, &mut text, "", false);
+        let field = crate::ui_kit::value_cell_editor(&mut over, edit_id, &mut text, "", false);
         // The box takes the keyboard once it is there to take it.
         if !had_focus {
             field.request_focus();

@@ -146,7 +146,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
         Control::FocusedExpression { id, label, value, select_all } => {
             return ui_kit::row(ui, label, |ui| {
                 let editor = egui::Id::unique(id);
-                let response = ui_kit::cell_editor(ui, editor, value, "", false);
+                let response = ui_kit::value_cell_editor(ui, editor, value, "", false);
                 crate::params_dialog::complete(ui, &response, value);
                 if std::mem::take(select_all) {
                     response.request_focus();

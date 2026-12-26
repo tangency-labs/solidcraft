@@ -1,6 +1,8 @@
 //! Numeric editing and keyboard focus bookkeeping. Not a drawn element, so it
 //! lives outside the element files the gallery guard checks.
 
+use solidcraft_display_units::typed;
+
 /// A short pause disambiguates a unit such as `m` while `mm` is being typed.
 const UNIT_PREFIX_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -80,6 +82,20 @@ pub(crate) fn add_number<'a>(
         }
     });
     response
+}
+
+/// Right after typing or pasting in a value field, writes each minus sign, and each dash that
+/// stands for one, as `-` ([`typed`]). So the field's own controls, its owner and the design it is
+/// saved in always get the `-` they read. The cursor stays: one character stands for one.
+pub(crate) fn fold_typed_minus(response: &egui::Response, value: &mut String) {
+    if response.changed()
+        && let std::borrow::Cow::Owned(read) = typed(value)
+        && read != *value
+    {
+        *value = read;
+        // The field drew what was typed: draw what it holds now.
+        response.ctx.request_repaint();
+    }
 }
 
 /// [`add_number`] with egui's own number text, for a field without a formatter of its own.

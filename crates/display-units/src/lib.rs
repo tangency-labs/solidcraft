@@ -2,12 +2,18 @@
 //! a given number of decimal places. Plain functions with no dependencies, so any application or
 //! component can show lengths as SolidCraft does without its document model.
 //!
+//! Also the minus sign: [`Signed`] and [`shown`] write the real one (`−`, U+2212) where people read
+//! a number, and [`typed`] reads it, and the dashes a pasted value may have in its place, as `-`.
+//!
 //! Unknown unit names keep the millimetre fallback. These functions format values, not validate
 //! them: non-finite inputs keep Rust's `NaN`, `inf` and `-inf` text; callers that require finite
 //! measurements validate them first.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::fmt::{self, Write};
 
 /// Units per millimetre and the unit's name. Unknown names use millimetres.
 pub fn unit_scale(units: &str) -> (f64, &'static str) {
@@ -43,9 +49,320 @@ pub fn format_length(mm: f64, units: &str, decimals: u8) -> String {
     format!("{} {u}", length_number(mm, units, decimals))
 }
 
+/// The minus sign numbers are shown with.
+pub const MINUS: char = '\u{2212}';
+
+/// A minus wherever it stands: the hyphen a keyboard types, the minus sign, and its small (`﹣`)
+/// and full-width (`－`) forms.
+pub fn is_minus(c: char) -> bool {
+    matches!(c, '-' | MINUS | '\u{FE63}' | '\u{FF0D}')
+}
+
+/// A dash that text programs and web pages write for a minus: the en dash (`–`), the hyphen (`‐`)
+/// and the non-breaking hyphen (`‑`). It is a minus as a sign (`–5 mm`). Between two values it
+/// usually means a range (`10–20 mm`), so there it is none.
+pub fn is_dash(c: char) -> bool {
+    matches!(c, '\u{2013}' | '\u{2010}' | '\u{2011}')
+}
+
+/// A number shown to people, with a real minus sign: `format!("{:.2} mm", Signed(v))`. The
+/// precision, width, fill, alignment, `+` and `0` of the format apply as they do to an `f64`. A
+/// number that rounds to zero has no sign.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub struct Signed(pub f64);
+
+impl fmt::Display for Signed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = self.0.abs();
+        let digits = match f.precision() {
+            Some(places) => format!("{size:.places$}"),
+            None => format!("{size}"),
+        };
+        let zero = size.is_finite() && !digits.bytes().any(|b| matches!(b, b'1'..=b'9'));
+        let sign = match self.0.is_sign_negative() {
+            _ if zero || self.0.is_nan() => None,
+            true => Some(MINUS),
+            false => f.sign_plus().then_some('+'),
+        };
+        let write = |f: &mut fmt::Formatter<'_>, zeros: usize| -> fmt::Result {
+            if let Some(sign) = sign {
+                f.write_char(sign)?;
+            }
+            fill(f, '0', zeros)?;
+            f.write_str(&digits)
+        };
+        let missing = f.width().unwrap_or(0).saturating_sub(digits.len() + usize::from(sign.is_some()));
+        // Zeros go between the sign and the digits.
+        if f.sign_aware_zero_pad() {
+            return write(f, missing);
+        }
+        let before = match f.align() {
+            Some(fmt::Alignment::Left) => 0,
+            Some(fmt::Alignment::Center) => missing / 2,
+            Some(fmt::Alignment::Right) | None => missing,
+        };
+        let with = f.fill();
+        fill(f, with, before)?;
+        write(f, 0)?;
+        fill(f, with, missing - before)
+    }
+}
+
+fn fill(f: &mut fmt::Formatter<'_>, with: char, times: usize) -> fmt::Result {
+    (0..times).try_for_each(|_| f.write_char(with))
+}
+
+/// A value as typed or pasted, with every minus written `-`: each [`is_minus`] character, and each
+/// dash ([`is_dash`]) that is a sign. A dash is a sign at the start, after an operator, an opening
+/// bracket or a comma, and in an exponent (`1e–3`). After a value it stays as it is, so whoever
+/// reads the number refuses it instead of taking the range `10–20 mm` for -10 mm. Text in quotes
+/// stays as typed.
+///
+/// One character stands for one character, so a cursor in the text keeps its place.
+pub fn typed(text: &str) -> Cow<'_, str> {
+    let folds = |c: char| (is_minus(c) && c != '-') || is_dash(c);
+    if !text.contains(folds) {
+        return Cow::Borrowed(text);
+    }
+    rewritten(text, |cs, i, c| if is_minus(c) || (is_dash(c) && (sign_goes(cs, i) || exponent_sign(cs, i))) { '-' } else { c })
+}
+
+/// A finished text for people, with a real minus sign on its negative numbers: `-` right before a
+/// number becomes `−` at the start and after a space, an opening bracket, a comma or an operator.
+/// A hyphen anywhere else stays (`10-20`, `1/4-20`, `ISO 7380-1`, `B-B`, `box/-x`), and so does
+/// everything in quotes or backticks.
+///
+/// [`typed`] turns the text back.
+pub fn shown(text: &str) -> Cow<'_, str> {
+    if !text.contains('-') {
+        return Cow::Borrowed(text);
+    }
+    rewritten(text, |cs, i, c| if c == '-' && starts_number(cs, i + 1) && follows_a_break(cs, i) { MINUS } else { c })
+}
+
+/// `text` with each character outside quotes replaced by what `with` gives for it (all characters,
+/// its place among them, itself).
+fn rewritten(text: &str, with: impl Fn(&[char], usize, char) -> char) -> Cow<'_, str> {
+    let cs: Vec<char> = text.chars().collect();
+    let mut closes: Option<&[char]> = None;
+    let mut doubled = false;
+    let out = cs
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| match closes {
+            Some(marks) => {
+                if doubled {
+                    doubled = false;
+                } else if marks.contains(&c) {
+                    // A straight mark written twice is that mark inside the text (`'it''s'`).
+                    doubled = matches!(c, '\'' | '"') && cs.get(i + 1) == Some(&c);
+                    closes = closes.filter(|_| doubled);
+                }
+                c
+            }
+            None => {
+                closes = closing_quote(&cs, i, c);
+                with(&cs, i, c)
+            }
+        })
+        .collect();
+    Cow::Owned(out)
+}
+
+/// What closes the quoted text that `c`, at `i`, opens. A straight mark after a digit, a letter or
+/// a closing bracket opens none: it is an inch or foot mark (`5"`), or an apostrophe.
+fn closing_quote(cs: &[char], i: usize, c: char) -> Option<&'static [char]> {
+    let after_a_word = || i.checked_sub(1).and_then(|k| cs.get(k)).is_some_and(|p| p.is_alphanumeric() || matches!(p, '.' | ')' | ']' | '\'' | '"'));
+    match c {
+        '`' => Some(&['`']),
+        '"' if !after_a_word() => Some(&['"']),
+        '\'' if !after_a_word() => Some(&['\'']),
+        '“' => Some(&['”']),
+        '„' => Some(&['“', '”']),
+        '‘' => Some(&['’']),
+        '«' => Some(&['»']),
+        _ => None,
+    }
+}
+
+/// Whether a sign can stand at `i`: nothing before it but spaces, or an operator, an opening
+/// bracket or a comma.
+fn sign_goes(cs: &[char], i: usize) -> bool {
+    cs.get(..i).and_then(|before| before.iter().rev().find(|c| !c.is_whitespace())).is_none_or(|&c| is_minus(c) || expects_value(c))
+}
+
+/// An operator, an opening bracket or a separator, full-width forms included: a value comes next.
+fn expects_value(c: char) -> bool {
+    matches!(c, '+' | '*' | '/' | '^' | '×' | '·' | '÷' | '=' | '<' | '>' | '(' | '[' | '{' | ',' | ';')
+        || matches!(c, '＋' | '＊' | '／' | '＾' | '（' | '，')
+}
+
+/// Whether the character at `i` is the sign of an exponent: `1e` before it and a digit after it,
+/// where the `1` is a number's and not a name's (`d1e`).
+fn exponent_sign(cs: &[char], i: usize) -> bool {
+    let Some((e, number)) = cs.get(..i).and_then(<[char]>::split_last) else { return false };
+    let digits = number.iter().rev().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).count();
+    let named = number.iter().rev().nth(digits).is_some_and(|c| c.is_alphanumeric() || *c == '_');
+    matches!(e, 'e' | 'E') && number.last().is_some_and(|c| c.is_ascii_digit() || *c == '.') && !named && digit(cs, i + 1)
+}
+
+/// Whether a number starts at `i`: a digit, or a decimal point and a digit.
+fn starts_number(cs: &[char], i: usize) -> bool {
+    digit(cs, i) || (cs.get(i) == Some(&'.') && digit(cs, i + 1))
+}
+
+fn digit(cs: &[char], i: usize) -> bool {
+    cs.get(i).is_some_and(char::is_ascii_digit)
+}
+
+/// Whether the character at `i` starts something new: it stands first, or after a space, an
+/// opening bracket, a comma, an operator or the mark of a range. A `/` after a letter is no
+/// operator but part of a name (`box/-2`).
+fn follows_a_break(cs: &[char], i: usize) -> bool {
+    let before = |n: usize| i.checked_sub(n).and_then(|k| cs.get(k)).copied();
+    match before(1) {
+        None => true,
+        Some('/') => before(2).is_some_and(|c| !c.is_alphabetic() && c != '_'),
+        Some(c) => c.is_whitespace() || expects_value(c) || matches!(c, ':' | '|' | '±' | '≤' | '≥' | '≈' | '…' | '–'),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{format_length, length_number, length_precision, unit_scale};
+    use std::borrow::Cow;
+
+    use super::{Signed, format_length, length_number, length_precision, shown, typed, unit_scale};
+
+    #[test]
+    fn signed_numbers_have_a_real_minus_and_none_on_a_rounded_zero() {
+        for (v, text) in [
+            (5.0, "5.00"),
+            (-5.0, "−5.00"),
+            (-12.345, "−12.35"),
+            (0.0, "0.00"),
+            (-0.0, "0.00"),
+            (-0.004, "0.00"),
+            (-0.006, "−0.01"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "−inf"),
+            (f64::NAN, "NaN"),
+            (-f64::NAN, "NaN"),
+        ] {
+            assert_eq!(format!("{:.2}", Signed(v)), text, "{v}");
+        }
+        assert_eq!(format!("{} {} {}", Signed(-2.5), Signed(-3.0), Signed(-0.0)), "−2.5 −3 0");
+        assert_eq!(format!("{:.0} {:.0}", Signed(-0.4), Signed(-0.6)), "0 −1");
+    }
+
+    #[test]
+    fn signed_numbers_take_the_width_fill_alignment_plus_and_zeros_of_an_f64() {
+        // A negative number reads as the `f64` does, but for the character of the sign.
+        for v in [-12.5, -0.75, 3.25, 1234.5, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            for (signed, plain) in [
+                (format!("{:8.1}", Signed(v)), format!("{v:8.1}")),
+                (format!("{:<8.1}|", Signed(v)), format!("{v:<8.1}|")),
+                (format!("{:^9.1}|", Signed(v)), format!("{v:^9.1}|")),
+                (format!("{:*>9.2}", Signed(v)), format!("{v:*>9.2}")),
+                (format!("{:+.1}", Signed(v)), format!("{v:+.1}")),
+                (format!("{:09.3}", Signed(v)), format!("{v:09.3}")),
+                (format!("{:+09.3}", Signed(v)), format!("{v:+09.3}")),
+                (format!("{:2}", Signed(v)), format!("{v:2}")),
+            ] {
+                assert_eq!(signed, plain.replace('-', "−"), "{v}");
+            }
+        }
+        // A rounded zero keeps its width without a sign.
+        assert_eq!(format!("{:7.2}|{:+.1}|{:06.2}", Signed(-0.001), Signed(0.0), Signed(-0.001)), "   0.00|0.0|000.00");
+    }
+
+    #[test]
+    fn every_minus_is_typed_as_a_hyphen_and_a_dash_only_as_a_sign() {
+        for (text, read) in [
+            ("−5 mm", "-5 mm"),
+            ("﹣5 mm", "-5 mm"),
+            ("－5 mm", "-5 mm"),
+            ("20 mm − 5 mm", "20 mm - 5 mm"),
+            ("10−20", "10-20"),
+            ("1e−3 mm", "1e-3 mm"),
+            // A dash as a sign.
+            ("–5 mm", "-5 mm"),
+            ("‐5 mm", "-5 mm"),
+            ("‑5 mm", "-5 mm"),
+            (" – 5 mm", " - 5 mm"),
+            ("2 * –5", "2 * -5"),
+            ("2 − –5", "2 - -5"),
+            ("max(–5; –3, –1)", "max(-5; -3, -1)"),
+            ("=–d1", "=-d1"),
+            ("1e–3 mm", "1e-3 mm"),
+            ("2,5E‑3", "2,5E-3"),
+            // A dash after a value may mean a range.
+            ("10–20 mm", "10–20 mm"),
+            ("10 mm – 20 mm", "10 mm – 20 mm"),
+            ("(a)–5", "(a)–5"),
+            ("5\"–3\"", "5\"–3\""),
+            ("a–b", "a–b"),
+            ("d1e–3", "d1e–3"),
+            ("5–", "5–"),
+            // An em dash is no minus anywhere.
+            ("—5", "—5"),
+            // Text in quotes stays as typed.
+            ("'a–b' + '−5'", "'a–b' + '−5'"),
+            ("'STRIP−' + (−k)", "'STRIP−' + (-k)"),
+            ("'it''s −5' + −k", "'it''s −5' + -k"),
+            ("'' + −k", "'' + -k"),
+            ("'−", "'−"),
+            ("5' − 3\"", "5' - 3\""),
+            ("", ""),
+        ] {
+            assert_eq!(typed(text), read, "{text}");
+            assert_eq!(typed(text).chars().count(), text.chars().count(), "{text}");
+        }
+        assert!(matches!(typed("-5 mm"), Cow::Borrowed("-5 mm")), "text without such a character is not copied");
+    }
+
+    #[test]
+    fn shown_text_has_a_real_minus_on_numbers_and_typed_turns_it_back() {
+        for (text, read) in [
+            ("-5 mm", "−5 mm"),
+            ("(-5, 3)", "(−5, 3)"),
+            ("[-90, 90]", "[−90, 90]"),
+            ("(3,-5)", "(3,−5)"),
+            ("from -5 to -.5", "from −5 to −.5"),
+            ("2*-3", "2*−3"),
+            ("1/-3", "1/−3"),
+            ("10^-3", "10^−3"),
+            ("-90…-45", "−90…−45"),
+            ("5\" -3", "5\" −3"),
+            ("it can't be -5", "it can't be −5"),
+            // Hyphens, not signs.
+            ("10-20", "10-20"),
+            ("1/4-20", "1/4-20"),
+            ("M8x1", "M8x1"),
+            ("B-B", "B-B"),
+            ("ISO 7380-1", "ISO 7380-1"),
+            ("2026-12-25", "2026-12-25"),
+            ("1e-5", "1e-5"),
+            ("box/-x", "box/-x"),
+            ("box/-2", "box/-2"),
+            ("--param", "--param"),
+            ("-", "-"),
+            // Text in quotes and backticks.
+            ("\"STRIP-5\"", "\"STRIP-5\""),
+            ("the name \"-5\" is taken at -5", "the name \"-5\" is taken at −5"),
+            ("unexpected `-5`", "unexpected `-5`"),
+            ("„-5“ -5", "„-5“ −5"),
+        ] {
+            assert_eq!(shown(text), read, "{text}");
+            assert_eq!(typed(&shown(text)), text, "{text}");
+        }
+        assert!(matches!(shown("5 mm"), Cow::Borrowed("5 mm")));
+        // Every text of up to five of these characters comes back too, wherever its quotes are.
+        let marks = ['-', '5', 'e', ' ', '\'', '`', '/', '(', ')', ','];
+        for n in 0..marks.len().pow(5) {
+            let text: String = (0..5).map(|place| marks[n / marks.len().pow(place) % marks.len()]).collect();
+            assert_eq!(typed(&shown(&text)), text);
+        }
+    }
 
     #[test]
     fn all_design_units_keep_bare_and_suffixed_labels() {

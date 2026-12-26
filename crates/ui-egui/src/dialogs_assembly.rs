@@ -15,6 +15,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
+use solidcraft_display_units::typed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::cmd::{automatic_joint_name, joint_name_for_kind};
@@ -2071,7 +2072,7 @@ fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
 
 /// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
 fn signed_text(text: &str, s: f64) -> String {
-    let t = text.trim();
+    let t = &*typed(text.trim());
     if t.is_empty() {
         return "0".into();
     }
@@ -2091,12 +2092,12 @@ fn plain_zero(text: &str) -> bool {
 }
 
 /// The value of a plain number with an optional unit word (`10`, `2.5 mm`, `-1 in`); `None` for
-/// an expression.
+/// an expression, a number times a parameter (`-2 gap`) included.
 fn plain_number(text: &str) -> Option<f64> {
-    let t = text.trim();
+    let t = &*typed(text.trim());
     let (number, unit) = t.split_at(t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(t.len()));
     let unit_only = unit.trim().chars().all(|c| c.is_ascii_alphabetic() || c == '"' || c == '\'');
-    if unit_only { number.parse::<f64>().ok() } else { None }
+    if unit_only && solidcraft_engine::doc::expr::is_literal(t) { number.parse::<f64>().ok() } else { None }
 }
 
 /// The joint's own `offset_x` and `offset_y` for Offset X and Y shown as `texts` (worth
@@ -2114,9 +2115,13 @@ fn frame_offsets(m: &[[f64; 2]; 2], texts: [&str; 2], values: [f64; 2]) -> [Valu
     std::array::from_fn(|r| {
         let terms: Vec<String> = (0..2)
             .filter(|&i| m[r][i].abs() > 1e-12 && !plain_zero(texts[i]))
-            .map(
-                |i| if (m[r][i].abs() - 1.0).abs() < 1e-12 { signed_text(texts[i], m[r][i]) } else { format!("{} * ({})", m[r][i], texts[i].trim()) },
-            )
+            .map(|i| {
+                if (m[r][i].abs() - 1.0).abs() < 1e-12 {
+                    signed_text(texts[i], m[r][i])
+                } else {
+                    format!("{} * ({})", m[r][i], typed(texts[i].trim()))
+                }
+            })
             .collect();
         if terms.is_empty() { json!(0.0) } else { json!(terms.join(" + ")) }
     })

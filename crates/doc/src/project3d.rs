@@ -2,6 +2,7 @@
 //! sides an intersection curve is taken on (bodies, faces and other sketches' curves), and spun profiles.
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_display_units::typed;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkSource, WireCurve};
@@ -618,7 +619,7 @@ pub(crate) fn iso_curve(m: &Mesh, f: u32, p: Vec3, dir: &str) -> Vec<Vec<Vec3>> 
             if dir.trim().eq_ignore_ascii_case("v") { s } else { np.cross(s) }
         }
         other => {
-            let v: Vec<f64> = other.split([',', ' ']).filter_map(|x| x.trim().parse().ok()).collect();
+            let v: Vec<f64> = other.split([',', ' ']).filter_map(|x| typed(x.trim()).parse().ok()).collect();
             match v[..] {
                 [x, y, z] => Vec3::new(x, y, z),
                 _ => return Vec::new(),

@@ -7,6 +7,7 @@ use super::{
 use crate::BackingTooltipExt as _;
 use crate::{Container, Surface};
 use egui::{Response, RichText, Ui, vec2};
+use solidcraft_display_units::typed;
 use solidcraft_theme::Tokens;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -174,7 +175,7 @@ pub fn snap_to_125(raw: f64) -> f64 {
 
 /// A plain number typed into a field, with a decimal point or a decimal comma (#1347): "2.5"
 /// and "2,5" are both 2.5, as a numeric keypad types either depending on the locale. Spaces are
-/// ignored and "−" is a minus, as in egui's own parser. A comma beside a point ("1.234,5") or a
+/// ignored, and "−" or a dash as a sign is a minus ([`typed`]). A comma beside a point ("1.234,5") or a
 /// second comma is not guessed at: the text is not a number.
 ///
 /// A fraction or mixed number is a number too, as inch sizes are written: "3/4" is 0.75 and
@@ -183,7 +184,7 @@ pub fn parse_number(text: &str) -> Option<f64> {
     if text.contains('/') {
         return parse_fraction(text);
     }
-    let t: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let t: String = typed(text).chars().filter(|c| !c.is_whitespace()).collect();
     let t = if !t.contains('.') && t.matches(',').count() == 1 { t.replacen(',', ".", 1) } else { t };
     t.parse::<f64>().ok().filter(|v| v.is_finite())
 }
@@ -191,10 +192,10 @@ pub fn parse_number(text: &str) -> Option<f64> {
 /// "a/b", "w a/b" or a signed one of those, each part a [`parse_number`]; a zero denominator or
 /// anything more is not a number.
 fn parse_fraction(text: &str) -> Option<f64> {
-    let t = text.trim().replace('\u{2212}', "-");
+    let t = typed(text.trim());
     let (negative, t) = match t.strip_prefix('-') {
         Some(rest) => (true, rest.trim_start()),
-        None => (false, t.as_str()),
+        None => (false, &*t),
     };
     let parts: Vec<&str> = t.split_whitespace().collect();
     let (whole, fraction) = match parts.as_slice() {
@@ -384,7 +385,8 @@ fn sensed_step_arrows<V>(
 /// one; an expression that evaluates between them is left alone.
 fn step_count(text: &str, delta: i64, limits: &Count<'_>) -> Option<String> {
     const SAFE: f64 = 1e15;
-    let trimmed = text.trim();
+    let text = typed(text.trim());
+    let trimmed = &*text;
     let now = (limits.eval)(trimmed).filter(|v| v.is_finite() && v.abs() < SAFE)?;
     let from = if delta > 0 { now.floor() } else { now.ceil() } as i64;
     let target = from.saturating_add(delta).clamp(limits.min, limits.max);
@@ -428,8 +430,8 @@ const LITERAL_CAP: f64 = 1e12;
 /// `text` as a [`Literal`] of the `expressions` language, or None for anything else: a parameter,
 /// a formula, an empty field. Dragging never rewrites an expression, so a driving parameter stays driving.
 pub fn literal(expressions: &dyn Expressions, text: &str) -> Option<Literal> {
-    let text = text.trim();
-    if !expressions.is_literal(text) {
+    let text = typed(text.trim());
+    if !expressions.is_literal(&text) {
         return None;
     }
     let sign = usize::from(text.starts_with(['-', '+']));
@@ -1690,6 +1692,9 @@ fn editor_with(
     }
     super::keyboard_focus::note_selects_on_arrival(ui.ctx(), response.id);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
+    if completion {
+        super::fold_typed_minus(&response, value);
+    }
     if response.has_focus() {
         super::settings_search::note_key_sink(ui.ctx());
     }
@@ -2219,6 +2224,15 @@ pub fn cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, in
     bounded_cell_editor(ui, id, value, hint, invalid, usize::MAX)
 }
 
+/// [`cell_editor`] for a value: a number or an expression. A minus sign or a dash typed or pasted
+/// into it becomes the `-` its readers know. A name, a comment and any other words belong in
+/// [`cell_editor`], which keeps them as typed. Tokens: cell_editor tokens.
+pub fn value_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool) -> Response {
+    let response = cell_editor(ui, id, value, hint, invalid);
+    super::fold_typed_minus(&response, value);
+    response
+}
+
 /// Stable-ID cell/name editor with a caller-supplied character cap. Tokens: cell_editor tokens.
 pub fn bounded_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool, limit: usize) -> Response {
     cell_editor_frame(ui, id, value, hint, invalid, limit, EditorSurface::Form, 0.0)
@@ -2369,8 +2383,19 @@ pub fn close_larger_cell_editor(ctx: &egui::Context) -> bool {
 /// needs, with `note` (the live value, or an error when its flag is set) under it. Otherwise,
 /// when there is no room to its right, and once [`close_larger_cell_editor`] closed it (until
 /// that edit of the cell ends), it is [`cell_editor`]. Enter does not break the
-/// line: the caller commits on it as for the cell. Tokens: cell_editor tokens, popup frame.
-pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, invalid: bool, right: f32, note: (&str, bool)) -> Response {
+/// line: the caller commits on it as for the cell. The text is a value, as in
+/// [`value_cell_editor`], unless `words` says it is a text, which stays as typed. Tokens:
+/// cell_editor tokens, popup frame.
+pub fn wide_cell_editor(
+    ui: &mut Ui,
+    id: egui::Id,
+    value: &mut String,
+    hint: &str,
+    invalid: bool,
+    right: f32,
+    note: (&str, bool),
+    words: bool,
+) -> Response {
     let t = Tokens::get();
     let height = super::table::cell_control_height(ui);
     let inset = super::table::cell_inset(ui);
@@ -2394,7 +2419,7 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
         ui.data_mut(|d| d.remove::<u64>(compact_id));
     }
     if !focused || fits || compact || right <= cell.right() || !ui.is_rect_visible(cell) {
-        return cell_editor(ui, id, value, hint, invalid);
+        return if words { cell_editor(ui, id, value, hint, invalid) } else { value_cell_editor(ui, id, value, hint, invalid) };
     }
     note_larger_cell_editor(ui.ctx(), id);
     // The cell keeps its place in the row; the editor itself floats over it.
@@ -2451,6 +2476,9 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                     response.surrender_focus();
                 }
                 super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
+                if !words {
+                    super::fold_typed_minus(&response, value);
+                }
                 publish(ui, &response, egui::Role::TextInput);
                 let (text, error) = note;
                 if !text.is_empty() {
@@ -2809,8 +2837,9 @@ fn format_suffix(format: fn(f64) -> String) -> Option<String> {
 
 /// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
 /// ignored, "−" is a minus, and an unscaled display suffix (such as `"×"` or `"pt"`) is stripped.
+/// A dash as a sign is a minus too ([`typed`]).
 fn typed_number(text: &str, suffix: Option<&str>) -> Option<f64> {
-    let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
+    let text: String = typed(text).chars().filter(|c| !c.is_whitespace()).collect();
     let trimmed = suffix.and_then(|s| text.strip_suffix(s)).unwrap_or(&text);
     trimmed.parse().ok()
 }
@@ -3387,7 +3416,7 @@ pub fn track_number(ui: &mut Ui, value: &mut f64, speed: f64, decimals: usize) -
 /// starts with a sign: "+30" moves the value by 30, "0-5" is −5. A term keeps its inner spaces,
 /// so "1 1/2" is the mixed number 1.5 and not "11/2"; spaces after a sign are dropped ("+ 1/4").
 fn relative_number(text: &str, now: f64) -> Option<f64> {
-    let text = text.trim().replace('\u{2212}', "-");
+    let text = typed(text.trim());
     let mut total = if text.starts_with(['+', '-']) { now } else { 0.0 };
     let mut term = String::new();
     let mut prev = ' ';
@@ -3467,6 +3496,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     }
     let mut response = ui.add(edit);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
+    super::fold_typed_minus(&response, value);
     t.input_bevel(ui, &response);
     super::note_value_focus(ui.ctx(), &response);
     let pass = ui.ctx().cumulative_pass_nr();
@@ -3517,6 +3547,7 @@ pub fn placement_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str
     );
     ui.spacing_mut().interact_size.y = interact;
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
+    super::fold_typed_minus(&response, value);
     publish(ui, &response, egui::Role::TextInput);
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), solidcraft_ui_text::tr_label(hint));

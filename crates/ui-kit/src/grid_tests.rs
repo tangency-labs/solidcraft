@@ -11,6 +11,8 @@ struct Sheet {
     grows: bool,
     /// Value refuses to be empty.
     value_required: bool,
+    /// The Value column's kind.
+    value_kind: CellKind,
     /// Cells built this frame.
     drawn: usize,
     /// The Name column's room for its controls: wider than the screen makes the grid overflow.
@@ -24,6 +26,7 @@ impl Sheet {
             cells: (0..rows).map(|r| [format!("name{r}"), format!("{r} mm"), format!("note{r}")]).collect(),
             grows: false,
             value_required: false,
+            value_kind: CellKind::Text,
             drawn: 0,
             min_width: 0.0,
         }
@@ -57,7 +60,7 @@ impl GridSource for Sheet {
     fn columns(&self) -> Vec<GridColumn> {
         vec![
             GridColumn::new("name", "Name", 1.0, CellKind::Text).flex().min_content_width(self.min_width),
-            GridColumn::new("value", "Value", 1.0, CellKind::Text).flex(),
+            GridColumn::new("value", "Value", 1.0, self.value_kind.clone()).flex(),
             GridColumn::new("note", "Note", 1.0, CellKind::ReadOnly).flex(),
         ]
     }
@@ -295,6 +298,34 @@ fn one_value_pasted_over_a_range_fills_it() {
     sheet.apply(&out.edits);
     assert_eq!(out.edits.len(), 3);
     assert!((0..3).all(|r| sheet.cell(r, 1) == "9 mm"));
+}
+
+/// #40331: a minus sign typed or pasted into a value cell is written as `-`; a cell of words keeps it.
+#[test]
+fn a_minus_in_a_value_cell_is_written_as_typed_and_words_keep_theirs() {
+    for (kind, pasted) in [(CellKind::Expression, "-5 mm"), (CellKind::Text, "−5 mm")] {
+        let (ctx, mut sheet) = focused(3);
+        sheet.value_kind = kind;
+        frame(&ctx, &mut sheet, vec![]);
+        // A block over a name and a value.
+        let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste("A−B\t−5 mm".into())], Modifiers::NONE);
+        sheet.apply(&out.edits);
+        assert_eq!((sheet.cell(0, 0), sheet.cell(0, 1)), ("A−B", pasted));
+        // Typed in the cell.
+        click(&ctx, &mut sheet, centre("r1", "value"), Modifiers::NONE);
+        for key in ["−", "5", " mm"] {
+            frame(&ctx, &mut sheet, vec![Event::Text(key.into())]);
+        }
+        press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
+        assert_eq!(sheet.cell(1, 1), pasted);
+        // Pasted past the last row, into a row the paste adds.
+        sheet.grows = true;
+        frame(&ctx, &mut sheet, vec![]);
+        click(&ctx, &mut sheet, centre("r2", "name"), Modifiers::NONE);
+        let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste("a\t1\nA−B\t−5 mm".into())], Modifiers::NONE);
+        let added: Vec<_> = out.edits.iter().filter(|e| matches!(e.row(), RowRef::New(0))).map(|e| (e.col(), e.text())).collect();
+        assert_eq!(added, [(0, "A−B"), (1, pasted)]);
+    }
 }
 
 #[test]

@@ -721,7 +721,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
                 ui.set_max_width(EDIT_W);
                 ui.horizontal(|ui| {
                     crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
-                    let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
+                    let r = crate::ui_kit::value_cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
                     solidcraft_ui_registry::publish_handle("feature_value_edit", r.rect.center());
                     if !edit.focused {
                         r.request_focus();

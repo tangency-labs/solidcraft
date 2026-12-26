@@ -1923,7 +1923,7 @@ const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sket
 const KIT_FIELDS: &str = "form_row row expr_row expr_row_positive text_row hint_row hint_row_positive checkbox_grid choice_row count_row step_row
     checked_row checked_expr_row dropdown checkbox segmented segmented_icons slider number_field action_row value_row range_track text_field hint_field
     icon_action icon_label_action section section_heading text button bin_button dropdown_menu dropdown_previews list_picker caption status_line
-    checked_field tree_row form_checkbox compact_dropdown_menu cell_editor copy_cell sized_row options";
+    checked_field tree_row form_checkbox compact_dropdown_menu cell_editor value_cell_editor copy_cell sized_row options";
 const UI_LAYOUT: &str =
     "label heading spinner horizontal horizontal_wrapped vertical image allocate_ui add allocate_exact_size add_sized columns with_layout";
 fn named(words: &str, name: &syn::Ident) -> bool {

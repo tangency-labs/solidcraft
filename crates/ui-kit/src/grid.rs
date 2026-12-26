@@ -24,6 +24,7 @@ use std::borrow::Cow;
 
 use crate::BackingTooltipExt as _;
 use egui::{Event, Key, Response, Ui, vec2};
+use solidcraft_display_units::typed;
 use solidcraft_theme::Tokens;
 
 use super::grid_tsv::{read_tsv, write_tsv};
@@ -57,6 +58,11 @@ impl CellKind {
     /// Whether the cell edits as text in a box.
     fn types(&self) -> bool {
         matches!(self, CellKind::Text | CellKind::Number { .. } | CellKind::Expression)
+    }
+
+    /// Whether the cell holds a value, where a typed or pasted minus sign becomes `-`, and not words.
+    fn is_value(&self) -> bool {
+        matches!(self, CellKind::Number { .. } | CellKind::Expression)
     }
 
     /// Whether a paste, fill or clear may write to the cell.
@@ -1013,6 +1019,9 @@ fn edit_cell<S: GridSource>(ui: &mut Ui, cell: &Cell<'_>, state: &mut State, sou
         info = info.with_tag(super::fields::CELL_INVALID);
     }
     let editor = ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| source.editor(ui, cell.source_row, cell.col, id, &mut text)).inner;
+    if source.kind(cell.source_row, cell.col).as_ref().unwrap_or(&cell.column.kind).is_value() {
+        crate::fold_typed_minus(&editor.response, &mut text);
+    }
     crate::keep_tab_in_cell(ui, &editor.response);
     let Some(edit) = state.edit.as_mut() else { return };
     edit.text = text;
@@ -1214,9 +1223,12 @@ fn write<S: GridSource>(
     out: &mut GridOutput,
 ) {
     let Some(source_row) = shown.source(row) else { return };
-    if col >= columns.len() || !kind_of(source, columns, source_row, col).writable() {
+    let kind = kind_of(source, columns, source_row, col);
+    if col >= columns.len() || !kind.writable() {
         return;
     }
+    let text = if kind.is_value() { typed(text) } else { Cow::Borrowed(text) };
+    let text = &*text;
     if !clear && source.text(source_row, col) == text {
         return;
     }
@@ -1472,8 +1484,9 @@ fn paste_block<S: GridSource>(
                 }
                 if row < rows {
                     write(state, source, shown, columns, row, col, value, false, &mut edits, out);
-                } else if grows && columns.get(col).is_some_and(|c| c.kind.writable()) {
-                    edits.push(Edit::Set { row: RowRef::New(row - rows), col, text: value.clone() });
+                } else if grows && let Some(kind) = columns.get(col).map(|c| &c.kind).filter(|kind| kind.writable()) {
+                    let text = if kind.is_value() { typed(value).into_owned() } else { value.clone() };
+                    edits.push(Edit::Set { row: RowRef::New(row - rows), col, text });
                 }
             }
             if row >= rows && !grows {

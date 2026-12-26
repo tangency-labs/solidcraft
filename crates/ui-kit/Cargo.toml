@@ -24,6 +24,7 @@ solidcraft-ui-intent = { workspace = true }
 solidcraft-ui-registry = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 solidcraft-color = { workspace = true }
+solidcraft-display-units = { workspace = true }
 # The blurred backing behind translucent panels: drawn over the viewport's GPU picture.
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }

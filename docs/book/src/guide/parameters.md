@@ -141,7 +141,11 @@ comma separates its arguments, so write `max(2.5, 3)` there). A mixed number is 
 `3 7/16 in` are 2.125 in and 3.4375 in (a whole number, a space, then a proper fraction of whole
 numbers). Full-width digits, `．`, `，`, operators and parentheses, as Japanese, Chinese and
 Korean input methods type them, count as their ASCII forms: `１２．５ mm` is `12.5 mm` (units and
-parameter names keep their spelling, so a unit such as `mm` is typed in ASCII letters). A length where an angle is expected, or a mass where a length is (any value of
+parameter names keep their spelling, so a unit such as `mm` is typed in ASCII letters). A minus sign
+pasted from a document (`−`, `﹣` or `－`) counts as `-` everywhere, also in an exponent such as `1e−3`. A
+dash (`–`, `‐` or `‑`) counts as `-` where only a sign can stand, so `–5 mm` is `-5 mm`; between two
+values it may mean a range, and `10–20 mm` is refused. A value field writes them as `-` as you type or
+paste. A length where an angle is expected, or a mass where a length is (any value of
 another kind), is an error, not a silent conversion. Cycles are reported with their path
 (`a → b → a`), renaming a parameter updates every expression, dimension and feature input that
 uses it, and a parameter in use can't be deleted (the error lists its users).

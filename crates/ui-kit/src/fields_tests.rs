@@ -124,7 +124,7 @@ fn wide_cell_editor_has_one_inside_ring_around_the_editor_and_note() {
             last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
                 scope(ui, |ui| {
                     ui.set_width(100.0);
-                    wide_cell_editor(ui, id, &mut value, "", invalid, 460.0, ("Live value", false));
+                    wide_cell_editor(ui, id, &mut value, "", invalid, 460.0, ("Live value", false), false);
                 });
             });
         }
@@ -2078,6 +2078,98 @@ fn paste_inserts_at_the_cursor_and_replaces_the_selection() {
     set_clipboard(None);
 }
 
+/// #40331: a minus sign or a dash pasted into a value field is a typed `-` at once, with the caret
+/// where it was, and one undo takes the paste back. Fields of words keep every character.
+#[test]
+fn a_minus_pasted_into_a_value_field_is_a_typed_one_and_words_keep_theirs() {
+    let command = |key: egui::Key| {
+        let modifiers = egui::Modifiers { command: true, ctrl: true, ..Default::default() };
+        let press = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        vec![egui::Event::ModifiersChanged(modifiers), press(true), press(false), egui::Event::ModifiersChanged(Default::default())]
+    };
+    for (case, is_value) in [
+        ("expression row", true),
+        ("checked field", true),
+        ("value cell", true),
+        ("wide cell", true),
+        ("canvas", true),
+        ("placement", true),
+        ("cell", false),
+        ("wide cell of words", false),
+        ("text row", false),
+        ("note", false),
+    ] {
+        let ctx = crate::test_support::context();
+        let value = RefCell::new("10 mm".to_owned());
+        let id = egui::Id::unique("minus");
+        let mut draw = |ui: &mut Ui| {
+            let value = &mut *value.borrow_mut();
+            row(ui, "Field", |ui| {
+                match case {
+                    "expression row" => {
+                        field(ui, value);
+                    }
+                    "checked field" => {
+                        checked_field(ui, value, "", false);
+                    }
+                    "value cell" => {
+                        value_cell_editor(ui, id, value, "", false);
+                    }
+                    "wide cell" | "wide cell of words" => {
+                        wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), !is_value);
+                    }
+                    "canvas" => {
+                        canvas_value_field(ui, id, value, false, "");
+                    }
+                    "placement" => {
+                        placement_field(ui, id, value, "");
+                    }
+                    "cell" => {
+                        cell_editor(ui, id, value, "", false);
+                    }
+                    "text row" => {
+                        text_field(ui, value, "");
+                    }
+                    _ => {
+                        multiline_text_field(ui, "Note", id, value);
+                    }
+                };
+            });
+        };
+        menu_frame(&ctx, vec![], &mut draw);
+        menu_frame(&ctx, key(egui::Key::Tab), &mut draw);
+        menu_frame(&ctx, vec![], &mut draw);
+        let focused = ctx.memory(|m| m.focused()).unwrap_or_else(|| panic!("{case}: Tab reaches the field"));
+        for (pasted, read) in [("−5 mm", "-5 mm"), ("–5 mm", "-5 mm"), ("a−b – 1e−3", "a-b – 1e-3"), ("10–20 mm", "10–20 mm")] {
+            menu_frame(&ctx, command(egui::Key::A), &mut draw);
+            menu_frame(&ctx, vec![egui::Event::Paste(pasted.into())], &mut draw);
+            assert_eq!(*value.borrow(), if is_value { read } else { pasted }, "{case}: {pasted}");
+            let end = pasted.chars().count();
+            assert_eq!(selection(&ctx, focused), Some((end, end)), "{case}: the caret follows the pasted text");
+        }
+        menu_frame(&ctx, command(egui::Key::A), &mut draw);
+        for key in ["−", "2", " mm"] {
+            menu_frame(&ctx, vec![egui::Event::Text(key.into())], &mut draw);
+        }
+        assert_eq!(*value.borrow(), if is_value { "-2 mm" } else { "−2 mm" }, "{case}: typed a key at a time");
+        menu_frame(&ctx, command(egui::Key::Z), &mut draw);
+        assert_eq!(*value.borrow(), "10 mm", "{case}: undo takes the edit back");
+    }
+}
+
+/// A stored `−5 mm` steps and drags like `-5 mm`, without an edit of the field (#40331).
+#[test]
+fn a_real_minus_steps_and_drags_as_a_number() {
+    let parts = |text: &str| literal(&UnitExpressions, text).map(|l| (l.number, l.unit, l.comma));
+    assert_eq!(parts("−5 mm"), Some((-5.0, " mm".into(), false)));
+    assert_eq!(parts("–2,5 mm"), parts("-2,5 mm"));
+    assert_eq!(parts("10–20 mm"), None);
+    let eval = |text: &str| text.parse::<f64>().ok();
+    let limits = Count { min: -10, max: 10, eval: &eval };
+    assert_eq!(super::step_count("−5", 1, &limits), super::step_count("-5", 1, &limits));
+    assert_eq!(super::step_count("−5", 1, &limits).as_deref(), Some("-4"));
+}
+
 #[test]
 fn single_line_paste_normalizes_each_line_ending_to_one_space() {
     for ending in ["\r\n", "\n", "\r"] {
@@ -2414,6 +2506,8 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed(" -30 ", 100.0), Some(70.0));
     assert_eq!(typed("\u{2212}2,5", 10.0), Some(7.5));
     assert_eq!(typed("0-5", 100.0), Some(-5.0));
+    assert_eq!(typed("–2,5", 10.0), Some(7.5), "a dash as a sign");
+    assert_eq!(typed("10–20", 0.0), None, "a dash between numbers may mean a range");
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
     // A fraction or mixed number is one term: its space is not dropped ("11/2" would be 5.5).
@@ -2507,6 +2601,11 @@ fn a_typed_fraction_or_mixed_number_is_its_value() {
     assert_eq!(parse_number("1 1/2"), Some(1.5));
     assert_eq!(parse_number("-1 1/2"), Some(-1.5));
     assert_eq!(parse_number("\u{2212}3/8"), Some(-0.375));
+    for (text, value) in
+        [("–3/8", Some(-0.375)), ("﹣2.5", Some(-2.5)), ("－2,5", Some(-2.5)), ("2.5e−3", Some(0.0025)), ("10–20", None), ("—5", None)]
+    {
+        assert_eq!(parse_number(text), value, "{text}");
+    }
     assert_eq!(parse_number("0,5/2"), Some(0.25), "a decimal comma still works in a part");
     for bad in ["3/0", "3/", "/4", "1/2/3", "1 1 1/2", "1/2 1", "1 -1/2", "a/b"] {
         assert_eq!(parse_number(bad), None, "{bad}");

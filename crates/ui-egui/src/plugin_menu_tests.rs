@@ -2923,6 +2923,21 @@ fn integer_bounds_apply_every_form_and_refuse_what_does_not_fit_i64() {
     assert_eq!(bounds(json!({"type":"integer","minimum":5,"maximum":4})), None, "no value fits");
 }
 
+/// #40331: a pasted minus is a sign in a tool's number fields; a dash between numbers is none.
+#[test]
+fn number_fields_take_a_pasted_minus() {
+    let mut fields = form(&json!({"type":"object","properties":{"n":{"type":"integer"},"x":{"type":"number"}}})).unwrap();
+    let mut read = |text: &str| {
+        for (_, input) in &mut fields {
+            *input = Input::Typed(text.into());
+        }
+        params(&fields)
+    };
+    assert_eq!(read("−5").unwrap(), json!({"n": -5, "x": -5.0}));
+    assert_eq!(read("–5").unwrap(), read("-5").unwrap());
+    assert!(read("10–20").is_err());
+}
+
 #[test]
 fn run_waits_for_required_fields_and_valid_values() {
     let schema = json!({"type":"object","required":["teeth","profile","label","bore"],"properties":{

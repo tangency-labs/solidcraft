@@ -6430,6 +6430,21 @@ fn offsets_typed_as_expressions_stay_expressions_on_a_turned_part() {
     assert_eq!(frame_offsets(&m, ["4 mm", "0"], [4.0, 0.0])[0], json!(m[0][0] * 4.0));
     let up = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["gap", "0"], [4.0, 0.0]), [json!(0.0), json!("gap")]);
+    // A pasted minus is sent as the typed one: on mixed axes, on a swap, and on a negated swap.
+    let down = [[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for map in [&turned, &up, &down] {
+        let m = offset_map(map, 1.0).unwrap();
+        for pasted in ["−4 mm", "–4 mm", "−(gap)"] {
+            let typed = pasted.replace(['−', '–'], "-");
+            assert_eq!(frame_offsets(&m, [pasted, "0"], [-4.0, 0.0]), frame_offsets(&m, [&typed, "0"], [-4.0, 0.0]), "{pasted}");
+        }
+    }
+    assert_eq!(frame_offsets(&offset_map(&up, 1.0).unwrap(), ["−4 mm", "0"], [-4.0, 0.0]), [json!(0.0), json!("-4 mm")]);
+    // A number times a parameter is no plain number: the joint keeps following the parameter.
+    for times in ["−2 gap", "-2 gap"] {
+        let sent = frame_offsets(&m, [times, "0"], [-8.0, 0.0]);
+        assert!(sent.iter().all(|v| v.as_str().is_some_and(|text| text.contains("(-2 gap)"))), "{sent:?}");
+    }
 }
 
 #[test]

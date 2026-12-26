@@ -23,6 +23,7 @@ use std::sync::Arc;
 use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
+use solidcraft_display_units::typed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
@@ -3017,7 +3018,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
 /// A lone value such as `10`, `-3`, `12.5`, `2,5`, `10 mm` or `45 deg`: a number, optionally
 /// followed by a unit, with no operator or name.
 fn is_plain_value(text: &str) -> bool {
-    let t = text.trim();
+    let t = &*typed(text.trim());
     let t = t.strip_prefix(['-', '+']).unwrap_or(t);
     let digits = t.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(t.len());
     let (number, unit) = t.split_at(digits);
@@ -3455,11 +3456,14 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                             ui.spacing_mut().item_spacing.x = Tokens::get().space_4;
                             let mark = crate::ui_kit::text(ui, prefix, crate::ui_kit::Text::Inline);
                             crate::scenario::publish_target("dim:radial_prefix", mark.rect);
-                            crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)
+                            crate::ui_kit::value_cell_editor(ui, id, &mut e.expr, "", false)
                         })
                         .inner
-                    } else {
+                    } else if e.sheet.is_some() {
+                        // A sheet's text is words, which stay as typed.
                         crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)
+                    } else {
+                        crate::ui_kit::value_cell_editor(ui, id, &mut e.expr, "", false)
                     };
                     if held {
                         r.request_focus();
@@ -4591,10 +4595,10 @@ mod tests {
 
     #[test]
     fn plain_values_are_numbers_with_an_optional_unit() {
-        for t in ["10", " 10 mm ", "12.5", "2,5", "-3", "+4", "45 deg", "45°", "1in"] {
+        for t in ["10", " 10 mm ", "12.5", "2,5", "-3", "−3 mm", "–3", "+4", "45 deg", "45°", "1in"] {
             assert!(is_plain_value(t), "{t:?}");
         }
-        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "(10)", "mm", "-"] {
+        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "10–20 mm", "(10)", "mm", "-"] {
             assert!(!is_plain_value(t), "{t:?}");
         }
     }
