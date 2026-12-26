@@ -876,8 +876,22 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = match p.get("target_face").and_then(vec3) {
         Some(tp) => {
-            let n = super::face::face_normal(s, tp).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
-            face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?
+            // By its own pick: a face's can be the same point when parts are made alike and placed apart.
+            let under = crate::frames::picked_for("target_face", tp);
+            let n = match under.as_ref().and_then(|(names, _)| super::face::only_model_body(s, names)) {
+                Some(body) => super::face::face_normal_in(s, tp, Some(&body)),
+                None => super::face::face_normal(s, tp),
+            };
+            let n = n.ok_or_else(|| bad(cmd, "the target face must be planar"))?;
+            let mut plane = face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?;
+            // Seen in the target's part, and kept as the replaced faces' part has it (#40625).
+            if let (Some((_, from)), Some(to)) = (under, super::face::faces_frame(s, p, refs, &faces))
+                && from != to
+            {
+                let inverse = solidcraft_doc::mat_inverse(&to).ok_or_else(|| bad(cmd, "the placement of the faces' component cannot be inverted"))?;
+                solidcraft_doc::map_plane_ref(&solidcraft_doc::mat_mul(&inverse, &from), &mut plane);
+            }
+            plane
         }
         None => plane_param(s, p.get("target"), cmd)?,
     };

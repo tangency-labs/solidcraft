@@ -1152,6 +1152,8 @@ fn references_match_the_reference_reader() {
     for (v, accepted) in [
         (json!({"face": [1, 2, 3]}), true),
         (json!({"edge": {"x": 1, "y": 2, "z": 3}}), true),
+        (json!({"edge": [1, 2, 3], "snap": "middle"}), true),
+        (json!({"edge": [1, 2, 3], "snap": "end"}), false),
         (json!({"vertex": [1, 2, 3], "body": "Body1"}), true),
         (json!({"face": "F1", "edge": [1, 2, 3]}), true),
         (json!({"face": [1e9, 0, 0]}), false),

@@ -1107,6 +1107,76 @@ pub(crate) fn scale_point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
+/// [`scale_point`] for a Scale that takes its point from where the part it is on is placed:
+/// `bodies` is the frame the scaled bodies stand in, in the design. A fixed point and the design
+/// origin stand on no part, and are read as the bodies' own.
+pub(crate) fn placed_scale_point(ctx: &Ctx, g: &GeoRef, bodies: &crate::Mat) -> Result<Vec3> {
+    let p = scale_point(ctx, g)?;
+    let from = match stands_on(ctx.doc, Some(ctx.st), ctx.component, g) {
+        Some(StandsOn::Component(id)) => ctx.doc.component_transform(id),
+        Some(StandsOn::Body(body)) => crate::eval::body_world(ctx.doc, body),
+        None => return Ok(p),
+    };
+    if from == *bodies { Ok(p) } else { point_between(&from, bodies, p) }
+}
+
+/// What the point of a reference is on: it is found in the coordinates of that, wherever it is placed.
+pub(crate) enum StandsOn<'a> {
+    /// A sketch, a construction point or an origin point: the component it is in.
+    Component(u64),
+    /// A corner, an edge or a face: the body that has it.
+    Body(&'a ModelBody),
+}
+
+/// What the point of `g` is on ([`StandsOn`]), for a feature of `component`. `None` for a fixed
+/// point and the design origin, and where the body is not found (without `st`, none is).
+pub(crate) fn stands_on<'a>(doc: &Document, st: Option<&'a ModelState>, component: u64, g: &GeoRef) -> Option<StandsOn<'a>> {
+    let owner = |feature: u64| Some(StandsOn::Component(doc.feature(feature).map_or(component, |f| f.component)));
+    let body = match g {
+        GeoRef::ConstructPoint { feature } => return owner(feature.0),
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => return owner(*sketch),
+        // A component's origin point, which is found as this feature's component sees it.
+        GeoRef::Datum { .. } => return Some(StandsOn::Component(component)),
+        GeoRef::Vertex { at, edges } => corner_body(st?, *at, edges.as_deref()),
+        GeoRef::Edge { at, name } => supporting_edge(st?, *at, name).ok().map(|(body, _)| body),
+        GeoRef::Face { at, name, body } => face_of(st?, *at, name, body).ok().map(|(body, ..)| body),
+        GeoRef::Snap { of, kind: SnapAt::Middle, .. } if let GeoRef::Edge { at, name } = &**of => {
+            edge_pick(st?, *at, name).ok().map(|(body, ..)| body)
+        }
+        GeoRef::Snap { of, .. } => return stands_on(doc, st, component, of),
+        _ => None,
+    };
+    body.map(StandsOn::Body)
+}
+
+/// The body with the corner that [`point`] finds for a vertex: the one with the edges named
+/// `edges`, else the one whose corner is nearest `at`. By name, because bodies of two parts can
+/// have a corner at the same point of their own parts, where [`vertex_body`] finds the first.
+fn corner_body<'a>(st: &'a ModelState, at: Vec3, edges: Option<&[String]>) -> Option<&'a ModelBody> {
+    if let Some(names) = edges
+        && named_vertex(st, at, names).is_some()
+    {
+        return bodies(st).find(|b| names.first().is_some_and(|n| crate::name_lookup::locate_edge(b, n, at).is_ok()));
+    }
+    let reach = |b: &ModelBody| {
+        let ends = b.body.edge_ends((b.body.size() * 1e-3).max(1e-3)).ok()?;
+        ends.into_iter().flatten().map(|v| v.dist(at)).min_by(f64::total_cmp)
+    };
+    bodies(st).filter_map(|b| Some((reach(b)?, b))).min_by(|(x, _), (y, _)| x.total_cmp(y)).map(|(_, b)| b)
+}
+
+/// The point `p` of the frame `from`, as the frame `to` has it.
+fn point_between(from: &crate::Mat, to: &crate::Mat, p: Vec3) -> Result<Vec3> {
+    Ok(crate::apply_point(&frame_between(from, to)?, p))
+}
+
+/// The map that takes what the frame `from` has to where the frame `to` has it.
+pub(crate) fn frame_between(from: &crate::Mat, to: &crate::Mat) -> Result<crate::Mat> {
+    use solidcraft_kernel::affine;
+    let inverse = affine::inverse(to).map_err(|_| bad("the feature's component frame is invalid"))?;
+    affine::then(from, &inverse).map_err(|_| bad("the feature's component frame is invalid"))
+}
+
 /// An edge of the model as a line: along a straight edge, or through the centre of a circular
 /// edge along its normal. The edge's curve decides which.
 pub fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {
@@ -1489,12 +1559,8 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }
-            use solidcraft_kernel::affine;
-            let inverse =
-                affine::inverse(&ctx.doc.component_transform(ctx.component)).map_err(|_| bad("the feature's component frame is invalid"))?;
-            let relative =
-                affine::then(&ctx.doc.component_transform(owner), &inverse).map_err(|_| bad("the feature's component frame is invalid"))?;
-            Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
+            let (from, to) = (ctx.doc.component_transform(owner), ctx.doc.component_transform(ctx.component));
+            Ok(ObjectAt::Point(point_between(&from, &to, p)?))
         }
         GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
         _ => Err(bad("not supported yet: To / From Object on this reference; give a plane, a construction point or a sketch point")),

@@ -805,7 +805,7 @@ impl crate::Feature {
                     checked_geo(&p.b, 0)?;
                 }
             }
-            K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
+            K::Scale { about: Some(crate::ScaleAbout::Pick { at, .. }), .. } => checked_geo(at, 0)?,
             _ => {}
         }
         // Typed feature references are remapped once here. The geometry pass handles
@@ -997,7 +997,7 @@ impl crate::Feature {
                     remap_geo(&mut p.b, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
-            K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => {
+            K::Scale { about: Some(crate::ScaleAbout::Pick { at, .. }), .. } => {
                 remap_geo(at, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
             // An Align frame's joint origin finds its faces and edges by name, as the feature's
