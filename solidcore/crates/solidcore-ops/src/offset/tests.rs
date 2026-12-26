@@ -24885,13 +24885,13 @@ fn a_shell_open_between_two_leaning_walls_is_hollow() {
         [0.0, 7.164],
     ];
     // the open side by its first corner, the strips that are gone, the height and the wall
-    let parts: [(&[[f64; 2]], usize, &[usize], f64, f64); 6] = [
-        (&issue, 5, &[6], 15.582, 1.2995),
-        (&issue, 5, &[], 15.582, 0.386),
-        (&issue, 5, &[6], 15.582, 0.388),
-        (&third, 3, &[4], 10.344, 0.7104),
-        (&both, 6, &[5, 7], 6.986, 0.6939),
-        (&one, 5, &[4], 8.0, 0.3494),
+    let parts = [
+        (issue.as_slice(), 5, [6].as_slice(), 15.582, 1.2995),
+        (issue.as_slice(), 5, [].as_slice(), 15.582, 0.386),
+        (issue.as_slice(), 5, [6].as_slice(), 15.582, 0.388),
+        (third.as_slice(), 3, [4].as_slice(), 10.344, 0.7104),
+        (both.as_slice(), 6, [5, 7].as_slice(), 6.986, 0.6939),
+        (one.as_slice(), 5, [4].as_slice(), 8.0, 0.3494),
     ];
     for (at, open, gone, height, t) in parts {
         let side = |i: usize| [at[i % at.len()], at[(i + 1) % at.len()]];
