@@ -800,9 +800,9 @@ says so in its reply, and a linked design's files stay in that design's file.
 **Document Settings → Standards** in the Browser lists by which standards the design is read, before
 you send it to somebody: the tolerances on the model, the weld symbols and the limits that follow
 them, and for each drawing its tolerances, number style, projection and weld symbols. Under each
-standard it says where it comes from: chosen, or taken from the design's units, from the paper size
-of a drawing's first sheet, or from another line of the list. A component with a standard of its own
-has its own line.
+standard it says where it comes from: set in the design or the drawing, or taken from the design's
+units, from the paper size of a drawing's first sheet, or from another line of the list. A component
+with a standard of its own has its own line.
 
 What doesn't match stands at the top. A new inch design reads its model by ASME, but a new drawing
 starts on ISO A3 paper and reads by ISO: with a dimension, a datum or a tolerance on the model, the

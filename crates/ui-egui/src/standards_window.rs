@@ -70,7 +70,9 @@ fn area(area: StandardArea) -> &'static str {
 fn source(app: &SolveApp, standard: &StandardInUse) -> String {
     let doc = &app.session.doc;
     let from: String = match standard.source {
-        StandardSource::Chosen => tr!("ui.standards.chosen").into(),
+        // A drawing's template may have set it, so it doesn't say that anyone chose it.
+        StandardSource::Chosen if standard.drawing.is_some() => tr!("ui.standards.set_in_drawing").into(),
+        StandardSource::Chosen => tr!("ui.standards.set_in_design").into(),
         StandardSource::Units => tr!("ui.standards.from_units", units = &doc.units),
         StandardSource::Paper => tr!("ui.standards.from_paper").into(),
         StandardSource::Tolerances => tr!("ui.standards.from_tolerances").into(),
@@ -229,12 +231,12 @@ mod tests {
         assert_eq!(listed(&h).findings.len(), 1, "and an undo");
 
         let drawing = h.app.session.doc.drawings[0].id;
-        h.step(&json!({"click": {"handle": "dialog:button:Open Drawing"}})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:button::Open Drawing"}})).unwrap();
         h.settle();
         assert!(crate::drawing_workspace::active(&h.app));
         assert_eq!(h.app.session.open_drawing, Some(drawing));
         assert!(h.app.standards_window.is_some(), "the window stays open beside the drawing");
-        assert!(handle_at("dialog:button:Open Drawing").is_none(), "the drawing is open now");
+        assert!(handle_at("dialog:button::Open Drawing").is_none(), "the drawing is open now");
         h.step(&json!({"key": "Escape"})).unwrap();
         h.frames(2);
         assert!(h.app.standards_window.is_none(), "Esc closes it");
