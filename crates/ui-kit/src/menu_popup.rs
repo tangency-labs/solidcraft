@@ -291,6 +291,7 @@ fn draw_level(
         let first_id = !output.rows.iter().any(|(previous, _)| previous.id == item.id);
         let first_label = !output.rows.iter().any(|(previous, _)| previous.label == item.label);
         let first_pair = !output.rows.iter().any(|(previous, _)| previous.id == item.id && previous.label == item.label);
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with("menu_paint_clip"), ui.clip_rect()));
         output.rows.push((item.clone(), response.clone()));
         if ui.is_enabled() && !item.context.is_empty() {
             let context = Menu::context_items_output(&response, &item.context);
@@ -349,6 +350,7 @@ fn draw_level(
                 }
                 output.hovered = Some((**secondary).clone());
             }
+            ui.ctx().data_mut(|data| data.insert_temp(response.id.with("menu_paint_clip"), ui.clip_rect()));
             output.rows.push(((**secondary).clone(), response.clone()));
             if !secondary.children.is_empty() || secondary.lazy_children {
                 let keyboard_dismiss = ui.input(|input| input.key_pressed(egui::Key::Escape) || input.key_pressed(egui::Key::ArrowLeft));
@@ -400,6 +402,7 @@ fn draw_level(
                 })
                 .inner;
             seen.auxiliary.push(response.id);
+            ui.ctx().data_mut(|data| data.insert_temp(response.id.with("menu_paint_clip"), ui.clip_rect()));
             output.rows.push((item.clone(), response.clone()));
             solidcraft_ui_registry::publish_target(&format!("menu:{}:value", item.id), response.rect);
             for handle in &item.aliases {

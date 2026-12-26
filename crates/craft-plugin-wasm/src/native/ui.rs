@@ -249,6 +249,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     action: Option<&model::UiEvent>,
 ) -> wasmtime::Result<Result<String>> {
     let mut linker = Linker::new(engine);
+    link_host_query(&mut linker, &store.data().granted_capabilities)?;
     // A panel plugin may read folder fields as any command plugin does (#25305).
     folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
@@ -342,7 +343,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         host,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
-        granted_capabilities: Vec::new(),
+        granted_capabilities: manifest.granted_capabilities(),
         effect: Effect::Read,
         user_storage: false,
         folders: BTreeMap::new(),
@@ -368,6 +369,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
+            link_host_query(&mut linker, &store.data().granted_capabilities)?;
             // The component instantiates with its `folders` import bound; describing grants no folder.
             folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;

@@ -447,6 +447,11 @@ pub struct Menu;
 pub const SUBMENU_CLOSE_DELAY: f64 = 0.3;
 
 impl Menu {
+    /// The original viewport of a returned popup row, including its scroll clip.
+    pub fn row_paint_clip(response: &Response) -> Option<Rect> {
+        response.ctx.data(|data| data.get_temp(response.id.with("menu_paint_clip")))
+    }
+
     /// Below this contrast with `dialog_body`, a menu's rule all but vanishes on the menu surface
     /// (#15806), as when a theme tunes `borders.tertiary` for `panel` rather than `dialog_body`.
     pub const SEPARATOR_MIN_CONTRAST: f64 = 1.18;
@@ -985,6 +990,34 @@ pub fn rename_menu(ui: &mut Ui, value: &mut String, focused: &mut bool) -> Optio
 mod tests {
     use super::*;
     use crate::test_support::{key, pointer};
+
+    #[test]
+    fn popup_rows_retain_their_original_paint_clip_and_layer() {
+        let ctx = crate::test_support::context();
+        let mut found = false;
+        for frame in 0..3 {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let out = Menu::popup(
+                    ui.ctx(),
+                    egui::Id::unique("guidance_clip"),
+                    crate::MenuAnchor::Point(pos2(40.0, 80.0)),
+                    &[Item::action("command", "Command", "")],
+                    frame == 0,
+                );
+                if out.sizing {
+                    return;
+                }
+                for (_, response) in out.rows {
+                    let clip = Menu::row_paint_clip(&response).expect("row retains its clip");
+                    assert!(clip.intersects(response.rect));
+                    assert_eq!(response.layer_id.order, egui::Order::Foreground);
+                    assert_ne!(clip, ui.clip_rect());
+                    found = true;
+                }
+            });
+        }
+        assert!(found);
+    }
 
     #[test]
     fn a_large_row_draws_its_label_badge_and_description_lines_at_its_own_height() {

@@ -3855,3 +3855,13 @@ fn exploded_views_folder_waits_while_the_exploded_view_dialog_previews() {
     h.settle();
     assert!(h.app.session.exploded.is_empty() && h.app.session.pending_moves.is_empty(), "cancel leaves the design assembled");
 }
+
+#[test]
+fn browser_guidance_tracks_actions_including_keyboard_open() {
+    assert!(!browser_guidance_used(&[]), "scrolls and releases outside a row emit no action");
+    assert!(!browser_guidance_used(&[panel::Event::Revealed(1)]));
+    assert!(browser_guidance_used(&[panel::Event::Open(1)]), "Enter consumes guidance");
+    assert!(browser_guidance_used(&[panel::Event::Click(1)]));
+    assert!(browser_guidance_used(&[panel::Event::Select { id: 1, how: How::Only }]));
+    assert!(browser_guidance_used(&[panel::Event::Fold { id: 1, open: true }]));
+}

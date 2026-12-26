@@ -757,3 +757,17 @@ pub struct ScreenRunResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+/// Host-owned guidance, scoped to one declared plugin panel.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointAtParams {
+    pub plugin: String,
+    pub panel: String,
+    /// Host command id, browser, or timeline-marker; null clears the marker.
+    pub target: Option<String>,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PointAtResult {
+    pub marked: bool,
+}

@@ -25,3 +25,18 @@ interface limits {
     }
     get: func() -> execution-limits;
 }
+
+// Optional point-at@0.1. The host owns the marker and exposes no screen coordinates.
+interface guidance {
+    variant guidance-error {
+        // This app offers no guidance, so a plugin that can do without it carries on.
+        unsupported(string),
+        // The host turned the request down: an unknown or closed panel, an unknown target, or a
+        // read-only entry.
+        refused(string),
+    }
+    point-at: func(panel: string, target: option<string>) -> result<_, guidance-error>;
+}
+world guided-panel {
+    import guidance;
+}

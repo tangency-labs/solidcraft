@@ -15264,6 +15264,8 @@ fn plugin_panel_harness() -> crate::scenario::Harness {
 fn install_plugin_panel(app: &mut crate::SolveApp, panel: solidcraft_engine::plugin::PanelSnapshot) {
     use solidcraft_engine::plugin::{PanelPackage, ui::Declarations};
     let package = app.session.plugin_state.panels.entry(panel.plugin).or_insert_with(|| PanelPackage {
+        point_at: None,
+        point_at_granted: true,
         name: panel.plugin_name,
         approval: panel.approval,
         declarations: Declarations { ui_version: panel.ui_version, panels: Vec::new(), workspaces: Vec::new() },
@@ -18286,4 +18288,57 @@ fn design_tab_switch_after_tick_keeps_popped_out_assistant_window_without_suspen
         "switching design tabs must not suspend or recreate the popped-out Assistant window"
     );
     assert_eq!(h.app.panel_runtime().unwrap().layout().availability(&id("assistant")), Availability::Available);
+}
+
+#[test]
+fn plugin_point_at_closes_with_panel_and_clears_on_host_action() {
+    let mut h = plugin_panel_harness();
+    let panel = plugin_table_snapshot();
+    let instance = super::plugin::instance_for(&panel.plugin, &panel.panel).unwrap();
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(2);
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "browser".into()));
+    let ctx = h.ctx.clone();
+    crate::test_support::frame(&ctx, Default::default(), |ui| {
+        let rect = ui.available_rect_before_wrap();
+        crate::plugin_point_at::region(&mut h.app, ui, "browser", rect, true);
+    });
+    assert!(h.app.session.plugin_point_at_targets().is_empty());
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "browser".into()));
+    h.app.dispatch_panel_layout(transaction(vec![Mutation::Close { instance }])).unwrap();
+    h.frames(2);
+    assert!(h.app.session.plugin_point_at_targets().is_empty());
+}
+
+#[test]
+fn plugin_point_at_paints_with_the_control_viewport_clip() {
+    let mut h = plugin_panel_harness();
+    install_plugin_panel(&mut h.app, plugin_table_snapshot());
+    h.frames(2);
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "timeline-marker".into()));
+    let clip = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(200.0, 150.0));
+    let output = h.ctx.clone().run_ui(Default::default(), |ui| {
+        let rect = egui::Rect::from_min_max(egui::pos2(90.0, 110.0), egui::pos2(120.0, 140.0));
+        let response = ui.interact(rect, egui::Id::unique("clipped_marker"), egui::Sense::hover());
+        let painter = ui.painter().with_clip_rect(clip);
+        crate::plugin_point_at::painted_response(&mut h.app, &painter, "timeline-marker", &response);
+    });
+    assert!(output.shapes.iter().any(|shape| shape.clip_rect == clip));
+    let hidden = h.ctx.clone().run_ui(Default::default(), |ui| {
+        let rect = egui::Rect::from_min_max(egui::pos2(10.0, 110.0), egui::pos2(40.0, 140.0));
+        let response = ui.interact(rect, egui::Id::unique("hidden_marker"), egui::Sense::hover());
+        let painter = ui.painter().with_clip_rect(clip);
+        crate::plugin_point_at::painted_response(&mut h.app, &painter, "timeline-marker", &response);
+    });
+    assert!(!hidden.shapes.iter().any(|shape| shape.clip_rect == clip), "fully clipped controls add no outline");
+}
+
+#[test]
+fn plugin_point_at_clears_when_a_context_command_runs_without_a_pointer_click() {
+    let mut h = plugin_panel_harness();
+    install_plugin_panel(&mut h.app, plugin_table_snapshot());
+    h.frames(2);
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "solid.extrude".into()));
+    crate::context_menu::run_item(&mut h.app, &crate::ui_kit::Item::action("solid.extrude", "Extrude", ""), egui::Pos2::ZERO);
+    assert!(h.app.session.plugin_point_at_targets().is_empty());
 }

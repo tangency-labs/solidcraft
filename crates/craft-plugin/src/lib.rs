@@ -228,6 +228,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("point-at", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -245,6 +246,13 @@ pub const WIT_0_1: &str = include_str!("../wit-0.1/plugin.wit");
 
 /// The highest data format number a plugin may declare (`runtime.data_format`).
 pub const MAX_DATA_FORMAT: u32 = 1_000_000;
+
+/// Whether a granted capability has the requested identity, ignoring its numeric patch.
+pub fn has_capability(granted: &[String], name: &str, version: (u32, u32)) -> bool {
+    granted
+        .iter()
+        .any(|capability| capability.split_once('@').is_some_and(|(candidate, text)| candidate == name && capability_version(text) == Some(version)))
+}
 
 /// Parse a capability version as major/minor, accepting an optional numeric patch.
 pub fn capability_version(text: &str) -> Option<(u32, u32)> {
@@ -550,6 +558,10 @@ pub trait PluginHost {
     /// Clear a declared panel's data, under the same transaction as the entry.
     fn ui_clear_data(&mut self, _panel: &str) -> Result<()> {
         Err(HostError::Unsupported { reason: "plugin panels are unavailable".into() })
+    }
+    /// Ask the host to mark a control, or clear this plugin's marker.
+    fn ui_point_at(&mut self, _panel: &str, _target: Option<&str>) -> Result<()> {
+        Err(HostError::Unsupported { reason: "plugin guidance is unavailable".into() })
     }
     /// Change visibility only for a panel the calling plugin declared.
     fn ui_show_panel(&mut self, _panel: &str, _visible: bool) -> Result<()> {

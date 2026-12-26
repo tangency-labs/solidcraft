@@ -14,6 +14,10 @@ use crate::{
 use serde_json::Value;
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("ui.point_at", "Point at Host Control", checked!("ui.point_at", point_at)).icon("help").noundo().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::PointAtParams>::new())
+        .output(output_schema_for::<crate::schema::plugin::PointAtResult>)
+        .params("plugin, panel, target: host command id, browser, timeline-marker, or null to clear; requires point-at@0.1"),
     CommandSpec::new("file.import", "Import with Plugin", checked!("file.import", import)).icon("import").noundo()
         .contract(&TypedContract::<ImportParams>::new()).output(output_schema_for::<ImportedDesign>)
         .params("path, format?: installed importer plugin_id.entry (default: the one claiming the file's extension; see plugin.list importers), options?: the importer's declared options, named?: bool (refusals name the missing grant and how to approve it); opens the file as a new, unsaved design made by the importer plugin and returns its loss_report; never opens a dialog"),
@@ -623,4 +627,10 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = (s, p);
         Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))
     }
+}
+
+fn point_at(s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::plugin::PointAtParams = serde_json::from_value(p.clone()).map_err(|e| bad("ui.point_at", e.to_string()))?;
+    plugin::point_at_command(s, &p.plugin, &p.panel, p.target.as_deref()).map_err(|e| bad("ui.point_at", e.to_string()))?;
+    Ok(serde_json::json!({"marked": p.target.is_some()}))
 }

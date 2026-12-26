@@ -155,6 +155,7 @@ fn vertical_marker(app: &mut SolveApp, ui: &mut egui::Ui, drag: &mut Option<Drag
     crate::ui_kit::history_marker(ui.painter(), rect, true, crate::workspace::tab_accent(&t, &app.ui.tab));
     crate::scenario::publish_handle("timeline:rollback", rect.center());
     crate::scenario::publish_rect("history:marker", rect);
+    crate::plugin_point_at::response(app, ui, "timeline-marker", &response);
     if response.drag_started() {
         *drag = Some(Drag::Marker);
     }
