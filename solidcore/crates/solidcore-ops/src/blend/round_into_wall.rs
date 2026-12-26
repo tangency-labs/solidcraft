@@ -506,8 +506,13 @@ pub(super) fn blend_into_walls(
     let (None, Some(&size)) = (&made, each.first()) else {
         return Ok(made);
     };
-    let Some(away) = seams_out_of_the_band(body, order, edges, size, options)? else {
-        return Ok(None);
+    let away = match seams_out_of_the_band(body, order, edges, size, options) {
+        Ok(Some(away)) => away,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        // the refusal stands
+        Ok(None) | Err(_) => return Ok(None),
     };
     let again = crate::attempts::run_opt("ops.blend.into_walls_seams_away", || {
         with_the_seams_as_they_are(

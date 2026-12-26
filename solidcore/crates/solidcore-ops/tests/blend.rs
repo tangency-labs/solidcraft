@@ -38129,7 +38129,7 @@ mod rim_touching_a_foot {
                     };
                     let foot = tangent_chain(&b, None, &foot, &[], 2.0_f64.to_radians())
                         .unwrap()
-                        .edges;
+                        .members;
                     if let Err(e) = blend(&b, Blend::Round, &foot, &[r], &[], Corners::Filled) {
                         wrong.push(format!("{label}, foot: {e:?}"));
                         continue;
