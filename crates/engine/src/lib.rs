@@ -3059,8 +3059,8 @@ impl Session {
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = model(&doc)?;
-        // Settling fold sides evaluates: not for a picture of the saved model.
-        if doc.with_fold_sides(&model).is_some() {
+        // Settling fold sides and perforations evaluates: not for a picture of the saved model.
+        if doc.with_fold_sides(&model).is_some() || doc.with_perforation_starts(&model).is_some() {
             return None;
         }
         let mut session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
@@ -3099,23 +3099,25 @@ impl Session {
     }
 
     /// `doc` with each fold that keeps no side of its line that stays (a design saved before
-    /// folds kept one) given the side it folds now, and `model` evaluated on it: from then on that
-    /// side stays, wherever the fold's line moves. As they are where every fold keeps its side.
-    fn with_fold_sides(doc: Arc<Document>, mut model: Model) -> (Arc<Document>, Model) {
-        match doc.with_fold_sides(&model) {
-            Some(settled) => {
-                let doc = Arc::new(settled);
+    /// folds kept one) given the side it folds now, then each perforation field that keeps no start
+    /// for its rows given the one it has now, and `model` evaluated on it: from then on that side
+    /// stays wherever the fold's line moves, and the holes stay on their panel. As they are where
+    /// every fold and field keeps its own.
+    fn settled(mut doc: Arc<Document>, mut model: Model) -> (Arc<Document>, Model) {
+        for settle in [Document::with_fold_sides, Document::with_perforation_starts] {
+            if let Some(settled) = settle(&doc, &model) {
+                doc = Arc::new(settled);
                 model.evaluate_shared(&doc);
-                (doc, model)
             }
-            None => (doc, model),
         }
+        (doc, model)
     }
 
     /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
-    /// folds kept which side stays has each fold's side settled first ([`Self::with_fold_sides`]).
+    /// folds kept which side stays, or perforations where their rows start, has each settled first
+    /// ([`Self::settled`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        let (doc, model) = Self::with_fold_sides(doc, model);
+        let (doc, model) = Self::settled(doc, model);
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;

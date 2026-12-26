@@ -1049,7 +1049,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
-        FeatureKind::SheetPerforate { diameter: _, pitch: _, margin: _, pattern: _, body, sketch, profiles: _, cut: _ } => {
+        FeatureKind::SheetPerforate { diameter: _, pitch: _, margin: _, pattern: _, body, sketch, profiles: _, cut: _, start: _ } => {
             no_attachments(f)
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {

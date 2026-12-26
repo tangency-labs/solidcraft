@@ -13613,10 +13613,10 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_file(path).unwrap();
     }
 
-    /// A sheet with a perforation field keeps its saved model. The field's `from_right` is left
-    /// out of the file while the grid runs from the left, as it does in every field a mirror did
-    /// not make, and the reader then took the field for an incomplete one: the whole saved model
-    /// was refused, and the design was evaluated again every time it opened.
+    /// A sheet with a perforation field keeps its saved model. What a field does without (its
+    /// outline, a cut into the solid) is left out of the file, and the reader once took such a
+    /// field for an incomplete one: the whole saved model was refused, and the design was
+    /// evaluated again every time it opened.
     #[test]
     fn a_perforated_sheet_keeps_its_saved_model() {
         let mut s = Session::new(Document::new("Perforated"));

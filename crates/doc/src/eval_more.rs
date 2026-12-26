@@ -2473,6 +2473,29 @@ impl Document {
     }
 }
 
+impl Document {
+    /// This design with each perforation field that keeps no start for its rows (a design saved
+    /// before fields kept one, whose rows started from the corner of the finished flat, or of its
+    /// outline's part of it) given the start that leaves its holes where `model`, this design's
+    /// evaluation, has that corner: from then on they stay on their panel, whatever changes the
+    /// flat. None where no field lacks one.
+    pub fn with_perforation_starts(&self, model: &Model) -> Option<Document> {
+        let mut out: Option<Document> = None;
+        let last = model.state();
+        for f in &self.features {
+            let FeatureKind::SheetPerforate { start: None, .. } = &f.kind else { continue };
+            let Some(sheet) = last.surface_sheets.iter().find(|s| s.perforations.iter().any(|p| p.feature == f.id)) else { continue };
+            // The sheet the field was laid out on: a bend or a cut made later moves its corner.
+            let made = model.result(f.id).and_then(|r| r.state.surface_sheets.iter().find(|s| s.body == sheet.body));
+            let Some(from) = made.and_then(|s| s.start_as_before(sheet, f.id)) else { continue };
+            if let Some(FeatureKind::SheetPerforate { start, .. }) = out.get_or_insert_with(|| self.clone()).feature_mut(f.id).map(|x| &mut x.kind) {
+                *start = Some(from);
+            }
+        }
+        out
+    }
+}
+
 /// What a sheet feature that edits a sheet goes through, the same for each (step 17 of
 /// `docs/design/sheet-kinds.md`): the sheet it found, refused laid flat where the feature says so;
 /// the sheet's rule, read at the sheet's own thickness; the feature's edit, with the panels it adds
@@ -3139,7 +3162,7 @@ pub(super) fn sheet_eval(
             front.build(st)
         }
         FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(doc, st, body, Some(edge.0), f.component)),
-        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut } => {
+        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut, start } => {
             // Without a body name the field goes on the newest sheet.
             let i = match body {
                 Some(n) => st.surface_sheets.iter().position(|s| &s.body == n),
@@ -3189,19 +3212,13 @@ pub(super) fn sheet_eval(
                 append_warning(warning, "the perforation's outline does not overlap the sheet, so it holds no holes".into());
             }
             let sh = st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            sh.perforations.push(crate::sheet::SheetPerforation {
-                feature: f.id,
-                diameter: d,
-                pitch,
-                margin,
-                square,
-                from_right: false,
-                outline,
-                model,
-            });
             // It keeps clear of the bends the sheet has now; a bend made later runs through it.
             let joints = sh.sheet.joints.len();
             sh.perforation_joints.push((f.id, joints));
+            let rows = crate::sheet::PerforationRows::default();
+            let mut field = crate::sheet::SheetPerforation { feature: f.id, diameter: d, pitch, margin, square, rows, outline, model };
+            field.rows = sh.perforation_rows(&field, *start)?;
+            sh.perforations.push(field);
             // Cut into the solid: the body is built again with the holes (#732).
             if model { rebuild_surface_sheet(st, i) } else { Ok(()) }
         }
@@ -3478,7 +3495,8 @@ pub(super) fn sheet_eval(
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
                 if let (Some(at), false) = (fixed, *refold) {
-                    sk.flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    let flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    sk.take_flat_from(flat);
                 }
                 sk.unfolded = !*refold;
             }

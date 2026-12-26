@@ -5424,9 +5424,13 @@ impl SurfaceSheet {
     /// field was made (see [`crate::sheet::perforation_grid`]). A bend made after the field runs
     /// through it, as a press brake bends perforated stock.
     pub fn perforation_holes(&self, p: &crate::sheet::SheetPerforation) -> Vec<Vec2> {
-        let before = self.perforation_joints.iter().find(|(f, _)| *f == p.feature).map_or(0, |(_, n)| *n);
-        let zones: Vec<Region2> = self.bends.iter().filter(|b| b.joint < before).map(|b| b.zone.clone()).collect();
-        crate::sheet::perforation_grid(&self.regions, &zones, p)
+        crate::sheet::perforation_grid(&self.regions, &self.zones_before(p.feature), p)
+    }
+
+    /// The zones of the bends the sheet had when its perforation field `feature` was made.
+    pub(crate) fn zones_before(&self, feature: u64) -> Vec<Region2> {
+        let before = self.perforation_joints.iter().find(|(f, _)| *f == feature).map_or(0, |(_, n)| *n);
+        self.bends.iter().filter(|b| b.joint < before).map(|b| b.zone.clone()).collect()
     }
 
     /// Every hole of the sheet's perforation fields in the flat, field by field, as its centre and
@@ -5584,6 +5588,7 @@ impl SurfaceSheet {
             p.region = r(&p.region);
         }
         for p in &mut out.perforations {
+            p.rows = p.rows.moved(f);
             if let Some(o) = &mut p.outline {
                 *o = o.iter().map(r).collect();
             }

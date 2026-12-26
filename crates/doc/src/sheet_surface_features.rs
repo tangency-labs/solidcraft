@@ -3442,8 +3442,7 @@ impl SurfaceSheet {
         }
         self.labels = self.labels.iter().map(r).collect();
         for p in &mut self.perforations {
-            // Its rows stay; along each, the holes count from the other side.
-            p.from_right = !p.from_right;
+            p.rows = p.rows.moved(f);
             if let Some(o) = &mut p.outline {
                 *o = o.iter().map(r).collect();
             }

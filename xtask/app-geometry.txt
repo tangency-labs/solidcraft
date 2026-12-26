@@ -325,7 +325,7 @@ crates/doc/src/project3d.rs:spun_outline cross=1,dot=2,normalized=2,triangles=1
 crates/doc/src/project3d.rs:tris triangles=1
 crates/doc/src/project3d.rs:turning_corners cross=1
 crates/doc/src/project_order.rs:boundary_edges cross=2
-crates/doc/src/sheet.rs:perforation_grid components=2,dot=2
+crates/doc/src/sheet.rs:perforation_grid components=2,dot=1
 crates/doc/src/sheet_face_names.rs:FaceNamer::part dot=1,normalized=1
 crates/doc/src/sheet_face_names.rs:SurfaceSheet::rim_part_along cross=1
 crates/doc/src/sheet_face_names.rs:corner_center cross=2,normalized=1

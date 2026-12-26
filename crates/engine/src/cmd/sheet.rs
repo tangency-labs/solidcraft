@@ -1131,11 +1131,10 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
         Some(SketchId(id)) if p.get("profiles").is_some() => Some(super::feature_sketch_profiles(s, p, id, cmd)?),
         _ => None,
     };
-    add_feature(
-        s,
-        p,
-        FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body: str_(p, "body").map(BodyName::from), sketch, profiles, cut },
-    )
+    let body = str_(p, "body").map(BodyName::from);
+    // Its rows start from the corner of the panel the flat is taken from.
+    let start = Some([0.0, 0.0]);
+    add_feature(s, p, FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut, start })
 }
 
 /// The sizes a kind has, for a refusal.

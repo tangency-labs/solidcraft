@@ -795,19 +795,42 @@ pub struct SheetPerforation {
     pub pitch: f64,
     pub margin: f64,
     pub square: bool,
-    /// The grid runs from the flat's right edge instead of its left: the field of a mirrored
-    /// copy, whose holes are the mirror image of its source's. A field saved without it runs
-    /// from the left: that is how every field is written while this is false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub from_right: bool,
+    /// Where its rows lie in the flat. The flat is taken from one of the sheet's panels and stays
+    /// on it, so they stay where they are on that panel whatever is made later.
+    #[serde(default)]
+    pub rows: PerforationRows,
     /// The field's outline in the flat: holes only inside these regions, margin clear of their
-    /// edges, on a grid that starts from their bounding box. None: the whole flat.
+    /// edges. None: the whole flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<Region2>>,
     /// The holes are cut into the solid too (`cut: model`), each that lies on a flat panel clear of
     /// every bend's zone; the others stay in the flat pattern and the measured mass only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub model: bool,
+}
+
+/// The rows of a perforation field in the flat: a hole's place at `at`, the row through it along
+/// `along`, and the next row beside it toward `across` (unit vectors square to each other). A
+/// mirrored copy's are its source's turned over with its flat.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerforationRows {
+    pub at: Vec2,
+    pub along: Vec2,
+    pub across: Vec2,
+}
+
+impl Default for PerforationRows {
+    fn default() -> Self {
+        Self { at: Vec2::ZERO, along: Vec2::X, across: Vec2::Y }
+    }
+}
+
+impl PerforationRows {
+    /// The rows with the flat moved by `f`: turned over, or taken from another panel.
+    pub(crate) fn moved(&self, f: impl Fn(Vec2) -> Vec2) -> Self {
+        let way = |v: Vec2| f(v) - f(Vec2::ZERO);
+        Self { at: f(self.at), along: way(self.along), across: way(self.across) }
+    }
 }
 
 /// The mounting hole of press-in hardware (a self-clinching nut, stud or standoff) in the flat
@@ -1123,12 +1146,19 @@ impl PolyRegion {
     }
 }
 
-/// Hole centers of a perforation field (#732) on a flat `regions`: a staggered (60°, odd rows
-/// shifted half a pitch) or square grid from the flat's lower-left corner plus margin + radius; a
-/// hole is kept where it is at least margin clear of the material's edges and cut-outs, and of
-/// the regions in `avoid`. A field with an outline keeps its holes inside the outline and margin
-/// clear of its edges too, on a grid from the lower-left corner of the outline's bounding box
-/// (within the flat's).
+/// The box of the flat `regions` a perforation field spans, with the zones `avoid` it keeps clear
+/// of: of its `outline`'s part, where it has one.
+pub(crate) fn perforated_box(regions: &[Region2], avoid: &[Region2], outline: Option<&[Region2]>) -> Aabb2 {
+    let join = |b: Aabb2, r: &Region2| b.union(&r.outer.polyline(1e-3).iter().copied().collect());
+    let flat = regions.iter().chain(avoid).fold(Aabb2::EMPTY, join);
+    outline.map_or(flat, |o| flat.intersection(&o.iter().fold(Aabb2::EMPTY, join)))
+}
+
+/// Hole centers of a perforation field (#732) on a flat `regions`: its rows ([`PerforationRows`])
+/// run on both ways over the whole of it, staggered (60°, every other row shifted half a pitch)
+/// or square; a hole is kept where it is at least margin clear of the material's edges and
+/// cut-outs, and of the regions in `avoid`. A field with an outline keeps its holes inside the
+/// outline and margin clear of its edges too.
 pub fn perforation_grid(regions: &[Region2], avoid: &[Region2], p: &SheetPerforation) -> Vec<Vec2> {
     let zones = avoid;
     let clear = p.diameter / 2.0 + p.margin;
@@ -1161,10 +1191,12 @@ pub fn perforation_grid(regions: &[Region2], avoid: &[Region2], p: &SheetPerfora
     if !(lo.x <= hi.x) || !(p.pitch > 0.0) {
         return Vec::new();
     }
-    // The rows and columns span the flat, or the outline's part of it; the bucket grid below stays the flat's.
-    let mut field = Aabb2 { min: lo, max: hi };
+    // The rows span the flat, or the outline's part of it; the bucket grid below stays the flat's.
+    let field = perforated_box(regions, avoid, p.outline.as_deref());
+    if !(field.min.x <= field.max.x && field.min.y <= field.max.y) {
+        return Vec::new();
+    }
     let poly_outline: Option<Vec<PolyRegion>> = if let Some(outline) = &p.outline {
-        let n = segs.len();
         let out_polys: Vec<PolyRegion> = outline
             .iter()
             .map(|r| {
@@ -1176,10 +1208,6 @@ pub fn perforation_grid(regions: &[Region2], avoid: &[Region2], p: &SheetPerfora
                 pr
             })
             .collect();
-        field = field.intersection(&segs.get(n..).unwrap_or(&[]).iter().map(|(a, _)| *a).collect::<Aabb2>());
-        if !(field.min.x <= field.max.x && field.min.y <= field.max.y) {
-            return Vec::new();
-        }
         Some(out_polys)
     } else {
         None
@@ -1202,38 +1230,34 @@ pub fn perforation_grid(regions: &[Region2], avoid: &[Region2], p: &SheetPerfora
             }
         }
     }
-    let dist = |c: Vec2, (a, b): (Vec2, Vec2)| -> f64 {
-        let (d, l) = (b - a, (b - a).dot(b - a));
-        let t = if l > 0.0 { ((c - a).dot(d) / l).clamp(0.0, 1.0) } else { 0.0 };
-        c.dist(a + d * t)
-    };
     let dy = if p.square { p.pitch } else { p.pitch * 3f64.sqrt() / 2.0 };
     let mut out = Vec::new();
-    let mut row = 0usize;
-    let Aabb2 { min: flo, max: fhi } = field;
-    loop {
-        let y = flo.y + clear + row as f64 * dy;
-        if y > fhi.y - clear + 1e-9 {
-            break;
-        }
-        let shift = if !p.square && row % 2 == 1 { p.pitch / 2.0 } else { 0.0 };
-        // Steps across the row from its first hole; a mirrored field counts from the right.
-        let mut step = 0.0;
-        while flo.x + clear + shift + step <= fhi.x - clear + 1e-9 {
-            let x = if p.from_right { fhi.x - clear - shift - step } else { flo.x + clear + shift + step };
-            let c = Vec2::new(x, y);
-            let (i, j) = idx(x, y);
+    // What of the field a hole's centre can lie in, along the rows and across them from `at`: the
+    // rows and the places along each that reach into it, whichever side of `at` they lie on.
+    let Aabb2 { min, max } = field.inflated(1e-9 - clear);
+    if !(min.x <= max.x && min.y <= max.y) {
+        return out;
+    }
+    let PerforationRows { at, along, across } = p.rows;
+    let reach = |way: Vec2| {
+        let ends = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)].map(|c| (c - at).dot(way));
+        (ends.into_iter().fold(f64::INFINITY, f64::min), ends.into_iter().fold(f64::NEG_INFINITY, f64::max))
+    };
+    let ((u0, u1), (v0, v1)) = (reach(along), reach(across));
+    for row in (v0 / dy).ceil() as i64..=(v1 / dy).floor() as i64 {
+        let shift = if !p.square && row.rem_euclid(2) == 1 { p.pitch / 2.0 } else { 0.0 };
+        for step in ((u0 - shift) / p.pitch).ceil() as i64..=((u1 - shift) / p.pitch).floor() as i64 {
+            let c = at + along * (shift + step as f64 * p.pitch) + across * (row as f64 * dy);
+            let (i, j) = idx(c.x, c.y);
             let near = grid.get(j * nx + i).map(Vec::as_slice).unwrap_or(&[]);
             if poly_regions.iter().any(|r| r.contains(c))
                 && poly_outline.as_ref().is_none_or(|o| o.iter().any(|r| r.contains(c)))
                 && !poly_zones.iter().any(|z| z.contains(c))
-                && near.iter().all(|&k| segs.get(k).is_none_or(|&s| dist(c, s) >= clear - 1e-9))
+                && near.iter().all(|&k| segs.get(k).is_none_or(|&(a, b)| Seg2::Line { a, b }.distance_to(c) >= clear - 1e-9))
             {
                 out.push(c);
             }
-            step += p.pitch;
         }
-        row += 1;
     }
     out
 }
@@ -1519,9 +1543,12 @@ mod tests {
         }
     }
 
+    /// A field's rows run on both ways from where they are laid out: rows laid out from a corner of
+    /// the field are the grid fields had when they started there (from its right for a mirrored
+    /// copy), in its order, and so are those rows laid out from any other of their holes.
     #[test]
-    fn perforation_grid_matches_uncached_region_contains_bit_for_bit() {
-        fn ref_perforation_grid(regions: &[Region2], avoid: &[Region2], p: &SheetPerforation) -> Vec<Vec2> {
+    fn rows_run_on_both_ways_from_where_they_are_laid_out() {
+        fn corner_grid(regions: &[Region2], avoid: &[Region2], p: &SheetPerforation, from_right: bool) -> Vec<Vec2> {
             let zones = avoid;
             let clear = p.diameter / 2.0 + p.margin;
             let mut segs: Vec<(Vec2, Vec2)> = Vec::new();
@@ -1587,7 +1614,7 @@ mod tests {
                 let shift = if !p.square && row % 2 == 1 { p.pitch / 2.0 } else { 0.0 };
                 let mut step = 0.0;
                 while flo.x + clear + shift + step <= fhi.x - clear + 1e-9 {
-                    let x = if p.from_right { fhi.x - clear - shift - step } else { flo.x + clear + shift + step };
+                    let x = if from_right { fhi.x - clear - shift - step } else { flo.x + clear + shift + step };
                     let c = Vec2::new(x, y);
                     let (i, j) = idx(x, y);
                     let near = grid.get(j * nx + i).map(Vec::as_slice).unwrap_or(&[]);
@@ -1622,20 +1649,32 @@ mod tests {
         let outline = vec![Region2 { outer: rect(8.0, 8.0, 112.0, 72.0), holes: vec![Loop2::circle(Vec2::new(30.0, 60.0), 6.0).reversed()] }];
 
         for (square, from_right, with_outline) in [(false, false, false), (true, false, false), (false, true, true), (true, true, true)] {
-            let perf = SheetPerforation {
-                feature: 1,
-                diameter: 3.0,
-                pitch: 6.0,
-                margin: 2.0,
-                square,
-                from_right,
-                outline: with_outline.then(|| outline.clone()),
-                model: false,
-            };
-            let got = perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
-            let want = ref_perforation_grid(std::slice::from_ref(&panel), &avoid, &perf);
-            assert!(!got.is_empty(), "expected non-empty perforation grid");
-            assert_eq!(got, want, "square={square} from_right={from_right} with_outline={with_outline}");
+            let outline = with_outline.then(|| outline.clone());
+            let b = perforated_box(std::slice::from_ref(&panel), &avoid, outline.as_deref());
+            let (x, along) = if from_right { (b.max.x - 3.5, Vec2::new(-1.0, 0.0)) } else { (b.min.x + 3.5, Vec2::X) };
+            let rows = PerforationRows { at: Vec2::new(x, b.min.y + 3.5), along, across: Vec2::Y };
+            let perf = SheetPerforation { feature: 1, diameter: 3.0, pitch: 6.0, margin: 2.0, square, rows, outline, model: false };
+            let want = corner_grid(std::slice::from_ref(&panel), &avoid, &perf, from_right);
+            assert!(!want.is_empty(), "expected non-empty perforation grid");
+            // From the corner, from a hole five rows and seven places in, and from one past the
+            // field's far corner.
+            let row = if square { 6.0 } else { 3.0 * 3f64.sqrt() };
+            for (i, j) in [(0.0, 0.0), (7.5, 5.0), (40.0, 30.0)] {
+                let i = if square { f64::round(i) } else { i };
+                let at = rows.at + along * (6.0 * i) + Vec2::Y * (row * j);
+                let mut from = SheetPerforation { rows: PerforationRows { at, ..rows }, ..perf.clone() };
+                let got = perforation_grid(std::slice::from_ref(&panel), &avoid, &from);
+                assert_eq!(got.len(), want.len(), "square={square} from_right={from_right} with_outline={with_outline} from {i}, {j}");
+                assert!(got.iter().zip(&want).all(|(a, b)| a.dist(*b) < 1e-9), "square={square} from_right={from_right} from {i}, {j}");
+                // A flat longer to the left and below leaves every hole where it is.
+                from.outline = Some(vec![Region2 { outer: rect(-50.0, -40.0, 112.0, 72.0), holes: Vec::new() }]);
+                let more = Region2 { outer: rect(-50.0, -40.0, 120.0, 80.0), holes: panel.holes.clone() };
+                let longer = perforation_grid(std::slice::from_ref(&more), &avoid, &from);
+                assert!(
+                    want.iter().all(|w| longer.iter().any(|l| l.dist(*w) < 1e-9) || w.x > 108.5 || w.y > 68.5),
+                    "square={square} from_right={from_right} from {i}, {j}"
+                );
+            }
         }
     }
 }

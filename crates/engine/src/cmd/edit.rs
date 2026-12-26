@@ -6728,6 +6728,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *form_half_walls = Some(saved.clone());
     }
+    // A perforation's rows stay where they start on their panel.
+    if let (FeatureKind::SheetPerforate { start: before, .. }, FeatureKind::SheetPerforate { start, .. }) = (&old.kind, &mut new.kind) {
+        *start = *before;
+    }
     // A perforation keeps its outline through an edit that names no sketch (the Perforate dialog has no outline).
     if let (FeatureKind::SheetPerforate { sketch: Some(before), profiles: picked, .. }, FeatureKind::SheetPerforate { sketch, profiles, .. }) =
         (&old.kind, &mut new.kind)

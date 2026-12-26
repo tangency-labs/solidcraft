@@ -3744,7 +3744,8 @@ pub enum FeatureKind {
     /// whole flat sheet, or inside the closed profiles of `sketch` when it is given, kept `margin` (default: the
     /// diameter) clear of its edges, cut-outs, bend zones and the outline. Stored like a cosmetic thread: the holes go
     /// to the flat pattern, the DXF and the measured volume, not into the B-rep, so a panel can carry tens of thousands
-    /// of them.
+    /// of them. The grid is laid out from the panel the flat is taken from, or from the outline's corner, and runs on
+    /// over every bend.
     SheetPerforate {
         #[walk(length = "Diameter")]
         diameter: Expr,
@@ -3768,6 +3769,13 @@ pub enum FeatureKind {
         /// pattern, its DXF and the measured mass only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cut: Option<String>,
+        /// Where the field's rows start from the lower left corner of its outline or, for a field
+        /// over the whole sheet, of the panel the flat is taken from: along the rows and across
+        /// them (mm). A new field's start there. None only until a design saved before fields kept
+        /// it is opened: its rows then start where they did (see
+        /// `Document::with_perforation_starts`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<[f64; 2]>,
     },
     /// Fold a sheet along a line on one of its flat faces: a sketch line (followed when the
     /// sketch changes), else the points `a`, `b`.
