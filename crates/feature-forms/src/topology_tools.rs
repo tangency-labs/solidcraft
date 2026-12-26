@@ -1,5 +1,6 @@
 //! Bounded quad topology tools independent of document and viewport state.
 use super::{Cage, Result, bad, key, symmetry::Symmetry};
+use cad_geom::{loop_flatten::newell_plane, plane_geom::farthest_from_plane, ring::Ring};
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -110,6 +111,36 @@ pub(super) fn bridge_strands(first: usize, second: usize) -> Result<Vec<[usize; 
         .collect()
 }
 
+/// How many points a [`BridgeOptions::offset`] turns a boundary of `count` points on: a whole
+/// turn is no turn.
+pub(super) fn bridge_turn(count: usize, offset: i64) -> Result<usize> {
+    let whole = i64::try_from(count).map_err(|_| bad("bridge boundary budget exceeded"))?;
+    let turn = offset.checked_rem_euclid(whole).ok_or_else(|| bad("empty bridge boundary"))?;
+    usize::try_from(turn).map_err(|_| bad("invalid bridge offset"))
+}
+
+/// The faces of a bridge of `segments` rows from ring `a` to ring `b`, both running the same way
+/// round, and the strands its rings lie along, as the two points each strand joins. The rows of
+/// points are the two rings and between them `segments - 1` rings of new points, which have as
+/// many points as the ring with fewer: ring `r` is the points `first_new + r * strands + s`, one
+/// on each strand `s`, counted from `a`. One row of faces has no strands.
+pub(super) fn bridge_rows(a: &[usize], b: &[usize], segments: usize, first_new: usize) -> Result<(Vec<[usize; 2]>, Vec<Vec<usize>>)> {
+    let mut strands = Vec::new();
+    let mut rows = vec![a.to_vec()];
+    if segments > 1 {
+        strands = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
+        for ring in 0..segments - 1 {
+            rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
+        }
+    }
+    rows.push(b.to_vec());
+    let mut faces = Vec::new();
+    for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
+        bridge_row(near, far, &mut faces);
+    }
+    Ok((strands, faces))
+}
+
 impl Cage {
     /// Split a closed base cage along a separating seam, with independent
     /// compact controls on each new free boundary.
@@ -178,6 +209,67 @@ impl Cage {
         let first = parts.pop().ok_or_else(|| bad("missing first seam region"))?;
         Ok([first, second])
     }
+    /// `ring` (points of `other`) turned to start where its points lie nearest to those of `a`, and
+    /// the sum of the squared distances there.
+    fn nearest_pairing(&self, a: &[usize], other: &Self, ring: &[usize]) -> Result<(Vec<usize>, f64)> {
+        let mut best = (0, f64::INFINITY);
+        for offset in 0..ring.len() {
+            let mut score = 0.0;
+            for (&v, &w) in a.iter().zip(ring.iter().cycle().skip(offset)) {
+                score += (self.point(v)? - other.point(w)?).len2();
+            }
+            if score < best.1 {
+                best = (offset, score);
+            }
+        }
+        let mut ring = ring.to_vec();
+        ring.rotate_left(best.0);
+        Ok((ring, best.1))
+    }
+    /// Whether the seam halfway between the paired rings `a` and `b` encloses next to nothing beside
+    /// the openings. Between two openings that meet at an angle it encloses the sine of half that
+    /// angle, so 5 % is an angle of about 6 degrees.
+    fn seam_folds_flat(&self, a: &[usize], other: &Self, b: &[usize]) -> Result<bool> {
+        let first = a.iter().map(|&v| self.point(v)).collect::<Result<Vec<_>>>()?;
+        let second = b.iter().map(|&v| other.point(v)).collect::<Result<Vec<_>>>()?;
+        let seam: Vec<_> = first.iter().zip(&second).map(|(&p, &q)| (p + q) * 0.5).collect();
+        let area = |ring: Vec<Vec3>| Ring::new(ring).area_vector().len();
+        Ok(area(seam) < 0.05 * area(first).min(area(second)))
+    }
+    /// Whether the faces joined to the free `edge` all lie in the plane of its opening `ring`: a flat
+    /// sheet has no inside, so turning it over changes nothing but its winding.
+    fn is_flat_beside(&self, ring: &[usize], edge: [usize; 2]) -> Result<bool> {
+        let ring = ring.iter().map(|&v| self.point(v)).collect::<Result<Vec<_>>>()?;
+        let Some((centre, normal)) = newell_plane(&ring) else { return Ok(false) };
+        let size = ring.iter().map(|&p| (p - centre).len()).fold(0.0, f64::max);
+        let mut sheet = Vec::new();
+        for id in self.faces_joined_to(edge)? {
+            for &v in self.faces.get(id).ok_or_else(|| bad("missing Weld face"))? {
+                sheet.push(self.point(v)?);
+            }
+        }
+        Ok(farthest_from_plane(centre, normal, sheet).is_some_and(|(distance, ..)| distance <= 1e-6 * size))
+    }
+    /// The faces that reach `edge` across shared edges.
+    fn faces_joined_to(&self, edge: [usize; 2]) -> Result<BTreeSet<usize>> {
+        let topology = self.topology()?;
+        let mut neighbours: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for e in &topology.edges {
+            if let [f, g] = *e.faces.as_slice() {
+                neighbours.entry(f).or_default().push(g);
+                neighbours.entry(g).or_default().push(f);
+            }
+        }
+        let seed = topology.lookup.get(&key(edge[0], edge[1])).and_then(|&id| topology.edges.get(id));
+        let mut pending = seed.ok_or_else(|| bad("select a free boundary edge on each Form"))?.faces.clone();
+        let mut joined = BTreeSet::new();
+        while let Some(face) = pending.pop() {
+            if joined.insert(face) {
+                pending.extend(neighbours.get(&face).into_iter().flatten());
+            }
+        }
+        Ok(joined)
+    }
     /// Join equal free openings by identifying their controls; no extra faces
     /// are introduced. Both cages must already use the same coordinate frame.
     pub fn weld_openings(&self, other: &Self, first_edge: [usize; 2], second_edge: [usize; 2]) -> Result<Self> {
@@ -197,18 +289,19 @@ impl Cage {
         if a.len() != b.len() || a.len() > 256 {
             return Err(bad("Weld requires equal openings within256 controls"));
         }
-        b.reverse();
-        let mut best = (0, f64::INFINITY);
-        for offset in 0..b.len() {
-            let mut score = 0.0;
-            for (i, &v) in a.iter().enumerate() {
-                score += (self.point(v)? - other.point(b[(i + offset) % b.len()])?).len2();
-            }
-            if score < best.1 {
-                best = (offset, score);
-            }
-        }
-        b.rotate_left(best.0);
+        // Matching outward windings run opposite ways around their openings, so `other`'s opening is
+        // reversed. Two openings wound the same way round (an open Form Face under a bottomless Box)
+        // pair unreversed instead, and the part of `other` that borders `b` is turned over so the
+        // welded cage keeps one winding (#40506).
+        let reversed: Vec<_> = b.iter().rev().copied().collect();
+        let (crossed, crossed_score) = self.nearest_pairing(&a, other, &reversed)?;
+        let (same_way, same_way_score) = self.nearest_pairing(&a, other, &b)?;
+        // How near the corners are doesn't settle it alone: two Forms that meet at a sharp angle
+        // are nearer unreversed too, but both already face outwards.
+        let flip = same_way_score < crossed_score
+            && (self.seam_folds_flat(&a, other, &crossed)? || self.is_flat_beside(&a, first_edge)? || other.is_flat_beside(&b, second_edge)?);
+        b = if flip { same_way } else { crossed };
+        let flipped_faces = if flip { other.faces_joined_to(second_edge)? } else { BTreeSet::new() };
         let mut out = self.clone();
         let mut remap: BTreeMap<_, _> = b.iter().copied().zip(a.iter().copied()).collect();
         for (&source, &target) in &remap {
@@ -221,8 +314,11 @@ impl Cage {
             }
         }
         let mut existing: BTreeSet<_> = self.faces.iter().map(|f| f.iter().copied().collect::<BTreeSet<_>>()).collect();
-        for face in &other.faces {
-            let face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+        for (face_id, face) in other.faces.iter().enumerate() {
+            let mut face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+            if flipped_faces.contains(&face_id) {
+                face.reverse();
+            }
             if !existing.insert(face.iter().copied().collect()) {
                 return Err(bad("Weld would create faces with identical controls"));
             }
@@ -358,7 +454,16 @@ impl Cage {
     /// The weld of the groups [`Cage::groups_within`] found, refused in words where it would not
     /// leave a valid cage or would put two points of one face at the same place.
     fn weld_groups_within(&self, groups: &[Vec<usize>], distance: f64) -> Result<(Self, BTreeMap<usize, usize>)> {
-        let (cage, map) = self.weld_groups_with_map(groups).map_err(|error| {
+        let weld = || {
+            self.validate()?;
+            let centred = |group: &Vec<usize>| {
+                let set = self.weld_selection(group)?;
+                let centre = self.weld_centre(&set)?;
+                Ok((set, centre))
+            };
+            self.weld_groups_with_map(&groups.iter().map(centred).collect::<Result<Vec<_>>>()?)
+        };
+        let (cage, map) = weld().map_err(|error| {
             bad(&format!(
                 "welding the points within {distance} mm would not leave a valid cage ({}); the faces on both sides of a seam must run the same \
                  way round and meet along whole edges",
@@ -604,10 +709,18 @@ impl Cage {
     /// then has four sides (see [`bridge_cells`]). The points of both openings keep their places and
     /// numbers; the rings of [`BridgeOptions::segments`] are new points after them.
     pub fn bridge_with(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<Self> {
+        let (a, mut b) = self.bridge_loops(vertices, options)?;
+        self.bridge_paired(&a, &mut b, options.offset)?;
+        let (strands, faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
+        self.with_bridge(self.bridge_rings(&strands, options)?, faces)
+    }
+    /// The two boundaries a bridge joins, the second one against its winding. Refuses what
+    /// `options` cannot be.
+    pub(super) fn bridge_loops(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<(Vec<usize>, Vec<usize>)> {
         let loops = self.boundary_loops()?;
         let first = loops.iter().position(|l| l.contains(&vertices[0])).ok_or_else(|| bad("pick the first boundary"))?;
         let second = loops.iter().position(|l| l.contains(&vertices[1])).ok_or_else(|| bad("pick the second boundary"))?;
-        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?;
+        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?.clone();
         let mut b = loops.get(second).ok_or_else(|| bad("missing second boundary"))?.clone();
         if first == second || a.len() > 256 || b.len() > 256 {
             return Err(bad("bridge requires separate compatible boundaries within256 controls"));
@@ -626,6 +739,11 @@ impl Cage {
             return Err(bad(&format!("Bridge takes a blend from 0 to 1, not {}", options.blend)));
         }
         b.reverse();
+        Ok((a, b))
+    }
+    /// Turns `b` to its nearest pairing with `a`, of equally near ones the least turn, and on by
+    /// `offset` points.
+    pub(super) fn bridge_paired(&self, a: &[usize], b: &mut [usize], offset: i64) -> Result<()> {
         let mut best = None;
         for shift in 0..b.len() {
             let mut score = 0.0;
@@ -638,29 +756,24 @@ impl Cage {
         }
         let nearest = best.ok_or_else(|| bad("empty bridge boundary"))?.0;
         // The nearest pairing, turned by the offset: a whole turn is no turn.
-        let count = i64::try_from(b.len()).map_err(|_| bad("bridge boundary budget exceeded"))?;
-        let turn = usize::try_from(options.offset.rem_euclid(count)).map_err(|_| bad("invalid bridge offset"))?;
-        let turned = (nearest + turn) % b.len();
+        let turned = (nearest + bridge_turn(b.len(), offset)?) % b.len();
         b.rotate_left(turned);
+        Ok(())
+    }
+    /// Where the points of a bridge's rings lie, ring by ring and in each ring strand by strand
+    /// (the kernel's `form_cage::bridge`). One row of faces has no strands and no rings.
+    pub(super) fn bridge_rings(&self, strands: &[[usize; 2]], options: BridgeOptions) -> Result<Vec<Vec3>> {
+        if strands.is_empty() {
+            return Ok(Vec::new());
+        }
+        solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, strands, options.segments, options.blend)
+            .map_err(|error| bad(&error.to_string()))
+    }
+    /// This cage with more points after its own, and more faces.
+    pub(super) fn with_bridge(&self, points: Vec<Vec3>, faces: Vec<Vec<usize>>) -> Result<Self> {
         let mut out = self.clone();
-        // The rows of points from the first opening to the second: the openings, and between them
-        // the rings, which have as many points as the opening with fewer.
-        let mut rows = vec![a.clone()];
-        if options.segments > 1 {
-            let strands: Vec<[usize; 2]> = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
-            let rings =
-                solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, &strands, options.segments, options.blend)
-                    .map_err(|error| bad(&error.to_string()))?;
-            let first_new = out.points.len();
-            out.points.extend(rings);
-            for ring in 0..options.segments - 1 {
-                rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
-            }
-        }
-        rows.push(b);
-        for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
-            bridge_row(near, far, &mut out.faces);
-        }
+        out.points.extend(points);
+        out.faces.extend(faces);
         out.edit_budget()?;
         out.finish_edit()
     }

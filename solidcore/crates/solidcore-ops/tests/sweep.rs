@@ -6436,7 +6436,7 @@ fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
             joins: vec![false; 4],
         })
         .collect();
-    let runs = loft_runs(&sections, true, true).unwrap();
+    let runs = loft_runs(&sections, true, true, true).unwrap();
     let curves: Vec<Vec<Curve>> = runs
         .iter()
         .map(|s| {
@@ -8746,4 +8746,71 @@ fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
         let got = b.volume(1e-10).unwrap();
         assert!((got - want).abs() < 1e-7, "{h}: {got}, not {want}");
     }
+}
+
+/// #38068: a box lofted between two 8 by 8 squares 5 apart, one side of each a cubic along its
+/// straight line that runs evenly to 3/4 of its parameter and then up to `0.2 * 4 / 9` ahead
+/// (control points at 8 times the means of three neighbouring knots, the fifth moved on by 0.2,
+/// whose basis function reaches 4/9). Its trims on the flat ends were even all along, 0.089 mm
+/// off it, and a fine mesh was refused. The volume is `8 * 8 * 5`, whatever the pace.
+#[test]
+fn a_loft_s_flat_ends_are_trimmed_at_their_edges_parameters() {
+    use solidcore_ops::pcurve::{eval, surface_points, EdgePointEval};
+    use solidcore_record::brep::Loop;
+    rig_fixes();
+    let section = |z: f64| {
+        let xs = [0.0, 2.0, 4.0, 20.0 / 3.0, 22.0 / 3.0 + 0.2, 8.0];
+        vec![
+            Curve::Nurbs {
+                degree: 3,
+                points: xs.map(|x| [x, 0.0, z, 1.0]).to_vec(),
+                knots: vec![0.0, 0.0, 0.0, 0.0, 0.75, 0.75, 1.0, 1.0, 1.0, 1.0],
+            },
+            line([8.0, 0.0, z], [8.0, 8.0, z]),
+            line([8.0, 8.0, z], [0.0, 8.0, z]),
+            line([0.0, 8.0, z], [0.0, 0.0, z]),
+        ]
+    };
+    let b = loft(&[section(0.0), section(5.0)], 1, true).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let volume = b.volume(1e-10).unwrap();
+    assert!((volume - 320.0).abs() < 1e-7, "{volume}");
+    let (record, _) = b.to_record().unwrap();
+    let apart = |a: [f64; 3], b: [f64; 3]| {
+        (0..3)
+            .map(|i| (a[i] - b[i]) * (a[i] - b[i]))
+            .sum::<f64>()
+            .sqrt()
+    };
+    // how far the edges run from an even pace: the loft must have kept it for this to test it
+    let mut uneven = 0.0_f64;
+    for (f, face) in record.faces.iter().enumerate() {
+        for ring in &face.loops {
+            let Loop::Edges { edges } = ring else {
+                panic!("face {f}: a vertex loop");
+            };
+            for u in edges {
+                let edge = &record.edges[u.edge as usize];
+                let curve = EdgePointEval::new(edge.parameters()).unwrap();
+                let [t0, t1] = edge.interval;
+                let (a, z) = (curve.point(t0).unwrap(), curve.point(t1).unwrap());
+                for i in 0..=96 {
+                    let along = f64::from(i) / 96.0;
+                    let t = (t0 + (t1 - t0) * along).min(t1);
+                    let on_edge = curve.point(t).unwrap();
+                    let uv = eval(&u.pcurve, t).unwrap();
+                    let lifted = surface_points(face.parameters(), &[uv]).unwrap()[0];
+                    let gap = apart(lifted, on_edge);
+                    assert!(
+                        gap <= record.tolerance,
+                        "face {f}, edge {}, t = {t}: {gap} mm",
+                        u.edge
+                    );
+                    let even = [0, 1, 2].map(|i| a[i] + (z[i] - a[i]) * along);
+                    uneven = uneven.max(apart(on_edge, even));
+                }
+            }
+        }
+    }
+    assert!((uneven - 0.2 * 4.0 / 9.0).abs() < 1e-4, "{uneven}");
 }

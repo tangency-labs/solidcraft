@@ -303,6 +303,16 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     format!("{}…", s.get(..end).unwrap_or_default())
 }
 
+/// A refusal, cut where it quotes the caller, whose value or key may be long. When it refuses a
+/// name (`unknown`), the names the parser expected after that are the command's own and are what
+/// the caller needs, so they stay whole (the paper sizes, the settings a drawing view takes).
+/// Any other message is cut as one: the caller's own text may hold the same words.
+fn truncate_refusal(message: &str, unknown: bool) -> String {
+    let split = unknown.then(|| message.rsplit_once(", expected ")).flatten();
+    let Some((quoted, expected)) = split else { return truncate(message, MAX_MESSAGE_LEN) };
+    truncate(&format!("{}, expected {expected}", truncate(quoted, MAX_MESSAGE_LEN)), MAX_WHOLE_LEN)
+}
+
 /// The allowed key closest to `key`, when it is close enough to be a likely typo. Keys are
 /// short, so short keys may be one edit away at most (`x` is not a typo of `to`).
 fn nearest(key: &str, allowed: &BTreeSet<String>) -> Option<String> {
@@ -367,6 +377,8 @@ pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> 
         // cap, since the contract also checks keys the handler ignores (`side` without `thin`).
         return Issue { path, message: truncate(complete, MAX_WHOLE_LEN), suggestion: None };
     }
+    // serde's two refusals of a name, which end in the names it knows.
+    let unknown = inner.starts_with("unknown field `") || inner.starts_with("unknown variant `");
     let message = if let Some(field) = inner.strip_prefix("missing field `").and_then(|r| r.split('`').next()) {
         let at = if path.is_empty() { field.to_string() } else { format!("{path}.{field}") };
         return Issue { path: at.clone(), message: truncate(&format!("`{at}` is required"), MAX_MESSAGE_LEN), suggestion: None };
@@ -387,8 +399,7 @@ pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> 
     } else {
         format!("`{path}`: {inner}")
     };
-    // serde quotes the caller's value, which may be long.
-    Issue { path, message: truncate(&message, MAX_MESSAGE_LEN), suggestion: None }
+    Issue { path, message: truncate_refusal(&message, unknown), suggestion: None }
 }
 
 /// serde's name for what it expected, in the words a user of the command reads (`f64` is "a number").

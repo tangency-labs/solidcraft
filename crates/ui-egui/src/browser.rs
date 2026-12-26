@@ -699,6 +699,11 @@ impl TreeState {
 
     fn remember(&mut self, key: &str) {
         self.content.current_mut().remember(key);
+        self.name_row(key);
+    }
+
+    /// Note a row's key by its identity in the panel, for a Shift range that names it.
+    pub(crate) fn name_row(&mut self, key: &str) {
         self.node_keys.entry(node_id(key)).or_insert_with(|| key.to_owned());
     }
 }
@@ -1697,6 +1702,13 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool
         }
     }
     true
+}
+
+/// The joints whose rows these are, in the rows' order: the design's Joints folder keys a row
+/// `joint:<id>`, a placement's `<folder>/joint:<id>` ([`TreeState::name_row`]).
+pub(crate) fn joints_of_rows(app: &SolveApp, rows: &[NodeId]) -> Vec<u64> {
+    let key = |row: &NodeId| app.tree.node_keys.get(row);
+    rows.iter().filter_map(key).filter_map(|k| k.rsplit('/').next()?.strip_prefix("joint:")?.parse().ok()).collect()
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
@@ -4814,6 +4826,18 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     for name in saved {
         let shown = saved_section_shown(app, &name);
         let key = format!("saved_section:{name}");
+        let stale = app
+            .session
+            .doc
+            .saved_sections
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.planes.iter().filter_map(|p| p.attachment.as_ref()).find(|a| a.stale))
+            .map(|a| crate::ui_kit::StatusTip {
+                head: app.session.section_support_label(&a.support),
+                warning: Some(tr!("section.stale").into()),
+                ..Default::default()
+            });
         let r = node_row(
             rows,
             Spec { key: &key, ..Default::default() },
@@ -4825,6 +4849,8 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
                 name: true,
                 rename: true,
                 dim: !shown || !folder_shown,
+                status: stale.as_ref().map(|_| Status::Warning),
+                status_tip: stale.as_ref(),
                 ..Default::default()
             },
         );

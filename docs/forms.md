@@ -62,11 +62,33 @@ and segments, or **CAD diagnostics** to run a CAD check.
    wall, soft selection works while its influence stays clear of the wall's two
    outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
+   **Snap to points** lands a moving point exactly on another point once the
+   pointer brings the two within a few pixels: another point of the Form, a
+   corner, edge middle or centre of a shown body (the points Move and Measure
+   offer), or a point of a shown sketch, on every shown copy of its component
+   and only on curves the view draws (not hidden construction or projected
+   geometry). The point it landed on is marked as a
+   snap point. The point that lands is the one shown on the surface; its cage
+   point moves as far as the surface needs. With **Edit** set to **Cage**, the
+   dragged cage point itself lands, on another cage point or on the bodies and
+   sketches. It applies to drags in the view
+   plane and to the gizmo's centre ball, and a point in reach wins over Snap
+   translations; arrows, plane squares and Shift extrusion keep their step
+   snapping. The moving points are those that take the whole move and land
+   where they are pulled (not frozen points, the fixed rim handles of a Form
+   Surface, points on a mirror plane, or a point moved together with its mirror
+   image) and, unless the gizmo turns about a custom pivot or the Form is
+   symmetric or a frozen point or fixed rim handle is selected, the middle of
+   the selection; every such point is tried, however large the selection.
+   The Form's points the move carries along are no targets: the moved points
+   and, except in Cage, those sharing a face with one (two faces out with a
+   Match, in Cage too), and on a
+   refined Form, whose coarser levels spread a move further, none of its points.
    **Snap scale** scales in whole steps of its increment (0.1 by default) from 1,
    along each scaled axis or uniformly with the centre handle; an axis that is not
    scaled stays at 1, and a factor that would step to zero or below takes the
-   smallest positive step. Its increment is frozen until release too. Both are off
-   by default.
+   smallest positive step. Its increment is frozen until release too. All three
+   are off by default.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
    evaluated cap or rim displacement as Shift-drag. Each accepted action creates
@@ -94,9 +116,16 @@ and segments, or **CAD diagnostics** to run a CAD check.
    reason on hover, on a Form Surface, whose points lie on the face already, and
    on a Form with a cap, a collapsed edge or an extruded trim wall, which no
    control point holds. The choice lasts for the session and is not saved in the design.
+   With Edit on Cage, **Cage only**, under More → Display, draws the faces of the cage, flat,
+   in place of the smooth surface, for a look at the cage's own shape while you work on it.
+   The faces are drawn as they are picked, and what they hide counts as behind the Form.
+   The surface's lines and the preview edges are not drawn, and a Join, Cut or Intersect
+   preview waits. The surface is drawn instead while an insertion tool or a tool's options
+   are open, or while a Shift-drag previews an extrusion, and with Edit on Surface. The choice
+   stays through those, lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
-   Insert Point needs symmetry off; on a symmetric Form its card has a button for that.
+   Insert Point needs circular symmetry off; on a circular Form its card has a button for that.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
    Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
@@ -393,11 +422,12 @@ and a bump of the rim cannot grow. A round rim with unevenly spaced points
 loses a little size, because its points slide on those straight edges; evenly
 spaced it does not move. Where a rim or crease turns by more than 75 degrees
 it has a corner, and the point there stays, like the corners of a rectangular
-hole. Sheet corners, crease ends, points where creases meet, sharp points and
-the rim of a Form Surface stay too. The rim of a capped opening is a rim, and
-the cap follows it. With soft selection on, the points it reaches move by
-their weights, 256 points at most. With symmetry on, the mirror image of each
-point moves with it.
+hole. Sheet corners, crease ends, points where creases meet, sharp points,
+frozen points and the rim of a Form Surface stay too; the points beside a
+frozen point take it into their average where it is. The rim of a capped
+opening is a rim, and the cap follows it. With soft selection on, the points it
+reaches move by their weights, 256 points at most. With symmetry on, the mirror
+image of each point moves with it.
 
 **Move control points** is on when Smooth opens, whatever the section has.
 With it off the surface points move, and SolidCraft solves for the control
@@ -587,6 +617,65 @@ it off.
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
+With symmetry on, the tools that change the layout take the copies of what is
+picked along, in the same Undo step, or say why they cannot:
+
+- **Insert Point**, with mirror symmetry, inserts the mirrored chain too. Where
+  the chain and its mirror image cut the same edge, the point goes midway
+  between the two places, as two moved partners meet midway: on an edge that
+  crosses the mirror plane that is its middle, wherever it was picked. A chain
+  that is its own mirror image, as one along the mirror plane, is inserted once.
+  Circular symmetry refuses Insert Point.
+- **Bridge** between two boundaries on one side of the mirror plane also bridges
+  their mirror images, and between two boundaries of one sector those of every
+  sector. A boundary and its own mirror image are joined across the plane, each
+  point to its partner. Two boundaries on different sides of the plane that are
+  not each other's image are refused: the bridge and its image would cross in
+  the plane. Two boundaries that each are their own copy, as two openings
+  across the mirror plane or around the axis, get the shortest bridge that is
+  its own copy; when no such bridge exists, as between a square and one turned
+  by 45 degrees, Bridge is refused. So is a bridge from a boundary that is its
+  own copy to one that is not. Around an axis the copies of a bridge are not
+  tested against each other: between boundaries far apart around the axis they
+  can cross, so pick two of one sector.
+
+  Segments, Blend, Twist and different point counts work with symmetry on.
+  The picked pair is bridged as it is without symmetry, and every copy gets
+  the copy of that bridge: its rings at the mirrored or turned places, and
+  with a mirror its twist the other way round. So with a twist the side on
+  which the two boundaries are picked matters. A bridge that is its own copy
+  keeps its ring points in pairs of partners; a ring point that is its own
+  partner lies in the mirror plane or on the axis, as the middle ring of a
+  bridge from a boundary to its mirror image does. There a twist turns the
+  shortest bridge that is its own copy, and one that leaves no such bridge
+  is refused with the twists that keep the symmetry: between two openings
+  across the mirror plane that is no twist and, where half a turn is a whole
+  number of points, half a turn; around an axis every twist. Where two such
+  openings differ in point count, both are turned until the faces that take
+  two edges of the larger one lie where their copies lie, and of those
+  bridges the one with the shortest edges between the openings is made. Ring
+  points that would lie in one place, as those of two rows twisted by half a
+  turn that cross in the middle, are refused, since partners are found by
+  position.
+- **Collapse points** on an unrefined Form welds the copies of the selected
+  points too, each group at the mirrored or turned place. Points that meet their
+  own copies (a point and its partner, or a point on the plane or the axis with
+  one beside it) are welded with all those copies into one point on the plane or
+  the axis. Points on both sides of the mirror plane that are not partners are
+  refused, as their weld and its image would cross in the plane; around an axis
+  that is not tested. A weld that would put a point where another point of the
+  Form lies is refused, since partners are found by position; so is, around an
+  axis, one that would leave several welded points in one place on it.
+
+With symmetry on, **Weld** of another Form keeps it when the joined cage still
+has it, as when the other Form continues both sides alike. **Unweld** keeps it
+when the seam leaves two separate Forms that each have it, as a ring around a
+fuselage does that crosses the mirror plane. Any other Weld or Unweld turns
+symmetry off: a cut along the mirror plane, or one that leaves both parts in one
+Form, where the seam points lie in the same places twice. The tool says so
+before and after Apply, the command replies `symmetry_off: true`, and one Undo
+brings the symmetry back.
+
 A saved circular symmetry has to be the cage's own: every point's partner one
 sector further around, with the faces and creases to match. A design in which
 it is not, which no command writes, opens with that Form's symmetry turned off
@@ -597,12 +686,12 @@ and a warning that names the Form.
 **Freeze** in the Edit Form panel freezes the selected points; a selected edge
 or face freezes its points. Frozen points are drawn in their own colour and keep
 their place while you shape the rest: drags, numeric moves, Flatten or
-Straighten and Pull move only the other selected points, and soft selection
-holds them like the rim of a Form Surface. On a refined Form, a frozen point
-that a moved coarser point would carry along is held where it is. Freezing holds
-control points, not the surface: the surface through a frozen point still
-follows its free neighbours, and an edit that adds faces at a frozen point keeps
-the point but changes the surface there.
+Straighten, Smooth and Pull move only the points that are not frozen, and soft
+selection holds them like the rim of a Form Surface. On a refined Form, a frozen
+point that a moved coarser point would carry along is held where it is.
+Freezing holds control points, not the surface: the surface through a frozen
+point still follows its free neighbours, and an edit that adds faces at a frozen
+point keeps the point but changes the surface there.
 
 A tool that would move or remove a frozen point, such as Delete of its face, a
 Weld that merges it, Make symmetric or Make circular where it has to move it or
@@ -698,6 +787,27 @@ partitioning the result into selectable CAD cells. Form Pipe follows sketch
 curves or CAD edges, with per-chain overrides, closed loops and supported
 junctions. Sculpting a pipe freezes its cage until explicit regeneration
 replaces it.
+
+Form Pipe finishes the free ends of its path, the ends no other segment meets,
+as **Start** and **End** say: Start where a segment's path begins, End where it
+stops. On one curve the start is where the curve begins; the panel marks the
+start of the selected segment with a dot. **Soft**, the default and the only
+end before, closes an end with one grid of quads that the surface rounds off.
+**Flat** puts the same grid behind a sharp rim, so the end is a flat face.
+**Round** bends the grid onto a half sphere of the pipe's diameter, and
+**Point** draws it into a cone one radius long, to a tip that stays sharp for
+three subdivision levels and is then rounded off a little, so Finish can fit it:
+at the default 0.05 mm it did on pipes of 10, 20, 40 and 80 mm diameter, and
+of 160 mm at subdivision level 5, the sizes measured. Each grid is 2 by 2
+quads at one section segment, 4 by 4 at two, and its middle point has four
+edges whatever the number. Round and Point reach one radius beyond the end of
+the path with their controls; Soft and Flat end at it.
+The surface goes less far than the controls: at one section segment a Point
+reaches about 0.85 of a radius and a Round 0.44, more with more section
+segments. **Open** leaves the end open, and the pipe finishes
+to a surface. A closed loop has no ends, and an end at a junction joins the
+other segments there, so neither reads Start or End. The `form.pipe` command
+takes them as `start` and `end`: `soft`, `flat`, `round`, `point` or `open`.
 
 Form Extrude starts a Form from one closed, flat profile of sketch curves or
 CAD edges and moves it along the normal of its plane: a sketch's own normal,
@@ -800,12 +910,14 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
-- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
-  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Circular symmetry also refuses Match and refined Insert Loop, and does not
-  keep a mirror inside each sector. With as many sectors as faces around the
-  axis, a side face touches its own copies, so it extrudes along the axis only.
-  Make symmetric and Make circular do not add or remove points.
+- With symmetry on, refined Unweld, the `unweld` tool of
+  `form.prototype.topology` (it detaches faces, for scripts), refined Erase and
+  Fill, refined Collapse, New cap, derived caps, trim walls and Form Surface
+  stay unavailable. Circular symmetry also refuses Match, Insert Point and
+  refined Insert Loop, and does not keep a mirror inside each sector. With as
+  many sectors as faces around the axis, a side face touches its own copies, so
+  it extrudes along the axis only. Make symmetric and Make circular do not add
+  or remove points.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its
