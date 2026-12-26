@@ -1662,6 +1662,7 @@ impl SavedModel {
                 cut_splits: BTreeMap::new(),
                 // Said by the command that made the grid, not on opening.
                 slow_cuts: BTreeMap::new(),
+                past_holes: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -2724,7 +2725,9 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
 
 /// The family every evaluated feature of `kind` names in its tag, for work no routed kernel
 /// operation marks, so a tag saved before it was named leaves it out (an empty tag holds under
-/// every later build): a sketch's solve; Delete Face's face removal; a sheet metal conversion,
+/// every later build): a sketch's solve; Delete Face's face removal; Parting Draft (whose flat-back
+/// path can accept already-tapered faces via `pull_side_facts` without calling `draft_faces` or
+/// splitting); a sheet metal conversion,
 /// which reads a modelled thread as a plain hole by deleting its faces; the surfaces, lofts,
 /// meshes and repairs made by operations the router did not mark before. The evaluation adds it to
 /// each such feature's tag, and a saved record of that kind whose tag leaves it out is not known
@@ -2746,6 +2749,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
     match kind {
         FeatureKind::Sketch { .. } => Some(Family::Sketch),
         FeatureKind::DeleteFace { .. }
+        | FeatureKind::PartingDraft { .. }
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
         | FeatureKind::SheetRecognize { .. } => Some(Family::Offset),
@@ -2774,6 +2778,10 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
+        // The copies of a path pattern stand on the path: along a 3D sketch arc or spline they
+        // follow the curve itself (the make family's `make-3d-path-exact-curves` entry), and a
+        // pattern's copies are moved, not made, so no operation of the kernel tags them.
+        FeatureKind::Pattern { pattern: crate::PatternKind::Path { .. }, .. } => Some(Family::Make),
         // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
         FeatureKind::SurfaceOffset { .. }
         | FeatureKind::SurfaceMatch { .. }
@@ -3306,6 +3314,43 @@ mod tests {
 
         // A feature of another kind needs no offset family: the fillet's tag holds without it.
         assert!(saved.records["features"][1]["results"].get("offset").is_none());
+    }
+
+    #[test]
+    fn opening_a_saved_cut_with_an_old_boolean_tag_rechecks_only_the_cut() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("saved cut validation");
+        for (corner, size, operation) in [("0", "20", Operation::NewBody), ("15", "10", Operation::Cut)] {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: std::array::from_fn(|_| crate::Expr::from(corner)),
+                    length: size.into(),
+                    width: size.into(),
+                    height: size.into(),
+                    centred: false,
+                    operation,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let mut saved = model.saved(&doc).unwrap();
+        let current = version(Family::Boolean);
+        assert_eq!(saved.records["features"][1]["results"]["boolean"], json!(current));
+        saved.records["features"][1]["results"]["boolean"] = json!(current - 1);
+        let kept = saved.up_to_first_changed(&doc).unwrap();
+        assert!(kept.records["features"][0].get("state").is_some());
+        assert!(kept.records["features"][1].get("state").is_none());
+        let rebuilt = Model::adopt(&doc, &kept).unwrap();
+        assert_eq!(rebuilt.last_recomputed, 1);
+        assert!(rebuilt.results.iter().all(|r| r.error.is_none()));
+        let fresh = rebuilt.saved(&doc).unwrap();
+        assert_eq!(fresh.records["features"][1]["results"]["boolean"], json!(current));
+        assert_eq!(Model::adopt(&doc, &fresh.up_to_first_changed(&doc).unwrap()).unwrap().last_recomputed, 0);
     }
 
     /// A box, then a 20 x 20 square sketched beside it and extruded: the sketch's id.
