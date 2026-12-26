@@ -83,6 +83,7 @@ web-time = { workspace = true }
 # gif, webp, bmp, tiff: pictures attached to an agent chat message (GIF and WebP go as they are,
 # BMP and TIFF as PNG).
 image = { workspace = true, features = ["jpeg", "ico", "gif", "webp", "bmp", "tiff"] }
+harfrust = { workspace = true }
 ttf-parser = { workspace = true }
 # Right-to-left interface text (Hebrew): the Unicode Bidirectional Algorithm puts translated
 # strings in display order, which egui does not do itself (MIT OR Apache-2.0).
