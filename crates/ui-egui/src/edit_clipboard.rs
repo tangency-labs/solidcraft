@@ -802,6 +802,8 @@ fn paste_cut(app: &mut SolveApp, (component, path): (u64, Vec<u64>)) -> bool {
 fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Vec<u64>)) -> bool {
     let mut made = Vec::new();
     let mut names = Vec::new();
+    // What a new copy leaves behind (a joint to a part not copied, an image): said with the paste.
+    let mut notices: Vec<String> = Vec::new();
     for path in app.copied_placements.clone() {
         let Some(placement) = app.session.occurrence_placement(&path).ok() else { continue };
         // Placed by that placement: a component placed more than once gets it in each.
@@ -815,6 +817,11 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
         };
         // A paste that can't be done (into itself) has said why.
         let Ok(out) = out else { return false };
+        for notice in out["notices"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !notices.iter().any(|n| n == notice) {
+                notices.push(notice.to_string());
+            }
+        }
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
             let path: Vec<u64> = base.iter().copied().chain([id]).collect();
             // Pasted components arrive folded.
@@ -829,7 +836,12 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     }
     let _ = app.run("select.set", json!({ "items": made }));
     let how = if new_copy { "a new copy" } else { "a new instance" };
-    app.set_status(format!("Pasted {how} of {}", names.join(", ")), false);
+    let done = format!("Pasted {how} of {}", names.join(", "));
+    if notices.is_empty() {
+        app.set_status(done, false);
+    } else {
+        app.set_status(format!("{done}. {}", notices.join("; ")), false);
+    }
     true
 }
 
