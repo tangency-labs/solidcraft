@@ -65,6 +65,23 @@ fn ok(h: &mut Harness) {
 }
 
 #[test]
+fn new_sketch_with_an_unresolved_spline_pair_leaves_the_disc_for_an_explicit_pick() {
+    let mut h = extrude_open();
+    crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
+    h.frames(2);
+    let sketch = h.app.session.active_sketch.unwrap();
+    crate::preselect_tests::draw_disc_beside_unresolved_splines(&mut h);
+    h.app.start("sketch.finish");
+    h.frames(3);
+    assert!(in_extrude(&h));
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.inputs[0].items.is_empty());
+    let disc = Sel::Profile { sketch, index: 0 };
+    d.pick(&h.app.session, disc.clone());
+    assert_eq!(d.inputs[0].items, [disc]);
+}
+
+#[test]
 fn new_sketch_with_two_profiles_comes_back_with_none_picked_and_ok_is_one_undo_step() {
     let mut h = extrude_open();
     let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());

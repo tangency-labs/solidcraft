@@ -22,6 +22,81 @@ fn make_params(mut h: Harness, axis: Value, extra: Value) -> Harness {
 }
 
 #[test]
+fn changing_only_the_revolve_angle_keeps_the_boundary_recovered_after_a_spline_cut() {
+    check_angle_edit_after_spline_cut(false);
+}
+
+#[test]
+fn changing_the_revolve_angle_keeps_a_recovered_boundary_in_a_mixed_pick() {
+    check_angle_edit_after_spline_cut(true);
+}
+
+fn check_angle_edit_after_spline_cut(mixed: bool) {
+    use solidcraft_engine::doc::{Document, ProfileSel};
+
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap()["sketch"].as_u64().unwrap();
+    for points in [[[0., 0.], [0.24, 0.48], [0.9, 0.02], [2., 0.]], [[2., 0.], [0.9, 0.018], [0.18, 0.36], [0., 0.]]] {
+        h.app.run("sketch.spline.control_point", json!({"points":points})).unwrap();
+    }
+    h.app.run("sketch.line", json!({"points":[[2,0],[1,3],[0,0]]})).unwrap();
+    let mut picks = vec![json!({"point":[1,0.7]})];
+    if mixed {
+        h.app.run("sketch.circle.center", json!({"center":[4,0.7],"radius":0.1})).unwrap();
+        picks.push(json!({"curves":["c1"]}));
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let params = json!({
+        "sketch":"S", "axis":{"origin":[-5,0,0],"dir":[0,1,0]}, "angle":"90 deg",
+        "operation":"new", "profiles":picks, "name":"Turn"
+    });
+    h.app.run("solid.revolve", params).unwrap();
+    let turn = h.app.session.doc.find_feature("Turn").unwrap();
+    let FeatureKind::Revolve { profiles, .. } = &turn.kind else { panic!("revolve") };
+    let saved = profiles.clone();
+    assert_eq!(matches!(saved, ProfileSel::Mixed { .. }), mixed);
+
+    // The closing line now cuts the first spline near its end. The same region
+    // needs only part of that spline, but the saved boundary still excludes holes.
+    h.app.run("sketch.edit", json!({"sketch":"S"})).unwrap();
+    h.app.run("sketch.move_point", json!({"point":"l1.end","to":[1,1.8]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sketch).unwrap();
+    assert!(solidcraft_engine::doc::profile_selection_indices(ss, &saved).is_err());
+    let (indices, notes) = solidcraft_engine::doc::profile_selection_indices_lenient(ss, &saved).unwrap();
+    assert_eq!(indices.len(), picks.len());
+    assert!(!notes.is_empty());
+    open(&mut h);
+    // A deliberate pick of the same regions still requests a new capture.
+    let mut explicit = h.app.dialog.clone().unwrap();
+    assert_eq!(explicit.inputs[0].items.len(), picks.len());
+    let pick = explicit.inputs[0].items[0].clone();
+    explicit.active = 0;
+    explicit.pick(&h.app.session, pick.clone());
+    explicit.pick(&h.app.session, pick);
+    assert_eq!(explicit.inputs[0].items.len(), picks.len());
+    assert!(apply_commands(&h.app, &explicit).unwrap()[0].1["params"]["profiles"].is_array());
+
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Revolve { angle, .. } = &mut d.kind else { panic!("revolve") };
+    *angle = "120 deg".into();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+
+    let mut reopened = solidcraft_engine::Session::new(Document::from_json(&h.app.session.doc.to_json()).unwrap());
+    let turn = reopened.doc.find_feature("Turn").unwrap();
+    let FeatureKind::Revolve { profiles, angle, .. } = &turn.kind else { panic!("revolve") };
+    assert_eq!(angle.as_str(), "120 deg");
+    assert_eq!(profiles, &saved);
+    let id = turn.id;
+    assert!(reopened.model.result(id).unwrap().error.is_none());
+    reopened.doc_mut().sketch_mut(sketch).unwrap().add_circle(cad_values::Vec2::new(1., 0.7), 0.05, None, None).unwrap();
+    reopened.refresh();
+    assert!(reopened.model.result(id).unwrap().error.as_deref().is_some_and(|e| e.contains("complete source profile")));
+}
+
+#[test]
 fn unchanged_all_profiles_retains_future_geometry_but_reselection_is_explicit() {
     for reselect in [false, true] {
         let mut h = make(Harness::new(), json!("Y"));

@@ -20,6 +20,73 @@ fn repeated_profile_fixture() -> (Harness, u64, u64) {
     (h, sketch, path)
 }
 
+#[test]
+fn profile_refill_of_a_drawn_hole_excludes_both_pieces_above_a_projected_spline() {
+    let mut h = Harness::new();
+    let app = &mut h.app;
+    app.run("sketch.create", json!({"plane":"XY","name":"R"})).unwrap();
+    app.run("sketch.line", json!({"points":[[-1,0.001],[3.5,0.001]]})).unwrap();
+    app.run("sketch.spline.control_point", json!({"points":[[0,0],[1,-0.0025],[2,0],[3,0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[4,4]})).unwrap();
+    app.run("sketch.spline.control_point", json!({"points":[[0,0],[1,0.0025],[2,0],[3,0]]})).unwrap();
+    app.run("sketch.line", json!({"points":[[0,0],[3,0]]})).unwrap();
+    let refs = ["l1", "s1"].map(|curve| json!({"sketch":"R","curve":curve}));
+    app.run("sketch.project", json!({"refs":refs,"construction":false})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let ss = &state.sketches[1];
+    let selected = drawn_profiles(ss).unwrap();
+    assert_eq!(selected, profile_indices(ss, &ProfileSel::DrawnMaterial));
+    let area = selected.iter().map(|&i| ss.profiles[i].area).sum::<f64>();
+    assert!((area - (64. - 0.001875)).abs() < 1e-10, "{area}");
+}
+
+#[test]
+fn profile_refill_of_a_saved_spline_corner_keeps_the_rebuilt_region() {
+    check_saved_spline_refill("corner", &[[1.0646233091702546, 0.728226890271929]]);
+}
+
+#[test]
+fn profile_refill_keeps_the_saved_spline_region_until_the_user_picks_again() {
+    check_saved_spline_refill("twins", &[[3.182220278, 2.122658871]]);
+    check_saved_spline_refill("whole-lens", &[[11.09943046, -0.31354346], [0.016, -0.0000796]]);
+}
+
+fn check_saved_spline_refill(name: &str, points: &[[f64; 2]]) {
+    let mut h = Harness::new();
+    let path = &format!("{}/../engine/src/tests/fixtures/spline-{name}-0.69.0.sc", env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(path).unwrap();
+    let (session, _) =
+        solidcraft_engine::Session::opened_container_at(&bytes, path, solidcraft_engine::kernel::Validation::default(), false).unwrap();
+    let solidcraft_engine::doc::FeatureKind::Extrude { profiles, .. } = &session.doc.features.last().unwrap().kind else { panic!("an extrude") };
+    let state = session.world_state().unwrap();
+    let ss = &state.sketches[0];
+    let expected = profile_indices(ss, profiles);
+    assert_eq!(expected.len(), points.len());
+    for &point in points {
+        assert!(expected.contains(&solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, point.into()).unwrap()));
+    }
+    let saved = profiles.clone();
+    let feature = session.doc.features.last().unwrap().id;
+    h.app.session = session;
+    let mut d = for_feature(&h.app, feature, None).unwrap();
+    let mut commands = apply_commands(&h.app, &d).unwrap();
+    let (command, params) = &mut commands[0];
+    assert_eq!(params["params"]["profiles"], serde_json::to_value(&saved).unwrap());
+    params["params"]["distance"] = json!(3);
+    h.app.run(command, params.clone()).unwrap();
+    let solidcraft_engine::doc::FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.feature(feature).unwrap().kind else {
+        panic!("an extrude")
+    };
+    assert_eq!(profiles, &saved);
+    // A deliberate new pick uses the current region.
+    d.profile_selection_changed = true;
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["params"]["profiles"], json!(expected));
+}
+
 /// Twins picked by their numbers are saved by the sides of their curves (#22548). After a change
 /// of the sketch's regions the dialog refills with the regions the feature builds, not none: two
 /// circles of radius `r` and a fixed line through both centres, the halves of the lens and of
@@ -1980,7 +2047,7 @@ fn cell_grid_direction_follows_the_mode_until_it_is_set() {
     // The window opens with nothing picked: what was drawn is picked in it.
     let start_on = |h: &mut Harness, sketch: u64| {
         h.step(&json!({"start": "solid.cell_grid"})).unwrap();
-        let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+        let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch).unwrap();
         assert_eq!(drawn.len(), 1, "one drawn profile");
         h.app.dialog.as_mut().unwrap().inputs[0].items = drawn;
         h.frames(3);
@@ -2055,7 +2122,7 @@ fn cell_grid_direction_looks_at_every_profile_and_target() {
     }
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
-    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch).unwrap();
     assert_eq!(drawn.len(), 2);
     let open = |h: &mut Harness, profiles: &[Sel], bodies: Vec<Sel>, mode: usize| {
         h.app.dialog = None;
@@ -2112,7 +2179,7 @@ fn cell_grid_direction_looks_at_every_profile_and_target() {
     h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [35, 35]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("select.clear", json!({})).unwrap();
-    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch);
+    let drawn = crate::dialogs::sketch_profiles(&h.app.session, sketch).unwrap();
     open(&mut h, &drawn, Vec::new(), 0);
     assert_eq!(direction(&h), 1, "a plate 0.05 mm thick");
 }

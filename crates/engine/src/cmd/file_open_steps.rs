@@ -89,9 +89,7 @@ impl OpenSteps {
         // The file's cache from another build is neither taken, shown nor compared with a kept
         // model taken: it is read only otherwise (#29815).
         // Or for the names it has the pieces of the design's joins under (#37253).
-        if !reused || doc.pieces_named_before {
-            super::read_stale(&mut file.stale, &mut unread);
-        }
+        let read_ok = (reused && !doc.pieces_named_before) || super::read_stale(&mut file.stale, &mut unread);
         let names = if reused { file.stale.take() } else { None };
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
         let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken();
@@ -157,7 +155,7 @@ impl OpenSteps {
             provisional,
             stale,
             // Kept again only when this open evaluates the design.
-            kept: kept.filter(|_| !reused),
+            kept: kept.filter(|_| !reused && read_ok),
             taken,
             kept_stale,
             names,

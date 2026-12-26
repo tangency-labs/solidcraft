@@ -1019,6 +1019,9 @@ pub struct Dialog {
     /// by sketch: worked out once when its editor opens, as the preview's commands compare the
     /// picks with them every frame.
     pub(crate) default_material: std::collections::BTreeMap<u64, Vec<usize>>,
+    /// Regions filled from a recovered profile boundary. Do not rebuild the
+    /// source profiles for every frame of the preview.
+    recovered_profiles: Option<Vec<usize>>,
     /// Give the on-canvas value box the keyboard (and select its text) on the next frame.
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
@@ -1566,6 +1569,7 @@ impl Dialog {
             profile_selection_changed: false,
             profiles_picked_in: Default::default(),
             default_material: Default::default(),
+            recovered_profiles: None,
             focus: true,
             value_focus: None,
             had_keyboard_focus: false,
@@ -2182,7 +2186,13 @@ impl Dialog {
                 .flat_map(|sel| match sel {
                     Sel::Feature { id } if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) => {
                         sketch_preselected = true;
-                        let profiles = sketch_profiles(s, id);
+                        let profiles = match sketch_profiles(s, id) {
+                            Ok(profiles) => profiles,
+                            Err(error) => {
+                                d.error = Some(error);
+                                return Vec::new();
+                            }
+                        };
                         if profiles.is_empty() && matches!(d.kind, Kind::Revolve { .. }) { vec![Sel::Feature { id }] } else { profiles }
                     }
                     sel => vec![sel],
@@ -3571,7 +3581,17 @@ impl Dialog {
         {
             return false;
         }
-        let profiles = if takes_profiles { sketch_profiles(s, id) } else { Vec::new() };
+        let profiles = if takes_profiles {
+            match sketch_profiles(s, id) {
+                Ok(profiles) => profiles,
+                Err(error) => {
+                    self.error = Some(error);
+                    return true;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         if profiles.is_empty() {
             // Surface Loft keeps taking closed profiles first. An open sketch adds its chains
             // as further sections. A path or one rail replaces that row's previous picks.
@@ -4691,7 +4711,13 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
     let Some(sketch) = invert_profile_sketch(d, s) else { return false };
     let state = crate::open_meshing::session_world(s);
     let Some(solved) = state.sketch(sketch) else { return false };
-    let candidates = drawn_profiles(solved);
+    let candidates = match drawn_profiles(solved) {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            d.error = Some(error);
+            return false;
+        }
+    };
     if candidates.is_empty() {
         return false;
     }
@@ -4745,14 +4771,13 @@ pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
 }
 
 /// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.
-fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
+fn sketch_profiles(s: &Session, id: u64) -> Result<Vec<Sel>, String> {
     if !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    crate::open_meshing::session_world(s)
-        .sketch(id)
-        .map(|ss| drawn_profiles(ss).into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
-        .unwrap_or_default()
+    let state = crate::open_meshing::session_world(s);
+    let Some(ss) = state.sketch(id) else { return Ok(Vec::new()) };
+    Ok(drawn_profiles(ss)?.into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
 }
 
 /// The profiles of `ss` that make up what was drawn, as `profiles: "all"` takes it (#15521):
@@ -4760,21 +4785,20 @@ fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
 /// alone make no profile. Drawn profiles are found without the references, so they are not
 /// entries of `ss.profiles`; a profile of `ss` is taken when it lies in one of them, which also
 /// takes every piece of a drawn region that a projected edge cuts in two.
-fn drawn_profiles(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
-    let drawn = solidcraft_engine::sketch::find_drawn_profiles(&ss.sketch);
+fn drawn_profiles(ss: &solidcraft_engine::doc::SolvedSketch) -> Result<Vec<usize>, String> {
+    let drawn = solidcraft_engine::doc::checked_drawn_profiles(ss).map_err(|error| error.to_string())?;
     if drawn.is_empty() {
-        return outermost_profiles(&ss.profiles).collect();
+        return Ok(outermost_profiles(&ss.profiles).collect());
     }
     let outermost: Vec<&solidcraft_engine::sketch::Profile> = outermost_profiles(&drawn).filter_map(|i| drawn.get(i)).collect();
-    ss.profiles
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            let probe = p.region.interior_point();
-            outermost.iter().any(|d| d.contains(probe))
-        })
-        .map(|(i, _)| i)
-        .collect()
+    let mut indices = Vec::new();
+    for (i, p) in ss.profiles.iter().enumerate() {
+        let belongs = p.drawn_region_test().ok_or_else(|| "cannot locate a point inside the spline profile".to_string())?;
+        if outermost.iter().any(|d| !d.unresolved_boundary && belongs(d)) {
+            indices.push(i);
+        }
+    }
+    Ok(indices)
 }
 
 /// Profiles of the sketch a feature would use, when there is just one: the active sketch's, else
@@ -4787,9 +4811,11 @@ fn default_profiles(s: &Session) -> Vec<Sel> {
     sid.map(|id| single_profile(s, id)).unwrap_or_default()
 }
 
-fn single_profile(s: &Session, sketch: u64) -> Vec<Sel> {
-    match crate::open_meshing::session_world(s).sketch(sketch).map(|ss| ss.profiles.len()) {
-        Some(1) => vec![Sel::Profile { sketch, index: 0 }],
+pub(crate) fn single_profile(s: &Session, sketch: u64) -> Vec<Sel> {
+    match crate::open_meshing::session_world(s).sketch(sketch) {
+        Some(ss) if matches!(ss.profiles.as_slice(), [p] if !p.unresolved_boundary) && solidcraft_engine::doc::checked_drawn_profiles(ss).is_ok() => {
+            vec![Sel::Profile { sketch, index: 0 }]
+        }
         _ => Vec::new(),
     }
 }
@@ -11604,10 +11630,22 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {
+            // A depth or angle edit keeps the boundary and its holes. Selecting the
+            // same regions again is a new pick and still sends the indices.
+            if let Some(indices) = &d.recovered_profiles
+                && let FeatureKind::Revolve { sketch, profiles, .. } | FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &feature.kind
+                && params.get("thin").and_then(Value::as_bool) != Some(true)
+                && !d.profile_selection_changed
+                && !d.profiles_picked_in.contains(&sketch.0)
+                && sels(d, 0).iter().cloned().eq(indices.iter().map(|&index| Sel::Profile { sketch: sketch.0, index }))
+            {
+                params["profiles"] = serde_json::to_value(profiles).map_err(|e| e.to_string())?;
+            }
             // A feature left with what an extrude takes without `profiles` (every profile, or the
             // drawn material, #33362) keeps that while its picks are unchanged, so it goes on
             // following the sketch instead of being saved as the profiles it has now.
-            let original_default = match &feature.kind {
+            let original_profiles = match &feature.kind {
+                FeatureKind::Extrude { sketch, profiles: sel @ ProfileSel::WholeBoundaries { .. }, thin: None, .. } => Some((*sketch, sel.clone())),
                 FeatureKind::Extrude {
                     sketch,
                     profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
@@ -11658,7 +11696,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
             // thin along curves in its editor keeps only the curves the dialog sends. One along
             // the areas' outline takes them, and keeps "all" as a solid one does (#29484).
             let along_curves = params.get("thin").and_then(Value::as_bool).unwrap_or(false) && params.get("profiles").is_none();
-            if let Some((sketch, original)) = original_default
+            if let Some((sketch, original)) = original_profiles
                 && !along_curves
                 && !d.profile_selection_changed
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
@@ -11682,6 +11720,19 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                 // A thin wall along the outline names its sides by the outline's curves as they are
                 // now, so it takes the profiles picked: the engine refuses the default there.
                 let thin = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
+                // Sending only the current indices would discard the saved hole
+                // identities of a complete boundary recovered after a spline cut.
+                if matches!(original, ProfileSel::WholeBoundaries { .. })
+                    && !thin
+                    && !d.profiles_picked_in.contains(&sketch.0)
+                    && sels(d, 0).len() == selected.len()
+                    && let Ok((mut rebuilt, true)) = solidcraft_engine::doc::profile_selection_for_edit(&ss, &original)
+                {
+                    rebuilt.sort_unstable();
+                    if selected == rebuilt {
+                        params["profiles"] = serde_json::to_value(&original).map_err(|e| e.to_string())?;
+                    }
+                }
                 if original.is_drawn_material()
                     && !thin
                     && !d.profiles_picked_in.contains(&sketch.0)
@@ -14472,7 +14523,12 @@ const AXIS_PICK: &str =
 
 /// Which profiles of a sketch a profile selection means.
 pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &ProfileSel) -> Vec<usize> {
+    profile_indices_for_edit(ss, sel).0
+}
+
+fn profile_indices_for_edit(ss: &solidcraft_engine::doc::SolvedSketch, sel: &ProfileSel) -> (Vec<usize>, bool) {
     let ps = &ss.profiles;
+    let mut recovered = false;
     let mut indices: Vec<usize> = match sel {
         ProfileSel::All => (0..ps.len()).collect(),
         ProfileSel::Indices { indices } => indices.iter().copied().filter(|i| *i < ps.len()).collect(),
@@ -14484,30 +14540,34 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         // The regions the feature builds, also those a change of the regions left to the closest
         // match (#22548, #35262): re-saving the dialog must not drop them.
         ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
-            solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
+            let (found, rebuilt) = solidcraft_engine::doc::profile_selection_for_edit(ss, sel).unwrap_or_default();
+            recovered = rebuilt;
+            found
         }
-        ProfileSel::Curves { loops, sides } => loops
-            .iter()
-            .enumerate()
-            .flat_map(|(k, l)| {
-                // Each loop with its own saved sides, which pick its region when a change made a
-                // twin bounded by the same curves (#23291).
-                let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
-                // A loop no region has exactly any more shows what the feature builds from it (#29098),
-                // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
-                    Ok((found, _)) => found,
-                    Err(_) => Vec::new(),
-                }
-            })
-            .collect(),
+        // Keep every piece when a saved loop splits at a line-arc touch (#40159).
+        ProfileSel::Curves { loops, sides } => match solidcraft_engine::doc::profile_selection_for_edit(ss, sel) {
+            Ok((found, rebuilt)) => {
+                recovered = rebuilt;
+                found
+            }
+            // A broken feature can still show the loops the user can keep.
+            Err(_) => loops
+                .iter()
+                .enumerate()
+                .flat_map(|(k, l)| {
+                    let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
+                    let pick = ProfileSel::Curves { loops: vec![l.clone()], sides };
+                    solidcraft_engine::doc::profile_selection_indices_lenient(ss, &pick).map(|(found, _)| found).unwrap_or_default()
+                })
+                .collect(),
+        },
         ProfileSel::Points { points } => points.iter().filter_map(|q| solidcraft_engine::doc::sketch::profile_at_point(ps, *q)).collect(),
     };
     // Saved places or curve references can converge on one region after a sketch changes.
     // Refill bypasses SelInput::toggle, so keep each resolved region only once here.
     let mut seen = std::collections::BTreeSet::new();
     indices.retain(|index| seen.insert(*index));
-    indices
+    (indices, recovered)
 }
 
 thread_local! {
@@ -15693,7 +15753,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 if thin.is_some() {
                     set_thin(&mut d.inputs, true);
                 }
-                let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
+                let (items, recovered) = st.sketch(sketch.0).map(|ss| profile_indices_for_edit(ss, profiles)).unwrap_or_default();
+                if recovered && thin.is_none() && matches!(profiles, ProfileSel::Mixed { .. } | ProfileSel::Curves { .. }) {
+                    d.recovered_profiles = Some(items.clone());
+                }
                 if let Some(inp) = d.inputs.first_mut() {
                     inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
                 }
@@ -15756,7 +15819,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .map(|ss| {
                     let mut ss = ss.clone();
                     solidcraft_engine::doc::revolve_axis_profiles(&mut ss, *sketch, axis);
-                    profile_indices(&ss, profiles)
+                    let (indices, recovered) = profile_indices_for_edit(&ss, profiles);
+                    if recovered {
+                        d.recovered_profiles = Some(indices.clone());
+                    }
+                    indices
                 })
                 .unwrap_or_default();
             if let Some(inp) = d.inputs.get_mut(0) {

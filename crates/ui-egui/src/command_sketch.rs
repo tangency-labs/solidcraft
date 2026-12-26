@@ -1,9 +1,8 @@
 //! A new sketch drawn from inside a feature's dialog (#6383). New Sketch (or a click on an
 //! origin or construction plane while the profiles are still empty) puts the dialog aside and
-//! opens a sketch; finishing or cancelling the sketch brings the dialog back, with the new
-//! sketch's profile picked when it has only one (with more, the user picks). OK makes the sketch
-//! and the feature one undo step; Cancel leaves the design and its undo history as they were
-//! before New Sketch.
+//! opens a sketch. When you finish or cancel the sketch, the dialog opens again.
+//! OK makes the sketch and the feature one undo step.
+//! Cancel leaves the design and its undo history as they were before New Sketch.
 //!
 //! The sketch stays a timeline entry of its own and the feature's command runs as from any other
 //! sketch: only the dialog and the undo history know the two were made together. A dialog kind
@@ -164,8 +163,8 @@ pub fn closed(app: &mut SolveApp, applied: bool) {
     }
 }
 
-/// The waiting dialog again, with the profile of the sketch just made picked when it has only
-/// one: with more, nothing is picked, so the user chooses which to use. With no new
+/// The waiting dialog again, with a single profile picked only if the
+/// search resolved the sketch. Otherwise the user chooses. With no new
 /// sketch at all (it was cancelled), the design and history go back to before New Sketch, so
 /// nothing of it is left to undo.
 fn resume(app: &mut SolveApp) {
@@ -181,9 +180,8 @@ fn resume(app: &mut SolveApp) {
         inline.checkpoint = app.session.checkpoint();
     }
     if let Some(sketch) = made {
-        let profiles = app.session.world_state().ok().and_then(|st| st.sketch(sketch).map(|ss| ss.profiles.len())).unwrap_or(0);
         if let Some(input) = d.inputs.get_mut(inline.input) {
-            input.items = if profiles == 1 { vec![Sel::Profile { sketch, index: 0 }] } else { Vec::new() };
+            input.items = crate::dialogs::single_profile(&app.session, sketch);
         }
         d.profile_selection_changed = true;
         d.error = None;

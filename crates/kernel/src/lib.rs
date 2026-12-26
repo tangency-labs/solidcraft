@@ -517,6 +517,10 @@ pub use validity::{Crossing, SmlibCheck, Validity, crossing, largest_gap, validi
 
 use solidcraft_kernel_api::OpKind;
 
+/// True if the kernel can evaluate curves and classify points in loops.
+/// A caller can use the kernel through another dependency's features.
+pub const HAS_KERNEL: bool = cfg!(feature = "solidcore");
+
 /// A kernel compiled into this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {

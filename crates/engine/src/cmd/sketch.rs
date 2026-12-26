@@ -615,6 +615,13 @@ pub(super) fn edit_solved<T>(
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
     let rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    if let Some(before) = s.model.state().sketch(id) {
+        let entry = s.sketch_entry.as_ref().filter(|e| e.sketch == id);
+        let initial = entry.and_then(|e| e.initial_sketch.as_ref()).map(|(ss, doc)| (ss.as_ref(), doc.as_ref()));
+        doc.follow_spline_extrusions(before, &sk, initial, |feature| {
+            entry.map_or_else(|| s.model.result(feature).is_some_and(|r| !r.skipped && r.error.is_none()), |e| e.working_features.contains(&feature))
+        })?;
+    }
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))
@@ -2034,7 +2041,14 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
+        // Re-entering on a worker changes the Cancel boundary. Keep the
+        // original sketch and its picks together across that change.
+        let initial_sketch = continuing.map_or_else(
+            || s.model.state().sketches.iter().find(|ss| ss.feature == id).map(|ss| (ss.clone(), s.doc.clone())),
+            |entry| entry.initial_sketch.clone(),
+        );
+        s.sketch_entry =
+            Some(SketchEntry { sketch: id, initial_sketch, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2065,6 +2079,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
 fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -> SketchEntry {
     SketchEntry {
         sketch: 0,
+        initial_sketch: None,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
