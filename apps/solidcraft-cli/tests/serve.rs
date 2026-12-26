@@ -389,6 +389,17 @@ fn a_saved_file_loads_back_and_a_stale_save_is_refused() {
     assert!(s.data.join("Parts").is_dir(), "folders stay");
 }
 
+/// The longest name a disk takes (255 bytes) saves too: the temporary file's name is no longer.
+#[test]
+fn the_longest_file_name_saves() {
+    let s = start("long-name", &[]);
+    let path = format!("/api/v1/files/{}.sc", "n".repeat(252));
+    let saved = authed(&s.addr, "PUT", &path, &[], b"design");
+    assert_eq!(saved.status, 200, "{}", String::from_utf8_lossy(&saved.body));
+    assert_eq!(authed(&s.addr, "GET", &path, &[], b"").body, b"design");
+    assert_eq!(std::fs::read_dir(&s.data).unwrap().count(), 1, "no temporary file is left");
+}
+
 /// A save answers with the version it wrote, also when another program replaces the file at once.
 #[test]
 fn a_save_never_answers_with_another_writers_version() {

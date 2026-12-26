@@ -170,8 +170,7 @@ impl Store {
         if path.is_dir() {
             return Err(HttpError::new(409, format!("{rel}: a folder, not a file")));
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (tmp, mut file) = temp_file(&dir, &name).map_err(|e| write_error(rel, "save", &e))?;
+        let (tmp, mut file) = temp_file(&dir).map_err(|e| write_error(rel, "save", &e))?;
         let written = (|| {
             head.copy_body(body, max, &mut file)?;
             file.sync_all().map_err(|e| HttpError::new(500, format!("{rel}: could not save: {e}")))?;
@@ -320,12 +319,13 @@ fn precondition(head: &Head, current: Option<&std::fs::Metadata>) -> Result<(), 
     Ok(())
 }
 
-/// A new hidden file next to `name` for an upload, made with `create_new` (never someone else's).
-fn temp_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+/// A new hidden file in `dir` for an upload, made with `create_new` (never someone else's). It
+/// leaves out the name saved to, which may already be as long as a name can be.
+fn temp_file(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let seed = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let mut last = std::io::Error::other("no temporary name");
     for i in 0..16u32 {
-        let tmp = dir.join(format!(".{name}.upload-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
+        let tmp = dir.join(format!(".upload-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) => last = e,
