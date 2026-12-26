@@ -182,6 +182,19 @@ fn a_parameter_that_doesnt_read_is_left_out_named_and_kept() {
     assert!(names.contains(&json!("future")) && names.contains(&json!("depth")), "{names:?}");
 }
 
+/// A part's name is left out of the comparison only where this build reads the part.
+#[test]
+fn a_part_named_where_this_version_doesnt_read_it_is_kept() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    file["features"][1]["records_blob"] = json!("blobs/1.records");
+    file["features"][1]["complex_blob"] = json!("blobs/2.complex");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert_eq!(*said, ["field `features[Pad].complex_blob`", "field `features[Pad].records_blob`"]);
+    assert_eq!(saved(&opened)["features"][1], file["features"][1]);
+}
+
 #[test]
 fn what_cant_go_back_after_an_edit_is_said() {
     let mut file = saved(&design());
@@ -211,12 +224,18 @@ fn a_feature_this_version_reads_wrongly_is_kept_whole() {
 #[test]
 fn what_truly_cant_be_read_says_why() {
     for (text, says) in [
-        ("not json", "HDR resource admission"),
+        ("not json", "not a SolidCraft design: expected"),
+        ("", "not a SolidCraft design: EOF while parsing"),
+        ("{\"format\":\"solidcraft/70\",\"name\":\"cut sho", "not a SolidCraft design: EOF while parsing"),
+        // Cut short after a value the typed budget read already refuses (`null` and `3` are no render):
+        // still a text that ends early, not a refusal of the resource budgets.
+        ("{\"render\":null", "not a SolidCraft design: EOF while parsing"),
+        ("{\"render\":3", "not a SolidCraft design: EOF while parsing"),
         ("{\"format\":\"solidcraft/0\",\"name\":\"x\"}", "format 0"),
         ("{\"format\":\"someone-else/9\"}", "not a SolidCraft design (format `someone-else/9`)"),
     ] {
         let why = Document::from_json(text).unwrap_err().to_string();
-        assert!(why.contains(says), "{text}: {why}");
+        assert!(why.contains(says) && !why.contains("admission"), "{text}: {why}");
     }
     // Two features of one id are damage whatever build saved them.
     let mut file = saved(&design());

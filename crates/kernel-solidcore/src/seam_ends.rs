@@ -22,11 +22,15 @@ const MOST_CUTS: usize = 64;
 
 /// A sewn body ([`seam_ends_set_apart`]) with each face that runs on past an end of a seam split
 /// square to the seam there: the pieces along the seams (`kept`, to blend) and the pieces set
-/// aside. Both have histories over `[sewn]`.
+/// aside, whose history is over `[sewn]`.
 #[derive(Clone, Debug)]
 pub struct SeamEndsSetApart {
-    /// The sewn body less the pieces set aside: every seam ends on open edges.
+    /// The sewn body less the pieces set aside: every seam ends on open edges. Its history is over
+    /// the sewn body twice, once for each surface in it: a face's operand is the one the stitch
+    /// had its surface as.
     pub kept: Body,
+    /// The history of what is kept over the sewn body.
+    kept_from: History,
     /// The pieces set aside, one surface body.
     aside: Body,
     /// The faces of the sewn body that were split.
@@ -134,11 +138,18 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     }
     let counts = record::counts(&[sewn]);
     let kept = crate::surfaces::faces_taken_away(&body, &aside)?;
-    let kept_h = over(&kept, &h)?;
+    let kept_from = over(&kept, &h)?;
+    let mut by_surface = History { operands: 2, ..kept_from.clone() };
+    for origin in by_surface.faces.iter_mut().flat_map(|f| f.origins.iter_mut()) {
+        if let FaceOrigin::Face { operand, face } = origin {
+            *operand = crate::blend::sewn_from(sewn, *face).map_or(0, |(surface, _)| surface);
+        }
+    }
+    let kept = kept.with_history_counts(by_surface, &record::counts(&[sewn, sewn]))?;
     let picked: Vec<(usize, bool)> = aside.iter().map(|&f| (f, false)).collect();
     let set = crate::surfaces::taken(&body, r, &picked)?;
     let set_h = over(&set, &h)?;
-    Ok(Some(SeamEndsSetApart { kept: kept.with_history_counts(kept_h, &counts)?, aside: set.with_history_counts(set_h, &counts)?, split, counts }))
+    Ok(Some(SeamEndsSetApart { kept, kept_from, aside: set.with_history_counts(set_h, &counts)?, split, counts }))
 }
 
 /// `blended` (what [`seam_ends_set_apart`] kept, blended along its seams, with its history over
@@ -150,9 +161,8 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
 /// # Errors
 /// The stitch, a step that leaves no history, or a history that does not compose.
 pub fn seam_ends_rejoined(apart: &SeamEndsSetApart, blended: &Body) -> Result<Body> {
-    let kept_h = apart.kept.history().ok_or_else(|| failed("the kept pieces have no history"))?;
     let aside_h = apart.aside.history().ok_or_else(|| failed("the pieces set aside have no history"))?;
-    let blended_h = over(blended, kept_h)?;
+    let blended_h = over(blended, &apart.kept_from)?;
     let joined = crate::stitch(&[blended, &apart.aside], 0.0)?;
     let joined_h = joined
         .history()

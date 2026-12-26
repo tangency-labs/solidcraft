@@ -310,6 +310,14 @@ pub struct SeamProblem {
     pub near_miss: SurfParamType,
 }
 
+impl SeamProblem {
+    /// No seam crossed, missing or nearly touched.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        [self.crossed, self.missing, self.near_miss] == [SurfParamType::Neither; 3]
+    }
+}
+
 /// `SmFace::HasSeamProblem(rCrvClassU, rCrvClassV, eCrossed, eMissing, eNearMiss,
 /// bTgtLoopsOnly)`: rebuilds the classifications and the problem.
 ///
@@ -1537,7 +1545,7 @@ fn store_surface(
     face.uv_domain = uv_domain;
     surface.set_owner(Some(this));
     face.surface = Some(surface);
-    b.geometry_owner_keys.insert(EntityRef::Face(f), this);
+    b.set_geometry_owner_key(EntityRef::Face(f), Some(this));
     // the surface reads the face's tolerance through GetFace()
     b.sync_face_surface_tolerance(f)?;
     Ok(old)

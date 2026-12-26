@@ -262,6 +262,11 @@ const KICAD_IMPORT: &[OptionSpec] = &[
             default: 1,
         },
     },
+    OptionSpec {
+        param: "stackup",
+        label: "Stackup dimensions",
+        kind: OptionKind::Choice { choices: &[("off", "General thickness"), ("exact", "Exact stackup")], default: 0 },
+    },
     OptionSpec { param: "color", label: "Board color", kind: OptionKind::Color { default: [13, 84, 46] } },
     OptionSpec {
         param: "thickness",
@@ -309,7 +314,19 @@ const URDF_OPTIONS: &[OptionSpec] = &[
 
 const SDF_OPTIONS: &[OptionSpec] = &[
     OptionSpec { param: "static", label: "Static model", kind: OptionKind::Bool { default: true } },
-    OptionSpec { param: "model_uris", label: "Name files as model://", kind: OptionKind::Bool { default: false } },
+    OptionSpec {
+        param: "mesh_uris",
+        label: "Mesh paths",
+        kind: OptionKind::Choice {
+            choices: &[
+                ("relative", "Relative to model.sdf"),
+                ("model", "model:// (Gazebo)"),
+                ("file", "file:// (RViz)"),
+                ("both", "model:// and file://"),
+            ],
+            default: 0,
+        },
+    },
 ];
 
 const VIEW_DXF_OPTIONS: &[OptionSpec] = &[
@@ -318,6 +335,7 @@ const VIEW_DXF_OPTIONS: &[OptionSpec] = &[
         label: "Hidden edges",
         kind: OptionKind::Choice { choices: &[("omit", "Omitted"), ("dashed", "Dashed")], default: 0 },
     },
+    OptionSpec { param: "tangent_edges", label: "Tangent edges", kind: OptionKind::Bool { default: true } },
     OptionSpec {
         param: "tolerance",
         label: "Tolerance",

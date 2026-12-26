@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -431,14 +431,16 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let definitions = s.model.state();
     let st = s.world_state()?;
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
-    if !want.is_empty() && selected.len() != want.len() {
+    // A name given twice is one body, as in the other body lists: only a name no body has is refused.
+    if want.iter().any(|name| !selected.iter().any(|b| &b.name == name)) {
         // A body its feature failed to build is named by the feature's error, not as unknown
         // (a Cable body at a pose its sweep failed at, #30248).
-        let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
-        let failed = missing.into_iter().find_map(|name| {
+        let missing_names: Vec<&String> = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name)).collect();
+        let failed = missing_names.iter().copied().find_map(|name| {
             unbuilt_body(s, name).map(|(feature, error)| format!("body `{name}` is not built: feature `{feature}` failed: {error}"))
         });
-        return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
+        let unknown = missing_names.first().map(|name| format!("unknown body name `{name}`")).unwrap_or_else(|| "unknown body name".into());
+        return Err(bad(cmd, failed.unwrap_or(unknown)));
     }
     if let Some((region, inside)) = region {
         let bounds_list: Vec<solidcraft_kernel::Result<solidcraft_geom::Aabb3>> = if selected.len() > 1 {
@@ -987,7 +989,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     warning,
                     note,
                     notice,
-                    ms: r.map(|r| r.ms),
+                    ms: r.and_then(solidcraft_doc::FeatureResult::time_ms),
                 })
             })
             .collect();
@@ -1278,7 +1280,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                     .filter(|c| c.is_finite())
                     .unwrap_or(f.centroid)
                     .into(),
-                plane_normal: f.plane_normal.map(Into::into),
+                // `+ 0.0` turns a negative zero (a flat face's normal has two unused axes) into a plain zero.
+                plane_normal: f.plane_normal.map(|n| <[f64; 3]>::from(n).map(|c| c + 0.0)),
                 point: spot.map(|x| x.point.into()),
                 cylinder,
                 surface_type,
@@ -2088,7 +2091,7 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
     let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, face, found));
     let feature_time = |id: u64| {
         let name = s.doc.feature(id)?.name.clone();
-        Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
+        Some(KernelFeatureTime { id, name, ms: s.model.result(id).and_then(solidcraft_doc::FeatureResult::time_ms) })
     };
     let made_by = name.as_deref().and_then(made_by_feature).and_then(feature_time);
     let body_built_by = feature_time(b.feature);

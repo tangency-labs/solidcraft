@@ -167,6 +167,19 @@ impl Body {
         report(checked, &owners)
     }
 
+    /// Whether a UV trim of the body reads as having a span of one point by its face's surface
+    /// at the middle of the trim
+    /// ([`solidcore::topology::brep::validation::has_trim_pole_at_middle`]), which the check's
+    /// own test no longer takes on its own.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body.
+    pub fn has_trim_pole_at_middle(&self) -> Result<bool> {
+        read_body("trim poles", self, |k, b| {
+            solidcore::topology::brep::validation::has_trim_pole_at_middle(k, b)
+        })
+    }
+
     /// The first edge of the body that runs through the inside of one of its faces
     /// ([`solidcore::topology::brep::validation::crossing::first_crossing`]): two of its faces
     /// cross. Not part of [`Body::check`], which runs after every feature: this costs a
@@ -184,6 +197,23 @@ impl Body {
                 face: order.faces.iter().position(|f| *f == c.face),
                 at: [c.at.x, c.at.y, c.at.z],
             }))
+        })
+    }
+
+    /// Whether the body passes through itself at one of `count` planes between each two neighbours
+    /// of `planes`, each a point and a normal
+    /// ([`solidcore::topology::brep::validation::slices::crosses_between`]). It finds walls that
+    /// pass through each other where no edge does, which [`Body::first_crossing`] does not.
+    ///
+    /// # Errors
+    /// Those of the session's call on the body and of cutting it.
+    pub fn crosses_between(&self, planes: &[([f64; 3], [f64; 3])], count: u32) -> Result<bool> {
+        let planes: Vec<_> = planes
+            .iter()
+            .map(|(p, n)| ((*p).into(), (*n).into()))
+            .collect();
+        read_body("crossing slices", self, |k, b| {
+            solidcore::topology::brep::validation::slices::crosses_between(k, b, &planes, count)
         })
     }
 
