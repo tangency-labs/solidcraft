@@ -2423,9 +2423,12 @@ pub fn decide(
     }
     // one angle all the way round, read at one point ([`circle_tangency`])
     if matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
-        if let Some(t) = circle_tangency(k, b, e, &mut pair, max_angle)? {
-            counts.points = counts.points.saturating_add(pair.points);
-            return Ok(Some(t));
+        k.check_cancelled(OP)?;
+        pair.points = 0;
+        let at_one_point = circle_tangency(k, b, e, &mut pair, max_angle)?;
+        counts.points = counts.points.saturating_add(pair.points);
+        if at_one_point.is_some() {
+            return Ok(at_one_point);
         }
     }
     let mut undecided: Option<Tangency> = None;
@@ -6285,6 +6288,16 @@ mod g2_tests {
             );
             assert_eq!(counts.points(), 1, "{angle}");
         }
+        // stopped, it decides nothing, though one point would do
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let mut counts = Counts::default();
+        assert!(matches!(
+            decide(&k, &mut b, e, 0.01, &mut counts),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert_eq!(counts.points(), 0);
     }
 
     /// A pin r 3 standing out of a ball r 5 about a point of its axis: they meet round the circle
