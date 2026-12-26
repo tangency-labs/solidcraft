@@ -458,8 +458,8 @@ fn ok(h: &mut Harness) {
 /// The middles of the design's bodies.
 fn middles(h: &Harness) -> Vec<cad_values::Vec3> {
     let state = crate::open_meshing::session_world(&h.app.session);
-    let middle = |b: solidcraft_engine::geom::Aabb| (b.min + b.max) * 0.5;
-    state.bodies.iter().map(|b| middle(b.mesh().bounds())).collect()
+    let bounds = state.bodies.iter().map(|b| b.mesh().bounds());
+    bounds.map(|b| (b.min + b.max) * 0.5).collect()
 }
 
 /// How far round Z each body stands from X, in whole degrees, rising.
