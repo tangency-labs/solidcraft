@@ -90,6 +90,12 @@ pub enum RunOn {
     PerEnd,
 }
 
+/// The pieces ([`GN_SHORT_PIECES`]) the proofs of a fillet whose laws go on straight past their fit
+/// ([`PastFit::straight`]) enclose before they are given up. Of 205 rounds that build so in a set of
+/// 500 on notched rims (2026-12-26), the hardest needs 914; those that do not build ran on to any
+/// limit, about 12 ms a piece.
+const GN_STRAIGHT_PIECES: usize = 1200;
+
 /// The pieces the short proofs of one fillet have enclosed (not upstream, #32976), counted across
 /// its laws, its edges and its tries: every law of the fillet carries a clone of one counter. Its
 /// rounds are solved one after another, so what is left at each proof is the same on every machine.
@@ -97,9 +103,9 @@ pub enum RunOn {
 pub struct ProofWork(Arc<AtomicUsize>);
 
 impl ProofWork {
-    /// The pieces left of [`GN_SHORT_PIECES`].
-    fn left(&self) -> usize {
-        GN_SHORT_PIECES.saturating_sub(self.0.load(Ordering::Relaxed))
+    /// The pieces left of `most`.
+    fn left(&self, most: usize) -> usize {
+        most.saturating_sub(self.0.load(Ordering::Relaxed))
     }
 
     /// Counts `pieces` more.
@@ -228,9 +234,14 @@ impl FilletLaw {
     /// The pieces a short proof of this law's round may still enclose.
     #[must_use]
     pub fn proof_pieces_left(&self) -> usize {
+        let most = if self.past_fit.straight {
+            GN_STRAIGHT_PIECES
+        } else {
+            GN_SHORT_PIECES
+        };
         self.proof_work
             .as_ref()
-            .map_or(GN_SHORT_PIECES, ProofWork::left)
+            .map_or(most, |work| work.left(most))
     }
 
     /// Counts the pieces a short proof of this law's round enclosed.
