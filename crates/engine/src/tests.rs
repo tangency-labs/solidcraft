@@ -2495,19 +2495,24 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod turned_ball_parts_saved;
 
+mod rings_ends_apart_saved;
+
 mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
+mod balls_off_their_seam_saved;
 mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_foot_v_top_saved;
 mod chamfer_open_rim_saved;
+mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
@@ -2551,6 +2556,7 @@ mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod import_kept;
 mod import_loose_edge_saved;
+mod imported_ball_pocket_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
@@ -6363,6 +6369,33 @@ fn section_analysis_refuses_hostile_params() {
         assert!(s.execute("inspect.section", &p).is_err(), "{p}");
         assert_eq!(s.section, before, "{p}");
     }
+}
+
+/// A cut position, offset or slice thickness no parameter can take is refused with the limit, not
+/// read as left out: the section would be made at the origin, and the reply would not say so.
+#[test]
+fn section_analysis_refuses_a_distance_outside_the_limit_instead_of_cutting_at_the_origin() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "offset": 5}));
+    let before = s.section.clone();
+    for (key, value) in [("offset", json!(1e12)), ("at", json!(-1e300)), ("slice", json!(1e300)), ("offset", json!(2e9))] {
+        let mut p = json!({"plane": "XZ"});
+        p[key] = value;
+        let e = s.execute("inspect.section", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && e.contains("-1e9 and 1e9"), "{p}: {e}");
+        assert_eq!(s.section, before, "{p}");
+    }
+    for (key, value) in [("offset", json!(true)), ("at", json!([1])), ("slice", json!({}))] {
+        let mut p = json!({"plane": "XZ"});
+        p[key] = value;
+        let e = s.execute("inspect.section", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && e.contains("number or an expression"), "{p}: {e}");
+        assert_eq!(s.section, before, "{p}");
+    }
+    // Left out or null, it is still the plane through the origin.
+    let r = run(&mut s, "inspect.section", json!({"plane": "XZ", "offset": null}));
+    assert_eq!(r["section"]["origin"], json!([0.0, 0.0, 0.0]));
 }
 
 /// A section index finds the same cut segments, in the same order and to the bit, as cutting
