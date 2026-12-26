@@ -58,6 +58,7 @@ use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
+use solidcore::query::edge_turn::convex_at;
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_events::{
     classify_planar, Decision, EventKind as LocalKind, EventReport,
@@ -149,6 +150,19 @@ impl Body {
     pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
+        })
+    }
+
+    /// Whether at a corner of this body, where four faces meet, two smooth edges run out that
+    /// share no face: two walls meet there along a crease, each of them two faces that run on
+    /// into one another (an oval of tangent arcs, extruded on one side of a rim and lofted on the
+    /// other). Only [`ShellRules::SmoothWalls`] opens such a corner by its smooth edges.
+    ///
+    /// # Errors
+    /// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn smooth_walls_at_four_face_corner(&self) -> Result<bool> {
+        read_body("smooth_walls_at_four_face_corner", self, |k, b| {
+            smooth_walls_at_four_face_corner(k, b)
         })
     }
 }
@@ -795,7 +809,9 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 ///
 /// A shell refused by the usual rules on a body with a curved wall at a corner of four faces is
 /// made once more by the rules for such a wall ([`ShellRules::TouchingWalls`],
-/// solidcore#3776). Where that is refused too, the first refusal is the answer.
+/// solidcore#3776), and where that is refused too and two walls that each run on smoothly across an
+/// edge meet at such a corner, once more by the rules for those ([`ShellRules::SmoothWalls`],
+/// solidcraft#38943). Where every try is refused, the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -808,11 +824,12 @@ pub fn shell_with(
     contract: Contract,
 ) -> Result<()> {
     let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
-    crate::session::settling_by(
-        by(ShellRules::Usual),
-        || by(ShellRules::TouchingWalls),
-        |r| matches!(r, Ok(()) | Err(Error::Cancelled)),
-    )
+    let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
+    [ShellRules::TouchingWalls, ShellRules::SmoothWalls]
+        .into_iter()
+        .fold(by(ShellRules::Usual), |first, rules| {
+            crate::session::settling_by(first, || by(rules), stands)
+        })
 }
 
 /// The rules a shell's offset is made by.
@@ -824,6 +841,10 @@ pub enum ShellRules {
     /// ([`Kernel::with_touching_wall_rules`], solidcore#3776). They build shells the usual rules
     /// refuse and refuse or change others, so they are for a shell [`Self::Usual`] refused.
     TouchingWalls,
+    /// With those of [`Self::TouchingWalls`] and the rules for two walls that each run on smoothly
+    /// across an edge and meet at a corner of four faces ([`Kernel::with_smooth_wall_rules`],
+    /// solidcraft#38943), for a shell both others refused.
+    SmoothWalls,
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -831,7 +852,9 @@ pub enum ShellRules {
 ///
 /// # Errors
 /// Those of [`shell_with`]; [`Error::Unsupported`] by [`ShellRules::TouchingWalls`] for a body
-/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]).
+/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]), and by
+/// [`ShellRules::SmoothWalls`] for one without such walls
+/// ([`Body::smooth_walls_at_four_face_corner`]).
 pub fn shell_with_walls(
     body: &Body,
     order: &Order,
@@ -845,10 +868,16 @@ pub fn shell_with_walls(
     }
     let mut thick = Vec::new();
     let touching = rules == ShellRules::TouchingWalls;
+    let smooth = rules == ShellRules::SmoothWalls;
     with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
             return Ok(Err(Error::Unsupported(
                 "the rules for a touching wall, on a body with no curved wall at a corner of four faces",
+            )));
+        }
+        if smooth && !smooth_walls_at_four_face_corner(k, b)? {
+            return Ok(Err(Error::Unsupported(
+                "the rules for smooth walls, on a body with no two of them at a corner of four faces",
             )));
         }
         let open = match faces_of(b, order, open) {
@@ -893,7 +922,9 @@ pub fn shell_with_walls(
         // region more than the solid had: without one the offset's walls were lost
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
-        let made = if touching {
+        let made = if smooth {
+            k.with_smooth_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
+        } else if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
             shell_brep_full_with_walls(k, b, thickness, &open)
@@ -934,6 +965,43 @@ fn curved_wall_at_four_face_corner(b: &Brep) -> solidcore::Result<bool> {
         for f in at {
             let surface = b.face(f)?.surface.as_ref();
             if surface.is_some_and(|s| !matches!(s.kind(), SurfaceKind::Plane(_))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The angle in radians, half a degree, within which the shell takes two faces for tangent
+/// (`OffsetGeometryCreation::default_tangency_tol_radians`).
+const TANGENT_WALLS: f64 = 0.5 * std::f64::consts::PI / 180.0;
+
+/// Whether two smooth edges with no face in common run out of a corner of `b` where four faces
+/// meet by four edges ([`Body::smooth_walls_at_four_face_corner`]).
+fn smooth_walls_at_four_face_corner(k: &Kernel, b: &Brep) -> solidcore::Result<bool> {
+    use solidcore::topology::{edge, vertex};
+    let mut corners = Vec::new();
+    for &v in b.vertex_list() {
+        let mut edges = vertex::edges(b, v, None)?;
+        edges.sort_unstable();
+        edges.dedup();
+        if edges.len() == 4 && vertex::faces(b, v)?.len() == 4 {
+            corners.push((v, edges));
+        }
+    }
+    if corners.is_empty() {
+        return Ok(false);
+    }
+    let mut work = b.clone_standing_for_self_keeping_definitions()?;
+    for (v, edges) in corners {
+        let mut smooth = Vec::new();
+        for e in edges {
+            if convex_at(k, &mut work, e, v, TANGENT_WALLS)?.is_none() {
+                smooth.push(edge::faces(&work, e, None)?);
+            }
+        }
+        if let [first, second] = &smooth[..] {
+            if !first.iter().any(|f| second.contains(f)) {
                 return Ok(true);
             }
         }

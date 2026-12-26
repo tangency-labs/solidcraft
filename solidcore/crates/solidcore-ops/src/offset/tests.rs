@@ -25054,6 +25054,58 @@ fn shells_to_cavities(
     }
 }
 
+/// solidcraft#38943: an oval of four tangent arcs (ends of radius 10 about (+-27.5, 0), sides of
+/// radius 90), extruded up 17 and lofted down 15 to the oval of half its size, shelled closed. At
+/// the rim's corners two walls meet that each run on smoothly across an edge. The corner opens
+/// into the two points where those edges' insets cross the other wall; sought where three insets
+/// meet, two of them tangent, they were found at two corners of four.
+///
+/// The loft's walls are cones, so its inset at each height is the oval's own ruled lines moved in
+/// along one normal each: the hollow is the lesser of that and the extruded walls' inset, about the
+/// axis, integrated over the height.
+#[test]
+#[allow(clippy::disallowed_methods)] // the drawing's arcs, not ops geometry
+fn an_oval_over_its_cone_shells_closed() {
+    use crate::sweep::{extrude, loft, Curve, DraftCorner};
+    all_fixes();
+    let oval = |k: f64, z: f64| {
+        let (a, r, side) = (27.5 * k, 10.0 * k, 90.0 * k);
+        let c = ((side - r).powi(2) - a * a).sqrt();
+        let half = det::atan2(c, a);
+        let arc = |x: f64, y: f64, radius: f64, start: f64, end: f64| Curve::Arc {
+            center: [x, y, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start,
+            end,
+        };
+        vec![
+            arc(a, 0.0, r, -half, half),
+            arc(0.0, -c, side, half, PI - half),
+            arc(-a, 0.0, r, PI - half, PI + half),
+            arc(0.0, c, side, PI + half, 2.0 * PI - half),
+        ]
+    };
+    for (wall, want) in [(1.0, 7_259.932_4), (2.8, 18_494.863_5)] {
+        let up = [0.0, 0.0, 1.0];
+        let above = extrude(&oval(1.0, 0.0), up, 17.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let below = loft(&[oval(0.5, -15.0), oval(1.0, 0.0)], 1, true).unwrap();
+        let b = crate::boolean::boolean(above, below, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        assert!(b.smooth_walls_at_four_face_corner().unwrap());
+        let o = order(&b);
+        shell(&b, &o, &[], -wall).unwrap_or_else(|e| panic!("wall {wall}: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {wall}: {}", report.text);
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 2, "wall {wall}");
+        let got = volume(&b);
+        assert!(rel(got, want) < 2e-6, "wall {wall}: {got}");
+    }
+    assert!(!block().smooth_walls_at_four_face_corner().unwrap());
+}
+
 /// solidcore#3776, from its review: open at the round end. The loft's walls lean in at the
 /// rectangle's corners and flare out of the block between them, so that a wall's thickness beside
 /// a corner some of its edges are concave. Split by the edges as they leave the corner, it opened

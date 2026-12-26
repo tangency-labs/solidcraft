@@ -920,6 +920,12 @@ pub struct Caches {
     /// ([`Kernel::with_touching_wall_rules`]); every shell that builds without them keeps its
     /// result. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) touching_wall_rules: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38943): whether an offset takes, beside those, its
+    /// rules for two walls that each run on smoothly across an edge and meet at a corner of four
+    /// faces ([`Kernel::with_smooth_wall_rules`]). Set only for a shell's last try, after those
+    /// before it were refused. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
+    /// kernel option.
+    pub(crate) smooth_wall_rules: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
     /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
@@ -955,6 +961,7 @@ impl Default for Caches {
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
             touching_wall_rules: Cell::new(false),
+            smooth_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             trace_ends: TraceEnds::default(),
@@ -982,6 +989,7 @@ impl Caches {
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
+            smooth_wall_rules: Cell::new(self.smooth_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
             contacts: self.contacts.clone(),
@@ -3790,6 +3798,7 @@ impl Kernel {
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
                 // (an offset's workers offset as the offset does)
                 touching_wall_rules: Cell::new(k.caches.touching_wall_rules.get()),
+                smooth_wall_rules: Cell::new(k.caches.smooth_wall_rules.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
@@ -4064,6 +4073,22 @@ impl Kernel {
         let r = f(self);
         self.caches.touching_wall_rules.set(held);
         r
+    }
+
+    /// Runs `f` with an offset's rules for two walls that each run on smoothly across an edge and
+    /// meet at a corner of four faces, and those of [`Self::with_touching_wall_rules`], then
+    /// restores the previous mode, whether `f` succeeds or not.
+    pub fn with_smooth_wall_rules<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.smooth_wall_rules.replace(true);
+        let result = self.with_touching_wall_rules(f);
+        self.caches.smooth_wall_rules.set(held);
+        result
+    }
+
+    /// Whether an offset takes the rules of [`Kernel::with_smooth_wall_rules`].
+    #[must_use]
+    pub fn smooth_wall_rules(&self) -> bool {
+        self.caches.smooth_wall_rules.get()
     }
 
     /// Whether an offset takes the rules of [`Kernel::with_touching_wall_rules`].

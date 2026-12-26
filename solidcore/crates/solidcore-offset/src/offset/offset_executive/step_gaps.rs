@@ -1632,13 +1632,23 @@ impl OffsetExecutive {
         };
         let at_vertex = crate::topology::vertex::faces(original, v0)?;
         let [from, to] = ends;
+        // A gap's tolerance follows its edges', so the two faces beside one new edge can close
+        // it by different ones: a chord 1.2e-4 off both was an edge of the one and the section
+        // that of the other, and the merge left both open. The chord is taken, and the section
+        // made, by the tolerance every gap has at least, by the rules of a shell's last try.
+        let alike = if kernel.smooth_wall_rules() {
+            tol.min(self.loop_gaps.left_open(self.approximation_tol_3d()))
+        } else {
+            tol
+        };
         // The section is an edge of the face beside edges a tenth of `tol` wide. In the place of
         // a straight segment, whose ends are the gap's own, it is made as close as they are: at a
         // quarter of `tol` its ends stood 4.7e-5 beside corners of 2e-5, and the merge left the
-        // edge open.
+        // edge open. By the rules of a shell's last try every section is made that close: the
+        // two faces beside the new edge each make it from their own ends.
         let within = 0.25
-            * if chord.is_some() {
-                EDGE_OF_GAP_TOL * tol
+            * if chord.is_some() || kernel.smooth_wall_rules() {
+                EDGE_OF_GAP_TOL * alike
             } else {
                 tol
             };
@@ -1738,8 +1748,11 @@ impl OffsetExecutive {
             }
             if let Some(c) = chord {
                 let exact = self.create_offset_solid();
-                if chord_on_surface(kernel, &g_ext, &g_dom, c, tol, exact)? {
-                    return Ok(None);
+                if chord_on_surface(kernel, &g_ext, &g_dom, c, alike, exact)? {
+                    let ext_dom = ext.natural_uv_domain_with_nurb(kernel)?;
+                    if alike >= tol || chord_on_surface(kernel, ext, &ext_dom, c, alike, exact)? {
+                        return Ok(None);
+                    }
                 }
             }
             let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
@@ -2617,6 +2630,57 @@ fn side_of_other(edges: &[CornerEdge], convex: &[Option<bool>], other: usize) ->
         .zip(convex)
         .any(|(e, &c)| c == Some(odd) && e.of.contains(&other));
     Some(if at_odd { odd } else { most })
+}
+
+/// Two walls that meet along a crease at a corner of four faces, each of them two faces that run
+/// on smoothly into one another across an edge there (an oval's side of tangent arcs, extruded on
+/// one side of a rim and lofted on the other). Faces and edges are places in the corner's lists.
+struct SmoothWalls {
+    /// Each wall's two faces: the first of each share a rim edge, and so do the second.
+    across: [[usize; 2]; 2],
+    /// The smooth edge in each wall.
+    seams: [usize; 2],
+    /// The rim's two edges: between the walls' first faces, and between their second.
+    rims: [usize; 2],
+}
+
+impl SmoothWalls {
+    /// The smooth walls of the corner whose edges lie between `pairs` of its `faces`, which have
+    /// the unit `normals` out of the body there; `None` where it is no such corner. Two normals
+    /// within the angle of this `sine` are one.
+    fn at(pairs: &[[FaceId; 2]], faces: &[FaceId], normals: &[Vec3; 4], sine: f64) -> Option<Self> {
+        let place = |f: FaceId| faces.iter().position(|&g| g == f);
+        let mut smooth = Vec::new();
+        let mut creased = Vec::new();
+        for (e, &[f, g]) in pairs.iter().enumerate() {
+            let of = [place(f)?, place(g)?];
+            let (n, m) = (*normals.get(of[0])?, *normals.get(of[1])?);
+            if n.dot(m) > 0.0 && n.cross(m).length() <= sine {
+                smooth.push((e, of));
+            } else {
+                creased.push((e, of));
+            }
+        }
+        let ([(first, [a, b]), (second, [c, d])], [_, _]) = (&smooth[..], &creased[..]) else {
+            return None;
+        };
+        let rim = |x: usize, y: usize| {
+            creased
+                .iter()
+                .find(|(_, of)| *of == [x, y] || *of == [y, x])
+                .map(|&(e, _)| e)
+        };
+        let (across, rims) = match (rim(*a, *c), rim(*b, *d), rim(*a, *d), rim(*b, *c)) {
+            (Some(r), Some(s), ..) => ([[*a, *b], [*c, *d]], [r, s]),
+            (.., Some(r), Some(s)) => ([[*a, *b], [*d, *c]], [r, s]),
+            _ => return None,
+        };
+        Some(Self {
+            across,
+            seams: [*first, *second],
+            rims,
+        })
+    }
 }
 
 /// How a corner of the original splits in the offset (see
@@ -4889,6 +4953,92 @@ impl OffsetExecutive {
                 }
                 Ok(best.map(|(_, p)| p))
             };
+
+        // two walls that each run on smoothly across an edge: three offsets, two of them tangent
+        // along that edge's offset, fix no point, but the edge's offset crosses the third
+        if kernel.smooth_wall_rules() {
+            let mut normals = [Vec3::new(0.0, 0.0, 0.0); 4];
+            for (i, n) in normals.iter_mut().enumerate() {
+                let Some((_, at)) = outside_surf(kernel, i, p0)? else {
+                    return Ok(None);
+                };
+                *n = at;
+            }
+            if let Some(walls) = SmoothWalls::at(&pairs, &faces, &normals, sine) {
+                let mut leaving = [Vec3::new(0.0, 0.0, 0.0); 2];
+                for (way, rim) in leaving.iter_mut().zip(walls.rims) {
+                    let Some(&e) = edges.get(rim) else {
+                        return Ok(None);
+                    };
+                    let Some(out) = edge_turn::leaving(kernel, original, e, v0)? else {
+                        return Ok(None);
+                    };
+                    *way = out;
+                }
+                let [out_ac, out_bd] = leaving;
+                if out_ac.dot(out_bd) >= 0.0 {
+                    return Ok(None);
+                }
+                // the crossing of the offset of smooth edge `seam` with the offset of face `other`
+                let crossing = |seam: usize, other: usize| -> Result<Option<Point3>> {
+                    let (Some(&e), Some(surface)) = (edges.get(seam), exts.get(other)) else {
+                        return Ok(None);
+                    };
+                    let mut best: Option<(f64, Point3)> = None;
+                    let mut take = |p: Point3| -> Result<()> {
+                        let d = p.distance(ref_pt);
+                        if d <= search_radius
+                            && best.is_none_or(|(bd, _)| d < bd)
+                            && on_surf(kernel, other, p)?
+                        {
+                            best = Some((d, p));
+                        }
+                        Ok(())
+                    };
+                    for &sheet in &sheets {
+                        for x in face4::edges(b, sheet, None, false, None)? {
+                            let Some(&u) = b.edge(x)?.edgeuses.first() else {
+                                continue;
+                            };
+                            if self.original_edge(original, b, u)? != Some(e) {
+                                continue;
+                            }
+                            let Some(curve) = b.edge(x)?.curve.as_ref() else {
+                                continue;
+                            };
+                            match crate::intersect::api_intersectors::intersect_curve_surface(
+                                kernel, curve, surface,
+                            ) {
+                                Ok(hits) => {
+                                    for &p in &hits.points {
+                                        take(p)?;
+                                    }
+                                }
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Ok(best.map(|(_, p)| p))
+                };
+                let [[a, bb], [c, d]] = walls.across;
+                let [first, second] = walls.seams;
+                // the opened corner's edge lies between `a` and `d`, or between `bb` and `c`: the
+                // first smooth edge's offset ends on the wall its end lies toward
+                for (x, y, own, toward) in
+                    [(a, d, bb, out_bd - out_ac), (bb, c, a, out_ac - out_bd)]
+                {
+                    let (q1, q2) = (crossing(first, y)?, crossing(second, x)?);
+                    let (Some(t_b), Some(t_d), Some(&fb)) = (q1, q2, faces.get(own)) else {
+                        continue;
+                    };
+                    if t_b.distance(t_d) > tol && (t_b - t_d).dot(toward) > 0.0 {
+                        return Ok(Some(CornerSplit { b: fb, t_b, t_d }));
+                    }
+                }
+                return Ok(None);
+            }
+        }
 
         for (a, c, bb, d) in [
             (0, 1, 2, 3),
