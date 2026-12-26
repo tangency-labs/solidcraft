@@ -56,7 +56,7 @@ The numbers are those of `inspect.measure`.
 | `area` | one face | `mm2` |
 | `volume` | one closed body | `mm3` |
 
-`exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces or the distance from a face to a whole body: such a number is only about right. A mesh body's triangles are its exact shape. The distances also give their two ends, `from` and `to`.
+`exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces or the distance from a face to a whole body: such a number is only about right. A mesh body's triangles are its exact shape, but the farthest distance between two of them is exact only up to about 660 triangles each: of finer ones only some corners are compared. The distances also give their two ends, `from` and `to`.
 
 ## Where it stands now
 
@@ -67,9 +67,9 @@ Each measurement has a `state`, and each of its items too. A face or an edge tha
 - `lost`: what made it was deleted or replaced, or its placed component was removed or replaced by another one. `measurement.edit` with new `items` picks it again.
 - `unchecked`: it is there but could not be measured, or a newer version saved a value this one does not know.
 
-Faces, edges and bodies are found as a [review markup](review-markups.md) finds them, by the same code: by the lasting name, then by the point picked, and through a renamed or joined body. A body another feature made, given a deleted body's name, does not take over its measurements.
+Faces, edges and bodies are found as a [review markup](review-markups.md) finds them, by the same code: by the lasting name, then by the point picked, also on another body it was joined into. A measurement follows its body when it is renamed. Another body never takes over its measurements: not one given a deleted body's name, nor the last copy left of a pattern for a copy that is gone.
 
-They are looked up in the body's own component, then measured in the placement they were picked in, kept with its full path. So a moved component keeps its measurements and gives the new distance, and two placements of one component stay two things. A part extracted to a file of its own, replaced with a link, or brought back by Break Link keeps them too. Where the placement can't be told any more, the measurement is lost: it never takes the number of another placement. A position not captured yet counts, as does an exploded view: the number belongs to what is shown.
+They are looked up in the body's own component, then measured in the placement they were picked in, kept with its full path. So a moved component keeps its measurements and gives the new distance, and two placements of one component stay two things. A placement moved into another component takes them along. A part extracted to a file of its own, replaced with a link, or brought back by Break Link keeps them too, as do the parts inside it. A body of separate pieces is a body for each piece in a link: its faces and edges are measured on the piece that has them, and a measurement of the whole body is lost. Where the placement can't be told any more, the measurement is lost: it never takes the number of another placement, also when a subassembly is placed twice and the same part is in both. A position not captured yet counts, as does an exploded view: the number belongs to what is shown.
 
 ## What is saved
 
@@ -79,4 +79,4 @@ Nothing is measured while the design is edited, only when `measurement.list` is 
 
 ## Tests
 
-`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window. Links are tested in `crates/engine/src/cmd/component_extract.rs`.
+`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window. Links are tested in `crates/engine/src/cmd/component_extract.rs` and `component_link_tree_tests.rs`, reading the list beside the window in `crates/ui-egui/src/control_job.rs`.

@@ -1209,8 +1209,13 @@ fn fifty_kept_measurements_are_measured_when_asked_and_only_what_changed() {
     }
     assert_eq!(measured(), 50);
 
-    let with: Vec<_> = ["4.7", "4.8"].iter().map(|r| edit(&mut s, r)).collect();
+    let with: Vec<_> = ["4.7", "4.6"].iter().map(|r| edit(&mut s, r)).collect();
     assert_eq!(measured(), 0, "an edit measures nothing");
+    // The window has the list read on a copy: what that measured the design does not measure again.
+    let on_copy = run(&mut s.scratch(), "measurement.list", json!({}));
+    assert_eq!(measured(), 50);
+    assert_eq!((run(&mut s, "measurement.list", json!({})), measured()), (on_copy, 0));
+    edit(&mut s, "4.8");
     let (all, list) = timed(&mut s, "measurement.list", json!({}));
     assert_eq!(measured(), 50);
     let rows = list["measurements"].as_array().unwrap();
