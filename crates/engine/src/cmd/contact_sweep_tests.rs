@@ -730,11 +730,10 @@ fn a_stepped_plug_stops_on_its_flange() {
     }
 }
 
-/// Parts that are not flat along one direction are decided on their solids: a chamfered block, its near
-/// side at x = 15, and a box turned about (1, 1, 1), slid at a wall at x = 10. The chamfered block's gap is
-/// measured on its mesh, so it comes to rest up to its chord tolerance (a thousandth of its size) short.
+/// Parts that are not flat along one direction are decided on their faces: a chamfered block, its near
+/// side at x = 15, and a box turned about (1, 1, 1), slid at a wall at x = 10.
 #[test]
-fn parts_not_flat_along_one_direction_stop_on_their_solids() {
+fn parts_not_flat_along_one_direction_stop_on_their_faces() {
     let turn = 30_f64.to_radians();
     // How far the box, 5 from its middle to each side, reaches along x: 5 times its axes' x put together.
     let (c, d) = (turn.det_cos(), (1.0 - turn.det_cos()) / 3.0);
@@ -743,7 +742,7 @@ fn parts_not_flat_along_one_direction_stop_on_their_solids() {
         "chamfered" => ("solid.chamfer", json!({"edges": [[15, -5, 0], [15, 0, 5]], "distance": 2})),
         _ => ("solid.move", json!({"bodies": ["Body"], "axis": [1, 1, 1], "origin": [20, 0, 0], "angle": "30 deg"})),
     };
-    for (name, want, short) in [("chamfered", -5.0, 1e-3 * 300_f64.sqrt()), ("turned", -(20.0 - reach - 10.0), 1e-6)] {
+    for (name, want) in [("chamfered", -5.0), ("turned", -(20.0 - reach - 10.0))] {
         let mut s = Session::default();
         part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
         let block = json!({"length": 10, "width": 10, "height": 10, "corner": [15, -5, -5], "body_name": "Body"});
@@ -751,17 +750,17 @@ fn parts_not_flat_along_one_direction_stop_on_their_solids() {
         jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Block");
         assert_eq!(flat_pairs(&s), 0, "{name}");
         let (value, stopped) = drive(&mut s, json!(-30));
-        assert!(stopped && value > want - 1e-6 && value < want + short + 1e-6, "{name}: {value} {want}");
+        assert!(stopped && value > want - 1e-9 && value < want + 2.1 * touch(&s), "{name}: {value} {want}");
     }
 }
 
 /// A carriage of a box and a ball slides at a wall, its face at x = 10: the box is decided on outlines
-/// and the ball on the solids in the same drive, and whichever is in front stops it. The ball's near
+/// and the ball on its faces in the same drive, and whichever is in front stops it. The ball's near
 /// side is at 20 - 5 = 15, so it meets the wall after 5; the box's after how far its near face is from
 /// the wall.
 #[test]
 fn a_flat_and_a_round_part_stop_one_drive_whichever_is_first() {
-    for (front, want, tol) in [(17.0, -5.0, 0.1), (13.0, -3.0, 1e-3), (15.5, -5.0, 0.1), (14.5, -4.5, 1e-3)] {
+    for (front, want, tol) in [(17.0, -5.0, 1e-3), (13.0, -3.0, 1e-3), (15.5, -5.0, 1e-3), (14.5, -4.5, 1e-3)] {
         let mut s = Session::default();
         part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 20, "corner": [0, -10, -10]}))]);
         let ball = json!({"radius": 5, "center": [20, 25, 0], "operation": "new"});
@@ -771,11 +770,11 @@ fn a_flat_and_a_round_part_stop_one_drive_whichever_is_first() {
             &[("solid.box", json!({"length": 6, "width": 10, "height": 10, "corner": [front, -5, -5]})), ("solid.sphere", ball)],
         );
         jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Carriage");
-        assert_eq!(flat_pairs(&s), 1, "one pair on outlines, one on solids");
+        assert_eq!(flat_pairs(&s), 1, "one pair on outlines, one on faces");
         let (value, stopped) = drive(&mut s, json!(-30));
         // Short of contact, never past it.
         assert!(stopped && value > want - 2e-5 && value < want + tol, "{front}: {value}");
-        // Where both are in the wall, the box is found on its outlines and the ball on the solids.
+        // Where both are in the wall, the box is found on its outlines and the ball on its faces.
         let g = super::ContactGeometry::new(&s).unwrap();
         run(&mut s, "contact.enable_sets", json!({"enabled": false}));
         drive(&mut s, json!(-10));
@@ -898,7 +897,7 @@ fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
             };
             let hi = stand(lo + 0.005).unwrap();
             let at = stand(0.0).unwrap();
-            g.close_in(&mut stand, at, &hi, &hits, &mut super::MAX_ADVANCES.clone()).unwrap().t
+            g.close_in(&mut stand, at, &hi, &hits, &mut super::MAX_ADVANCES.clone(), &mut super::Spent::default()).unwrap().t
         };
         place(&mut s, rest);
         let rested = clear(&s);
@@ -943,6 +942,11 @@ fn flat_parts_made_once_at_a_placement_answer_as_made_afresh() {
     ];
     for (mut s, way, past, narrowed) in cases {
         let g = super::ContactGeometry::new(&s).unwrap();
+        // The gap of the one pair, and whether it keeps a stand-off.
+        let gap_of = |at: &super::FlatsAt<'_, '_>, levels_kept: bool| {
+            let mut placed = vec![None; g.bodies.len()];
+            g.gap(&at.pairs[0], at.flats[0].as_ref(), at.frames, levels_kept, &mut placed, &mut super::Spent::default()).unwrap()
+        };
         run(&mut s, "contact.enable_sets", json!({"enabled": false}));
         let mut frames_at = |value: &Value| {
             run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
@@ -961,27 +965,27 @@ fn flat_parts_made_once_at_a_placement_answer_as_made_afresh() {
         for (k, from) in placements.iter().enumerate() {
             let to = placements.get(k + 1).unwrap_or(&beyond);
             let kept_afresh = g.keeps_levels(&g.flats_at(from, &hits), to);
-            let gap_afresh = g.gap(&g.flats_at(from, &hits), kept_afresh).unwrap();
+            let (gap_afresh, stands_off) = gap_of(&g.flats_at(from, &hits), kept_afresh);
             let here = g.flats_at(from, &hits);
             assert_eq!(here.flats.iter().filter(|f| f.as_ref().is_some_and(|f| f.is_narrowed())).count(), usize::from(narrowed), "{k}");
             let kept = g.keeps_levels(&here, to);
             assert_eq!(kept, kept_afresh, "{k}");
-            let gap = g.gap(&here, kept).unwrap();
+            let gap = gap_of(&here, kept).0;
             assert_eq!(gap.to_bits(), gap_afresh.to_bits(), "{k}: {gap} against {gap_afresh}");
             // Asked again for a move that keeps the levels or one that leaves them, as closing in asks.
             for levels_kept in [true, false] {
-                let afresh = g.gap(&g.flats_at(from, &hits), levels_kept).unwrap();
-                assert_eq!(g.gap(&here, levels_kept).unwrap().to_bits(), afresh.to_bits(), "{k} {levels_kept}");
+                let afresh = gap_of(&g.flats_at(from, &hits), levels_kept).0;
+                assert_eq!(gap_of(&here, levels_kept).0.to_bits(), afresh.to_bits(), "{k} {levels_kept}");
             }
             // (On the outlines: where the levels are left, the pin's gap is measured on the solids.)
             if let Some(before) = k.checked_sub(1).and_then(|j| placements.get(j)) {
-                let (stale, own) = (g.gap(&g.flats_at(before, &hits), true).unwrap(), g.gap(&here, true).unwrap());
+                let (stale, own) = (gap_of(&g.flats_at(before, &hits), true).0, gap_of(&here, true).0);
                 assert!(stale != own, "{k}: the placement before answers {stale}, this one {own}");
             }
             super::FLAT_PAIRS.with(|c| c.set(0));
-            let rest = g.at_rest(from, to, &hits).unwrap();
+            let rest = g.at_rest(from, to, &hits, &mut super::Spent::default()).unwrap();
             assert_eq!(super::FLAT_PAIRS.with(Cell::get), 1 + usize::from(narrowed), "{k}: made once where it stands");
-            let (stand_off, near) = g.rest_band(&hits);
+            let (stand_off, near) = g.rest_band(stands_off);
             assert_eq!(rest, gap_afresh - stand_off <= near, "{k}");
         }
     }
@@ -1117,7 +1121,7 @@ fn running_out_of_work_on_the_way_to_a_contact_is_no_contact() {
     place(&mut s, 0.5);
     let frames = g.frames(&s).unwrap();
     let compared: usize = g.pairs.iter().filter_map(|(a, b, ..)| g.flat_pair((*a, *b), &frames)).map(|p| p.compared()).sum();
-    let mut spent = super::Spent { compared: super::MAX_COMPARED - compared, intersections: super::MAX_INTERSECTIONS };
+    let mut spent = super::Spent { compared: super::MAX_COMPARED - compared, intersections: super::MAX_INTERSECTIONS, ..Default::default() };
     let hits = g.overlaps(&s, &mut spent, true).unwrap();
     assert_eq!(hits.iter().map(super::Overlap::is_flat).collect::<Vec<_>>(), [true]);
     let found = g.first_contact(&mut s, &mut place, super::Bracket { lo: 0.0, hi: 0.5, hits }, &mut spent);
@@ -1659,6 +1663,7 @@ fn a_reach_box_holds_every_placed_point() {
             // A flat body's: the least the box is grown by.
             chord: 0.0,
             outlines: Outlines::default(),
+            curved: super::CurvedPart::default(),
             axis: std::sync::Arc::default(),
             body,
         };
@@ -1877,7 +1882,7 @@ fn a_pair_that_does_not_move_costs_nothing() {
 
 /// Two pegs fixed on a grounded base, standing on it, and a carriage on a slider with a rider fixed on
 /// top of it, all in one contact set: each peg and the base, and the rider and the carriage, touch, so
-/// their exact boxes meet and their solids are intersected at the start. Over the drive, the carriage
+/// their exact boxes meet and their solids are intersected at the start (their faces touch). Over the drive, the carriage
 /// runs 100 clear of the base and the pegs, and none of the touching pairs moves against the other
 /// (fixed and still, or carried together): the drive checks several positions and decides no pair
 /// again past the start.
@@ -2108,7 +2113,7 @@ fn a_block_running_flush_along_a_track_stops_at_its_step_not_where_it_first_touc
 }
 
 /// A block 10 x 10 x 10 on an arm turning about z (x 45 to 55, y -5 to 5) lies flush on a grounded plate
-/// 120 square, two of its top edges chamfered so that the pair is decided on the solids, and turns into a
+/// 120 square, two of its top edges chamfered so that the pair is not flat, and turns into a
 /// wall on the plate whose face is at y = 25. A grounded cube 1000 out in a contact set with it makes the
 /// even spacing a seventh of a degree. The block and the plate, at rest on each other as on a contact a drag
 /// holds, could pass into each other anywhere along the way, so the drive checks every even position while
@@ -2305,5 +2310,441 @@ fn a_part_pressed_into_what_it_rests_on_measures_its_rest_once() {
         let (value, stopped) = drive(&mut s, json!(rest - 0.01));
         assert!(stopped && value == rest, "{value}, at rest at {rest}");
         assert_eq!(super::counts::take_rests(), 1);
+    }
+}
+
+/// Which check decides each pair of the design's contact sets where they stand, in the order of the
+/// pairs: `flat` on outlines, `curved` on faces, `solids` intersected (also where the faces leave it
+/// undecided), `apart` where their boxes do not meet.
+fn decided(s: &Session) -> Vec<&'static str> {
+    let g = super::ContactGeometry::new(s).unwrap();
+    let frames = g.frames(s).unwrap();
+    let by = |a: usize, b: usize| {
+        let mut spent = super::Spent::default();
+        g.overlaps_among(&frames, None, &mut spent, true, |pair| pair == (a, b)).unwrap();
+        match spent {
+            super::Spent { intersections: 1.., .. } => "solids",
+            super::Spent { curved: 1.., .. } => "curved",
+            super::Spent { compared: 1.., .. } => "flat",
+            _ => "apart",
+        }
+    };
+    g.pairs.iter().map(|(a, b, ..)| by(*a, *b)).collect()
+}
+
+/// The touch band of the design's contact sets.
+fn touch(s: &Session) -> f64 {
+    super::ContactGeometry::new(s).unwrap().touch_band()
+}
+
+/// A plate with a countersunk hole on a screw's head, on a slider along x, the countersink 0.5 lower than
+/// the head and 0.5 wider at every height.
+fn countersunk() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Screw", &[("solid.cone", json!({"base": [0, 0, 3], "axis": [0, 0, 1], "radius": 3, "top_radius": 6, "height": 3}))]);
+    part(
+        &mut s,
+        "Plate",
+        &[
+            ("solid.box", json!({"length": 40, "width": 40, "height": 6, "corner": [-20, -20, -0.5]})),
+            ("solid.cylinder", json!({"radius": 3, "height": 6, "base": [0, 0, -0.5], "operation": "cut"})),
+            ("solid.chamfer", json!({"edges": [[3, 0, 5.5]], "distance": 3})),
+        ],
+    );
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Screw", "Plate");
+    s
+}
+
+/// The countersunk plate, 0.5 low on the head, slid along x.
+/// Each cone's radius grows by 1 for each 1 up, the countersink's 0.5 wider at every height: the near
+/// sides meet after a slide of 0.5, and the gap square to the cones is the rest of the slide over the
+/// square root of 2. It stops short of that, out of the touch band, where a second drive stays and
+/// nothing overlaps.
+#[test]
+fn a_countersunk_plate_stops_on_the_head_and_stays() {
+    let mut s = countersunk();
+    let band = touch(&s);
+    let (value, stopped) = drive(&mut s, json!(2));
+    let bands = (0.5 - value) / std::f64::consts::SQRT_2 / band;
+    assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+    assert_eq!(decided(&s), ["curved"], "clear on the faces where it rests");
+    let overlaps = run(&mut s, "inspect.clearance", json!({}));
+    assert!(overlaps["overlaps"].as_array().unwrap().is_empty(), "{overlaps}");
+    assert_eq!(drive(&mut s, json!(2)), (value, true), "a second drive stays");
+}
+
+/// The same plate slid the other way, by 1 in two samples of 0.5: the second lands where the cones
+/// touch, which the solids find clear and the faces leave undecided. The drive closes in from there on
+/// the faces' distance, not past contact, and a second drive stays.
+#[test]
+fn a_countersunk_plate_stops_on_the_head_from_a_sample_that_touches() {
+    let mut s = countersunk();
+    let band = touch(&s);
+    let (value, stopped) = drive(&mut s, json!(-1));
+    assert!(stopped && value >= -0.5 && value < -0.5 + 2.1 * band * std::f64::consts::SQRT_2, "{value}");
+    let overlaps = run(&mut s, "inspect.clearance", json!({}));
+    assert!(overlaps["overlaps"].as_array().unwrap().is_empty(), "{overlaps}");
+    assert_eq!(drive(&mut s, json!(-1)), (value, true), "a second drive stays");
+}
+
+/// A cone lowered into a countersink cut in half through its axis, the cone's seam in the plane of the
+/// cut: 1.992 deep and as wide, over a hole of radius 2.931, its lower edge at 8 - 1.992 = 6.008. The
+/// cone's radius grows by (4.669 - 2.014) / 4.091 for each 1 up, less than the countersink's 1, so it
+/// meets that edge, where it is 2.931 wide, after 25.979 - 6.008 + (2.931 - 2.014) / 0.649 = 21.384.
+/// The gap square to its side is the rest of the way times the sine of its half-angle.
+#[test]
+fn a_cone_stops_in_a_countersink_cut_in_half_and_stays() {
+    let mut s = Session::default();
+    part(
+        &mut s,
+        "Block",
+        &[
+            ("solid.box", json!({"length": 30, "width": 30, "height": 8, "corner": [-15, -15, 0]})),
+            ("solid.cylinder", json!({"radius": 2.931, "height": 8, "base": [0, 0, 0], "operation": "cut"})),
+            ("solid.chamfer", json!({"edges": [[2.931, 0, 8]], "distance": 1.992})),
+            ("solid.box", json!({"length": 30, "width": 15, "height": 8, "corner": [-15, -15, 0], "operation": "cut"})),
+        ],
+    );
+    let cone = json!({"base": [0, 0, 25.979], "axis": [0, 0, 1], "radius": 2.014, "top_radius": 4.669, "height": 4.091});
+    part(&mut s, "Cone", &[("solid.cone", cone)]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Block", "Cone");
+    let band = touch(&s);
+    let slope = (4.669 - 2.014) / 4.091;
+    let travel = 25.979 - 6.008 + (2.931 - 2.014) / slope;
+    assert!((travel - 21.384_f64).abs() < 5e-4, "{travel}");
+    let (value, stopped) = drive(&mut s, json!(-21.5));
+    let bands = (value + travel) * slope / 1_f64.det_hypot(slope) / band;
+    assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+    assert_eq!(decided(&s), ["curved"], "clear on the faces where it rests");
+    let overlaps = run(&mut s, "inspect.clearance", json!({}));
+    assert!(overlaps["overlaps"].as_array().unwrap().is_empty(), "{overlaps}");
+    assert_eq!(drive(&mut s, json!(-21.5)), (value, true), "a second drive stays");
+}
+
+/// A ball of radius 4 lowered into a cup of radius 5 whose centre is 10 below the ball's: it seats when
+/// the centres are 5 - 4 = 1 apart, after 11.
+#[test]
+fn a_ball_stops_in_its_socket() {
+    let mut s = Session::default();
+    let cup = json!({"radius": 5, "center": [0, 0, 10], "operation": "cut"});
+    part(&mut s, "Socket", &[("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0]})), ("solid.sphere", cup)]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 4, "center": [0, 0, 20]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Socket", "Ball");
+    let band = touch(&s);
+    for _ in 0..2 {
+        let (value, stopped) = drive(&mut s, json!(-20));
+        let bands = (value + 11.0) / band;
+        assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+        assert_eq!(decided(&s), ["curved"]);
+    }
+}
+
+/// A pin of radius 2.5 with a cone at its tip, its end at 10, and a shoulder of radius 6 from 30, slides
+/// down a bore of radius 3 in a block from 0 to 20. With a floor at 4 its end meets the floor after 6;
+/// with the bore through, the shoulder meets the block's top after 10.
+#[test]
+fn a_pin_slides_in_a_bore_until_its_end_or_shoulder_meets_a_wall() {
+    for (floor, want) in [(4.0, -6.0), (0.0, -10.0)] {
+        let mut s = Session::default();
+        let bore = json!({"radius": 3, "height": 20.0 - floor, "base": [0, 0, floor], "operation": "cut"});
+        part(&mut s, "Block", &[("solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [-15, -15, 0]})), ("solid.cylinder", bore)]);
+        let tip = json!({"base": [0, 0, 10], "axis": [0, 0, 1], "radius": 0.5, "top_radius": 2.5, "height": 2, "operation": "join"});
+        let shoulder = json!({"radius": 6, "height": 3, "base": [0, 0, 30], "operation": "join"});
+        part(
+            &mut s,
+            "Pin",
+            &[("solid.cylinder", json!({"radius": 2.5, "height": 38, "base": [0, 0, 12]})), ("solid.cone", tip), ("solid.cylinder", shoulder)],
+        );
+        jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Block", "Pin");
+        assert_eq!(flat_pairs(&s), 0, "the cone leaves the pin to its faces");
+        let band = touch(&s);
+        let (value, stopped) = drive(&mut s, json!(-30));
+        let bands = (value - want) / band;
+        assert!(stopped && bands > 1.4 && bands < 2.1, "floor {floor}: {value}, {bands} bands short");
+        assert_eq!(decided(&s), ["curved"], "floor {floor}");
+    }
+}
+
+/// A pin of radius 2 and length 10, its axis tilted 30 degrees up from x and its base at (20, 0, 0),
+/// turns about z toward a wall whose face is at y = 15. The highest y of a circle is its centre's plus
+/// the radius times the part of y square to its axis, so the far rim reaches
+/// (20 + 10 cos 30) sin t + 2 sqrt(1 - cos^2 30 sin^2 t): it meets the wall where that is 15.
+#[test]
+fn a_tilted_pin_on_a_revolute_stops_with_its_rim_on_a_wall() {
+    let mut s = Session::default();
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 80, "width": 10, "height": 40, "corner": [-40, 15, -20]}))]);
+    let tilt = 30_f64.to_radians();
+    let pin = json!({"radius": 2, "height": 10, "base": [20, 0, 0], "axis": [tilt.det_cos(), 0, tilt.det_sin()]});
+    part(&mut s, "Pin", &[("solid.cylinder", pin)]);
+    jointed(&mut s, "revolute", [0.0, 0.0, 1.0], "Wall", "Pin");
+    let reach = |t: f64| (20.0 + 10.0 * tilt.det_cos()) * t.det_sin() + 2.0 * (1.0 - (tilt.det_cos() * t.det_sin()).det_powi(2)).sqrt();
+    let (mut lo, mut hi) = (0.0, std::f64::consts::FRAC_PI_2);
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if reach(mid) < 15.0 { lo = mid } else { hi = mid }
+    }
+    assert!((lo.to_degrees() - 26.9).abs() < 0.5, "{}", lo.to_degrees());
+    let band = touch(&s);
+    for _ in 0..2 {
+        let (angle, stopped) = drive(&mut s, json!("60 deg"));
+        let bands = (15.0 - reach(angle)) / band;
+        assert!(stopped && angle < lo && bands > 1.4 && bands < 2.1, "{} deg, {bands} bands short", angle.to_degrees());
+    }
+}
+
+/// A cube from z = 10 lowered onto a plate whose top, through the origin, is tilted 20 degrees about
+/// (1, 1, 0): its normal is (s, -s, c sqrt 2) / sqrt 2 (either way about), so the corner at
+/// (-5, 5, 10) or (5, -5, 10) is lowest along it, at 10 c - 10 s / sqrt 2, and meets the top after
+/// 10 - 10 tan 20 / sqrt 2. The gap along the normal is cos 20 times the rest of the way.
+#[test]
+fn a_cube_corner_stops_on_a_tilted_plate() {
+    let mut s = Session::default();
+    part(
+        &mut s,
+        "Plate",
+        &[
+            ("solid.box", json!({"length": 40, "width": 40, "height": 4, "corner": [-20, -20, -4], "body_name": "Tilted"})),
+            ("solid.move", json!({"bodies": ["Tilted"], "axis": [1, 1, 0], "origin": [0, 0, 0], "angle": "20 deg"})),
+        ],
+    );
+    part(&mut s, "Cube", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 10]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Cube");
+    assert_eq!(flat_pairs(&s), 0);
+    let tilt = 20_f64.to_radians();
+    let want = -10.0 + 10.0 * tilt.det_tan() / std::f64::consts::SQRT_2;
+    let band = touch(&s);
+    let (value, stopped) = drive(&mut s, json!(-20));
+    let bands = (value - want) * tilt.det_cos() / band;
+    assert!(stopped && bands > 1.4 && bands < 2.1, "{value} for {want}, {bands} bands short");
+    assert_eq!(decided(&s), ["curved"]);
+}
+
+/// A bar of radius 5 along x, its near end at `front`, its far end cut slanted (an ellipse, which the
+/// faces are not read with), in a component of its own.
+fn slanted_bar(name: &str, front: f64, y: f64) -> Vec<(&'static str, Value)> {
+    let (body, tool) = (format!("{name} bar"), format!("{name} tool"));
+    vec![
+        ("solid.cylinder", json!({"radius": 5, "height": 10, "base": [front, y, 0], "axis": [1, 0, 0], "operation": "new", "body_name": body})),
+        (
+            "solid.box",
+            json!({"length": 20, "width": 20, "height": 20, "corner": [front + 7.0, y - 10.0, -10], "operation": "new", "body_name": tool}),
+        ),
+        ("solid.move", json!({"bodies": [tool], "axis": [0, 1, 0], "origin": [front + 10.0, y, 0], "angle": "30 deg"})),
+        ("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"})),
+    ]
+}
+
+/// The slanted bar slid at a wall, its face at x = 10: the bar cannot be read on its faces, so the pair
+/// is decided on the solids as before: measured on their meshes, it stops short of 5 by up to their chords.
+#[test]
+fn a_part_the_faces_cannot_read_stops_on_the_solids() {
+    let mut s = Session::default();
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
+    part(&mut s, "Bar", &slanted_bar("Bar", 15.0, 0.0));
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Bar");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    assert_eq!(g.bodies.iter().filter(|b| b.curved().is_some()).count(), 1, "the wall alone is read");
+    run(&mut s, "contact.disable_all", json!({}));
+    drive(&mut s, json!(-7));
+    assert_eq!(decided(&s), ["solids"]);
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 0}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    let (value, stopped) = drive(&mut s, json!(-30));
+    assert!(stopped && (-5.0..-4.95).contains(&value), "{value}");
+}
+
+/// A carriage of a box (flat), a ball (curved) and the slanted bar (solids) slides at a wall whose face is
+/// at x = 10, each in a lane of its own, in one drive: each pair is decided its own way, and whichever is
+/// in front stops it, after its near side's distance from the wall: never past, short by the stand-off at
+/// most, or by up to its chords for the bar, measured on its meshes.
+#[test]
+fn a_flat_a_curved_and_a_solid_pair_stop_one_drive_whichever_is_first() {
+    for (box_at, ball_at, bar_at, room) in [(17.0, 15.0, 16.0, 0.0), (13.0, 15.0, 16.0, 0.0), (17.0, 15.0, 14.0, 0.05)] {
+        let want = 10.0 - f64::min(box_at, f64::min(ball_at, bar_at));
+        let mut s = Session::default();
+        part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 60, "height": 20, "corner": [0, -10, -10]}))]);
+        let mut carriage = vec![
+            ("solid.box", json!({"length": 6, "width": 10, "height": 10, "corner": [box_at, -5, -5]})),
+            ("solid.sphere", json!({"radius": 5, "center": [ball_at + 5.0, 20, 0], "operation": "new"})),
+        ];
+        carriage.extend(slanted_bar("Carriage", bar_at, 38.0));
+        part(&mut s, "Carriage", &carriage);
+        jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Carriage");
+        run(&mut s, "contact.disable_all", json!({}));
+        drive(&mut s, json!(-8));
+        let mut paths = decided(&s);
+        paths.sort_unstable();
+        assert_eq!(paths, ["curved", "flat", "solids"], "{box_at} {ball_at} {bar_at}: each pair its own way, all into the wall");
+        run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 0}));
+        run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+        let band = touch(&s);
+        let (value, stopped) = drive(&mut s, json!(-30));
+        assert!(stopped && value >= want && value < want + 2.1 * band + room, "{box_at} {ball_at} {bar_at}: {value} for {want}");
+    }
+}
+
+/// A carriage of a ball (curved) and the slanted bar (solids) at a wall whose face is at x = 10, the
+/// bar 0.1 behind the ball, so that one sample finds both in the wall. Each comes to rest by its own
+/// measure: the ball stops the drive out of the touch band, where the next drive finds both at rest
+/// and moves neither.
+#[test]
+fn a_curved_pair_keeps_its_stand_off_beside_one_measured_on_the_solids() {
+    let mut s = Session::default();
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 60, "height": 20, "corner": [0, -10, -10]}))]);
+    let mut carriage = vec![("solid.sphere", json!({"radius": 5, "center": [20, 0, 0]}))];
+    carriage.extend(slanted_bar("Carriage", 15.1, 18.0));
+    part(&mut s, "Carriage", &carriage);
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Carriage");
+    let (band, first) = (touch(&s), drive(&mut s, json!(-30)));
+    let bands = (first.0 + 5.0) / band;
+    assert!(first.1 && bands > 1.4 && bands < 2.1, "{first:?}, {bands} bands short");
+    for to in [-30.0, first.0 - 0.2] {
+        assert_eq!(drive(&mut s, json!(to)), (first.0, true), "a drive to {to} stays");
+    }
+    // One sample does find both.
+    run(&mut s, "contact.disable_all", json!({}));
+    drive(&mut s, json!(first.0 - 0.2));
+    let g = super::ContactGeometry::new(&s).unwrap();
+    assert_eq!(g.overlaps(&s, &mut super::Spent::default(), true).unwrap().len(), 2);
+}
+
+/// A ball standing half a touch band over a plate: undecided on the faces, clear on the solids. Its gap
+/// there is only a lower bound, and it keeps the stand-off all the same: pressed down it is not
+/// brought nearer.
+#[test]
+fn a_curved_pair_within_the_touch_band_is_not_brought_nearer() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 6]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
+    let band = touch(&s);
+    run(&mut s, "contact.disable_all", json!({}));
+    let (at, _) = drive(&mut s, json!(0.5 * band - 1.0));
+    let g = super::ContactGeometry::new(&s).unwrap();
+    let found = g.curved_contact((0, 1), &g.frames(&s).unwrap(), &mut super::Spent::default());
+    assert_eq!(found, Some(solidcraft_feature_contact::CurvedContact::Undecided), "within the touch band");
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    for _ in 0..2 {
+        assert_eq!(drive(&mut s, json!(-8)), (at, true));
+    }
+}
+
+/// A plate with a countersunk hole (90 degrees) pushed across a screw's cone in it, 0.5 from the hole's
+/// at rest, whose axis is turned by a small angle toward the way pushed. The hole's cone meets the
+/// screw's lower rim, where the screw is 3 across: at 3.5 + 3 sin - 3 cos of the angle, in the plane of
+/// both axes. The plate stops just short of that and stays there however often it is pushed. Where
+/// every search on the faces is taken as cut short it stops further off, never past.
+#[test]
+fn a_screw_turned_by_a_hair_stops_its_plate_short_of_contact() {
+    for tilt in [0.0f64, 1e-9, 1e-7, 1e-6, 1e-3] {
+        for cut_short in [false, true] {
+            let mut s = Session::default();
+            let screw = json!({"base": [0, 0, 3], "axis": [tilt, 0, 1], "radius": 3, "top_radius": 6, "height": 3});
+            let hole = json!({"radius": 3, "height": 6, "base": [0, 0, -0.5], "operation": "cut"});
+            let plate = json!({"length": 40, "width": 40, "height": 6, "corner": [-20, -20, -0.5]});
+            part(&mut s, "Screw", &[("solid.cone", screw)]);
+            let sink = ("solid.chamfer", json!({"edges": [[3, 0, 5.5]], "distance": 3}));
+            part(&mut s, "Plate", &[("solid.box", plate), ("solid.cylinder", hole), sink]);
+            jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Screw", "Plate");
+            let angle = tilt.det_atan();
+            let contact = 3.5 + 3.0 * angle.det_sin() - 3.0 * angle.det_cos();
+            super::CUT_SHORT.with(|c| c.set(cut_short));
+            let found: Vec<(f64, bool)> = (0..4).map(|_| drive(&mut s, json!(2))).collect();
+            super::CUT_SHORT.with(|c| c.set(false));
+            assert!(found.iter().all(|(value, stopped)| *stopped && *value < contact), "{tilt:e} {cut_short}: {found:?} for {contact}");
+            if cut_short {
+                assert!(found[0].0 > 0.1 && found.is_sorted(), "{tilt:e}: nearer with each drive, {found:?}");
+            } else {
+                assert!(found[0].0 > contact - 3.0 * touch(&s) && found.iter().all(|f| f == &found[0]), "{tilt:e}: {found:?} for {contact}");
+            }
+        }
+    }
+}
+
+/// A pair whose search on its faces runs out of steps is asked once whether it overlaps, then left to
+/// the solids, and for its gap a few times, then rests: the search is the dear part.
+#[test]
+fn a_pair_cut_short_is_not_searched_for_ever() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 6]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    let (frames, mut spent) = (g.frames(&s).unwrap(), super::Spent::default());
+    super::CUT_SHORT.with(|c| c.set(true));
+    let told = [0, 1].map(|_| g.curved_contact((0, 1), &frames, &mut spent).is_some());
+    let gaps = [0; 5].map(|_| g.curved_gap((0, 1), &frames, &mut spent).unwrap());
+    super::CUT_SHORT.with(|c| c.set(false));
+    assert_eq!(told, [true, false]);
+    assert!(gaps[..3].iter().all(|g| (g - 0.5).abs() < 1e-8) && gaps[3..] == [0.0, 0.0], "{gaps:?}");
+    assert_eq!(spent.curved, 4);
+}
+
+/// Checks on curved faces are counted wherever they are made, closing in included, and none is made past
+/// the drive's budget: the pair then rests where it is, never stepped by the solids' distance.
+#[test]
+fn closing_in_counts_its_checks_on_curved_faces() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 6]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
+    run(&mut s, "contact.disable_all", json!({}));
+    let g = super::ContactGeometry::new(&s).unwrap();
+    let clear = g.frames(&s).unwrap();
+    drive(&mut s, json!(-2));
+    let (past, mut spent) = (g.frames(&s).unwrap(), super::Spent::default());
+    let hits = g.overlaps(&s, &mut spent, true).unwrap();
+    assert_eq!((hits.len(), spent.curved), (1, 1));
+    assert!(!g.at_rest(&clear, &past, &hits, &mut spent).unwrap());
+    assert_eq!(spent.curved, 2);
+    let mut placed = vec![None; g.bodies.len()];
+    let mut gap = |spent: &mut super::Spent| g.gap(&hits[0], None, &clear, false, &mut placed, spent).unwrap();
+    let (on_faces, stands_off) = gap(&mut spent);
+    assert!(stands_off && (on_faces - 1.0).abs() < 1e-8 && spent.curved == 3, "{on_faces}");
+    spent.curved = super::MAX_CURVED;
+    assert_eq!((gap(&mut spent), spent.curved), ((0.0, true), super::MAX_CURVED));
+    assert!(g.at_rest(&clear, &past, &hits, &mut spent).unwrap());
+}
+
+/// A ball resting on a plate, touching it at one point: undecided on the faces there, the solids find
+/// no overlap. It is stopped where it stands when pressed in, lifts off freely, and comes back to rest
+/// out of the touch band.
+#[test]
+fn a_ball_touching_a_plate_lifts_off_but_does_not_go_in() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut s, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 5]}))]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Ball");
+    assert_eq!(decided(&s), ["solids"], "touching: left to the solids");
+    assert_eq!(drive(&mut s, json!(-1)), (0.0, true));
+    assert_eq!(drive(&mut s, json!(5)), (5.0, false));
+    let band = touch(&s);
+    let (value, stopped) = drive(&mut s, json!(-8));
+    assert!(stopped && value / band > 1.4 && value / band < 2.1, "{value}");
+}
+
+/// A design of flat parts is decided on their outlines alone: no body is read on its curved faces, where
+/// they stop on each other and are driven on again. (A ball's design reads both of its bodies.)
+#[test]
+fn flat_parts_are_not_read_on_their_curved_faces() {
+    let read = |s: &Session| super::ContactGeometry::new(s).unwrap().bodies.iter().filter(|b| b.curved.get().is_some()).count();
+    let mut across = Session::default();
+    let hole = json!({"radius": 2, "height": 40, "base": [20, -5, 5], "axis": [0, 1, 0], "operation": "cut"});
+    part(&mut across, "Plate", &[("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]})), ("solid.cylinder", hole)]);
+    part(&mut across, "Pin", &[("solid.cylinder", json!({"radius": 0.5, "height": 2, "base": [20, 15, 4]}))]);
+    jointed(&mut across, "slider", [0.0, 0.0, 1.0], "Plate", "Pin");
+    let mut post = Session::default();
+    part(&mut post, "Post", &[("solid.cylinder", json!({"radius": 10, "height": 10, "base": [70, 70, 0]}))]);
+    arm(&mut post, 0.0);
+    jointed(&mut post, "revolute", [0.0, 0.0, 1.0], "Post", "Arm");
+    let mut ball = Session::default();
+    part(&mut ball, "Plate", &[("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, -5]}))]);
+    part(&mut ball, "Ball", &[("solid.sphere", json!({"radius": 5, "center": [0, 0, 10]}))]);
+    jointed(&mut ball, "slider", [0.0, 0.0, -1.0], "Plate", "Ball");
+    for (mut s, to, want) in [(across, json!(3), 0), (post, json!("80 deg"), 0), (ball, json!(8), 2)] {
+        for _ in 0..2 {
+            assert!(drive(&mut s, to.clone()).1, "{to}");
+        }
+        assert_eq!(read(&s), want, "{to}");
     }
 }

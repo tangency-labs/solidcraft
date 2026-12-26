@@ -2,8 +2,9 @@
 //! continuous collision detection. A joint drive decides on the exact bodies whether they pass
 //! into each other at a sample ([`ContactGeometry::overlaps`]) and closes in on where they first
 //! touch through placements known to be clear ([`ContactGeometry::gap`]), flat parts such as plates
-//! and pins on their outlines ([`solidcraft_feature_contact`]). Interference depth reads the
-//! exact bodies. The gap report still measures the bodies' contact meshes.
+//! and pins on their outlines, and other parts of planes, cylinders, cones, spheres and tori on their
+//! faces ([`solidcraft_feature_contact`]). Interference depth reads the exact bodies. The gap report still
+//! measures the bodies' contact meshes.
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::body_values::Penetration;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -12,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
 use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
-use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
+use solidcraft_feature_contact::{Curved, CurvedContact, FlatPair, MetLayers, Outline, curved, outlines};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 
@@ -30,6 +31,12 @@ pub(super) const MAX_INTERSECTIONS: usize = 2048;
 /// Most pairs of outline segments one joint drive compares; flat parts past it are intersected as the
 /// others are.
 const MAX_COMPARED: usize = 500_000_000;
+/// Most checks of curved parts on their faces one joint drive makes (each bounded in its own steps);
+/// pairs past it are intersected as the others are.
+const MAX_CURVED: usize = 16_384;
+/// Most searches of one pair on its curved faces that may run out of steps in one drive, the one to tell
+/// whether it overlaps included; closing in then leaves the pair to rest where it is.
+const MAX_CUT_SHORT: usize = 4;
 
 fn limit(message: &str) -> crate::EngineError {
     bad("contact.sweep", message)
@@ -91,6 +98,7 @@ struct CachedBody {
     /// shape), else the chord tolerance it was tessellated to.
     chord: f64,
     outlines: Outlines,
+    curved: CurvedPart,
     /// The axis it is a whole solid of revolution about, read when first asked for.
     axis: Arc<OnceLock<Option<([f64; 3], [f64; 3])>>>,
 }
@@ -101,6 +109,10 @@ const MAX_AXIS_FACES: usize = 4096;
 impl CachedBody {
     fn outlines(&self) -> &[Outline] {
         self.outlines.get_or_init(|| outlines(&self.body))
+    }
+
+    fn curved(&self) -> Option<&Curved> {
+        self.curved.get_or_init(|| curved(&self.body)).as_ref()
     }
 
     /// A point on the axis it is a whole solid of revolution about and the axis's unit direction,
@@ -121,11 +133,15 @@ impl CachedBody {
 /// A body's outlines as a flat part (none when it is not flat), read when first asked for.
 type Outlines = Arc<OnceLock<Vec<Outline>>>;
 
+/// A body read as a curved part (`None` when it cannot be), read the first time a pair that is not flat
+/// along one direction asks for it.
+type CurvedPart = Arc<OnceLock<Option<Curved>>>;
+
 /// Bodies [`ContactMeshes`] keeps; it starts over when full.
 const MAX_CACHED_MESHES: usize = 4 * MAX_BODIES;
 
-/// A body's contact mesh, what is measured on it, its exact box and its outlines, made once per body
-/// content.
+/// A body's contact mesh, what is measured on it, its exact box, its outlines and its curved faces, made
+/// once per body content.
 #[derive(Clone)]
 pub(crate) struct ContactMesh {
     mesh: Arc<Mesh>,
@@ -135,6 +151,7 @@ pub(crate) struct ContactMesh {
     /// Its exact box in its own frame. Each drive of a drag asked every body for it again.
     exact_box: Aabb3,
     outlines: Outlines,
+    curved: CurvedPart,
 }
 
 /// Contact meshes by the body's geometry ([`solidcraft_doc::ModelBody::geometry_key`]), shared
@@ -308,7 +325,7 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn 
     let flat = faces <= 1024 && (0..faces).all(|i| body.body.face_plane(i).is_some());
     let chord = if flat { 0.0 } else { tolerance };
     let exact_box = body.body.exact_bounds()?;
-    Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness, exact_box, outlines: Outlines::default() })
+    Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness, exact_box, outlines: Outlines::default(), curved: CurvedPart::default() })
 }
 
 /// Most steps a joint drive takes closing in on a contact. Each moves the pair by up to half its
@@ -361,6 +378,9 @@ pub(super) struct Overlap {
     bodies: (usize, usize),
     /// Which layers do, for flat parts decided on their outlines.
     met: Option<MetLayers>,
+    /// Whether the two were not flat along one direction there: their gap is measured on their curved
+    /// faces, where both have them.
+    not_flat: bool,
 }
 
 impl Overlap {
@@ -375,6 +395,11 @@ impl Overlap {
 pub(super) struct Spent {
     intersections: usize,
     compared: usize,
+    curved: usize,
+    /// Pairs of curved parts whose search on their faces ran out of steps, once for each time: not
+    /// asked again to tell whether they overlap ([`ContactGeometry::curved_contact`]), and for their gap
+    /// only until there are [`MAX_CUT_SHORT`].
+    cut_short: Vec<(usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -560,7 +585,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
         return Err(setup.too_many_bodies(total_bodies, counts));
     }
     let mut bodies = Vec::with_capacity(total_bodies);
-    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines, Aabb3)> = HashMap::new();
+    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines, CurvedPart, Aabb3)> = HashMap::new();
     for (component, path) in kept_placements {
         let Some(component_bodies) = bodies_by_component.get(&component) else {
             continue;
@@ -569,7 +594,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
             if body.body.is_mesh() {
                 return Err(setup.mesh_refused(&body.name));
             }
-            let (mesh, chord, outlines, exact_box) = if let Some(cached) = meshes.get(&body.name) {
+            let (mesh, chord, outlines, curved, exact_box) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()
             } else {
                 let key = body.geometry_key();
@@ -592,7 +617,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                     }
                 };
                 *step = step.min(made.thickness * 0.25);
-                let made = (made.mesh, made.chord, made.outlines, made.exact_box);
+                let made = (made.mesh, made.chord, made.outlines, made.curved, made.exact_box);
                 meshes.insert(body.name.clone(), made.clone());
                 made
             };
@@ -606,6 +631,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 size: body.body.size(),
                 chord,
                 outlines,
+                curved,
                 axis: Arc::default(),
             });
         }
@@ -1012,9 +1038,9 @@ impl ContactGeometry {
     /// The pairs of bodies of set members that pass into each other in `s` (every pair, or the
     /// first found when `all` is false), decided on the exact bodies: their intersection holds
     /// volume. Bodies that only touch, such as a cam and its follower, share none. Only bodies
-    /// whose exact boxes meet are looked at: flat parts on their outlines, the others (and flat parts
-    /// the outlines leave undecided) intersected; `spent` counts both, and intersections are refused
-    /// past the drive's budget.
+    /// whose exact boxes meet are looked at: two flat along one direction on their outlines, others on
+    /// their curved faces, and what either leaves undecided, or cannot read, intersected; `spent` counts
+    /// all three, and intersections are refused past the drive's budget.
     pub(super) fn overlaps(&self, s: &Session, spent: &mut Spent, all: bool) -> Result<Vec<Overlap>> {
         self.overlaps_among(&self.frames(s)?, None, spent, all, |_| true)
     }
@@ -1051,9 +1077,21 @@ impl ContactGeometry {
             }
             #[cfg(test)]
             DECIDED.with(|c| c.set(c.get() + 1));
-            if let Some(met) = self.flat_overlap((*a, *b), frames, spent) {
-                if !met.is_empty() {
-                    out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met: Some(met) });
+            let flat = self.flat_pair((*a, *b), frames);
+            let not_flat = flat.is_none();
+            let overlap = |met| Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met, not_flat };
+            // Whether they do and in which layers, `None` where it is not told without the solids.
+            let told = match &flat {
+                Some(flat) => self.flat_overlap(flat, spent).map(|met| (!met.is_empty()).then_some(Some(met))),
+                None => match self.curved_contact((*a, *b), frames, spent) {
+                    Some(CurvedContact::Clear { .. }) => Some(None),
+                    Some(CurvedContact::Overlap { .. }) => Some(Some(None)),
+                    Some(CurvedContact::Undecided) | None => None,
+                },
+            };
+            if let Some(found) = told {
+                if let Some(met) = found {
+                    out.push(overlap(met));
                     if !all {
                         break;
                     }
@@ -1078,7 +1116,7 @@ impl ContactGeometry {
                 continue;
             };
             if solidcraft_kernel::measure_mass(&shared).map_err(|e| undecided(&e))?.volume > 0.0 {
-                out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met: None });
+                out.push(overlap(None));
                 if !all {
                     break;
                 }
@@ -1102,10 +1140,65 @@ impl ContactGeometry {
     }
 
     /// The layers in which two flat parts pass into each other; `None` leaves it to the solids.
-    fn flat_overlap(&self, bodies: (usize, usize), frames: &[Mat], spent: &mut Spent) -> Option<MetLayers> {
-        let pair = self.flat_pair(bodies, frames)?;
+    fn flat_overlap(&self, pair: &FlatPair<'_>, spent: &mut Spent) -> Option<MetLayers> {
         spent.compared = spent.compared.saturating_add(pair.compared());
         if spent.compared > MAX_COMPARED { None } else { pair.overlap(self.touch_band()) }
+    }
+
+    /// Two bodies read as curved parts (the second only when the first is one); `None` when either is
+    /// not.
+    fn curved_pair(&self, (a, b): (usize, usize)) -> Option<(&Curved, &Curved)> {
+        Some((self.bodies.get(a)?.curved()?, self.bodies.get(b)?.curved()?))
+    }
+
+    /// Two curved parts to be checked on their faces, one check more of the drive's ([`MAX_CURVED`]);
+    /// `None` when they are not both curved parts, or past that budget.
+    fn curved_check(&self, bodies: (usize, usize), spent: &mut Spent) -> Option<(&Curved, &Curved)> {
+        if spent.curved >= MAX_CURVED {
+            return None;
+        }
+        let pair = self.curved_pair(bodies)?;
+        spent.curved += 1;
+        Some(pair)
+    }
+
+    /// Two curved parts compared on their faces where `frames` has them; `None` (and undecided) leaves
+    /// it to the solids, as do checks past the drive's budget, and those after a search of the pair that ran
+    /// out of steps: the next, near there, would cost as much again and then be left to the solids too.
+    fn curved_contact(&self, (a, b): (usize, usize), frames: &[Mat], spent: &mut Spent) -> Option<CurvedContact> {
+        if spent.cut_short.contains(&(a, b)) {
+            return None;
+        }
+        let (ca, cb) = self.curved_check((a, b), spent)?;
+        let (found, through) = ca.contact_searched(frames.get(a)?, cb, frames.get(b)?, self.touch_band());
+        #[cfg(test)]
+        let through = through && !CUT_SHORT.with(Cell::get);
+        if !through {
+            spent.cut_short.push((a, b));
+        }
+        Some(found)
+    }
+
+    /// The gap between two curved parts where `frames` has them clear of each other, or a lower bound of
+    /// it: where they are within the touch band, or their search ran out of steps. 0, so that the pair
+    /// rests where it is, when the drive's checks are spent or the pair's search ran out too often.
+    /// `None` when they are not both curved parts.
+    ///
+    /// Never the solids' distance: between nested or nearly matching round faces the kernel's can come
+    /// out above the true one, and a step by it goes past the contact.
+    fn curved_gap(&self, (a, b): (usize, usize), frames: &[Mat], spent: &mut Spent) -> Option<f64> {
+        self.curved_pair((a, b))?;
+        if spent.cut_short.iter().filter(|pair| **pair == (a, b)).count() >= MAX_CUT_SHORT {
+            return Some(0.0);
+        }
+        let Some((ca, cb)) = self.curved_check((a, b), spent) else { return Some(0.0) };
+        let (gap, through) = ca.gap_at_least(frames.get(a)?, cb, frames.get(b)?, self.touch_band()).unwrap_or((0.0, true));
+        #[cfg(test)]
+        let (gap, through) = if CUT_SHORT.with(Cell::get) { (0.5 * gap, false) } else { (gap, through) };
+        if !through {
+            spent.cut_short.push((a, b));
+        }
+        Some(gap)
     }
 
     /// Whether the bodies of `watched` stay clear of each other all the way from where `from` places
@@ -1131,45 +1224,53 @@ impl ContactGeometry {
         FlatsAt { frames, pairs, flats: pairs.iter().map(|pair| pair.met.as_ref().and_then(|_| self.flat_pair(pair.bodies, frames))).collect() }
     }
 
-    /// The least gap between the bodies of the pairs of `at` where it has them clear of each other: of
-    /// flat parts between the layers that were found overlapping, where their outlines give it, else their
-    /// exact distance ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances
-    /// where it could only be measured on the meshes, so the gap is never more than the bodies'.
+    /// The gap between the bodies of `pair` where `frames` has them clear of each other: of flat parts
+    /// (`flat`) between the layers that were found overlapping, where their outlines give it, of curved
+    /// parts between their faces alone ([`ContactGeometry::curved_gap`]), else their exact distance
+    /// ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances where it could only be
+    /// measured on the meshes, so the gap is never more than the bodies'.
     /// Between bodies that pass into each other it means nothing (a distance does not tell them
     /// from touching ones): it is asked only of placements known to be clear. With `levels_kept`, of
     /// moves that keep the levels flat parts share ([`ContactGeometry::keeps_levels`]): a gap no move
-    /// of those comes nearer than, which another may ([`FlatPair::gap`]).
-    fn gap(&self, at: &FlatsAt<'_, '_>, levels_kept: bool) -> Result<f64> {
-        let (frames, pairs) = (at.frames, at.pairs);
-        let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
-        let mut least = f64::INFINITY;
-        for (pair, flat) in pairs.iter().zip(&at.flats) {
-            let (a, b) = pair.bodies;
-            let (Some(ca), Some(cb), Some(fa), Some(fb)) = (self.bodies.get(a), self.bodies.get(b), frames.get(a), frames.get(b)) else {
-                return Err(limit("invalid contact geometry pair"));
-            };
-            if let Some(met) = &pair.met
-                && let Some(flat) = flat
-                && let Some(gap) = flat.gap(met, levels_kept)
-            {
-                least = least.min(gap);
-                continue;
-            }
-            let (pa, pb) = (self.placed_body(a, frames, &mut placed)?, self.placed_body(b, frames, &mut placed)?);
-            let mesh = |c: &CachedBody, f: &Mat| Mesh {
-                positions: c.mesh.positions.iter().map(|p| apply_point(f, *p)).collect(),
-                triangles: c.mesh.triangles.clone(),
-                ..Mesh::default()
-            };
-            let (ma, mb) = (mesh(ca, fa), mesh(cb, fb));
-            let (sa, sb) = (solidcraft_kernel::DistanceShape::new(&pa, &ma, ca.chord), solidcraft_kernel::DistanceShape::new(&pb, &mb, cb.chord));
-            let Some(d) = solidcraft_kernel::body_distance(&sa, &sb, f64::INFINITY)? else {
-                return Err(limit("invalid contact geometry pair"));
-            };
-            let gap = if d.exact { d.distance } else { d.distance - ca.chord - cb.chord };
-            least = least.min(gap.max(0.0));
+    /// of those comes nearer than, which another may ([`FlatPair::gap`]). With it, whether the pair keeps
+    /// a stand-off ([`ContactGeometry::rest_band`]): flat parts, and those read on their curved faces.
+    fn gap(
+        &self,
+        pair: &Overlap,
+        flat: Option<&FlatPair<'_>>,
+        frames: &[Mat],
+        levels_kept: bool,
+        placed: &mut [Option<solidcraft_kernel::Body>],
+        spent: &mut Spent,
+    ) -> Result<(f64, bool)> {
+        let (a, b) = pair.bodies;
+        let (Some(ca), Some(cb), Some(fa), Some(fb)) = (self.bodies.get(a), self.bodies.get(b), frames.get(a), frames.get(b)) else {
+            return Err(limit("invalid contact geometry pair"));
+        };
+        if let Some(met) = &pair.met
+            && let Some(flat) = flat
+            && let Some(gap) = flat.gap(met, levels_kept)
+        {
+            return Ok((gap, true));
         }
-        Ok(least)
+        if pair.not_flat
+            && let Some(gap) = self.curved_gap(pair.bodies, frames, spent)
+        {
+            return Ok((gap, true));
+        }
+        let (pa, pb) = (self.placed_body(a, frames, placed)?, self.placed_body(b, frames, placed)?);
+        let mesh = |c: &CachedBody, f: &Mat| Mesh {
+            positions: c.mesh.positions.iter().map(|p| apply_point(f, *p)).collect(),
+            triangles: c.mesh.triangles.clone(),
+            ..Mesh::default()
+        };
+        let (ma, mb) = (mesh(ca, fa), mesh(cb, fb));
+        let (sa, sb) = (solidcraft_kernel::DistanceShape::new(&pa, &ma, ca.chord), solidcraft_kernel::DistanceShape::new(&pb, &mb, cb.chord));
+        let Some(d) = solidcraft_kernel::body_distance(&sa, &sb, f64::INFINITY)? else {
+            return Err(limit("invalid contact geometry pair"));
+        };
+        let gap = if d.exact { d.distance } else { d.distance - ca.chord - cb.chord };
+        Ok((gap.max(0.0), pair.is_flat()))
     }
 
     /// Whether the flat parts of the pairs of `from` whose gap where it has them is taken between the
@@ -1552,7 +1653,7 @@ impl ContactGeometry {
         let watched: Vec<(usize, usize)> = hits.iter().filter(|h| h.is_flat()).map(|h| h.bodies).collect();
         let (mut advances, mut looks) = (MAX_ADVANCES, MAX_LOOKS);
         loop {
-            let rest = self.close_in(&mut stand, lo.clone(), &hi, &hits, &mut advances)?;
+            let rest = self.close_in(&mut stand, lo.clone(), &hi, &hits, &mut advances, spent)?;
             if rest.t <= lo.t || watched.is_empty() {
                 return Ok((rest.t, hits));
             }
@@ -1567,23 +1668,40 @@ impl ContactGeometry {
         }
     }
 
-    /// How far from their contact `hits` come to rest when closed in on: the stand-off and the band within
-    /// which closing in stops. Flat parts are measured exactly, so they come to rest just out of the touch
-    /// band, where the next drive finds them clear by their distance alone.
-    fn rest_band(&self, hits: &[Overlap]) -> (f64, f64) {
+    /// How far from its contact a pair comes to rest when closed in on: the stand-off and the band within
+    /// which closing in stops. Flat parts and those read on their curved faces (`stands_off`,
+    /// [`ContactGeometry::gap`]) come to rest just out of the touch band, where the next drive finds them
+    /// clear by their distance alone. A curved pair keeps the stand-off also where its gap is a lower bound
+    /// only; else it would leave its rest for the band.
+    fn rest_band(&self, stands_off: bool) -> (f64, f64) {
         let touch = self.touch_band();
-        if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) }
+        if stands_off { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) }
+    }
+
+    /// How far the pairs of `at` still have to go until the first of them comes to rest: the least of
+    /// what each has, its own gap less its own stand-off. `None` where one is there: no move toward the
+    /// contact is left, whatever the others have.
+    fn room(&self, at: &FlatsAt<'_, '_>, levels_kept: bool, spent: &mut Spent) -> Result<Option<f64>> {
+        let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
+        let (mut least, mut resting) = (f64::INFINITY, false);
+        for (pair, flat) in at.pairs.iter().zip(&at.flats) {
+            let (gap, stands_off) = self.gap(pair, flat.as_ref(), at.frames, levels_kept, &mut placed, spent)?;
+            let (stand_off, near) = self.rest_band(stands_off);
+            let room = gap - stand_off;
+            resting |= room <= near;
+            least = least.min(room);
+        }
+        Ok((!resting).then_some(least))
     }
 
     /// Whether `hits` are at rest at `frames`, as near their contact as closing in toward `to` brings them:
     /// closing in from there does not advance. The gap is taken as closing in takes it at its start.
-    pub(super) fn at_rest(&self, frames: &[Mat], to: &[Mat], hits: &[Overlap]) -> Result<bool> {
+    pub(super) fn at_rest(&self, frames: &[Mat], to: &[Mat], hits: &[Overlap], spent: &mut Spent) -> Result<bool> {
         #[cfg(test)]
         counts::rest();
-        let (stand_off, near) = self.rest_band(hits);
         let here = self.flats_at(frames, hits);
         let kept = self.keeps_levels(&here, to);
-        Ok(self.gap(&here, kept)? - stand_off <= near)
+        Ok(self.room(&here, kept, spent)?.is_none())
     }
 
     /// The last placement from `at` toward `hi` at which `hits` are known clear, next to their contact.
@@ -1594,8 +1712,8 @@ impl ContactGeometry {
         hi: &Stand,
         hits: &[Overlap],
         advances: &mut usize,
+        spent: &mut Spent,
     ) -> Result<Arc<Stand>> {
-        let (stand_off, near) = self.rest_band(hits);
         while *advances > 0 {
             *advances -= 1;
             // The flat parts where `at` has them, made once for every measure of them below.
@@ -1603,10 +1721,7 @@ impl ContactGeometry {
             // A gap taken between the levels flat parts share holds for moves that keep them, so for a
             // step only where both its ends do (a drive can curve: `hi` keeping them does not tell).
             let mut kept = self.keeps_levels(&here, &hi.frames);
-            let mut gap = self.gap(&here, kept)? - stand_off;
-            if gap <= near {
-                break;
-            }
+            let Some(mut gap) = self.room(&here, kept, spent)? else { break };
             // The furthest step whose move stays within the gap: guessed from the move to `hi` (nearly
             // proportional over a sample), then halved until it does.
             let whole = self.pair_travel(&at.frames, &hi.frames, hits)?;
@@ -1616,9 +1731,9 @@ impl ContactGeometry {
                 let there = stand(at.t + step)?;
                 if kept && !self.keeps_levels(&here, &there.frames) {
                     kept = false;
-                    gap = self.gap(&here, false)? - stand_off;
-                    if gap <= near {
-                        break;
+                    match self.room(&here, false, spent)? {
+                        Some(room) => gap = room,
+                        None => break,
                     }
                 }
                 if self.pair_travel(&at.frames, &there.frames, hits)? < gap {
@@ -1890,6 +2005,8 @@ thread_local! {
     static PLACED: Cell<usize> = const { Cell::new(0) };
     /// Pairs of bodies [`ContactGeometry::flat_pair`] made flat parts of where they stand (tests).
     static FLAT_PAIRS: Cell<usize> = const { Cell::new(0) };
+    /// Whether every search on curved faces is taken as out of steps, with half the gap found (tests).
+    static CUT_SHORT: Cell<bool> = const { Cell::new(false) };
     /// Pairs [`ContactGeometry::overlaps`] decided on their outlines or solids (tests).
     static DECIDED: Cell<usize> = const { Cell::new(0) };
 }

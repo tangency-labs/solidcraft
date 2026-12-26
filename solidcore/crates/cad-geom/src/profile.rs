@@ -397,6 +397,39 @@ pub(crate) fn segment_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
         .min(to(d, a, b))
 }
 
+/// Whether `p` is in the material that closed loops of lines and arcs bound, for a point that is not
+/// on them: how often their segments, given in any order, wind round it. An arc winds as its chord
+/// does, and once more round a point between the two.
+#[must_use]
+pub fn winds_round<'a>(p: Vec2, segs: impl IntoIterator<Item = &'a Seg2>) -> bool {
+    let wound = |s: &Seg2| {
+        let (a, b) = (s.start() - p, s.end() - p);
+        let chord = det::atan2(a.cross(b), a.dot(b));
+        match *s {
+            Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            } if p.dist(center) < radius => {
+                // The side of the chord `p` is on.
+                let right = chord < 0.0;
+                if sweep.abs() >= TAU {
+                    TAU.copysign(sweep)
+                } else if sweep > 0.0 && right {
+                    chord + TAU
+                } else if sweep < 0.0 && !right {
+                    chord - TAU
+                } else {
+                    chord
+                }
+            }
+            _ => chord,
+        }
+    };
+    (segs.into_iter().map(wound).sum::<f64>() / TAU).abs() > 0.5
+}
+
 /// The geometry of a profile segment ([`Seg2`]): evaluation, derivatives, lengths, splits and
 /// closest points.
 pub trait Seg2Geom {

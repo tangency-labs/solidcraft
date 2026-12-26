@@ -950,7 +950,7 @@ fn drive_with_contact_within(
                     }
                     // At rest only where the pairs the bracket closes on are: narrowing can find others
                     // there than the ones first found at rest, still some way off.
-                    let rest = rest_at == Some(lo) && (rest_known || cache.at_rest(&at, &cache.frames(s)?, &hits)?);
+                    let rest = rest_at == Some(lo) && (rest_known || cache.at_rest(&at, &cache.frames(s)?, &hits, &mut spent)?);
                     bracket = Some((lo, b, hits, rest));
                     break;
                 }
@@ -1025,7 +1025,7 @@ fn drive_with_contact_within(
                     // Pairs already at rest at `lo`, as on a held contact: the even spacing's next position is
                     // narrowed to first. Where it is clear, the part runs on along what it rests on, as it does
                     // with every position checked.
-                    rest_known = bad.is_none() && cache.at_rest(&at, &frames, &hits)?;
+                    rest_known = bad.is_none() && cache.at_rest(&at, &frames, &hits, &mut spent)?;
                     if rest_known {
                         rest_at = Some(lo);
                     }

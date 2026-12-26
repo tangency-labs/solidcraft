@@ -1,7 +1,7 @@
 //! Two flat parts where they stand: whether they share volume, and how far apart they are.
 use std::borrow::Cow;
 
-use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_kernel::{BoolOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{ArcMap, Rigid3};
@@ -49,7 +49,7 @@ impl<'a> FlatPair<'a> {
     /// the shift). `None` when the two are not flat along one direction there, a placement is not a
     /// rigid motion, or the two have too many segments or are too far apart to be compared.
     pub fn new(a: &'a [Outline], at_a: &[[f64; 4]; 4], b: &[Outline], at_b: &[[f64; 4]; 4]) -> Option<Self> {
-        let (at_a, at_b) = (rigid(at_a)?, rigid(at_b)?);
+        let (at_a, at_b) = (Rigid3::from_columns(at_a, PARALLEL)?, Rigid3::from_columns(at_b, PARALLEL)?);
         let (ia, ib) = a.iter().enumerate().find_map(|(ia, oa)| {
             let n = at_a.vector(oa.plane.normal());
             b.iter().position(|ob| parallel(n, at_b.vector(ob.plane.normal()))).map(|ib| (ia, ib))
@@ -215,12 +215,6 @@ impl<'a> FlatPair<'a> {
                     || gap(a, b) + gap(c, d) > travel
             })
     }
-}
-
-/// The rigid motion `m` is, if it is one (a mirror is not).
-fn rigid(m: &[[f64; 4]; 4]) -> Option<Rigid3> {
-    let [x, y, z, shift] = m.map(|[x, y, z, _]| Vec3::new(x, y, z));
-    Rigid3::frame(shift, x, y).filter(|f| f.z.dist(z) <= PARALLEL)
 }
 
 /// How far the thicknesses of two layers overlap (negative: the gap between them).

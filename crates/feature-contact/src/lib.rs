@@ -22,10 +22,12 @@
 use cad_geom::axis_geom::{cone_radius_within, direction_in_plane, is_square_to, points_to_axis, span_along_axis, winding_turn};
 use cad_geom::det::DetMath;
 
+mod curved;
 mod curves;
 mod pair;
 mod segments;
 
+pub use curved::{Curved, CurvedContact, GAP_EPS, curved};
 pub use pair::{FlatPair, MetLayers};
 
 use std::f64::consts::TAU;

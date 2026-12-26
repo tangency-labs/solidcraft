@@ -848,7 +848,6 @@ crates/feature-contact/src/pair.rs:FlatPair::new cross=1,dot=1
 crates/feature-contact/src/pair.rs:enters normalized=1
 crates/feature-contact/src/segments.rs:carriers_meet cross=3,dot=1,normalized=2
 crates/feature-contact/src/segments.rs:distance normalized=1
-crates/feature-contact/src/segments.rs:inside cross=1,dot=1
 crates/feature-drawing/src/arc_span.rs:arc_spans cross=1,distance=1,dot=2
 crates/feature-drawing/src/arc_span.rs:arcs_span_across distance=1,dot=1
 crates/feature-drawing/src/drawing_centre_mark.rs:obstacle_index cross=1
