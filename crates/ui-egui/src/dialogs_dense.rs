@@ -3059,8 +3059,9 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
-/// closed flat loop, the area inside and the perimeter.
+/// for three or more round items, their spacing ([`measure_spacing_rows`]); for a circle alone,
+/// its size ([`measure_circle_rows`]); for the edges of a closed flat loop, the area inside and the
+/// perimeter.
 fn measure_rows(
     app: &SolveApp,
     host: &mut impl ToolBody,
@@ -3109,6 +3110,10 @@ fn measure_rows(
         measure_spacing_rows(app, host, sp, *dual);
         return;
     }
+    if crate::dialogs::measured_circle(r).is_some() {
+        measure_circle_rows(app, host, r, show, *dual);
+        return;
+    }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
@@ -3134,7 +3139,8 @@ fn measure_rows(
     }
     area_moment_rows(app, host, &r["area_moments"], *dual);
     let distance = shown_distance(r, *show);
-    let current = distance.as_ref().map(|(now, ..)| *now);
+    let angle_shown = crate::dialogs::shown_angle(r, *show).map(|angle| angle.which);
+    let current = angle_shown.or_else(|| distance.as_ref().map(|(now, ..)| *now));
     if let Some((_, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {
             for (which, label, key) in [
@@ -3171,7 +3177,15 @@ fn measure_rows(
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
         let formatted = format!("{angle:.3}°");
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
+        // Two lines that meet at a corner have a second side: either row is drawn in the view.
+        let outside = r["outside_angle"]["angle_deg"].as_f64();
+        let side = outside.map(|_| Shown::Angle);
+        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, side, true));
+        if let Some(outside) = outside {
+            let formatted = format!("{outside:.3}°");
+            let name = tr!("measure.outside_angle").to_owned();
+            rows.push(("outside_angle".to_owned(), name, formatted.clone(), None, formatted, Some(Shown::OutsideAngle), true));
+        }
     }
     for (key, name, power) in [("area_mm2", tr!("measure.enclosed_area"), 2), ("perimeter_mm", tr!("measure.perimeter"), 1)] {
         if let Some(value) = r["enclosed"][key].as_f64() {
@@ -3222,12 +3236,50 @@ fn measure_rows(
         )],
     );
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
-        *show = Some(*selection);
+        // An angle's row clicked again puts it away; a distance is always shown.
+        *show = (angle_shown != Some(*selection)).then_some(*selection);
     }
     if items_last {
         render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+}
+
+/// A single circle's size: the lines any item has, its diameter and radius to choose. The chosen
+/// one is drawn on the circle in the view; clicked again, it is put away.
+fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value, show: &mut Option<Shown>, dual: bool) {
+    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
+    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
+    let rows = crate::quick_measure::item_lines_with_units(app, &r["items"][0], dual)
+        .into_iter()
+        .enumerate()
+        .map(|(k, line)| {
+            let choice = choices.get(k);
+            solidcraft_ui_intent::form::Readout {
+                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
+                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
+                value: String::new(),
+                secondary: None,
+                copy_text: String::new(),
+                selected: choice.map(|(_, which)| Some(*which) == current),
+                copy: false,
+                flagged: false,
+            }
+        })
+        .collect();
+    let (mut chosen, mut hovered) = (None, None);
+    let lines = crate::tool_form::Accessory::Readouts {
+        namespace: "measure",
+        secondary_label: None,
+        wrapped: true,
+        rows,
+        chosen: &mut chosen,
+        hovered: &mut hovered,
+    };
+    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
+    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
+        *show = (current != Some(*which)).then_some(*which);
+    }
 }
 
 /// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.
