@@ -968,8 +968,9 @@ pub use brep::ToleranceGaps;
 /// WR-679: upstream takes the whole tolerance) is grown to twice its larger gap, and an
 /// edge with an edge/face gap over its tolerance is grown (with its vertices) to twice the
 /// gap when the gap is under the B-rep's box diagonal / 800; tolerances only grow. The
-/// gaps still over half the vertex tolerance (tests 0-3) or over the edge tolerance (test
-/// 4) are then reported into `reports` (list 2 of `SmBrep`, about the edge use) at
+/// gaps still over half the vertex tolerance (tests 0-3; with `validate_only`, over it by more
+/// than the rounding of measuring them again) or over the edge tolerance (test 4) are then
+/// reported into `reports` (list 2 of `SmBrep`, about the edge use) at
 /// `level` (0..4), in native order. Returns whether a gap was over its tolerance and the largest vertex gaps.
 ///
 /// # Errors
@@ -1377,6 +1378,10 @@ mod tests {
     use crate::geom::vector3d::Vec3;
     use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::topology::VertexId;
+
+    /// 2⁻¹⁷, half the tolerance of a vertex in the tests of a gap's rounding.
+    const HALF: f64 = 1.0 / 131_072.0;
 
     /// An edge use end without vertex makes the tolerance update an `SM_ERR` that says
     /// so.
@@ -1407,6 +1412,78 @@ mod tests {
             err.topology_failure(),
             Some(&crate::error::topology::TopologyFailure::VertexuseWithoutVertex)
         );
+    }
+
+    /// A unit box from the origin with its corner at (1, 1, 1) moved by `gap` along x, and the
+    /// corner's vertex. The three edges still end at (1, 1, 1), so `gap` is the vertex's distance
+    /// from each, and from the face at x = 1.
+    fn box_with_a_corner_off(k: &mut Kernel, gap: f64) -> (Brep, VertexId) {
+        let origin = crate::math::Point3::ZERO;
+        let mut b = crate::primitive::api_primitives::create_box(k, origin, 1.0, 1.0, 1.0).unwrap();
+        let corner = Vec3::new(1.0, 1.0, 1.0);
+        let at = |b: &Brep, v: VertexId| b.vertex(v).unwrap().point;
+        let v = b
+            .vertex_list()
+            .iter()
+            .copied()
+            .find(|&v| at(&b, v) == corner);
+        let v = v.expect("a corner at (1, 1, 1)");
+        b.vertex_mut(v).unwrap().point.x += gap;
+        (b, v)
+    }
+
+    /// The whole body's tolerance check, updating nothing: whether it saw a fault (which it then
+    /// reports, and reports none without) and its largest vertex/edge gap.
+    fn checked_gaps(k: &mut Kernel, b: &mut Brep) -> (bool, f64) {
+        let mut reports = AssertArray::new();
+        let gaps = validate_and_update_tolerances(k, b, true, Some(&mut reports), 0).unwrap();
+        assert_eq!(gaps.violated_or_updated, !reports.is_empty(), "{gaps:?}");
+        (gaps.violated_or_updated, gaps.max_vertex_edge_gap)
+    }
+
+    /// The gap is 2⁻¹⁷ + `past` steps of 2⁻⁵² (the spacing of the numbers from 1 to 2, so the
+    /// corner's x and the gap are exact) and the tolerance is 2⁻¹⁶. At a vertex whose largest
+    /// coordinate is 1 + 2⁻¹⁷ a check takes 64 steps past the half
+    /// (`a_check_takes_64_roundings_past_half_the_tolerance`): one step is no fault, and 4096
+    /// steps (9e-13) are one. The update, which takes the half as it is, still grows the vertex
+    /// for one step, to twice the gap.
+    #[test]
+    fn a_gap_a_rounding_past_half_the_tolerance_is_no_fault() {
+        for (past, faulty) in [(0.0, false), (1.0, false), (4096.0, true)] {
+            let mut k = Kernel::default();
+            let gap = HALF + past * f64::EPSILON;
+            let (mut b, v) = box_with_a_corner_off(&mut k, gap);
+            b.vertex_mut(v).unwrap().tolerance = 2.0 * HALF;
+            assert_eq!(checked_gaps(&mut k, &mut b), (faulty, gap), "{past}");
+            assert_eq!(b.vertex(v).unwrap().tolerance, 2.0 * HALF, "{past}");
+            validate_and_update_tolerances(&mut k, &mut b, false, None, 0).unwrap();
+            assert_eq!(b.vertex(v).unwrap().tolerance, 2.0 * gap, "{past}");
+        }
+    }
+
+    /// A body whose vertex has twice its gap, as the update leaves it, is still valid once it has
+    /// moved. The corner's x is 1 + 2⁻¹⁷ + 40·2⁻⁵². Moved by 63 it is 64 + 2⁻¹⁷ + 40·2⁻⁵², and
+    /// from 64 to 128 the numbers are 2⁻⁴⁶ = 64·2⁻⁵² apart, so it rounds up to 64 + 2⁻¹⁷ + 2⁻⁴⁶:
+    /// the gap is 24·2⁻⁵² = 5e-15 wider and the tolerance is what it was. A check takes 64
+    /// roundings of 1 + 64 there, 4.6e-13.
+    #[test]
+    fn a_body_whose_vertex_has_twice_its_gap_can_be_moved() {
+        let mut k = Kernel::default();
+        let gap = HALF + 40.0 * f64::EPSILON;
+        let (mut b, v) = box_with_a_corner_off(&mut k, gap);
+        b.vertex_mut(v).unwrap().tolerance = 2.0 * gap;
+        assert_eq!(checked_gaps(&mut k, &mut b), (false, gap));
+        let by_63 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [63.0, 0.0, 0.0, 1.0],
+        ];
+        crate::topology::brep::mirror::transform_matrix(&mut k, &mut b, &by_63, true).unwrap();
+        assert_eq!(b.vertex(v).unwrap().tolerance, 2.0 * gap);
+        let wider = HALF + 64.0 * f64::EPSILON;
+        assert!(wider > gap);
+        assert_eq!(checked_gaps(&mut k, &mut b), (false, wider));
     }
 
     /// A `SmBrep::AssertValid` check (`assert_valid`) whose list holds the failed report

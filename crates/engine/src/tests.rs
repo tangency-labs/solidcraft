@@ -2795,6 +2795,7 @@ mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod steps_fixed_since_saved;
 mod stitch_mirrored_nose_saved;
+mod stitch_twice_at_a_corner;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
