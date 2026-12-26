@@ -727,6 +727,53 @@ fn a_pick_that_heals_alone_adds_no_faces() {
     assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
 }
 
+/// #38590: a pocket whose curved floor (radius 130, axis through x 40, z -92) came from a split by a
+/// longer sheet, rounded where it meets the end wall. Taking the round off gives the sharp pocket back
+/// and a body that measures; before, two edges carried a tolerance of 25.6 and 17.9 mm.
+/// The section of the pocket is the area under the arc from x 4 to 76 and above z 4, with t = x - 40:
+/// the integral of sqrt(130^2 - t^2) from -36 to 36, less 96 x 72. It is 16 deep in an 80 x 20 x 50 block.
+#[test]
+fn a_round_beside_a_floor_split_by_a_longer_sheet_heals_to_a_body_that_measures() {
+    let under_arc = 36.0 * (130.0_f64 * 130.0 - 36.0 * 36.0).sqrt() + 130.0 * 130.0 * cad_geom::det::asin(36.0 / 130.0);
+    let sharp = 80.0 * 20.0 * 50.0 - 16.0 * (under_arc - 96.0 * 72.0);
+    for radius in [1, 2, 3, 5] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Arc", "offset": -10}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-10, -28], "end": [90, -28], "through": [40, -38]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"curves": ["a1"], "sketch": "Arc", "distance": 50, "body_name": "Sheet"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0, "name": "Outside"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outside", "distance": 50, "operation": "new", "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 4, "name": "Inside"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [4, 4], "p1": [76, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Inside", "distance": 56, "operation": "new", "body_name": "Pocket"}));
+        let sheet = json!({"body": "Sheet", "point": [40, 10, 38]});
+        let split = json!({"body": "Pocket", "tool": sheet, "tool_sheet": "body", "keep_name_at": [40, 10, 6], "body_names": ["Off"]});
+        run(&mut s, "solid.split_body", split);
+        run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Pocket"], "operation": "cut"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Off", "Sheet"]}));
+        let (before, count) = (volume(&mut s, "Block"), faces(&s, "Block"));
+        assert!((before - sharp).abs() < 1e-3, "the sharp pocket: {before}, not {sharp}");
+        run(&mut s, "solid.fillet", json!({"edges": [[4, 12, 32.916]], "radius": radius, "body": "Block"}));
+        assert!(volume(&mut s, "Block") > sharp + 1.0, "radius {radius}: the round fills the corner");
+        let listed = run(&mut s, "model.faces", json!({"body": "Block"}));
+        let round: Vec<&Value> = listed["faces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["cylinder"]["radius"].as_f64().is_some_and(|r| (r - f64::from(radius)).abs() < 1e-6))
+            .collect();
+        assert_eq!(round.len(), 1, "radius {radius}: {listed}");
+        run(&mut s, "face.delete", json!({"faces": [round[0]["name"]], "body": "Block"}));
+        let healed = volume(&mut s, "Block");
+        assert!((healed - sharp).abs() < 1e-3, "radius {radius}: {healed}, not {sharp}");
+        assert_eq!(faces(&s, "Block"), count, "radius {radius}");
+    }
+}
+
 /// A hex bolt head: a hexagon of circumradius 10 extruded 8, cut to a cone that is as wide as
 /// the hexagon's inner circle (radius 10 · √3 / 2) at the top, which leaves six cone faces at the
 /// corners and a round top touching all six sides. With the six faces' pick points.
