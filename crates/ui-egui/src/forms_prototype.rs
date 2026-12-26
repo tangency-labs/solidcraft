@@ -161,6 +161,8 @@ pub struct State {
     gizmo_drag: Option<Drag>,
     /// Whether the last frame edited the control cage ([`cage::on`]).
     cage_shown: bool,
+    /// The cage as drawn and its index ([`cage::drawn`]), by the shape it was made for.
+    cage_mesh: std::sync::Mutex<Option<(u64, Arc<cage::Drawn>)>>,
     points: bool,
     primitive: usize,
     wire: bool,
@@ -223,6 +225,7 @@ impl Default for State {
             drag: None,
             gizmo_drag: None,
             cage_shown: false,
+            cage_mesh: Default::default(),
             points: true,
             primitive: 0,
             wire: false,
@@ -421,7 +424,7 @@ pub fn inspect(app: &SolveApp) -> serde_json::Value {
             Element::Surface => json!({"kind":"surface"}),
         })
         .collect();
-    json!({"active":app.session.forms_prototype.is_some(),"edits":if cage::on(app) { "cage" } else { "surface" },"repair_offer":app.forms_prototype.repair_offer,"repair_pending":app.forms_prototype.repair_entry.is_some(),"selected":app.forms_prototype.selected,"elements":elements,
+    json!({"active":app.session.forms_prototype.is_some(),"edits":if cage::on(app) { "cage" } else { "surface" },"cage_only":cage::draws_cage(app),"repair_offer":app.forms_prototype.repair_offer,"repair_pending":app.forms_prototype.repair_entry.is_some(),"selected":app.forms_prototype.selected,"elements":elements,
         "edges":edges,"extrusion":extrusion::inspect(app),"transform_job":transform_job::inspect(app),"region_selection":selection::inspect_region(app),"transform_feedback":transform_feedback::inspect(app),
         "display":live_cad::inspect(app),"diagnostics":diagnostics::inspect(app),"source_curves":curves::inspect(app),"context":context::inspect(app),"tool":tool_panel::inspect(app),
         "combination":{"ready":combine_preview::ready(app).is_some(),"busy":combine_preview::busy(app),
@@ -1624,7 +1627,9 @@ fn render_cpu(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             fallback(ui, proj, &entry.mesh, entry.display_color(&tokens));
         }
     } else {
-        fallback(ui, proj, ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
+        let cage = cage::drawn(app);
+        let cage = cage.as_deref().map(|(mesh, _)| mesh);
+        fallback(ui, proj, cage.or(ghost.map(|p| &p.mesh)).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
         extrusion::scene_submitted(app, proj);
     }
 }
@@ -1678,6 +1683,8 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
     app.forms_prototype.elements.hash(&mut hash);
     app.forms_prototype.hover.hash(&mut hash);
     app.forms_prototype.wire.hash(&mut hash);
+    let draws_cage = cage::draws_cage(app);
+    draws_cage.hash(&mut hash);
     replaced.hash(&mut hash);
     for p in &form.cage.points {
         p.x.to_bits().hash(&mut hash);
@@ -1754,7 +1761,9 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                 let selected = scene.color(tokens.sel_face.to_array());
                 let hovered = scene.color(tokens.body_selected.to_array());
                 let faces = surface::selected_faces(app);
-                let mesh = ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh);
+                let cage = cage::drawn(app);
+                let cage = cage.as_deref().map(|(mesh, _)| mesh);
+                let mesh = cage.or(ghost.map(|p| &p.mesh)).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh);
                 for (ti, triangle) in mesh.triangle_indices().iter().enumerate() {
                     let root = mesh.tri_face.get(ti).copied().unwrap_or(u32::MAX) as usize;
                     let c = if faces.contains(&root) {
@@ -1773,7 +1782,9 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                         }
                     }
                 }
-                if ghost.is_none() && live_cad::mesh(app).is_some() {
+                // The cage editor draws the cage's own lines.
+                if draws_cage {
+                } else if ghost.is_none() && live_cad::mesh(app).is_some() {
                     for (i, curve) in mesh.edges.iter().enumerate() {
                         if !mesh.seams.get(i).copied().unwrap_or(false) {
                             for pair in curve.windows(2) {
@@ -1788,7 +1799,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                         }
                     }
                 }
-                if app.forms_prototype.wire {
+                if app.forms_prototype.wire && !draws_cage {
                     let wire_mesh = ghost.map_or(&form.surface.mesh, |p| &p.mesh);
                     for t in wire_mesh.triangle_indices() {
                         for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
@@ -2466,6 +2477,114 @@ mod tests {
         app.session.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
     }
+    /// The vertices of the Form's main-view scene (position, normal, in the picked faces' colour)
+    /// and how many lines it has.
+    fn drawn(app: &mut SolveApp) -> (Vec<([f32; 3], [f32; 3], bool)>, usize) {
+        use crate::gpu::TRI_SIZE;
+        let proj = crate::viewport::projection(app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        app.preview.active = false;
+        view_scene(app, &proj);
+        let mut scene = app.preview.slot.lock().unwrap().take().unwrap();
+        let picked = scene.color(Tokens::get().sel_face.to_array()).0;
+        let word = |v: &[u8], k: usize| u32::from_le_bytes(v[4 * k..4 * k + 4].try_into().unwrap());
+        let float = |v: &[u8], k: usize| f32::from_bits(word(v, k));
+        let vertices = scene
+            .tris
+            .as_chunks::<TRI_SIZE>()
+            .0
+            .iter()
+            .map(|v| ([0, 1, 2].map(|k| float(v, k)), [3, 4, 5].map(|k| float(v, k)), word(v, 6) == picked))
+            .collect();
+        (vertices, scene.lines.as_chunks::<32>().0.len())
+    }
+    /// Cage only, with Edit: Cage, draws the 40 mm box's six cage faces where the rounded surface
+    /// was: four triangles each, round the face's middle (one coordinate ±20, the others 0) to two
+    /// corners (±20 on every axis), lit flat facing out, and no lines. A picked face is tinted.
+    /// With Surface chosen, or while an insertion tool is on, the surface is drawn.
+    #[test]
+    fn cage_only_draws_the_cage_faces_flat_in_place_of_the_surface() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":2})).unwrap();
+        app.forms_prototype.wire = true;
+        let (surface, surface_lines) = drawn(&mut app);
+        assert!(surface.iter().any(|(p, ..)| p.iter().all(|c| c.abs() < 19.0)), "the rounded surface is drawn");
+        assert!(surface_lines > 0);
+
+        let ctx = egui::Context::default();
+        let click = |app: &mut SolveApp| {
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| panel::display(app, ui));
+            };
+            draw(Vec::new());
+            let pos = crate::scenario::handle_at("forms_cage_only").unwrap();
+            draw(crate::test_support::pointer(pos, true));
+            draw(crate::test_support::pointer(pos, false));
+            app.ui.forms_cage_only
+        };
+        assert!(!click(&mut app), "the check box waits for Edit: Cage");
+        app.ui.forms_cage = true;
+        assert!(click(&mut app));
+        app.ui.forms_cage = false;
+        assert_eq!(drawn(&mut app).0.len(), surface.len(), "with Surface chosen, the surface");
+        app.ui.forms_cage = true;
+        assert!(cage::draws_cage(&app) && inspect(&app)["cage_only"] == true);
+        let (cage, lines) = drawn(&mut app);
+        assert_eq!(cage.len(), 6 * 4 * 3, "six faces of four triangles");
+        assert_eq!(lines, 0, "neither the surface's lines nor its preview edges");
+        for triangle in cage.as_chunks::<3>().0 {
+            let normal = triangle[0].1;
+            let axis = (0..3).find(|&k| normal[k].abs() > 0.5).unwrap();
+            assert!((normal[axis].abs() - 1.0).abs() < 1e-6 && (0..3).all(|k| k == axis || normal[k] == 0.0), "{normal:?}");
+            assert!(triangle.iter().all(|(p, n, picked)| *n == normal && p[axis] * normal[axis] > 0.0 && !picked), "faces out: {triangle:?}");
+            let middle = triangle[0].0;
+            assert!((0..3).all(|k| if k == axis { (middle[k].abs() - 20.0).abs() < 1e-4 } else { middle[k] == 0.0 }), "{middle:?}");
+            assert!(triangle[1..].iter().all(|(p, ..)| p.iter().all(|c| (c.abs() - 20.0).abs() < 1e-4)), "{triangle:?}");
+        }
+        app.forms_prototype.elements = BTreeSet::from([Element::Face(0)]);
+        let tinted: Vec<_> = drawn(&mut app).0.into_iter().filter(|(.., picked)| *picked).collect();
+        assert_eq!(tinted.len(), 12, "one face's four triangles");
+        assert!(tinted.iter().all(|(_, n, _)| *n == tinted[0].1));
+        app.forms_prototype.elements.clear();
+
+        tools::toggle_insert(&mut app, false);
+        assert!(tools::active(&app) && !cage::draws_cage(&app));
+        assert_eq!(drawn(&mut app).0.len(), surface.len(), "an insertion tool works on the surface, so the surface is drawn");
+        tools::toggle_insert(&mut app, false);
+        assert_eq!(drawn(&mut app).0.len(), cage.len());
+    }
+    /// What is behind the drawn cage is behind for picking: on a 40 mm box with one face a side,
+    /// turned 10 degrees, the far corner lies inside the outline, behind the near faces but clear of
+    /// the much smaller rounded surface. Under the Points filter it is no point in front there.
+    #[test]
+    fn a_cage_corner_behind_the_drawn_cage_is_behind() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":2})).unwrap();
+        (app.ui.forms_cage, app.ui.forms_cage_only) = (true, true);
+        app.forms_prototype.cage_shown = true;
+        app.forms_prototype.pick = Pick::Vertex;
+        fit(&mut app);
+        app.cam.fov = 0.0;
+        (app.cam.yaw, app.cam.pitch) = (10f64.to_radians(), 10f64.to_radians());
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let points = form.control_positions();
+        let eye = proj.cam.eye();
+        let far = (0..points.len()).max_by(|&a, &b| points[a].dist(eye).total_cmp(&points[b].dist(eye))).unwrap();
+        let at = proj.to_screen(points[far]).unwrap();
+        let outline = points.iter().filter_map(|p| proj.to_screen(*p)).fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(p, p)));
+        assert!(outline.shrink(5.0).contains(at), "inside the outline");
+        assert!(!cage::before_triad(&app, &proj, at), "the far corner is behind the near faces");
+        app.ui.forms_cage_only = false;
+        assert!(cage::before_triad(&app, &proj, at), "the rounded surface hides nothing there");
+    }
     #[test]
     fn cage_lines_and_faces_are_picked_nearest_first_as_the_filter_allows() {
         let (mut app, proj) = caged_box();
@@ -2853,13 +2972,13 @@ mod tests {
     #[test]
     fn a_form_surface_and_a_capped_form_stay_on_the_surface() {
         let mut app = SolveApp::new(Default::default(), Default::default());
-        app.ui.forms_cage = true;
+        (app.ui.forms_cage, app.ui.forms_cage_only) = (true, true);
         app.session.execute("solid.box", &json!({"length":20,"width":20,"height":5,"body_name":"Support"})).unwrap();
         let body = app.session.model.state().bodies[0].body.clone();
         let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         app.session.execute("form.surface", &json!({"body":"Support","face":top,"segments":[3,3],"continuity":0,"partition":false})).unwrap();
         let form = app.session.forms_prototype.as_ref().unwrap();
-        assert!(cage::unavailable(form).is_some() && !cage::on(&app));
+        assert!(cage::unavailable(form).is_some() && !cage::on(&app) && !cage::draws_cage(&app));
         assert_eq!(&*cage::positions(&app), &form.surface.vertices[..]);
 
         let mut app = SolveApp::new(Default::default(), Default::default());

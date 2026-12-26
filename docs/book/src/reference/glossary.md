@@ -81,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material* and *display opacity*.
+*material*, *display opacity* and *identification colour*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -609,6 +609,16 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### identification colour
+
+A colour that distinguishes a feature, body or component in the modelling view.
+
+The design saves the colour separately from the *appearance* and *material*. Renders and
+exports ignore it.
+
+- **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
+  **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
 
 ### interleaved grooves
 
@@ -1385,6 +1395,19 @@ Smooth takes the whole step, Even out only the part of it that lies along the ca
 - **Elsewhere:** relax, Laplacian smoothing; tangential smoothing, slide (Even out).
 - **For translators:** Smooth is the action here, not the soft selection falloff of the same
   name; Even out spreads the points evenly and is not "flatten".
+
+### snap (while drawing)
+
+The place near the cursor that a drawing tool puts the next point on: a sketch point, the crossing
+of two curves, the midpoint of a line, or the nearest place on a curve.
+
+The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
+point stays on it while the cursor moves.
+
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **Don't use:** magnet, osnap.
+- **Elsewhere:** object snap, inference, quick snap.
+- **For translators:** not a snap fit, which is a plastic part's catch.
 
 ### standard part
 

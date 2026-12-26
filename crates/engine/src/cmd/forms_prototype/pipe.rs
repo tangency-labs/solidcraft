@@ -244,6 +244,12 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(n) = args.path_samples {
         settings.path_samples = n;
     }
+    if let Some(shape) = args.start {
+        settings.start = shape.into();
+    }
+    if let Some(shape) = args.end {
+        settings.end = shape.into();
+    }
     if let Some(overrides) = args.overrides {
         if overrides.len() > 128 {
             return Err(error("select at most 128 pipe segment overrides"));
@@ -274,4 +280,221 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let built = pipe.rebuild(&authoring.model(s))?;
     let diameter = pipe.settings.diameter;
     install(s, &authoring.frame, pipe, built, diameter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_feature_forms::pipe_network::EndShape;
+    use solidcraft_kernel::api::Vec3;
+
+    /// A line from the origin along +X in the sketch "Rod", its length driven by the parameter
+    /// `length`, 40 mm.
+    fn rod(s: &mut Session) -> u64 {
+        s.execute("parameters.change", &json!({"name":"length","expression":"40 mm"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Rod"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0,0],[38,0]]})).unwrap()["created"]["curves"][0].as_str().unwrap().to_owned();
+        let active = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, .. } = active.curves[0].kind else { panic!("line") };
+        let start = active.points[a].id.clone();
+        s.execute("sketch.constraint.coincident", &json!({"a":start,"b":"origin"})).unwrap();
+        s.execute("sketch.constraint.horizontal_vertical", &json!({"line":line,"mode":"horizontal"})).unwrap();
+        s.execute("sketch.dimension", &json!({"entities":[line],"value":"length"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        sketch
+    }
+    fn open_form(s: &Session) -> Definition {
+        s.forms_prototype.as_ref().unwrap().definition()
+    }
+    fn ends(s: &Session) -> [EndShape; 2] {
+        let settings = &s.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap().settings;
+        [settings.start, settings.end]
+    }
+    fn measured(s: &mut Session) -> Value {
+        s.execute("inspect.measure", &json!({})).unwrap()
+    }
+    /// The body's extent along X.
+    fn along_x(m: &Value) -> [f64; 2] {
+        let bbox = &m["bodies"][0]["bbox"];
+        [bbox["min"][0].as_f64().unwrap(), bbox["max"][0].as_f64().unwrap()]
+    }
+
+    // The cage of a pipe of diameter 10 along the 40 mm line has 8 points around (one section
+    // segment) on 4 rings, three path samples. Catmull-Clark takes the 8-point ring of radius 5 to
+    // the cubic B-spline of its points: at a ring point (p₋ + 4 p + p₊) / 6, 5 (4 + 2 cos 45°) / 6 =
+    // 4.51184 mm from the axis, and half way between two, along their bisector,
+    // 5 (46 cos 22.5° + 2 cos 67.5°) / 48 = 4.50665 mm. Behind sharp rims, which stay in their end
+    // planes, the straight pipe is that section drawn from x = 0 to x = 40: its volume lies between
+    // π 4.50665² 40 = 2552.2 mm³ and π 4.51184² 40 = 2558.1 mm³ (0.8133 of π r² L), and its side
+    // between 2π 4.50665 40 = 1132.6 mm² and 2π 4.51184 40 = 1133.9 mm². The CAD fit within
+    // 0.01 mm moves a volume by at most 0.01 mm times the area, 1134 + 2 π 4.512² < 1262 mm².
+    const VOLUME: [f64; 2] = [2552.2 - 12.62, 2558.1 + 12.62];
+
+    #[test]
+    fn form_pipe_flat_ends_finish_to_the_section_drawn_along_the_path_and_a_point_to_its_tip() {
+        let mut s = Session::default();
+        let sketch = rod(&mut s);
+        let reply = s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10,"start":"flat","end":"flat"})).unwrap();
+        assert_eq!((reply["pipe"]["settings"]["start"].as_str(), reply["pipe"]["settings"]["end"].as_str()), (Some("flat"), Some("flat")));
+        // 4 rings of 8 points and 3 layers of 8 faces, and at each end a 2 by 2 grid around a new
+        // middle point; the two end rings are sharp.
+        let cage = open_form(&s).cage;
+        assert_eq!((cage.points.len(), cage.faces.len()), (34, 32));
+        assert_eq!((cage.edge_creases.len(), cage.vertex_creases.len()), (16, 0));
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Rod form","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none());
+        let m = measured(&mut s);
+        assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(VOLUME[0] < volume && volume < VOLUME[1], "{volume}");
+        let [low, high] = along_x(&m);
+        assert!(low.abs() < 0.02 && (high - 40.0).abs() < 0.02, "{low} {high}");
+
+        // Edit Form: the end becomes a point, one undo step, its tip one radius past the end.
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        let flat = open_form(&s);
+        s.execute("form.pipe", &json!({"end":"point"})).unwrap();
+        assert_eq!(ends(&s), [EndShape::Flat, EndShape::Point]);
+        let pointed = open_form(&s);
+        assert_eq!((pointed.cage.points.len(), pointed.cage.edge_creases.len(), pointed.cage.vertex_creases.len()), (34, 8, 1));
+        let tip = pointed.cage.vertex_creases[0].vertex;
+        assert!(pointed.cage.points[tip].dist(Vec3::new(45.0, 0.0, 0.0)) < 1e-9, "{:?}", pointed.cage.points[tip]);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(open_form(&s), flat);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(open_form(&s), pointed);
+        assert!(s.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap().follow_path);
+        // Finish at the default tolerance. The tip's limit lies between 16 r / 36 and r past the
+        // end (see below): x in (42.22, 45].
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none());
+        let m = measured(&mut s);
+        assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+        let [low, high] = along_x(&m);
+        assert!(low.abs() < 0.06 && 40.0 + 16.0 * 5.0 / 36.0 < high && high < 45.06, "{low} {high}");
+
+        // The Form follows its sketch: a 50 mm line moves the tip by 10 mm.
+        s.execute("parameters.change", &json!({"name":"length","expression":"50 mm"})).unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none());
+        let [low, moved] = along_x(&measured(&mut s));
+        assert!(low.abs() < 0.06 && (moved - high - 10.0).abs() < 0.1, "{low} {high} {moved}");
+
+        // The design saves both shapes in the pipe settings and reads them back.
+        let saved = serde_json::to_value(s.doc.as_ref()).unwrap();
+        let record = saved["features"].as_array().unwrap().iter().find(|f| f["id"] == feature).unwrap();
+        let settings = &record["definition"]["pipe"]["settings"];
+        assert_eq!((settings["start"].as_str(), settings["end"].as_str()), (Some("flat"), Some("point")), "{settings}");
+        let restored: crate::doc::Document = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.feature(feature).unwrap(), s.doc.feature(feature).unwrap());
+        let mut reopened = Session { doc: std::sync::Arc::new(restored), ..Default::default() };
+        reopened.refresh();
+        assert!(reopened.model.result(feature).unwrap().error.is_none());
+        reopened.execute("form.edit", &json!({"feature":feature})).unwrap();
+        assert_eq!(ends(&reopened), [EndShape::Flat, EndShape::Point]);
+    }
+
+    // At one section segment a closed end's grid has one inner point, its middle; its four edge
+    // and four face neighbours are points of the end ring. Catmull-Clark takes a smooth point of
+    // four edges to (16 v + 4 Σ edge neighbours + Σ face neighbours) / 36, so a pointed end's tip,
+    // drawn one radius r past the end, has its limit between 16 r / 36 past the end (smooth) and
+    // r (sharp) whatever its sharpness.
+    #[test]
+    fn form_pipe_pointed_ends_finish_at_the_default_tolerance_at_diameters_20_and_40() {
+        for diameter in [20.0, 40.0] {
+            let radius = diameter / 2.0;
+            let mut s = Session::default();
+            let sketch = rod(&mut s);
+            s.execute("form.pipe", &json!({"sketch":sketch,"diameter":diameter,"start":"flat","end":"point"})).unwrap();
+            let reply = s.execute("form.prototype.commit", &json!({"name":"Rod form"})).unwrap_or_else(|e| panic!("d {diameter}: {e}"));
+            let feature = reply["feature"].as_u64().unwrap();
+            assert!(s.model.result(feature).unwrap().error.is_none());
+            let m = measured(&mut s);
+            assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+            let [low, high] = along_x(&m);
+            assert!(low.abs() < 0.06, "d {diameter}: {low}");
+            assert!(40.0 + 16.0 * radius / 36.0 < high && high < 40.0 + radius + 0.06, "d {diameter}: {high}");
+        }
+        // Five lines of 20.6 mm, three path samples each: 16 rings of 8 points, 120 side faces and
+        // a pointed grid of 4 faces at each end, 128 in all.
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Zigzag"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.line", &json!({"points":[[0,0],[20,5],[40,0],[60,5],[80,0],[100,5]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10,"start":"point","end":"point"})).unwrap();
+        let cage = open_form(&s).cage;
+        assert_eq!((cage.faces.len(), cage.vertex_creases.len()), (128, 2));
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Zigzag form"})).unwrap()["feature"].as_u64().unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none());
+        assert_eq!(measured(&mut s)["bodies"][0]["closed"], true);
+    }
+
+    #[test]
+    fn form_pipe_open_ends_finish_to_a_surface_and_soft_ends_save_as_before() {
+        let mut s = Session::default();
+        let sketch = rod(&mut s);
+        // No shape given: soft ends, the flat grids without creases every pipe had, saved as before.
+        let reply = s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10})).unwrap();
+        let settings = &reply["pipe"]["settings"];
+        assert!(settings.get("start").is_none() && settings.get("end").is_none(), "{settings}");
+        let soft = open_form(&s);
+        assert_eq!((soft.cage.points.len(), soft.cage.faces.len()), (34, 32));
+        assert!(soft.cage.edge_creases.is_empty() && soft.cage.vertex_creases.is_empty());
+        assert!(soft.cage.points[32].dist(Vec3::ZERO) < 1e-9 && soft.cage.points[33].dist(Vec3::new(40.0, 0.0, 0.0)) < 1e-9);
+        // Naming the default changes nothing; an unknown shape is refused by name and changes nothing.
+        s.execute("form.pipe", &json!({"start":"soft","end":"soft"})).unwrap();
+        assert_eq!(open_form(&s), soft);
+        let error = s.execute("form.pipe", &json!({"start":"spike"})).unwrap_err().to_string();
+        assert!(error.contains("invalid parameters for `form.pipe`: `start`"), "{error}");
+        assert_eq!(open_form(&s), soft);
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Soft rod","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        let saved = serde_json::to_value(s.doc.as_ref()).unwrap();
+        let record = saved["features"].as_array().unwrap().iter().find(|f| f["id"] == feature).unwrap();
+        let settings = &record["definition"]["pipe"]["settings"];
+        assert_eq!(settings, &json!({"diameter":10.0,"section_density":1,"path_samples":3,"overrides":{}}), "the settings an older design has");
+        // That record read back rebuilds the same cage.
+        let mut reopened = Session { doc: std::sync::Arc::new(serde_json::from_value(saved).unwrap()), ..Default::default() };
+        reopened.refresh();
+        reopened.execute("form.edit", &json!({"feature":feature})).unwrap();
+        assert_eq!(ends(&reopened), [EndShape::Soft; 2]);
+        assert_eq!(open_form(&reopened).cage, soft.cage);
+
+        // Both ends open: the 4 rings and their 24 faces, two openings, and a sheet: the side of
+        // the section drawn 40 mm, 1132.6 to 1133.9 mm². A surface 0.01 mm off a tube of radius
+        // 4.5 differs in area by 0.01 / 4.5 of it, 2.6 mm² at most.
+        let mut s = Session::default();
+        let sketch = rod(&mut s);
+        s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10,"start":"open","end":"open"})).unwrap();
+        let cage = open_form(&s).cage;
+        assert_eq!((cage.points.len(), cage.faces.len(), cage.boundary_loops().unwrap().len()), (32, 24, 2));
+        s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap();
+        let m = measured(&mut s);
+        assert_eq!(m["bodies"][0]["closed"], false, "{m}");
+        let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+        assert!((1132.6 - 2.6..1133.9 + 2.6).contains(&area), "{area}");
+    }
+
+    /// An end changed on a pipe keeps what Finish makes: with Result set to Solid, an end made
+    /// Open leaves an opening that Finish refuses, as it would any solid Form's, instead of
+    /// turning the pipe into a surface. Setting Result to Surface finishes it as one.
+    #[test]
+    fn form_pipe_end_changes_keep_the_chosen_result() {
+        use crate::doc::forms::FormResult;
+        let mut s = Session::default();
+        let sketch = rod(&mut s);
+        s.execute("form.pipe", &json!({"sketch":sketch,"diameter":10,"start":"flat","end":"flat"})).unwrap();
+        s.execute("form.prototype.finish_options", &json!({"result":"solid"})).unwrap();
+        let reply = s.execute("form.pipe", &json!({"end":"point"})).unwrap();
+        assert_eq!(reply["result"], "solid", "a closed end keeps the choice");
+        let reply = s.execute("form.pipe", &json!({"end":"open"})).unwrap();
+        assert_eq!(reply["result"], "solid", "an open end keeps it too");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().result, Some(FormResult::Solid));
+        let error = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap_err().to_string();
+        assert!(error.contains("closed cage") && error.contains("Surface"), "{error}");
+        assert!(s.forms_prototype.is_some(), "the Form stays open to be fixed");
+        s.execute("form.prototype.finish_options", &json!({"result":"surface"})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(measured(&mut s)["bodies"][0]["closed"], false);
+        let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(feature).unwrap().kind else { panic!("a Form") };
+        assert_eq!(definition.result, Some(FormResult::Surface));
+    }
 }
