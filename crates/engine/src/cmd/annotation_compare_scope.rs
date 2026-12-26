@@ -24,7 +24,8 @@ use solidcraft_kernel::api::record::{Plane, Vec3};
 
 use crate::Session;
 
-/// The most face and edge pairs that differ and are measured: past it, the others stay open.
+/// The most pairs of faces, edges and corners that differ and are measured: past it, the others stay
+/// open.
 const MAX_MEASURED: usize = 2_000;
 /// The part of a face's area below which two measured areas are one.
 const SAME_AREA: f64 = 1e-6;
@@ -34,7 +35,7 @@ const SAME_POINT: f64 = 1e-6;
 const MAX_CORNERS: usize = 8;
 
 /// Why something past [`MAX_MEASURED`] stays open.
-const NOT_MEASURED: &str = "too many faces and edges differ to measure them all, and this one was not measured";
+const NOT_MEASURED: &str = "too much differs to measure all of it, and this was not measured";
 /// Why something on a body without a readable record stays open.
 const NOT_READ: &str = "this build can't read its exact geometry";
 
@@ -79,6 +80,7 @@ pub(super) struct Scopes<'a> {
     same_bodies: HashMap<(usize, usize), bool>,
     faces: HashMap<(usize, usize, String), Scope>,
     edges: HashMap<(usize, usize, String), Scope>,
+    corners: HashMap<(usize, usize, String), Scope>,
     edge_names: HashMap<(usize, usize), Arc<Vec<String>>>,
     corner_names: HashMap<(usize, usize), Arc<Vec<String>>>,
     places: HashMap<(Pair, &'static str, String, String), Place>,
@@ -100,6 +102,7 @@ impl<'a> Scopes<'a> {
             same_bodies: HashMap::new(),
             faces: HashMap::new(),
             edges: HashMap::new(),
+            corners: HashMap::new(),
             edge_names: HashMap::new(),
             corner_names: HashMap::new(),
             places: HashMap::new(),
@@ -206,9 +209,22 @@ impl<'a> Scopes<'a> {
     /// What became of corner `name`, as [`Scopes::face`].
     pub fn corner(&mut self, before: BodyOf, after: BodyOf, name: &str) -> Scope {
         let Some(pair) = self.pair(before, after).filter(|_| !name.is_empty()) else { return Scope::NotFound };
+        let key = (pair.0, pair.1, name.to_owned());
+        if let Some(known) = self.corners.get(&key) {
+            return known.clone();
+        }
+        let found = self.compare_corner(pair, name);
+        self.corners.insert(key, found.clone());
+        found
+    }
+
+    fn compare_corner(&mut self, pair: Pair, name: &str) -> Scope {
         let (Some(p), Some(q)) = (self.corner_named(0, pair.0, name), self.corner_named(1, pair.1, name)) else { return Scope::NotFound };
         if within(p, q, SAME_POINT) {
             return Scope::Same;
+        }
+        if !self.room() {
+            return Scope::Open(NOT_MEASURED.into());
         }
         let names = self.names_of_corners(1, pair.1);
         let there = |i: &usize| self.body(1, pair.1).and_then(|b| b.body.vertex_point(*i)).is_some_and(|at| within(p, at, SAME_POINT));
