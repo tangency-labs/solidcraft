@@ -6812,6 +6812,16 @@ fn offset_turns_a_fillet_it_uses_up_into_a_corner() {
     let e = s.execute("parameters.change", &json!({"name": param, "expression": "2 mm"})).unwrap_err().to_string();
     assert!(e.contains("left out has room for a copy now"), "{e}");
     assert!(corner(&s, &made, Vec2::new(24.0, 24.0)), "the offset is still the one made at 4 mm");
+    // The round it left out is saved with it, so a design opened again refuses the same change.
+    let saved = serde_json::to_string(&sketch(&s)).unwrap();
+    let mut opened: solidcraft_sketch::Sketch = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened.offsets[0].left_out, ["a1"]);
+    for constraint in &mut opened.constraints {
+        if let ConstraintKind::OffsetDistance { value, .. } = &mut constraint.kind {
+            *value *= 0.5;
+        }
+    }
+    assert!(opened.refresh_offsets().is_err());
 
     // The same round on an open chain, and the outline's outer corners rounded, offset inward.
     let mut s = new_sketch();
@@ -6886,6 +6896,43 @@ fn offset_minds_no_construction_arc_across_a_line_it_left_out() {
         run(&mut s, "sketch.arc.center_point", json!({"center": [70, 56], "start": ends[0], "end": ends[1], "construction": true}));
         let mut sk = sketch(&s).clone();
         assert!(sk.refresh_offsets().is_ok(), "{:?}", sk.refresh_offsets());
+    }
+}
+
+/// #11251: a corner rounded after the offset was made is no arc the offset left out, though the round
+/// has room for a copy. The offset keeps its sharp corner there and still follows a new length of a
+/// side and a new distance. The rounds an offset did leave out are saved with it.
+#[test]
+fn offset_keeps_its_corner_over_a_fillet_made_after_it() {
+    for (side, inward) in [([20, -10], false), ([20, 15], true)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        let length = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "40 mm"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "30 mm"}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 2, "side": side, "chain": true}));
+        let (made, distance) = (ids(&o["curves"]), o["param"].as_str().unwrap().to_string());
+        run(&mut s, "sketch.fillet", json!({"points": ["l2.end"], "radius": "5 mm"}));
+        // The offset's lines run the whole width and height, `out` past the outline on each side.
+        let reaches = |s: &Session, width: f64, out: f64| {
+            let sk = sketch(s);
+            assert!(sk.offsets.iter().all(|o| o.left_out.is_empty()), "{:?}", sk.offsets);
+            let mut lengths: Vec<f64> = made
+                .iter()
+                .map(|id| match sk.curves[sk.curve_index(id).unwrap()].kind {
+                    CurveKind::Line { a, b } => sk.point(a).unwrap().dist(sk.point(b).unwrap()),
+                    ref other => panic!("{other:?}"),
+                })
+                .collect();
+            lengths.sort_by(f64::total_cmp);
+            let expected = [30.0 + 2.0 * out, 30.0 + 2.0 * out, width + 2.0 * out, width + 2.0 * out];
+            assert!(lengths.iter().zip(expected).all(|(l, e)| (l - e).abs() < 1e-6) && lengths.len() == 4, "{lengths:?}, not {expected:?}");
+        };
+        let sign = if inward { -1.0 } else { 1.0 };
+        reaches(&s, 40.0, 2.0 * sign);
+        run(&mut s, "parameters.change", json!({"name": length["param"], "expression": "50 mm"}));
+        reaches(&s, 50.0, 2.0 * sign);
+        run(&mut s, "parameters.change", json!({"name": distance, "expression": "3 mm"}));
+        reaches(&s, 50.0, 3.0 * sign);
     }
 }
 

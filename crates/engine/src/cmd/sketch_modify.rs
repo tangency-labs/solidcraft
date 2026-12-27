@@ -5890,7 +5890,15 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
     }
     // The arcs and lines the offset has no room for go first: the offset is of what is left
     // (#11251, #32535).
-    let (order, sources) = &without_overrun_lines(sk, order, sources, closed, d);
+    let (kept, kept_sources) = &without_overrun_lines(sk, order, sources, closed, d);
+    let is_arc = |curve: usize| sk.curves.get(curve).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }));
+    let left_out: Vec<String> = order
+        .iter()
+        .zip(sources)
+        .filter(|((curve, _), _)| is_arc(*curve) && !kept.iter().any(|(k, _)| k == curve))
+        .map(|(_, (id, _))| id.clone())
+        .collect();
+    let (order, sources) = (kept, kept_sources);
     let pieces: Vec<Piece> =
         order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "the offset collapses an arc"))?;
     let n = pieces.len();
@@ -6032,6 +6040,7 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
             closed,
             free_ends: false,
             topology: None,
+            left_out,
         });
         sk.refresh_offsets()?;
     }
@@ -6349,6 +6358,7 @@ fn offset_group(
                 closed: true,
                 free_ends: false,
                 topology: None,
+                left_out: Vec::new(),
             });
             sides.push(Side { distance: r - nr, curves: outputs, constraints: Vec::new(), association: None, param: None });
         }

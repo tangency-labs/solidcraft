@@ -6294,6 +6294,7 @@ fn a_saved_offset_of_a_shelled_major_arc_reopens_with_its_sources() {
                     closed: true,
                     free_ends: false,
                     topology: None,
+                    left_out: Vec::new(),
                 });
                 outputs
             };
