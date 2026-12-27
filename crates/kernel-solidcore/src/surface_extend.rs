@@ -3435,7 +3435,7 @@ mod tests {
             let (sin, cos) = lean.to_radians().sin_cos();
             let l = 1.09f64.sqrt();
             let slant = Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(-sin, cos, 0.0), y: Vec3::new(-cos / l, -sin / l, 0.3 / l) };
-            let trimmed = trim_keep(&tube, &SplitTool::Plane(slant), TrimKeep::Regions(&[Vec3::new(0.0, 10.0, 2.0)])).unwrap();
+            let trimmed = crate::trim_keep(&tube, &SplitTool::Plane(slant), TrimKeep::Regions(&[Vec3::new(0.0, 10.0, 2.0)])).unwrap();
             assert!(rel(area(&trimmed), 400.0 * PI) < 1e-9);
             let on_rim = |turn: f64| {
                 let (y, x) = turn.to_radians().sin_cos();

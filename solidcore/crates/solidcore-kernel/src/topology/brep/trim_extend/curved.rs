@@ -1134,14 +1134,13 @@ fn trimmed(
         };
         (moved, ends, at(ends.0)?, at(ends.1)?)
     } else {
-        let moved = match moved {
-            Some(moved) => moved,
-            None => {
-                for piece in &rim {
-                    proved_on(k, on, &dom, piece, tol)?;
-                }
-                joined(rim)?
+        let moved = if let Some(moved) = moved {
+            moved
+        } else {
+            for piece in &rim {
+                proved_on(k, on, &dom, piece, tol)?;
             }
+            joined(rim)?
         };
         let c0 = corner(
             k,
@@ -2173,11 +2172,11 @@ mod tests {
     /// The whole cylinder below the plane z = 15 - 0.3 (x cos a + y sin a), its top one ellipse
     /// from the seam x = 10 round to it. Moved up 2 across the cylinder, whichever way `a` the
     /// plane leans: unrolled the top is one period of a wave, and its parallel curve 2 away is
-    /// one of the same turning (none over a period), so the band between them is 2 L (L the top's
-    /// length, 10 int_0^2pi sqrt(1 + 0.09 sin^2 t) dt). Area 300 pi + 2 L. Where the plane does
-    /// not lean along the seam's side the moved top's ends lie beside the seam, which crosses it
-    /// a little farther along: the seam is lengthened to there and stays one edge, the top one
-    /// closed edge.
+    /// one of the same turning (none over a period), so the band between them is 2 L, with L the
+    /// top's length, the integral of 10 sqrt(1 + 0.09 sin^2 t) over a turn. Area 300 pi + 2 L.
+    /// Where the plane does not lean along the seam's side the moved top's ends lie beside the
+    /// seam, which crosses it a little farther along: the seam is lengthened to there and stays
+    /// one edge, the top one closed edge.
     #[test]
     fn a_whole_cylinder_cut_at_a_slant_grows_its_top_whichever_way_it_leans() {
         let n = 256;
