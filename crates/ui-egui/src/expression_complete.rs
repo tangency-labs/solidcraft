@@ -19,6 +19,9 @@ struct Popup {
     explicit: bool,
     /// Where each suggestion was drawn, for a press on one (see [`complete`]).
     rows: Vec<egui::Rect>,
+    /// The suggestions drawn. The one accepted is taken from them: the names every window reads can be gathered again, or
+    /// dropped, by another window's pass between the drawing and this window's next one (#34244 review).
+    shown: std::sync::Arc<[crate::params_dialog::Suggestion]>,
     /// A row is selected, so Enter and Tab complete it. A popup opened on a word that is
     /// itself a complete name (`width`) starts unarmed: it only shows the longer names, Enter
     /// and Tab reach the editor as if it were not there, and an arrow key arms it (#3663). A
@@ -287,6 +290,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         dismissed,
         explicit: false,
         rows: Vec::new(),
+        shown: Default::default(),
         armed,
         keyed: false,
         empty: false,
@@ -310,12 +314,15 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     if wants_completions {
         crate::params_dialog::request_completions(&ctx);
     }
-    let list = if popup.every {
-        every_parameter(&ctx)
+    let taken = (popup.accept || pressed_row.is_some()) && !popup.dismissed && !popup.shown.is_empty();
+    let list: std::sync::Arc<[_]> = if taken {
+        popup.shown.clone()
+    } else if popup.every {
+        every_parameter(&ctx).into()
     } else if suppress_unit {
-        Vec::new()
+        Default::default()
     } else {
-        suggestions_for(&ctx, &popup.word, popup.explicit)
+        suggestions_for(&ctx, &popup.word, popup.explicit).into()
     };
     popup.frame = ctx.cumulative_frame_nr();
     popup.count = list.len();
@@ -329,6 +336,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         // never carry over to a later repaint with a different list.
         popup.accept = false;
         popup.rows.clear();
+        popup.shown = Default::default();
         store(&ctx, popup);
         return false;
     }
@@ -390,6 +398,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         pick = list.get(index).cloned();
     }
     popup.rows = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(list_id.with("rows"))).unwrap_or_default();
+    popup.shown = list;
     store(&ctx, popup);
     let Some(crate::params_dialog::Suggestion { text: pick, kind, .. }) = pick else { return false };
     let chars: Vec<char> = text.chars().collect();
@@ -469,6 +478,8 @@ mod tests {
         leaked: Vec<Key>,
         /// A box of words, as sketch Text's: [`complete_text`].
         words: bool,
+        /// The names are dropped before each frame's editor, as another window's pass can do.
+        dropped: bool,
     }
 
     impl Editor {
@@ -481,7 +492,7 @@ mod tests {
             params_dialog::publish(&mut app, &ctx);
             let id = egui::Id::unique("completion_test_editor");
             ctx.memory_mut(|m| m.request_focus(id));
-            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new(), words: false };
+            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new(), words: false, dropped: false };
             editor.frame(Vec::new());
             let mut state = egui::TextEdit::load_state(&editor.ctx, id).unwrap();
             state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
@@ -501,7 +512,11 @@ mod tests {
                 },
                 |ui| {
                     begin_frame(ui.ctx());
-                    params_dialog::publish(&mut self.app, ui.ctx());
+                    if self.dropped {
+                        params_dialog::drop_completions(ui.ctx());
+                    } else {
+                        params_dialog::publish(&mut self.app, ui.ctx());
+                    }
                     egui::CentralPanel::default().show(ui, |ui| {
                         let response = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
                         let complete = if self.words { complete_text } else { complete };
@@ -1105,6 +1120,22 @@ mod tests {
         assert!(e.leaked.contains(&Key::Tab));
         assert_eq!(e.text, "wi");
         assert!(!e.accepted);
+    }
+
+    /// (#34244 review) Enter takes the suggestion that was drawn also when the names were dropped since: the main window's
+    /// pass drops them after a parameter changed, before a dialog in its own window reads its Enter. Before, the Enter
+    /// was taken and nothing was completed.
+    #[test]
+    fn enter_takes_the_suggestion_drawn_after_another_window_dropped_the_names() {
+        let mut e = Editor::new("wi");
+        assert!(e.popup().is_some_and(|(rows, armed)| rows > 1 && armed), "{:?}", e.popup());
+        e.key(Key::ArrowDown);
+        let drawn = stored(&e.ctx).unwrap();
+        let second = drawn.shown.get(1).unwrap().text.clone();
+        e.dropped = true;
+        e.key(Key::Enter);
+        assert!(e.accepted && !e.leaked.contains(&Key::Enter));
+        assert_eq!((e.text.as_str(), drawn.selected), (second.as_str(), 1));
     }
 
     #[test]

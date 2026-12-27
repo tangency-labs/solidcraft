@@ -280,6 +280,8 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     // are dropped.
     let still = |app: &SolveApp| app.dialog.as_ref().is_some_and(|d| d.opened == opened && shows(&app.dialog_window, d));
     let mut ended = false;
+    // A click made since the window's last pass may be on its OK: docking on a key waits for it too.
+    app.dialog_window.click_held |= solidcraft_window_gpu::waiting::waiting(ctx, viewport()).click;
     for key in keys {
         // Save and Save As have fixed keys, before the keymap, as in the main window: saving must
         // not need a click there first (#34244 review). An editing embed's host saves by itself.
@@ -297,6 +299,13 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         let commands = crate::keymap::commands_for(app, &key);
+        // Save All is the designs', as Save is.
+        if commands.contains(&"file.save_all") {
+            if !app.embed_editor {
+                app.start("file.save_all");
+            }
+            continue;
+        }
         let Some(id) = ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) else {
             continue;
         };
@@ -590,7 +599,7 @@ pub(crate) fn show<R: Default>(
                     .filter(|c| {
                         // Undo, Redo and Save on their own keys repeat while held, as in the main
                         // window; any other key's repeats are the keymap's to skip.
-                        let repeats = c.modifiers.command && matches!(c.key, egui::Key::Z | egui::Key::Y | egui::Key::S);
+                        let repeats = c.modifiers.command && !c.modifiers.alt && matches!(c.key, egui::Key::Z | egui::Key::Y | egui::Key::S);
                         c.pressed
                             && !(c.repeat && chords.once && !repeats)
                             && if field {
@@ -1311,6 +1320,14 @@ mod tests {
         solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), Default::default());
         h.frames(1);
         assert_eq!(h.app.dialog_window.popped, None, "read, it lets the dialog dock");
+        // One made after the window's last pass is seen too.
+        let mut h = box_dialog_out();
+        crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
+        let ctx = h.ctx.clone();
+        solidcraft_window_gpu::waiting::set_waiting(&ctx, viewport(), click);
+        h.app.dialog_window.keys_out.push("F10".into());
+        run_keys_of_held(&mut h.app, &ctx);
+        assert!(h.app.dialog_window.popped.is_some() && h.app.dialog_window.dock_later, "the new click comes first");
         // With nothing to wait for the key docks at once.
         let mut h = box_dialog_out();
         crate::keymap::bind(&mut h.app, "ui.dialog_pop_out", "F10", false).expect("F10 is free");
@@ -1563,6 +1580,30 @@ mod tests {
         }
         assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "the dialog is left alone");
         std::fs::remove_dir_all(dir).expect("the folder goes");
+    }
+
+    /// (#34244 review) Save All pressed in the dialog's window saves every open design that has a file, as with the docked
+    /// card. Its key is read from the window and held it is taken once; before, it was passed over.
+    #[test]
+    fn save_all_runs_from_the_dialogs_window() {
+        let keys = egui::Modifiers { alt: true, ..egui::Modifiers::COMMAND };
+        let mut window = DialogWindow::default();
+        let held = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: true, modifiers: keys };
+        in_window(&host(), &[press(egui::Key::S, keys), held], &Chords { once: true, ..Default::default() }, &mut window, |_| ((), None));
+        assert_eq!(window.keys_out, [crate::keymap::key_name(egui::Key::S, keys)]);
+
+        let mut h = box_dialog_out();
+        let dir = h.dir.clone();
+        h.app.run("file.save_as", serde_json::json!({"path": dir.join("plate.sc")})).expect("saved once");
+        h.app.run("solid.box", serde_json::json!({"length": 5, "width": 5, "height": 5})).expect("a second box");
+        assert!(h.app.session.is_dirty(), "changed since");
+        h.app.dialog_window.keys_out = window.keys_out;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.session.is_dirty() {
+            assert!(std::time::Instant::now() < deadline, "nothing was saved: {:?}", h.app.status);
+            h.frames(1);
+        }
+        assert!(h.app.dialog.as_ref().is_some_and(|d| shows(&h.app.dialog_window, d)), "the dialog is left alone");
     }
 
     /// (#34244 review) Another design's tab comes to the front before a key of the window has run:

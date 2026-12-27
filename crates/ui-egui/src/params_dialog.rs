@@ -2106,6 +2106,12 @@ fn cache_id() -> egui::Id {
     egui::Id::unique("sc_param_completions")
 }
 
+/// Drops the names expression boxes complete from.
+#[cfg(test)]
+pub(crate) fn drop_completions(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+}
+
 fn needs_completions_id() -> egui::Id {
     egui::Id::unique("sc_param_completions_needed")
 }
