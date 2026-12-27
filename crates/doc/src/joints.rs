@@ -1827,7 +1827,9 @@ pub fn motion(kind: JointKind, q: &[f64]) -> Mat {
         JointKind::PointOnPlane => shift(v(0), v(1), 0.0),
         JointKind::PointOnLine => shift(0.0, 0.0, v(0)),
         JointKind::LineOnPlane => mat_mul(&shift(v(0), v(1), 0.0), &rot_z(v(2))),
-        JointKind::Symmetric => mat_mul(&shift(v(0), v(1), v(3)), &rot_z(v(2))),
+        // The in-plane turn (the third value) is about the tilted normal, as the Angle kind's
+        // turn is: `tail` holds the tilt (Joint.angle) and the turn, `motion` the translations.
+        JointKind::Symmetric => shift(v(0), v(1), v(3)),
     }
 }
 
@@ -1847,6 +1849,7 @@ fn tail(j: &Joint, q: &[f64]) -> Mat {
         JointKind::LineOnPlane => mat_mul(&rot_y(std::f64::consts::FRAC_PI_2), &rot_z(v(3))),
         JointKind::PointOnPlane => turn_zyx(v(2), v(3), v(4)),
         JointKind::PointOnLine => turn_zyx(v(1), v(2), v(3)),
+        JointKind::Symmetric => mat_mul(&rot_x(j.angle), &rot_z(v(2))),
         _ => IDENTITY,
     }
 }
@@ -1876,20 +1879,27 @@ fn link_factors(j: &Joint) -> Vec<LinkFactor> {
         JointKind::Cylindrical => vec![Turn(2, 0), Move(2, 1)],
         JointKind::PinSlot => vec![Move(0, 1), Turn(2, 0)],
         JointKind::Planar | JointKind::LineOnPlane => vec![Move(0, 0), Move(1, 1), Turn(2, 2)],
-        // `distance` is the third value, after `angle`: a move along z, then the in-plane turn.
-        JointKind::Symmetric => vec![Move(0, 0), Move(1, 1), Move(2, 3), Turn(2, 2)],
+        // `distance` is the third value, after `angle`: the moves; the tilt and the turn follow
+        // in the tail factors below.
+        JointKind::Symmetric => vec![Move(0, 0), Move(1, 1), Move(2, 3)],
         JointKind::Ball => vec![Turn(2, 0), Turn(1, 1), Turn(2, 2)],
         JointKind::Parallel | JointKind::Perpendicular | JointKind::Angle => vec![Move(0, 0), Move(1, 1), Move(2, 2), Turn(2, 3)],
         JointKind::PointOnPlane => vec![Move(0, 0), Move(1, 1)],
         JointKind::PointOnLine => vec![Move(2, 0)],
     };
     f.push(Fixed(flip_of(j)));
+    if j.kind == JointKind::Symmetric && j.angle.abs() > 1e-12 {
+        // The fixed tilt, between the mate and the in-plane turn (which `tail` applies about the
+        // tilted normal, as the Angle kind's turn).
+        f.push(Fixed(rot_x(j.angle)));
+    }
     f.extend(match j.kind {
         JointKind::Perpendicular => vec![Fixed(rot_x(std::f64::consts::FRAC_PI_2)), Turn(2, 4)],
         JointKind::Angle => vec![Fixed(rot_x(j.angle)), Turn(2, 4)],
         JointKind::LineOnPlane => vec![Fixed(rot_y(std::f64::consts::FRAC_PI_2)), Turn(2, 3)],
         JointKind::PointOnPlane => vec![Turn(2, 2), Turn(1, 3), Turn(0, 4)],
         JointKind::PointOnLine => vec![Turn(2, 1), Turn(1, 2), Turn(0, 3)],
+        JointKind::Symmetric => vec![Turn(2, 2)],
         _ => vec![],
     });
     f
@@ -5942,6 +5952,13 @@ pub fn keep_in_place_params(
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
         JointKind::Symmetric => {
+            if j.angle.abs() > ANG_TOL {
+                return Err(format!(
+                    "{}: it tilts the face off the plane (by {:.3}°), so keep_in_place cannot hold the parts in place",
+                    j.name,
+                    j.angle.to_degrees()
+                ));
+            }
             require_parallel("planes")?;
             // B faces the opposite way across the plane (the default mate), as two faces held
             // symmetrically about it do.

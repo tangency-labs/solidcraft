@@ -98,7 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("joint")
         .contract(&SYMMETRIC_CONTRACT)
         .output(output_schema_for::<SymmetricJointsResult>)
-        .params("a, b: the two faces to hold symmetric, each a joint origin as joint.create takes a side ({occurrence, face|circle|edge|point: [x,y,z] in world, or face: \"<name>\"} on a planar face of its component); plane: the symmetry reference, as joint.create takes a side: a planar face, a construction plane or an origin plane (\"XY\"|\"YZ\"|\"XZ\" or a named plane); name?: the pair's name, the halves named \"<name> (1/2)\" and \"<name> (2/2)\" (default: Symmetric Joint<n>) → a, b: the two half-joints by id, link: the motion link coupling their distances (an Assemble-mode drag along the plane's normal on either part moves the pair symmetrically, to the same distance on either side)"),
+        .params("a, b: the two faces to hold symmetric, each a joint origin as joint.create takes a side ({occurrence, face|circle|edge|point: [x,y,z] in world, or face: \"<name>\"} on a planar face of its component); plane: the symmetry reference, as joint.create takes a side: a planar face, a construction plane or an origin plane (\"XY\"|\"YZ\"|\"XZ\" or a named plane); name?: the pair's name, the halves named \"<name> (1/2)\" and \"<name> (2/2)\" (default: Symmetric Joint<n>); capture?: bool (capture the move where it is made, as joint.create); angle?: deg or an expression (the faces' tilt from parallel to the plane, both halves; default 0, the faces parallel) → a, b: the two half-joints by id, link: the motion link coupling their distances (an Assemble-mode drag along the plane's normal on either part moves the pair symmetrically, to the same distance on either side)"),
     CommandSpec::new("joint.as_built", "As-Built Joint", crate::checked!("joint.as_built", as_built)).begins_edit()
         .at("SOLID", "ASSEMBLE")
         .icon("as_built")
@@ -3408,6 +3408,9 @@ fn symmetric(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Where every part stood before the pair, for the capture of the move it makes.
     let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    // The faces' tilt from parallel, applied to both halves; the in-plane turn stays a free value.
+    let angle = filled(p, "angle").map(|v| value(s, v, true, cmd)).transpose()?;
+    let angle_expr = typed(p.get("angle"));
     // The halves carry the pair name with a (1/2)/(2/2) suffix, so a base is free only when
     // neither half name is taken: without this, every unnamed pair would be "Symmetric Joint1".
     let base = str_(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
@@ -3435,9 +3438,9 @@ fn symmetric(s: &mut Session, p: &Value) -> Result<Value> {
             limits: Vec::new(),
             flip: facing,
             offset: 0.0,
-            angle: 0.0,
+            angle: angle.unwrap_or(0.0),
             suppressed: false,
-            exprs: JointExprs::default(),
+            exprs: JointExprs { angle: angle_expr.clone(), ..JointExprs::default() },
             offset_xy: [0.0; 2],
             captured: None,
             base_values: None,

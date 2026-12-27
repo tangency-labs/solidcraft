@@ -1365,6 +1365,11 @@ pub struct CreateSymmetricParams {
     /// parts keep their timeline start and a Capture Position marker records the move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<bool>,
+    /// The faces' tilt from parallel to the reference plane, in degrees or an expression each
+    /// half follows. Default: 0 (the faces stay parallel, facing opposite ways).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub angle: Option<JointValue>,
 }
 
 fn symmetric_required(schema: &mut Schema) {
