@@ -70,6 +70,7 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
+mod check_body;
 pub(crate) mod clearance;
 mod clipboard;
 mod clipboard_foreign;
@@ -388,6 +389,7 @@ pub mod motion_warm;
 mod named_selection;
 mod net_edits;
 mod notes;
+pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;
@@ -1060,6 +1062,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
+    v.extend(check_body::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
