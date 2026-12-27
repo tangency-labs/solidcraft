@@ -71,18 +71,29 @@ pub(crate) mod built {
 
     /// Features whose name starts with this are noted: other tests run beside.
     pub const NOTED: &str = "Noted by its rules";
-    static NOTES: Mutex<Vec<(String, [bool; 2])>> = Mutex::new(Vec::new());
+    static NOTES: Mutex<Vec<(What, String, [bool; 2])>> = Mutex::new(Vec::new());
 
-    /// `f` is being built by the rules this thread holds.
-    pub fn note(f: &Feature) {
+    /// What of a feature is built. (Not every feature is made from its tools: a box that is a body of
+    /// its own is not, while a copy of it is.)
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum What {
+        /// The feature itself, in its place in the design.
+        Feature,
+        /// Its tools, as for a copy of it.
+        Tools,
+    }
+
+    /// `what` of `f` is being built by the rules this thread holds.
+    pub fn note(f: &Feature, what: What) {
         if f.name.starts_with(NOTED) {
-            NOTES.lock().unwrap().push((f.name.clone(), Rule::ALL.map(solidcraft_kernel::result_rules::has)));
+            NOTES.lock().unwrap().push((what, f.name.clone(), Rule::ALL.map(solidcraft_kernel::result_rules::has)));
         }
     }
 
-    /// The features built since the last call, each with which rules it was built by, in no order.
-    pub fn taken() -> std::collections::BTreeSet<(String, [bool; 2])> {
-        NOTES.lock().unwrap().drain(..).collect()
+    /// The features of which `what` was built since the last call, each with which rules it was built
+    /// by, in no order. What else was noted is dropped.
+    pub fn taken(what: What) -> std::collections::BTreeSet<(String, [bool; 2])> {
+        NOTES.lock().unwrap().drain(..).filter(|(of, ..)| *of == what).map(|(_, name, by)| (name, by)).collect()
     }
 }
 
@@ -201,7 +212,7 @@ mod tests {
         };
         let mut model = Model::new();
         model.evaluate(&doc);
-        assert_eq!(built::taken(), rules_of(&["older", "flat", "lines"]), "the features themselves");
+        assert_eq!(built::taken(built::What::Feature), rules_of(&["older", "flat", "lines"]), "the features themselves");
         let pattern = |features: &[u64], y: f64| {
             json!({"type": "pattern", "features": features, "bodies": [],
                 "pattern": {"type": "circular", "angle": "360 deg", "axis": [0.0, 0.0, 1.0], "count": "3", "origin": [0.0, y, 0.0]}})
@@ -215,12 +226,12 @@ mod tests {
                 f.suppressed = Some(f.id) == suppressed;
             }
             model.evaluate(&doc);
-            let _ = built::taken();
+            let _ = built::taken(built::What::Tools);
             let id = doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
             model.evaluate(&doc);
             let failed: Vec<String> = model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
             assert!(failed.is_empty(), "{what}: {failed:?}");
-            assert_eq!(built::taken(), rules_of(want), "{what}");
+            assert_eq!(built::taken(built::What::Tools), rules_of(want), "{what}");
             id
         };
         let all: &[&str] = &["older", "flat", "lines"];
