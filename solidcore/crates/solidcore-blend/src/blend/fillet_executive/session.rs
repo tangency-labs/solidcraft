@@ -294,6 +294,11 @@ pub(crate) fn ends_watched() -> bool {
     ENDS_ELSEWHERE.with(std::cell::Cell::get).is_some()
 }
 
+/// The blend built last was given up: [`ends_elsewhere`] answers false until another has such an end.
+pub fn forget_ends_elsewhere() {
+    note_ends_elsewhere(false);
+}
+
 /// What [`ends_elsewhere`] answers from here on, where it is watched: a blend begun or given up
 /// has no such end, one with a rail's end on another edge's ball has.
 pub(crate) fn note_ends_elsewhere(met: bool) {

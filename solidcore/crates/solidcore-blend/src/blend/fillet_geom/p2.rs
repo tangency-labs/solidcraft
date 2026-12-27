@@ -1482,7 +1482,7 @@ fn rail_edgeuse_intersect(
 /// [`rail_edgeuse_intersect`] from `guess`. With `corner`, the corner's section the guess is of,
 /// the solve starts on the other face at that section's contact there, where it is known
 /// ([`CornerContact::other`]). With `own_end`, the corner's point, an end whose ball is not of this
-/// edge ([`lies_between`]) is not found, and `tsect` stays as it was.
+/// edge ([`lies_between`]) is not found, `tsect` stays as it was, and `elsewhere` is set.
 ///
 /// # Errors
 ///
@@ -1500,6 +1500,7 @@ fn own_rail_end(
     guess: f64,
     corner: Option<CornerGuess>,
     own_end: Option<Point3>,
+    elsewhere: &mut bool,
     tsect: &mut TsectPnt,
 ) -> Result<Option<f64>> {
     let before = own_end.is_some().then(|| tsect.clone());
@@ -1524,6 +1525,7 @@ fn own_rail_end(
         let other = rail_surface_point(fb, k, solvers, g, 1 - rail_index, tsect)?;
         if !lies_between(at, this, other) {
             *tsect = before;
+            *elsewhere = true;
             return Ok(None);
         }
     }
@@ -5042,6 +5044,8 @@ impl FilletBrep {
             let mut step1 = 0usize;
             let mut found = false;
             let mut edgeuse_parameter = 0.0;
+            // an end was found, but not of this edge
+            let mut elsewhere = false;
 
             loop {
                 if step1 > 0 {
@@ -5120,6 +5124,7 @@ impl FilletBrep {
                         guess,
                         first.then_some(corner_guess).flatten(),
                         own_end,
+                        &mut elsewhere,
                         &mut tsect1,
                     );
                     if r.is_err() {
@@ -5161,6 +5166,7 @@ impl FilletBrep {
                             guess,
                             first.then_some(corner_guess).flatten(),
                             own_end,
+                            &mut elsewhere,
                             &mut tsect1,
                         );
                         if r.is_err() {
@@ -5366,8 +5372,9 @@ impl FilletBrep {
                 let record = self.fillet_vertex_mut(v)?;
                 record.facing_end = facing;
                 record.set_status(FilStatus::NoIntRailEu);
-                // Sometimes the fillet can still succeed.
-                if corners.corner(corner)?.is_blending_corner() {
+                // Sometimes the fillet can still succeed. (solidcraft#41907) Not where its end was
+                // found and not taken: going on without one would build another shape.
+                if elsewhere || corners.corner(corner)?.is_blending_corner() {
                     return Err(Failure::new(
                         OP,
                         BlendFailure::RailEndMissesSideEdge { edge: curr_edge1 },

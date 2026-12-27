@@ -2026,7 +2026,7 @@ pub fn with_body<T: Answer>(
                 |result| {
                     // (solidcraft#41907) nor is a blend kept that ended on another edge
                     let keeps = kept(result) && !stale;
-                    elsewhere = keeps && crate::body::refused_for_its_ends(body);
+                    elsewhere = keeps && crate::body::refused_for_its_ends(body, edits);
                     committed = keeps && !elsewhere;
                     committed
                 },
@@ -2034,6 +2034,10 @@ pub fn with_body<T: Answer>(
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            if !elsewhere {
+                // (solidcraft#41907) a blend given up has no ends
+                solidcore::blend::fillet_executive::session::forget_ends_elsewhere();
+            }
             // put back as it was: as it was counted
             b.reset_edits(edits);
         } else {
@@ -2092,7 +2096,7 @@ pub(crate) fn with_body_proof<T: Answer>(
                 |result| {
                     // (solidcraft#41907) nor is a blend kept that ended on another edge
                     let keeps = kept(result) && !stale;
-                    elsewhere = keeps && crate::body::refused_for_its_ends(body);
+                    elsewhere = keeps && crate::body::refused_for_its_ends(body, edits);
                     committed = keeps && !elsewhere;
                     committed
                 },
@@ -2100,6 +2104,10 @@ pub(crate) fn with_body_proof<T: Answer>(
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            if !elsewhere {
+                // (solidcraft#41907) a blend given up has no ends
+                solidcore::blend::fillet_executive::session::forget_ends_elsewhere();
+            }
             k.work_counters.set_cylinder_rings(rings_before);
             b.reset_edits(edits);
         } else {

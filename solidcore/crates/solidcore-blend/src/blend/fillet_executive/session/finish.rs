@@ -1566,6 +1566,8 @@ impl FilletSession<'_> {
             }
             Ok(())
         })
+        // (solidcraft#41907) a blend given up after it was made has no ends
+        .inspect_err(|_| super::forget_ends_elsewhere())
     }
 
     fn merge_fillet(&mut self, k: &mut Kernel) -> Result<()> {

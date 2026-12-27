@@ -13608,6 +13608,8 @@ fn held_or_one_offset<T>(
     // seams cleared. `None` where both are refused
     let cleared = || with_seams_cleared(&attempt);
     let ended = || -> Result<Option<T>> {
+        let note = crate::session::note();
+        let code = crate::session::code_now();
         let held: [&dyn Fn() -> Result<T>; 2] = [&attempt, &cleared];
         for held in held {
             match crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
@@ -13619,7 +13621,10 @@ fn held_or_one_offset<T>(
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                     return Err(e);
                 }
-                Err(_) => {}
+                Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::code_back(code);
+                }
             }
         }
         Ok(None)
@@ -13630,7 +13635,7 @@ fn held_or_one_offset<T>(
     let own_ends_first = |attempt: &dyn Fn() -> Result<T>| -> Result<T> {
         let note = crate::session::note();
         let code = crate::session::code_now();
-        let (made, elsewhere) = crate::body::refusing_ends_elsewhere(body, attempt);
+        let (made, elsewhere) = crate::body::refusing_ends_elsewhere(body, edits, attempt);
         if !elsewhere
             || matches!(
                 made,
@@ -13644,8 +13649,6 @@ fn held_or_one_offset<T>(
         if let Some(built) = ended()? {
             return Ok(built);
         }
-        crate::session::note_back(note);
-        crate::session::code_back(code);
         crate::body::expecting_unchanged(body, edits, || {
             crate::body::keeping_ends_elsewhere(attempt)
         })
@@ -13686,8 +13689,6 @@ fn held_or_one_offset<T>(
     if let Some(built) = ended()? {
         return Ok(built);
     }
-    crate::session::note_back(note);
-    crate::session::code_back(code);
     match refused {
         // a refusal as too large for its faces (the room checks of a chamfer held at every
         // station: its band's room, its ends' side edges) stands only where main's one offset
