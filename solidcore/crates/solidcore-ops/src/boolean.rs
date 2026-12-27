@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use solidcore::boolean::apart::{union_if_apart, Apart};
+use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
@@ -1313,7 +1313,7 @@ impl Witnesses {
     /// (two cylinders overlapping by a hair, the tube and ball of #35905). Only a result with at
     /// least as many faces, edges and vertices as the operand (more where a wall came back
     /// split), and as many shells, can be it whole, so others cost nothing. Nor is a result
-    /// with another volume than the operand's it whole ([`same_volume`]): the kernel can read a
+    /// with another volume than the operand's it whole ([`hold_the_same`]): the kernel can read a
     /// point behind a wall of a very small body as outside it, and a right answer there keeps
     /// that point (a cube held against a tiny tube's chamfer).
     fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
@@ -1354,7 +1354,7 @@ impl Witnesses {
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
                 // (the operand itself is what the other check is held against)
                 let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-                if operand.is_some_and(|(_, c)| !same_volume(k, &result, &c.against)) {
+                if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
                     continue;
                 }
                 if let Some((at, _)) = outside.get(i) {
@@ -1879,15 +1879,15 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     result(d, Ok(None))
 }
 
-/// Not upstream (#37969): whether `a` and `b` hold the same volume, to 1e-5 of it. `true` where
-/// that cannot be told.
-fn same_volume(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+/// Not upstream (#37969): whether `a` and `b` hold the same volume ([`same_volume`]). `true`
+/// where that cannot be told.
+fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> bool {
     let of = |b: &Brep| {
         let mut b = b.clone_for_trial_keeping_definitions()?;
         brep_volume_default(k, &mut b, 1e-6)
     };
     match (of(a), of(b)) {
-        (Ok(a), Ok(b)) => (a - b).abs() <= 1e-5 * a.abs().max(b.abs()),
+        (Ok(a), Ok(b)) => same_volume(a, b),
         _ => true,
     }
 }
