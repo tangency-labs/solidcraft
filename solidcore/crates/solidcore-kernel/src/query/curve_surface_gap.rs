@@ -4203,8 +4203,72 @@ pub fn curve_surface_gap_bound_within(
     curve: &BSplineCurve,
     range: [f64; 2],
     floor: f64,
+    within: [f64; 2],
+    exact_offset: bool,
+) -> Result<Option<f64>> {
+    surface_gap_bound(
+        k,
+        surface,
+        domain,
+        curve,
+        range,
+        floor,
+        within,
+        exact_offset,
+        false,
+    )
+}
+
+/// [`curve_surface_gap_bound_within`] for a curve that may cross the seam of a surface closed on
+/// itself: it is cut there first ([`cut_at_the_seam`]). A piece across the seam has its ends'
+/// nearest points at either end of the closed parameter, and the other bound, which maps it
+/// straight between them, comes out infinite. That one is left as it is: the tolerances of trims and
+/// the choices of blends, offsets and healing in saved results rest on it.
+///
+/// # Errors
+///
+/// Those of [`curve_surface_gap_bound_within`].
+#[allow(clippy::too_many_arguments)]
+pub fn curve_surface_gap_bound_over_seams(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+    within: [f64; 2],
+    exact_offset: bool,
+) -> Result<Option<f64>> {
+    surface_gap_bound(
+        k,
+        surface,
+        domain,
+        curve,
+        range,
+        floor,
+        within,
+        exact_offset,
+        true,
+    )
+}
+
+/// [`curve_surface_gap_bound_within`], or with `over_seams`
+/// [`curve_surface_gap_bound_over_seams`].
+///
+/// # Errors
+///
+/// Those of [`curve_surface_gap_bound_within`].
+#[allow(clippy::too_many_arguments)]
+fn surface_gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
     [enough, over]: [f64; 2],
     exact_offset: bool,
+    over_seams: bool,
 ) -> Result<Option<f64>> {
     let [lo, hi] = range;
     let valid = lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0;
@@ -4240,6 +4304,7 @@ pub fn curve_surface_gap_bound_within(
         &pieces,
         exact_offset,
         true,
+        over_seams,
     )
 }
 
@@ -6431,6 +6496,7 @@ fn bisected_face_gap_bound(
         pieces,
         false,
         false,
+        false,
     )
 }
 
@@ -6438,7 +6504,9 @@ fn bisected_face_gap_bound(
 /// with its nearest points dropped in `domain`; with `exact_offset`, through
 /// [`NetSurface::of_exact`] where [`NetSurface::of`] gives no net. With `stopped_unenclosed`, a
 /// piece the depth or piece budget stops open with its bound past `over` (no end value past it)
-/// gives `None`, not infinite ([`curve_surface_gap_bound_within`]).
+/// gives `None`, not infinite ([`curve_surface_gap_bound_within`]). With `over_seams`, a piece
+/// across the seam of a surface closed on itself is cut there
+/// ([`curve_surface_gap_bound_over_seams`]).
 ///
 /// # Errors
 ///
@@ -6455,6 +6523,7 @@ fn bisected_surface_gap_bound(
     pieces: &Cell<usize>,
     exact_offset: bool,
     stopped_unenclosed: bool,
+    over_seams: bool,
 ) -> Result<Option<f64>> {
     use crate::error::ignored;
     use crate::surface::surface::p4::NoObject;
@@ -6551,19 +6620,16 @@ fn bisected_surface_gap_bound(
     let Some(net) = net else {
         return Ok(None);
     };
-    // the first pieces with their ends' nearest points, one that crosses the seam of a surface
-    // closed on itself cut there: between a nearest point at either end of the closed parameter
-    // the straight map runs back round the whole surface, and the piece never closes
+    // the first pieces with their ends' nearest points, over seams one across a seam cut there
     let mut starts: Vec<(f64, f64, [Point2; 2])> = Vec::new();
     for (ts, ws) in cuts.windows(2).zip(feet.windows(2)) {
         if let (&[a, b], &[wa, wb]) = (ts, ws) {
-            starts.extend(cut_at_the_seam(
-                k,
-                surface,
-                domain,
-                (a, b, [wa, wb]),
-                &drop_at,
-            )?);
+            let piece = (a, b, [wa, wb]);
+            if over_seams {
+                starts.extend(cut_at_the_seam(k, surface, domain, piece, &drop_at)?);
+            } else {
+                starts.push(piece);
+            }
         }
     }
     // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
@@ -6645,7 +6711,11 @@ fn bisected_surface_gap_bound(
             let [wa, wb] = ends;
             let straight = Point2::new(0.5 * (wa.x + wb.x), 0.5 * (wa.y + wb.y));
             let wm = drop_at(mid, Some(straight))?.unwrap_or(straight);
-            let wm = on_the_side_of(k, surface, domain, wm, straight)?;
+            let wm = if over_seams {
+                on_the_side_of(k, surface, domain, wm, straight)?
+            } else {
+                wm
+            };
             uv_box_add(&mut used_box, wm);
             made += 2;
             stack.push((mid, b, [wm, wb], depth + 1, slack));
@@ -17538,6 +17608,7 @@ mod tests {
                 &pieces,
                 false,
                 false,
+                false,
             )
             .unwrap()
             .unwrap();
@@ -18066,7 +18137,7 @@ mod tests {
     /// A curve on a cylinder of radius 10 that crosses its seam at a slant, from 30° before it to 30°
     /// past it: the piece across the seam is cut there and the whole shown within 1e-6, whichever
     /// way it runs and wherever in a piece the seam falls. Uncut, the straight map between its ends'
-    /// nearest points runs back round the cylinder, and the bound was infinite. The same curve 2e-5
+    /// nearest points runs back round the cylinder, and the bound is infinite. The same curve 2e-5
     /// off the cylinder is still past it.
     #[test]
     fn a_curve_across_a_cylinders_seam_is_bounded_by_its_distance() {
@@ -18107,7 +18178,7 @@ mod tests {
             )
             .unwrap();
             let within = [1e-6, 1e-6];
-            curve_surface_gap_bound_within(
+            curve_surface_gap_bound_over_seams(
                 &k,
                 &round,
                 &domain,
@@ -18566,6 +18637,7 @@ mod tests {
                 &Cell::new(0),
                 true,
                 unenclosed,
+                false,
             )
             .unwrap()
         };

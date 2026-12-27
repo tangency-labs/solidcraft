@@ -571,6 +571,87 @@ fn a_geodesic_along_a_circle_settles_past_the_seam_and_the_quarters_beyond_it() 
     }
 }
 
+/// Along the circles of a cylinder, `past` over its seam or short of it, either way, at 1/100, 1 and
+/// 100 times its size: the ends lie on the circle where the length says. 2.6e-5
+/// past the seam is nearer than the box's tolerance (1e-4), where the end was read on the seam: that
+/// far off, at every step count.
+#[test]
+fn a_geodesic_ends_past_the_seam_however_little() {
+    use crate::geom::axis2_placement::Axis2Placement;
+    let k = Kernel::default();
+    for r in [0.1, 10.0, 1000.0] {
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false)
+            .unwrap();
+        let s = Surface::from(cone);
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let at = |x: f64| Vec3::new(r * det::cos(x / r), r * det::sin(x / r), 0.5 * r);
+        let long = 0.7 * r;
+        for past in [2.6e-5, 1e-6, 9e-5, 1.1e-4, -2.6e-5] {
+            for way in [1.0, -1.0] {
+                // from `long - past` before the seam, square to the ruling there
+                let x = way * (past - long);
+                let ruling = through(5, |t| {
+                    let p = at(x);
+                    Vec3::new(p.x, p.y, r * (0.25 + 0.5 * t))
+                });
+                let side = if way > 0.0 { Side::Right } else { Side::Left };
+                let ivl = ruling.natural_interval();
+                let mid = ivl.evaluate(0.5);
+                let (p, _) = geodesic_end(&k, &s, &dom, &ruling, mid, long, side, 1e-7).unwrap();
+                let want = at(way * past);
+                assert!(
+                    p.distance(want) <= 2e-7,
+                    "{r} {past} {way}: {p:?} not {want:?}"
+                );
+                let from = at(x);
+                let along = Vec3::new(-from.y, from.x, 0.0) * way;
+                let g = geodesic_from(&k, &s, &dom, from, along, long, 1e-7).unwrap();
+                let end = g.curve.evaluate_point(&k, long).unwrap();
+                assert!(
+                    end.distance(want) <= 2e-7,
+                    "{r} {past} {way}: {end:?} not {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A geodesic that meets a side a fifth of its radius on, asked 80 radii long: on the wall of
+/// radius `r` and height `r`, a fifth below the top, up at 45 degrees, it is `0.2 sqrt 2 r` long. The
+/// shortest steps over the whole length, a fiftieth of a radius, are too long to settle the part it
+/// runs on the largest wall; over twice that part they do. Straight along the circle it meets no
+/// side and runs all it is asked, 3 radii.
+#[test]
+fn a_geodesic_that_soon_meets_a_side_settles_whatever_it_is_asked() {
+    use crate::geom::axis2_placement::Axis2Placement;
+    let k = Kernel::default();
+    for r in [0.1, 10.0, 1000.0] {
+        let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+        let cone = crate::surface::cone::Cone::create_canonical(&k, &frame, r, r, r, false, false)
+            .unwrap();
+        let s = Surface::from(cone);
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let at = |th: f64, z: f64| Vec3::new(r * det::cos(th), r * det::sin(th), z * r);
+        for (z, up, asked, runs) in [
+            (0.8, 1.0, 80.0, 0.2 * 2f64.sqrt()),
+            (0.2, -1.0, 80.0, 0.2 * 2f64.sqrt()),
+            (0.5, 0.0, 3.0, 3.0),
+        ] {
+            let from = 0.3;
+            let along = Vec3::new(-det::sin(from), det::cos(from), up);
+            let g = geodesic_from(&k, &s, &dom, at(from, z), along, asked * r, 1e-7)
+                .unwrap_or_else(|e| panic!("{r} {z}: {e:?}"));
+            let ran = g.curve.natural_interval().max();
+            assert!((ran - runs * r).abs() <= 1e-7, "{r} {z}: {ran}");
+            let round = if up == 0.0 { runs } else { 0.2 };
+            let want = at(from + round, z + 0.2 * up);
+            let end = g.curve.evaluate_point(&k, ran).unwrap();
+            assert!(end.distance(want) <= 1e-7, "{r} {z}: {end:?} not {want:?}");
+        }
+    }
+}
+
 /// A copy of a knot is read at the knot itself, though taking the period off again gives another
 /// number; a state a rounding short of a knot or of its copy starts on it, one farther off than
 /// the margin of its step does not, nor one that does not move.
