@@ -1414,9 +1414,9 @@ fn a_part_moved_into_a_subassembly_keeps_its_dimension_and_balloon_and_stays_hid
         on.read_through(&mut opened, &next, "saved and opened");
         path = next;
     }
-    // The drawing's own last step was taken while the part was elsewhere.
+    // The drawing's own last step was taken while the part was elsewhere: in `Asm`, which is in `Top`.
     in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Asm"}));
-    let note = json!({"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": [asm, bracket]}, "at": [0, 0]});
+    let note = json!({"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": [top, asm, bracket]}, "at": [0, 0]});
     run(&mut s, ADD, note);
     in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Top"}));
     run(&mut s, "edit.undo", json!({}));
@@ -1462,6 +1462,9 @@ fn a_body_moved_to_another_part_keeps_its_dimension_and_balloon() {
 #[test]
 fn a_reference_on_another_placement_does_not_follow_the_one_that_moved() {
     let (mut s, view, [_, bracket]) = placed();
+    // As high as both placements, so the view, centred on what it shows, stays where it is on the sheet.
+    let pillar = json!({"length": 10, "width": 10, "height": 130, "corner": [200, 20, 0], "operation": "new", "body_name": "Pillar"});
+    in_the_model(&mut s, "solid.box", pillar);
     let second = in_the_model(&mut s, "occurrence.copy", json!({"occurrence": bracket, "translate": [0, 0, 100]}))["occurrence"].as_u64().unwrap();
     let on = OnBox::new(&mut s, view, &[bracket]);
     let v = json!(ids::encode(view));
@@ -1494,10 +1497,15 @@ fn a_reference_on_another_placement_does_not_follow_the_one_that_moved() {
     let read = read_above(&mut s);
     assert_eq!((&read["status"], alike(&read["layout"], &before["layout"]), &read["record"]), (&json!("ok"), true, &before["record"]), "{read}");
 
-    // Deleted, the part takes its references with it as before.
+    // The other part deleted, its body is back in both placements, and each reference on its own.
     in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "Asm"}));
     in_the_model(&mut s, "component.delete", json!({"component": "Asm"}));
-    on.lost(&mut s, "deleted");
+    on.read_through(&mut s, &[bracket], "the move deleted");
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], alike(&read["layout"], &before["layout"]), &read["record"]), (&json!("ok"), true, &before["record"]), "{read}");
+    // The part deleted, they are lost as before.
+    in_the_model(&mut s, "component.delete", json!({"component": "Bracket"}));
+    on.lost(&mut s, "the part deleted");
 }
 
 /// `Asm`, an empty component shifted and turned, so that a dimension read in the wrong frame shows: its
