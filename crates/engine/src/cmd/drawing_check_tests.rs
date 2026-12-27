@@ -393,6 +393,31 @@ fn overlapping_views_are_check_only_and_keep_export_and_print_warnings() {
     assert_eq!(serde_json::to_value(&printed.outside_sheet).unwrap(), outside);
 }
 
+/// A revolved section lies over its parent view on purpose (#37702), so the two are not listed as
+/// overlapping, nor is a dimension of either as lying over the other. A removed one put over a view is,
+/// as any view would be.
+#[test]
+fn a_revolved_section_over_its_parent_is_no_overlap() {
+    let (mut s, front, _) = plate_views();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 20]], "arrows": "right"});
+    let revolved = run(&mut s, "drawing.view.section", json!({"parent": front, "line": line, "cut_only": "revolved"}));
+    // The front view is 200..300 mm across on the sheet, the section 220..280. The plate's end is
+    // dimensioned at 250, through the section, and the section's height at 290, through the front view.
+    let of_end = json!({"view": front, "kind": {"length": {"edge": [0, 0, 5]}}, "offset_mm": -50});
+    let of_height = json!({"view": revolved["view"], "kind": {"overall": {"body": "Plate", "direction": "vertical"}}, "offset_mm": -10});
+    for (dimension, at) in [(of_end, 250.0), (of_height, 290.0)] {
+        let reply = run(&mut s, "drawing.dimension.add", dimension);
+        let across = reply["layout"]["dimension_lines"][0][0][0].as_f64().unwrap();
+        assert!((across - at).abs() < 1e-9, "{reply}");
+    }
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_views").is_empty(), "{reply}");
+    let over = json!({"parent": front, "line": line, "cut_only": "removed", "place": {"at": [250, 180]}});
+    let removed = run(&mut s, "drawing.view.section", over)["view"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert!(of_kind(&reply, "overlapping_views").contains(&named("view", &removed)), "{reply}");
+}
+
 /// Moving the views apart restores a 10 mm gap at 2:1. Growing L by 20 mm then grows the front
 /// view by 40 paper mm, closing that gap and overlapping the left view by 10 mm (#19881).
 #[test]
