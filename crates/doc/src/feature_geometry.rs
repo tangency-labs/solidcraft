@@ -148,8 +148,8 @@ impl FeatureKind {
     /// The faces an Untrim restores, in pick order: its `face`, then its `additional_faces`. Empty
     /// for every other kind.
     pub fn untrim_faces(&self) -> Vec<crate::UntrimFace> {
-        let FeatureKind::SurfaceUntrim { face, additional_faces, shown_pick, .. } = self else { return Vec::new() };
-        let first = crate::UntrimFace { body: face.body.clone(), point: face.point, shown_pick: *shown_pick };
+        let FeatureKind::SurfaceUntrim { face, additional_faces, shown_pick, picks_on_bodies, .. } = self else { return Vec::new() };
+        let first = crate::UntrimFace { body: face.body.clone(), point: face.point, shown_pick: *shown_pick, picks_on_bodies: *picks_on_bodies };
         std::iter::once(first).chain(additional_faces.iter().cloned()).collect()
     }
 

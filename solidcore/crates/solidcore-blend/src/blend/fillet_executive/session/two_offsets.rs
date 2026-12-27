@@ -340,6 +340,60 @@ fn section_is_exact(
     Ok(exact_section([a, b], at, span, tol))
 }
 
+/// The section across an edge whose faces are each exactly a circle or a line in it, the same all
+/// along the edge ([`edge_section`]).
+#[derive(Clone, Copy)]
+pub(in crate::blend) struct EdgeSection {
+    /// The edge's middle.
+    pub(in crate::blend) at: Point3,
+    /// The unit directions square to the edge into the first face and into the second.
+    pub(in crate::blend) into: [Vec3; 2],
+    /// The angle between them.
+    pub(in crate::blend) wedge: f64,
+    /// How far each face bends towards the other ([`section_bends`]).
+    pub(in crate::blend) bends: [f64; 2],
+}
+
+/// The section across `id`, `first` its first face; `None` where it is not exact
+/// ([`section_is_exact`]) or `first` is no face of the edge.
+pub(in crate::blend) fn edge_section(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    id: EdgeId,
+    first: crate::topology::FaceId,
+) -> Result<Option<EdgeSection>> {
+    let Some(u) = edge::blend_edgeuse(k, b, id)? else {
+        return Ok(None);
+    };
+    let Some(v) = eu1::radial(b, u)? else {
+        return Ok(None);
+    };
+    let uses = if eu1::face(b, u)? == Some(first) {
+        [u, v]
+    } else if eu1::face(b, v)? == Some(first) {
+        [v, u]
+    } else {
+        return Ok(None);
+    };
+    let [u0, u1] = uses;
+    if u0 == u1 || !section_is_exact(k, b, id, u0, u1)? {
+        return Ok(None);
+    }
+    let middle = b.edge(id)?.interval.evaluate(0.5);
+    let Some(bends) = section_bends(k, b, u0, u1, middle)? else {
+        return Ok(None);
+    };
+    let o = BinormalOptions::default();
+    let own = evaluate_binormal(k, b, u0, middle, false, &o)?;
+    let other = evaluate_binormal(k, b, u1, middle, false, &o)?;
+    Ok(Some(EdgeSection {
+        at: own.point,
+        into: [own.binormal.unitize()?, other.binormal.unitize()?],
+        wedge: wedge_at(k, b, u0, u1, middle)?,
+        bends,
+    }))
+}
+
 /// The offsets, in the order of the edge uses `u0`, `u1`, of the chamfer of distances `distances`
 /// (in that order too) on edge `id` between a flat and a cone, on the cone's own section square to
 /// the edge at its middle ([`chamfer_section::beside_a_cone`]). That section changes along the
