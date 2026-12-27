@@ -2383,6 +2383,100 @@ fn drilled_rail(holes_first: bool) -> Session {
     s
 }
 
+/// #41234: the upright edge of a square hole ends where two equal foot chamfers meet.
+/// The round adds the square less a quarter-disc, A = r²(1 - pi/4), at its top. Both chamfer
+/// faces run on under it, so its foot is at z = c + min(s1, s2), where s1 and s2 are the
+/// distances into the hole from its walls. The moment of min(s1, s2) over that section is
+/// m = r³(1/3 + sqrt(2)/3 - pi/4), so the added volume is (4 - c)A - m. In either pick order
+/// the round is the one new face, and each chamfer keeps its name.
+#[test]
+fn an_inside_corner_round_ends_on_both_foot_chamfers_in_either_pick_order() {
+    fn chamfer_names(s: &mut Session, chamfer: f64) -> (usize, [String; 2]) {
+        let state = s.model.state();
+        let model_body = state.body("Block").unwrap();
+        let names = solidcraft_doc::naming::face_names(model_body);
+        let name_at = |point| names[model_body.body.face_at_point(point).unwrap().unwrap()].clone();
+        let at = 6.0 + chamfer / 2.0;
+        let chamfers = [name_at(Vec3::new(at, 0.0, chamfer / 2.0)), name_at(Vec3::new(0.0, at, chamfer / 2.0))];
+        (names.len(), chamfers)
+    }
+
+    fn check(s: &mut Session, before: f64, old: &(usize, [String; 2]), chamfer: f64, radius: f64) {
+        let (faces, names) = chamfer_names(s, chamfer);
+        assert_eq!(faces, old.0 + 1, "the round is the one new face");
+        assert_eq!(names, old.1, "the chamfers keep their names");
+        let section = radius * radius * (1.0 - std::f64::consts::FRAC_PI_4);
+        let moment = radius * radius * radius * ((1.0 + std::f64::consts::SQRT_2) / 3.0 - std::f64::consts::FRAC_PI_4);
+        let expected = (4.0 - chamfer) * section - moment;
+        let added = volume(s) - before;
+        assert!((added - expected).abs() < 1e-6, "c {chamfer}, r {radius}: added {added}, expected {expected}");
+        let state = s.model.state();
+        let body = &state.body("Block").unwrap().body;
+        let area_at = |point| {
+            let face = body.face_at_point(point).unwrap().unwrap();
+            body.face_area(face).unwrap().unwrap()
+        };
+        let first = area_at(Vec3::new(6.0 + chamfer / 2.0, 0.0, chamfer / 2.0));
+        let second = area_at(Vec3::new(0.0, 6.0 + chamfer / 2.0, chamfer / 2.0));
+        assert!((first - second).abs() < 1e-6, "both chamfers have equal area: {first}, {second}");
+        // The top end remains the original square-hole section with its corner filled.
+        let top = area_at(Vec3::new(8.0, 8.0, 4.0));
+        assert!((top - (400.0 - 144.0 + section)).abs() < 1e-6, "top {top}");
+    }
+
+    for (chamfer, radius) in [(0.5, 2.0), (1.0, 1.0)] {
+        for reverse in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 4, "body_name": "Block"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-6, -6, -1], "length": 12, "width": 12, "height": 6, "operation": "cut", "targets": ["Block"]}),
+            );
+            let mut edges = [[6, 0, 0], [0, 6, 0]];
+            if reverse {
+                edges.reverse();
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": chamfer, "tangent_chain": false}));
+            let before = volume(&mut s);
+            let old = chamfer_names(&mut s, chamfer);
+            run(&mut s, "solid.fillet", json!({"edges": [[6, 6, 2]], "radius": radius, "tangent_chain": false}));
+            check(&mut s, before, &old, chamfer, radius);
+            run(&mut s, "edit.undo", json!({}));
+            assert!((volume(&mut s) - before).abs() < 1e-6);
+            run(&mut s, "edit.redo", json!({}));
+            check(&mut s, before, &old, chamfer, radius);
+            let bytes = crate::io::write_design_container(&s.doc).unwrap();
+            let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+            check(&mut reopened, before, &old, chamfer, radius);
+        }
+    }
+}
+
+/// `rounded-chamfered-inside-corner-0.73.0.sc` was saved by the released SolidCraft 0.73.0: the
+/// ring of [`an_inside_corner_round_ends_on_both_foot_chamfers_in_either_pick_order`], chamfered
+/// 0.5 and rounded 2. That release carried one chamfer face on under the round and left a notch
+/// over it. Opened now, the design is shown as saved at first, the rebuild says the ring came out
+/// differently, and Undo shows it with both chamfers run on: the chamfered ring and
+/// `3.5 A - 8 (1/3 + sqrt(2)/3 - pi/4)`, `A = 4 - pi`.
+#[test]
+fn a_round_over_two_foot_chamfers_saved_by_0_73_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rounded-chamfered-inside-corner-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = valid_volume(&mut s, "Ring");
+    assert!((saved - 1_023.579_277_686).abs() < 1e-6, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Ring came out differently"), "{said}");
+    let kept = valid_volume(&mut s, "Ring");
+    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let round = 14.0 * (1.0 - quarter) - 8.0 * ((1.0 + std::f64::consts::SQRT_2) / 3.0 - quarter);
+    let rebuilt = valid_volume(&mut s, "Ring");
+    assert!((rebuilt - (1_020.958_333_333 + round)).abs() < 1e-6, "rebuilt: {rebuilt}");
+}
+
 /// Cutting a hole and removing a round's swept volume commute: both results are
 /// the rail-and-sleeve solid minus the same union of cutting volumes. In particular,
 /// holes crossing a contact trace do not reduce the requested R4 to the 3 mm land.
