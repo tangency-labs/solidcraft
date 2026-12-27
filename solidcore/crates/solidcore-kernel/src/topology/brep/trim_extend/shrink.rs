@@ -556,8 +556,8 @@ fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bo
 /// a chamfer, a round at the corner, a groove's side) goes. `None` where it
 /// meets none, or passes an edge that itself turns back (a groove's round bottom: a far side,
 /// which the edge can be pulled back up to). `carry` makes the piece the moved edge is carried on
-/// by, of a length of `reaches` ([`cut`]). A corner past a short edge is read by the chord to the moved edge ([`way_to`]), so past
-/// half a turn of a curved face it can be misread.
+/// by, of a length of `reaches` ([`cut`]). A corner past a short edge is read by the chord to the
+/// moved edge ([`way_to`]), so past half a turn of a curved face it can be misread.
 fn side_met(
     k: &Kernel,
     round: &[Use],
@@ -806,15 +806,15 @@ const EVEN: f64 = 1e-6;
 /// `distance` then changes its own pace there at once, the curve's times one more or less
 /// `distance` times the bend.
 fn breaks_at(k: &Kernel, c: &Curve, t: f64, distance: f64) -> Result<bool> {
-    let side = |before: bool| -> Result<(Vec3, Vec3)> {
-        let d = c.evaluate(k, t, 2, before, true)?;
+    let side = |after: bool| -> Result<(Vec3, Vec3)> {
+        let d = c.evaluate(k, t, 2, after, true)?;
         let (Some(&pace), Some(&turn)) = (d.get(1), d.get(2)) else {
             return Err(SolidError::invalid_input(OP, "an edge's derivatives"));
         };
         let fast = pace.length();
         Ok((pace, pace.cross(turn) / (fast * fast * fast)))
     };
-    let ((pace, bend), (next_pace, next_bend)) = (side(true)?, side(false)?);
+    let ((pace, bend), (next_pace, next_bend)) = (side(false)?, side(true)?);
     let even = (next_pace - pace).length() <= EVEN * pace.length()
         && (next_bend - bend).length() * distance <= EVEN;
     // (NaN, no pace there, is a break too)

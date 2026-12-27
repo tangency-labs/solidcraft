@@ -2,6 +2,7 @@ use super::*;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::math::det;
+use crate::nurbs::math::CPoint;
 use crate::primitive::api_curves::create_arc;
 use crate::primitive::api_primitives::create_plane;
 use crate::primitive::api_trim_ops::create_planar_faces;
@@ -1035,35 +1036,11 @@ fn an_arc_at_an_inner_corner_of_a_cylinder_is_refused() {
 /// at the slope 0.3. Pulled back 1 the moved edge is short of either ruling and carried on to it,
 /// 0.3 along its own line. With a = atan(0.3) the strip's area is the edge's length, less a for its
 /// turn of 2 a, and 0.3 / 2 more at either end. A geodesic as long as the face's outline would
-/// run 80 radians round, and does not settle: a shorter one is made, which meets the ruling.
+/// run 80 radians round: the edge is carried on only until it meets the ruling. The same at 1/100
+/// and 100 times its size.
 #[test]
 fn a_slanted_end_of_a_tall_half_tube_is_pulled_back() {
     let mut k = Kernel::default();
-    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
-    let mut c = Cone::create_canonical(&k, &pl, 10.0, 10.0, 410.0, false, false).unwrap();
-    c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 410.0))
-        .unwrap();
-    let mut rim = seam::round_at([
-        400.0, 403.0, 403.0, 403.0, 400.0, 397.0, 397.0, 397.0, 400.0,
-    ]);
-    // its first two quarters
-    rim.trim(&k, &mut Extent1d::from_raw(0.0, 2.0), TrimMode::Silent)
-        .unwrap();
-    let curves = vec![
-        (arc_at(0.0, 10.0), OrientType::Same),
-        (
-            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 400.0]),
-            OrientType::Same,
-        ),
-        (rim, OrientType::Opposite),
-        (line([10.0, 0.0, 400.0], [10.0, 0.0, 0.0]), OrientType::Same),
-    ];
-    let (mut b, f) = face_on(&mut k, Surface::from(c), curves);
-    let whole = area(&k, &mut b, f);
-    let e = edge_at(&k, &b, [0.0, 10.0, 403.0]);
-    let mut out = shrink_trim(&mut k, &b, f, &[e], 1.0).unwrap();
-    assert_eq!(out.added.len(), 2);
-    let lost = whole - area(&k, &mut out.brep, out.face);
     // the ellipse's half: the mean over even steps of a period is the integral's to rounding
     let long: f64 = (0..64)
         .map(|i| {
@@ -1073,7 +1050,85 @@ fn a_slanted_end_of_a_tall_half_tube_is_pulled_back() {
         .sum::<f64>()
         * (PI / 64.0);
     let want = long - det::atan2(0.3, 1.0) + 0.3;
-    assert!((lost - want).abs() < 1e-3, "{lost} against {want}");
+    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    for s in [1.0, 0.01, 100.0] {
+        let (r, h) = (10.0 * s, 400.0 * s);
+        let mut c = Cone::create_canonical(&k, &pl, r, r, 410.0 * s, false, false).unwrap();
+        c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 410.0 * s))
+            .unwrap();
+        let heights = [
+            400.0, 403.0, 403.0, 403.0, 400.0, 397.0, 397.0, 397.0, 400.0,
+        ];
+        let mut rim = seam::round_scaled(heights, s);
+        // its first two quarters
+        rim.trim(&k, &mut Extent1d::from_raw(0.0, 2.0), TrimMode::Silent)
+            .unwrap();
+        let curves = vec![
+            (arc_at(0.0, r), OrientType::Same),
+            (line([-r, 0.0, 0.0], [-r, 0.0, h]), OrientType::Same),
+            (rim, OrientType::Opposite),
+            (line([r, 0.0, h], [r, 0.0, 0.0]), OrientType::Same),
+        ];
+        let (mut b, f) = face_on(&mut k, Surface::from(c), curves);
+        let whole = area(&k, &mut b, f);
+        let e = edge_at(&k, &b, [0.0, r, 403.0 * s]);
+        let mut out = shrink_trim(&mut k, &b, f, &[e], s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+        assert_eq!(out.added.len(), 2, "{s}");
+        let lost = (whole - area(&k, &mut out.brep, out.face)) / (s * s);
+        // (0.0085 is what the two corrections come to; the edge is good to a tenth of the
+        // tolerance, over the 0.3 it is long at 1/100 of the size)
+        assert!((lost - want).abs() < 2e-3, "{s}: {lost} against {want}");
+    }
+}
+
+/// Where a plane edge's offset is made span by span ([`breaks_at`]): where the edge runs from a line
+/// into an arc, and where a line in two spans changes its pace; not between a circle's rational
+/// quarters, nor in a line at one pace.
+#[test]
+fn an_edge_breaks_where_its_pace_or_bend_jumps() {
+    let k = Kernel::default();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let two = |net: [[f64; 3]; 5]| {
+        let net: Vec<CPoint> = net
+            .iter()
+            .map(|&[x, y, w]| CPoint {
+                x: x * w,
+                y: y * w,
+                z: 0.0,
+                w,
+            })
+            .collect();
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        Curve::from(BSplineCurve::from_data(3, 4, 7, 2, &net, &knots).unwrap())
+    };
+    // a line and a quarter of radius 5 it runs into, at one pace (10 w either side of the knot)
+    let bend = |s: f64| {
+        two([
+            [-10.0 * w * s, 0.0, 1.0],
+            [-5.0 * w * s, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [5.0 * s, 0.0, w],
+            [5.0 * s, 5.0 * s, 1.0],
+        ])
+    };
+    let straight = |mid: f64, end: f64| {
+        two([
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0],
+            [mid, 0.0, 1.0],
+            [end, 0.0, 1.0],
+        ])
+    };
+    for s in [0.01, 1.0, 100.0] {
+        assert!(breaks_at(&k, &bend(s), 1.0, s).unwrap(), "{s}");
+        let circle = seam::round_scaled([5.0; 9], s);
+        for t in [1.0, 2.0, 3.0] {
+            assert!(!breaks_at(&k, &circle, t, s).unwrap(), "{s} {t}");
+        }
+    }
+    assert!(breaks_at(&k, &straight(4.0, 6.0), 1.0, 1.0).unwrap());
+    assert!(!breaks_at(&k, &straight(3.0, 4.0), 1.0, 1.0).unwrap());
 }
 
 /// Three hundred degrees of the cylinder (R 10, 15 high), its ruling x = 10 pulled back 35 along
