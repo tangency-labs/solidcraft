@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use egui::{Color32, Painter, Pos2, Rect, Stroke, Ui};
-use solidcraft_theme::Tokens;
+use solidcraft_theme::CompassInks;
 
 use crate::window_chrome::Caption;
 
@@ -29,7 +29,7 @@ pub struct Glyphs {
     pub breadcrumb: fn(&Painter, Pos2, Color32),
     /// A view compass axis end: compass centre, axis name, direction, tip position, depth,
     /// hovered, tokens and uniform scale.
-    pub axis_tip: fn(&Painter, Pos2, &str, [f64; 3], Pos2, f64, bool, Tokens, f32),
+    pub axis_tip: fn(&Painter, Pos2, &str, [f64; 3], Pos2, f64, bool, &CompassInks, f32),
     /// The pointer target radius around a compass end, in points.
     pub axis_radius: f32,
     /// The agent pointer with its tip at the point.
@@ -98,14 +98,14 @@ pub fn breadcrumb(p: &Painter, c: Pos2, col: Color32) {
 }
 
 /// [`Glyphs::axis_tip`] at scale 1.
-pub fn axis_tip(painter: &Painter, c: Pos2, name: &str, d: [f64; 3], at: Pos2, depth: f64, hovered: bool, t: Tokens) {
-    axis_tip_scaled(painter, c, name, d, at, depth, hovered, t, 1.0);
+pub fn axis_tip(painter: &Painter, c: Pos2, name: &str, d: [f64; 3], at: Pos2, depth: f64, hovered: bool, inks: &CompassInks) {
+    axis_tip_scaled(painter, c, name, d, at, depth, hovered, inks, 1.0);
 }
 
 /// [`Glyphs::axis_tip`].
-pub fn axis_tip_scaled(painter: &Painter, c: Pos2, name: &str, d: [f64; 3], at: Pos2, depth: f64, hovered: bool, t: Tokens, scale: f32) {
+pub fn axis_tip_scaled(painter: &Painter, c: Pos2, name: &str, d: [f64; 3], at: Pos2, depth: f64, hovered: bool, inks: &CompassInks, scale: f32) {
     if let Some(g) = installed() {
-        (g.axis_tip)(painter, c, name, d, at, depth, hovered, t, scale);
+        (g.axis_tip)(painter, c, name, d, at, depth, hovered, inks, scale);
     }
 }
 

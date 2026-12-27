@@ -4,8 +4,8 @@
 //! [`OrbitStep`]; the app turns the camera.
 //! Every tip publishes its handle (`axis_view:<axis>`) to the widget registry while it is drawn.
 use crate::BackingTooltipExt as _;
-use egui::{Pos2, Rect, Sense, Stroke, vec2};
-use solidcraft_theme::Tokens;
+use egui::{Color32, Pos2, Rect, Sense, Stroke, vec2};
+use solidcraft_theme::{CompassInks, Tokens};
 
 /// How far a tip is from the centre, before [`ART_SCALE`].
 const AXIS_LENGTH: f64 = 38.0;
@@ -81,6 +81,9 @@ pub struct Compass {
     /// The area it may paint in.
     pub clip: Rect,
     pub centre: Pos2,
+    /// The paper and the ink of the drawing sheet it stands on. Its colours then read on that paper and it
+    /// has no circle. None in the model space.
+    pub sheet: Option<(Color32, Color32)>,
     /// How large it is drawn, its targets with it (1: its own size).
     pub scale: f32,
     pub axes: ViewAxes,
@@ -131,16 +134,25 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
     let hovered = if compass.orbiting { None } else { hover.and_then(|p| hit(&tips, p, scale)) };
     let painter = ui.painter_at(compass.clip);
     let mut action = None;
-    // The circle turns fully opaque under the pointer.
     let in_circle = hover.is_some_and(|p| p.distance(c) <= RADIUS * scale);
-    let fill = if in_circle || compass.orbiting { 1.0 } else { 0.35 };
-    painter.circle(c, RADIUS * scale, t.overlay.gamma_multiply(fill), Stroke::new(1.0, t.border.gamma_multiply(0.75)));
+    let inks = match compass.sheet {
+        Some(sheet) => CompassInks::on_sheet(&t, sheet),
+        None => {
+            // The circle turns fully opaque under the pointer.
+            let fill = if in_circle || compass.orbiting { 1.0 } else { 0.35 };
+            painter.circle(c, RADIUS * scale, t.overlay.gamma_multiply(fill), Stroke::new(1.0, t.border.gamma_multiply(0.75)));
+            CompassInks::of(&t)
+        }
+    };
+    // A chip on a sheet is always filled: a view's lines may run behind it.
+    let chip_fill = |hovered: bool| t.overlay.gamma_multiply(if hovered || compass.sheet.is_some() { 0.9 } else { 0.5 });
     for (i, (name, d, at, depth)) in tips.iter().enumerate() {
         if i == 3 {
             // The origin dot sits behind the three front axes and over the three back ones.
-            painter.circle(c, 3.6 * scale, t.text.gamma_multiply(0.9), Stroke::new(1.4 * scale, t.panel));
+            let [dot, rim] = inks.origin;
+            painter.circle(c, 3.6 * scale, dot, Stroke::new(1.4 * scale, rim));
         }
-        crate::icons::glyphs::axis_tip_scaled(&painter, c, name, *d, *at, *depth, hovered == Some(i), t, scale);
+        crate::icons::glyphs::axis_tip_scaled(&painter, c, name, *d, *at, *depth, hovered == Some(i), &inks, scale);
         solidcraft_ui_registry::publish_handle(&format!("axis_view:{name}"), *at);
     }
     solidcraft_ui_registry::publish_count("axis_view_highlights", f64::from(u8::from(hovered.is_some())));
@@ -165,7 +177,7 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
     let hr = ui.interact(home, ui.scope_id().with("axis_view_home"), Sense::click());
     let home_hovered = may_hover && hr.hovered();
     // The home button sits in its own small round chip.
-    painter.circle(home.center(), CHIP_RADIUS * scale, t.overlay.gamma_multiply(if home_hovered { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
+    painter.circle(home.center(), CHIP_RADIUS * scale, chip_fill(home_hovered), Stroke::new(1.0, t.border));
     crate::icons::paint_icon(&painter, home, "home", f32::from(t.icon.a()) / 255.0);
     // Cursors: a grabbing hand while orbiting, an open hand over the circle, a pointer on the home
     // chip (the axis ends keep their pointing hand).
@@ -187,7 +199,7 @@ pub fn show(ui: &mut egui::Ui, compass: &Compass) -> Option<ViewAction> {
         // Register the click target before movement and press can arrive together next frame.
         let response = ui.interact(turn, ui.scope_id().with("axis_view_turn_around"), Sense::click());
         let hovered = may_act && response.hovered();
-        painter.circle(turn.center(), CHIP_RADIUS * scale, t.overlay.gamma_multiply(if hovered { 0.9 } else { 0.5 }), Stroke::new(1.0, t.border));
+        painter.circle(turn.center(), CHIP_RADIUS * scale, chip_fill(hovered), Stroke::new(1.0, t.border));
         crate::icons::paint_icon(&painter, turn, "turn_around", f32::from(t.icon.a()) / 255.0);
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -298,6 +310,7 @@ mod tests {
                 let compass = Compass {
                     clip: ui.max_rect(),
                     centre: pos2(200.0, 200.0),
+                    sheet: None,
                     scale: 1.0,
                     axes: FRONT,
                     hover,
@@ -345,6 +358,7 @@ mod tests {
                     let compass = Compass {
                         clip: ui.max_rect(),
                         centre,
+                        sheet: None,
                         scale,
                         axes: FRONT,
                         hover: Some(at),
@@ -393,6 +407,7 @@ mod tests {
                     let compass = Compass {
                         clip: ui.max_rect(),
                         centre: pos2(200.0, 200.0),
+                        sheet: None,
                         scale: 1.0,
                         axes: FRONT,
                         hover,
@@ -415,6 +430,47 @@ mod tests {
         release.push(Event::PointerGone);
         let (action, _) = draw(release, None);
         assert_eq!(action, Some(ViewAction::Home));
+    }
+
+    /// On a sheet the compass has no circle, at rest, under the pointer or in a drag, and its chips cover
+    /// the lines behind them, so their icons read on every paper.
+    #[test]
+    fn a_compass_on_a_sheet_has_no_circle_and_filled_chips() {
+        let ctx = crate::test_support::context();
+        let t = Tokens::get();
+        let centre = pos2(200.0, 200.0);
+        let sheets = [(t.paper_white, t.paper_ink), (t.paper_dark, t.paper_dark_ink), (t.paper_blueprint, t.paper_blueprint_ink)];
+        for sheet in sheets.map(Some).into_iter().chain([None]) {
+            for (hover, orbiting) in [(None, false), (Some(centre + vec2(20.0, 20.0)), false), (Some(centre), true)] {
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))), focused: true, ..Default::default() };
+                let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+                    let compass = Compass {
+                        clip: ui.max_rect(),
+                        centre,
+                        sheet,
+                        scale: 1.0,
+                        axes: FRONT,
+                        hover,
+                        orbiting,
+                        snap_hint: true,
+                        home_label: "Home".into(),
+                        turn_around_label: Some("Turn around".into()),
+                    };
+                    show(ui, &compass);
+                });
+                let circles: Vec<_> =
+                    output.shapes.iter().filter_map(|s| if let egui::Shape::Circle(circle) = &s.shape { Some(*circle) } else { None }).collect();
+                let around = circles.iter().filter(|circle| circle.radius >= RADIUS).count();
+                assert_eq!(around, usize::from(sheet.is_none()), "sheet {sheet:?}, pointer {hover:?}, turning {orbiting}");
+                let Some((paper, _)) = sheet else { continue };
+                let chips: Vec<_> = circles.iter().filter(|circle| circle.radius == CHIP_RADIUS).collect();
+                assert_eq!(chips.len(), 2);
+                for chip in chips {
+                    let ratio = solidcraft_theme::contrast_ratio(t.icon, solidcraft_theme::composite(chip.fill, paper));
+                    assert!(ratio >= 4.5, "on {paper:?}: {ratio}");
+                }
+            }
+        }
     }
 
     #[test]

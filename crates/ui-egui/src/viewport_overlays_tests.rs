@@ -878,6 +878,48 @@ fn draw(ctx: &egui::Context, paint: impl FnMut(&mut egui::Ui)) -> egui::FullOutp
     output
 }
 
+/// A navigator on a drawing sheet takes its colours from the sheet, in a light and in a dark theme. In the
+/// model space it keeps the theme's.
+#[test]
+fn a_navigators_colours_follow_its_sheet_and_not_the_theme() {
+    use crate::view_compass::{Compass, ViewAxes, show, tips};
+    use solidcraft_theme::CompassInks;
+    crate::test_support::host_data();
+    let axes = ViewAxes { right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], back: [0.0, -1.0, 0.0] };
+    let centre = pos2(150.0, 150.0);
+    let x = tips(&axes, centre, 1.0).iter().find(|tip| tip.0 == "x").map(|tip| tip.2).unwrap();
+    for dark in [false, true] {
+        let t = Tokens::themed(dark, solidcraft_theme::ColorVision::Off);
+        let _theme = solidcraft_theme::scoped_tokens(t);
+        for sheet in [None, Some((t.paper_white, t.paper_ink)), Some((t.paper_blueprint, t.paper_blueprint_ink))] {
+            let ctx = crate::fonts::test_context();
+            let output = draw(&ctx, |ui| {
+                let compass = Compass {
+                    clip: ui.max_rect(),
+                    centre,
+                    sheet,
+                    scale: 1.0,
+                    axes,
+                    hover: None,
+                    orbiting: false,
+                    snap_hint: false,
+                    home_label: "Home".into(),
+                    turn_around_label: None,
+                };
+                show(ui, &compass);
+            });
+            let want = sheet.map_or_else(|| CompassInks::of(&t), |sheet| CompassInks::on_sheet(&t, sheet));
+            let end = output.shapes.iter().find_map(|s| if let Shape::Circle(end) = &s.shape { (end.center == x).then_some(end.fill) } else { None });
+            assert_eq!(end, Some(want.axes[0]), "dark {dark}, sheet {sheet:?}: the X end");
+            if sheet.is_none() {
+                assert_eq!(want.axes, t.axes(), "the model space keeps the theme's axis colours");
+            }
+            let dimmed = output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(ring) if ring.stroke.color == want.dimmed[0]));
+            assert!(dimmed, "dark {dark}, sheet {sheet:?}: the ring of -X");
+        }
+    }
+}
+
 fn sketch_stroke(shape: &Shape, color: Color32) -> bool {
     match shape {
         Shape::LineSegment { stroke, .. } => stroke.color == color,
@@ -937,7 +979,17 @@ fn compass_negative_ends_are_hollow_and_positive_ends_are_chunkier() {
             let original = c + vec2(38.0, 0.0);
             let painted = c + (original - c) * 0.84;
             let output = draw(&ctx, |ui| {
-                solidcraft_look::compass::axis_tip_scaled(ui.painter(), c, name, direction.into(), painted, 0.5, false, t, 1.0);
+                solidcraft_look::compass::axis_tip_scaled(
+                    ui.painter(),
+                    c,
+                    name,
+                    direction.into(),
+                    painted,
+                    0.5,
+                    false,
+                    &solidcraft_theme::CompassInks::of(&t),
+                    1.0,
+                );
             });
             let circles: Vec<_> = output.shapes.iter().filter_map(|s| if let Shape::Circle(c) = &s.shape { Some(c) } else { None }).collect();
             let end = circles.iter().find(|circle| circle.center == painted).unwrap();
@@ -1324,7 +1376,17 @@ fn a_hovered_compass_end_turns_white_and_its_letter_takes_the_axis_colour() {
             let original = c + vec2(38.0, 0.0);
             let painted = c + (original - c) * 0.84;
             let output = draw(&ctx, |ui| {
-                solidcraft_look::compass::axis_tip_scaled(ui.painter(), c, name, direction.into(), painted, 0.5, true, t, 1.0);
+                solidcraft_look::compass::axis_tip_scaled(
+                    ui.painter(),
+                    c,
+                    name,
+                    direction.into(),
+                    painted,
+                    0.5,
+                    true,
+                    &solidcraft_theme::CompassInks::of(&t),
+                    1.0,
+                );
             });
             let circles: Vec<_> = output.shapes.iter().filter_map(|s| if let Shape::Circle(c) = &s.shape { Some(c) } else { None }).collect();
             assert!(circles.iter().any(|circle| circle.center == painted && circle.fill == t.on_accent), "{name}: the hovered end is filled white");

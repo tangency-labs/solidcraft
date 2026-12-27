@@ -18153,6 +18153,7 @@ pub(crate) fn axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focus
         place,
         centre: axis_center(app, rect),
         camera: app.cam,
+        sheet: None,
         turn_around: focused_view && app.preferences.navigation.navigator_turn_around,
     };
     let orbit = axis_view_orbit(app, ui, &nav);
@@ -29353,6 +29354,7 @@ mod tests {
                 centre: within.center(),
                 // From the front, where the model's camera sees three sides.
                 camera: Camera { yaw: 0.0, pitch: 0.0, roll: 0.0, ..model },
+                sheet: None,
                 turn_around: true,
             };
             assert_eq!(nav.is_body(), body);

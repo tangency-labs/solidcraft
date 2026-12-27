@@ -11,9 +11,11 @@
 use std::cell::Cell;
 
 mod accent;
+mod compass;
 mod palettes;
 
 pub use accent::{AccentRecipe, Reach, describe as describe_accent, keep_off_error, max_chroma, oklch, solve as solve_accent, to_oklch};
+pub use compass::CompassInks;
 pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
@@ -677,7 +679,12 @@ pub fn panel_fallback_tokens(mut authored: Tokens) -> Tokens {
 /// `primary`, so it keeps the theme's hue, or to white or black (trying both) when `primary` is
 /// not readable either. A pair that can't be made to read keeps `ink`.
 pub fn readable_ink(ink: Color32, primary: Color32, fills: &[Color32]) -> Color32 {
-    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, fill.to_opaque()) >= 4.5);
+    readable_ink_at(ink, primary, fills, 4.5)
+}
+
+/// [`readable_ink`] at a contrast of `least`: 3:1 is enough for a mark that holds no text.
+pub fn readable_ink_at(ink: Color32, primary: Color32, fills: &[Color32], least: f64) -> Color32 {
+    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, fill.to_opaque()) >= least);
     let Some(first) = fills.first() else {
         return ink;
     };
@@ -2131,6 +2138,38 @@ mod tests {
         let ink = t.error_ink_over(t.control_fill);
         assert_eq!(ink, t.form_error);
         assert!(contrast_ratio(ink, popup) >= 4.5);
+    }
+
+    /// A view navigator on a sheet: its lettered ends read as text, its dimmed ones as marks, and X, Y and Z
+    /// stay three colours. The theme's light or dark side doesn't matter.
+    #[test]
+    fn a_navigators_axes_read_on_every_sheet() {
+        for mode in ColorVision::ALL {
+            for dark in [false, true] {
+                let t = Tokens::themed(dark, mode);
+                let sheets = [
+                    ("white", t.paper_white, t.paper_ink),
+                    ("dark", t.paper_dark, t.paper_dark_ink),
+                    ("blueprint", t.paper_blueprint, t.paper_blueprint_ink),
+                    ("prussian blue", t.paper_prussian_blue, t.paper_prussian_blue_ink),
+                ];
+                for (sheet, paper, ink) in sheets {
+                    let inks = CompassInks::on_sheet(&t, (paper, ink));
+                    let at = format!("{sheet} sheet, dark theme {dark}, {mode:?}");
+                    assert!(inks.axes.iter().all(|axis| contrast_ratio(*axis, paper) >= 4.5), "{at}: {:?}", inks.axes);
+                    assert!(inks.dimmed.iter().all(|axis| contrast_ratio(*axis, paper) >= 3.0), "{at}: {:?}", inks.dimmed);
+                    assert_eq!(inks.tip, paper, "{at}: a letter reads on its end as the end does on the paper");
+                    let [x, y, z] = inks.axes;
+                    assert!(x != y && y != z && z != x, "{at}: {:?}", inks.axes);
+                }
+            }
+        }
+        // The approved picture: a little darker on white, lighter on blueprint, Z as it is on white.
+        let t = Tokens::themed(false, ColorVision::Off);
+        let white = CompassInks::on_sheet(&t, (t.paper_white, t.paper_ink));
+        assert_eq!(white.axes, [Color32::from_rgb(202, 57, 57), Color32::from_rgb(50, 124, 50), t.axis_z]);
+        let blueprint = CompassInks::on_sheet(&t, (t.paper_blueprint, t.paper_blueprint_ink));
+        assert_eq!(blueprint.axes, [Color32::from_rgb(233, 179, 185), Color32::from_rgb(145, 206, 151), Color32::from_rgb(173, 191, 246)]);
     }
 
     #[test]

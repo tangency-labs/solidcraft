@@ -1093,6 +1093,7 @@ mod view_compass {
                 let compass = Compass {
                     clip: ui.max_rect(),
                     centre,
+                    sheet: None,
                     scale: 1.0,
                     axes: front,
                     hover: Some(at),

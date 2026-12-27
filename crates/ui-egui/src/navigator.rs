@@ -13,6 +13,8 @@ pub(super) struct Navigator {
     pub place: Rect,
     pub centre: Pos2,
     pub camera: Camera,
+    /// The paper and the ink of the drawing sheet it stands on ([`Compass::sheet`]). None in the model space.
+    pub sheet: Option<(Color32, Color32)>,
     /// Offer Turn Around.
     pub turn_around: bool,
 }
@@ -60,6 +62,7 @@ fn axes(app: &SolveApp, ui: &mut egui::Ui, nav: &Navigator, orbit: &Orbit) -> Op
     let compass = Compass {
         clip: nav.within,
         centre: nav.centre,
+        sheet: nav.sheet,
         scale: compass_scale(nav.place),
         axes: view_axes(&nav.camera),
         hover: (!dragging)
