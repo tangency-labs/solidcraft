@@ -329,6 +329,15 @@ impl TraceEnds {
     }
 }
 
+/// Whether a trimmed offset is carried on where the hair of it left past a knot closes to a point
+/// (not upstream, tangency-labs/solidcraft#40953), and whether one was left as it is that could be.
+/// A clone notes into the same record, as with [`TraceEnds`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClosingHairs {
+    carried_on: bool,
+    left: Arc<AtomicBool>,
+}
+
 /// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
 /// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
 /// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
@@ -369,6 +378,8 @@ pub enum CornerEnds {
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
+    /// ([`Self::crossing_short_lines`])
+    short_lines: bool,
     node_ends: NodeEnds,
     poles: PoleReadings,
     hook_turns: HookTurns,
@@ -801,6 +812,44 @@ impl ContactReadings {
     }
 }
 
+/// Whether a line no longer than twice an edge's reach that leaves the edge crosses it, though the
+/// whole of it lies within that reach, and so counts as running along it (not upstream,
+/// tangency-labs/solidcraft#29806), and whether there was such a line.
+impl ContactReadings {
+    /// These readings with such a line crossing the edge. They note into the same record.
+    #[must_use]
+    pub fn crossing_short_lines(&self) -> Self {
+        Self {
+            short_lines: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line crosses the edge ([`Self::crossing_short_lines`]).
+    #[must_use]
+    pub const fn crosses_short_lines(&self) -> bool {
+        self.short_lines
+    }
+
+    /// Notes that such a line was taken as running along its edge.
+    pub fn note_short_line(&self) {
+        self.keep(Note::ShortLine);
+    }
+
+    /// Forgets such lines, for the next operation that notes into the same record.
+    pub fn forget_short_lines(&self) {
+        self.given
+            .fetch_and(!(Note::ShortLine as u32), Ordering::Relaxed);
+    }
+
+    /// Whether such a line was taken as running along its edge, so an operation that failed
+    /// may succeed with it crossing the edge.
+    #[must_use]
+    pub fn had_short_line(&self) -> bool {
+        self.has(Note::ShortLine)
+    }
+}
+
 /// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
 /// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
 impl ContactReadings {
@@ -894,6 +943,11 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
+    /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
+    /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
+    /// is of the B-reps this kernel is working on. Typed by that layer, as [`Self::layer_memo`].
+    pub(crate) face_outline_memo: RefCell<Option<Box<dyn std::any::Any + Send>>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
@@ -997,10 +1051,21 @@ pub struct Caches {
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) no_rim_reach: Cell<bool>,
     pub(crate) took_rim_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38194): whether a loft's wall was made again because
+    /// it ran through itself ([`Kernel::with_loft_walls_noted`]). A [`Cell`] as
+    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) loft_walls_remade: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38194): what becomes of a loft whose wall runs
+    /// through itself ([`Kernel::with_loft_walls_noted`]).
+    pub(crate) loft_walls: Cell<crate::sweep::skin_through_stack::LoftWalls>,
     /// Not upstream (tangency-labs/solidcraft#36057): whether a trace is closed onto the boundary
     /// end point it stops just short of, and whether one was left short
     /// ([`Kernel::with_trace_ends_closed`]). Crate-private: not a kernel option.
     pub(crate) trace_ends: TraceEnds,
+    /// Not upstream (tangency-labs/solidcraft#40953): whether a hair of an offset that closes to a
+    /// point is carried on, and whether one was left ([`Kernel::with_closing_hairs`]).
+    /// Crate-private: not a kernel option.
+    pub(crate) closing_hairs: ClosingHairs,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -1014,6 +1079,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            face_outline_memo: RefCell::default(),
             layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             sample_long_trim_raise: false,
@@ -1030,7 +1096,10 @@ impl Default for Caches {
             touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
+            loft_walls_remade: Cell::new(false),
+            loft_walls: Cell::default(),
             trace_ends: TraceEnds::default(),
+            closing_hairs: ClosingHairs::default(),
             contacts: ContactReadings::default(),
         }
     }
@@ -1058,6 +1127,7 @@ impl Caches {
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
+            closing_hairs: self.closing_hairs.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
@@ -1234,6 +1304,7 @@ pub struct WorkCounters {
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
     split_face_definitions: Cell<u64>,
+    strip_face_pairs: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
@@ -1765,6 +1836,15 @@ impl WorkCounters {
         self.split_face_definitions.get()
     }
 
+    /// Pairs of faces, one of each operand, a boolean compares to tell whether the one is a
+    /// hairline strip or band of the other (`boolean::wall_strips`): neither the pairs that the
+    /// kinds and directions of their surfaces rule out, nor two cylinders, which their axes and
+    /// radii alone tell apart (tangency-labs/solidcraft#35333). Not the fork's.
+    #[must_use]
+    pub fn strip_face_pairs(&self) -> u64 {
+        self.strip_face_pairs.get()
+    }
+
     /// Points a fillet's split-face update classifies on the two faces a target face was
     /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
     /// for each vertex or rail the update reaches that is not proved apart from the
@@ -2204,6 +2284,7 @@ impl WorkCounters {
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
         self.split_face_definitions.set(0);
+        self.strip_face_pairs.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
@@ -2457,6 +2538,12 @@ impl WorkCounters {
     pub(crate) fn add_split_face_definition(&self) {
         self.split_face_definitions
             .set(self.split_face_definitions.get().saturating_add(1));
+    }
+
+    /// Counts one pair of faces compared by the hairline strip check.
+    pub(crate) fn add_strip_face_pair(&self) {
+        self.strip_face_pairs
+            .set(self.strip_face_pairs.get().saturating_add(1));
     }
 
     /// Counts one point a fillet's split-face update classifies on the two faces a
@@ -2769,6 +2856,7 @@ impl WorkCounters {
             trim_deviation_bounds,
             split_face_classifications,
             split_face_definitions,
+            strip_face_pairs,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -2876,6 +2964,7 @@ impl WorkCounters {
             trim_deviation_bounds,
             split_face_classifications,
             split_face_definitions,
+            strip_face_pairs,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -3403,9 +3492,8 @@ impl CancelToken {
     /// another order, so such work runs on one thread.
     #[must_use]
     pub fn counts_polls(&self) -> bool {
-        self.polls.is_some()
-            || self.observer.is_some()
-            || self.also.as_deref().is_some_and(CancelToken::counts_polls)
+        std::iter::successors(Some(self), |token| token.also.as_deref())
+            .any(|token| token.polls.is_some() || token.observer.is_some())
     }
 
     /// Not upstream: how many times this token has been polled since it was made or last
@@ -3886,6 +3974,7 @@ impl Kernel {
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (its workers' traces end as its own do, and note into its record)
                 trace_ends: k.caches.trace_ends.clone(),
+                closing_hairs: k.caches.closing_hairs.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -4195,6 +4284,27 @@ impl Kernel {
         (out, self.caches.took_rim_reach.replace(taken))
     }
 
+    /// Runs `f`, with `walls` saying what becomes of a loft whose wall runs through itself, and
+    /// gives with its result whether it made a loft whose wall had to be made again
+    /// (tangency-labs/solidcraft#38194): where the body of such a loft then fails, its sections are
+    /// the reason.
+    pub fn with_loft_walls_noted<T>(
+        &mut self,
+        walls: crate::sweep::skin_through_stack::LoftWalls,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let held = self.caches.loft_walls_remade.replace(false);
+        let before = self.caches.loft_walls.replace(walls);
+        let out = f(self);
+        self.caches.loft_walls.set(before);
+        (out, self.caches.loft_walls_remade.replace(held))
+    }
+
+    /// Notes that a loft's wall was made again ([`Self::with_loft_walls_noted`]).
+    pub(crate) fn note_loft_walls_remade(&self) {
+        self.caches.loft_walls_remade.set(true);
+    }
+
     /// Whether rounds are run on past an end where a curved side comes back
     /// ([`Self::with_rim_reach`]).
     #[must_use]
@@ -4224,6 +4334,36 @@ impl Kernel {
         let out = f(self);
         self.caches.trace_ends = held;
         (out, left_short.load(Ordering::Relaxed))
+    }
+
+    /// Runs `f` with every hair of a trimmed offset that closes to a point carried on until it does
+    /// not (`carried_on`) or left as it is, and gives with its result whether one was left; then
+    /// restores the previous mode (tangency-labs/solidcraft#40953). Carrying one on moves where the
+    /// walls beside it meet, so it is for a shell refused without it.
+    pub fn with_closing_hairs<T>(
+        &mut self,
+        carried_on: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let hairs = ClosingHairs {
+            carried_on,
+            left: Arc::default(),
+        };
+        let left = Arc::clone(&hairs.left);
+        let held = std::mem::replace(&mut self.caches.closing_hairs, hairs);
+        let out = f(self);
+        self.caches.closing_hairs = held;
+        (out, left.load(Ordering::Relaxed))
+    }
+
+    /// Whether a hair of an offset that closes to a point is to be carried on
+    /// ([`Self::with_closing_hairs`]); else it is noted as left.
+    pub(crate) fn carries_closing_hair_on(&self) -> bool {
+        let hairs = &self.caches.closing_hairs;
+        if !hairs.carried_on {
+            hairs.left.store(true, Ordering::Relaxed);
+        }
+        hairs.carried_on
     }
 
     /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
