@@ -35,6 +35,7 @@
 //! the pivot and the point, and a grab near the pivot would turn it far for a small move.
 
 use cad_geom::det::DetMath;
+use cad_geom::sight_line::Sight;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -169,7 +170,7 @@ struct Aim {
     /// The way the view looks through the pointer (world): the part follows the pointer on the
     /// screen, however far it goes along this (#31869). `None` for a part turning about a pivot,
     /// and for the release, which asks for the very point the last frame showed.
-    along: Option<Vec3>,
+    along: Option<Sight>,
 }
 
 /// The point a part turns about, in the world, and the least radius a pointer's move turns it
@@ -429,7 +430,7 @@ fn moves(design: &Document, pose: &Document) -> BTreeMap<u64, Mat> {
 /// pointer's move across the line from the pivot as a turn on a sphere about it, on from the turn
 /// the last frame stopped short of ([`Drag::ahead`]) if it did. `None` when the pointer's move
 /// turns nothing and no turn is left to reach.
-fn aim(d: &Drag, world: &Mat, target: Vec3, along: Option<Vec3>) -> Option<Aim> {
+fn aim(d: &Drag, world: &Mat, target: Vec3, along: Option<Sight>) -> Option<Aim> {
     let Some(pv) = d.pivot else { return Some(Aim { to: target, z: None, along }) };
     let (grabbed, axis) = match d.ahead {
         Some(Aim { to, z: Some(z), .. }) => (to, z),
@@ -484,7 +485,10 @@ fn reach_params(occurrence: u64, path: &[u64], at: Vec3, aim: Aim, scope: joints
         params["z"] = json!([z.x, z.y, z.z]);
     }
     if let Some(v) = aim.along {
-        params["along"] = json!([v.x, v.y, v.z]);
+        params["along"] = json!([v.dir.x, v.dir.y, v.dir.z]);
+        if let Some(eye) = v.eye {
+            params["eye_distance"] = json!(eye);
+        }
     }
     params
 }
@@ -546,7 +550,8 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         // for the pointer's point less the shift between the design's placement and the shown one
         // (#25873). A part that only turns about a pivot aims in the design's own space already,
         // its pointer's move a difference the shift leaves alone.
-        let (mut reach, mut along) = (target, cad_geom::sight_line::sight(dir));
+        let eye = (proj.cam.fov > 0.0).then(|| target.dist(o));
+        let (mut reach, mut along) = (target, Sight::new(dir, eye));
         if d.pivot.is_none() && matches!(d.frames, Frames::Applied { .. }) && !app.session.pending_moves.is_empty() {
             let shown = world_of(&app.session.placed_document(), d.occurrence, &d.shown_path);
             let design_shown = world_of(frame_doc, d.occurrence, &d.shown_path);
@@ -554,7 +559,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         }
         if let Some(to_solve) = shown_to_solve(frame_doc, d.occurrence, &d.path, &d.shown_path) {
             reach = apply_point(&to_solve, reach);
-            along = along.map(|v| apply_vector(&to_solve, v));
+            along = along.and_then(|v| Sight::new(apply_vector(&to_solve, v.dir), v.eye));
         }
         let aimed = aim(&d, &world, reach, along);
         if d.pivot.is_some() {
@@ -1215,6 +1220,44 @@ mod tests {
         assert!(!h.app.session.log.iter().any(|l| l.contains("Reach")), "frames are not echoed: {:?}", h.app.session.log);
         run(&mut h, "edit.undo", json!({}));
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
+    }
+
+    /// #31869: in perspective a part goes where its rail shows nearest to the pointer. This rail rises
+    /// toward the eye and shows as a level line from the top, so a pointer that moves straight up from
+    /// the part leaves it where it is. By the distance from the pointer's line in space, which shrinks
+    /// toward the eye, the part slid 12 mm up its rail.
+    #[test]
+    fn a_part_in_perspective_goes_where_its_rail_shows_nearest_the_pointer() {
+        let grabbed = Vec3::new(0.0, 0.0, 15.0);
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (name, corner, size) in [("Base", [-60, -60, 0], [120, 120, 5]), ("Arm", [-5, -5, 5], [10, 10, 10])] {
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            run(&mut h, "component.create", json!({"name": name}));
+            run(&mut h, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+        }
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [1, 0, 1]});
+        run(&mut h, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 300.0;
+        h.app.cam.target = Vec3::ZERO;
+        (h.app.ui.auto_ortho_faces, h.app.ui.perspective) = (false, true);
+        h.frames(3);
+        assert!(h.app.cam.fov > 0.0, "the view stays in perspective");
+        let (from, up) = (screen(&mut h, grabbed), screen(&mut h, Vec3::new(0.0, 60.0, 15.0)));
+        press_and_move(&mut h, from, up);
+        assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
+        release(&mut h, up);
+        assert!(arm_at(&h, grabbed).dist(grabbed) < 0.5, "straight up: {:?}", arm_at(&h, grabbed));
+        // Along the rail it follows, larger as it comes nearer.
+        let there = grabbed + Vec3::new(20.0, 0.0, 20.0);
+        let (from, to) = (screen(&mut h, grabbed), screen(&mut h, there));
+        press_and_move(&mut h, from, to);
+        release(&mut h, to);
+        assert!(arm_at(&h, grabbed).dist(there) < 0.5, "along the rail: {:?}", arm_at(&h, grabbed));
     }
 
     /// #31869: seen at an angle, a part dragged along its joint stays under the pointer wherever the

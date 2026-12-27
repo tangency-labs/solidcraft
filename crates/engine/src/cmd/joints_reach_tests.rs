@@ -1539,3 +1539,46 @@ fn a_scope_the_joints_given_leave_out_says_so() {
     assert_eq!(r["moved"], false, "{r}");
     assert_eq!(r["reason"], "none of the joints given is in the scope asked for", "{r}");
 }
+
+/// #31869: a drag in a perspective view names how far the eye is, and the point goes where it shows nearest
+/// to the pointer. The rail rises at 45 degrees toward an eye 100 mm above it, and the pointer moves across it:
+/// on the screen the part is nearest where it stands. Seen in parallel lines the same pointer brings it 7.6 mm
+/// up the rail, nearer to its line.
+#[test]
+fn a_reach_seen_in_perspective_goes_where_it_shows_nearest() {
+    let made = || {
+        let mut s = Session::default();
+        for (name, z) in [("Base", -20), ("Arm", 0)] {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, z]}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+        s
+    };
+    let ask = json!({"occurrence": "Arm", "at": [0, 0, 0], "point": [0, 30, 0], "along": [0, 30, -100]});
+    let up_the_rail = |eye: Option<f64>| {
+        let (mut s, mut p) = (made(), ask.clone());
+        if let Some(eye) = eye {
+            p["eye_distance"] = json!(eye);
+        }
+        run(&mut s, "joint.reach", p);
+        solidcraft_doc::joints::occurrence_world(&s.doc, occ(&s, "Arm"))[3][0]
+    };
+    let (seen, parallel) = (up_the_rail(Some(104.4)), up_the_rail(None));
+    assert!(seen.abs() < 0.05, "{seen}");
+    assert!((parallel - 7.6).abs() < 0.2, "{parallel}");
+    let mut s = made();
+    for (key, wrong) in [("eye_distance", json!(0)), ("eye_distance", json!("far")), ("along", Value::Null)] {
+        let mut p = ask.clone();
+        p["eye_distance"] = json!(104.4);
+        p[key] = wrong;
+        if p["along"].is_null() {
+            p.as_object_mut().unwrap().remove("along");
+        }
+        assert!(s.execute("joint.reach", &p).is_err(), "{p}");
+    }
+}

@@ -3,7 +3,7 @@
 //! limits, motion links followed, and the closed loops those values are in kept closed.
 
 use cad_geom::det::DetMath;
-use cad_geom::sight_line::weighed_along;
+use cad_geom::sight_line::Sight;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -49,22 +49,27 @@ pub struct Reach {
     pub path: Vec<u64>,
     /// Which joints of its chain may move (with `joints`, only those of them given).
     pub scope: ReachScope,
-    /// The unit direction (world) the view looks along, for a drag: the point then goes as near
-    /// as it can to the line through `to` that way, which is what lies under the pointer, and how
-    /// far along the line it ends counts little ([`ALONG_WEIGHT`]).
-    pub along: Option<Vec3>,
+    /// The line (world) the view looks along through `to`, for a drag: the point then goes as near
+    /// as it can to it on the screen, which is what lies under the pointer, and how far along the
+    /// line it ends counts little ([`ALONG_WEIGHT`]).
+    pub along: Option<Sight>,
 }
 
 impl Reach {
-    /// A miss of the target (or the rate it changes at) as the reach weighs it.
+    /// A miss of the target as the reach weighs it.
     fn weighed(&self, d: Vec3) -> Vec3 {
-        self.along.map_or(d, |v| weighed_along(d, v, ALONG_WEIGHT))
+        self.along.map_or(d, |v| v.weighed(d, ALONG_WEIGHT))
+    }
+
+    /// The rate the weighed miss changes at where the point is at `at` and moves at `rate`.
+    fn weighed_rate(&self, at: Vec3, rate: Vec3) -> Vec3 {
+        self.along.map_or(rate, |v| v.weighed_rate(at - self.to, rate, ALONG_WEIGHT))
     }
 
     /// How far (mm) a point at `at` is from the target, or with `along` from its line.
     pub fn miss(&self, at: Vec3) -> f64 {
         let d = at - self.to;
-        self.along.map_or(d, |v| weighed_along(d, v, 0.0)).len()
+        self.along.map_or_else(|| d.len(), |v| v.off(d))
     }
 }
 
@@ -780,7 +785,7 @@ fn slopes(
             continue;
         }
         let rate = rate.as_ref().filter(|_| chain.contains(id));
-        let p = r.weighed(rate.map_or(Vec3::ZERO, |m| apply_point(m, point)));
+        let p = r.weighed_rate(point, rate.map_or(Vec3::ZERO, |m| apply_point(m, point)));
         let mut rows = vec![p.x, p.y, p.z];
         if let Some(a) = axis {
             let w = rate.map_or(Vec3::ZERO, |m| apply_vector(m, a) * scale);
@@ -1111,7 +1116,15 @@ mod tests {
             let vars: Vec<(u64, usize)> = asm.joints.iter().flat_map(|j| (0..j.kind.dofs().len()).map(|i| (j.id, i))).collect();
             let x: Vec<f64> = vars.iter().map(|(id, i)| base[id][*i]).collect();
             let sloped = vec![true; vars.len()];
-            for (axis, closers) in [(None, vec![6]), (Some((Vec3::Y, Vec3::Z)), vec![6]), (Some((Vec3::X, Vec3::Y)), vec![])] {
+            let seen = |eye| Sight::new(Vec3::new(1.0, -2.0, 4.0), eye);
+            for (axis, closers, along) in [
+                (None, vec![6], None),
+                (Some((Vec3::Y, Vec3::Z)), vec![6], None),
+                (Some((Vec3::X, Vec3::Y)), vec![], None),
+                (None, vec![6], seen(None)),
+                (Some((Vec3::Y, Vec3::Z)), vec![6], seen(Some(500.0))),
+                (None, vec![], seen(Some(500.0))),
+            ] {
                 let r = Reach {
                     occurrence: 3,
                     point: Vec3::new(1.0, 2.0, 3.0),
@@ -1120,7 +1133,7 @@ mod tests {
                     joints: None,
                     path: Vec::new(),
                     scope: ReachScope::Chain,
-                    along: None,
+                    along,
                 };
                 let mut workspace = super::super::PlacementWorkspace::new(&tree);
                 let mut work = base.clone();
@@ -1137,7 +1150,7 @@ mod tests {
                     &from_motion,
                     &by_differences,
                     &f(&x, None).unwrap(),
-                    &format!("{kinds:?}, axis {axis:?}, loops {closers:?}"),
+                    &format!("{kinds:?}, axis {axis:?}, loops {closers:?}, along {along:?}"),
                 );
             }
         }

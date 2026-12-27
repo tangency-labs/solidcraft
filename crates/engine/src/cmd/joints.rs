@@ -4059,6 +4059,12 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let (z, axis, along) = (unit("z")?, unit("axis")?, unit("along")?);
+    let eye = match p.get("eye_distance").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) if along.is_none() => return Err(bad(cmd, "`eye_distance` goes with `along`, the way the view looks")),
+        Some(v) => Some(v.as_f64().filter(|e| *e > 0.0 && *e < 1e9).ok_or_else(|| bad(cmd, "`eye_distance` must be a length in mm over 0"))?),
+    };
+    let along = along.and_then(|v| cad_geom::sight_line::Sight::new(v, eye));
     if axis.is_some() && z.is_none() {
         return Err(bad(cmd, "`axis` goes with `z`, the way it points"));
     }

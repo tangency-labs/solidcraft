@@ -103,7 +103,22 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RigidGroupParams>(), &["occurrences"]);
     assert_keys(
         input_schema_for::<ReachParams>(),
-        &["along", "at", "axis", "continuous", "frame_checks", "from", "joints", "occurrence", "path", "point", "quiet", "scope", "z"],
+        &[
+            "along",
+            "at",
+            "axis",
+            "continuous",
+            "eye_distance",
+            "frame_checks",
+            "from",
+            "joints",
+            "occurrence",
+            "path",
+            "point",
+            "quiet",
+            "scope",
+            "z",
+        ],
     );
     assert_keys(input_schema_for::<MotionLinkParams>(), &["a", "b", "ia", "ib", "link", "offset", "quiet", "ratio"]);
     assert_keys(input_schema_for::<GearParams>(), &["a", "b", "internal", "link", "quiet", "ra", "rb", "reverse"]);

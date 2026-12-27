@@ -3213,13 +3213,19 @@ pub struct ReachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "WorldDirection")]
     pub along: Option<[f64; 3]>,
+    /// With `along`, in a perspective view: how far in mm the eye is from `point`. The point then
+    /// goes where it shows nearest to the pointer; what is nearer the eye shows larger. Default: a
+    /// parallel view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("exclusiveMinimum" = 0))]
+    pub eye_distance: Option<f64>,
 }
 
 fn reach_required(schema: &mut Schema) {
     require(schema, "occurrence");
     require(schema, "point");
     // `axis` goes with `z`.
-    schema.insert("dependentRequired".into(), json!({"axis": ["z"]}));
+    schema.insert("dependentRequired".into(), json!({"axis": ["z"], "eye_distance": ["along"]}));
 }
 
 impl<'de> Deserialize<'de> for ReachParams {
@@ -3238,6 +3244,12 @@ impl<'de> Deserialize<'de> for ReachParams {
         let z = reach_vector(&m, "z", true)?;
         let axis = reach_vector(&m, "axis", true)?;
         let along = reach_vector(&m, "along", true)?;
+        let eye_distance = match m.get("eye_distance").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_f64().filter(|e| *e > 0.0 && *e < 1e9).ok_or_else(|| D::Error::custom(whole("`eye_distance` must be a length in mm over 0")))?,
+            ),
+        };
         let joints = given(&m, "joints", JointKeyList::read)?;
         let scope = match m.get("scope").filter(|v| !v.is_null()) {
             None => None,
@@ -3264,6 +3276,7 @@ impl<'de> Deserialize<'de> for ReachParams {
             continuous: flag(&m, "continuous")?,
             frame_checks,
             along,
+            eye_distance,
         })
     }
 }
