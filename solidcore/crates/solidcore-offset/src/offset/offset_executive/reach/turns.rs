@@ -18,8 +18,10 @@
 //! No recursion.
 
 use super::{along_line, planes_line, quadric, Dv, Exact, Implicit, Ivl, Tangent};
+use crate::error::Result;
 use crate::geom::vector3d::Vec3;
-use crate::surface::extend::AxisRun;
+use crate::kernel::Kernel;
+use crate::surface::extend::{AxisRun, ConeForm};
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -51,9 +53,32 @@ fn middles(v: Dv) -> Vec3 {
 }
 
 impl Turning {
-    /// The axis of `surface`, a cylinder, cone, sphere or torus, or the offset of one's; `None`
-    /// for any other kind.
-    pub(super) fn of(surface: &Surface) -> Option<Self> {
+    /// The axis of `surface`, a cylinder, cone, sphere or torus, or the offset of one's, a cylinder
+    /// or cone without its label too ([`ConeForm`]); `None` for any other kind.
+    ///
+    /// # Errors
+    ///
+    /// Only a cancellation: a surface that can't be read has no axis.
+    pub(super) fn of(k: &Kernel, surface: &Surface) -> Result<Option<Self>> {
+        if let Some(labelled) = Self::of_label(surface) {
+            return Ok(Some(labelled));
+        }
+        let form = match ConeForm::read(k, surface) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            found => found.ok().flatten(),
+        };
+        Ok(form.and_then(|form| match form.implicit() {
+            surface @ Implicit::Cone { origin, axis, .. } => Some(Self {
+                origin,
+                axis,
+                surface,
+            }),
+            _ => None,
+        }))
+    }
+
+    /// [`Self::of`] a surface that has its label.
+    fn of_label(surface: &Surface) -> Option<Self> {
         let mut carrier = surface;
         while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
             carrier = o.base_surface();

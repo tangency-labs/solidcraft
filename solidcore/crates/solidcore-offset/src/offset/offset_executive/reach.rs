@@ -57,7 +57,8 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::{
-    round_the_axis, AxisRun, Continuity, ExtendRefusal, ExtendedSides, SideExtension, TorusForm,
+    round_the_axis, AxisRun, ConeForm, Continuity, ExtendRefusal, ExtendedSides, SideExtension,
+    TorusForm,
 };
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
@@ -313,6 +314,24 @@ pub(crate) fn extended_by_margin(
     margin: f64,
     runs: &[AxisRun],
 ) -> Result<Surface> {
+    extended_as(k, base, None, margin, runs)
+}
+
+/// [`extended_by_margin`], a `base` that is the cylinder or cone `wall` without its label carried
+/// on as that one is, on the wall and round its axis to hold `runs`. Extended as any B-spline it
+/// ran on straight, and a face moved past the wall it had met it there, off the wall
+/// (solidcraft#41831, #41816).
+///
+/// # Errors
+///
+/// As [`extended_by_margin`].
+fn extended_as(
+    k: &Kernel,
+    base: &Surface,
+    wall: Option<&ConeForm>,
+    margin: f64,
+    runs: &[AxisRun],
+) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
     }
@@ -325,7 +344,10 @@ pub(crate) fn extended_by_margin(
                 asked,
             )
         } else {
-            extended_to_hold(k, surf, &BoxSide::ALL, Continuity::Ruled, asked, runs)
+            match wall.map(|wall| wall_to_hold(k, surf, wall, asked, runs)) {
+                None => extended_to_hold(k, surf, &BoxSide::ALL, Continuity::Ruled, asked, runs),
+                Some(made) => made,
+            }
         }
     };
     if is_offset_of_blend(base) {
@@ -382,8 +404,12 @@ pub(super) fn takes_the_open_turn(
     margin: f64,
     runs: &[AxisRun],
 ) -> bool {
+    let extended = match ConeForm::read(k, base) {
+        Ok(Some(wall)) => wall.extended(k, base, &BoxSide::ALL, margin, runs),
+        _ => base.extended_sides_to_hold(k, &BoxSide::ALL, Continuity::Ruled, margin, runs),
+    };
     matches!(
-        base.extended_sides_to_hold(k, &BoxSide::ALL, Continuity::Ruled, margin, runs),
+        extended,
         Err(SolidError::ExtendRefused {
             refusal: ExtendRefusal::OverATurn,
             ..
@@ -418,6 +444,28 @@ fn extended_to_hold(
     base.extended_sides_keeping_parameters(k, sides, how, margin)
 }
 
+/// `base`, the cylinder or cone `wall` without its label, extended past every side by `margin` as
+/// [`extended_to_hold`] extends one with it.
+///
+/// # Errors
+///
+/// Those of the extension.
+fn wall_to_hold(
+    k: &Kernel,
+    base: &Surface,
+    wall: &ConeForm,
+    margin: f64,
+    runs: &[AxisRun],
+) -> Result<ExtendedSides> {
+    match wall.extended(k, base, &BoxSide::ALL, margin, runs) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::OverATurn,
+            ..
+        }) => wall.extended(k, base, &BoxSide::ALL, margin, &[]),
+        made => made,
+    }
+}
+
 /// How many reaches round a torus's tube are tried, each shorter than the last.
 const ROUND_TRIES: usize = 8;
 
@@ -445,7 +493,9 @@ const TUBE_GAP: f64 = 1.0 - 2.0 * TUBE_SHARE;
 /// `runs` round the axis are held (#39040), on a torus only where that keeps both ends within
 /// their share ([`runs_within`]). None is held on a torus with no label ([`carried_on_form`]) or
 /// on such an arc ([`arc_carried_on`]): [`turns::Turning::of`] reads the axis off a surface's
-/// label, so those walls have no runs, and they carry on as far as they did without them.
+/// label, or off a cylinder or cone without one, so those walls have no runs, and they carry on as
+/// far as they did without them. A cylinder or cone without its label, as an earlier move leaves
+/// it, carries on as one all the same ([`extended_as`]).
 ///
 /// # Errors
 ///
@@ -457,7 +507,15 @@ pub(super) fn carried_on_by_margin(
     round: &Rounds,
     runs: &[AxisRun],
 ) -> Result<Surface> {
-    if margin == 0.0 || !round.takes(k, base)? {
+    if margin == 0.0 {
+        return Ok(base.clone());
+    }
+    if round.local {
+        if let Some(wall) = ConeForm::read(k, base)? {
+            return extended_as(k, base, Some(&wall), margin, runs);
+        }
+    }
+    if !round.takes(k, base)? {
         return extended_by_margin(k, base, margin, runs);
     }
     let Some(torus) = as_torus(k, base)? else {
@@ -870,6 +928,8 @@ pub struct Rounds {
     /// Whether the arcs that are not proved tori run on straight all the same
     /// ([`Self::run_arcs_straight`]).
     arcs_straight: bool,
+    /// Whether this is a local operation's, not a shell's, whose walls are extended as they are held.
+    local: bool,
 }
 
 impl Rounds {
@@ -878,6 +938,7 @@ impl Rounds {
         all: true,
         only: Vec::new(),
         arcs_straight: false,
+        local: true,
     };
 
     /// Runs the revolved arcs that are not proved tori on straight, as [`extended_by_margin`]
@@ -966,6 +1027,7 @@ pub(super) fn carries_round(k: &Kernel, b: &mut Brep, moved: &[FaceId]) -> Resul
         all: false,
         only,
         arcs_straight: false,
+        local: true,
     })
 }
 
@@ -5893,8 +5955,11 @@ pub fn local_extension_reach_across(
     // (solidcraft#39040) the axis the face's new surface turns about, if it has one
     let turning = match own_face {
         Some(face) => match moved.iter().chain(kept).find(|(f, _)| *f == face) {
-            Some((_, given)) => turns::Turning::of(given),
-            None => crate::topology::face::p2::surface(b, face)?.and_then(turns::Turning::of),
+            Some((_, given)) => turns::Turning::of(k, given)?,
+            None => match crate::topology::face::p2::surface(b, face)? {
+                Some(own) => turns::Turning::of(k, own)?,
+                None => None,
+            },
         },
         None => None,
     };
