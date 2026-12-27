@@ -1832,7 +1832,7 @@ pub enum Contour {
 }
 
 /// Identity assigned to the new weld graphic.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldCreated {
     /// Shared document identity.
     pub id: u64,
@@ -1859,7 +1859,7 @@ pub struct WeldDeleteParams {
     pub ids: Vec<u64>,
 }
 /// Identity of the removed graphic.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldDeleted {
     /// The first weld removed.
     pub deleted: u64,
@@ -1941,14 +1941,14 @@ pub struct WeldSequenceParams {
     pub clear: Option<bool>,
 }
 /// The design's weld sequence after the command, in order.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSequence {
     pub sequence: Vec<WeldSequenceStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 /// One weld's place in the sequence.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSequenceStep {
     /// 1 for the weld made first.
     pub step: u32,
@@ -1975,7 +1975,7 @@ pub struct WeldEditParams {
     pub clear: Vec<String>,
 }
 /// The welds edited.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldEdited {
     pub edited: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1994,7 +1994,7 @@ pub struct WeldExecutionClassParams {
     pub clear: Option<bool>,
 }
 /// The design's execution class after the command.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldExecutionClass {
     /// EXC1 to EXC4, or null when the design has none.
     pub execution_class: Option<String>,
@@ -2041,7 +2041,7 @@ impl<'de> Deserialize<'de> for WeldToMeasure {
     }
 }
 /// The size measured, for the size field.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSizeMeasured {
     /// The size in mm.
     pub value_mm: f64,
@@ -2077,7 +2077,7 @@ pub struct WeldSuppressParams {
     pub suppressed: bool,
 }
 /// The welds now suppressed or not.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSuppressed {
     pub ids: Vec<u64>,
     pub suppressed: bool,
@@ -2094,7 +2094,7 @@ pub struct WeldToBodiesParams {
     pub ids: Vec<u64>,
 }
 /// A bead that is a body now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldBodyMade {
     /// The weld's identity.
     pub weld: u64,
@@ -2104,14 +2104,14 @@ pub struct WeldBodyMade {
     pub body: String,
 }
 /// A weld left as it is.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldNotConverted {
     pub id: u64,
     pub name: String,
     pub why: String,
 }
 /// The welds converted to bodies, and those that could not be.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldsToBodies {
     pub converted: Vec<WeldBodyMade>,
     pub skipped: Vec<WeldNotConverted>,
@@ -2129,7 +2129,7 @@ pub struct WeldSymbolDeleteParams {
     pub restore: Option<bool>,
 }
 /// The welds whose symbols are now deleted or back.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSymbolDeleted {
     pub ids: Vec<u64>,
     pub deleted: bool,
@@ -2137,7 +2137,7 @@ pub struct WeldSymbolDeleted {
     pub param_warnings: Vec<String>,
 }
 /// Where the symbol now sits; a field left out is at its default.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSymbolPlaced {
     pub id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2161,7 +2161,7 @@ pub struct WeldSymbolLookParams {
     pub look: Option<solidcraft_doc::weld_symbol_place::Look>,
 }
 /// The look now set; left out: the default.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSymbolLooked {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
@@ -2181,7 +2181,7 @@ pub struct WeldSymbolVisibilityParams {
     pub visible: bool,
 }
 /// The welds whose symbol changed; one already as asked is left out.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldSymbolVisibility {
     pub changed: Vec<u64>,
     pub visible: bool,
@@ -2198,14 +2198,14 @@ pub struct WeldStatusParams {
     pub id: Option<u64>,
 }
 /// Each weld's status, in the design's order.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldStatuses {
     pub welds: Vec<WeldStatusEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 /// One weld's status.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldStatusEntry {
     /// Weld identity.
     pub id: u64,
@@ -2257,7 +2257,7 @@ pub struct WeldStatusEntry {
     pub last_good_shape: bool,
 }
 /// A note on a built weld: its code, the numbers its words take, and its words, by name.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldStatusNote {
     pub code: String,
     pub values: std::collections::BTreeMap<String, f64>,
@@ -2275,7 +2275,7 @@ pub struct WeldStatusNote {
 /// face or edge it was picked on is made by a suppressed or rolled back feature. converted: it is a
 /// body now (weld.to_bodies, SY17); deleting that body lays it again. weld.status only
 /// reports this: it builds each weld on a copy of the design and keeps no shape.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WeldStatusKind {
     Built,
@@ -2287,7 +2287,7 @@ pub enum WeldStatusKind {
     Converted,
 }
 /// The file a weld export writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WeldExportFormat {
     Csv,
@@ -2325,7 +2325,7 @@ pub struct WeldExportParams {
     pub statuses: Option<Vec<WeldStatusKind>>,
 }
 /// What a weld export wrote.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldExported {
     pub format: WeldExportFormat,
     /// How many welds the list holds.

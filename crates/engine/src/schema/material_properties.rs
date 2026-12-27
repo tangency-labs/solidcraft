@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_doc::physical_material::{DirectionalModulus, IsotropicModuli, MaterialAxes, Validation};
 
@@ -74,7 +74,7 @@ impl JsonSchema for CardDirection {
 }
 
 /// What `material.properties.validate` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CardValidated {
     /// Always true: a card that isn't valid is refused.
     pub valid: bool,
@@ -85,7 +85,7 @@ pub struct CardValidated {
 }
 
 /// What `material.properties.directional` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CardModulus {
     /// The direction, made a unit vector.
     pub direction: [f64; 3],
@@ -107,7 +107,7 @@ impl From<DirectionalModulus> for CardModulus {
 }
 
 /// A card's material axes.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CardAxes {
     /// The material's own axes 1, 2 and 3.
@@ -126,7 +126,7 @@ impl From<MaterialAxes> for CardAxes {
 }
 
 /// What checking a card found.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CardValidation {
     pub schema_version: u32,
     /// The kinds of property the card gives.
@@ -178,7 +178,7 @@ impl From<Validation> for CardValidation {
 }
 
 /// The isotropic moduli a card's numbers imply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CardModuli {
     pub shear_pa: f64,
     pub bulk_pa: f64,

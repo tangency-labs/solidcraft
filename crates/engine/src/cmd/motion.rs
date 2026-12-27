@@ -1282,7 +1282,7 @@ pub fn drive_joint_index(
 /// A command's reply as JSON: the contact and motion study commands build their replies from the
 /// types their output schemas describe, so the two can't drift apart.
 fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn enable_sets(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2209,7 +2209,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             // Through a `Value`, whose keys are sorted, so the file reads as it always did.
             let samples = StudyExport::Samples { study: m.name, steps: m.steps, samples: rows };
-            serde_json::to_value(&samples).and_then(|v| serde_json::to_string_pretty(&v)).unwrap_or_default()
+            solidcraft_doc::json_layout::to_value(&samples).and_then(|v| solidcraft_doc::json_layout::to_pretty_json(&v)).unwrap_or_default()
         };
         solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
         solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;

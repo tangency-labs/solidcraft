@@ -20,7 +20,7 @@ const MAX_DISPLAY_STATIONS: usize = 200_000;
 /// This is not a saved-design or recovery format.
 pub struct BrowserTransform;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 enum Space {
     Control,
@@ -43,7 +43,7 @@ impl From<Space> for FormTargetSpace {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 struct Input {
     version: u32,
@@ -55,7 +55,7 @@ struct Input {
     tolerance: Option<f64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 struct Output {
     version: u32,
@@ -63,7 +63,7 @@ struct Output {
     outcome: std::result::Result<Answer, String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 struct Answer {
     materialized: Option<Materialized>,
@@ -72,7 +72,7 @@ struct Answer {
     metadata: Value,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 struct Materialized {
     definition: doc::forms::Definition,
@@ -82,7 +82,7 @@ struct Materialized {
     levels: usize,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 struct Display {
     mesh: Mesh,
@@ -170,7 +170,7 @@ fn bounded_display(display: &Display, logical: &Cage, unowned_face: Option<u32>)
 /// with the locally captured source before accepting a materialized result.
 /// `turned`: the source's mirror plane stands on no coordinate axis.
 fn structure(definition: &doc::forms::Definition, turned: bool) -> Result<Value> {
-    let mut value = serde_json::to_value(definition).map_err(error)?;
+    let mut value = solidcraft_doc::json_layout::to_value(definition).map_err(error)?;
     let object = value.as_object_mut().ok_or_else(|| error("invalid Form transform source"))?;
     object.remove("placement");
     if let Some(cage) = object.get_mut("cage").and_then(Value::as_object_mut) {

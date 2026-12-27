@@ -236,7 +236,7 @@ fn variants(s: &mut Session, p: &Value) -> Result<Value> {
         }
         results.push(result);
     }
-    serde_json::to_value(ParameterVariants { baseline, results }).map_err(|e| bad(VARIANTS_CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ParameterVariants { baseline, results }).map_err(|e| bad(VARIANTS_CMD, e.to_string()))
 }
 
 /// The values to sweep.
@@ -303,5 +303,6 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         results.push(r);
     }
     summary.values = results.len();
-    serde_json::to_value(ParameterSweep { parameter: name, results, summary, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ParameterSweep { parameter: name, results, summary, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
 }

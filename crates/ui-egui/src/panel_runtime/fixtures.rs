@@ -259,7 +259,9 @@ impl ContentCommandSink for FakeContentCommands {
     fn execute(&mut self, _owner: &ContentOwner, command: &str, input: serde_json::Value) -> PanelResult<serde_json::Value> {
         valid_id(command)?;
         bounded_json(&input)?;
-        if serde_json::to_vec(&input).map_err(|_| error(Rule::Schema, "invalid synthetic command"))?.len() > MAX_ENVELOPE_BYTES {
+        if solidcraft_engine::doc::json_layout::to_compact_bytes(&input).map_err(|_| error(Rule::Schema, "invalid synthetic command"))?.len()
+            > MAX_ENVELOPE_BYTES
+        {
             return Err(error(Rule::CollectionLimit, "synthetic command cap"));
         }
         if self.fail {

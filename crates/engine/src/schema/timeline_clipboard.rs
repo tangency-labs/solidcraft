@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::check::whole;
@@ -91,7 +91,7 @@ fn features_required(schema: &mut Schema) {
 }
 
 /// What `timeline.copy` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CopyResult {
     /// The names of the features copied, in timeline order.
     pub copied: Vec<String>,
@@ -208,7 +208,7 @@ pub struct PasteParams {
 }
 
 /// A feature a paste made.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Pasted {
     /// The new feature, by id.
     pub id: u64,
@@ -219,7 +219,7 @@ pub struct Pasted {
 }
 
 /// A pasted feature that did not rebuild.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PasteError {
     /// The pasted feature, by id.
     pub feature: u64,
@@ -228,7 +228,7 @@ pub struct PasteError {
 }
 
 /// What `timeline.paste` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PasteResult {
     /// The features made, in timeline order.
     pub pasted: Vec<Pasted>,
@@ -350,7 +350,7 @@ pub struct AddParams {
 }
 
 /// What `timeline.add` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AddResult {
     /// The new feature, by id.
     pub feature: u64,
@@ -397,7 +397,7 @@ pub struct ExportScriptParams {
 }
 
 /// One step of a command script.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScriptStep {
     /// The command the step runs.
     pub command: String,
@@ -407,7 +407,7 @@ pub struct ScriptStep {
 
 /// Where a script came from and how to replay it. Fields stay in alphabetical order: a script file
 /// is written from this type, and its keys have always been sorted.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScriptAbout {
     /// The design's name.
     pub design: String,
@@ -425,7 +425,7 @@ pub struct ScriptAbout {
 }
 
 /// A command script. Fields stay in alphabetical order (see [`ScriptAbout`]).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Script {
     pub about: ScriptAbout,
     /// The steps that rebuild the design on an empty one.
@@ -434,7 +434,7 @@ pub struct Script {
 }
 
 /// What `timeline.export_script` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExportScriptResult {
     /// What the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face
     /// assignments…).

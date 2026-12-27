@@ -17,7 +17,7 @@
 //!
 //! The browser build keeps neither: it has no shared folders, and no clock in `std`.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ pub const STALE_SECS: u64 = 3 * REFRESH_SECS;
 const MAX_LOCK_BYTES: u64 = 4096;
 
 /// A file's size and modification time, with a digest when its contents are known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct FileStamp {
     pub len: u64,
     /// Nanoseconds since the Unix epoch (`None` where the file system keeps no time).
@@ -113,7 +113,7 @@ pub fn now_secs() -> u64 {
 }
 
 /// Who has a design open, as its lock file says.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Lock {
     /// The computer's name.
     pub host: String,
@@ -523,7 +523,7 @@ pub fn lock_files_in(folder: &Path) -> std::io::Result<(Vec<FoundLock>, bool)> {
 /// at the lock's path is refused and never followed, unlike a save, which follows a link to where
 /// the design really lives: the file a link there points to is not this app's to replace.
 pub fn write(path: &Path, lock: &Lock) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(lock).map_err(std::io::Error::other)?;
+    let bytes = solidcraft_doc::json_layout::to_pretty_bytes(lock).map_err(std::io::Error::other)?;
     crate::safe_write::write_atomic_no_follow(&lock_path(path), &bytes)
 }
 

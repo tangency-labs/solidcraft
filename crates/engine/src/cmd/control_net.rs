@@ -192,7 +192,7 @@ fn check_net(s: &mut Session, p: &Value) -> Result<Value> {
     let (b, index) = locate(cmd, &st, body, &face)?;
     let check = crate::kernel::nets::check_net(&b.body, index, MAX_NET_POINTS, tolerance.mm).map_err(|r| refused(cmd, &r))?;
     let reply = check_reply(b.name.clone(), index, face_name(b, index), tolerance, check);
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A refusal of the kernel's, as the command's error.
@@ -281,7 +281,7 @@ fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
     let read = if p.get("edit").and_then(Value::as_bool) == Some(true) { crate::kernel::nets::edit_net } else { crate::kernel::nets::face_net };
     let net = read(&read_from.body, index, MAX_NET_POINTS).map_err(|r| refused(cmd, &r))?;
     let reply = net_reply(b.name.clone(), index, face_name(b, index), frame, net);
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The kernel's net as `model.control_net`'s reply.
@@ -371,7 +371,7 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
         s.status_slot(StatusId::ControlNet, false);
         s.refresh_display();
         let cleared = AnalysisCleared { analysis: "control_net".into(), cleared: true, param_warnings: Vec::new() };
-        return serde_json::to_value(InspectNetReply::Cleared(cleared)).map_err(|e| bad(cmd, e.to_string()));
+        return solidcraft_doc::json_layout::to_value(InspectNetReply::Cleared(cleared)).map_err(|e| bad(cmd, e.to_string()));
     }
     let show = net_show(p.get("show")).ok_or_else(|| bad(cmd, SHOW))?;
     let faces = p.get("faces").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`faces` must list points [x,y,z] on faces"))?;
@@ -408,7 +408,7 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh_display();
     let nets = s.shown_nets();
-    serde_json::to_value(InspectNetReply::Nets(ShownNets { nets, param_warnings: Vec::new() })).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(InspectNetReply::Nets(ShownNets { nets, param_warnings: Vec::new() })).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A shown net's pick, found again in `st`: its body and face, and the net. `None` when the body

@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::driven::MAX_EXPRESSION;
 use super::{DrivenShift, EditFaceSource, Form, Part, Snapshot, checked_finish_options, error};
@@ -33,7 +33,7 @@ pub(crate) fn revision(form: &Form) -> [u64; 3] {
     [form.draft_identity, form.revision, form.finish_revision]
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Draft {
     version: u32,
@@ -51,7 +51,7 @@ pub(crate) struct Draft {
     redo: Vec<State>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]

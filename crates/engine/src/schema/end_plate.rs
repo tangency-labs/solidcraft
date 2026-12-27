@@ -4,7 +4,7 @@ use super::end_cap::Direction;
 use super::features::FeatureResult;
 use super::{FeatureCommon, LengthExpr, Point3, feature_common};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// A member end picked in the view (a face pick, as End Cap's), and its number in the plate names
 /// (`EP-1.3`).
@@ -154,14 +154,14 @@ pub struct EndPlateParams {
 }
 
 /// An end the command left out, by its place in `faces`, and why.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct LeftOut {
     pub index: usize,
     pub reason: String,
 }
 
 /// What `frame.end_plate` returns: a feature command's reply, with the ends it left out.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EndPlateResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
@@ -180,7 +180,7 @@ pub struct InspectParams {
 
 /// One end of the type: its number, the end plate's body (none while the end is skipped) and
 /// the face plate's (none without one).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectEnd {
     pub number: u32,
     pub body: Option<String>,
@@ -188,7 +188,7 @@ pub struct InspectEnd {
 }
 
 /// One line of the type's checks; `level`: ok, info, warn or err.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectCheck {
     pub level: String,
     pub text: String,
@@ -202,7 +202,7 @@ pub struct InspectCheck {
 
 /// A member end face that would fit the type and no Endplate Connector has yet: its body, face
 /// index and a point on it, as a pick in the view gives them.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectFit {
     pub body: String,
     pub index: usize,
@@ -210,7 +210,7 @@ pub struct InspectFit {
 }
 
 /// What `frame.end_plate.inspect` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectResult {
     pub mark: String,
     /// The profile and the cut the type fits: `Rect Tube 40x40x3, square cut`.
@@ -231,7 +231,7 @@ pub struct InspectResult {
 
 /// One kind of mating face, in plate mm. Verdicts: flat, root_radius, corner_radius, behind, off,
 /// open or proud.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectMating {
     /// The mating body's profile and the face's role (`I-Beam 200x200x8 flange`), else `face of <body>`.
     pub label: String,
@@ -258,7 +258,7 @@ pub struct InspectMating {
 }
 
 /// A scan line from `from` to `to`, and its runs.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectScanLine {
     pub from: [f64; 2],
     pub to: [f64; 2],
@@ -267,7 +267,7 @@ pub struct InspectScanLine {
 
 /// A run along a scan line: where it starts (0 at the line's `from`, 1 at its `to`) and its
 /// verdict up to the next run.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectRun {
     pub at: f64,
     pub verdict: String,
@@ -276,7 +276,7 @@ pub struct InspectRun {
 /// A mating hole: its state (clear, shared, on_root, on_corner, behind, off, no_partner or
 /// overlap) and, when clear on the kind asked for (`mating_kind`), its clearance to the nearest
 /// area that isn't flat plate.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectMatingHole {
     pub state: String,
     pub clearance: Option<f64>,
@@ -292,7 +292,7 @@ pub struct SplitParams {
 }
 
 /// What `frame.end_plate.split` returns: the new Endplate Connector and its mark.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplitResult {
     pub feature: u64,
     pub mark: String,

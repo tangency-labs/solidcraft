@@ -3,7 +3,7 @@
 //! OK adds it to the design, or updates the design's rule of that name, as for any rule. The
 //! design keeps its own copy, so it builds the same where the profile has no such rule.
 
-use serde::{Deserialize, Serialize, de};
+use serde::{Deserialize, de};
 use solidcraft_engine::doc::sheet::{AngleDisplay, BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
 use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
@@ -25,7 +25,7 @@ const NUMBER_WITHOUT_UNIT: &str = "sheet.personal_rules.number_without_unit";
 /// A personal rule: a rule's name and values. Every length carries its unit, so the rule gives
 /// the same sheet in a millimetre or an inch design; `Thickness` and other expressions are kept
 /// as written.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 struct Rule {
     name: String,
     thickness: String,
@@ -301,7 +301,7 @@ impl Rule {
 
 /// Stored as one preference array. A malformed row cannot discard unrelated preferences or valid
 /// rows. The rows and every user-controlled string are bounded.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct Library(Vec<Rule>);
 

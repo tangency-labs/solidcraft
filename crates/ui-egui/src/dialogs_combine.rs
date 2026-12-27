@@ -46,7 +46,7 @@ impl Default for PlacementForm {
 impl PlacementForm {
     /// A saved feature's placement, sent back as it was saved when nothing in it changes.
     pub fn loaded(saved: &[CombineConstraint]) -> Self {
-        let rules: Vec<Value> = saved.iter().filter_map(|c| serde_json::to_value(c).ok()).collect();
+        let rules: Vec<Value> = saved.iter().filter_map(|c| solidcraft_engine::doc::json_layout::to_value(c).ok()).collect();
         PlacementForm { on: !rules.is_empty(), rules, ..Default::default() }
     }
 }

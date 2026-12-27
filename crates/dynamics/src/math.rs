@@ -1,12 +1,12 @@
 //! Rotations for the solver: a 3×3 matrix and a unit quaternion.
 
 use cad_geom::det::DetMath;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Vec3;
 
 /// A 3×3 matrix, row-major (`m[row][col]`); acts on column vectors.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Mat3(pub [[f64; 3]; 3]);
 
 impl Mat3 {
@@ -85,7 +85,7 @@ pub fn cross2(a: Vec3, v: Vec3) -> Vec3 {
 }
 
 /// A rotation as a unit quaternion `w + xi + yj + zk`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Quat {
     pub w: f64,
     pub x: f64,

@@ -325,7 +325,7 @@ fn template_apply(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     let reply = TemplateApplyResult { changed: listed, outside, dry_run, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// The template `from` names: a built-in (drawing.template.list), or a template file read through
@@ -381,7 +381,7 @@ fn template_save(s: &mut Session, p: &Value) -> Result<Value> {
     solidcraft_io::write_atomic(Path::new(&path), &bytes, false).map_err(|e| EngineError::Other(e.to_string()))?;
     let renamed_from = (path != asked).then(|| asked.to_string());
     let reply = TemplateSaveResult { path, bytes: bytes.len(), renamed_from, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn template_list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -393,7 +393,7 @@ fn template_list(s: &mut Session, _p: &Value) -> Result<Value> {
         default: name == default,
     };
     let templates = template::BUILT_INS.iter().map(|name| entry(name)).collect();
-    serde_json::to_value(TemplateListResult { templates, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(TemplateListResult { templates, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -435,7 +435,7 @@ fn drawing_reply(s: &mut Session, reply: DrawingReplyKind) -> Result<Value> {
             })
             .collect(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn close(s: &mut Session, _p: &Value) -> Result<Value> {

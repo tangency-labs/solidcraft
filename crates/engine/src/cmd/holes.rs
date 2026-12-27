@@ -255,7 +255,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
         }
         holes.push(f.hole);
     }
-    serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside) })
+    solidcraft_doc::json_layout::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside) })
         .map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 

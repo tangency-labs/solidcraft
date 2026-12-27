@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-derive = { workspace = true }
 # det: the transcendental functions, the same bits on every platform (#13866).
 # weld_joints: runs of joint edges
 cad-geom = { workspace = true }

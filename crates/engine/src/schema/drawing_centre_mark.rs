@@ -104,7 +104,7 @@ impl JsonSchema for MarkArm {
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkResult {
     pub mark: String,
     pub view: String,
@@ -179,7 +179,7 @@ pub struct StyleResult {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChangeResult {
     pub mark: String,
     pub changed: Vec<String>,

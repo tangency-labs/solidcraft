@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 
@@ -220,13 +220,13 @@ pub struct DeleteParams {
 }
 
 /// What `drawing.note.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeleteResult {
     pub note: String,
 }
 
 /// What `drawing.note.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EditResult {
     pub note: String,
     /// The fields the edit changed.
@@ -236,7 +236,7 @@ pub struct EditResult {
 }
 
 /// A note as the model has it now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NoteResult {
     pub note: String,
     /// The record, as the drawing saves it. It has no `align` for a note saved before alignments.
@@ -283,7 +283,7 @@ pub struct NoteResult {
 
 /// Where a note's parts sit on its sheet, in paper millimetres from the sheet's lower-left corner (the
 /// frame of `drawing.scene`), as the sheet draws them.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NoteLayoutResult {
     /// Each leader found, in order (its anchor's first, then its branches'): from its arrow's tip
     /// through its elbow to its end by the text, its landing included, before the arrowhead stops its
@@ -298,7 +298,7 @@ pub struct NoteLayoutResult {
 }
 
 /// One branch of a note, as the model has it now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BranchResult {
     /// `ok`, `ambiguous`, `suppressed` or `lost`.
     pub status: String,
@@ -315,7 +315,7 @@ pub struct BranchResult {
 }
 
 /// One field a note, or a placed symbol's text, reads.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FieldResult {
     /// `component`, `drawing`, `sheet`, `revision`, or `prompt` for a placed symbol's.
     #[schemars(with = "String")]

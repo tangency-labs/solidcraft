@@ -41,7 +41,7 @@ use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, Di
 const ON_FACE: f64 = 1e-4;
 
 /// What a STEP export with PMI wrote, and what it could not.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct PmiReport {
     /// Datums written.
     pub datums: usize,

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::types::present;
@@ -175,7 +175,7 @@ pub struct RepairLinkParams {
 }
 
 /// A solve's outcome after the edit.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SolveInfo {
     /// The sketch solved, keeping its shape's orientation.
     pub solved: bool,
@@ -184,7 +184,7 @@ pub struct SolveInfo {
 }
 
 /// An occurrence placement path and its name ("A:2/B:1").
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacementInfo {
     /// The occurrence ids, from the top of the design down.
     pub path: Vec<u64>,
@@ -193,7 +193,7 @@ pub struct PlacementInfo {
 }
 
 /// One reference of a sketch.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ReferenceEntry {
     /// The sketch's feature id.
     pub sketch: u64,
@@ -245,7 +245,7 @@ pub struct ReferenceEntry {
 }
 
 /// What `sketch.references` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ReferencesResult {
     pub references: Vec<ReferenceEntry>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -255,7 +255,7 @@ pub struct ReferencesResult {
 
 /// One entry of what `sketch.update_references` did: a link and how it went, or a sketch's
 /// warnings.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum LinkUpdate {
     Link {
@@ -277,7 +277,7 @@ pub enum LinkUpdate {
 }
 
 /// A linked component whose design file couldn't be read.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UnavailableFile {
     /// The component's id.
     pub component: u64,
@@ -285,7 +285,7 @@ pub struct UnavailableFile {
 }
 
 /// What updating linked designs did.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FilesUpdate {
     /// The linked components `component.update_links` updated, by name.
     pub updated: Vec<String>,
@@ -295,7 +295,7 @@ pub struct FilesUpdate {
 }
 
 /// A feature after the updated sketches that failed to rebuild.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FailedFeature {
     /// The feature's id.
     pub feature: u64,
@@ -304,7 +304,7 @@ pub struct FailedFeature {
 }
 
 /// What `sketch.update_references` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UpdateReferencesResult {
     pub links: Vec<LinkUpdate>,
     /// The occurrences whose moves were captured (with `capture`).
@@ -320,7 +320,7 @@ pub struct UpdateReferencesResult {
 }
 
 /// What `sketch.freeze_link` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FreezeLinkResult {
     /// The links frozen.
     pub frozen: Vec<String>,
@@ -332,7 +332,7 @@ pub struct FreezeLinkResult {
 }
 
 /// What `sketch.resume_link` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ResumeLinkResult {
     /// The links resumed.
     pub resumed: Vec<String>,
@@ -344,7 +344,7 @@ pub struct ResumeLinkResult {
 }
 
 /// What `sketch.repair_link` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RepairLinkResult {
     /// The link's id.
     pub link: String,
@@ -362,7 +362,7 @@ pub struct RepairLinkResult {
 }
 
 /// What `sketch.remove_link` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RemoveLinkResult {
     /// The links removed.
     pub removed: Vec<String>,
@@ -374,7 +374,7 @@ pub struct RemoveLinkResult {
 }
 
 /// What `sketch.link_visibility` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinkVisibilityResult {
     /// The links shown or hidden.
     pub links: Vec<String>,

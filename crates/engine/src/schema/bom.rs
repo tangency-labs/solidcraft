@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use solidcraft_doc::bom::View;
 use solidcraft_doc::metadata::MAX_KEYS;
@@ -81,7 +81,7 @@ fn bom_type_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `occurrence.bom_type` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OccurrenceBomTypeResult {
     /// The occurrence's id.
     pub occurrence: u64,
@@ -130,7 +130,7 @@ pub struct ComponentMetadataParams {
 }
 
 /// What `component.metadata` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ComponentMetadataResult {
     /// The component, by id (0: the design).
     pub component: u64,
@@ -349,7 +349,7 @@ fn set_form(p: &Map<String, Value>) -> Result<ComponentMetadataSetParams, serde_
 }
 
 /// What `component.metadata.set` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ComponentMetadataSetResult {
     /// The component, by id.
     pub component: u64,
@@ -507,7 +507,7 @@ impl JsonSchema for BomGroupBy {
 }
 
 /// What `assembly.bom` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Bom {
     /// The component listed, by id (0: the design).
     pub component: u64,
@@ -544,7 +544,7 @@ pub struct Bom {
 }
 
 /// One row of a bill of materials.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BomRow {
     /// Its number: from 1 at the top level, and as text such as `2.1` under another row.
     #[schemars(schema_with = "item_schema")]

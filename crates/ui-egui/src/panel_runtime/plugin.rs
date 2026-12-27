@@ -576,7 +576,7 @@ pub(crate) fn resolve_icon<'a>(icon: Option<&'a str>, images: Option<&'a BTreeMa
 
 fn button(ui: &mut egui::Ui, panel: &PanelSnapshot, images: Option<&BTreeMap<String, String>>, spec: &model::ButtonSpec, actions: &mut Actions) {
     let icon = resolve_icon(spec.icon.as_deref(), images);
-    let value = spec.enabled.as_ref().and_then(|value| serde_json::to_value(value).ok());
+    let value = spec.enabled.as_ref().and_then(|value| solidcraft_engine::doc::json_layout::to_value(value).ok());
     let enabled = crate::ui_kit::plugin_ui::resolve_flag(value.as_ref(), &|path| panel.data.get(path).map(ui_value_json), true, false);
     let response = crate::ui_kit::icon_label_action(ui, &spec.label, icon, enabled, false);
     crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:button:{}", panel.plugin, panel.panel.id, spec.entry), response.rect);

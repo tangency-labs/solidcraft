@@ -539,7 +539,7 @@ fn wrapped_degrees(radians: f64) -> f64 {
 pub(super) fn commit_environment(app: &mut SolveApp, mut request: Value) -> Result<(), String> {
     let fields = request.as_object_mut().ok_or_else(|| tr!(app, "render.env_invalid_edit").to_string())?;
     fields.insert("name".into(), json!(app.render_workspace.view.name));
-    let mut setup = serde_json::to_value(setups::snapshot(app)?).map_err(|error| error.to_string())?;
+    let mut setup = solidcraft_engine::doc::json_layout::to_value(setups::snapshot(app)?).map_err(|error| error.to_string())?;
     if let Some(fields) = setup.as_object_mut() {
         fields.remove("camera");
     }
@@ -551,7 +551,7 @@ pub(super) fn commit_environment(app: &mut SolveApp, mut request: Value) -> Resu
 
 fn save(app: &mut SolveApp, setup: RenderSetup) -> Result<(), String> {
     // Numerical environment edits keep the shot's explicit Update camera policy.
-    let mut patch = serde_json::to_value(setup).map_err(|error| error.to_string())?;
+    let mut patch = solidcraft_engine::doc::json_layout::to_value(setup).map_err(|error| error.to_string())?;
     if let Some(fields) = patch.as_object_mut() {
         fields.remove("camera");
     }

@@ -139,7 +139,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|&kind| CheckCount { kind, count: findings.iter().filter(|f| f.kind == kind).count() })
         .filter(|count| count.count > 0)
         .collect();
-    serde_json::to_value(CheckResult { findings, counts, unchecked }).map_err(EngineError::from)
+    solidcraft_doc::json_layout::to_value(CheckResult { findings, counts, unchecked }).map_err(EngineError::from)
 }
 
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.

@@ -203,7 +203,7 @@ impl JsonSchema for SkipWithin {
 }
 
 /// What `inspect.clearance` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Clearance {
     /// Pairs that share at least `min_volume`.
     pub overlaps: Vec<Overlap>,
@@ -258,7 +258,7 @@ pub struct Clearance {
 }
 
 /// A pair that overlaps or is too close, declared intended.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IntendedPair {
     pub a: String,
     pub b: String,
@@ -286,7 +286,7 @@ pub struct IntendedPair {
 }
 
 /// A saved intended contact's two sides as saved.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SavedContactSides {
     pub a: SavedContactSide,
     pub b: SavedContactSide,
@@ -294,7 +294,7 @@ pub struct SavedContactSides {
 
 /// One side of a saved intended contact: a body by name, an occurrence by id, or a body that is
 /// gone by the name it had. `assembly.intended_contact.remove` takes the value, not this object.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SavedContactSide {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
@@ -319,7 +319,7 @@ impl SavedContactSides {
 
 /// A threaded part in a tapped hole of its own thread: the same designation, on the same axis.
 /// Shared by `inspect.clearance` and `inspect.interference`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThreadEngagement {
     /// The body with the external thread (the screw).
     pub a: String,
@@ -369,7 +369,7 @@ pub(super) fn thread_from_drill_key<'de, D: Deserializer<'de>>(d: D) -> Result<O
 /// such as a right-hand screw in a hole of a mirrored body (a body mirror makes a right-hand
 /// thread left-hand). Still a collision: it stays in the findings, `ignore_thread_engagement`
 /// or not. Shared by `inspect.clearance` and `inspect.interference`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThreadHandMismatch {
     /// The body with the external thread (the screw).
     pub a: String,
@@ -386,7 +386,7 @@ pub struct ThreadHandMismatch {
 }
 
 /// Two bodies that overlap.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Overlap {
     pub a: String,
     pub b: String,
@@ -399,14 +399,14 @@ pub struct Overlap {
 }
 
 /// A box, by its corners.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OverlapBounds {
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
 
 /// Two bodies closer than `clearance`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NearPair {
     pub a: String,
     pub b: String,
@@ -424,14 +424,14 @@ pub struct NearPair {
 }
 
 /// One of a body's nearest others.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Neighbour {
     pub body: String,
     pub distance_mm: f64,
 }
 
 /// A pair, or a mesh body, that wasn't measured.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Unchecked {
     pub a: String,
     /// The other body; `null` for a mesh body.

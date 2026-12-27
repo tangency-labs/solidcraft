@@ -163,7 +163,7 @@ fn bins(ui: &egui::Ui) -> usize {
 
 /// The filters as `pointcloud.edit` takes them.
 fn filters_json(filters: &[Filter]) -> Vec<Value> {
-    filters.iter().map(|f| serde_json::to_value(f).unwrap_or(Value::Null)).collect()
+    filters.iter().map(|f| solidcraft_engine::doc::json_layout::to_value(f).unwrap_or(Value::Null)).collect()
 }
 
 /// The filters with `value` of the label `property` shown or hidden: in its set filter, or in a

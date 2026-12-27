@@ -1,10 +1,10 @@
 //! Contract and reply types for `inspect.tolerance_stack` in `cmd/tolerance_stack.rs` (#24699).
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Statistical distribution assumed across a contributor's tolerance band.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToleranceDistribution {
     /// Gaussian distribution centred on the tolerance band midpoint with `±sigma_level·σ` spanning
@@ -18,7 +18,7 @@ pub enum ToleranceDistribution {
 }
 
 /// How surface coating buildup shifts the 1D stackup clearance.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CoatingEffect {
     /// Coating adds material on every coated surface and always reduces mating clearance
@@ -32,7 +32,7 @@ pub enum CoatingEffect {
 }
 
 /// A live measurement in one saved drawing. IDs keep the source independent of the open view.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DrawingDimensionReference {
     /// The drawing's stable ID, as `drawing.create` or `drawing.inspect` reports it.
@@ -141,7 +141,7 @@ pub struct ToleranceStackParams {
 }
 
 /// Worst-case clearance summary.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WorstCaseSummary {
     /// Minimum possible clearance in mm.
     pub min: f64,
@@ -154,7 +154,7 @@ pub struct WorstCaseSummary {
 }
 
 /// Root-sum-square (statistical) clearance summary.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RssSummary {
     /// Mean clearance in mm (using each contributor's tolerance-band midpoint and coating shift).
     pub mean: f64,
@@ -174,7 +174,7 @@ pub struct RssSummary {
 }
 
 /// Deterministic-seed Monte Carlo simulation summary.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MonteCarloSummary {
     /// Number of trials simulated.
     pub trials: u64,
@@ -205,7 +205,7 @@ pub struct MonteCarloSummary {
 }
 
 /// Per-contributor breakdown in the stackup reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StackContributorReport {
     /// Contributor name.
     pub name: String,
@@ -238,7 +238,7 @@ pub struct StackContributorReport {
 }
 
 /// `inspect.tolerance_stack`'s reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ToleranceStackReply {
     /// Nominal clearance in mm including surface coating buildup.
     pub nominal: f64,

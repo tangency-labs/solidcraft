@@ -79,7 +79,7 @@ fn check_body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let complete = not_checked.is_empty();
     let out = CheckBodyResult { verdict: verdict(&bodies, complete), complete, bodies, not_checked, param_warnings: Vec::new() };
-    serde_json::to_value(out).map_err(|e| EngineError::Other(format!("{CMD}: {e}")))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| EngineError::Other(format!("{CMD}: {e}")))
 }
 
 /// The answer over `bodies`; `None` when there is no error but something was not checked.

@@ -306,7 +306,7 @@ fn refuse_point_beyond_the_file(g: &GeoRef) -> std::result::Result<(), String> {
             _ => Ok(()),
         }
     }
-    walk(&serde_json::to_value(g).map_err(|e| e.to_string())?, &mut String::new())
+    walk(&solidcraft_doc::json_layout::to_value(g).map_err(|e| e.to_string())?, &mut String::new())
 }
 
 /// The form [`geo`] reads `v` as. The first that fits wins, in this order: `type` (read whole), a

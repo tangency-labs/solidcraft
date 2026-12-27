@@ -15,7 +15,7 @@ use crate::{DocError, Result};
 const MAX_ID: usize = 64;
 const MAX_TEXT: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DraftingProfile {
     /// Lower-case letters, digits and `_`, starting with a letter: a built-in's id, or another

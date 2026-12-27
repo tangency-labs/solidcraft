@@ -301,9 +301,9 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
     if let Some(o) = out.as_object_mut() {
         o.insert("body".into(), Value::String(model_name));
-        o.insert("tolerance_mm".into(), json(serde_json::to_value(tolerance_mm))?);
-        o.insert("faces".into(), json(serde_json::to_value(faces))?);
-        o.insert("edges".into(), json(serde_json::to_value(edges))?);
+        o.insert("tolerance_mm".into(), json(solidcraft_doc::json_layout::to_value(tolerance_mm))?);
+        o.insert("faces".into(), json(solidcraft_doc::json_layout::to_value(faces))?);
+        o.insert("edges".into(), json(solidcraft_doc::json_layout::to_value(edges))?);
     }
     Ok(out)
 }
@@ -381,7 +381,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
     if let Some(o) = out.as_object_mut() {
         o.insert("body".into(), Value::String(model_name));
-        o.insert("faces".into(), json(serde_json::to_value(faces))?);
+        o.insert("faces".into(), json(solidcraft_doc::json_layout::to_value(faces))?);
     }
     Ok(out)
 }
@@ -427,22 +427,22 @@ fn from_net(s: &mut Session, p: &Value) -> Result<Value> {
     let area = super::measure_exact::face_area(&made.body, 0);
     if let Some(o) = out.as_object_mut() {
         o.insert("body".into(), Value::String(name.clone()));
-        o.insert("face_name".into(), json(serde_json::to_value(face_name))?);
+        o.insert("face_name".into(), json(solidcraft_doc::json_layout::to_value(face_name))?);
         let surface = if sheet.rational { NetSurface::RationalSpline } else { NetSurface::Spline };
-        o.insert("surface".into(), json(serde_json::to_value(surface))?);
-        o.insert("degree".into(), json(serde_json::to_value(Uv::from(sheet.degree)))?);
-        o.insert("count".into(), json(serde_json::to_value(Uv::from(sheet.count)))?);
-        o.insert("knots".into(), json(serde_json::to_value(Uv::from(sheet.knots.clone())))?);
-        o.insert("clamped_input".into(), json(serde_json::to_value(Uv::from(sheet.clamped_input)))?);
-        o.insert("closed".into(), json(serde_json::to_value(Uv::from(sheet.closed)))?);
-        o.insert("poles".into(), json(serde_json::to_value(sheet.poles.iter().map(|side| side.code()).collect::<Vec<_>>()))?);
-        o.insert("creases".into(), json(serde_json::to_value(creases))?);
+        o.insert("surface".into(), json(solidcraft_doc::json_layout::to_value(surface))?);
+        o.insert("degree".into(), json(solidcraft_doc::json_layout::to_value(Uv::from(sheet.degree)))?);
+        o.insert("count".into(), json(solidcraft_doc::json_layout::to_value(Uv::from(sheet.count)))?);
+        o.insert("knots".into(), json(solidcraft_doc::json_layout::to_value(Uv::from(sheet.knots.clone())))?);
+        o.insert("clamped_input".into(), json(solidcraft_doc::json_layout::to_value(Uv::from(sheet.clamped_input)))?);
+        o.insert("closed".into(), json(solidcraft_doc::json_layout::to_value(Uv::from(sheet.closed)))?);
+        o.insert("poles".into(), json(solidcraft_doc::json_layout::to_value(sheet.poles.iter().map(|side| side.code()).collect::<Vec<_>>()))?);
+        o.insert("creases".into(), json(solidcraft_doc::json_layout::to_value(creases))?);
         o.insert("kink_findings".into(), Value::from(sheet.kink_findings));
         o.insert("faces".into(), Value::from(1u64));
         o.insert("edges".into(), Value::from(sheet.edges));
         o.insert("vertices".into(), Value::from(sheet.vertices));
-        o.insert("area_mm2".into(), json(serde_json::to_value(area))?);
-        o.insert("frame".into(), json(serde_json::to_value(net.frame))?);
+        o.insert("area_mm2".into(), json(solidcraft_doc::json_layout::to_value(area))?);
+        o.insert("frame".into(), json(solidcraft_doc::json_layout::to_value(net.frame))?);
         // What the net's description of its face says to tell the user, after the call's own.
         if !net.warnings.is_empty() {
             let list = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new()));

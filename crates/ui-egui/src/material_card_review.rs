@@ -169,7 +169,7 @@ fn card_rows(card: &MaterialCard) -> Vec<Report> {
 fn card_report(card: &MaterialCard, report: &Value) -> Vec<Report> {
     let mut rows = vec![Report::line("designation", &card.designation)];
     // Schema identifiers are inert metadata, not translated source claims or assigned body axes.
-    let family = serde_json::to_value(card.family).unwrap_or(Value::Null);
+    let family = solidcraft_engine::doc::json_layout::to_value(card.family).unwrap_or(Value::Null);
     value(&mut rows, "family", family.as_str().map(str::to_string), "");
     if let Some(description) = &card.description {
         rows.push(Report::line("description", format!("{}: {description}", tr!("ui.material_review.description"))));
@@ -213,7 +213,7 @@ fn property_section(card: &MaterialCard, property: &Property, label: &str) -> Re
     let title = if qualifiers.is_empty() { name.to_string() } else { format!("{name} ({})", qualifiers.join(", ")) };
     let mut rows = Vec::new();
     data_rows(&mut rows, &property.data);
-    if let Some(axes) = serde_json::to_value(&property.data)
+    if let Some(axes) = solidcraft_engine::doc::json_layout::to_value(&property.data)
         .ok()
         .and_then(|d| d.get("axes").or_else(|| d.get("model").and_then(|m| m.get("axes"))).and_then(Value::as_str).map(str::to_string))
     {
@@ -266,7 +266,7 @@ fn property_section(card: &MaterialCard, property: &Property, label: &str) -> Re
     if let Some(source) = card.sources.iter().find(|s| s.id == property.source_id) {
         rows.push(Report::line("source_title", &source.title));
         value(&mut rows, "source_id", Some(source.id.clone()), "");
-        value(&mut rows, "kind", serde_json::to_value(source.kind).ok().and_then(|v| v.as_str().map(str::to_string)), "");
+        value(&mut rows, "kind", solidcraft_engine::doc::json_layout::to_value(source.kind).ok().and_then(|v| v.as_str().map(str::to_string)), "");
         value(&mut rows, "license", source.license.clone(), "");
         value(&mut rows, "reference", source.reference.clone(), "");
     }

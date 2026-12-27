@@ -7,13 +7,13 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::Document;
 use crate::document::BodyCreators;
 
 /// A look: a name (a library entry's, or "Custom"), sRGB colour and opacity (1 = opaque).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(try_from = "LookWire")]
 pub struct Look {
     pub name: String,
@@ -112,7 +112,7 @@ impl Look {
 }
 
 /// A face's appearance: the face of `body` through `point` (world, on the face).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct FaceLook {
     pub body: String,
     pub point: Vec3,
@@ -166,7 +166,7 @@ impl ImportedLook {
 }
 
 /// The design's appearances.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Appearances {
     /// By body name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

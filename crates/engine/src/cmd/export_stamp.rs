@@ -169,7 +169,7 @@ fn verify(s: &mut Session, p: &Value) -> Result<Value> {
             newest_revision: None,
             signature,
         };
-        return serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()));
+        return solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()));
     };
     // The record that signed exactly the exported content, newest first.
     if let Some(report) = &facts.provenance
@@ -195,7 +195,7 @@ fn verify(s: &mut Session, p: &Value) -> Result<Value> {
         newest_revision,
         signature,
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Whether the design's drawing the stamp names still lists the stamped revision, and its newest

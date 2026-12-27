@@ -251,7 +251,7 @@ fn keep_saved(d: &mut Dialog, saved: &[(Sel, Value)]) {
                 d.extra.insert(key.into(), reference.clone());
                 continue;
             }
-            let Ok(shown) = serde_json::to_value(&sel) else { continue };
+            let Ok(shown) = solidcraft_engine::doc::json_layout::to_value(&sel) else { continue };
             for (k, value) in [(key.to_string(), reference.clone()), (super::saved_rows_key(key), shown)] {
                 match d.extra.get_mut(&k) {
                     Some(Value::Array(list)) => list.push(value),

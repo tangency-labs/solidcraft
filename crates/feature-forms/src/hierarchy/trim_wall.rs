@@ -2,7 +2,7 @@
 use super::*;
 use solidcraft_geom::bspline::NurbsSurface;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrimWall {
     attachment: TrimAttachment,

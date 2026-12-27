@@ -154,7 +154,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn change_reply(id: u64, changed: Vec<String>) -> Result<Value> {
-    serde_json::to_value(ChangeResult { line: ids::encode(id), changed, param_warnings: Vec::new() }).map_err(EngineError::from)
+    solidcraft_doc::json_layout::to_value(ChangeResult { line: ids::encode(id), changed, param_warnings: Vec::new() }).map_err(EngineError::from)
 }
 
 fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
@@ -172,7 +172,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let reply = LineResult {
         line: ids::encode(id),
         view: ids::encode(line.view),
-        record: serde_json::to_value(line).map_err(EngineError::from)?,
+        record: solidcraft_doc::json_layout::to_value(line).map_err(EngineError::from)?,
         status: status.into(),
         why,
         points: r.points.map(|points| points.map(|p| [p.x, p.y, p.z])),
@@ -181,5 +181,5 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         warnings: centre_warning(s, d, line.view, line.runs.references()),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(EngineError::from)
+    solidcraft_doc::json_layout::to_value(reply).map_err(EngineError::from)
 }

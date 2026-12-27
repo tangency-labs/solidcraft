@@ -1,12 +1,12 @@
 //! A spline on a shaft and in its hub as data: the numbers it is planned from, the outlines the
 //! kernel makes of them (`solidcraft_feature_shaft_spline`), and the numbers the outlines come to. Plain data:
 //! the meaning of each number, every check and every outline are the kernel's.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 /// The kind of teeth of a shaft spline.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineForm {
     /// Involute flanks, as a gear's.
@@ -19,7 +19,7 @@ pub enum SplineForm {
 }
 
 /// Which new part a shaft spline makes when no face is picked.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineMake {
     /// The splined shaft.
@@ -32,7 +32,7 @@ pub enum SplineMake {
 }
 
 /// The finish of the corner where a straight-sided tooth's flank meets the major circle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineCorner {
     /// Left sharp.
@@ -45,7 +45,7 @@ pub enum SplineCorner {
 }
 
 /// The master spline: one tooth made different so that the hub goes on one way only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineMaster {
     /// Every tooth alike.
@@ -59,7 +59,7 @@ pub enum SplineMaster {
 
 /// A shaft spline's numbers as plain values: lengths in millimetres, angles in degrees. A number
 /// left out takes the kernel's own value, or is required, as the kernel's plan says.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SplineNumbers {
     /// The kind of teeth.
     pub form: SplineForm,
@@ -141,7 +141,7 @@ pub struct SplineNumbers {
 }
 
 /// The numbers a shaft spline comes to. Diameters and gaps in millimetres.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SplineMade {
     /// The count of teeth.
     pub teeth: u32,
@@ -187,7 +187,7 @@ pub struct SplineMade {
 
 /// A number of a shaft spline that a refusal is about (the kernel's `SplineQuantity`). Its name
 /// in the data is the number's name in [`SplineNumbers`], in lowercase words joined by `_`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SplineQuantity {
     /// The count of teeth.
@@ -259,7 +259,7 @@ pub enum SplineQuantity {
 }
 
 /// What a number the planner requires is measured in (the kernel's `RequiredUnit`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequiredUnit {
     /// Millimetres.
@@ -276,7 +276,7 @@ pub enum RequiredUnit {
 
 /// Why numbers that are each acceptable make no teeth (the kernel's tooth `Why`): one variant per
 /// reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToothWhy {
     /// The knots and control points given are not a B-spline.
@@ -424,7 +424,7 @@ pub enum ToothWhy {
 }
 
 /// Why a tooth outline cannot be made into a profile of lines, arcs and Bezier pieces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", content = "why", rename_all = "snake_case")]
 pub enum ProfileWhy {
     /// A curve of the outline is held as points only, not fitted as a spline.
@@ -436,7 +436,7 @@ pub enum ProfileWhy {
 /// A refusal of the shaft-spline planner as data (the kernel's `PlanRefusal`): the number it is
 /// about and the numbers of the refusal. An application maps the quantity to its own parameter
 /// and words the refusal for its users.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlanRefusal {
     /// A tooth module's number out of range, with the spline's number it comes from where the
@@ -607,7 +607,7 @@ impl PlanRefusal {
 
 /// Why a shaft spline's numbers, outlines or sections make nothing, as data (the kernel's
 /// `TeethFailure`, or another refusal of the kernel's).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SplineRefusal {
     /// A number of the tooth modules is not finite or lies outside what is accepted: above
@@ -660,7 +660,7 @@ impl SplineRefusal {
 }
 
 /// What a piece of a tooth's outline is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToothRole {
     /// A working flank.
@@ -675,7 +675,7 @@ pub enum ToothRole {
 
 /// One piece of a tooth's outline, in the plane square to the axis. The pieces of a tooth follow
 /// each other counter-clockwise around the axis.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutlinePiece {
     /// A circular arc from the angle `start` (radians, from the x axis) sweeping `sweep`
@@ -735,7 +735,7 @@ impl OutlinePiece {
 }
 
 /// The outline of a toothed part about its axis: one tooth, and how many times it repeats.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct ToothOutline {
     /// How many teeth the part has.
     pub teeth: u32,
@@ -753,7 +753,7 @@ pub struct ToothOutline {
 }
 
 /// An arc about the axis: where a master spline closed a space or left a tooth out.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct MasterArc {
     /// The radius of the arc's circle.
     pub radius: f64,
@@ -764,7 +764,7 @@ pub struct MasterArc {
 }
 
 /// A master spline as the kernel placed it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct MasterPlaced {
     /// The tooth left out, or the tooth before the space left uncut, counted counter-clockwise
     /// from the tooth on angle 0.
@@ -782,7 +782,7 @@ pub struct MasterPlaced {
 }
 
 /// What the numbers make, before any body is touched.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SplinePlan {
     /// The shaft's outline, with the master spline cut in and the whole spline turned.
     pub shaft: ToothOutline,
@@ -819,7 +819,7 @@ pub struct SplinePlan {
 }
 
 /// A tooth of the shaft with a space of its own after it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SpacedTooth {
     /// Its number, counted counter-clockwise from tooth 0.
     pub tooth: u32,
@@ -829,7 +829,7 @@ pub struct SpacedTooth {
 
 /// A chamfer as the numbers make it: how far it runs along the round face, and how far across
 /// the end (mm).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct ChamferSize {
     /// How far it runs along the round face.
     pub axial: f64,
@@ -839,7 +839,7 @@ pub struct ChamferSize {
 
 /// A round face of a part as numbers: a point on its axis, the axis (a unit vector), its radius,
 /// and where the face starts and ends along the axis, measured from the axis point.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct RoundFace {
     /// A point on its axis.
     pub axis_point: Vec3,
@@ -854,7 +854,7 @@ pub struct RoundFace {
 }
 
 /// Where a spline sits on a round face.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SeatFrame {
     /// The plane square to the axis at the free end: its x is angle 0, its normal (x cross y) the
     /// axis as the world axes orient it.
@@ -868,7 +868,7 @@ pub struct SeatFrame {
 }
 
 /// Why a round face gives no seat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeatRefusal {
     /// The axis has no direction.
@@ -880,7 +880,7 @@ pub enum SeatRefusal {
 }
 
 /// How one line or axis lies to another.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct AxisGap {
     /// The length of the cross product of the two directions (0 when parallel).
     pub lean: f64,
@@ -889,7 +889,7 @@ pub struct AxisGap {
 }
 
 /// A chord against an axis.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct ChordGap {
     /// The chord's length.
     pub length: f64,
@@ -898,7 +898,7 @@ pub struct ChordGap {
 }
 
 /// A piece of an outline as it lies in the whole loop.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct LoopPiece {
     /// An arc about the axis on the outline's largest circle.
     pub top: bool,
@@ -916,7 +916,7 @@ pub struct LoopPiece {
 }
 
 /// A whole outline as one closed loop of profile segments.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct OutlineLoop {
     /// The segments, counter-clockwise.
     pub segs: Vec<Seg2>,
@@ -927,7 +927,7 @@ pub struct OutlineLoop {
 }
 
 /// The section a cutter takes out of one tooth space where it leaves the shaft.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct CutterSection {
     /// The floor's spans in the floor's order, then three lines: the wall above the tooth before
     /// the space, the top, the wall above the tooth after it.
@@ -951,7 +951,7 @@ pub struct CutterSection {
 
 /// A chamfer at an end of a round face: the corner it takes off lies at `radius`, `past` beyond
 /// the face's own end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct EndChamfer {
     /// The radius of the round face: the tops of a shaft's teeth, of a hub's.
     pub radius: f64,
@@ -968,7 +968,7 @@ pub struct EndChamfer {
 
 /// The section of a chamfer's tool in a plane through the axis, counter-clockwise, and which of
 /// its sides is the slope.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct ChamferSection {
     /// The corners of the section.
     pub points: Vec<Vec2>,
@@ -977,7 +977,7 @@ pub struct ChamferSection {
 }
 
 /// Why a chamfer at the end of a round face has no tool's section.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChamferRefusal {
     /// A number of the chamfer, or the margin, is not finite.
@@ -993,7 +993,7 @@ pub enum ChamferRefusal {
 
 /// The whole cross-section of one tooth space out to a circle about the axis, counter-clockwise:
 /// what a space that ends square takes out of the shaft.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SpaceRegion {
     /// The floor's spans in the floor's order, then three: the line out from the corner of the
     /// tooth before the space, the arc of the circle, the line in to the corner of the tooth
@@ -1008,7 +1008,7 @@ pub struct SpaceRegion {
 
 /// One tooth space of a shaft as a region closed above by a circle about the axis: what a cutter
 /// takes out between two teeth.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SpaceSection {
     /// The outline's own pieces between the tops of the two teeth: from the corner of the next
     /// tooth down its side, along the bottom of the space and up the side of the tooth before, to

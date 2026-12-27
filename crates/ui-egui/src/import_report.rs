@@ -241,7 +241,7 @@ pub(crate) fn report_text(shown: &Shown) -> String {
 /// The report as `doc.open` and `file.import` reply with it, for a `.json` file.
 fn report_json(shown: &Shown) -> Result<String, String> {
     let reply = serde_json::json!({"name": shown.design, "plugin": shown.plugin, "loss_report": shown.report});
-    serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())
+    solidcraft_engine::doc::json_layout::to_pretty_json(&reply).map_err(|e| e.to_string())
 }
 
 /// The status line when the report could not be written. `error` is an engine or system

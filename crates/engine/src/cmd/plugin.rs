@@ -71,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let p: CheckParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.check", e.to_string()))?;
-    serde_json::to_value(plugin::check::check(s, &p.path)).map_err(|e| bad("plugin.check", e.to_string()))
+    solidcraft_doc::json_layout::to_value(plugin::check::check(s, &p.path)).map_err(|e| bad("plugin.check", e.to_string()))
 }
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let p: InspectParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.inspect", e.to_string()))?;
@@ -96,7 +96,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             }
             .text()
         });
-    serde_json::to_value(InspectResult {
+    solidcraft_doc::json_layout::to_value(InspectResult {
         granted_capabilities: package.manifest.granted_capabilities(),
         manifest: package.manifest,
         approval: package.approval,
@@ -221,7 +221,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     let keys = |kind: craft_plugin::shader::ShaderKind| -> Vec<String> {
         manifest.shaders.iter().filter(|shader| shader.kind == kind).map(|shader| format!("{}/{}", manifest.id, shader.id)).collect()
     };
-    serde_json::to_value(InstallResult {
+    solidcraft_doc::json_layout::to_value(InstallResult {
         panels: runtime.and_then(|r| r.ui.as_ref()).map(|ui| ui.panels.clone()).unwrap_or_default(),
         repository: source.as_ref().map(|(source, _)| source.repository.clone()),
         source: source.as_ref().map(|(source, _)| source.display()),
@@ -295,7 +295,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let errors = plugin::form_errors(s, &entry.input_schema, &p.params);
         let changed = guard.document_id != s.document_id || guard.revision != revision;
         if changed || !errors.is_empty() {
-            return serde_json::to_value(RunResult {
+            return solidcraft_doc::json_layout::to_value(RunResult {
                 result: Value::Null,
                 forms: vec![],
                 form_validation: Some(FormValidation { revision, changed, errors }),
@@ -327,24 +327,26 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Some(manifest) => plugin::explain_named(s, manifest, &p.entry, e),
         None => e,
     })?;
-    serde_json::to_value(result).map_err(|e| bad("plugin.run", e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| bad("plugin.run", e.to_string()))
 }
 
 /// The calling plugin's own last failed run: `ui_caller` names the plugin only inside its run.
 fn last_failure(s: &mut Session, p: &Value) -> Result<Value> {
     let _: LastFailureParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.last_failure", e.to_string()))?;
     let failure = s.plugin_state.ui_caller.as_deref().and_then(|plugin| s.plugin_state.run_failures.get(plugin)).cloned();
-    serde_json::to_value(LastFailureResult { failure, param_warnings: vec![] }).map_err(|e| bad("plugin.last_failure", e.to_string()))
+    solidcraft_doc::json_layout::to_value(LastFailureResult { failure, param_warnings: vec![] })
+        .map_err(|e| bad("plugin.last_failure", e.to_string()))
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let _: PreviewParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.preview", e.to_string()))?;
-    serde_json::to_value(PreviewResult { preview: s.plugin_state.preview, param_warnings: vec![] }).map_err(|e| bad("plugin.preview", e.to_string()))
+    solidcraft_doc::json_layout::to_value(PreviewResult { preview: s.plugin_state.preview, param_warnings: vec![] })
+        .map_err(|e| bad("plugin.preview", e.to_string()))
 }
 
 fn tools(s: &mut Session, p: &Value) -> Result<Value> {
     let p: ToolsParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.tools", e.to_string()))?;
-    serde_json::to_value(ToolsResult { tools: plugin::tools(s, p.name.as_deref()), param_warnings: vec![] })
+    solidcraft_doc::json_layout::to_value(ToolsResult { tools: plugin::tools(s, p.name.as_deref()), param_warnings: vec![] })
         .map_err(|e| bad("plugin.tools", e.to_string()))
 }
 
@@ -367,7 +369,7 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let (positions, triangles) = shared_corners(mesh.positions.iter().map(|v| [v.x, v.y, v.z]), &mesh.triangles)?;
     let component = body.component;
     let result = MeshResult { body: p.body, component, frame: "component-local-mm".into(), positions, triangles, param_warnings: vec![] };
-    serde_json::to_value(result).map_err(|e| bad("model.mesh", e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| bad("model.mesh", e.to_string()))
 }
 
 /// The most distinct vertices `model.mesh` hands a plugin.
@@ -447,7 +449,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
             plugins.push(ListedPlugin { disabled: s.disabled_plugins.contains(&package.manifest.id), manifest: package.manifest, commands });
         }
     }
-    serde_json::to_value(ListResult {
+    solidcraft_doc::json_layout::to_value(ListResult {
         plugins,
         importers: plugin::describe_importers(s),
         exporters: plugin::describe_exporters(s),
@@ -465,7 +467,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         true => plugin::explain_importer(s, &importer, e),
         false => e,
     })?;
-    serde_json::to_value(imported).map_err(|e| bad("file.import", e.to_string()))
+    solidcraft_doc::json_layout::to_value(imported).map_err(|e| bad("file.import", e.to_string()))
 }
 
 fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -500,13 +502,13 @@ fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
             }
         })
         .collect();
-    serde_json::to_value(GrantsResult { grants, param_warnings: vec![] }).map_err(|e| bad("plugin.grants", e.to_string()))
+    solidcraft_doc::json_layout::to_value(GrantsResult { grants, param_warnings: vec![] }).map_err(|e| bad("plugin.grants", e.to_string()))
 }
 
 fn revoke(s: &mut Session, p: &Value) -> Result<Value> {
     let p: RevokeParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.revoke", e.to_string()))?;
     let revoked = plugin::revoke(s, &p.id)?;
-    serde_json::to_value(RevokeResult { id: p.id, revoked, param_warnings: vec![] }).map_err(|e| bad("plugin.revoke", e.to_string()))
+    solidcraft_doc::json_layout::to_value(RevokeResult { id: p.id, revoked, param_warnings: vec![] }).map_err(|e| bad("plugin.revoke", e.to_string()))
 }
 
 /// Mark or clear the face a live-screen plugin draws on.
@@ -538,7 +540,7 @@ fn screen(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(cmd, "give both `body` and `point` to mark a face, or neither to clear")),
     };
-    serde_json::to_value(ScreenResult { plugin: p.plugin, body, face, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ScreenResult { plugin: p.plugin, body, face, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Check a request to run a plugin's screen and echo it: the app runs the screen.
@@ -549,7 +551,8 @@ fn screen_run(_s: &mut Session, p: &Value) -> Result<Value> {
     if !craft_plugin::valid_id(&p.plugin) {
         return Err(bad(cmd, "`plugin` must be a plugin id: lowercase letters, digits and dashes"));
     }
-    serde_json::to_value(ScreenRunResult { plugin: p.plugin, action: p.action, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ScreenRunResult { plugin: p.plugin, action: p.action, param_warnings: vec![] })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The faces live-screen plugins draw on, and whether each can still be found.
@@ -570,14 +573,14 @@ fn screens(s: &mut Session, p: &Value) -> Result<Value> {
             ScreenFace { plugin: plugin.clone(), body: target.body.clone(), face: target.name.clone(), status, problem }
         })
         .collect();
-    serde_json::to_value(ScreensResult { screens, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ScreensResult { screens, param_warnings: vec![] }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
     let p: RemoveParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.remove", e.to_string()))?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        serde_json::to_value(plugin::remove(_s, &p.id, p.remove_user_data)?).map_err(|e| bad("plugin.remove", e.to_string()))
+        solidcraft_doc::json_layout::to_value(plugin::remove(_s, &p.id, p.remove_user_data)?).map_err(|e| bad("plugin.remove", e.to_string()))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -610,7 +613,7 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let package = found.ok_or_else(|| bad("plugin.precompile", "unknown installed plugin"))?;
         let already = craft_plugin_wasm::precompile(&package.manifest, &package.component, craft_plugin_wasm::RuntimeOptions::default())?;
-        serde_json::to_value(crate::schema::plugin::PrecompileResult {
+        solidcraft_doc::json_layout::to_value(crate::schema::plugin::PrecompileResult {
             plugin: package.manifest.id,
             version: package.manifest.version,
             cached: if already { crate::schema::plugin::CacheStatus::Already } else { crate::schema::plugin::CacheStatus::Written },

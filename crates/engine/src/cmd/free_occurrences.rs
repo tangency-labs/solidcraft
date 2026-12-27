@@ -196,6 +196,6 @@ fn free_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let summary = FreeOccurrencesSummary { free: occurrences.len(), unseated_fasteners: occurrences.iter().filter(|o| o.unseated_fastener).count() };
-    serde_json::to_value(FreeOccurrencesResult { occurrences, summary, unchecked_count, driven, param_warnings: Vec::new() })
+    solidcraft_doc::json_layout::to_value(FreeOccurrencesResult { occurrences, summary, unchecked_count, driven, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
 }

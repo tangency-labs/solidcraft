@@ -378,7 +378,7 @@ pub use solidcraft_sketch::DimensionTolerance;
 pub use solidcraft_sketch::DimensionRole;
 
 /// One dimension of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dimension {
     #[serde(with = "crate::ids")]
@@ -517,7 +517,7 @@ fn with_second_value(text: Option<String>, number: &str, template: Option<&str>,
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after
 /// the model is edited.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModelDimension {
     /// A sketch's dimension: the sketch's feature and the constraint's own id.
@@ -536,7 +536,7 @@ impl ModelDimension {
 }
 
 /// What a dimension measures.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DimensionKind {
     /// The distance between two corners.
@@ -852,7 +852,7 @@ impl DimensionKind {
 
 /// One of a cylinder's two silhouettes on a view: the cylinder by a face of it, and the side by
 /// where the other cylinder of its dimension is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Silhouette {
     pub face: ModelFace,
@@ -860,7 +860,7 @@ pub struct Silhouette {
 }
 
 /// Where a dimension's text sits.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TextPlace {
     /// At this point of paper, in millimetres from its view's centre: it stays there when the
@@ -881,7 +881,7 @@ fn is_last_good(value: f64) -> bool {
 
 /// How a drawing spaces a new dimension from what it measures ([`Drawing::dimension_spacing`]), in
 /// millimetres on paper, whatever a view's scale (#32542).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DimensionSpacing {
     /// How far a new dimension's line sits from what it measures when the command adding it gives

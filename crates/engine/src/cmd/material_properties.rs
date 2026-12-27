@@ -37,7 +37,7 @@ fn directional(_: &mut Session, params: &Value) -> Result<Value> {
     let direction = [component(0)?, component(1)?, component(2)?];
     let card = solidcraft_doc::physical_material::admit_card(value).map_err(|e| bad(cmd, e.to_string()))?;
     let response = card.directional_modulus(direction).map_err(|e| bad(cmd, e.to_string()))?;
-    serde_json::to_value(CardModulus::from(response)).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(CardModulus::from(response)).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn validate(_: &mut Session, params: &Value) -> Result<Value> {
@@ -48,7 +48,7 @@ fn validate(_: &mut Session, params: &Value) -> Result<Value> {
     let card = object.get("card").ok_or_else(|| bad("material.properties.validate", "missing card"))?;
     let result = solidcraft_doc::physical_material::validate_card(card).map_err(|e| bad("material.properties.validate", e.to_string()))?;
     let reply = CardValidated { valid: true, validation: result.into(), param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| bad("material.properties.validate", e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad("material.properties.validate", e.to_string()))
 }
 
 #[cfg(test)]

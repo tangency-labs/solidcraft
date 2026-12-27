@@ -1,9 +1,8 @@
 //! Original visual authoring choices; never engineering material grades or a catalog codec.
-use serde::Serialize;
 
 use crate::{DocError, Result, appearance::Look, pbr_appearance::PbrParameters};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
     Wood,
@@ -14,7 +13,7 @@ pub enum Category {
     Regolith,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum Requirement {
     OpaquePbr,
@@ -22,7 +21,7 @@ pub enum Requirement {
     CertifiedThinOrClosed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum TextureAxis {
     V,
@@ -30,14 +29,14 @@ pub enum TextureAxis {
 
 /// Planned original procedural resources, not a loaded texture or a saved binding.
 /// Albedo is sRGB; roughness and positive-Y tangent normals are linear data.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct TextureRecipe {
     pub id: &'static str,
     pub repeat_mm: [f64; 2],
     pub grain_axis: Option<TextureAxis>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct Provenance {
     pub author: &'static str,
     pub license: &'static str,
@@ -51,7 +50,7 @@ pub const ORIGINAL: Provenance = Provenance {
     kind: "original illustrative optical authoring; not measured material data",
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct OpaqueRecipe {
     pub color: [u8; 3],
     pub metallic: f64,
@@ -59,14 +58,14 @@ pub struct OpaqueRecipe {
     pub dielectric_ior: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum GlassBoundary {
     Thin { thickness_mm: f64 },
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct GlassRecipe {
     pub dielectric_ior: f64,
     /// Linear transmittance over reference_path_mm, not sRGB tint or alpha.
@@ -93,14 +92,14 @@ impl GlassRecipe {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Recipe {
     Opaque(OpaqueRecipe),
     Glass(GlassRecipe),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct VisualPreset {
     pub id: &'static str,
     pub name: &'static str,

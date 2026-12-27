@@ -5,7 +5,7 @@
 //! to date. The receipt travels with the value, so a rename, an edit or a replace keeps it as the
 //! value is kept, and no command has to remember it.
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 
 /// The id rule of libraries and of the local part of their entries: 1 to 64 lowercase ASCII letters,
 /// digits, `.`, `_` and `-`, starting with a letter. io's library files check ids with this rule too.
@@ -29,7 +29,7 @@ fn sha256(value: &str) -> bool {
 /// the hash of the values copied (`values`, io's `Definition::values_hash`), so a change made in
 /// the design shows even after the library changed too. Every receipt has this shape:
 /// [`LibraryOrigin::new`] checks it, and so does reading one from a file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(try_from = "Wire")]
 pub struct LibraryOrigin {
     library: String,

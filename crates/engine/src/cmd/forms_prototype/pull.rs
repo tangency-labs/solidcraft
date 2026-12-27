@@ -567,7 +567,7 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
             .then(|| [reached.iter().copied().fold(f64::INFINITY, f64::min), reached.iter().copied().fold(f64::NEG_INFINITY, f64::max)]),
         clearance,
     };
-    reply["pull"] = serde_json::to_value(told).map_err(|e| refuse(format!("Pull could not tell its result: {e}")))?;
+    reply["pull"] = solidcraft_doc::json_layout::to_value(told).map_err(|e| refuse(format!("Pull could not tell its result: {e}")))?;
     Ok(reply)
 }
 

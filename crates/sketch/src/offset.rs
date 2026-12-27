@@ -2,10 +2,10 @@
 use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections, touches_by_corner};
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct OffsetChain {
     pub sources: Vec<(String, bool)>,
     pub outputs: Vec<String>,

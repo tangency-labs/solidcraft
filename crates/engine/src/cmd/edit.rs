@@ -416,7 +416,8 @@ const PLAY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::TimelineP
 
 fn play(_s: &mut Session, p: &Value) -> Result<Value> {
     let request: crate::schema::edit::TimelinePlayParams = serde_json::from_value(p.clone()).map_err(|e| bad("timeline.play", e.to_string()))?;
-    serde_json::to_value(crate::schema::edit::TimelinePlayResult { action: request.action }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(crate::schema::edit::TimelinePlayResult { action: request.action })
+        .map_err(|e| EngineError::Other(e.to_string()))
 }
 
 const UNDO_CONTRACT: crate::schema::TypedContract<crate::schema::edit::UndoParams> = crate::schema::TypedContract::new();
@@ -426,7 +427,7 @@ const RESTORE_CHECKPOINT_CONTRACT: crate::schema::TypedContract<crate::schema::e
 
 /// A reply built from its schema's type, so the two can't drift apart.
 fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(r).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Whether the sketch being edited is as it was when it was opened: nothing was done in it, so
@@ -2250,7 +2251,7 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
                 super::features::sketch_profiles(s, &given, sketch, cmd)?
             }
         };
-        let sv = serde_json::to_value(sel).map_err(|e| EngineError::Other(e.to_string()))?;
+        let sv = solidcraft_doc::json_layout::to_value(sel).map_err(|e| EngineError::Other(e.to_string()))?;
         if let Some(o) = v.as_object_mut() {
             o.insert("profiles".into(), sv);
         }
@@ -2494,7 +2495,8 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         (light, emptied)
     });
     let emptied = light.as_ref().map_or(&[][..], |(_, emptied)| emptied.as_slice());
-    let mut def = serde_json::to_value(light.as_ref().map_or(f, |(light, _)| light)).map_err(|e| EngineError::Other(e.to_string()))?;
+    let mut def =
+        solidcraft_doc::json_layout::to_value(light.as_ref().map_or(f, |(light, _)| light)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     let mut pick_names = PickNames::default();
     if let Some(o) = def.as_object_mut() {
@@ -2747,7 +2749,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.flush_deferred_edits();
     }
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
-    let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
+    let before = solidcraft_doc::json_layout::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
     refuse_numbers_beyond_the_file(&set, Some(&before), &f.name, &mut Vec::new(), cmd)?;
     let (set, clear_direction) = take_cleared_hole_direction(set, &f.kind, cmd)?;
@@ -2952,7 +2954,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // serde drops fields the definition doesn't have without a word: refuse them, or a typo
     // would report success and change nothing.
-    let after = serde_json::to_value(&nf).map_err(|e| EngineError::Other(e.to_string()))?;
+    let after = solidcraft_doc::json_layout::to_value(&nf).map_err(|e| EngineError::Other(e.to_string()))?;
     if let Some(field) = unknown_field(set, Some(&before), Some(&after), &v, &mut Vec::new(), 0) {
         return Err(bad(cmd, unknown_field_message(&field, &before, &f.kind)));
     }

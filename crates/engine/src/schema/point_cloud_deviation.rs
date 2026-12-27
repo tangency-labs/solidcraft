@@ -132,7 +132,7 @@ fn faces_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// One measured point.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeviationPoint {
     /// The point index in the cloud or vertex index in the placed mesh body.
     pub index: usize,
@@ -146,7 +146,7 @@ pub struct DeviationPoint {
 }
 
 /// A point that could not be measured.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeviationFailure {
     /// The point index in the cloud or vertex index in the placed mesh body.
     pub index: usize,
@@ -178,7 +178,7 @@ pub enum DeviationSource {
 
 /// What `pointcloud.deviation` returns. The statistics cover the measured points only, each
 /// point counted once (not weighted by area). Each is `null` when no point was measured, never 0.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudDeviationResult {
     #[serde(flatten)]
     pub source: DeviationSource,

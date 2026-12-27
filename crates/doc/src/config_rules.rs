@@ -2,7 +2,7 @@
 //! ordered rules derive an effective design without overwriting its cells.
 use super::Column;
 use crate::{DocError, Document, Result, expr};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +12,7 @@ pub const MAX_RULES: usize = 2048;
 const MAX_NODES: usize = 64;
 const MAX_DEPTH: usize = 8;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigRule {
     pub id: String,
@@ -34,7 +34,7 @@ fn enabled() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuleCondition {
     Always,
@@ -44,7 +44,7 @@ pub enum RuleCondition {
     Parameter { parameter: String, operator: RuleOperator, expression: String },
     Suppression { feature: u64, value: bool },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleOperator {
     Eq,
@@ -55,7 +55,7 @@ pub enum RuleOperator {
     Ge,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuleEffect {
     DriveParameter { parameter: String, expression: String },
@@ -64,7 +64,7 @@ pub enum RuleEffect {
     AllowParameterValues { parameter: String, expressions: Vec<String> },
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct RuleTrace {
     pub id: String,
     pub name: String,

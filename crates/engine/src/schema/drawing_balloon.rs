@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::drawing_dimension::{CandidateResult, EdgeParam, PickParam};
@@ -132,13 +132,13 @@ pub struct DeleteParams {
 }
 
 /// What `drawing.balloon.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeleteResult {
     pub balloon: String,
 }
 
 /// What `drawing.balloon.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EditResult {
     pub balloon: String,
     /// The fields the edit changed.
@@ -148,7 +148,7 @@ pub struct EditResult {
 }
 
 /// A balloon as the model has it now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BalloonResult {
     pub balloon: String,
     pub view: String,

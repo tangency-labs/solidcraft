@@ -93,7 +93,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let sheet = request.sheet.as_ref().and(sheets.first()).map(|&id| ids::encode(id));
     let result = CheckResult { sheet, findings, counts, coverage, coverage_counts, records, param_warnings: Vec::new() };
-    serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// What sheet `sheet` holds of a paper scene's record limit as it is shown, and what each view's

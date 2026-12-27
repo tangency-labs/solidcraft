@@ -23,7 +23,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::check::whole;
@@ -208,7 +208,7 @@ pub struct ProfileListParams {}
 
 /// What `settings.profile.list` returns: the echo, which is empty. The app answers with
 /// `profiles` and `active` instead, as its `params` text says.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileListResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -228,7 +228,7 @@ pub struct ProfileSaveParams {
 }
 
 /// What `settings.profile.save` returns: the name as it is kept.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileSaveResult {
     /// The profile's name, with surrounding whitespace trimmed away.
     pub name: String,
@@ -250,7 +250,7 @@ pub struct ProfileApplyParams {
 
 /// What `settings.profile.apply` returns: the echo. The app answers with `applied` and `skipped`
 /// too, as its `params` text says.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileApplyResult {
     /// The profile's name, with surrounding whitespace trimmed away.
     pub name: String,
@@ -277,7 +277,7 @@ pub struct ProfileRenameParams {
 
 /// What `settings.profile.rename` returns: the old name and the new one. The app answers with the
 /// new name under `name`, as its `params` text says.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileRenameResult {
     /// The profile's name as it was given.
     pub name: String,
@@ -301,7 +301,7 @@ pub struct ProfileDeleteParams {
 
 /// What `settings.profile.delete` returns: the echo. The app answers with `deleted` instead, as its
 /// `params` text says.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileDeleteResult {
     /// The profile's name, with surrounding whitespace trimmed away.
     pub name: String,
@@ -327,7 +327,7 @@ pub struct ProfileExportParams {
 
 /// What `settings.profile.export` returns: the name, and the path when one was given. The app
 /// answers with the `profile` document too, as its `params` text says.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileExportResult {
     /// The profile's name, with surrounding whitespace trimmed away.
     pub name: String,
@@ -361,7 +361,7 @@ pub struct ProfileImportParams {
 
 /// What `settings.profile.import` returns: the source it read, and the name when one was given.
 /// The app answers with the name it added the profile under, as its `params` text says.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileImportResult {
     /// The file the profile was read from, when `path` was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]

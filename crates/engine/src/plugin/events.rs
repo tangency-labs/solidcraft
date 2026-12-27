@@ -3,7 +3,7 @@ use super::*;
 
 /// The latest observed state of one changed linked source. The digest is host-only: repeated
 /// checks of the same bytes do not enqueue another notification.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct LinkChange {
     pub component: u64,
     pub name: Option<String>,
@@ -191,7 +191,7 @@ fn retain_failure(session: &mut Session, id: String, error: impl std::fmt::Displ
 /// Hook for panel support (#19516). Until the panel contract lands, keep only bounded JSON.
 pub(super) fn listener_panel_data(session: &mut Session, plugin: &str, entry: &str, data: Value) -> craft_plugin::Result<()> {
     const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
-    let json_bytes = serde_json::to_vec(&data).map_err(|error| HostError::Trap { reason: error.to_string() })?.len();
+    let json_bytes = solidcraft_doc::json_layout::to_compact_bytes(&data).map_err(|error| HostError::Trap { reason: error.to_string() })?.len();
     if json_bytes > MAX_JSON_BYTES {
         return Err(HostError::LimitExceeded { limit: format!("listener reply exceeds {MAX_JSON_BYTES} JSON bytes") });
     }
@@ -200,7 +200,9 @@ pub(super) fn listener_panel_data(session: &mut Session, plugin: &str, entry: &s
     // on the command worker; AppState and Session copies share the retained JSON via Arc.
     let mut retained: BTreeMap<&str, &Value> = session.plugin_state.listener_data.iter().map(|(key, value)| (key.as_str(), value)).collect();
     retained.insert(&key, &data);
-    if serde_json::to_vec(&retained).map_err(|error| HostError::Trap { reason: error.to_string() })?.len() > MAX_RETAINED_BYTES {
+    if solidcraft_doc::json_layout::to_compact_bytes(&retained).map_err(|error| HostError::Trap { reason: error.to_string() })?.len()
+        > MAX_RETAINED_BYTES
+    {
         return Err(HostError::LimitExceeded { limit: format!("listener panel data exceeds {MAX_RETAINED_BYTES} retained JSON bytes") });
     }
     std::sync::Arc::make_mut(&mut session.plugin_state.listener_data).insert(key, data);

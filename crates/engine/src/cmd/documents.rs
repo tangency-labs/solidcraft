@@ -63,7 +63,7 @@ fn parse<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
 }
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The most bytes of a `document_id` that can name a design: the ids this program makes are far

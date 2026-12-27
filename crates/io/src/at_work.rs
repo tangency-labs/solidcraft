@@ -191,7 +191,7 @@ fn own_start() -> Option<u64> {
 /// Write `report` whole: to a file beside it, then renamed over it, so a reader never sees half.
 #[cfg(not(target_arch = "wasm32"))]
 fn write(path: &std::path::Path, report: &Report) -> std::io::Result<()> {
-    let text = serde_json::to_vec(report).map_err(std::io::Error::other)?;
+    let text = solidcraft_doc::json_layout::to_compact_bytes(report).map_err(std::io::Error::other)?;
     let temp = path.with_extension("json.part");
     std::fs::write(&temp, text)?;
     std::fs::rename(&temp, path)

@@ -268,7 +268,7 @@ fn list_anchor(app: &SolveApp, id: u64) -> Option<Vec3> {
     if picked.is_some() {
         return picked;
     }
-    let kind = serde_json::to_value(&app.session.doc.feature(id)?.kind).ok()?;
+    let kind = solidcraft_engine::doc::json_layout::to_value(&app.session.doc.feature(id)?.kind).ok()?;
     let point = |v: &Value| -> Option<Vec3> {
         let a = v.as_array()?;
         match a.as_slice() {

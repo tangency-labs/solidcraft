@@ -26,7 +26,7 @@
 //!   weld's point pick saved (a spot's `point`, not the sheet its `area` pick names), else the
 //!   first other pick's, leader from above.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_kernel::{Body, Result};
 
 use crate::symbol_place as place;
@@ -45,7 +45,7 @@ const POINT_GROUP: &str = "point";
 
 /// Where a weld symbol's arrow lands and where its elbow sits, as the user left them. Both `None`:
 /// the arrow at the joint's middle and the elbow at the display's default place.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Placement {
     /// The elbow's offset from the arrow, mm, in the joint's frame ([`Tie::frame`]): along the run,
@@ -87,7 +87,7 @@ const FONT_NAME: usize = 200;
 
 /// The lettering of a weld symbol in the 3D view: the view's proportional font, its monospace one,
 /// or an installed font by its family name (the proportional one where that is not installed).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Font {
     Proportional,
@@ -99,7 +99,7 @@ pub enum Font {
 /// and as the design's default (`Document::weld_symbol_look`). A part left unset takes the
 /// design's default, then the view's own: the theme's text colour and body font, lines a tenth of
 /// the lettering height (ISO 3098-2 lettering B, as ISO 2553:2019 4.1 asks).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Look {
     /// sRGB.

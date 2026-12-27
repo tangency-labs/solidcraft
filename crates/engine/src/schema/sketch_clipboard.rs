@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::types::{Point2, SketchRef, StringList, present};
@@ -80,7 +80,7 @@ pub struct PasteParams {
 }
 
 /// What `sketch.copy` and `sketch.cut` return: what is on the clipboard.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Copied {
     /// How many curves, those of copied text included.
     pub curves: usize,
@@ -99,7 +99,7 @@ pub struct Copied {
 }
 
 /// What `sketch.paste` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Pasted {
     /// The new curves' ids.
     pub curves: Vec<String>,
@@ -139,7 +139,7 @@ pub struct ReplaceParams {
 }
 
 /// What `sketch.replace` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Replaced {
     /// The replaced sketch's feature id.
     pub sketch_id: u64,

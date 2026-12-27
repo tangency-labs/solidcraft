@@ -5,7 +5,7 @@
 //! (and the design's) to check.
 
 use schemars::{JsonSchema, Schema};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::motion::require;
@@ -17,7 +17,7 @@ fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T
 }
 
 /// What the helix is given besides where it starts and ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HelixInputParam {
     /// The turns (`turns`): the helix runs the face's height, or to the end point; the pitch follows.
@@ -29,7 +29,7 @@ pub enum HelixInputParam {
 }
 
 /// Which way the helix winds, seen from its start looking along the face's axis toward its end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HelixDirectionParam {
     /// Clockwise: a right-hand helix.
@@ -103,7 +103,7 @@ fn required(schema: &mut Schema) {
 }
 
 /// What `sketch.helix` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HelixResult {
     #[serde(flatten)]
     pub made: LinkMade,

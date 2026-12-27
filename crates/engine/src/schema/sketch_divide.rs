@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::config::NameList;
@@ -66,7 +66,7 @@ pub struct DivideParams {
 }
 
 /// What `sketch.point.divide` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DivideResult {
     /// The ids of the points added, per curve in order.
     pub points: Vec<String>,

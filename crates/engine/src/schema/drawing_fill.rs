@@ -1,10 +1,10 @@
 //! Authored sheet fills and the pattern snapshots they use.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::TypedContract;
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Boundary {
     pub outer: Vec<String>,
@@ -23,7 +23,7 @@ impl From<Boundary> for solidcraft_doc::WholeProfileBoundary {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Paint {
     Solid,
@@ -111,7 +111,7 @@ pub enum PatternImport {
     },
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Current,
@@ -119,7 +119,7 @@ pub enum Status {
     Failed,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Reading {
     pub fill: String,
     pub sheet: String,
@@ -131,13 +131,13 @@ pub struct Reading {
     pub reason: Option<String>,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Readings {
     pub drawing: String,
     pub fills: Vec<Reading>,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Family {
     pub angle: f64,
     pub origin: [f64; 2],
@@ -146,7 +146,7 @@ pub struct Family {
     pub dashes: Vec<f64>,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PatternReading {
     pub id: String,
     pub name: String,
@@ -154,32 +154,32 @@ pub struct PatternReading {
     pub families: Vec<Family>,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Patterns {
     pub drawing: String,
     pub patterns: Vec<PatternReading>,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeletedFill {
     pub drawing: String,
     pub fill: String,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeletedPattern {
     pub drawing: String,
     pub pattern: String,
 }
 
 /// Current certified whole-profile choices; identities are saved instead of indices.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Profiles {
     pub boundaries: Vec<Boundary>,
     pub uncertified: usize,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileChoices {
     pub drawing: String,
     pub sketch: String,

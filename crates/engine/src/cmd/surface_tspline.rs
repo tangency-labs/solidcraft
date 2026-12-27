@@ -372,13 +372,16 @@ fn write_fill(
     sewn: Option<Option<&Sewn>>,
     besides: &Besides,
 ) -> Result<Value> {
-    let saved = s.doc.feature(f.id).map(|x| serde_json::to_value(&x.kind)).transpose().map_err(|e| bad(cmd, e.to_string()))?;
+    let saved = s.doc.feature(f.id).map(|x| solidcraft_doc::json_layout::to_value(&x.kind)).transpose().map_err(|e| bad(cmd, e.to_string()))?;
     let was = |key: &str| saved.as_ref().and_then(|k| k.get(key));
     let mut set = serde_json::Map::new();
-    set.insert("definition".into(), whole(serde_json::to_value(definition).map_err(|e| bad(cmd, e.to_string()))?, was("definition")));
-    set.insert("start".into(), whole(serde_json::to_value(start).map_err(|e| bad(cmd, e.to_string()))?, was("start")));
+    set.insert(
+        "definition".into(),
+        whole(solidcraft_doc::json_layout::to_value(definition).map_err(|e| bad(cmd, e.to_string()))?, was("definition")),
+    );
+    set.insert("start".into(), whole(solidcraft_doc::json_layout::to_value(start).map_err(|e| bad(cmd, e.to_string()))?, was("start")));
     if let Some(sewn) = sewn {
-        set.insert("sewn".into(), serde_json::to_value(sewn).map_err(|e| bad(cmd, e.to_string()))?);
+        set.insert("sewn".into(), solidcraft_doc::json_layout::to_value(sewn).map_err(|e| bad(cmd, e.to_string()))?);
     }
     let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
     (edit.run)(s, &json!({"feature": f.id, "set": Value::Object(set)}))?;
@@ -851,7 +854,7 @@ fn shown(s: &Session, f: &Found) -> (Definition, Vec<bool>, Vec<TFlip>, Vec<TSea
 fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.tspline.net";
     let id = super::edit::feature_id(s, p.get("feature"), cmd)?;
-    serde_json::to_value(net(s, id)?).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(net(s, id)?).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A side of the sheet as a reply names it: `{chart, side}`.
@@ -892,9 +895,9 @@ impl Besides {
 /// changes the attachments, and say what it is now, with what the edit did besides (`besides`).
 fn write(s: &mut Session, cmd: &str, f: &Found, definition: &Definition, attached: Option<&[Attachment]>, besides: &Besides) -> Result<Value> {
     let mut set = serde_json::Map::new();
-    set.insert("definition".into(), serde_json::to_value(definition).map_err(|e| bad(cmd, e.to_string()))?);
+    set.insert("definition".into(), solidcraft_doc::json_layout::to_value(definition).map_err(|e| bad(cmd, e.to_string()))?);
     if let Some(attached) = attached {
-        set.insert("attached".into(), serde_json::to_value(attached).map_err(|e| bad(cmd, e.to_string()))?);
+        set.insert("attached".into(), solidcraft_doc::json_layout::to_value(attached).map_err(|e| bad(cmd, e.to_string()))?);
     }
     let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
     (edit.run)(s, &json!({"feature": f.id, "set": Value::Object(set)}))?;
@@ -913,7 +916,7 @@ fn reply(cmd: &str, f: &Found, definition: &Definition, besides: &Besides) -> Re
         side: besides.side.map(|(chart, side)| sheet_side(chart, side)),
         refitted: besides.refitted,
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Write `definition` and `attached` into feature `f`: with a side attached, the cage as the
@@ -1100,7 +1103,7 @@ fn read_weight_range(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (current, built_locks) = current_cage_locks(s, cmd, &f)?;
     let picked = picks(&current, &f.to_frame, &q.points, cmd)?;
-    serde_json::to_value(range_of(&current, &f.attached, built_locks.as_deref(), &picked, cmd)?).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(range_of(&current, &f.attached, built_locks.as_deref(), &picked, cmd)?).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The factors the weights of feature `id`'s control points `picked` (indices into the net's
@@ -1664,8 +1667,8 @@ fn with_layout(v: &mut Value, made: &TFilled<solidcraft_kernel::Body>, frame: &s
         })
         .collect::<Vec<TsplineFillSeam>>();
     if let Some(o) = v.as_object_mut() {
-        o.insert("layout".into(), serde_json::to_value(layout).map_err(|e| bad(cmd, e.to_string()))?);
-        o.insert("seams".into(), serde_json::to_value(seams).map_err(|e| bad(cmd, e.to_string()))?);
+        o.insert("layout".into(), solidcraft_doc::json_layout::to_value(layout).map_err(|e| bad(cmd, e.to_string()))?);
+        o.insert("seams".into(), solidcraft_doc::json_layout::to_value(seams).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(())
 }
@@ -1768,7 +1771,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         text: solidcraft_doc::display_units::format_length(made.fit.worst, &s.doc.units, 6),
     };
     if let Some(o) = v.as_object_mut() {
-        o.insert("fit".into(), serde_json::to_value(fit).map_err(|e| bad(cmd, e.to_string()))?);
+        o.insert("fit".into(), solidcraft_doc::json_layout::to_value(fit).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(v)
 }

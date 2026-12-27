@@ -90,5 +90,5 @@ fn callout(s: &mut Session, p: &Value) -> Result<Value> {
             reply.reason = Some(reason.clone());
         }
     }
-    serde_json::to_value(&reply).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(&reply).map_err(|e| bad(CMD, e.to_string()))
 }

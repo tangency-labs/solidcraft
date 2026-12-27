@@ -1,8 +1,8 @@
 //! Explicit finite-depth CPU opaque and certified dielectric path transport. Absence preserves the legacy producer.
 use super::{ErrorCode, JobError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CpuPathOptions {
     /// Number of shaded opaque surfaces, Glass boundaries and medium collisions, including the first event.

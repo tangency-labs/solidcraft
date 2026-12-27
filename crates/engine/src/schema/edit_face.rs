@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::check::whole;
@@ -381,7 +381,7 @@ pub enum MovedPoints {
 
 /// What `surface.edit_face` returns: [`FeatureResult`]'s fields, plus the face edited and the
 /// field kept.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EditFaceResult {
     #[serde(flatten)]
     pub feature: FeatureResult,

@@ -16,7 +16,7 @@ const MAX_REPLAY_CELLS: usize = 2048;
 /// A deliberately small initial slice. Native checks accept the full design
 /// context. An independent Form never reads that context when an explicit
 /// numeric tolerance is supplied.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserCheck {
     definition: doc::forms::Definition,

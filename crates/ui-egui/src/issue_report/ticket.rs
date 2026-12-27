@@ -381,7 +381,7 @@ pub fn step(id: &str, params: Option<&Value>, error: Option<&str>, home: Option<
         }
         return s;
     }
-    if serde_json::to_string(p).map_or(usize::MAX, |t| t.len()) > MAX_STEP_PARAMS {
+    if solidcraft_engine::doc::json_layout::to_compact_json(p).map_or(usize::MAX, |t| t.len()) > MAX_STEP_PARAMS {
         s["params_omitted"] = json!(true);
         return s;
     }

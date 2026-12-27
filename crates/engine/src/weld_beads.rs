@@ -95,7 +95,7 @@ fn same_weld(saved: &WeldSettings, asked: &WeldSettings) -> bool {
         for pick in s.picks.values_mut().flatten() {
             (pick.name, pick.from_edges, pick.source) = (None, None, None);
         }
-        serde_json::to_value(s).ok()
+        solidcraft_doc::json_layout::to_value(s).ok()
     };
     plain(saved).zip(plain(asked)).is_some_and(|(a, b)| alike(&a, &b))
 }

@@ -1169,7 +1169,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     let saved_paths: Vec<String> = saved.iter().map(|s| s.path.clone()).collect();
     report_save_all(app, &replies, &saved_paths, &skipped_entries, &errors, 0);
     let result = SaveAllResult { saved_count: saved.len(), skipped_count: skipped.len(), saved, skipped, param_warnings: Vec::new() };
-    serde_json::to_value(result).map_err(|e| format!("file.save_all: {e}"))
+    solidcraft_engine::doc::json_layout::to_value(result).map_err(|e| format!("file.save_all: {e}"))
 }
 
 /// The refusal a plain-JSON save of this design gets, with the path it was going to.

@@ -34,7 +34,7 @@ pub mod math;
 mod model;
 mod system;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Vec3;
 
@@ -94,7 +94,7 @@ pub enum DynamicsError {
 pub type Result<T> = std::result::Result<T, DynamicsError>;
 
 /// A body's state at one time (world).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct BodyState {
     /// Centre of mass (mm).
     pub position: Vec3,
@@ -114,7 +114,7 @@ pub struct BodyState {
 }
 
 /// A joint's state at one time.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct JointResult {
     /// The joint's values ([`JointKind::values`]; radians and mm). A ball joint gives B's turn
     /// from A as a rotation vector in A's frame.
@@ -144,7 +144,7 @@ impl JointResult {
 }
 
 /// Energies at one time (kg·mm²/s² = µJ).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Energy {
     pub kinetic: f64,
     /// Potential energy of gravity, zero at the world origin.
@@ -171,7 +171,7 @@ impl Energy {
 }
 
 /// The system at one output time.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Sample {
     /// Time (s).
     pub time: f64,
@@ -187,7 +187,7 @@ pub struct Sample {
 }
 
 /// What a run did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Stats {
     /// Accepted steps.
     pub steps: usize,
@@ -200,7 +200,7 @@ pub struct Stats {
 }
 
 /// A run's result: the samples at t = 0, one output interval, two, … up to the duration.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Trajectory {
     pub samples: Vec<Sample>,
     pub stats: Stats,

@@ -637,7 +637,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(CMD, "`every_placement` must be true or false")),
     };
     let r = s.mass_properties_listing(every_placement)?;
-    serde_json::to_value(r).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(r).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(test)]

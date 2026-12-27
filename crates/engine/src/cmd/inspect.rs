@@ -305,7 +305,7 @@ pub(crate) fn encloses_volume(body: &solidcraft_kernel::Body) -> bool {
 }
 
 pub fn measure_json(b: &solidcraft_doc::ModelBody) -> Value {
-    serde_json::to_value(measure_sheet(b, None)).unwrap_or_default()
+    solidcraft_doc::json_layout::to_value(measure_sheet(b, None)).unwrap_or_default()
 }
 
 pub(super) fn measure_body(
@@ -366,7 +366,7 @@ fn count(n: usize) -> i64 {
 /// A reply as JSON: the commands build their replies from the types their output schemas
 /// describe, so the two can't drift apart.
 fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 impl BodyMeasurement {
@@ -692,7 +692,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
         .constraints
         .iter()
         .map(|c| {
-            let mut kind = match serde_json::to_value(&c.kind) {
+            let mut kind = match solidcraft_doc::json_layout::to_value(&c.kind) {
                 Ok(Value::Object(kind)) => kind,
                 _ => Default::default(),
             };
@@ -772,14 +772,14 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
         planar_dof: ss.report.dof,
         failing: ss.report.failing.clone(),
         // The 3D constraints' solve (#10608): its freedoms are in `dof`, its failures here.
-        wires_solve: serde_json::to_value(&ss.report.wires).unwrap_or_default(),
+        wires_solve: solidcraft_doc::json_layout::to_value(&ss.report.wires).unwrap_or_default(),
         // As the planar constraints are listed: a dimension's parameter expression, and an angle in
         // degrees beside the stored radians.
         wire_constraints: Value::Array(
             sk.wire_constraints
                 .iter()
                 .map(|c| {
-                    let mut v = serde_json::to_value(c).unwrap_or_default();
+                    let mut v = solidcraft_doc::json_layout::to_value(c).unwrap_or_default();
                     if let Some(o) = v.as_object_mut() {
                         if let Some(p) = &c.param {
                             o.insert("expression".into(), json!(s.doc.param(p).map(|x| x.expr.clone())));
@@ -797,7 +797,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
         constraints,
         profiles,
         profiles_3d,
-        links: serde_json::to_value(&sk.links).unwrap_or_default(),
+        links: solidcraft_doc::json_layout::to_value(&sk.links).unwrap_or_default(),
         wires,
         visible: crate::view::sketch_shown(s, id),
         param_warnings: Vec::new(),
@@ -868,7 +868,9 @@ fn revision(s: &mut Session, _p: &Value) -> Result<Value> {
 /// not imported.
 fn geometry_defects(s: &Session) -> Vec<GeometryDefect> {
     use solidcraft_doc::import_defects;
-    let kind = |k: solidcraft_doc::kernel::IssueKind| serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let kind = |k: solidcraft_doc::kernel::IssueKind| {
+        solidcraft_doc::json_layout::to_value(k).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+    };
     let st = s.model.state();
     let mut out: Vec<GeometryDefect> = st
         .bodies
@@ -1081,7 +1083,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             };
             // A summary that stands in for the sketch's contents (the compact MCP inspect_design).
             if with_counts {
-                v.plane = Some(serde_json::to_value(ss.plane).unwrap_or_default());
+                v.plane = Some(solidcraft_doc::json_layout::to_value(ss.plane).unwrap_or_default());
                 v.points = Some(ss.sketch.points.len());
                 v.constraints = Some(ss.sketch.constraints.len());
             }
@@ -1111,7 +1113,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             truncated,
             sketches,
             defects: geometry_defects(s),
-            selection: serde_json::to_value(&s.selection).unwrap_or_default(),
+            selection: solidcraft_doc::json_layout::to_value(&s.selection).unwrap_or_default(),
             undo: s.undo.len(),
             redo: s.redo.len(),
             undo_history: if history { history_steps(&s.undo, s.history_part()) } else { Vec::new() },
@@ -1159,7 +1161,7 @@ pub(super) fn edge_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelEdge>>
 }
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Read the existing exact classifier; face choice and normal evaluation also stay in the kernel.
@@ -1378,7 +1380,7 @@ fn describe(s: &mut Session, p: &Value) -> Result<Value> {
         output: spec.output.map(|f| crate::schema::published_output_schema(spec.id, f)),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -1498,7 +1500,7 @@ const REPLACE_CONTRACT: TypedContract<AppearanceReplaceParams> = TypedContract::
 
 /// An appearance command's reply, built from its schema's type so the two can't drift apart.
 fn appearance_reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(r).map_err(|e| bad(cmd, e.to_string()))
 }
 
 pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {

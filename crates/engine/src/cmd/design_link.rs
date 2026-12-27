@@ -15,7 +15,6 @@ use std::path::{Component as PathPart, Path, PathBuf};
 use std::sync::Arc;
 
 use schemars::JsonSchema;
-use serde::Serialize;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::{DesignLink, Document, FeatureKind};
 use solidcraft_sketch::LinkSource;
@@ -699,7 +698,7 @@ pub fn component_link_open_warning(doc: &Document, path: &str) -> Option<String>
 /// apart; whether a design that was read is [`LinkState::UpToDate`] or [`LinkState::OutOfDate`]
 /// is the link's own comparison. A design a newer SolidCraft saved is not a state of its own: it
 /// opens, and its `newer_file` says what this build couldn't read (#12166).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkState {
     /// The file holds what the link last took from it.

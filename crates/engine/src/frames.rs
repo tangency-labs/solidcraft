@@ -2351,7 +2351,7 @@ fn map_local_with_input(
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {
-            out[key] = serde_json::to_value(reference).ok()?;
+            out[key] = solidcraft_doc::json_layout::to_value(reference).ok()?;
         }
         return Some(out);
     }
@@ -2366,7 +2366,7 @@ fn map_local_with_input(
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &kind else { return None };
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
-            out[key] = serde_json::to_value(reference).ok()?;
+            out[key] = solidcraft_doc::json_layout::to_value(reference).ok()?;
         }
         return Some(out);
     }
@@ -2380,12 +2380,12 @@ fn map_local_with_input(
         let mut out = params.clone();
         match def {
             // The one parameter that is a list.
-            solidcraft_doc::construct::PointDef::Average { points } => out["points"] = serde_json::to_value(points).ok()?,
+            solidcraft_doc::construct::PointDef::Average { points } => out["points"] = solidcraft_doc::json_layout::to_value(points).ok()?,
             // Its position and chain are not in the world: they stay as given.
-            solidcraft_doc::construct::PointDef::AlongPath { path, .. } => out["path"] = serde_json::to_value(path).ok()?,
+            solidcraft_doc::construct::PointDef::AlongPath { path, .. } => out["path"] = solidcraft_doc::json_layout::to_value(path).ok()?,
             _ => {
                 for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
-                    out[key] = serde_json::to_value(reference).ok()?;
+                    out[key] = solidcraft_doc::json_layout::to_value(reference).ok()?;
                 }
             }
         }
@@ -2911,7 +2911,7 @@ fn read_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, para
     if rows.is_empty() || params.get("world").and_then(Value::as_bool) == Some(true) {
         return ReadVectors::default();
     }
-    let (Ok(saved), Some(inner)) = (serde_json::to_value(kind), params.get("params")) else { return ReadVectors::default() };
+    let (Ok(saved), Some(inner)) = (solidcraft_doc::json_layout::to_value(kind), params.get("params")) else { return ReadVectors::default() };
     // The pattern, the sweeps and these surfaces take their vectors from the world into the
     // component themselves, after this mapping.
     let constructor_maps = matches!(cmd, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.sweep") || picks_stay_world(cmd);

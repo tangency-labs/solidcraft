@@ -6,7 +6,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -74,7 +74,7 @@ pub struct FileLocksParams {
 }
 
 /// What `file.locks` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FileLocksResult {
     /// The folder that was listed, as given.
     pub folder: String,
@@ -96,7 +96,7 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// One lock file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LockEntry {
     /// The lock file's path.
     pub path: String,
@@ -125,7 +125,7 @@ pub struct LockEntry {
 }
 
 /// What a lock file says about the app that wrote it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LockOwner {
     /// The computer's name.
     pub host: String,

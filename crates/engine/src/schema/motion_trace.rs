@@ -12,7 +12,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use solidcraft_geom::Vec3Geom as _;
@@ -218,7 +218,7 @@ fn sketch_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// How a trace went, as both Motion Trace and Keep Motion Trace report it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TraceRun {
     /// The traced occurrence, by name ("root" for the root).
     pub occurrence: String,
@@ -237,7 +237,7 @@ pub struct TraceRun {
 }
 
 /// What `motion.trace` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionTraced {
     #[serde(flatten)]
     pub run: TraceRun,
@@ -249,7 +249,7 @@ pub struct MotionTraced {
 }
 
 /// What `motion.trace.keep` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionTraceKept {
     #[serde(flatten)]
     pub run: TraceRun,
@@ -268,7 +268,7 @@ pub struct MotionTraceKept {
 }
 
 /// What `motion.trace.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionTraceEdited {
     /// The trace's sketch, by id.
     pub sketch: u64,

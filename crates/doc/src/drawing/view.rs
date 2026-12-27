@@ -76,7 +76,7 @@ pub const MAX_PATH_IDS: usize = 4_096;
 pub const MAX_BODY_NAME: usize = 128;
 
 /// One view of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
     #[serde(with = "crate::ids")]
@@ -121,7 +121,7 @@ pub struct View {
 /// Parallel breaks owned by one view. Coordinates are absolute model millimetres on its
 /// unbroken, unturned view plane, before scaling and sheet placement. Gaps are paper millimetres
 /// along `shortening_axis`; neither model measurements nor a child's projection change.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewBreaks {
     /// Cut-line angle, anticlockwise in radians on the unbroken plane.
@@ -168,7 +168,7 @@ fn read_break_bands<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::r
 }
 
 /// Automatic centre marks on a view. Only the rule and exclusions are saved; the marks are derived.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoMarks {
     /// Persistent source edges excluded from this view. Lost references remain here.
@@ -198,7 +198,7 @@ pub const SCALE_WORDS: &str = "drawing.paper.view_label.scale";
 /// A view's label (#13044): its letter, which a section line, a detail's circle or a note names the
 /// view by, and what it prints. Made when the view is given its letter, then typed over; drawn while
 /// the view needs it ([`View::needs_letter`]) and it is `shown`, above the view unless moved.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewLabel {
     /// One to [`MAX_LETTERS`] capitals A to Z.
@@ -256,7 +256,7 @@ fn is_yes(v: &bool) -> bool {
 }
 
 /// How a drawing gives its views their letters ([`Drawing::give_letter`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ViewLetters {
     /// Whether a letter a deleted view held is given again (the default), or never.
@@ -299,7 +299,7 @@ impl ViewLetters {
 }
 
 /// What a view draws, and from where.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewKind {
     /// The design of `source`, seen from `view`.
@@ -428,7 +428,7 @@ impl ViewKind {
 }
 
 /// The diagonal of its parent a pictorial view sits on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Diagonal {
     AboveRight,
@@ -453,7 +453,7 @@ impl Diagonal {
 
 /// Where a view made from a parent sits by it, by the eight names `drawing.view.projected` takes:
 /// a side (a projected view) or a diagonal (a pictorial view). Read and written as the plain name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(untagged)]
 pub enum Beside {
     Side(ProjectedSide),
@@ -564,7 +564,7 @@ pub fn check_flat_body(body: &str) -> Result<()> {
 }
 
 /// Where a view's centre sits on its sheet, in paper millimetres.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ViewPlace {
     /// At this point of the sheet.
@@ -692,7 +692,7 @@ pub fn kept_turn(degrees: f64) -> f64 {
 
 /// A detail view's region of its parent, in the parent's plane coordinates (model millimetres
 /// along the view's x and y), as saved.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum DetailBoundary {
     /// The disc of `radius` round `centre`.

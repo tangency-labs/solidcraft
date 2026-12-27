@@ -46,10 +46,10 @@ impl DerefMut for SavedAgingLayer {
 impl Serialize for SavedAgingLayer {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         self.validate().map_err(serde::ser::Error::custom)?;
-        let mut value = serde_json::to_value(self.parameters).map_err(serde::ser::Error::custom)?;
+        let mut value = crate::json_layout::to_value(self.parameters).map_err(serde::ser::Error::custom)?;
         if let Some(target) = &self.target {
             let object = value.as_object_mut().ok_or_else(|| serde::ser::Error::custom("aging parameters are not an object"))?;
-            object.insert("target".into(), serde_json::to_value(target).map_err(serde::ser::Error::custom)?);
+            object.insert("target".into(), crate::json_layout::to_value(target).map_err(serde::ser::Error::custom)?);
         }
         value.serialize(serializer)
     }
@@ -73,7 +73,7 @@ impl<'de> Deserialize<'de> for SavedAgingLayer {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct SavedAgingStack(Vec<SavedAgingLayer>);
 impl SavedAgingStack {

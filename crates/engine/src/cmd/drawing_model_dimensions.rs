@@ -156,7 +156,7 @@ fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     let result = FromModelResult { added, skipped, param_warnings: Vec::new() };
-    serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// `measure` placed on `view` as `drawing.dimension.add` places a dimension, when its view draws

@@ -153,7 +153,7 @@ pub(super) fn dissolved_layout(mut layout: Layout, edges: &[[usize; 2]]) -> Resu
 }
 
 /// One free-edge collapse expressed on the unchanged source chart.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundaryCollapse {
     pub face: usize,
@@ -166,7 +166,7 @@ pub struct BoundaryCollapse {
     pub parameters: [[f64; 2]; 3],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RetainedBoundaryCollapse {
     endpoints: [usize; 2],

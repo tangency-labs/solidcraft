@@ -1,7 +1,7 @@
 //! Contract and result type for Merge Lines, `cmd/sketch_merge_lines.rs` (#20317).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::config::NameList;
@@ -22,7 +22,7 @@ pub struct MergeLinesParams {
 }
 
 /// What `sketch.merge_lines` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MergeLinesResult {
     /// The id of the merged line: the first line given.
     pub line: String,

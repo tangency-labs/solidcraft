@@ -1,10 +1,9 @@
 //! Assemble mode's commands (`assemble.begin`, `assemble.finish`, `assemble.cancel`).
 
 use schemars::JsonSchema;
-use serde::Serialize;
 
 /// What `assemble.begin`, `assemble.finish` and `assemble.cancel` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModeResult {
     /// Whether Assemble mode is open now.
     pub assembling: bool,

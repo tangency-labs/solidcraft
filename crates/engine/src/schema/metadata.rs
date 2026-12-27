@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/metadata.rs`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Read the design's properties: its `metadata` object as saved, and SolidCraft's own design
@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 pub struct MetadataParams {}
 
 /// What `document.metadata` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MetadataResult {
     /// The design's metadata object as saved, other tools' keys included.
     pub metadata: Map<String, Value>,
@@ -43,7 +43,7 @@ pub struct MetadataSetParams {
 }
 
 /// What `document.metadata.set` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MetadataSetResult {
     /// The design's metadata object after the change.
     pub metadata: Map<String, Value>,
@@ -68,7 +68,7 @@ pub struct MetadataRemoveParams {
 }
 
 /// What `document.metadata.remove` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MetadataRemoveResult {
     /// The design's metadata object after the change.
     pub metadata: Map<String, Value>,

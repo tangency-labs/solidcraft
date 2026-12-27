@@ -18,7 +18,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{DeserializeOwned, Error as _};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use solidcraft_render::job::JobId;
 use solidcraft_render::job::presentation::Presentation;
@@ -34,7 +34,7 @@ fn as_handler<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T,
 
 /// A render job's identity, as `render.start` returns it and the render crate's `JobId` reads
 /// it: `{session, serial, generation}`, each a whole number, and no other key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(transparent)]
 pub struct Job(pub JobId);
 
@@ -192,7 +192,7 @@ impl JsonSchema for PresentationParam {
 /// The handler reads it as this type.
 // The variants have no doc comments on purpose: with them, schemars publishes `oneOf` and
 // `const` instead of a plain `enum`, which the schema checks in the tests don't read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     #[default]
@@ -235,7 +235,7 @@ pub struct ExportParams {
 /// Where a job is. It has finished once `cancelled`, `completed` (its image is done) or
 /// `failed` (see `error`).
 // No doc comments on the variants, so the schema is a plain `enum` (see `ExportFormat`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobPhase {
     Queued,
@@ -249,7 +249,7 @@ pub enum JobPhase {
 }
 
 /// A job's progress.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct JobProgress {
     pub phase: JobPhase,
     /// The work done, of `total`, in the job's own units (passes or tiles).
@@ -258,7 +258,7 @@ pub struct JobProgress {
 }
 
 /// Why a job failed.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct JobFailure {
     /// The kind of failure, in snake_case: `invalid_request`, `limit_exceeded`, `cancelled`,
     /// `not_completed` and others.
@@ -267,7 +267,7 @@ pub struct JobFailure {
 }
 
 /// A finished image.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct Frame {
     /// The job that made it.
     pub job: Job,
@@ -291,7 +291,7 @@ pub struct Frame {
 
 /// A render job's status: what Render Progress gives for a job, and what Cancel Render and
 /// Regrade Linear Master return.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct JobState {
     pub job: Job,
     /// The design revision its scene was captured from.
@@ -325,7 +325,7 @@ pub struct JobState {
 }
 
 /// Render Progress for a job: its status and the shot queue.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct JobProgressReply {
     #[serde(flatten)]
     pub state: JobState,
@@ -333,7 +333,7 @@ pub struct JobProgressReply {
 }
 
 /// Render Progress without a job: the shot queue only.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct QueueReply {
     pub queue: RenderQueueState,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -342,7 +342,7 @@ pub struct QueueReply {
 }
 
 /// What `render.status` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum RenderProgress {
     // Boxed: a job's status is far larger than the queue alone (clippy::large_enum_variant).
@@ -351,7 +351,7 @@ pub enum RenderProgress {
 }
 
 /// Cancel Render while the shot queue is still preparing its first job, before it has one.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PreparationCancelled {
     /// Always true.
     pub preparing: bool,
@@ -365,7 +365,7 @@ pub struct PreparationCancelled {
 
 /// What `render.cancel` returns: the job's status once asked to stop (a job that had finished
 /// is unchanged), or, while the shot queue prepares its first job, that preparation stopping.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum RenderCancelled {
     // Boxed, as in `RenderProgress`.
@@ -374,7 +374,7 @@ pub enum RenderCancelled {
 }
 
 /// What `render.result.pin` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ResultPinned {
     /// The selected result's image, or `null` when the selection was cleared.
     pub frame: Option<Frame>,
@@ -384,7 +384,7 @@ pub struct ResultPinned {
 }
 
 /// What `render.result.copy` returns. The app copies the image; a script gets its frame only.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImageCopied {
     pub frame: Frame,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -393,7 +393,7 @@ pub struct ImageCopied {
 }
 
 /// What `render.export` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImageExported {
     pub job: Job,
     /// The file written, as given.

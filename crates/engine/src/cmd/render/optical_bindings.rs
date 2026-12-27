@@ -33,7 +33,7 @@ fn resolve_each<T>(
 
 pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &OpticalBindings, command: &str) -> Result<Vec<super::transmission::Override>> {
     resolve_each(s, scene, bindings, command, |index, name, optics| {
-        let mut value = serde_json::to_value(optics).map_err(|e| bad(command, e.to_string()))?;
+        let mut value = solidcraft_doc::json_layout::to_value(optics).map_err(|e| bad(command, e.to_string()))?;
         value["body_index"] = json!(index);
         value["body_name"] = json!(name);
         serde_json::from_value(value).map_err(|e| bad(command, e.to_string()))

@@ -138,7 +138,7 @@ pub struct SourceParam {
 /// One body of a part a view leaves out (#22107): the occurrences that place it, from the design's root
 /// (`[]`, the default, for the design's own bodies), and its definition's body name, as
 /// `drawing.view.inspect` lists the bodies a view draws.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct HiddenBodyParam {
@@ -186,7 +186,7 @@ impl JsonSchema for ViewParam {
         "DrawingView".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let names: Vec<Value> = NamedView::ALL.iter().filter_map(|v| serde_json::to_value(v).ok()).chain([json!("iso")]).collect();
+        let names: Vec<Value> = NamedView::ALL.iter().filter_map(|v| solidcraft_doc::json_layout::to_value(v).ok()).chain([json!("iso")]).collect();
         let vector = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
         json_schema!({
             "description": "Which way the view looks: a named view (front when not given; iso is iso_front_right), or {direction, up, origin?}: the line of sight, the way up the paper (not along the direction) and the point the view's plane passes through (the world origin when not given).",
@@ -227,7 +227,7 @@ impl JsonSchema for StyleParam {
         "VisualStyle".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let names: Vec<Value> = VisualStyle::ALL.iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
+        let names: Vec<Value> = VisualStyle::ALL.iter().filter_map(|s| solidcraft_doc::json_layout::to_value(s).ok()).collect();
         json_schema!({
             "description": "How the model draws: visible (the default), visible_hidden, shaded, shaded_visible, shaded_visible_hidden or unlit_visible (assigned colours without lighting, with visible edges).",
             "type": "string",
@@ -515,7 +515,7 @@ impl JsonSchema for ChordParam {
 }
 
 /// The page the view fits on: its size, the way it lies and its picture resolution.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(default, deny_unknown_fields)]
 pub struct SheetParam {
     pub size: SheetSize,
@@ -534,7 +534,7 @@ impl JsonSchema for SheetParam {
         "SnapshotSheet".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let papers: Vec<Value> = PaperSize::ALL.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
+        let papers: Vec<Value> = PaperSize::ALL.iter().filter_map(|p| solidcraft_doc::json_layout::to_value(p).ok()).collect();
         let sides = json!({"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 2, "maxItems": 2});
         let standard = json!({"type": "object", "properties": {"standard": {"type": "string", "enum": papers}}, "required": ["standard"], "additionalProperties": false});
         let custom = json!({
@@ -579,7 +579,7 @@ impl JsonSchema for ViewIdParam {
 
 /// Where a saved view's centre sits on its sheet, in paper millimetres. Like the parameter types
 /// above, it reads and writes as the record's own [`ViewPlace`] and is there for its schema.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(transparent)]
 pub struct PlaceParam(pub ViewPlace);
 
@@ -768,7 +768,7 @@ pub struct LabelSet {
 }
 
 /// A view's label as inspect answers it (#13044).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LabelResult {
     pub letter: String,
     /// The words before its letter as the sheet prints them: built-in words in the drawing's language.
@@ -792,7 +792,7 @@ pub struct LabelResult {
 }
 
 /// Where a setting's value comes from.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FromResult {
     This,
@@ -816,7 +816,7 @@ pub struct SettingResult<T> {
 }
 
 /// A saved view's settings.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SettingsResult {
     pub scale: SettingResult<String>,
     pub visual_style: SettingResult<String>,
@@ -847,7 +847,7 @@ pub struct SettingsResult {
 }
 
 /// A view's configuration as inspect shows it: the setting, and what it draws.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ConfigurationResult {
     #[serde(flatten)]
     pub setting: SettingResult<Value>,
@@ -862,14 +862,14 @@ pub struct ConfigurationResult {
 }
 
 /// A row of the design's configuration table as a view draws it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawnRowResult {
     pub id: u64,
     pub name: String,
 }
 
 /// A view's position as inspect shows it: the setting, and for a position of its own what it draws.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PoseResult {
     #[serde(flatten)]
     pub setting: SettingResult<Value>,
@@ -878,7 +878,7 @@ pub struct PoseResult {
 }
 
 /// A view's overlays as inspect shows them (#13048): the setting, and what each draws, in its order.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OverlaysResult {
     #[serde(flatten)]
     pub setting: SettingResult<Value>,
@@ -886,7 +886,7 @@ pub struct OverlaysResult {
 }
 
 /// What a position of a view's assembly draws, for one other than the design's own placement.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PositionResult {
     /// The joints it draws, at the values they take once driven (a value past a limit draws at the
     /// limit), in degrees and mm. Empty when the joints can't be driven.
@@ -902,7 +902,7 @@ pub struct PositionResult {
 }
 
 /// A motion study's step as a view draws it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudyStepResult {
     pub id: u64,
     pub name: String,
@@ -910,7 +910,7 @@ pub struct StudyStepResult {
 }
 
 /// One joint as a view in a position of its own draws it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawnJointResult {
     pub joint: u64,
     pub name: String,
@@ -918,7 +918,7 @@ pub struct DrawnJointResult {
 }
 
 /// The values a window offers for a view's settings.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChoicesResult {
     pub visual_style: Vec<String>,
     /// The preset scales, largest first: ISO 5455's, with 1.5:1, 1:3, 1:4, 1:6 and 1:8.
@@ -926,7 +926,7 @@ pub struct ChoicesResult {
 }
 
 /// One body a view's design places, as `drawing.view.inspect` lists it (#22107).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ViewBodyResult {
     /// The occurrences that place it, from the design's root: `[]` for the design's own bodies.
     pub path: Vec<u64>,
@@ -938,7 +938,7 @@ pub struct ViewBodyResult {
 }
 
 /// What `drawing.view.inspect` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectResult {
     pub view: String,
     pub sheet: String,
@@ -1019,7 +1019,7 @@ pub struct InspectResult {
 }
 
 /// What `drawing.view.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EditResult {
     pub view: String,
     /// The fields the edit changed.
@@ -1065,7 +1065,7 @@ pub struct StandardParams {
 }
 
 /// What `drawing.view.standard` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StandardResult {
     /// The main view, a base view.
     pub view: String,
@@ -1121,7 +1121,7 @@ pub struct ViewMoveParams {
 }
 
 /// What `drawing.view.move` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ViewMoveResult {
     pub view: String,
     /// Its place now.
@@ -1390,7 +1390,8 @@ impl JsonSchema for SideParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let sides = ProjectedSide::ALL.map(Beside::Side).into_iter();
-        let names: Vec<Value> = sides.chain(Diagonal::ALL.map(Beside::Diagonal)).filter_map(|s| serde_json::to_value(s).ok()).collect();
+        let names: Vec<Value> =
+            sides.chain(Diagonal::ALL.map(Beside::Diagonal)).filter_map(|s| solidcraft_doc::json_layout::to_value(s).ok()).collect();
         json_schema!({
             "description": "Where it sits by its parent: left, right, above or below for a projected view (the drawing's projection says which side of the model it shows), or above_right, above_left, below_right or below_left for a pictorial view on that diagonal (isometric unless an axonometry is given).",
             "type": "string",
@@ -1400,7 +1401,7 @@ impl JsonSchema for SideParam {
 }
 
 /// Which axonometry a pictorial view is (ISO 5456-3 §5).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct AxonometryParam(pub Axonometry);
 
@@ -1439,7 +1440,7 @@ pub struct ProjectionForParams {
 }
 
 /// What `drawing.view.projection_for` returns: the view `drawing.view.projected` would make there.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProjectionForResult {
     /// `orthographic` (a projected view, lined up), `pictorial` (a pictorial view, placed apart) or
     /// `none`.
@@ -1500,7 +1501,7 @@ pub enum DetailBoundaryParam {
 }
 
 /// A detail's region as `drawing.view.inspect` reports it, in the form `boundary` takes.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DetailBoundaryResult {
     Circle { centre: [f64; 2], radius: f64 },
@@ -1576,7 +1577,7 @@ impl JsonSchema for SectionKindParam {
         "SectionKind".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let names: Vec<Value> = SectionKind::ALL.iter().filter_map(|k| serde_json::to_value(k).ok()).collect();
+        let names: Vec<Value> = SectionKind::ALL.iter().filter_map(|k| solidcraft_doc::json_layout::to_value(k).ok()).collect();
         json_schema!({
             "description": "full: one straight cut; half: a cut to the middle that turns away from its arrows; offset: a stepped cut; aligned is refused as not supported yet.",
             "type": "string",
@@ -1595,7 +1596,7 @@ impl JsonSchema for ArrowSideParam {
         "ArrowSide".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let names: Vec<Value> = ArrowSide::ALL.iter().filter_map(|a| serde_json::to_value(a).ok()).collect();
+        let names: Vec<Value> = ArrowSide::ALL.iter().filter_map(|a| solidcraft_doc::json_layout::to_value(a).ok()).collect();
         json_schema!({
             "description": "The side of the line, walked from its first point, its arrows point to: the side kept and seen.",
             "type": "string",
@@ -1606,7 +1607,7 @@ impl JsonSchema for ArrowSideParam {
 
 /// What `drawing.view.base`, `drawing.view.projected`, `drawing.view.auxiliary`, `drawing.view.flat` and
 /// `drawing.view.section` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreateResult {
     /// The new view.
     pub view: String,
@@ -1630,7 +1631,7 @@ pub struct CreateResult {
 }
 
 /// What `drawing.view.move_to_sheet` and `drawing.view.copy_to_sheet` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ToSheetResult {
     /// The view moved, or its copy.
     pub view: String,
@@ -1645,7 +1646,7 @@ pub struct ToSheetResult {
 }
 
 /// A view whose boundary leaves its sheet's drawing space, and where it sits.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OutsideResult {
     pub view: String,
     pub boundary_mm: BoxResult,
@@ -1656,7 +1657,7 @@ pub struct OutsideResult {
 }
 
 /// A view's extents on its own plane, in model millimetres.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExtentsResult {
     pub min: [f64; 2],
     pub max: [f64; 2],
@@ -1671,7 +1672,7 @@ pub struct ExtentsResult {
 }
 
 /// A view's picture: the pixel grid of its boundary at the sheet's dpi, rounded outward.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PictureResult {
     pub pixels: [u32; 2],
     pub dpi: f64,
@@ -1679,14 +1680,14 @@ pub struct PictureResult {
 }
 
 /// A box on the sheet, in paper millimetres.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoxResult {
     pub min: [f64; 2],
     pub max: [f64; 2],
 }
 
 /// The scale the view was drawn at.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScaleResult {
     pub text: String,
     pub factor: f64,
@@ -1695,7 +1696,7 @@ pub struct ScaleResult {
 }
 
 /// The view's basis as resolved: its name when it has one, the line of sight and the paper axes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ViewResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub named: Option<String>,
@@ -1706,7 +1707,7 @@ pub struct ViewResult {
 }
 
 /// What the view was drawn from.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SourceResult {
     pub bodies: usize,
     /// Whether the timeline marker is at the end; otherwise the view shows the rolled-back model.
@@ -1714,7 +1715,7 @@ pub struct SourceResult {
 }
 
 /// One source's lines in a view: a placed body's edge or silhouette.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LineResult {
     /// The occurrences that place its body, from the design's root.
     pub occurrence: Vec<u64>,
@@ -1727,7 +1728,7 @@ pub struct LineResult {
 }
 
 /// One cosmetic thread's lines in a view.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThreadResult {
     /// The occurrences that place its body, from the design's root.
     pub occurrence: Vec<u64>,
@@ -1739,7 +1740,7 @@ pub struct ThreadResult {
 }
 
 /// A run of a thread line at one visibility, in paper millimetres.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThreadPieceResult {
     /// `root`: the root diameter's line, drawn thin (a three-quarter arc seen end on); `limit`: the
     /// line across where the thread stops inside its face.
@@ -1751,7 +1752,7 @@ pub struct ThreadPieceResult {
 
 /// What drew a line: an edge of the body (as `model.edges` numbers them), or a silhouette across
 /// one of its faces.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LineSourceResult {
     Edge { edge: usize, tangent: bool },
@@ -1768,7 +1769,7 @@ impl From<solidcraft_kernel::hlr::Source> for LineSourceResult {
 }
 
 /// A run of a line at one visibility, on the sheet.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PieceResult {
     /// `visible` or `hidden`.
     pub visibility: &'static str,
@@ -1778,7 +1779,7 @@ pub struct PieceResult {
 
 /// A segment of a piece in paper millimetres: a line, or an arc from `start` sweeping `sweep`
 /// radians (counter-clockwise when positive).
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct PathSegResult(pub Seg2);
 
@@ -1799,7 +1800,7 @@ impl JsonSchema for PathSegResult {
 
 /// How closely a piece follows the true projected curve, on paper: `analytic`, `bounded` by
 /// `max_deviation_mm`, or `sampled` (measured at its points only, `max_sample_deviation_mm`).
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct AccuracyResult(pub CurveAccuracy);
 
@@ -1820,7 +1821,7 @@ impl JsonSchema for AccuracyResult {
 }
 
 /// What a view's lines are and how they were made.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinesStatusResult {
     /// `exact` when no piece is sampled (analytic, or within a proven bound), else `approximate`.
     pub lines: &'static str,
@@ -1837,7 +1838,7 @@ pub struct LinesStatusResult {
 }
 
 /// What working out the lines cost, as the view DXF reports it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinesStatsResult {
     pub bodies: usize,
     pub shared_meshes: usize,
@@ -1864,7 +1865,7 @@ impl From<Stats> for LinesStatsResult {
 
 /// A view's lines as a paper scene: the sheet's size and the view's one group of strokes (kind
 /// `view`, object 0), in paint order, in paper millimetres from the sheet's lower-left corner.
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct SceneResult(pub solidcraft_geom::paper::Scene);
 
@@ -1952,7 +1953,7 @@ pub(super) fn paper_scene_schema<S: JsonSchema>(generator: &mut SchemaGenerator,
         "additionalProperties": false
     });
     let items = if whole_sheet { json!({"anyOf": [stroke, fill, picture, text_item_schema(point.clone())]}) } else { stroke };
-    let kinds: Vec<Value> = kinds.iter().filter_map(|kind| serde_json::to_value(kind).ok()).collect();
+    let kinds: Vec<Value> = kinds.iter().filter_map(|kind| solidcraft_doc::json_layout::to_value(kind).ok()).collect();
     let group = json!({
         "type": "object",
         "properties": {"object": {"type": "integer", "minimum": 0}, "kind": {"enum": kinds}, "items": {"type": "array", "items": items}},
@@ -2045,7 +2046,7 @@ fn font_schema(ring: Value) -> Value {
 }
 
 /// What `drawing.view.snapshot` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SnapshotResult {
     pub view: ViewResult,
     pub scale: ScaleResult,
@@ -2080,7 +2081,7 @@ pub struct SnapshotResult {
 }
 
 /// A value read on a view.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeasurementResult {
     /// `linear`, `aligned`, `angle` or `radius`.
     pub kind: &'static str,

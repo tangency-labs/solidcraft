@@ -10,7 +10,7 @@
 //! - `surface` is passed on whole to `render.library.surface.prepare`, which checks it.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use solidcraft_doc::render_optics::OpticalMaterial;
 use solidcraft_doc::render_surface::RenderBodyTarget;
@@ -233,7 +233,7 @@ pub struct OpticsUnbindParams {
 }
 
 /// What `render.library.surface.bind` and `render.library.surface.unbind` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SurfaceBindingSaved {
     /// The render setup.
     pub name: String,
@@ -249,7 +249,7 @@ pub struct SurfaceBindingSaved {
 }
 
 /// What `render.optics.bind` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpticsBindingSaved {
     /// The render setup.
     pub name: String,
@@ -266,7 +266,7 @@ pub struct OpticsBindingSaved {
 }
 
 /// What `render.optics.unbind` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpticsUnbound {
     /// The render setup.
     pub name: String,

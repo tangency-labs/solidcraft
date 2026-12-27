@@ -1627,7 +1627,7 @@ read_params!(
 // Replies
 
 /// What `sketch.trim` removed from a curve, and what became of it.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum TrimOutcome {
     /// Nothing crossed the curve: it went whole.
@@ -1685,7 +1685,7 @@ impl TrimOutcome {
 }
 
 /// What `sketch.trim` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TrimResult {
     /// What was removed.
     pub result: TrimOutcome,
@@ -1700,7 +1700,7 @@ pub struct TrimResult {
 }
 
 /// What `sketch.trim.path` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TrimPathResult {
     /// Each trim's result, in the order the path crossed the pieces.
     pub trimmed: Vec<TrimOutcome>,
@@ -1722,7 +1722,7 @@ pub struct TrimPathResult {
 }
 
 /// What `sketch.break` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BreakResult {
     /// The curve's id and its new pieces' ids, in order along it.
     pub curves: Vec<String>,
@@ -1740,7 +1740,7 @@ pub struct BreakResult {
 }
 
 /// What `sketch.extend` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExtendResult {
     /// What moved or was made: the id of the point the line's end moved to or the new curve's
     /// id for one curve; the meeting point's id for two.
@@ -1772,7 +1772,7 @@ pub struct UsedUpLine {
 }
 
 /// What `sketch.fillet` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FilletResult {
     /// The arcs made, one per corner, in order.
     pub curves: Vec<String>,
@@ -1813,7 +1813,7 @@ pub struct FilletResult {
 }
 
 /// What the `sketch.chamfer.*` commands return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChamferResult {
     /// The lines made, one per corner, in order.
     pub curves: Vec<String>,
@@ -1835,7 +1835,7 @@ pub struct ChamferResult {
 }
 
 /// One side of an offset.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OffsetSide {
     /// The signed distance of this side, in mm.
     pub distance: f64,
@@ -1851,7 +1851,7 @@ pub struct OffsetSide {
 }
 
 /// What `sketch.offset` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OffsetResult {
     /// Every curve the offset made, side by side and instance by instance.
     pub curves: Vec<String>,
@@ -1882,7 +1882,7 @@ pub struct OffsetResult {
 }
 
 /// What `sketch.offset.break` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OffsetBreakResult {
     /// The curve that was named.
     pub curve: String,
@@ -1897,7 +1897,7 @@ pub struct OffsetBreakResult {
 }
 
 /// What `sketch.mirror` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MirrorResult {
     /// The copies of the curves, in order.
     pub curves: Vec<String>,
@@ -1915,7 +1915,7 @@ pub struct MirrorResult {
 }
 
 /// What `sketch.move` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MoveResult {
     /// The curves moved, or with `copy` the copies made, by id.
     pub curves: Vec<String>,
@@ -1944,7 +1944,7 @@ pub struct MoveResult {
 }
 
 /// What `sketch.scale` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScaleResult {
     /// The curves scaled, by id (an ellipse's axes come with it).
     pub curves: Vec<String>,
@@ -1956,7 +1956,7 @@ pub struct ScaleResult {
 }
 
 /// What `sketch.transform` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TransformResult {
     /// The curves that moved, by id (an ellipse's axes come with it).
     pub curves: Vec<String>,
@@ -1984,7 +1984,7 @@ pub struct LostWithCopy {
 }
 
 /// What the `sketch.pattern.*` commands return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PatternResult {
     /// The constraints and dimensions that were on copies the edited pattern no longer makes: they
     /// went with those copies. Left out when there is none.

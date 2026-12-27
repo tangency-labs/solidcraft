@@ -41,12 +41,12 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
             .ok()
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| DocError::Invalid("every view letter up to ZZZ has been given".into()))?;
-        let label = serde_json::to_value(ViewLabel::new(letter)).map_err(unsaved)?;
+        let label = crate::json_layout::to_value(ViewLabel::new(letter)).map_err(unsaved)?;
         if let Some(view) = views.get_mut(at).and_then(Value::as_object_mut) {
             view.insert("label".into(), label);
         }
     }
-    top.insert("view_letters".into(), serde_json::to_value(given).map_err(unsaved)?);
+    top.insert("view_letters".into(), crate::json_layout::to_value(given).map_err(unsaved)?);
     Ok(())
 }
 

@@ -2,11 +2,11 @@
 use super::{BoundarySupport, invalid};
 use crate::forms::association::{NamedEdge, SupportRef};
 use crate::{ModelBody, ModelState, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoundCurve {
     edge: NamedEdge,
@@ -23,7 +23,7 @@ struct BoundCurve {
     /// direction from the complete rational parameterization in the source definition frame.
     intrinsic: Option<IntrinsicCurve>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IntrinsicCurve {
     kind: String,
@@ -67,7 +67,7 @@ impl IntrinsicCurve {
             return Err(invalid("invalid intrinsic knot interval"));
         }
         let source = body.body.edge_exact(index).ok_or_else(|| invalid("missing intrinsic source edge"))?;
-        let value = serde_json::to_value(source.parameters()).map_err(|e| invalid(e.to_string()))?;
+        let value = crate::json_layout::to_value(source.parameters()).map_err(|e| invalid(e.to_string()))?;
         let kind = value.get("kind").and_then(serde_json::Value::as_str).ok_or_else(|| invalid("missing intrinsic source curve kind"))?.to_owned();
         let (points, weights) =
             crate::kernel::form_maths::rational_controls_in_frame(controls, &inverse).ok_or_else(|| invalid("invalid intrinsic rational control"))?;
@@ -106,7 +106,7 @@ fn normalized_knots_follow(saved: &[f64], current: &[f64]) -> bool {
         && saved.iter().zip(current).all(|(&a, &b)| (0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) && normalized_parameter_follows(a, b))
         && saved.windows(2).zip(current.windows(2)).all(|(a, b)| a[0].total_cmp(&a[1]) == b[0].total_cmp(&b[1]))
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundaryBinding {
     curves: Vec<BoundCurve>,

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use solidcraft_doc::Expr;
 use solidcraft_doc::frame::sizes::Family;
@@ -125,7 +125,7 @@ impl JsonSchema for ProfileParam {
 
 /// A built-in profile as a command reports it, every number in mm: serialized as the profile's
 /// own JSON (`{kind, …dimensions}`).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct ProfileOut(pub Profile);
 
@@ -232,7 +232,7 @@ pub struct ProfileListParams {
 }
 
 /// One built-in profile kind.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileKindInfo {
     /// The kind's id, as `profile.kind` takes it.
     pub kind: String,
@@ -259,7 +259,7 @@ impl From<&frame::ProfileKind> for ProfileKindInfo {
 }
 
 /// One family of standard steel sizes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SizeFamilyInfo {
     /// The family's letters, which its sizes' names start with (`RSC`).
     pub family: String,
@@ -278,7 +278,7 @@ pub struct SizeFamilyInfo {
 
 /// What `frame.profile.list` returns: the built-in profiles, each SolidCraft's own parametric
 /// definition, and the standard steel sizes by name.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileListResult {
     /// Every built-in profile kind.
     pub kinds: Vec<ProfileKindInfo>,
@@ -339,7 +339,7 @@ pub struct ProfilePropertiesParams {
 
 /// A profile's section, as `frame.profile.properties` and `frame.profile.insert` report it.
 /// Lengths are in mm, areas in mm² and second moments in mm⁴.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileSection {
     /// The profile with every default filled in.
     pub profile: ProfileOut,
@@ -367,7 +367,7 @@ pub struct ProfileSection {
 }
 
 /// What `frame.profile.properties` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfilePropertiesResult {
     #[serde(flatten)]
     pub section: ProfileSection,
@@ -446,7 +446,7 @@ fn members_required(schema: &mut Schema) {
 }
 
 /// What `frame.remove_member` returns when its last tube went with the feature.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MemberFeatureDeleted {
     /// The name of the Frame Member deleted with its last tube.
     pub deleted: String,
@@ -456,7 +456,7 @@ pub struct MemberFeatureDeleted {
 }
 
 /// What `frame.remove_member` returns: the edited feature, or the deleted one's name.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum RemoveMemberResult {
     Edited(Box<super::features::FeatureResult>),
@@ -662,7 +662,7 @@ pub struct ProfileInsertParams {
 }
 
 /// The ids of what a sketch edit added, stable and never reused.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct CreatedIds {
     /// The points added.
     pub points: Vec<String>,
@@ -678,7 +678,7 @@ pub struct CreatedIds {
 }
 
 /// The sketch's solve after an edit.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct SketchSolve {
     /// Whether the constraints solved, keeping the sketch's orientation.
     pub solved: bool,
@@ -694,7 +694,7 @@ pub struct SketchSolve {
 }
 
 /// What `frame.profile.insert` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileInsertResult {
     /// What the insertion added to the sketch.
     pub created: CreatedIds,
@@ -1585,7 +1585,7 @@ pub struct CopeDxfParams {
 }
 
 /// The reply of `frame.export_cope_dxf`: the physical datum, the profile and the drawing metadata.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CopeDxfResult {
     pub member: String,
     pub end: String,

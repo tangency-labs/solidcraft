@@ -83,5 +83,5 @@ fn loft_handles(s: &mut Session, p: &Value, cmd: &str, loft: &str) -> Result<Val
         (Some(_), None) => return Err(bad(cmd, "`feature` must be a feature's name")),
         (None, Some(_)) => return Err(bad(cmd, format!("`params` must be {loft}'s parameters, an object"))),
     };
-    serde_json::to_value(LoftHandles::from(handles)).map_err(|e| crate::EngineError::Other(format!("{cmd}: {e}")))
+    solidcraft_doc::json_layout::to_value(LoftHandles::from(handles)).map_err(|e| crate::EngineError::Other(format!("{cmd}: {e}")))
 }

@@ -2,7 +2,7 @@
 //! Targets use definition/feature/occurrence identity, never a captured mesh ordinal.
 //! Frames are definition-local millimetres; no paths or device objects are saved.
 use crate::{DocError, Result, render_resources::HdrId};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_render::job::textures::PlanarFrame;
 use std::{collections::BTreeSet, fmt};
 
@@ -12,7 +12,7 @@ fn invalid(message: impl Into<String>) -> DocError {
     DocError::Invalid(message.into())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderBodyTarget {
     pub definition: String,
@@ -44,7 +44,7 @@ fn occurrence_path<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resul
 
 /// A material's four encoded SHA-256 receipts, in explicit role order. Height is
 /// intentionally excluded: an eight-bit surface is not a displacement resource.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuiltinSurfaceSource {
     pub id: String,
@@ -68,7 +68,7 @@ impl BuiltinSurfaceSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedSurface {
     pub target: RenderBodyTarget,
@@ -79,7 +79,7 @@ pub struct SavedSurface {
 
 /// Built-in records retain their original wire shape. Embedded records explicitly
 /// identify each role; one digest may have several independently prepared uses.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(untagged)]
 pub enum SurfaceSource {
     Builtin(BuiltinSurfaceSource),
@@ -98,12 +98,12 @@ impl SurfaceSource {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbeddedSurfaceKind {
     Embedded,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedSurfaceSource {
     pub kind: EmbeddedSurfaceKind,
@@ -152,7 +152,7 @@ impl SavedSurface {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct SurfaceBindings(Vec<SavedSurface>);
 impl SurfaceBindings {

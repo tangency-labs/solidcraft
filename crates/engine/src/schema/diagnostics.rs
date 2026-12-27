@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 /// List this computer's crash reports, newest first. They stay on this computer and are never
@@ -21,7 +21,7 @@ pub struct CrashReportsParams {
 }
 
 /// What `diagnostics.crash_reports` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CrashReportList {
     /// The crash report folder on this computer.
     pub dir: String,
@@ -43,7 +43,7 @@ pub struct CrashReportParams {
 /// What `diagnostics.crash_report` returns: the report as saved, with where its files are. A
 /// report from an earlier release may lack some of these fields, and a report can carry more
 /// (`startup_phase`, `native`).
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 pub struct CrashReport {
     /// The report's fields.
     #[serde(flatten)]
@@ -104,7 +104,7 @@ pub struct CrashReportsClearParams {
 }
 
 /// What `diagnostics.crash_reports.clear` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CrashReportsCleared {
     /// How many reports were deleted.
     pub deleted: usize,
@@ -123,7 +123,7 @@ pub struct CrashTestParams {
 }
 
 /// What `diagnostics.crash_test` breaks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum CrashTestMode {
     /// An internal error in this command, caught: the design is unchanged.
@@ -156,7 +156,7 @@ impl<'de> Deserialize<'de> for CrashTestMode {
 
 /// What `diagnostics.crash_test` would return. It never succeeds: it ends in an internal error
 /// that is caught and reported (`panic`, `kernel`, `worker`, `worker_raw`), or it ends the app (`abort`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CrashTestResult {}
 
 /// `true`, `false` or null, with the handler's message for anything else.
@@ -204,7 +204,7 @@ pub struct ProfileParams {
 }
 
 /// One category's share of the recorded self time.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileCategory {
     /// `solidcore` (the kernel's own calls), `kernel`, `feature`, `doc`, `command`, `import`, `io`.
     pub category: String,
@@ -214,7 +214,7 @@ pub struct ProfileCategory {
 }
 
 /// One span name's aggregate.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileRow {
     pub category: String,
     pub name: String,
@@ -228,7 +228,7 @@ pub struct ProfileRow {
 }
 
 /// What the profiler recorded: the reply of `diagnostics.profile`, and an import's `profile`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileReport {
     /// The profiler is compiled into this build (the apps' `profile` feature).
     pub compiled: bool,
@@ -309,7 +309,7 @@ fn validation_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vali
 pub(crate) const VALIDATION_MODES: &str = "must be each_step, each_feature or off";
 
 /// When SMLib's full check runs while features are computed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationMode {
     /// After every sweep, boolean and blend inside a feature: a step whose result fails the
@@ -353,7 +353,7 @@ pub struct ValidationParams {
 }
 
 /// The reply of `diagnostics.validation`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ValidationReply {
     /// The mode features are computed under now.
     pub mode: ValidationMode,
@@ -369,7 +369,7 @@ pub struct ValidationReply {
 }
 
 /// A body two of whose faces cross: an edge of it runs through the inside of one of its faces.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyCrossing {
     /// The body, by name.
     pub body: String,
@@ -382,7 +382,7 @@ pub struct BodyCrossing {
 }
 
 /// What proving the faces built with Certify Geometry off gave, over every body of the design.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FacesProved {
     /// The bodies that had such faces.
     pub bodies: usize,
@@ -447,7 +447,7 @@ pub struct ReportIssueParams {
 }
 
 /// The kind of ticket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ReportKind {
     Bug,
@@ -456,7 +456,7 @@ pub enum ReportKind {
 }
 
 /// Where a report is.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct ReportIssueReply {
     /// The report's id, for `diagnostics.report_issue_status`.
     pub report: String,

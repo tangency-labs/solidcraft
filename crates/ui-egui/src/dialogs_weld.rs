@@ -1758,7 +1758,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     state.editing = Some(id);
     state.saved = Some(Box::new(s.clone()));
     // the saved start is kept apart: it is no pick of the user's
-    state.start = s.picks.get("start").and_then(|start| serde_json::to_value(start).ok());
+    state.start = s.picks.get("start").and_then(|start| solidcraft_engine::doc::json_layout::to_value(start).ok());
     // the groups in the order the builder reads them, so a stud's stud and a butt's plates come first
     let order = ["ring", "groove", "line", "hole", "point", "area", "backing"];
     let mut groups: Vec<_> = s.picks.iter().filter(|(g, _)| g.as_str() != "start").collect();

@@ -58,7 +58,7 @@ use solidcraft_theme::Tokens;
 
 /// The enabled shadow's style. The existing `UiState::ground_shadow` flag still controls
 /// visibility, preserving saved boolean settings and the control channel's `groundShadow`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroundShadowStyle {
     #[default]
@@ -343,7 +343,7 @@ pub const MSAA: [u32; 4] = [1, 2, 4, 8];
 pub const SUPERSAMPLING: [f32; 3] = [1.0, 1.5, 2.0];
 
 /// Which corner of the 3D viewport displays the view navigator (#28233).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigatorPosition {
     TopLeft,
@@ -377,7 +377,7 @@ impl NavigatorPosition {
 
 /// How the History at the left lists sketches (Preferences: "Sketches", #6489). The timeline
 /// along the bottom always keeps the creation order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistorySketches {
     /// Every sketch is a row of its own, in creation order (how it always was). Also what a
@@ -389,7 +389,7 @@ pub enum HistorySketches {
 }
 
 /// How unsuppressing an upstream feature in the 2D Timeline affects downstream dependents.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Timeline2dUnsuppressMode {
     /// Restore each downstream feature's original suppression state (features separately suppressed remain suppressed).
@@ -400,7 +400,7 @@ pub enum Timeline2dUnsuppressMode {
 }
 
 /// How a section hatches the faces it cuts (Preferences: "Section hatch").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SectionHatch {
     /// Each body in its own hatch (`solidcraft_viewport::hatch`): one of the theme's hatch
@@ -426,7 +426,7 @@ pub enum ViewportLook {
 
 /// What the interface calls the origin planes (Preferences › Interface). Only the names shown
 /// change: the planes' ids (`XY`, `XZ`, `YZ`), commands, scripts and saved designs keep theirs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OriginPlaneNames {
     /// XY, XZ and YZ. Also what a naming this version doesn't know reads as (`lenient`).
@@ -531,14 +531,14 @@ impl OriginDisplay {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(untagged)]
 enum SavedOriginDisplay {
     Hidden(bool),
     Named(OriginDisplayName),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OriginDisplayName {
     Shown,
@@ -567,7 +567,7 @@ impl From<OriginDisplay> for SavedOriginDisplay {
 }
 
 /// Where a sketch dimension's value is typed (Preferences › Sketch, "Dimension values", #7246).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DimensionInput {
     /// In a box on the dimension (also what a value this version doesn't know reads as).
@@ -592,7 +592,7 @@ pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
 pub const ORIGIN_PLANE_SCALE: std::ops::RangeInclusive<f32> = 0.5..=4.0;
 
 /// The angular step for a touchscreen twist in an axis view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 pub enum TouchTwistSnap {
     /// Rotate continuously.
     #[serde(rename = "off")]
@@ -630,7 +630,7 @@ impl TouchTwistSnap {
 }
 
 /// Where the view goes when a sketch ends (Preferences: "When a sketch ends", #7038).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SketchExitView {
     /// Back to the view from before the sketch opened.
@@ -680,7 +680,7 @@ fn same_orientation(a: Camera, b: Camera) -> bool {
 /// (Preferences: "For files from unknown programs", #7717). A file from SolidWorks is asked in the
 /// dialog (only the note when it already stands on Z, unless this is Ask); SolidCraft's own files
 /// are never offered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StandUpUnknown {
     /// The "Stand this part up?" dialog for every file from another program, without looking at
@@ -721,7 +721,7 @@ impl StandUpUnknown {
 /// How hard a save compresses the saved model, the part of a design file that lets it open
 /// without rebuilding (Preferences, General, Files: "Saved model compression", #19988). Only the
 /// file's size and the time a save takes change; every choice opens the same.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SavedModelCompression {
     /// Deflate level 1: the quickest save and the largest file.
@@ -769,7 +769,7 @@ impl SavedModelCompression {
 
 /// Where a new Extrude dialog starts its distance (Preferences, Tools: "New extrude distance").
 /// Editing an extrude always keeps its own distance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtrudeStart {
     /// The distance of the last new extrude applied (`extrude_last_distance`); 10 until there is one.
@@ -808,7 +808,7 @@ impl ExtrudeStart {
 /// The parts library's card size; the columns follow it (three Small, two Medium, one Large
 /// across), and List shows names only. A saved value this version doesn't know (the first
 /// library's 0 to 3) reads as Medium.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum LibrarySize {
     Small,
@@ -856,7 +856,7 @@ impl LibrarySize {
 /// The order the parts library lists a folder's cards in (#23334): by name (A–Z or Z–A) or by
 /// the files' date modified (newest or oldest first). Folders come first in every order, and a
 /// saved value this version doesn't know reads as name A–Z.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum LibrarySort {
     #[default]
@@ -903,7 +903,7 @@ impl LibrarySort {
 
 /// Which program reads the 3D mouse on Linux when both spacenavd and the device itself (hidraw)
 /// are there (Preferences: "3D mouse driver"). Read by the app's reader, not by this crate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceMouseDriver {
     /// smed when it runs (it owns the device and reports every key, long presses and its rotation
@@ -919,7 +919,7 @@ pub enum SpaceMouseDriver {
 }
 
 /// Where the small 3D mouse picture sits in the 3D view (Preferences: "Position").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceMouseGhost {
     /// The lower left corner of the viewport area, right of the browser (how it was first made).
@@ -940,7 +940,7 @@ impl SpaceMouseGhost {
 }
 
 /// What the 3D mouse's cap moves (Preferences: "Motion model").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceMouseMotion {
     /// The cap holds the model: push it right and the model goes right, tilt it and the model
@@ -1110,7 +1110,7 @@ pub const DEFAULT_BROWSER_SHARE: f32 = 0.5;
 /// folder is one more level that pushes deep assemblies right. Only folders inside components
 /// fold; the design's own Bodies folder, and a folder hidden with its eye (its eye is the way
 /// back), always stay (`browser::bodies_folded`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BodiesFolders {
     Always,
@@ -1141,7 +1141,7 @@ impl BodiesFolders {
 // Accepted control-channel ranges may differ from slider ranges (look_at_speed).
 macro_rules! preference_settings {
     (; legacy { $($legacy:ident: $legacy_ty:ty = $legacy_default:expr;)* } $( $(#[$doc:meta])* $field:ident: $ty:ty = $default:expr $(, $page:expr)? $(, accept($accepted:expr))? $(=> $control:ident($($args:tt)*))? ;)*) => {
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
         #[serde(default)]
         pub struct Prefs {
             /// The Navigation page's settings, kept in the kit; flattened, so the saved file keeps

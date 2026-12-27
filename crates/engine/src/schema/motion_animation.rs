@@ -21,7 +21,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use super::check::whole;
@@ -50,7 +50,7 @@ pub(crate) const CAMERA_FIELDS: [&str; 7] = ["target", "yaw", "pitch", "roll", "
 const BAD_CAMERA: &str = "the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2 and a fov of 0 (orthographic) to 3 radians";
 
 /// Easing applied across one keyframe interval `[k0, k1]`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum CameraEasing {
     #[default]
@@ -351,7 +351,7 @@ fn camera_fields(given: &Value) -> Result<Map<String, Value>, String> {
 }
 
 fn validate_camera_map(fields: &Map<String, Value>) -> Result<(), String> {
-    let mut v = serde_json::to_value(Camera::default()).map_err(|e| e.to_string())?;
+    let mut v = solidcraft_doc::json_layout::to_value(Camera::default()).map_err(|e| e.to_string())?;
     for (k, x) in fields {
         if !CAMERA_FIELDS.contains(&k.as_str()) {
             return Err(format!("unknown camera field `{k}` (it takes {})", CAMERA_FIELDS.join(", ")));
@@ -638,7 +638,7 @@ impl JsonSchema for ExportAnimationParams {
 }
 
 /// What `motion.export_animation` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AnimationExported {
     /// The file or the folder written, as given.
     pub path: String,

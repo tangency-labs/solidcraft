@@ -35,7 +35,7 @@ impl Key {
     pub(super) fn new(name: String, revision: u64, scene: u64, camera: Camera) -> Self {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         // Camera's complete serialized numerical intent, including roll, projection and up axis.
-        if let Ok(bytes) = serde_json::to_vec(&camera) {
+        if let Ok(bytes) = solidcraft_engine::doc::json_layout::to_compact_bytes(&camera) {
             bytes.hash(&mut hash);
         }
         Self { name, revision, scene, camera: hash.finish() }

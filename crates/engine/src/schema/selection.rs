@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 /// Items resolved in full; the rest of a huge selection is listed by identity only.
@@ -46,7 +46,7 @@ pub struct SelectionGetParams {
 /// One selected item: its own fields as `select.set` takes them, `kind` (the same as `type`),
 /// and with `detail` what the handler resolves for it. The figures it copies in from
 /// `inspect.measure` stay open.
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 pub struct SelectionItem(pub Map<String, Value>);
 
 impl JsonSchema for SelectionItem {
@@ -109,7 +109,7 @@ impl JsonSchema for SelectionItem {
 }
 
 /// What `selection.get` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionGetResult {
     /// How many things are selected. A whole-body selection (see [`all_bodies`]) counts every
     /// shown body although [`items`] is empty.

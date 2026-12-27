@@ -68,7 +68,7 @@ pub fn family(id: &str) -> Option<&'static Family> {
 /// The variant last started in each family. A user preference, so it survives new and opened
 /// designs and restarts; it never dirties the model or its undo history. Keys are family labels,
 /// values command ids; anything that is not a variant of its family is ignored when read.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Choices(BTreeMap<String, String>);
 

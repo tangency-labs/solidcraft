@@ -3,7 +3,7 @@ use super::*;
 use crate::ui_kit;
 use solidcraft_engine::render::job::JobId;
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub(super) struct View {
     pub left: Option<JobId>,
     pub right: Option<JobId>,

@@ -14,7 +14,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use solidcraft_geom::fill::{MAX_CROWN, MIN_CROWN};
 use solidcraft_kernel::Construction;
@@ -1622,7 +1622,7 @@ pub struct PatchParams {
 
 /// What `surface.patch` returns: [`FeatureResult`]'s fields, plus the crown and continuity the
 /// patch was built with.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PatchResult {
     #[serde(flatten)]
     pub feature: FeatureResult,

@@ -2,7 +2,7 @@
 //! reply, [`super::features::FeatureResult`], and what it did with each face
 //! ([`PartingDraftResult`]).
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::features::FeatureResult;
 
@@ -53,7 +53,7 @@ pub struct PartingDraftParams {
 }
 
 /// What `solid.parting_draft` returns: the feature reply, and what it did with each face.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartingDraftResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
@@ -63,7 +63,7 @@ pub struct PartingDraftResult {
 
 /// What Parting Draft did with each face of the body before it, by face name. A face the plane
 /// cut is listed once, under the first list it belongs to on either side.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartingDraftFaces {
     /// Faces kept exactly as drawn (Keep undrafted).
     pub kept: Vec<String>,

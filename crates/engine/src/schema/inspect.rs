@@ -36,7 +36,7 @@ fn command_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error
 }
 
 /// What `engine.describe` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DescribeResult {
     pub id: String,
     pub label: String,
@@ -63,7 +63,7 @@ pub struct ScriptTypesParams {
 }
 
 /// What `engine.script_types` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScriptTypesResult {
     /// The `.d.ts` text: the globals of a TypeScript code-mode script.
     pub declarations: String,
@@ -126,7 +126,7 @@ pub struct DistanceToBodyParams {
 }
 
 /// Exact distances to the body's trimmed faces, in input order.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DistanceToBodyResult {
     /// The body's world-space name.
     pub body: String,
@@ -138,7 +138,7 @@ pub struct DistanceToBodyResult {
 }
 
 /// Signed distance to the material boundary and a point attaining it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyDistance {
     /// Negative in material, positive outside (including cavities), zero on the boundary at modelling tolerance.
     pub distance_mm: f64,
@@ -149,7 +149,7 @@ pub struct BodyDistance {
 }
 
 /// Exact point classes, in input order.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ClassifyPointsResult {
     /// The body's world-space name.
     pub body: String,
@@ -161,7 +161,7 @@ pub struct ClassifyPointsResult {
 }
 
 /// A point's relation to material, with the named face and outward unit normal on its boundary.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "class", rename_all = "snake_case")]
 pub enum ClassifiedPoint {
     /// In the body's material.
@@ -212,7 +212,7 @@ fn enabled_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Erro
 }
 
 /// What `inspect.colored_components` returns: whether the colours are shown now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ColoredComponentsResult {
     /// Whether the temporary component colours are shown. They are a view setting: never saved
     /// with the design, and no appearance is changed.
@@ -234,7 +234,7 @@ pub struct SurfaceTypesParams {
 }
 
 /// What `inspect.surface_types` returns: whether the Surface Types colours are shown now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SurfaceTypesResult {
     /// Whether every face is coloured by how the kernel holds it. A view setting: never saved
     /// with the design, and no appearance is changed.
@@ -256,7 +256,7 @@ pub struct FaceKernelInfoParams {
 
 /// The surface label the kernel stores a face on. A flat face held as a B-spline is a `spline`:
 /// the label is read, not the face's shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelFaceKind {
     /// A plane given by a frame.
@@ -286,7 +286,7 @@ pub enum KernelFaceKind {
 }
 
 /// The definition a `blend` face is held by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelBlendKind {
     Procedural,
@@ -296,7 +296,7 @@ pub enum KernelBlendKind {
 }
 
 /// The curve label the kernel stores an edge (or a revolved profile) on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelCurveKind {
     Line,
@@ -310,14 +310,14 @@ pub enum KernelCurveKind {
 }
 
 /// How many of a face's edges lie on one kind of curve.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KernelEdgeCurves {
     pub curve: KernelCurveKind,
     pub count: usize,
 }
 
 /// The spline net a face's (u, v) are on.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KernelSplineNet {
     /// The degree along u and along v.
     pub degree: [usize; 2],
@@ -330,7 +330,7 @@ pub struct KernelSplineNet {
 }
 
 /// A feature of the timeline and how long its last build took.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KernelFeatureTime {
     /// The feature's id.
     pub id: u64,
@@ -343,7 +343,7 @@ pub struct KernelFeatureTime {
 }
 
 /// What `inspect.face_kernel_info` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceKernelInfo {
     pub body: String,
     /// The face's index.
@@ -407,7 +407,7 @@ pub struct FaceKernelInfo {
 }
 
 /// What `model.body_features` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModelBodyFeatures {
     /// The bodies, in the model's order (the one asked for alone).
     pub bodies: Vec<BodyFeatures>,
@@ -417,7 +417,7 @@ pub struct ModelBodyFeatures {
 }
 
 /// A body and the features that built it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyFeatures {
     /// The body's name.
     pub body: String,
@@ -427,7 +427,7 @@ pub struct BodyFeatures {
 }
 
 /// A timeline feature.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyFeature {
     /// The feature's id.
     pub id: u64,
@@ -436,7 +436,7 @@ pub struct BodyFeature {
 }
 
 /// What `model.edges` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModelEdges {
     /// The body's name.
     pub body: String,
@@ -448,7 +448,7 @@ pub struct ModelEdges {
 }
 
 /// One edge of a body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModelEdge {
     /// Its index, which changes when the body is rebuilt differently.
     pub index: usize,
@@ -466,7 +466,7 @@ pub struct ModelEdge {
 }
 
 /// What `model.faces` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModelFaces {
     /// The body's name.
     pub body: String,
@@ -478,7 +478,7 @@ pub struct ModelFaces {
 }
 
 /// One face of a body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModelFace {
     /// Its index, which changes when the body is rebuilt differently.
     pub index: usize,
@@ -527,7 +527,7 @@ pub struct ModelFace {
 }
 
 /// The kind of surface a face lies on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceType {
     /// A face on a plane; `plane_normal` is its outward normal (`null` when the face has no
@@ -555,7 +555,7 @@ pub enum SurfaceType {
 }
 
 /// A conical face's apex, axis and half-angle, in the design's world coordinates.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceCone {
     /// The apex, where the cone narrows to a point (mm, world coordinates). It may lie off the
     /// face, as a frustum's does.
@@ -569,7 +569,7 @@ pub struct FaceCone {
 }
 
 /// A spherical face's centre and radius, in the design's world coordinates.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceSphere {
     /// The sphere's centre (mm, world coordinates).
     pub center: [f64; 3],
@@ -578,7 +578,7 @@ pub struct FaceSphere {
 }
 
 /// A toroidal face's centre, axis and radii, in the design's world coordinates.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceTorus {
     /// The centre of the ring (mm, world coordinates).
     pub center: [f64; 3],
@@ -593,7 +593,7 @@ pub struct FaceTorus {
 }
 
 /// A cylindrical face's axis and radius.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceCylinder {
     /// A point on the axis.
     pub origin: [f64; 3],
@@ -604,7 +604,7 @@ pub struct FaceCylinder {
 }
 
 /// What `model.threads` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModelThreads {
     /// The threads, cosmetic and modelled, in timeline order.
     pub threads: Vec<ModelThread>,
@@ -614,7 +614,7 @@ pub struct ModelThreads {
 }
 
 /// A thread: on which cylinder, its size, and the threaded part of the axis.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ModelThread {
     /// The id of the thread feature.
     pub feature: u64,
@@ -651,7 +651,7 @@ pub struct ModelThread {
 }
 
 /// Which way a thread turns.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadHand {
     Right,
@@ -665,7 +665,7 @@ pub enum ThreadHand {
 /// service's own list ([`solidcraft_kernel::threads::items`]): every item's key, in the
 /// catalogue's order, under the catalogue's name for it, the last a custom thread off the
 /// standards' lists.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct ThreadSeries(pub solidcraft_kernel::threads::ThreadItem);
 
@@ -683,7 +683,9 @@ impl JsonSchema for ThreadSeries {
         // Each item as its key, as a design saves it, and the catalogue's name for it.
         let items: Vec<Value> = solidcraft_kernel::threads::items()
             .into_iter()
-            .filter_map(|i| Some(json!({"type": "string", "const": serde_json::to_value(i.item).ok()?, "description": format!("{}.", i.name)})))
+            .filter_map(|i| {
+                Some(json!({"type": "string", "const": solidcraft_doc::json_layout::to_value(i.item).ok()?, "description": format!("{}.", i.name)}))
+            })
             .collect();
         json_schema!({
             "description": "A series of the thread catalogue, by its key: the items of the thread service's catalogue, in its order, each under the catalogue's name for it; the last, custom, a thread off the standards' lists, made from its designation (`Custom 10x1.5x60` for a 60 degree V, `Custom Tr20x2.5`).",
@@ -916,7 +918,7 @@ impl JsonSchema for BodiesDetail {
 }
 
 /// What `document.inspect` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocumentInspectResult {
     /// The design's name.
     pub name: String,
@@ -1008,7 +1010,7 @@ pub struct HistoryStep {
 }
 
 /// A folder in `document.inspect`'s timeline.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineFolder {
     /// The folder id, as `timeline.inspect {group}` takes it.
     #[schemars(with = "u64")]
@@ -1025,7 +1027,7 @@ pub struct TimelineFolder {
 
 /// What an import found wrong with a part's geometry: on the body made of the part, or, for a
 /// part that was not imported, on the component that would have held it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeometryDefect {
     /// The body made of the part; absent for a part that was not imported.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1042,7 +1044,7 @@ pub struct GeometryDefect {
 }
 
 /// A parameter of the design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocumentParam {
     pub name: String,
     /// What it is defined as.
@@ -1063,7 +1065,7 @@ pub struct DocumentParam {
 
 /// A failed kernel call's stable code: equal for two failures of one kind at one place in the
 /// kernel, whatever the design, its numbers or its names, so failures are grouped by it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct ErrorCodeReply {
     /// The kernel call that failed, such as `blend`.
     pub call: String,
@@ -1086,7 +1088,7 @@ impl From<&solidcraft_kernel::ErrorCode> for ErrorCodeReply {
 }
 
 /// A feature of the timeline.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineEntry {
     pub id: u64,
     pub name: String,
@@ -1115,7 +1117,7 @@ pub struct TimelineEntry {
 }
 
 /// A feature of `document.inspect`'s timeline: in full, or in short with `timeline: "summary"`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum TimelineRow {
     Full(TimelineEntry),
@@ -1123,7 +1125,7 @@ pub enum TimelineRow {
 }
 
 /// A feature in short: what it is, and only the states it has.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineSummary {
     pub id: u64,
     pub name: String,
@@ -1154,7 +1156,7 @@ pub struct TimelineSummary {
 }
 
 /// `document.inspect`'s bodies: each in full, or only their names with `bodies: "names"`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum DocumentBodies {
     Full(Vec<DocumentBody>),
@@ -1162,7 +1164,7 @@ pub enum DocumentBodies {
 }
 
 /// A body of the design: measured with `measure`, else with the feature that made it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocumentBody {
     #[serde(flatten)]
     pub detail: DocumentBodyDetail,
@@ -1175,7 +1177,7 @@ pub struct DocumentBody {
 }
 
 /// What a body entry says of the body itself.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum DocumentBodyDetail {
     /// Without `measure`.
@@ -1189,7 +1191,7 @@ pub enum DocumentBodyDetail {
 }
 
 /// One body measured: its name and the measurement or why there is none.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyMeasurement {
     pub name: String,
     #[serde(flatten)]
@@ -1197,7 +1199,7 @@ pub struct BodyMeasurement {
 }
 
 /// A body's measurement.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum BodyOutcome {
     Measured(BodyFigures),
@@ -1205,7 +1207,7 @@ pub enum BodyOutcome {
 }
 
 /// The measurements of a body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyFigures {
     /// Whether it encloses a volume.
     pub closed: bool,
@@ -1234,7 +1236,7 @@ pub struct BodyFigures {
 }
 
 /// Why a body has no measurement.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyFailure {
     pub error: String,
     /// The counts known of a body that could not be measured, where a reply has them
@@ -1248,14 +1250,14 @@ pub struct BodyFailure {
 }
 
 /// An axis-aligned box (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoundingBox {
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
 
 /// A body's topology counts as the kernel has them.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KernelCounts {
     pub faces: usize,
     pub edges: usize,
@@ -1264,7 +1266,7 @@ pub struct KernelCounts {
 }
 
 /// A sketch of the design, in short.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocumentSketch {
     /// Its feature id.
     pub id: u64,
@@ -1293,7 +1295,7 @@ pub struct DocumentSketch {
 }
 
 /// Whether a sketch's constraints solved.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SketchStatus {
     Solved,
@@ -1316,7 +1318,7 @@ impl From<solidcraft_sketch::SolveStatus> for SketchStatus {
 pub struct DocumentRevisionParams {}
 
 /// What `document.revision` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RevisionResult {
     /// The design's persistent identity, kept through saving and reopening.
     pub document_id: String,
@@ -1335,7 +1337,7 @@ pub struct RevisionResult {
 pub struct DocInfoParams {}
 
 /// A design file's size and time when the design was opened from it or last saved to it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DiskStamp {
     /// The file's size in bytes.
     pub len: u64,
@@ -1345,7 +1347,7 @@ pub struct DiskStamp {
 }
 
 /// What `doc.info` returns. In a plugin run: the design the run started on, as it was before the run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocInfoResult {
     /// The design's file; null until it is first saved.
     pub path: Option<String>,
@@ -1486,7 +1488,7 @@ impl JsonSchema for MeasureParams {
 }
 
 /// What `inspect.measure` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeasureResult {
     #[serde(flatten)]
     pub measured: Measured,
@@ -1496,7 +1498,7 @@ pub struct MeasureResult {
 }
 
 /// The shapes of `inspect.measure`'s reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum Measured {
     /// With `items`.
@@ -1510,7 +1512,7 @@ pub enum Measured {
 }
 
 /// How many world bodies matched (`count_only: true`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyCount {
     pub body_count: usize,
     /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
@@ -1520,7 +1522,7 @@ pub struct BodyCount {
 }
 
 /// Each world body's name and its definition's.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyNames {
     pub body_count: usize,
     pub bodies: Vec<BodyName>,
@@ -1537,14 +1539,14 @@ pub struct BodyNames {
 }
 
 /// A body by its name and its definition's.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyName {
     pub name: String,
     pub definition: String,
 }
 
 /// The bodies measured, with their totals.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeasuredBodies {
     pub body_count: usize,
     pub bodies: Vec<MeasuredBody>,
@@ -1566,7 +1568,7 @@ pub struct MeasuredBodies {
 }
 
 /// A body `inspect.measure` could not measure.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UnmeasuredBody {
     /// Its name.
     pub body: String,
@@ -1575,7 +1577,7 @@ pub struct UnmeasuredBody {
 }
 
 /// A body measured, with its material and mass.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeasuredBody {
     #[serde(flatten)]
     pub measurement: BodyMeasurement,
@@ -1595,7 +1597,7 @@ pub struct MeasuredBody {
 }
 
 /// The sum over the bodies measured.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeasureTotal {
     /// How many bodies are left out of the volume and mass because they enclose none.
     pub open_bodies_skipped: usize,
@@ -1609,7 +1611,7 @@ pub struct MeasureTotal {
 
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
 /// between the two, the spacing of three or more round ones, or the area inside a loop of edges.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeasuredItems {
     /// Each item described: its kind, what it is and its own figures.
     pub items: Vec<Map<String, Value>>,
@@ -1734,7 +1736,7 @@ pub struct AreaMoments {
 }
 
 /// What the centres of three or more round items lie on, seen along their axis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SpacingPattern {
     /// One straight line: a row of holes.
@@ -1748,7 +1750,7 @@ pub enum SpacingPattern {
 /// The spacing of three or more round items with parallel axes (holes along a row or round a
 /// bolt circle): the centre-to-centre gaps of neighbours, measured in the plane through the
 /// first item's centre square to its axis.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Spacing {
     pub pattern: SpacingPattern,
     /// The items (indices into `items`) in order along the row or round the circle (about the
@@ -1784,7 +1786,7 @@ pub struct Spacing {
 }
 
 /// Which of two items' distances is the one to read.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeasureKind {
     Center,
@@ -1798,7 +1800,7 @@ pub enum MeasureKind {
 pub struct CommandsParams {}
 
 /// One command of `engine.commands`' list.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CommandEntry {
     /// The command's id, such as `solid.extrude`.
     pub id: String,
@@ -1849,7 +1851,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
 pub struct MaterialListParams {}
 
 /// What `material.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MaterialListResult {
     /// The built-in materials, then the design's own.
     pub materials: Vec<ListedMaterial>,
@@ -1859,7 +1861,7 @@ pub struct MaterialListResult {
 }
 
 /// A material in the list.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ListedMaterial {
     /// A built-in material.
@@ -1913,7 +1915,7 @@ fn material_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `material.assign` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MaterialAssignResult {
     /// The bodies that got the material.
     pub bodies: Vec<String>,
@@ -1972,7 +1974,7 @@ pub struct SketchInspectParams {
 }
 
 /// A sketch plane: its origin and orthonormal axes. Its normal is `x_dir` crossed with `y_dir`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchPlaneReply {
     /// The sketch origin, in mm.
     pub origin: [f64; 3],
@@ -1989,7 +1991,7 @@ impl From<cad_values::Plane> for SketchPlaneReply {
 }
 
 /// What `sketch.inspect` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchInspected {
     /// The sketch's feature id.
     pub id: u64,
@@ -2037,7 +2039,7 @@ pub struct SketchInspected {
 }
 
 /// A curve of a sketch: its id, what it is and how it is held.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchCurve {
     pub id: String,
     #[serde(flatten)]
@@ -2053,7 +2055,7 @@ pub struct SketchCurve {
 }
 
 /// A fit spline's tangent handle (#6502).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplineTangentHandle {
     /// The handle's end point.
     pub point: String,
@@ -2063,7 +2065,7 @@ pub struct SplineTangentHandle {
 }
 
 /// A curve's kind and its points, by id and (`_at`) by position `[x, y]` in the sketch's plane.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CurveShape {
     Line {
@@ -2122,7 +2124,7 @@ pub enum CurveShape {
 }
 
 /// A point of a sketch.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchPoint {
     pub id: String,
     /// Its position `[x, y]` in the sketch's plane (mm).
@@ -2142,7 +2144,7 @@ pub struct SketchPoint {
 }
 
 /// The expressions that place a point, over the design's parameters.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointFixedBy {
     /// The x coordinate's expression; absent when x is a plain number.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2154,7 +2156,7 @@ pub struct PointFixedBy {
 
 /// A constraint or dimension: its id, its kind's name and the kind's own fields (`type`, then
 /// the points and curves it ties, a value…), as saved.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchConstraint {
     pub id: String,
     /// The kind in short, such as `Horizontal`.
@@ -2171,7 +2173,7 @@ pub struct SketchConstraint {
 }
 
 /// A region the sketch closes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchProfile {
     pub index: usize,
     pub area_mm2: f64,
@@ -2184,7 +2186,7 @@ pub struct SketchProfile {
 }
 
 /// A 3D curve a sketch carries.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchWire {
     pub id: String,
     /// How many points its polyline has.
@@ -2207,7 +2209,7 @@ pub struct SketchWire {
 }
 
 /// A control point spline of a 3D sketch: the B-spline over its control points.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WireControlInfo {
     /// The degree of the curve (3: cubic). With fewer control points than the degree plus one,
     /// the curve has one less than their count.
@@ -2217,7 +2219,7 @@ pub struct WireControlInfo {
 }
 
 /// An exact circular arc of a 3D curve.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WireArcInfo {
     pub center: [f64; 3],
     pub radius: f64,

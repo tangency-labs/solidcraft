@@ -203,7 +203,7 @@ pub const ALLOWS: &[(&str, &str)] =
     &[("AllowCrashReports", "crash_reports"), ("AllowEasyPrint", "easyprint"), ("AllowProblemReports", "problem_reports")];
 
 /// A preference's value, as a policy sets it.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(untagged)]
 pub enum Setting {
     Switch(bool),
@@ -924,7 +924,7 @@ pub fn keep_own(app: &SolveApp, saved: &mut serde_json::Value) {
 /// as `ui.prefs` reports it).
 pub fn own_values(app: &SolveApp, prefs: &mut serde_json::Map<String, serde_json::Value>) {
     for (pref, own) in &app.policy.own {
-        if let Ok(value) = serde_json::to_value(own) {
+        if let Ok(value) = solidcraft_engine::doc::json_layout::to_value(own) {
             prefs.insert((*pref).into(), value);
         }
     }
@@ -932,14 +932,19 @@ pub fn own_values(app: &SolveApp, prefs: &mut serde_json::Map<String, serde_json
 
 /// The values in force of the preferences a mandatory value sets, by `ui.prefs` name.
 pub fn in_force(app: &SolveApp) -> serde_json::Map<String, serde_json::Value> {
-    app.policy.mandatory.settings.iter().filter_map(|(pref, setting)| Some(((*pref).to_string(), serde_json::to_value(setting).ok()?))).collect()
+    app.policy
+        .mandatory
+        .settings
+        .iter()
+        .filter_map(|(pref, setting)| Some(((*pref).to_string(), solidcraft_engine::doc::json_layout::to_value(setting).ok()?)))
+        .collect()
 }
 
 /// `value` for the preference `pref`, which the policy sets, is what `ui.prefs` reports for it:
 /// the person's stored choice (the value in force when the two agree). Sending it back is no change.
 pub fn unchanged(app: &SolveApp, pref: &str, value: &serde_json::Value) -> bool {
     let stored = app.policy.own.get(pref).cloned().or_else(|| get(&app.preferences, pref));
-    stored.and_then(|stored| serde_json::to_value(stored).ok()).as_ref() == Some(value)
+    stored.and_then(|stored| solidcraft_engine::doc::json_layout::to_value(stored).ok()).as_ref() == Some(value)
 }
 
 /// `add`, disabled and followed by "Set by your organization" while a mandatory value sets the

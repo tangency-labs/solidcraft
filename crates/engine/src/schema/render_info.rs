@@ -8,7 +8,7 @@
 //! has no `JsonSchema`, and these commands describe them for reading, not for sending back.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// A JSON object whose fields the render crate defines.
@@ -20,7 +20,7 @@ pub type RenderObject = Map<String, Value>;
 pub struct NoParams {}
 
 /// A CPU render resource profile: its id and its image, geometry, memory and work limits.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CpuResourceProfile {
     /// The profile's id (`compact`, `studio`, `workstation`).
     pub id: Value,
@@ -28,7 +28,7 @@ pub struct CpuResourceProfile {
 }
 
 /// What `render.backends` returns: metadata only; nothing renders and no GPU is probed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenderBackends {
     /// The version of this reply's shape: 1.
     pub schema_version: u32,
@@ -44,14 +44,14 @@ pub struct RenderBackends {
 }
 
 /// An axis-aligned box, in world millimetres.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Bounds {
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
 
 /// One body the renderer would draw.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SceneBody {
     /// Its place in the capture order: `body_index` in the surface and optics commands.
     pub ordinal: usize,
@@ -72,7 +72,7 @@ pub struct SceneBody {
 }
 
 /// What `render.scene` returns: the product scene, without modelling overlays or mesh data.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenderSceneInfo {
     pub bodies: Vec<SceneBody>,
     /// The bounds of every body, or `null` when there is none.
@@ -85,7 +85,7 @@ pub struct RenderSceneInfo {
 }
 
 /// What `render.aging.describe` returns: the surface aging presets and what aging does.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AgingDescription {
     /// The most aging layers one job stacks.
     pub maximum_layers: u32,
@@ -110,7 +110,7 @@ pub struct AgingDescription {
 }
 
 /// What `render.effects.describe` returns: the creative looks and photographic defaults.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EffectsDescription {
     /// The most look layers one job stacks.
     pub maximum_look_layers: u32,

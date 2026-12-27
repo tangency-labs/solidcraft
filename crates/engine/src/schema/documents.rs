@@ -5,15 +5,15 @@
 //! (its one design). The desktop window answers them for every design tab it has open.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// List the designs that are open, in tab order. Reads only.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentListParams {}
 
 /// One open design in `document.list`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenDocument {
     /// The design's id, the one `document.revision` gives. Kept while the design stays open,
     /// through saves and renames; another for each design started or opened.
@@ -29,7 +29,7 @@ pub struct OpenDocument {
 }
 
 /// What `document.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocumentListResult {
     /// The open designs, in tab order.
     pub documents: Vec<OpenDocument>,
@@ -51,7 +51,7 @@ pub struct DocumentListResult {
 
 /// Show an open design in its tab and make it the one every other command acts on. In the
 /// window this also closes the File / Start page when it covers the designs (#24254).
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentActivateParams {
     /// The design's id, as `document.list` or `file.new` with `new_tab` gives it.
@@ -59,7 +59,7 @@ pub struct DocumentActivateParams {
 }
 
 /// What `document.activate` returns: the design now shown.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocumentActivateResult {
     /// The design now active.
     pub document_id: String,
@@ -81,7 +81,7 @@ pub struct DocumentActivateResult {
 }
 
 /// Close the active design tab. Unsaved changes are refused unless `discard` is `true`.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentCloseParams {
     /// Optional guard: the expected `document_id` of the active design (from `document.list` or
@@ -101,7 +101,7 @@ pub struct DocumentCloseParams {
 }
 
 /// What `document.close` returns: the closed design's id, the design now active, and how many tabs remain.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DocumentCloseResult {
     /// The `document_id` of the design that was closed.
     pub closed_document_id: String,

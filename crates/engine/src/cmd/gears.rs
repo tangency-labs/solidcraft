@@ -268,7 +268,7 @@ fn reply(g: &GearSpec, comp: u64, occ: u64, name: String) -> Result<Value> {
         tip_diameter: 2.0 * g.tip_radius(),
         root_diameter: 2.0 * g.root_radius(),
     };
-    serde_json::to_value(out).map_err(|e| bad("gear.insert", e.to_string()))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| bad("gear.insert", e.to_string()))
 }
 
 /// Pitch, base, tip and root diameters (mm) for the values a gear form holds, or `None` when they

@@ -61,7 +61,7 @@ pub(crate) fn mark(doc: &mut Document) {
         root.split_once(':').is_some_and(|(feature, role)| matches!(role, "top" | "bottom") && two_sided.contains(feature))
     };
     for f in &mut doc.features {
-        let Ok(mut v) = serde_json::to_value(&*f) else { continue };
+        let Ok(mut v) = crate::json_layout::to_value(&*f) else { continue };
         let mut found = BTreeSet::new();
         each_name(&mut v, None, &mut |name, _| {
             found.extend(split_top_level_bars(strip_edge_number(name)).into_iter().filter(|part| of_a_cap(part)).map(str::to_string));
@@ -112,7 +112,7 @@ fn feature_renamed(f: &Feature, model: &Model) -> Option<Feature> {
     let before = model.state_before(f.id);
     let builds = built(model, f.id).is_some();
     let _old = reading(&f.old_cap_names);
-    let (mut kept, mut v) = (BTreeSet::new(), serde_json::to_value(f).ok()?);
+    let (mut kept, mut v) = (BTreeSet::new(), crate::json_layout::to_value(f).ok()?);
     let faces = f.kind.face_points();
     let mut rename = |name: &mut String, pick: Option<Vec3>| {
         let known = strip_edge_number(name);

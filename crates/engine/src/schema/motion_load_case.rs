@@ -6,7 +6,7 @@
 //! force or moment is what the neighbour, the weight or an applied load puts ON the part.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::schema::motion_simulate::SimulateParams;
 use crate::schema::types::IdOrName;
@@ -72,7 +72,7 @@ pub struct BoltGroupParam {
 }
 
 /// The file format of `output_path`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     /// The result as JSON, every instant included.
@@ -84,7 +84,7 @@ pub enum ExportFormat {
 }
 
 /// What an interface is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InterfaceKind {
     /// A joint between the part's rigid group and another body (or the ground) that is solved:
@@ -97,7 +97,7 @@ pub enum InterfaceKind {
 }
 
 /// A force (N) and a moment (N·m) at one instant.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct WrenchSample {
     /// s.
     pub time: f64,
@@ -108,7 +108,7 @@ pub struct WrenchSample {
 }
 
 /// A face that carries an interface, as a joint origin names it (a persistent face name).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct FaceRef {
     /// "near" (the joint origin on the part's side of the interface) or "far" (the neighbour's).
     pub side: String,
@@ -123,7 +123,7 @@ pub struct FaceRef {
 
 /// An interface's frame in the part's coordinates: where the wrench is referred to and its axes
 /// (z is the joint's axis, the normal of the interface).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct InterfaceFrame {
     /// mm.
     pub origin: [f64; 3],
@@ -133,7 +133,7 @@ pub struct InterfaceFrame {
 }
 
 /// One instant that is worst by some measure.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct Peak {
     /// s.
     pub time: f64,
@@ -145,7 +145,7 @@ pub struct Peak {
 }
 
 /// The worst instants of an interface.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct InterfacePeaks {
     /// Largest force magnitude.
     pub max_force: Peak,
@@ -156,7 +156,7 @@ pub struct InterfacePeaks {
 }
 
 /// The smallest and the largest value of one component over the run.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct ComponentRange {
     pub min: f64,
     pub max: f64,
@@ -166,7 +166,7 @@ pub struct ComponentRange {
 }
 
 /// The min/max envelope of the six components of an interface wrench (N and N·m).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct Envelope {
     pub fx: ComponentRange,
     pub fy: ComponentRange,
@@ -177,7 +177,7 @@ pub struct Envelope {
 }
 
 /// One interface of the part and what it carries.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct Interface {
     /// A name for the interface: the joint's, or "spring 0" / "load 1" (the index in `forces`).
     pub name: String,
@@ -206,7 +206,7 @@ pub struct Interface {
 
 /// The weight and the inertial loads of the part at one instant (d'Alembert: the loads that make
 /// the interface wrenches balance).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct InertialSample {
     /// s.
     pub time: f64,
@@ -228,7 +228,7 @@ pub struct InertialSample {
 }
 
 /// The weight and the inertial loads over the run.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct InertialLoads {
     /// The weight's size, N.
     pub weight_n: f64,
@@ -250,7 +250,7 @@ pub struct InertialLoads {
 }
 
 /// What one bolt carries at one instant.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct BoltSample {
     /// s.
     pub time: f64,
@@ -261,7 +261,7 @@ pub struct BoltSample {
 }
 
 /// One bolt of a group.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct BoltLoad {
     pub index: usize,
     /// The bolt in the part's coordinates, mm (on the interface plane).
@@ -282,7 +282,7 @@ pub struct BoltLoad {
 }
 
 /// A bolt group's result.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct BoltGroupResult {
     pub name: String,
     /// The interface's name.
@@ -297,7 +297,7 @@ pub struct BoltGroupResult {
 }
 
 /// How well the part's loads balance.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct Balance {
     /// Whether every interface of the part is in the result (no rigid cut left out), so that the
     /// weight, the inertial loads and the interface wrenches should sum to zero.
@@ -309,7 +309,7 @@ pub struct Balance {
 }
 
 /// What `motion.load_case` returns.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct LoadCaseResult {
     /// The part.
     pub occurrence: u64,

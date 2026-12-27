@@ -971,7 +971,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// A reply as JSON: these commands build their replies from the types their output schemas
 /// describe, so the two can't drift apart.
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1163,7 +1163,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                     row
                 })
                 .collect();
-            serde_json::to_string_pretty(&rows).map_err(|e| bad(cmd, e.to_string()))?
+            solidcraft_doc::json_layout::to_pretty_json(&rows).map_err(|e| bad(cmd, e.to_string()))?
         }
         other => return Err(bad(cmd, format!("unknown format `{other}` (csv or json)"))),
     };

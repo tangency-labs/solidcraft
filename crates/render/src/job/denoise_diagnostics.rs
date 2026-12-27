@@ -1,8 +1,8 @@
 //! Bounded optical-guide diagnostics, separate from radiance and final colour.
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::{Serializer, ser::SerializeMap};
 
 /// Stable wire codes shared by native CPU guide generation and GPU shaders.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum DenoiseGuideClass {
@@ -92,7 +92,7 @@ fn serialize_counts<S: Serializer>(counts: &[u64; 17], serializer: S) -> Result<
 
 /// Counts describe the internal trace grid. The separate categorical PNG is
 /// resolved to the selected output size; it never averages class numbers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct DenoiseDiagnostics {
     pub width: u32,
     pub height: u32,

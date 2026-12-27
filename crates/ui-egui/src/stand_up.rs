@@ -28,21 +28,21 @@ use crate::ui_kit;
 pub const MAX_ANSWERS: usize = 500;
 
 /// The offered rotation is +90 degrees about X, taking Y up to Z up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     Leave,
     YToZ,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 struct Remembered {
     digest: String,
     answer: Answer,
 }
 
 /// A bounded map in insertion order, kept in user preferences, never in the design.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct Answers(std::collections::VecDeque<Remembered>);
 

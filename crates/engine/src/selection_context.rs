@@ -607,7 +607,7 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
         Sel::Feature { id } => {
             let feature = session.doc.find_feature(&id.to_string());
             let name = feature.map(|f| f.name.clone()).unwrap_or_else(|| format!("#{id}"));
-            let kind = feature.and_then(|f| serde_json::to_value(f).ok()).and_then(|v| v["type"].as_str().map(str::to_string));
+            let kind = feature.and_then(|f| solidcraft_doc::json_layout::to_value(f).ok()).and_then(|v| v["type"].as_str().map(str::to_string));
             let mut detail = format!("feature id {id}");
             if let Some(kind) = kind {
                 detail = format!("{kind}, {detail}");
@@ -619,7 +619,7 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
         }
         other => {
             // Planes, axes and sketch geometry: named by their kind and whatever identifies them.
-            let value = serde_json::to_value(other).unwrap_or(Value::Null);
+            let value = solidcraft_doc::json_layout::to_value(other).unwrap_or(Value::Null);
             let kind = value["type"].as_str().unwrap_or("item").replace('_', " ");
             let id = ["name", "id", "index", "sketch"].iter().find_map(|k| match &value[k] {
                 Value::String(s) => Some(s.clone()),

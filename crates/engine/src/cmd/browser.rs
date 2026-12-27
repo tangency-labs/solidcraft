@@ -65,7 +65,7 @@ const VIEW_FRAME_CONTRACT: TypedContract<ViewFrameParams> = TypedContract::new()
 /// A reply as JSON: the commands here build their replies from the types their output schemas
 /// describe, so the two can't drift apart.
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -1378,7 +1378,7 @@ fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
     let (_, body, point) = nearest.ok_or_else(|| bad(cmd, "no hidden body under this point"))?;
     s.visibility.hidden_bodies.retain(|n| *n != body);
     s.refresh_display();
-    serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 /// The yes or no parameter `key`, off when it is left out. Anything else is refused, so a flag
@@ -2772,7 +2772,8 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let old = s.doc.units.clone();
     let reply = |kept: Vec<String>| {
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+        solidcraft_doc::json_layout::to_value(DocumentUnitsResult { units: u.to_string(), kept, param_warnings: Vec::new() })
+            .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
         return reply(Vec::new());
@@ -2846,7 +2847,7 @@ fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().certify_geometry = on;
         s.refresh();
     }
-    serde_json::to_value(DocumentCertifyGeometryResult { on, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(DocumentCertifyGeometryResult { on, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Whether a camera says which frame its angles are in: a `frame` key, `null` (no design frame:
@@ -3435,7 +3436,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         repair: done,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 /// The longest body name `body.rename` gives.
@@ -3745,7 +3746,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
         }
     }
     let skip_json = matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. });
-    let orig_json = if has_chain && !skip_json { serde_json::to_value(&f.kind).ok() } else { None };
+    let orig_json = if has_chain && !skip_json { solidcraft_doc::json_layout::to_value(&f.kind).ok() } else { None };
     // Every typed body reference, those outside `BODY_KEYS` too: a sweep along a body's
     // edges (`path_body`) or a mutual surface trim (`with`) (#17386).
     f.kind.remap_bodies(renames);
@@ -3819,7 +3820,7 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
     if skip_json {
         return Ok(());
     }
-    let Ok(mut v) = serde_json::to_value(&f.kind) else { return Ok(()) };
+    let Ok(mut v) = solidcraft_doc::json_layout::to_value(&f.kind) else { return Ok(()) };
     let changed = match orig_json.as_ref() {
         Some(orig) => replace_unremapped_body_names(orig, &mut v, renames, false, 0),
         None => replace_body_names(&mut v, renames, false, 0),
@@ -3984,12 +3985,13 @@ fn apply_feature_body_renames(
         copies_named_elsewhere = follows
             .iter()
             .map(|(old, _, derived)| {
-                let quoted =
-                    serde_json::to_string(derived).map(|json| json.trim_end_matches('"').to_string()).unwrap_or_else(|_| format!("\"{derived}"));
+                let quoted = solidcraft_doc::json_layout::to_compact_json(derived)
+                    .map(|json| json.trim_end_matches('"').to_string())
+                    .unwrap_or_else(|_| format!("\"{derived}"));
                 s.doc.features.iter().any(|f| {
                     !matches!(&f.kind, FeatureKind::Pattern { bodies, .. } if !bodies.is_empty() && bodies.iter().all(|b| b.0 == *old))
                         && (f.participants.iter().any(|b| b.starts_with(derived.as_str()))
-                            || serde_json::to_string(&f.kind).is_ok_and(|json| json.contains(&quoted)))
+                            || solidcraft_doc::json_layout::to_compact_json(&f.kind).is_ok_and(|json| json.contains(&quoted)))
                 })
             })
             .collect();

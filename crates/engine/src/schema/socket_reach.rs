@@ -2,7 +2,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::types::{Point3, StringList};
@@ -55,7 +55,7 @@ pub struct SocketReachParams {
 }
 
 /// `inspect.socket_reach`'s reply: the space the socket needs and what is in it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SocketReach {
     /// The centre of the circular edge: where the socket's space starts.
     pub origin: [f64; 3],
@@ -74,7 +74,7 @@ pub struct SocketReach {
 }
 
 /// A body in the socket's space.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Blocker {
     /// The body's name.
     pub body: String,
@@ -87,7 +87,7 @@ pub struct Blocker {
 }
 
 /// A body that could not be checked.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Unchecked {
     /// The body's name.
     pub body: String,

@@ -15,7 +15,7 @@ const OWN_LOOK: &str = "painted face";
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod rebind_tests;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaceAnchor {
     pub target: ConfigFaceTarget,

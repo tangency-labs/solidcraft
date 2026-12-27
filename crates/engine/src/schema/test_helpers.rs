@@ -177,7 +177,7 @@ pub(crate) fn closed_list(schema: &Schema, def: &str) -> Vec<String> {
 
 /// The names `values` serialize to, sorted: a closed list's `ALL`, for [`closed_list`].
 pub(crate) fn names_of<T: serde::Serialize>(values: &[T]) -> Vec<String> {
-    let mut out: Vec<String> = values.iter().filter_map(|v| serde_json::to_value(v).ok()?.as_str().map(str::to_string)).collect();
+    let mut out: Vec<String> = values.iter().filter_map(|v| solidcraft_doc::json_layout::to_value(v).ok()?.as_str().map(str::to_string)).collect();
     out.sort();
     out
 }

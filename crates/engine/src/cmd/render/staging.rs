@@ -23,7 +23,7 @@ fn save(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> Res
     let mut settings = (*s.doc.render).clone();
     settings.setups.insert(name.clone(), setup.clone());
     settings.validate().map_err(|e| bad(command, e.to_string()))?;
-    let setup = serde_json::to_value(&setup).map_err(|e| bad(command, e.to_string()))?;
+    let setup = solidcraft_doc::json_layout::to_value(&setup).map_err(|e| bad(command, e.to_string()))?;
     if settings != *s.doc.render {
         s.doc_mut().render = Arc::new(settings);
     }
@@ -41,7 +41,7 @@ fn save(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> Res
     })
 }
 fn reply(command: &str, saved: StageSaved) -> Result<Value> {
-    serde_json::to_value(saved).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(saved).map_err(|e| bad(command, e.to_string()))
 }
 pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.stage.ground";

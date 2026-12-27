@@ -7,7 +7,7 @@
 //! When the face is gone the note is kept and reads lost (✕) where it last stood (§5.1).
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_feature_sheet_metal::flat::{round_axis, same_axis};
 
 use crate::Document;
@@ -21,7 +21,7 @@ use crate::sheet::{BendWords, FoldedBend};
 pub const MAX_BEND_NOTES: usize = 1000;
 
 /// Where a bend's note shows. Its text is the bend's own ([`Document::bend_note_shown`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct BendNote {
     #[serde(deserialize_with = "crate::notes::read_numbered_note_id")]
     pub id: ObjectId,

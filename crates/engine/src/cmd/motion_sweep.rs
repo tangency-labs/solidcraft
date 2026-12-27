@@ -322,7 +322,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         min_gap,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
@@ -449,7 +449,7 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         intended,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Drive the value `sw` names from `sw.from` toward `sw.to` on a copy of `s`, checking the pairs

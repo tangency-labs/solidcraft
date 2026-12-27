@@ -109,7 +109,7 @@ pub struct EdgeChart {
 
 /// Fixed dyadic interpolation stations for linear control-response calculations.
 /// Every neighboring root uses the same symmetric stations, including on reversal.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootBasis {
     pub level: usize,

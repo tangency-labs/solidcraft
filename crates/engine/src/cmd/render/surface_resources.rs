@@ -126,7 +126,7 @@ pub(super) fn import(s: &mut Session, params: &Value) -> Result<Value> {
         .collect();
     let result = ImportResult {
         name: input.name,
-        setup: serde_json::to_value(setup).map_err(|e| bad(command, e.to_string()))?,
+        setup: solidcraft_doc::json_layout::to_value(setup).map_err(|e| bad(command, e.to_string()))?,
         resources,
         self_contained: true,
         mapping_space: "definition_local_mm".into(),
@@ -134,7 +134,7 @@ pub(super) fn import(s: &mut Session, params: &Value) -> Result<Value> {
     if settings != *s.doc.render {
         s.doc_mut().render = Arc::new(settings);
     }
-    serde_json::to_value(result).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| bad(command, e.to_string()))
 }
 
 fn users(s: &Session, id: HdrId) -> Vec<String> {
@@ -164,13 +164,13 @@ pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
                 sha256: id.to_string(),
                 encoded_bytes: resource.bytes().len(),
                 dimensions: resource.dimensions(),
-                provenance: serde_json::to_value(resource.provenance()).map_err(|e| bad(command, e.to_string()))?,
+                provenance: solidcraft_doc::json_layout::to_value(resource.provenance()).map_err(|e| bad(command, e.to_string()))?,
                 users: users(s, *id),
             })
         })
         .collect::<Result<_>>()?;
     let encoded_bytes = s.doc.render.texture_resources.iter().map(|(_, resource)| resource.bytes().len()).sum();
-    serde_json::to_value(ListResult { resources, encoded_bytes }).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ListResult { resources, encoded_bytes }).map_err(|e| bad(command, e.to_string()))
 }
 pub(super) fn remove(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.texture.remove";
@@ -186,5 +186,5 @@ pub(super) fn remove(s: &mut Session, params: &Value) -> Result<Value> {
     if removed {
         s.doc_mut().render = Arc::new(settings);
     }
-    serde_json::to_value(RemoveResult { sha256: input.sha256, removed }).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(RemoveResult { sha256: input.sha256, removed }).map_err(|e| bad(command, e.to_string()))
 }

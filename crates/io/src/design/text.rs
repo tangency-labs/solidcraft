@@ -71,7 +71,7 @@ fn summary(what: &str, bytes: &[u8]) -> String {
 /// quoted name starts with a quote.
 fn shown(name: &str) -> Cow<'_, str> {
     if name.starts_with('"') || name.chars().any(char::is_control) {
-        Cow::Owned(serde_json::to_string(name).unwrap_or_default())
+        Cow::Owned(solidcraft_doc::json_layout::to_compact_json(name).unwrap_or_default())
     } else {
         Cow::Borrowed(name)
     }

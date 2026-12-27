@@ -161,7 +161,7 @@ fn highest_number_asked(doc: &Document, id: u64, source: &str) -> u32 {
         }
     }
     let later = doc.features.iter().skip_while(|f| f.id != id).skip(1);
-    later.filter_map(|step| serde_json::to_value(&step.kind).ok()).map(|kind| within(&kind, source)).max().unwrap_or_default()
+    later.filter_map(|step| crate::json_layout::to_value(&step.kind).ok()).map(|kind| within(&kind, source)).max().unwrap_or_default()
 }
 
 /// Pattern `id` of `doc` with the names its pieces have after an edit: `old` is the pattern before

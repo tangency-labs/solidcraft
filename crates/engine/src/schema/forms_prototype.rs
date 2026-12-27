@@ -53,14 +53,14 @@ pub struct BlendExport {
     pub operation: Option<String>,
     pub targets: Option<Vec<String>>,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BlendObject {
     pub name: String,
     pub points: usize,
     pub faces: usize,
     pub levels: usize,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BlendReply {
     pub path: String,
     pub objects: Vec<BlendObject>,
@@ -73,7 +73,7 @@ pub struct BlendReply {
 }
 
 /// What a Form makes when it is finished: a solid (its cage must be closed) or a surface body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultKind {
     Solid,
@@ -309,7 +309,7 @@ pub struct WeldReply {
     pub into: usize,
 }
 /// What a Pull did: `pull` in the reply of `form.prototype.pull` and of its preview.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PullReply {
     /// The pulled Form points, by id.
     pub vertices: Vec<usize>,
@@ -332,7 +332,7 @@ pub struct PullReply {
     pub clearance: PullClearance,
 }
 /// A selected point a Pull left where it was.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PullSkipped {
     pub vertex: usize,
     pub reason: PullSkip,
@@ -359,7 +359,7 @@ pub struct PullSkipped {
 // (the reasons are told here and not at each one: with them there the schema gives every reason
 // as a `const` of its own in a `oneOf`, which the schema tests' `conforms` does not check; a
 // plain `enum` it does)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PullSkip {
     Unmeasured,
@@ -377,14 +377,14 @@ pub enum PullSkip {
     Frozen,
 }
 /// How the evaluated Form stands against the target after a Pull.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum PullClearance {
     Measured(Box<PullMeasured>),
     NotMeasured(PullNotMeasured),
 }
 /// The part of the Form the pull moves, judged over its whole evaluated surface.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PullMeasured {
     #[serde(flatten)]
     pub standing: PullStanding,
@@ -409,7 +409,7 @@ pub struct PullMeasured {
 }
 /// A Form whose surface between the points is not measured: one with refinement, Match or a
 /// Form Surface.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PullNotMeasured {
     pub verdict: PullVerdict,
     pub reached: bool,
@@ -418,7 +418,7 @@ pub struct PullNotMeasured {
     pub offset: f64,
 }
 /// How a part of the Form stands against the target.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PullStanding {
     pub verdict: PullVerdict,
     /// True only where the offset is proved for every point of the part (`kept`).
@@ -433,7 +433,7 @@ pub struct PullStanding {
 }
 /// `kept` is proved for the whole part, `broken` is measured at `at`; `unproven` is neither;
 /// `not_measured` where there is nothing to prove against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PullVerdict {
     Kept,
@@ -448,7 +448,7 @@ pub enum PullVerdict {
 /// `sheet`: a surface body without an offset, which has no side to keep to. `failed`: the kernel
 /// failed on the Form or the target. `form_kind`: the Form has refinement, Match or is a Form
 /// Surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PullReason {
     WorkLimit,
@@ -460,7 +460,7 @@ pub enum PullReason {
     FormKind,
 }
 /// Raises a Pull tried and did not keep.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PullTried {
     /// The smallest distance measured with them (mm); null where they were not made, because
     /// one of them would have passed through a surface body.
@@ -624,7 +624,7 @@ pub struct Commit {
     pub targets: Vec<String>,
     pub tolerance: Option<f64>,
 }
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FinishOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -640,7 +640,7 @@ pub struct FinishOptions {
 pub struct Edit {
     pub feature: u64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RepairReply {
     pub feature: u64,
     pub error: String,
@@ -812,7 +812,7 @@ pub struct RefinedWeld {
 pub struct RemoveRefinedWeld {
     pub feature: u64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RemovedRefinedWeld {
     pub feature: u64,
 }
@@ -861,7 +861,7 @@ pub struct ExtrudeDrag {
     #[serde(default = "yes")]
     pub checkpoint: bool,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Reply {
     /// Only the active Form is shown while sculpting.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -969,7 +969,7 @@ pub struct Reply {
 pub struct Validate {
     pub tolerance: Option<f64>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Passed,
@@ -977,31 +977,31 @@ pub enum CheckStatus {
     NotSupported,
     NotRun,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckResult {
     pub status: CheckStatus,
     pub message: Option<String>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FitBasis {
     SubdivisionSamples,
     BoundaryAndGuideSamples,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SampledFit {
     pub sampled_deviation_mm: f64,
     pub basis: FitBasis,
     pub patches: usize,
     pub subdivision_level: Option<usize>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckedShape {
     Solid,
     Surface,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStage {
     Source,
@@ -1010,7 +1010,7 @@ pub enum CheckStage {
 }
 /// Which kind of seam between two fitted patches. A star point is a cage point where other than
 /// four edges meet (more than three on an open boundary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SeamKind {
     /// Neither patch touches a star point.
@@ -1023,7 +1023,7 @@ pub enum SeamKind {
     Crease,
 }
 /// One kind of seam: how many there are and how smoothly the patches meet across them.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SeamRow {
     pub kind: SeamKind,
     /// Seams of this kind that measured.
@@ -1039,7 +1039,7 @@ pub struct SeamRow {
 }
 /// How smoothly the fitted patches meet, measured by the kernel along every seam between two of
 /// them at `stations` even steps, the ends included.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SeamContinuity {
     pub stations: usize,
     /// A seam whose normal angle passes this is flagged, degrees.
@@ -1051,7 +1051,7 @@ pub struct SeamContinuity {
     /// Why the seams were not measured; then `kinds` is empty.
     pub message: Option<String>,
 }
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ValidationReply {
     pub tolerance_mm: f64,
     /// The active Form before any Finish boolean; staged Forms are outside this report.

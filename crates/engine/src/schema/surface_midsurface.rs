@@ -8,7 +8,7 @@
 
 use schemars::JsonSchema;
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -145,7 +145,7 @@ pub struct MidsurfaceAnalyzeParams {
 }
 
 /// One proposed pair of faces.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MidsurfacePair {
     /// The two faces' indices in the body.
     pub faces: [usize; 2],
@@ -241,7 +241,7 @@ pub struct MidsurfacePair {
 }
 
 /// A face in no pair.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MidsurfaceLeftover {
     /// The face's index in the body.
     pub face: usize,
@@ -277,7 +277,7 @@ pub struct MidsurfaceLeftover {
 }
 
 /// A wall thickness found among the confident pairs.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MidsurfaceCluster {
     /// The thickness, mm (the thinnest in the cluster).
     pub thickness: f64,
@@ -296,7 +296,7 @@ pub struct MidsurfaceCluster {
 
 /// Where walls meet, and how their sheets meet: a flat wall and a round wall, two round walls, or
 /// flat walls (on a straight joint line).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MidsurfaceJoint {
     /// The walls' pairs, as indices into `pairs`. A flat wall and a round wall: the flat wall's
     /// pair, then the round wall's. Two round walls, or a freeform wall and another: their two
@@ -376,7 +376,7 @@ pub struct MidsurfaceJoint {
 }
 
 /// A face that building the confident pairs leaves uncovered.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MidsurfaceUncovered {
     /// The face's index in the body.
     pub face: usize,
@@ -385,7 +385,7 @@ pub struct MidsurfaceUncovered {
 }
 
 /// Where each face goes when the confident pairs are built.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MidsurfaceCompleteness {
     /// How many faces the body has.
     pub faces: usize,
@@ -398,7 +398,7 @@ pub struct MidsurfaceCompleteness {
 }
 
 /// What `surface.midsurface_analyze` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MidsurfaceAnalysis {
     /// The body analysed.
     pub body: String,

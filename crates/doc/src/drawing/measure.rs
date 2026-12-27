@@ -7,7 +7,7 @@
 //! view's scale and place on the sheet never change a measurement.
 
 use cad_geom::det::DetMath;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::dimension::SetKind;
 use super::line_maths::LineCoords;
@@ -24,7 +24,7 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
 }
 
 /// Which way a linear dimension measures on its view.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum LinearDirection {
     /// Along the view's horizontal (paper x).
@@ -39,7 +39,7 @@ pub enum LinearDirection {
 }
 
 /// What a dimension reads: the length or angle as the view shows it, or as the model has it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reading {
     Projected,
@@ -349,7 +349,7 @@ impl Cone {
 /// Which of a cylinder's two silhouettes on a view, by where another cylinder is there: the one
 /// nearer to the other's axis, or the one farther from it. Named so, a dimension between two
 /// cylinders keeps to the silhouettes it was given whichever way round the view shows them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SilhouetteSide {
     Near,

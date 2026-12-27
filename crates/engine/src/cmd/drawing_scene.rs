@@ -100,7 +100,7 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
     let waiting = views.iter().filter(|v| v.status == "out_of_date").count();
     let held = (waiting > 0 || !standing.annotations.is_empty()) && crate::drawing_scene::held(s, &d);
     let reply = DrawingStatusResult { views, dimensions, waiting, held, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
@@ -108,7 +108,7 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.drawing(UPDATE)?.clone();
     crate::drawing_scene::update(s);
     let waiting = crate::drawing_scene::standing(s, &d).views.iter().filter(|v| v.status == "out_of_date").count();
-    serde_json::to_value(DrawingUpdateResult { waiting, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(DrawingUpdateResult { waiting, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn hit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -121,7 +121,7 @@ fn hit(s: &mut Session, p: &Value) -> Result<Value> {
     let built = crate::drawing_scene::as_shown(s, &d, sheet)?;
     let found = crate::drawing_scene::hit(&built.objects, request.point_mm.0, request.band_mm);
     let hit = found.map(|h| HitResult { object: ids::encode(h.object), kind: h.kind, on_edge: h.on_edge });
-    serde_json::to_value(SheetHitResult { hit, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(SheetHitResult { hit, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
@@ -153,7 +153,7 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
         source: l.source.into(),
         distance_mm: l.distance_mm,
     });
-    serde_json::to_value(SheetLineResult { line, flat, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(SheetLineResult { line, flat, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// A flat's place as `drawing.dimension.add`'s flat kinds take it: its kind and a point on it.
@@ -245,5 +245,5 @@ fn scene(s: &mut Session, p: &Value) -> Result<Value> {
         fills,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }

@@ -216,7 +216,7 @@ impl Libraries {
         let ids: Vec<&str> = others.chain(&now.libraries).filter_map(Library::id).collect();
         let id = new_library_id(&ids, name);
         let header = super::Header { format: super::FORMAT.into(), id: id.clone(), name: name.into(), provenance };
-        let bytes = serde_json::to_vec_pretty(&header).map_err(|e| e.to_string())?;
+        let bytes = solidcraft_doc::json_layout::to_pretty_bytes(&header).map_err(|e| e.to_string())?;
         let manifest = join(&folder, &format!("{}{MANIFEST_SUFFIX}", stem(name)));
         for kind in [Kind::Material, Kind::Appearance] {
             real_folders(&row.place, &folder, &[kind.folder()])?;
@@ -343,7 +343,7 @@ fn on_disk_now(id: &str, folder: &str) -> Result<Library, String> {
 
 /// An entry file's bytes, within the entry cap a scan keeps.
 fn encode(entry: &Entry) -> Result<Vec<u8>, String> {
-    let bytes = serde_json::to_vec_pretty(entry).map_err(|e| e.to_string())?;
+    let bytes = solidcraft_doc::json_layout::to_pretty_bytes(entry).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > LIMITS.entry_bytes {
         return Err(format!("the entry is larger than {} bytes", LIMITS.entry_bytes));
     }

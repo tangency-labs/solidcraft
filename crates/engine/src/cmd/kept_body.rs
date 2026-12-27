@@ -653,7 +653,7 @@ fn names_from_the_file(s: &mut Session, again: &[KeptBody]) {
 /// Whether anything in `doc`, its drawings included, still names the feature `id`, which is gone: a
 /// drawing's dimension on an edge of the body it made ([`use_rebuilt`] moves none of those).
 fn still_named(doc: &Document, id: u64) -> bool {
-    let Ok(text) = serde_json::to_string(doc) else { return true };
+    let Ok(text) = solidcraft_doc::json_layout::to_compact_json(doc) else { return true };
     let after = |mark: &str, ends: fn(char) -> bool| text.split(mark).skip(1).any(|rest| rest.starts_with(ends));
     after(&format!("F{id}"), |c| c == ':')
         || ["origin_feature", "feature"].iter().any(|key| after(&format!("\"{key}\":{id}"), |c| !c.is_ascii_digit()))
@@ -873,7 +873,7 @@ fn named_faces_of(doc: &Document, base: u64, projected_edges: bool) -> Result<Op
             }
         }
     }
-    let text = serde_json::to_string(&rest).map_err(|e| bad(CMD, e.to_string()))?;
+    let text = solidcraft_doc::json_layout::to_compact_json(&rest).map_err(|e| bad(CMD, e.to_string()))?;
     if !text.contains(&format!("F{base}:face")) {
         return Ok(None);
     }
@@ -1006,7 +1006,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
             failing: (!failing.is_empty()).then_some(failing),
             param_warnings: Vec::new(),
         };
-        return serde_json::to_value(out).map_err(|e| bad(CMD, e.to_string()));
+        return solidcraft_doc::json_layout::to_value(out).map_err(|e| bad(CMD, e.to_string()));
     }
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // What names the saved faces may be past the history marker: read with the whole history built.
@@ -1142,5 +1142,5 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         failing: (!failing.is_empty()).then_some(failing),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(out).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| bad(CMD, e.to_string()))
 }

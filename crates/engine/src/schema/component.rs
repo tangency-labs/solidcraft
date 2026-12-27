@@ -38,7 +38,7 @@ pub struct EditInPlaceParams {
 }
 
 /// What `component.edit_in_place` returns.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EditInPlaceResult {
     /// In the app window, asked while the design's agent is in its turn: the part opens once the
     /// turn ends (Stop cancels it).
@@ -63,7 +63,7 @@ pub struct EditInPlaceResult {
 pub struct FinishEditParams {}
 
 /// What `component.finish_edit` returns.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FinishEditResult {
     /// In the app window, asked while the part's agent is in its turn: the edit finishes once the
     /// turn ends (Stop cancels it).
@@ -360,7 +360,7 @@ pub struct OccurrenceAlignParams {
 }
 
 /// Result of `occurrence.align`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OccurrenceAlignResult {
     /// Occurrence ids whose placements were updated, in order.
     pub occurrences: Vec<u64>,
@@ -413,7 +413,7 @@ pub struct MoveSketchesToPartsParams {
 }
 
 /// A sketch `component.move_sketches.to_parts` moved.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchMovedToPart {
     pub sketch: u64,
     pub name: String,
@@ -423,7 +423,7 @@ pub struct SketchMovedToPart {
 }
 
 /// A sketch `component.move_sketches.to_parts` left where it was, and why.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchKeptInPlace {
     pub sketch: u64,
     pub name: String,
@@ -434,7 +434,7 @@ pub struct SketchKeptInPlace {
 }
 
 /// What `component.move_sketches.to_parts` returns.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MoveSketchesToPartsResult {
     /// How many sketches moved, and how many stayed.
     pub moved: usize,
@@ -449,7 +449,7 @@ pub struct MoveSketchesToPartsResult {
 }
 
 /// What `component.move_features` returns.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MoveFeaturesResult {
     /// The names of the features that moved.
     pub moved: Vec<String>,
@@ -495,7 +495,7 @@ pub struct ReparentItemsParams {
 }
 
 /// What `browser.reparent` returns.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ReparentItemsResult {
     /// The component they went to.
     pub component: u64,
@@ -621,7 +621,7 @@ pub struct CreateParams {
 }
 
 /// What `component.create` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreateResult {
     /// The new component, by id.
     pub component: u64,
@@ -690,7 +690,7 @@ pub struct FromBodiesParams {
 }
 
 /// One component `component.from_bodies` made.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyComponent {
     /// The new component, by id.
     pub component: u64,
@@ -701,7 +701,7 @@ pub struct BodyComponent {
 }
 
 /// What `component.from_bodies` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
@@ -795,7 +795,7 @@ impl JsonSchema for ActivateParams {
 pub struct ActivateParentParams {}
 
 /// What `component.activate` and `component.activate.parent` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ActivateResult {
     /// The active component now, by id.
     pub active: u64,
@@ -847,7 +847,7 @@ impl JsonSchema for ListParams {
 }
 
 /// A placement as `component.list` shows it, in full.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacementInfo {
     /// The occurrence, by id.
     pub id: u64,
@@ -882,7 +882,7 @@ impl From<&Occurrence> for PlacementInfo {
 }
 
 /// A placement as `compact` `component.list` shows it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CompactPlacement {
     /// The occurrence, by id.
     pub id: u64,
@@ -902,7 +902,7 @@ pub struct CompactPlacement {
 }
 
 /// A placement in a component's `occurrences`: in full, or compact.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum PlacementEntry {
     Full(PlacementInfo),
@@ -910,7 +910,7 @@ pub enum PlacementEntry {
 }
 
 /// A placement in a component's `children`: in full, or with `compact` its id.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ChildEntry {
     Full(PlacementInfo),
@@ -918,7 +918,7 @@ pub enum ChildEntry {
 }
 
 /// Names, or with `compact` how many there are.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum NamesOrCount {
     Names(Vec<String>),
@@ -926,7 +926,7 @@ pub enum NamesOrCount {
 }
 
 /// One component of `component.list`; the design itself is the first, with id 0.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ComponentNode {
     /// The component, by id (0 is the design).
     pub id: u64,
@@ -952,7 +952,7 @@ pub struct ComponentNode {
 }
 
 /// What `component.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListResult {
     /// The active component, by id.
     pub active: u64,
@@ -1053,7 +1053,7 @@ pub struct PropertiesParams {
 }
 
 /// A body's box, in world coordinates (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoundingBox {
     #[schemars(with = "[f64; 3]")]
     pub min: Vec3,
@@ -1063,7 +1063,7 @@ pub struct BoundingBox {
 
 /// One body's measurements at one placement. Volume, density, mass, centre of mass and inertia
 /// are null for a body that is not closed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyProperties {
     pub name: String,
     /// The component it belongs to, by id.
@@ -1119,7 +1119,7 @@ pub enum InertiaAbout {
 }
 
 /// The totals of a physical-properties measurement, over the closed bodies unless said.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TotalProperties {
     /// How many open bodies are left out of the volume and mass totals.
     pub open_bodies_skipped: usize,
@@ -1161,7 +1161,7 @@ pub struct TotalProperties {
 }
 
 /// Physical properties of a placement and what it holds, in world coordinates.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PhysicalProperties {
     /// The placement measured, as occurrence ids from the top; empty for the design.
     pub path: Vec<u64>,
@@ -1187,7 +1187,7 @@ pub struct PhysicalProperties {
 }
 
 /// What `component.properties` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PropertiesResult {
     /// The component, by id.
     pub component: u64,
@@ -1204,7 +1204,7 @@ pub struct PropertiesResult {
 }
 
 /// A component's saved physical override (`component.physical_override`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PhysicalOverrideSaved {
     /// The mass, in kg.
     pub mass: f64,
@@ -1264,7 +1264,7 @@ pub struct RenameParams {
 }
 
 /// What `component.rename` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenameResult {
     /// The component, by id.
     pub component: u64,
@@ -1295,7 +1295,7 @@ pub struct DeleteParams {
 }
 
 /// What `component.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeleteResult {
     /// The components removed, by id: those asked for and everything inside them.
     pub deleted: Vec<u64>,
@@ -1324,7 +1324,7 @@ pub struct UnlockParams {
 }
 
 /// What `component.unlock` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UnlockResult {
     /// The component, by id.
     pub component: u64,
@@ -1384,7 +1384,7 @@ pub struct SetColorParams {
 }
 
 /// What both commands return: the component they changed and how its history sits now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HistoryVisibilityResult {
     /// The component, by id.
     pub component: u64,
@@ -1396,7 +1396,7 @@ pub struct HistoryVisibilityResult {
 }
 
 /// What `component.cycle_color` returns: the component it changed and the colour it has now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CycleColorResult {
     /// The component, by id.
     pub component: u64,
@@ -1409,7 +1409,7 @@ pub struct CycleColorResult {
 
 /// What `component.set_color` returns: the component it changed, the identification colour it
 /// shows now, and whether that colour is its own.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SetColorResult {
     /// The component, by id.
     pub component: u64,
@@ -1889,7 +1889,7 @@ pub struct CapturePositionParams {
 }
 
 /// What `component.capture_position` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CapturePositionResult {
     /// How many pending moves became the occurrences' placements.
     pub captured: usize,
@@ -1916,7 +1916,7 @@ pub struct RevertPositionParams {
 }
 
 /// What `component.revert_position` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RevertPositionResult {
     /// How many pending moves were dropped.
     pub reverted: usize,
@@ -1949,7 +1949,7 @@ pub struct GroundParams {
 }
 
 /// What `occurrence.ground` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GroundResult {
     /// The occurrence, by id.
     pub occurrence: u64,
@@ -2035,7 +2035,7 @@ impl<'de> Deserialize<'de> for CopyParams {
 wraps_keys!(CopyParams, CopyKeys, "CopyParams");
 
 /// What `occurrence.copy` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CopyResult {
     /// The new placement, by id.
     pub occurrence: u64,
@@ -2109,7 +2109,7 @@ impl<'de> Deserialize<'de> for PasteNewParams {
 wraps_keys!(PasteNewParams, PasteNewKeys, "PasteNewParams");
 
 /// What `component.paste_new` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PasteNewResult {
     /// The copy of the component, by id.
     pub component: u64,
@@ -2310,7 +2310,7 @@ impl<'de> Deserialize<'de> for MoveParams {
 wraps_keys!(MoveParams, MoveKeys, "MoveParams");
 
 /// What `occurrence.move` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MoveResult {
     /// The occurrence, by id.
     pub occurrence: u64,
@@ -2338,7 +2338,7 @@ pub struct MoveResult {
 }
 
 /// What `occurrence.move` with `until_contact` did.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UntilContactResult {
     /// How far it moved along `translate`, in mm: 0 when joints put it back (`reverted`).
     pub travel_mm: f64,
@@ -2357,7 +2357,7 @@ pub struct UntilContactResult {
 }
 
 /// Two bodies, by world name.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyPair {
     pub a: String,
     pub b: String,
@@ -2403,7 +2403,7 @@ pub struct DragKeys {
 }
 
 /// The turn a drag made, as its reply gives it back.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DragTurned {
     /// A point on the line turned about, in world coordinates (mm).
     pub origin: [f64; 3],
@@ -2453,7 +2453,7 @@ impl<'de> Deserialize<'de> for DragParams {
 wraps_keys!(DragParams, DragKeys, "DragParams");
 
 /// What `occurrence.drag` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DragResult {
     /// The placement dragged, by id.
     pub occurrence: u64,
@@ -2507,7 +2507,7 @@ pub struct OccurrencePropertiesParams {
 
 /// One of the placements `occurrence.properties` measured together (`with`): what its bodies
 /// add to the totals.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacementRow {
     /// The occurrence, by id.
     pub occurrence: u64,
@@ -2526,7 +2526,7 @@ pub struct PlacementRow {
 }
 
 /// Where an occurrence sits in one frame, in the forms `occurrence.move` takes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacementPose {
     /// Its origin, in mm.
     pub position: [f64; 3],
@@ -2540,7 +2540,7 @@ pub struct PlacementPose {
 }
 
 /// Where an occurrence sits: in its parent component and in the world.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OccurrencePlacement {
     /// Its own placement, in the component it is placed in.
     pub in_parent: PlacementPose,
@@ -2549,7 +2549,7 @@ pub struct OccurrencePlacement {
 }
 
 /// What `occurrence.properties` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OccurrencePropertiesResult {
     /// The occurrence, by id.
     pub occurrence: u64,
@@ -2596,7 +2596,7 @@ pub struct MoveBodiesParams {
 }
 
 /// What `component.move_bodies` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MoveBodiesResult {
     /// The bodies that moved.
     pub bodies: Vec<String>,
@@ -2627,7 +2627,7 @@ pub struct MoveSketchesParams {
 }
 
 /// What `component.move_sketches` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MoveSketchesResult {
     /// The sketches that moved, by feature id.
     pub sketches: Vec<u64>,
@@ -2744,7 +2744,7 @@ impl JsonSchema for MirrorPlane {
 }
 
 /// One mirrored occurrence.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MirroredOccurrence {
     /// The occurrence it mirrors.
     pub source: u64,
@@ -2767,7 +2767,7 @@ pub struct MirroredOccurrence {
 }
 
 /// What `component.mirror` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MirrorComponentsResult {
     /// The new occurrences, in the order of `components`.
     pub occurrences: Vec<u64>,
@@ -2799,7 +2799,7 @@ pub struct PhysicalOverrideParams {
 }
 
 /// What `component.physical_override` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PhysicalOverrideResult {
     /// The component, by id.
     pub component: u64,
@@ -2842,7 +2842,7 @@ pub struct BodyEdgeLinesParams {
 }
 
 /// What `body.edge_lines` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyEdgeLinesResult {
     /// The bodies set.
     pub bodies: Vec<String>,
@@ -2870,7 +2870,7 @@ pub struct BodyTriangleEdgesParams {
 }
 
 /// What `body.triangle_edges` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyTriangleEdgesResult {
     /// The bodies set.
     pub bodies: Vec<String>,
@@ -2882,7 +2882,7 @@ pub struct BodyTriangleEdgesResult {
 }
 
 /// What `body.collision` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyCollisionResult {
     /// The bodies set.
     pub bodies: Vec<String>,
@@ -2922,7 +2922,7 @@ pub struct BodyMassParams {
 }
 
 /// What `body.mass` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyMassResult {
     /// The bodies set.
     pub bodies: Vec<String>,

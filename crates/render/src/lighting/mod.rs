@@ -16,10 +16,9 @@ pub use task::HdrDecodeTask;
 pub use task::HdrProgress;
 pub use task::HdrTaskPoll;
 
-use serde::Serialize;
 use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum HdrErrorCode {
     InvalidInput,
@@ -30,7 +29,7 @@ pub enum HdrErrorCode {
     Internal,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct HdrError {
     pub code: HdrErrorCode,
     pub message: String,

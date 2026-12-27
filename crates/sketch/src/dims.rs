@@ -314,7 +314,7 @@ pub fn in_sector(d0: Vec2, sweep: f64, t: Vec2) -> bool {
 
 /// Which way a dimension between two points, or to the edge of a circle or arc from a point or
 /// from another one, measures.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinearAxis {
     /// The distance between them.

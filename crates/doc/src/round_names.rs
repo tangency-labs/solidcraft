@@ -202,7 +202,7 @@ fn rename_in(v: &mut Value, to: Rename<'_>) {
 /// [`rename_in`] on a value of the design; one that holds no such name is left as it is.
 fn rename_typed<T: serde::Serialize + serde::de::DeserializeOwned>(value: &mut T, to: Rename<'_>) {
     // The text alone tells nearly every step without one.
-    let Ok(text) = serde_json::to_string(value) else { return };
+    let Ok(text) = crate::json_layout::to_compact_json(value) else { return };
     if !text.contains("blend(") {
         return;
     }

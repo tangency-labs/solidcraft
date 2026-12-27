@@ -7,7 +7,6 @@
 //! succeeds, every body is a sound solid, and the volume moves the right way.
 
 use cad_values::Vec3;
-use serde::Serialize;
 use serde_json::{Value, json};
 use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::fuzz::Rng;
@@ -16,7 +15,7 @@ pub use solidcraft_kernel::fuzz::{BoolCase, boolean_case, boolean_shapes};
 use crate::{EngineError, Session};
 
 /// One step: the commands it runs (a sketch and its feature go together).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct Step {
     pub kind: &'static str,
     pub commands: Vec<(String, Value)>,
@@ -33,7 +32,7 @@ enum Expect {
 }
 
 /// What happened at a step.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, PartialEq)]
 pub struct Outcome {
     /// "ok", "unsupported" (a feature the kernel doesn't do yet), "rejected" (the generator's
     /// parameters were refused), "failed", "panic" (one that escaped every guard), "invalid" (a
@@ -56,7 +55,7 @@ impl Outcome {
 }
 
 /// A design's run: its steps, and what happened at the last one run.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct Run {
     pub seed: u64,
     pub steps: Vec<Step>,

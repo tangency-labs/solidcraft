@@ -54,7 +54,7 @@ pub(super) fn chain(s: &mut Session, p: &Value) -> Result<Value> {
         active: chain.active().map(str::to_string),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A saved in-design look's label is inert; a string explicitly selects a library
@@ -159,5 +159,5 @@ pub(super) fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         0
     };
-    serde_json::to_value(AppearanceReplaceResult { count, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(AppearanceReplaceResult { count, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }

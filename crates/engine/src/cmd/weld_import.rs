@@ -99,7 +99,7 @@ fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
         imported.push(WeldImportedPoint { row: placed.row, external_id: placed.external_id.clone(), id, number: format!("W{number}") });
     }
     let failed = placement.failed.into_iter().map(|e| WeldImportFailedRow { row: e.row, field: e.field, reason: e.reason }).collect();
-    serde_json::to_value(WeldPointsImported { imported, failed, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(WeldPointsImported { imported, failed, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
 #[cfg(test)]

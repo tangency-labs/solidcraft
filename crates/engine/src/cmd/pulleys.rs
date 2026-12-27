@@ -331,5 +331,5 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         width: pulley.width(),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| bad(cmd, e.to_string()))
 }

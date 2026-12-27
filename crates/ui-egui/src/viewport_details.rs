@@ -519,7 +519,7 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
         }
         DetailEvent::Action(id) if id == "copy" && effect.command == "inspect.continuity" => {
             let rows = app.session.continuity_details();
-            if let Ok(text) = serde_json::to_string_pretty(&rows) {
+            if let Ok(text) = solidcraft_engine::doc::json_layout::to_pretty_json(&rows) {
                 ctx.copy_text(text.clone());
                 app.clipboard_text = Some(text);
             }

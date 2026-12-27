@@ -207,7 +207,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// A reply built from its typed value, which is what the command's output schema describes.
 fn reply(cmd: &str, value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(value).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The strings of a JSON list, or `None` when it isn't one.

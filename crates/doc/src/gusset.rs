@@ -4,26 +4,26 @@ use std::collections::BTreeMap;
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef, Result};
 use cad_values::Plane;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_feature_frames::frame_data::{self as geometry, SupportData};
 use solidcraft_feature_frames::frames_api::GussetFailure;
 use solidcraft_kernel::KernelError;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Member {
     pub feature: crate::FeatureId,
     pub line: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Support {
     pub plane: PlaneRef,
     pub member: Option<Member>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     #[default]

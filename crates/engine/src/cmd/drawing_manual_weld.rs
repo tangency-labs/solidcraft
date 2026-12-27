@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 fn json(value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(EngineError::from)
+    solidcraft_doc::json_layout::to_value(value).map_err(EngineError::from)
 }
 
 /// A drawn convention's name, as a weld's `symbol_standard` names it.

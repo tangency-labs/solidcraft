@@ -2,7 +2,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -186,7 +186,7 @@ pub struct GerberFilesParams {
 }
 
 /// One Gerber or Excellon file of a board's set.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SetFileInfo {
     /// Its name in the set (a path inside a zip), as `file.insert_gerber` takes it.
     pub name: String,
@@ -196,7 +196,7 @@ pub struct SetFileInfo {
 }
 
 /// What `file.gerber_files` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GerberFilesResult {
     /// The zip or folder read.
     pub source: String,
@@ -215,7 +215,7 @@ pub struct GerberFilesResult {
 }
 
 /// What `file.insert_gerber` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoardImportResult {
     /// The new component's id: the board's sketch, extrude and body are in it.
     pub component: u64,
@@ -262,7 +262,7 @@ pub struct BoardImportResult {
 /// What `file.insert_gerber` returns for a KiCad board: the component the board was read into, and
 /// its link to the board file (as `doc.open` makes it when the board is opened as a design of its
 /// own).
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KicadInserted {
     /// The board file read: the path the import was given.
     pub path: String,
@@ -299,7 +299,7 @@ pub struct KicadInserted {
 }
 
 /// What `file.insert_gerber` returns: a board built from its fabrication files, or a KiCad board.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum PcbInserted {
     /// A board built from its fabrication files: its sketch, the extrude and the layers' images.

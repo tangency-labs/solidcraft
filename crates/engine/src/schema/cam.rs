@@ -1,10 +1,10 @@
 //! Contracts and result types for crates/engine-cam (`solid.cam`): parametric multi-stage radial lift cams (#24700).
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Radial follower lift law for one angular stage.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CamLiftLaw {
     /// Constant lift (zero velocity and acceleration).
@@ -18,7 +18,7 @@ pub enum CamLiftLaw {
 }
 
 /// Origin plane on which the cam profile sketch is placed.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum CamPlane {
     /// World XY plane (axis along +Z).
@@ -134,7 +134,7 @@ fn fit_tolerance_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Analytical kinematic report for one stage of the generated cam.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CamStageReport {
     /// Motion law of this stage.
     pub law: CamLiftLaw,
@@ -157,7 +157,7 @@ pub struct CamStageReport {
 }
 
 /// Result returned by `solid.cam`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CamResult {
     /// Feature id of the created closed cam profile sketch.
     pub sketch: u64,

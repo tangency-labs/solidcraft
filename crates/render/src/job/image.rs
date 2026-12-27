@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use cad_values::{Plane, Vec2, Vec3};
-use serde::Serialize;
 use solidcraft_color::srgb;
 use solidcraft_geom::pixel_grid::{MAX_SIDE_PX, PixelGrid};
 
@@ -38,7 +37,7 @@ pub(crate) const PREPARATION_METADATA_BYTES: u64 = 262_144;
 
 const MAX_STEP: usize = 16_384;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson)]
 pub struct Admission {
     pub triangles: u64,
     pub face_appearances: u64,

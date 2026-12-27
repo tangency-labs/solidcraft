@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use cad_values::Plane;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use solidcraft_feature_drawing::view_orientation::{match_named_view, rotated_looking};
 use solidcraft_geom::drawing_view::{Invalid, NamedView, Scale, basis_looking};
 use solidcraft_geom::paper::line::LineGroup;
@@ -24,7 +24,7 @@ pub type OccurrencePaths = Arc<[Vec<u64>]>;
 /// root (`[]` for the design's own bodies), and its definition's body name, the pair a view's shown
 /// body carries. Matched by name, so a body rebuilt by its feature stays left out; a body renamed
 /// since matches nothing and is drawn again.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HiddenBody {
     #[serde(default)]
@@ -36,7 +36,7 @@ pub struct HiddenBody {
 pub type HiddenBodies = Arc<[HiddenBody]>;
 
 /// Which way a view looks: by name, or along any direction with an up.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(untagged)]
 pub enum ViewDirection {
     Named(NamedView),
@@ -45,7 +45,7 @@ pub enum ViewDirection {
 
 /// A view along `direction` with `up` toward the top of the paper, through `origin` (the world
 /// origin when not given).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Looking {
     pub direction: [f64; 3],
@@ -131,7 +131,7 @@ impl ViewDirection {
 }
 
 /// Tangent edges, where faces meet smoothly: left out (the default) or drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TangentEdges {
     #[default]
@@ -143,7 +143,7 @@ pub enum TangentEdges {
 /// browser shows), or only those the design shows, as the browser's eyes leave them: a body's own,
 /// its placements', its folders' and groups'. Its own `source`, `hide` and `hide_bodies` apply on top
 /// of either.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Shows {
     #[default]
@@ -154,7 +154,7 @@ pub enum Shows {
 /// Which state of its assembly a view draws (#13048): as the design places its parts (the default),
 /// or one of the design's exploded views, by its id. The design is never changed: the view draws a
 /// copy. An id the design no longer has draws a placeholder, never refuses the file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Exploded {
     #[default]
@@ -166,7 +166,7 @@ pub enum Exploded {
 /// is now (the default), or a row of its configuration table by the row's id
 /// ([`crate::config::ConfigRow`]), which a rename keeps. The design is never changed: the view draws a
 /// copy. A row the design no longer has draws a placeholder, never refuses the file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewConfiguration {
     #[default]
@@ -186,7 +186,7 @@ pub const MAX_OVERLAYS: usize = 8;
 
 /// One joint's values in a view's position, by the joint's id, in the units and order joints save them
 /// ([`crate::joints::JointKind::dofs`]: angles in radians, distances in mm).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointPose {
     pub joint: u64,
@@ -195,7 +195,7 @@ pub struct JointPose {
 
 /// A step of one of the design's motion studies, by the study's id: a whole step, as studies count
 /// them ([`crate::motion::MotionStudy::steps`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StudyStep {
     pub id: u64,
@@ -214,7 +214,7 @@ impl StudyStep {
 /// default), with some of its joints at values of its own, or at a step of one of its motion
 /// studies. The design is never changed: the view draws a copy. A joint or study the design no
 /// longer has is skipped, never refuses the file.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pose {
     #[default]
@@ -225,7 +225,7 @@ pub enum Pose {
 
 /// What a view shows and how. Every field has a default: the front view at the scale that fits
 /// its page, visible lines only, tangent edges hidden.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ViewSettings {
     pub view: ViewDirection,
@@ -246,7 +246,7 @@ pub struct ViewSettings {
 
 /// The settings a saved view sets itself, each on its own: one left out follows the view's parent,
 /// then [`ViewSettings`]'s default ([`crate::drawing::Drawing::resolve_view`]). None is written.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ViewOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]

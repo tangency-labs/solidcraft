@@ -42,7 +42,7 @@ pub(super) fn inspect(_s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.hdr.inspect";
     let input: HdrInspectParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let source = metadata(&capture(&input.path, None, command)?);
-    serde_json::to_value(HdrInspected { source, param_warnings: Vec::new() }).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(HdrInspected { source, param_warnings: Vec::new() }).map_err(|e| bad(command, e.to_string()))
 }
 
 pub(super) fn capture_settings(s: &mut Session, params: &Value) -> Result<Value> {
@@ -97,10 +97,10 @@ pub(super) fn capture_settings(s: &mut Session, params: &Value) -> Result<Value>
     settings.setups.insert(input.name.clone(), setup.clone());
     settings.validate().map_err(|e| bad(command, e.to_string()))?;
     // Serialized before the document changes, so a setup that can't be written leaves it as it was.
-    let setup = serde_json::to_value(&setup).map_err(|e| bad(command, e.to_string()))?;
+    let setup = solidcraft_doc::json_layout::to_value(&setup).map_err(|e| bad(command, e.to_string()))?;
     if settings != *s.doc.render {
         s.doc_mut().render = Arc::new(settings);
     }
     let reply = HdrCaptured { name: input.name, setup, resource: info, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(command, e.to_string()))
 }

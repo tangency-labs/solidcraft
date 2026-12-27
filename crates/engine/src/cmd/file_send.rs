@@ -253,7 +253,7 @@ fn deliver_via(
     let Some(obj) = out.as_object_mut() else { return };
     // What happened, as the typed value the reply's schema describes; only its one key is set.
     let mut say = |delivery: SlicerDelivery| {
-        if let Ok(Value::Object(keys)) = serde_json::to_value(delivery) {
+        if let Ok(Value::Object(keys)) = solidcraft_doc::json_layout::to_value(delivery) {
             obj.extend(keys);
         }
     };

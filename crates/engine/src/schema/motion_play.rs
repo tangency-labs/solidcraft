@@ -9,7 +9,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -104,7 +104,7 @@ fn export_samples_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// One value of a joint, as `joint.list` gives it.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct NamedJointValue {
     /// Which value (`angle`, `distance`, …).
     pub name: String,
@@ -116,7 +116,7 @@ pub struct NamedJointValue {
 }
 
 /// A joint's values after it was driven.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct DrivenJoint {
     /// The joint's id.
     pub joint: u64,
@@ -125,7 +125,7 @@ pub struct DrivenJoint {
 }
 
 /// Where contact stopped the joints: two parts touched.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct ContactStop {
     /// The two parts, by name.
     pub a: String,
@@ -135,7 +135,7 @@ pub struct ContactStop {
 }
 
 /// Where a closed loop of joints could no longer close.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct LoopStop {
     /// The joint whose loop opens first, by name.
     pub joint: String,
@@ -144,7 +144,7 @@ pub struct LoopStop {
 }
 
 /// What driving the joints did, as `cmd/motion.rs`'s `drive_with_contact` reports it.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 pub struct DriveReport {
     /// Each joint driven, with its values.
     pub values: Vec<DrivenJoint>,
@@ -157,7 +157,7 @@ pub struct DriveReport {
 }
 
 /// A placement: its origin and axes, in world coordinates (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Pose {
     pub origin: [f64; 3],
     pub x: [f64; 3],
@@ -166,7 +166,7 @@ pub struct Pose {
 }
 
 /// Where an occurrence is placed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartPose {
     /// The occurrence, by name.
     pub occurrence: String,
@@ -174,7 +174,7 @@ pub struct PartPose {
 }
 
 /// A keyed joint that can move nothing, and why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UnmovedJoint {
     /// The joint's id.
     pub joint: u64,
@@ -184,7 +184,7 @@ pub struct UnmovedJoint {
 }
 
 /// What `motion.play` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudyPlayed {
     #[serde(flatten)]
     pub drive: DriveReport,
@@ -201,7 +201,7 @@ pub struct StudyPlayed {
 }
 
 /// One sample of an exported study.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudySample {
     /// The step played to.
     pub step: f64,
@@ -214,7 +214,7 @@ pub struct StudySample {
 }
 
 /// The samples of an exported study, or the file they were written to.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum StudyExport {
     /// Without `path`: the samples themselves.
@@ -230,7 +230,7 @@ pub enum StudyExport {
 }
 
 /// What `motion.export` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudyExported {
     #[serde(flatten)]
     pub export: StudyExport,

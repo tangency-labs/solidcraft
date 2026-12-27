@@ -7,14 +7,12 @@
 use cad_geom::det::DetMath;
 use std::cell::Cell;
 
-use serde::Serialize;
-
 /// Bounds retained records, independently of how many solves the closure performs.
 pub const MAX_RUNS: usize = 1024;
 pub const MAX_TRIALS: usize = 10_000;
 
 /// Inclusive phase wall times in nanoseconds. Empty phases stay zero.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, solidcraft_derive::SerializeJson)]
 pub struct Timings {
     pub solve: u64,
     pub seed: u64,
@@ -36,7 +34,7 @@ pub struct Timings {
 
 /// Work counts include all actual calls in the captured closure, including retries and
 /// continuation. A residual block evaluation is one constraint/implicit-curve block, not one row.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, solidcraft_derive::SerializeJson)]
 pub struct Counters {
     pub solve_calls: u64,
     pub components: u64,
@@ -58,7 +56,7 @@ pub struct Counters {
 
 /// Why this invocation of LM returned. This is distinct from the final solve's acceptance
 /// tolerance, and does not certify that inconsistent constraints have no solution.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     ResidualTolerance,
@@ -72,7 +70,7 @@ pub enum StopReason {
     Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Accepted,
@@ -81,7 +79,7 @@ pub enum Decision {
 }
 
 /// One LM call, identified even when the caller retries the same component.
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 pub struct LmRun {
     pub id: u64,
     pub variables: usize,
@@ -94,7 +92,7 @@ pub struct LmRun {
 
 /// One damping trial. `None` means unavailable or non-finite. Cost is sum(r²), without 1/2.
 /// Predicted reduction uses the undamped residual model; rho is observational only.
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 pub struct Trial {
     pub run: u64,
     pub iteration: usize,
@@ -110,7 +108,7 @@ pub struct Trial {
     pub decision: Decision,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson)]
 pub struct SolveProfile {
     pub timings_available: bool,
     pub timings_ns: Timings,

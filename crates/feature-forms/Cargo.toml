@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-derive = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
 # The Forms maths, solidcore's, through the router (`solidcraft_kernel::form_services`).
 solidcraft-kernel = { workspace = true }

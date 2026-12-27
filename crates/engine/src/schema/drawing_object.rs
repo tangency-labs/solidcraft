@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/drawing_object.rs`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// What `drawing.object.move` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -20,14 +20,14 @@ pub struct MoveParams {
 }
 
 /// One thing `drawing.object.move` left where it is, and why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NotMoved {
     pub object: String,
     pub why: String,
 }
 
 /// What `drawing.object.move` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MoveResult {
     /// What moved, by id: each one asked for, the views lined up with a moved view, and the labels
     /// asked for by their views' ids.

@@ -16,7 +16,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{DeserializeOwned, Error as _};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use solidcraft_doc::physical_material::ValidatedCard;
 use solidcraft_doc::render_resources::HdrId;
@@ -161,7 +161,7 @@ pub struct LibraryPreviewParams {
 }
 
 /// What `render.library.list` returns: a page of one catalog.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryPage {
     /// The catalog listed.
     pub kind: String,
@@ -180,7 +180,7 @@ pub struct LibraryPage {
 }
 
 /// A resource on a page: of a catalog, or a physical profile.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum LibraryItem {
     Resource(ResourceSummary),
@@ -188,7 +188,7 @@ pub enum LibraryItem {
 }
 
 /// A resource of a catalog, as a page lists it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ResourceSummary {
     pub id: String,
     pub name: String,
@@ -204,7 +204,7 @@ pub struct ResourceSummary {
 
 /// A physical profile, as a page lists it: a reference material's measured properties to choose
 /// from. It is never assigned to a body by itself.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileSummary {
     pub id: String,
     /// Its designation.
@@ -238,7 +238,7 @@ fn projection_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `render.library.describe` returns: a resource of a catalog, or a physical profile.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum LibraryDescription {
     Resource(LibraryResource),
@@ -246,7 +246,7 @@ pub enum LibraryDescription {
 }
 
 /// A resource of a catalog, described.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryResource {
     /// The catalog.
     pub kind: String,
@@ -267,7 +267,7 @@ pub struct LibraryResource {
 }
 
 /// The physical profiles that may suit a material or a surface.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PhysicalReferences {
     /// What the material or surface asks of a physical material, from the bindings catalog.
     pub specifications: Vec<Map<String, Value>>,
@@ -280,7 +280,7 @@ pub struct PhysicalReferences {
 }
 
 /// A physical profile, described.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileDescription {
     /// Always `physical_profiles`.
     pub kind: String,
@@ -308,14 +308,14 @@ pub struct ProfileDescription {
 }
 
 /// The SHA-256 digests of the physical profile data read.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProfileReceipts {
     pub profiles_sha256: String,
     pub native_cards_sha256: String,
 }
 
 /// What `render.library.targets` returns: a page of the bodies a render would show.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryTargets {
     pub items: Vec<RenderTarget>,
     /// How many bodies match, on all pages together.
@@ -334,7 +334,7 @@ pub struct LibraryTargets {
 }
 
 /// A body a render would show.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenderTarget {
     /// Its place in the render scene, from 0, among all bodies shown.
     pub ordinal: usize,
@@ -351,7 +351,7 @@ pub struct RenderTarget {
 }
 
 /// A stable body identity accepted by saved surface, optical and clear-coat bindings.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StableRenderTarget {
     /// The saved body definition's name.
     pub definition: String,
@@ -375,7 +375,7 @@ impl From<&solidcraft_doc::render_surface::RenderBodyTarget> for StableRenderTar
 }
 
 /// A body's PBR look.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Pbr {
     pub metallic: f64,
     pub roughness: f64,
@@ -383,14 +383,14 @@ pub struct Pbr {
 }
 
 /// A box, by its corners (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SceneBounds {
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
 
 /// What `render.library.preview` returns: a surface map or a bounded HDR source panorama.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryPreview {
     /// The selected library resource's id.
     pub id: String,
@@ -517,7 +517,7 @@ fn target_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `render.library.appearance.apply` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceApplied {
     /// The appearance's id.
     pub id: String,
@@ -540,7 +540,7 @@ pub struct AppearanceApplied {
 
 /// A library appearance's look, as `render.library.appearance.apply` hands it to
 /// `appearance.assign`. The library gives the values, so they are kept as it gives them.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryLook {
     /// The appearance's id and name, at most 128 characters.
     pub name: String,
@@ -660,7 +660,7 @@ fn environment_required(schema: &mut Schema) {
 }
 
 /// What `render.library.environment.apply` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EnvironmentApplied {
     /// The HDR's id.
     pub id: String,
@@ -754,7 +754,7 @@ fn acknowledge_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `render.library.physical.prepare` returns: a plan, not a change.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PhysicalPlan {
     /// Always `plan_only_not_executed`.
     pub status: String,
@@ -784,7 +784,7 @@ pub struct PhysicalPlan {
 }
 
 /// A command to run, not run yet.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlannedCommand {
     /// Always `material.create`.
     pub command: String,
@@ -792,7 +792,7 @@ pub struct PlannedCommand {
 }
 
 /// `material.create`'s parameters, as planned.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlannedMaterial {
     /// The name asked for.
     pub name: String,
@@ -819,7 +819,7 @@ fn physical_card_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Which plane a surface's maps lie in.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Plane {
     /// The XY plane, repeating along X and Y.
@@ -882,7 +882,7 @@ fn origin_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `render.library.surface.prepare` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SurfacePrepared {
     /// The surface's id.
     pub id: String,
@@ -923,7 +923,7 @@ fn source_maps_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// A planar binding of a surface's maps to a body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PreparedTexture {
     /// The body's place in the render scene.
     pub body_index: usize,
@@ -1046,7 +1046,7 @@ fn optional_name_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `render.library.studio.prepare` returns. With `name`, also the CPU projection.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudioPrepared {
     /// The rig's lights as the renderers take them.
     #[schemars(schema_with = "studio_lighting_schema")]
@@ -1070,7 +1070,7 @@ pub struct StudioPrepared {
 }
 
 /// What a rig becomes in a CPU raytrace setup, given with `name`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CpuProjection {
     /// The setup the rig would give, not saved.
     #[schemars(schema_with = "setup_reply_schema")]
@@ -1086,7 +1086,7 @@ pub struct CpuProjection {
 }
 
 /// The indirect lighting a CPU sun rig adopts.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IndirectAdoption {
     /// Always 8.
     pub path_depth: u32,
@@ -1099,7 +1099,7 @@ pub struct IndirectAdoption {
 }
 
 /// The progressive sampling a CPU setup gets when it has none.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProgressiveDefaults {
     /// Always 16.
     pub samples_per_pixel: u32,
@@ -1108,7 +1108,7 @@ pub struct ProgressiveDefaults {
 }
 
 /// What a rig was scaled to.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RigProjection {
     /// The rig.
     pub id: String,
@@ -1237,7 +1237,7 @@ fn revision_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `render.library.studio.apply` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudioApplied {
     /// The render setup.
     pub name: String,

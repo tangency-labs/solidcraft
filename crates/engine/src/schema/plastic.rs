@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_doc::plastic::{PlasticRule, PlasticValues};
 use solidcraft_geom::Vec3Geom as _;
@@ -162,7 +162,7 @@ fn bodies_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct RulesParams {}
 
 /// A rule's values as written: numbers or expressions, as text.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleExpressions {
     pub thickness: String,
     pub nominal_radius: String,
@@ -194,7 +194,7 @@ impl From<&PlasticRule> for RuleExpressions {
 }
 
 /// A rule's values, evaluated: lengths in mm, angles in degrees.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleValues {
     pub thickness: f64,
     pub nominal_radius: f64,
@@ -227,7 +227,7 @@ impl From<PlasticValues> for RuleValues {
 
 /// A rule's evaluated values, or why they don't evaluate (an expression naming a parameter the
 /// design no longer has, say).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum RuleValuesOrError {
     Values(RuleValues),
@@ -235,7 +235,7 @@ pub enum RuleValuesOrError {
 }
 
 /// A plastic rule, as the rule commands give it back.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleInfo {
     pub name: String,
     /// The material the rule is for, as a note; may be empty.
@@ -248,7 +248,7 @@ pub struct RuleInfo {
 
 /// What `plastic.manage_rules` returns: the rule made or edited, with the active rule, or the
 /// rule deleted.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ManageRulesResult {
     Changed {
@@ -269,7 +269,7 @@ pub enum ManageRulesResult {
 
 /// What `plastic.assign_rule` returns: the bodies and the rule they now have, or `null` for
 /// none.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AssignRuleResult {
     pub bodies: Vec<String>,
     pub rule: Option<String>,
@@ -279,7 +279,7 @@ pub struct AssignRuleResult {
 }
 
 /// What `plastic.rules` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RulesResult {
     /// The library's rules, as this design has edited them, then the design's own.
     pub rules: Vec<RuleInfo>,

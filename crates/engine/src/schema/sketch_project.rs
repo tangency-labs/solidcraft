@@ -16,7 +16,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::check::whole;
@@ -755,7 +755,7 @@ pub struct AutoProjectParams {
 }
 
 /// One link a projection made, and what it brought into the sketch.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProjectedLink {
     /// The link's id (`j1`); null when `projection_link` was false: the geometry is normal sketch
     /// geometry then.
@@ -767,7 +767,7 @@ pub struct ProjectedLink {
 }
 
 /// What `sketch.project`, `sketch.intersect` and `sketch.include_3d` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProjectResult {
     /// One entry for each reference that added something, in order.
     pub links: Vec<ProjectedLink>,
@@ -792,7 +792,7 @@ pub struct ProjectResult {
 
 /// The link one command made: what `sketch.intersection_curve`, `sketch.spun_profile` and
 /// `sketch.isoparametric_curve` return, and each of the `links` of `sketch.project_to_surface`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinkMade {
     /// The link's id (`j1`).
     pub link: String,
@@ -806,7 +806,7 @@ pub struct LinkMade {
 
 /// What `sketch.intersection_curve`, `sketch.spun_profile` and `sketch.isoparametric_curve`
 /// return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchLinkResult {
     #[serde(flatten)]
     pub made: LinkMade,
@@ -820,7 +820,7 @@ pub struct SketchLinkResult {
 }
 
 /// What `sketch.project_to_surface` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ProjectToSurfaceResult {
     /// One link for each curve that lands on the face, in order.
     pub links: Vec<LinkMade>,
@@ -846,7 +846,7 @@ pub struct ProjectToSurfaceResult {
 }
 
 /// A curve `sketch.project_to_surface` left out, as it misses the face.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SkippedCurve {
     /// The sketch the curve is drawn in.
     pub sketch: u64,
@@ -857,7 +857,7 @@ pub struct SkippedCurve {
 }
 
 /// What `sketch.fit_curves_to_section` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FitSectionResult {
     /// The ids of the curves added.
     pub curves: Vec<String>,
@@ -871,7 +871,7 @@ pub struct FitSectionResult {
 }
 
 /// What `sketch.break_link` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchBreakLinkResult {
     /// The ids of the links that were broken.
     pub broken: Vec<String>,
@@ -885,7 +885,7 @@ pub struct SketchBreakLinkResult {
 }
 
 /// What `sketch.auto_project` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AutoProjectResult {
     /// Whether a sketch created on a face projects its edges now.
     pub auto_project: bool,

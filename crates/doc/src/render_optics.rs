@@ -5,12 +5,12 @@ use crate::{
     render_surface::{RenderBodyTarget, bounded_sequence},
 };
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_render::transmission::{Transmission, subsurface::Subsurface};
 use solidcraft_viewport::surface::OpaqueSurface;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpticalBoundary {
     ThinSheet,
@@ -18,7 +18,7 @@ pub enum OpticalBoundary {
     #[default]
     ClosedMesh,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OpticalMaterial {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,7 +119,7 @@ impl OpticalMaterial {
         Ok(())
     }
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedOptics {
     pub target: RenderBodyTarget,
@@ -131,7 +131,7 @@ impl SavedOptics {
         self.optics.validate()
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct OpticalBindings(Vec<SavedOptics>);
 impl OpticalBindings {

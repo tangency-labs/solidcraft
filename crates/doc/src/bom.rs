@@ -36,7 +36,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::{BomType, Component, DocError, Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, Result};
 
@@ -48,7 +48,7 @@ pub(crate) use quantity::amount_in as amount_with;
 pub use quantity::{Amount, Quantity, Uncounted, amount};
 
 /// A bill of materials view, saved by the word commands use for it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 pub enum View {
     /// Parts only: every part at any depth, counted through its subassemblies.
     #[default]
@@ -83,7 +83,7 @@ impl View {
 }
 
 /// What one row gathers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Group {
     /// The definitions that share a part number; a definition without one is a row of its own.
@@ -132,7 +132,7 @@ pub struct Request {
 }
 
 /// A component as one placement counts: its id and the bill of materials type it counts as there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Member {
     pub component: u64,
     pub bom_type: BomType,
@@ -141,7 +141,7 @@ pub struct Member {
 /// A row's identity: the key members of the rows it is listed under (outermost first; none at the
 /// top), and its own lowest member. It doesn't change with the row's part number or contents, so
 /// item numbers, overrides and balloons can follow the row through those edits.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 pub(crate) struct RowKey {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parents: Vec<Member>,

@@ -44,7 +44,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         mask,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// A projected, tightly framed silhouette: the pixel grid, its scale and placement, and the

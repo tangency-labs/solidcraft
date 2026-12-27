@@ -260,7 +260,7 @@ fn route_and_sampling(schema: &mut Schema) {
 }
 
 /// The route's length over the motion.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteLength {
     /// The smallest length the route needs, in mm.
     pub min_mm: f64,
@@ -272,7 +272,7 @@ pub struct RouteLength {
 }
 
 /// A pose of the motion, by its sample, with the route's length there.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RoutePose {
     /// The sample, 0 first.
     pub sample: usize,
@@ -281,7 +281,7 @@ pub struct RoutePose {
 }
 
 /// The turn at one anchor the route bends through.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteTurn {
     /// The anchor, by its place in `anchors` (0 first).
     pub anchor: usize,
@@ -308,7 +308,7 @@ pub struct RouteTurn {
 }
 
 /// The deepest slack loop the spare length of a `cut_length` cable can form.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteSlackLoop {
     /// The span the loop is deepest on: the anchors `span` and `span` + 1.
     pub span: usize,
@@ -322,7 +322,7 @@ pub struct RouteSlackLoop {
 /// fit on the spans, and the centreline length with them rounded. The samples cover the
 /// poses the motion reached: one that stopped short ends at the pose where it stopped, which
 /// is not necessarily the pose asked for.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteRounded {
     /// The anchors marked `round`, by their place in `anchors`.
     pub corners: Vec<usize>,
@@ -334,7 +334,7 @@ pub struct RouteRounded {
 }
 
 /// One pose's rounding of the corners `round` marks.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum RouteRoundedSample {
     /// The arcs fit. `length_mm` is the centreline length with the corners rounded, at the
@@ -394,7 +394,7 @@ pub enum RouteRoundedSample {
 }
 
 /// Why a corner cannot be rounded.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteUnrounded {
     /// The route folds straight back at the anchor: no arc rounds a reversal.
@@ -404,7 +404,7 @@ pub enum RouteUnrounded {
 }
 
 /// Why a corner's turn cannot be settled.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteUnresolved {
     /// The turn is too close to a fold-back for the numbers to read.
@@ -415,7 +415,7 @@ pub enum RouteUnresolved {
 
 /// Sampled clearance between the straight-span tube and the chosen parts. With `against`
 /// given the report is always present. Without a measurement it omits the gap, pose, part and point.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteClearance {
     /// The smallest sampled surface gap in mm, less the tube and part chord tolerances and
     /// clamped to zero. A positive gap does not rule out a clash between samples, at a rounded
@@ -437,7 +437,7 @@ pub struct RouteClearance {
 }
 
 /// What `route.check` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteChecked {
     /// How many anchors the route lists.
     pub anchors: usize,
@@ -505,7 +505,7 @@ pub struct RouteChecked {
 /// A flat cable along its route over the motion. Its face is held at the anchors with a
 /// `normal`, and at each rounded corner along the whole bend (flat around it without a normal);
 /// between those it twists evenly, the shorter way round.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteRibbon {
     /// The ribbon's width, mm.
     pub width_mm: f64,
@@ -525,7 +525,7 @@ pub struct RouteRibbon {
 }
 
 /// How one rounded corner bends a flat cable.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteRibbonBend {
     /// The corner's anchor (0 first).
     pub anchor: usize,
@@ -544,7 +544,7 @@ pub struct RouteRibbonBend {
 }
 
 /// A flat cable's twist between two anchors that hold its face.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteRibbonTwist {
     /// The anchor it twists from (0 first).
     pub from_anchor: usize,
@@ -562,7 +562,7 @@ pub struct RouteRibbonTwist {
 }
 
 /// A pose where a flat cable could not be laid along its route.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteRibbonUnlaid {
     /// The pose.
     pub sample: usize,
@@ -574,7 +574,7 @@ pub struct RouteRibbonUnlaid {
 /// the anchors, holding each tied span's length (across a sliding anchor, only the sum), and
 /// leaving an anchor along its direction where it has one. Each pose is solved from the one
 /// before, so a loop stays on its side.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteShape {
     /// Every pose the motion reached.
     pub samples: Vec<RouteShapeSample>,
@@ -608,7 +608,7 @@ pub struct RouteShape {
 }
 
 /// One pose's support, when `route.check` was given a `wall` or `guide`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum RouteWallSample {
     /// The cable stands clear of the wall: nothing to lean on.
@@ -638,7 +638,7 @@ pub enum RouteWallSample {
 }
 
 /// One pose's shape.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum RouteShapeSample {
     /// Solved: the tightest bend's radius, in mm (`null`: straight).
@@ -657,7 +657,7 @@ pub enum RouteShapeSample {
 }
 
 /// A bend of the solved cable.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteBend {
     pub sample: usize,
     /// The span it is on (between anchors `span` and `span` + 1).
@@ -678,7 +678,7 @@ pub struct RouteDisplacement {
 }
 
 /// Where the cable comes nearest itself.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteSelfContact {
     pub sample: usize,
     /// Centreline to centreline, in mm.
@@ -688,7 +688,7 @@ pub struct RouteSelfContact {
 }
 
 /// One driven joint's values at a pose, as the motion asked for them and as it reached them.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteJointValues {
     /// The joint's id.
     pub joint: u64,
@@ -697,7 +697,7 @@ pub struct RouteJointValues {
 }
 
 /// What the solved cable's body comes to against one checked part at one pose.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteSolvedVerdict {
     /// The part's occurrence, by name.
     pub part: String,
@@ -720,7 +720,7 @@ pub struct RouteSolvedVerdict {
 /// noise floor — real, but too small to count, and not a certified separation; `unchecked` is
 /// a pair the check did not reach (a body that did not build, or its work or time budget ran
 /// out).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteOverlap {
     Overlap,
@@ -730,7 +730,7 @@ pub enum RouteOverlap {
 }
 
 /// The solved cable's check at one pose the motion reached.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteSolvedSample {
     pub sample: usize,
     /// The joint values the pose asked for.
@@ -753,7 +753,7 @@ pub struct RouteSolvedSample {
 /// radii and this body's surface come from one solved shape, at the fit's own precision. The
 /// sketch tube's `clearance` answers a different question (the tube on the anchor polyline) and
 /// can stand clear where this reports an overlap.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteSolvedInterference {
     /// Every pose the motion reached, in order. Poses past `stopped_at` were never visited:
     /// they are absent here too.

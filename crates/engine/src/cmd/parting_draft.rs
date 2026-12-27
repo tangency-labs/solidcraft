@@ -141,7 +141,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
             left_alone: r.left_alone,
         })
         .unwrap_or_default();
-    out["faces"] = serde_json::to_value(faces).map_err(|e| crate::EngineError::Internal(cmd.into(), e.to_string()))?;
+    out["faces"] = solidcraft_doc::json_layout::to_value(faces).map_err(|e| crate::EngineError::Internal(cmd.into(), e.to_string()))?;
     Ok(out)
 }
 

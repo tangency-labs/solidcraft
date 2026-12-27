@@ -987,7 +987,7 @@ fn merge_recovery(first: Option<Arc<[u8]>>, second: Option<Arc<[u8]>>) -> PanelR
     Ok(first.or(second))
 }
 fn value(value: impl serde::Serialize) -> PanelResult<Value> {
-    serde_json::to_value(value).map_err(|_| error(Rule::Schema, "cannot encode committed layout reply"))
+    solidcraft_doc::json_layout::to_value(value).map_err(|_| error(Rule::Schema, "cannot encode committed layout reply"))
 }
 pub fn execute(id: &str, params: &Value, context: &mut PanelCommandContext<'_>) -> PanelResult<Value> {
     execute_command(parse_command(id, params)?, context)
@@ -1203,7 +1203,8 @@ pub fn execute_batch(steps: &[Value], context: &mut PanelCommandContext<'_>) -> 
 /// Transport-compatible error text retains the structured foundation identity.
 /// Control/MCP also expose this as panel_error beside their usual error string.
 pub fn error_text(reason: PanelError) -> String {
-    serde_json::to_string(&reason).unwrap_or_else(|_| "{\"rule\":\"schema\",\"detail\":\"layout error encoding failed\"}".into())
+    solidcraft_doc::json_layout::to_compact_json(&reason)
+        .unwrap_or_else(|_| "{\"rule\":\"schema\",\"detail\":\"layout error encoding failed\"}".into())
 }
 pub fn structured_error(text: &str) -> Option<Value> {
     if text.len() > 4096 {

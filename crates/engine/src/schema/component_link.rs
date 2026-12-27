@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use solidcraft_geom::Vec3Geom as _;
 
@@ -364,7 +364,7 @@ impl JsonSchema for InsertDesignParams {
 }
 
 /// What `component.insert_design` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InsertDesignResult {
     #[serde(flatten)]
     pub inserted: DesignInserted,
@@ -378,7 +378,7 @@ pub struct InsertDesignResult {
 }
 
 /// What an insertion made.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum DesignInserted {
     /// With `reuse`, a link to the file existed: only a new placement of its component.
@@ -522,7 +522,7 @@ impl JsonSchema for UpdateLinksParams {
 }
 
 /// What `component.update_links` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UpdateLinksResult {
     /// The components whose bodies changed, by name.
     pub updated: Vec<String>,
@@ -538,7 +538,7 @@ pub struct UpdateLinksResult {
 }
 
 /// A linked design `component.update_links` could not read: its component keeps its bodies.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinkFailure {
     /// The component, by id.
     pub component: u64,
@@ -649,7 +649,7 @@ pub struct LinkModeParams {
 }
 
 /// What `component.link_mode` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinkModeResult {
     /// The linked component, by id.
     pub component: u64,
@@ -669,7 +669,7 @@ pub struct LinkModeResult {
 }
 
 /// What `component.relink` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RelinkResult {
     /// The component, by id: with `occurrence`, the one that placement shows now.
     pub component: u64,
@@ -709,7 +709,7 @@ pub struct RelinkResult {
 
 /// A motion link a relink removed: the two joints it coupled, by id and name, and the value of
 /// each it tied (two links between the same joints tie different values).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RemovedMotionLink {
     /// The driving joint, by id.
     pub a: u64,
@@ -725,7 +725,7 @@ pub struct RemovedMotionLink {
 }
 
 /// A joint the solver reports after a relink.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct JointDiagnostic {
     /// The joint, by id.
     pub joint: u64,
@@ -734,7 +734,7 @@ pub struct JointDiagnostic {
 }
 
 /// A joint origin whose resolved face or frame moved or rotated after a relink.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct JointDeviation {
     /// The joint, by id.
     pub joint: u64,
@@ -754,7 +754,7 @@ pub struct JointDeviation {
 }
 
 /// An occurrence whose solved world pose changed as a result of a relink.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MovedOccurrence {
     /// The occurrence, by id.
     pub occurrence: u64,
@@ -779,7 +779,7 @@ pub struct BreakLinkParams {
 }
 
 /// What `component.break_link` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BreakLinkResult {
     /// The component, by id.
     pub component: u64,
@@ -816,7 +816,7 @@ pub struct BreakLinkResult {
 }
 
 /// A user parameter Break Link brought in under another name.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenamedParameter {
     /// Its name in the linked design.
     pub from: String,
@@ -830,7 +830,7 @@ pub struct RenamedParameter {
 pub struct LinksParams {}
 
 /// What `component.links` returns: every linked component and whether its file is there.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinksResult {
     pub links: Vec<LinkInfo>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -840,7 +840,7 @@ pub struct LinksResult {
 
 /// The reader a linked file comes through, as `component.links` lists it: what Update Links asks
 /// to read the file again.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LinkSource {
     /// `step` for the built-in STEP reader, else an importer plugin's `plugin.entry`.
     pub format: String,
@@ -865,7 +865,7 @@ pub struct LinkSource {
 /// One linked component. A file that is looked for has `found` and `changed`, and a `state` and
 /// a `reason` when it can't be reached; a refused one is not looked for and has `found` null, a
 /// `state` and a `reason`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum LinkInfo {
     /// The file was looked for.
@@ -965,7 +965,7 @@ pub struct ExtractParams {
 }
 
 /// What `component.extract` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExtractResult {
     /// The component, by id.
     pub component: u64,
@@ -989,7 +989,7 @@ pub struct ExtractResult {
 }
 
 /// A component, by id and name.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CopyInfo {
     /// The component, by id.
     pub component: u64,
@@ -1009,7 +1009,7 @@ pub struct CopiesParams {
 }
 
 /// What `component.copies` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CopiesResult {
     /// The components that build the same bodies, not linked.
     pub copies: Vec<CopyInfo>,
@@ -1107,7 +1107,7 @@ fn replace_required(schema: &mut Schema) {
 }
 
 /// What `component.replace_with_link` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ReplaceWithLinkResult {
     /// The linked component that now has the placements, by id.
     pub component: u64,
@@ -1147,7 +1147,7 @@ pub struct SetLinkParametersParams {
 }
 
 /// What `component.set_link_parameters` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SetLinkParametersResult {
     /// The component, by id.
     pub component: u64,

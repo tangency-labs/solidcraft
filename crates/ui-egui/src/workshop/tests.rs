@@ -76,7 +76,7 @@ fn index_json(key_id: &str) -> Value {
 
 fn signed(value: &Value) -> Signed {
     let (key_id, _) = test_key();
-    let body = serde_json::to_vec(value).unwrap();
+    let body = solidcraft_engine::doc::json_layout::to_compact_bytes(value).unwrap();
     Signed { signature: Some(sign(&body)), key_id: Some(key_id), body }
 }
 

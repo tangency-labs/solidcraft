@@ -10,7 +10,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -96,7 +96,7 @@ pub struct FileTrashParams {
 }
 
 /// What `file.copy` and `file.move` return: the design file and where it is now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FileTransferResult {
     /// The design file that was copied or moved.
     pub path: String,
@@ -115,7 +115,7 @@ pub struct FileTransferResult {
 }
 
 /// What `file.trash` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FileTrashResult {
     /// The design file that was moved to the system Trash.
     pub path: String,

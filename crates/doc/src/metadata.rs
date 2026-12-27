@@ -172,7 +172,7 @@ pub const MAX_KEYS: usize = 256;
 pub const MAX_TOTAL_BYTES: usize = 256 * 1024;
 
 /// A design's or a component's `metadata` object.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct Metadata(pub Map<String, Value>);
 
@@ -302,7 +302,7 @@ fn depth(v: &Value) -> usize {
 }
 
 fn json_len(v: &impl Serialize) -> usize {
-    serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
+    crate::json_layout::to_compact_bytes(v).map_or(usize::MAX, |b| b.len())
 }
 
 fn invalid(msg: String) -> DocError {

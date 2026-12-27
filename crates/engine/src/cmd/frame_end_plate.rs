@@ -474,7 +474,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = super::features::add_feature_in(s, p, kind, false)?;
     if let Some(o) = out.as_object_mut() {
-        o.insert("left_out".into(), serde_json::to_value(&left_out).map_err(|e| bad(cmd, e.to_string()))?);
+        o.insert("left_out".into(), solidcraft_doc::json_layout::to_value(&left_out).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(out)
 }
@@ -599,7 +599,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         fitting: fitting(s, variant_fit),
         mating,
     };
-    serde_json::to_value(out).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A verdict of the kernel's wall scan, as inspect gives it.
@@ -725,5 +725,5 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The features that used the moved plates' old names, as an edit reports them.
     let would_fail = super::edit::newly_broken_in_history(&before_doc, &before, &s.doc, &s.model).into_iter().map(|(name, _)| name).collect();
-    serde_json::to_value(SplitResult { feature: new, mark, would_fail }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(SplitResult { feature: new, mark, would_fail }).map_err(|e| bad(cmd, e.to_string()))
 }

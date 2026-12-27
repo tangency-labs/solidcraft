@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 use cad_values::Seg2;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source, check_label};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
@@ -56,7 +56,7 @@ pub const MAX_PLACEMENTS: usize = 1_000;
 pub const SCALE: RangeInclusive<f64> = 0.01..=100.0;
 
 /// One symbol of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Symbol {
     #[serde(with = "crate::ids")]
@@ -66,7 +66,7 @@ pub struct Symbol {
 }
 
 /// One piece of a symbol, in paper millimetres from its insertion point.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Piece {
     /// A line along `path`, each piece starting where the one before ends.
@@ -98,7 +98,7 @@ impl Record for Symbol {
 }
 
 /// One place a symbol sits on a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacedSymbol {
     #[serde(with = "crate::ids")]

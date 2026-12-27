@@ -398,7 +398,7 @@ pub(super) fn set_lens(app: &mut SolveApp, shot: &str, lens: Option<solidcraft_e
     candidate.camera = saved.camera;
     candidate.validate().map_err(|error| error.to_string())?;
     let patch = if establishing_job {
-        let mut patch = serde_json::to_value(&candidate).map_err(|error| error.to_string())?;
+        let mut patch = solidcraft_engine::doc::json_layout::to_value(&candidate).map_err(|error| error.to_string())?;
         if let Some(fields) = patch.as_object_mut() {
             fields.remove("camera");
         }

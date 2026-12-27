@@ -1,7 +1,7 @@
 //! Contracts and result types for the review markup commands in `cmd/markups.rs`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::types::{Point3, present};
@@ -16,7 +16,7 @@ pub enum MarkupRef {
 
 /// The camera a markup is seen from: the orbit camera's target (mm), yaw and pitch (degrees),
 /// distance (mm, above 0) and field of view (degrees, 0 for orthographic, below 180).
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MarkupView {
     pub target: [f64; 3],
@@ -226,7 +226,7 @@ pub struct MarkupDeleteParams {
 /// `maker`, `edge`, `at`, `config`?), `body` (`body`, `maker`, `at`?, `config`?), `feature`
 /// (`feature`: its id, `name`, `at`?), `occurrence` (`path`, `name`, `at`?), `point` (`at`),
 /// `view` (nothing: the markup's view) or `unanchored` (`why`, `given`?).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupAnchor {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,7 +260,7 @@ pub struct MarkupAnchor {
 /// suppression or another configuration leaves it out of the model; still in the design),
 /// `gone` (deleted or replaced: `why` says what it was, in words) or `unchecked` (it could not be
 /// measured: `why`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupFound {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,7 +274,7 @@ pub struct MarkupFound {
 }
 
 /// One message of a markup's thread.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupMessage {
     pub by: String,
     /// Unix seconds.
@@ -285,7 +285,7 @@ pub struct MarkupMessage {
 }
 
 /// A picture on a markup.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupImage {
     /// `<guid>.png` or `.jpg`: the picture's entry in the design.
     pub file: String,
@@ -298,7 +298,7 @@ pub struct MarkupImage {
 }
 
 /// Who closed a markup, why and when (Unix seconds).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupOutcome {
     pub by: String,
     pub reason: String,
@@ -306,7 +306,7 @@ pub struct MarkupOutcome {
 }
 
 /// One markup as `markup.list` gives it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupRow {
     pub id: u64,
     pub guid: String,
@@ -331,7 +331,7 @@ pub struct MarkupRow {
 }
 
 /// How many markups have each status.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupCounts {
     pub open: usize,
     pub resolved: usize,
@@ -339,7 +339,7 @@ pub struct MarkupCounts {
 }
 
 /// The result of `markup.list`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupList {
     /// The set's file.
     pub set: String,
@@ -351,7 +351,7 @@ pub struct MarkupList {
 }
 
 /// The result of `markup.add`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupMade {
     /// The new markup's number.
     pub markup: u64,
@@ -364,7 +364,7 @@ pub struct MarkupMade {
 }
 
 /// The result of a change to a markup.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupChanged {
     pub markup: u64,
     /// Its status after the change.
@@ -378,7 +378,7 @@ pub struct MarkupChanged {
 }
 
 /// The result of `markup.delete`: the number that was removed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MarkupDeleted {
     pub deleted: u64,
 }

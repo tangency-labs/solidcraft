@@ -349,7 +349,7 @@ pub struct EdgeOrderParams {
 }
 
 /// A grid square of the cage.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TsplineSquare {
     /// The parameter point at its middle, `[s, t]` in its chart's parameters: what
     /// `surface.tspline.split` and `merge` take, as `{chart, at}`.
@@ -401,7 +401,7 @@ pub struct TsplineSide {
 }
 
 /// A T-spline Surface's control net, in world coordinates.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TsplineNet {
     /// The feature's id.
     pub feature: u64,
@@ -580,7 +580,7 @@ pub struct TsplineFlip {
 }
 
 /// What a T-spline edit did.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TsplineEdited {
     /// The edited feature's id.
     pub feature: u64,

@@ -1068,7 +1068,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         note,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 struct PairContext<'a> {

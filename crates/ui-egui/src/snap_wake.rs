@@ -462,7 +462,7 @@ pub(crate) fn glyph(painter: &Painter, c: Pos2, kind: SnapKind) {
 /// The woken points for `ui.inspect`: where each shows (as `shown` draws it) and what it is.
 pub fn inspect(app: &SolveApp) -> serde_json::Value {
     let points: Vec<SnapPoint> = shown(app).into_iter().map(|(at, p)| SnapPoint { at, ..p.clone() }).collect();
-    serde_json::to_value(&points).unwrap_or_default()
+    solidcraft_engine::doc::json_layout::to_value(&points).unwrap_or_default()
 }
 
 /// A world point's label in an input ("(x, y, z) mm").

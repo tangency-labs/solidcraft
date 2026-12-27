@@ -1483,7 +1483,7 @@ pub(crate) fn valid_saved_options(entry: &str, value: &Value) -> bool {
 ///
 /// Stored as `{"remember": bool, "values": {..}}`. A plain option map, as the first version of this
 /// preference stored it, still loads: its values are kept and remembering stays off.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct ImporterMemory {
     /// The entry's dialog starts from `values`, and File > Open and drop show that dialog.
     pub remember: bool,

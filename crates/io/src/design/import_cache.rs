@@ -64,7 +64,7 @@ impl Drop for Finished {
 
 /// Cached exact mass properties and tight bounds stored in [`BINDING`] alongside an import cache
 /// entry's bodies, as raw IEEE-754 bit patterns.
-#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, solidcraft_derive::SerializeJson, serde::Deserialize)]
 struct CachedMeasure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mass_bits: Option<[u64; 5]>,
@@ -321,9 +321,9 @@ impl ImportCache {
                 binding_json["evaluation"] = json!(native_cache::evaluation());
             }
             if with_measures {
-                binding_json["measures"] = serde_json::to_value(&measures).map_err(invalid)?;
+                binding_json["measures"] = solidcraft_doc::json_layout::to_value(&measures).map_err(invalid)?;
             }
-            serde_json::to_vec(&binding_json).map_err(invalid)
+            solidcraft_doc::json_layout::to_compact_bytes(&binding_json).map_err(invalid)
         };
         let mut binding = make_binding(has_measures)?;
         if binding.len() > MAX_BINDING && has_measures {

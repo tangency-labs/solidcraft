@@ -6,7 +6,7 @@
 //! for an angle, a dimension is written as a decimal as before. The decimal path is not in this
 //! file: [`super::dimension::reading_label`] runs it unchanged unless the format asks for a fraction.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// The denominators a fractional dimension may round to: halves down to sixty-fourths.
 pub const DENOMINATORS: [u8; 6] = [2, 4, 8, 16, 32, 64];
@@ -19,7 +19,7 @@ pub const DEFAULT_DENOMINATOR: u8 = 16;
 const MAX_INCHES: f64 = 1e9;
 
 /// How a drawing writes the length of its dimensions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum LengthFormat {
     /// A decimal number with the dimension's own number of decimals.

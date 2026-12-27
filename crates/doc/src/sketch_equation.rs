@@ -466,7 +466,7 @@ impl crate::Document {
                 _ => false,
             }
         }
-        self.features.iter().any(|f| serde_json::to_value(f).is_ok_and(|v| walk(&v, None, curve, &draws)))
+        self.features.iter().any(|f| crate::json_layout::to_value(f).is_ok_and(|v| walk(&v, None, curve, &draws)))
     }
 
     /// Place the points of the sketch's equation curves where their formulas put them now (in

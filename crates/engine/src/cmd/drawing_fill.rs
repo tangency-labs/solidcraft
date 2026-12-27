@@ -47,7 +47,7 @@ fn id(cmd: &str, text: &str) -> Result<u64> {
 }
 
 fn reply(cmd: &str, value: impl Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(|error| bad(cmd, error.to_string()))
+    solidcraft_doc::json_layout::to_value(value).map_err(|error| bad(cmd, error.to_string()))
 }
 
 fn next_id(s: &mut Session, drawing: &Drawing, taken: &mut BTreeSet<u64>, cmd: &str) -> Result<u64> {

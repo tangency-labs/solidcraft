@@ -1,7 +1,7 @@
 //! Input/output contracts for the first sheet-sketch command lifecycle.
 use super::TypedContract;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -31,13 +31,13 @@ pub struct Inspect {
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Point {
     pub id: String,
     pub at: [f64; 2],
     pub fixed: bool,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Reading {
     pub drawing: String,
     pub sheet: String,
@@ -58,7 +58,7 @@ pub struct Reading {
 }
 /// The sheet Cancel reply names its exact drawing, sheet, view (a view's sketch only) and sketch
 /// by encoded ids.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Cancelled {
     pub drawing: String,
     pub sheet: String,
@@ -70,7 +70,7 @@ pub struct Cancelled {
 
 /// The one Cancel command reports the active receiver's existing reply, without
 /// converting model feature ids into drawing object ids or adding a wire tag.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum CancelResult {
     Model(super::sketch::CancelResult),
@@ -78,7 +78,7 @@ pub enum CancelResult {
 }
 
 /// Finish keeps the model reply and reports the drawing-owned receiver as a sheet reading.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum FinishResult {
     Model(super::sketch::FinishResult),

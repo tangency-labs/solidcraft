@@ -140,7 +140,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         d.remove_objects(&OnSheet { balloons: vec![id], ..Default::default() });
         Ok(())
     })?;
-    serde_json::to_value(DeleteResult { balloon: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(DeleteResult { balloon: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -169,7 +169,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(changed)
     })?;
     let reply = EditResult { balloon: ids::encode(id), changed, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn repair(s: &mut Session, p: &Value) -> Result<Value> {
@@ -211,7 +211,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let reply = BalloonResult {
         balloon: ids::encode(id),
         view: ids::encode(balloon.view),
-        record: serde_json::to_value(balloon).map_err(|e| EngineError::Other(e.to_string()))?,
+        record: solidcraft_doc::json_layout::to_value(balloon).map_err(|e| EngineError::Other(e.to_string()))?,
         occurrence: balloon.occurrence().to_vec(),
         status: status.to_string(),
         why,
@@ -228,7 +228,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// What a balloon reads of its parts list, in a reply's words: `ok`, `no_list`, `not_found`,

@@ -2319,7 +2319,7 @@ impl OriginFrames {
 /// What an in-place Move did (#32379): the bodies it moved and the motion it gave them, so a
 /// Mirror or Pattern of a feature made before it carries that feature's copies the same way
 /// ([`moves_since`]), whatever rebuilt those bodies since.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 pub(crate) struct MoveRecord {
     pub(crate) bodies: Vec<String>,
     pub(crate) motion: Mat,
@@ -2507,7 +2507,7 @@ pub(crate) struct FoldRun {
     pub(crate) markers: [Vec3; 3],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 pub struct PatternBodyLayout {
     pub(crate) copies_per_source: usize,
     pub(crate) made_slots: Vec<usize>,
@@ -4972,7 +4972,7 @@ fn one_copy_per_solid_first(cold: Vec<&ModelBody>) -> Vec<&ModelBody> {
 }
 
 /// Evaluation result of one feature.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct FeatureResult {
     pub id: u64,
     pub name: String,

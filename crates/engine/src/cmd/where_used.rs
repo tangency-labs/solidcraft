@@ -383,7 +383,7 @@ fn where_used_command(s: &mut Session, p: &Value) -> Result<Value> {
     let root = path_param(p, "root", cmd, "the folder to scan for designs that link it")?;
     let max_depth = depth_param(p, cmd)?;
     let found = find(s, path, root, max_depth, cmd)?;
-    serde_json::to_value(found).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(found).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The names in a list of text of the reply `r` of `component.update_links`.
@@ -653,7 +653,7 @@ fn propagate_command(s: &mut Session, p: &Value) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(result).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| bad(cmd, e.to_string()))
 }
 
 #[cfg(test)]

@@ -1046,7 +1046,7 @@ fn the_memo_survives_with_the_preferences() {
     assert!(p.check_updates);
     p.update.skipped = "0.10.0".into();
     p.update.remind_after = 5.0;
-    let back: crate::prefs::Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    let back: crate::prefs::Prefs = serde_json::from_str(&solidcraft_engine::doc::json_layout::to_compact_json(&p).unwrap()).unwrap();
     assert_eq!(back, p);
     // Older preferences without these fields load with the defaults.
     let old: crate::prefs::Prefs = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();

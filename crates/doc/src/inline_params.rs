@@ -4,15 +4,13 @@
 //! [`Document::define_inline`] then makes the user parameter `name` with that expression and
 //! leaves `name` where the text was.
 
-use serde::Serialize;
-
 use crate::expr::{self, Kind};
 use crate::params::ExprRole;
 use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, Result};
 
 /// A user parameter a value typed as `name = expression` defined.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct Defined {
     pub name: String,
     pub expression: String,

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_render::{BackendId, RenderFormat, RenderLimits, RenderMode};
 use solidcraft_viewport::{Camera, UpAxis, ViewFrame};
 
@@ -13,7 +13,7 @@ use crate::{DocError, Result};
 pub const MAX_RENDER_SETUPS: usize = 32;
 pub const MAX_SETUP_NAME_BYTES: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RenderSetup {
     pub backend: BackendId,
@@ -279,7 +279,7 @@ impl RenderSetup {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(try_from = "UncheckedSettings")]
 pub struct RenderSettings {
     pub setups: BTreeMap<String, RenderSetup>,

@@ -1,6 +1,6 @@
 //! Explicit import of opaque appearance maps into a design-owned render setup.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 fn patch() -> Value {
@@ -78,7 +78,7 @@ pub struct RemoveParams {
     pub sha256: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImportResult {
     pub name: String,
     pub setup: Value,
@@ -87,7 +87,7 @@ pub struct ImportResult {
     pub mapping_space: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ResourceInfo {
     pub sha256: String,
     pub encoded_bytes: usize,
@@ -96,13 +96,13 @@ pub struct ResourceInfo {
     pub users: Vec<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListResult {
     pub resources: Vec<ResourceInfo>,
     pub encoded_bytes: usize,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RemoveResult {
     pub sha256: String,
     pub removed: bool,

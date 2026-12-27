@@ -551,7 +551,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         unmeasured,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn axis_component(v: Vec3, i: usize) -> f64 {
@@ -688,7 +688,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     room_for(s, &name, cmd)?;
     let count = planes.len();
     keep(s, name.clone(), planes)?;
-    serde_json::to_value(contract::SectionSaved { section: name, planes: count, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(contract::SectionSaved { section: name, planes: count, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Whether a saved section called `name` can be kept: one of that name is replaced, else there
@@ -745,8 +746,13 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.set_section_state(state);
     }
-    serde_json::to_value(contract::SectionShown { section: saved.name, planes: plane_states(s), hatch: s.section_hatch, param_warnings: Vec::new() })
-        .map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(contract::SectionShown {
+        section: saved.name,
+        planes: plane_states(s),
+        hatch: s.section_hatch,
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Put `planes` on show beside the section's own: one the section has already (the same origin,
@@ -804,7 +810,8 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         x.name = name.clone();
         count = x.planes.len();
     }
-    serde_json::to_value(contract::SectionSaved { section: name, planes: count, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(contract::SectionSaved { section: name, planes: count, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -832,7 +839,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         prune_slices(s);
         s.refresh_display();
     }
-    serde_json::to_value(contract::SectionDeleted { deleted: gone.name, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(contract::SectionDeleted { deleted: gone.name, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -876,7 +884,8 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
             hatch: x.hatch,
         })
         .collect();
-    serde_json::to_value(contract::SectionListResult { sections, shown, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(contract::SectionListResult { sections, shown, param_warnings: Vec::new() })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn active_attachment(s: &Session, slot: u64) -> Option<&SectionAttachment> {

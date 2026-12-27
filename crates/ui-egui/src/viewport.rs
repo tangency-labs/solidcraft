@@ -752,7 +752,7 @@ pub struct InkPlacement {
 
 /// Something under the cursor. The control channel reports it in the selection's own form
 /// (`{"type": "edge", "body", "index", …}`, #9087).
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Hit {
     /// A drawn wire's fit/control node, in world coordinates; never a planar solver point.
@@ -16130,7 +16130,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
 }
 
 /// Where toasts stack (Preferences › Interface › Notices, #7893).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToastPlace {
     /// One column in the view's bottom-right corner, every toast `TOAST_WIDTH` wide, buttons as in

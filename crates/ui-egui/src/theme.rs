@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use egui::Color32;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_theme::{AccentRamp, Custom, Environment, Fade, PublishedTab, Surfaces, TabAccent, Tokens, set_custom, set_published};
 
 #[derive(Clone)]
@@ -243,7 +243,7 @@ pub fn publish_tab(tab: &str, sketch_open: bool, tool_active: bool, ctx: &egui::
 
 /// The 3D view's colours (#4146): the theme's own, or the built-in Light or Dark theme's whatever
 /// the window uses, so a dark window can show the model on a light view and the other way round.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewportTheme {
     #[default]

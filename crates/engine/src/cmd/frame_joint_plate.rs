@@ -131,5 +131,5 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             text: c.text,
         })
         .collect();
-    serde_json::to_value(JointPlateChecks { checks }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(JointPlateChecks { checks }).map_err(|e| bad(cmd, e.to_string()))
 }

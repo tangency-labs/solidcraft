@@ -168,7 +168,7 @@ fn rationalize(s: &mut Session, p: &Value) -> Result<Value> {
             occurrences: g.occurrences.clone(),
         })
         .collect();
-    serde_json::to_value(FastenerRationalize {
+    solidcraft_doc::json_layout::to_value(FastenerRationalize {
         total_fasteners: total,
         unique_skus: skus.len(),
         skus,

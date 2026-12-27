@@ -171,7 +171,7 @@ fn material_reply(cmd: &str, m: &UserMaterial) -> Result<MaterialReply> {
     };
     if let Some(record) = &m.physical_card {
         let card = record.card();
-        out.physical_card = Some(serde_json::to_value(record).map_err(|e| bad(cmd, e.to_string()))?);
+        out.physical_card = Some(solidcraft_doc::json_layout::to_value(record).map_err(|e| bad(cmd, e.to_string()))?);
         out.physical_validation = Some(card.validate()?.into());
         let measured = card.properties.iter().find_map(|p| match p.data {
             solidcraft_doc::physical_material::PropertyData::Density { kg_m3 } => Some(kg_m3),
@@ -198,7 +198,7 @@ pub(super) fn listed_material(m: &UserMaterial) -> Result<MaterialReply> {
 }
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn physical_card(cmd: &str, p: &Value) -> Result<Option<Option<solidcraft_doc::physical_material::ValidatedCard>>> {

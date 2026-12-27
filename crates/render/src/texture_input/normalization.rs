@@ -6,7 +6,6 @@ mod decode;
 
 use super::{MapRole, Result, admitted_format, guarded, invalid};
 use image::{ImageFormat, metadata::Orientation};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -14,20 +13,20 @@ pub const MAX_WORKING_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_NORMALIZED_BYTES: usize = 64 * 1024 * 1024;
 const GAMUT_TOLERANCE: f64 = 3.0 / 65535.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum UnprofiledColor {
     Refuse,
     /// Declare sRGB primaries; use stated PNG gamma, or sRGB transfer when absent.
     DeclareSrgbPrimaries,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum OrientationPolicy {
     Refuse,
     Apply,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum GamutPolicy {
     /// Refuse values beyond the documented finite-precision edge tolerance.
@@ -35,7 +34,7 @@ pub enum GamutPolicy {
     /// Explicit preview policy, with every clamped RGB channel counted in the receipt.
     Clip,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct NormalizationOptions {
     pub unprofiled_color: UnprofiledColor,
     pub orientation: OrientationPolicy,
@@ -54,7 +53,7 @@ impl Default for NormalizationOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ColorConversion {
     RawData,
@@ -64,7 +63,7 @@ pub enum ColorConversion {
     IccMatrixTrc { profile_sha256: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct NormalizationReceipt {
     pub recipe_version: u32,
     pub source_sha256: String,

@@ -83,7 +83,7 @@ fn corner_name(index: usize) -> &'static str {
 }
 
 fn corner_index(corner: &CornerType) -> usize {
-    let name = serde_json::to_value(corner).ok();
+    let name = solidcraft_engine::doc::json_layout::to_value(corner).ok();
     CORNER_TYPES.iter().position(|c| name.as_ref().and_then(Value::as_str) == Some(c.0)).unwrap_or(NONE)
 }
 
@@ -568,7 +568,7 @@ impl Member {
         let dims = frame::profile_kinds()
             .iter()
             .map(|k| {
-                let example = serde_json::to_value(&k.example).unwrap_or(Value::Null);
+                let example = solidcraft_engine::doc::json_layout::to_value(&k.example).unwrap_or(Value::Null);
                 let given = k.required.iter().map(|d| example.get(*d).and_then(Value::as_f64).map(|v| format!("{v} mm")).unwrap_or_default());
                 given.chain(k.optional.iter().map(|_| String::new())).collect()
             })

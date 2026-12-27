@@ -3,7 +3,7 @@
 use super::{ErrorCode, JobError, Result};
 use serde::{Deserialize, Serialize, de, ser::SerializeSeq};
 use std::fmt;
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LookKind {
     #[default]
@@ -32,7 +32,7 @@ impl LookKind {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LookLayer {
     pub kind: LookKind,

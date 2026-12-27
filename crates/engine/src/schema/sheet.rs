@@ -703,7 +703,7 @@ pub struct FlangeParams {
 }
 
 /// What press-in hardware a mounting hole is for (`sheet.hardware`'s `kind`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareKindParam {
     /// A self-clinching nut.
@@ -762,7 +762,7 @@ pub struct HardwareParams {
 }
 
 /// A hardware feature's reply: the feature's (`FeatureResult`) and the hardware it recorded.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HardwareResult {
     #[serde(flatten)]
     pub feature: super::features::FeatureResult,
@@ -771,7 +771,7 @@ pub struct HardwareResult {
 }
 
 /// The hardware recorded on a hole, with the table's numbers it was checked against (mm).
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HardwareInfo {
     pub kind: HardwareKindParam,
     pub thread: String,
@@ -1163,7 +1163,7 @@ pub struct MeasureBodyParams {
 
 /// A body measured as sheet metal (#6748): its own thickness, the inside radius of each bend
 /// modelled with its radius, and a point on a face of its surface side.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SheetBodyMeasure {
     pub thickness_mm: f64,
     pub bend_radii_mm: Vec<f64>,
@@ -1245,7 +1245,7 @@ pub struct RuleLibraryParams {
 }
 
 /// A source of the library's values.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibrarySource {
     pub id: String,
     pub title: String,
@@ -1253,7 +1253,7 @@ pub struct LibrarySource {
 }
 
 /// One material in one gauge: the rule `sheet.manage_rules` makes from `material` and `gauge`.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryRule {
     pub name: String,
     pub material: String,
@@ -1274,7 +1274,7 @@ pub struct LibraryRule {
 }
 
 /// The library and where its values come from.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleLibraryResult {
     pub name: String,
     pub note: String,
@@ -1355,7 +1355,7 @@ impl JsonSchema for UnfoldMethodParam {
 
 /// A saved rule's expressions, including the default bend-angle display and unfold method which
 /// the saved design omits. These are expressions, not evaluated values.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleReply {
     pub name: String,
     pub thickness: String,
@@ -1401,7 +1401,7 @@ impl From<&solidcraft_doc::sheet::SheetRule> for RuleReply {
 
 /// Evaluated rule values: lengths in millimetres, dimensionless K-factor and canonical choices.
 /// A rule that unfolds by bend deduction or allowance gives the K-factor its 90° value works out to.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleValuesReply {
     pub thickness: f64,
     pub k_factor: f64,
@@ -1435,14 +1435,14 @@ impl From<solidcraft_doc::sheet::RuleValues> for RuleValuesReply {
 }
 
 /// A rule and its evaluated values, or null values if its expressions no longer evaluate.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListedRule {
     pub rule: RuleReply,
     pub values: Option<RuleValuesReply>,
 }
 
 /// The rule list and effective active name.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RulesResult {
     pub rules: Vec<ListedRule>,
     pub active: String,
@@ -1451,14 +1451,14 @@ pub struct RulesResult {
 }
 
 /// A feature that failed to rebuild after a rule was edited.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleFeatureError {
     pub feature: String,
     pub error: String,
 }
 
 /// A successful rule edit or deletion, preserving the existing reply alternatives.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ManageRulesResult {
     Changed {
@@ -1759,7 +1759,7 @@ impl JsonSchema for DxfNoteHeight {
 }
 
 /// What `sheet.export_dxf` returns: the file it wrote, the DXF text, or one of each per sheet body.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ExportDxfResult {
     /// The DXF went to `path`.
@@ -1790,7 +1790,7 @@ pub enum ExportDxfResult {
 }
 
 /// One sheet's DXF in a `per_body` reply: the file it wrote, or its text when there is no path.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DxfFile {
     /// The sheet metal body this drawing is for.
     pub body: String,
@@ -1805,7 +1805,7 @@ pub struct DxfFile {
 }
 
 /// The form of a bend table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BendTableFormat {
     Csv,
@@ -1836,7 +1836,7 @@ impl JsonSchema for BendTableFormatParam {
 pub type FlatPoint = [f64; 2];
 
 /// One curve of a cut-out's exact shape.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FlatSegment {
     /// A straight line from its first point to its second.
@@ -1855,14 +1855,14 @@ pub enum FlatSegment {
 }
 
 /// A circle's centre and radius, in mm.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatCircle {
     pub center: FlatPoint,
     pub radius: f64,
 }
 
 /// A cut-out's exact shape: a whole circle, or its curves in order.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum FlatShape {
     Circle { circle: FlatCircle },
@@ -1870,7 +1870,7 @@ pub enum FlatShape {
 }
 
 /// Which side of the sheet a pocket is machined from.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum PocketSide {
     /// From the flat's bottom face.
@@ -1882,7 +1882,7 @@ pub enum PocketSide {
 }
 
 /// A pocket: material machined to a depth, not through the sheet.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatPocket {
     /// Its outer contour, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1903,7 +1903,7 @@ pub struct FlatPocket {
 }
 
 /// Which way a bend folds: up toward the flat's top face (+z), down toward its bottom.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BendDirection {
     Up,
@@ -1911,7 +1911,7 @@ pub enum BendDirection {
 }
 
 /// A bend of the flat pattern.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatBend {
     /// The bend's number, from 1. The stretches that cut-outs leave of one bend each have a row,
     /// with the same number.
@@ -1933,7 +1933,7 @@ pub struct FlatBend {
 }
 
 /// How a perforation field lays out its holes.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FlatPerforationPattern {
     /// Rows offset for a 60° pattern.
@@ -1943,7 +1943,7 @@ pub enum FlatPerforationPattern {
 
 /// The mounting hole of press-in hardware (a nut, stud or standoff) in the flat pattern
 /// (`sheet.hardware`, #17752).
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatHardware {
     /// The hole feature's id (a pattern's or mirror's, for a copy).
     pub feature: u64,
@@ -1965,7 +1965,7 @@ pub struct FlatHardware {
 }
 
 /// A perforation field: round holes in the flat pattern, not cut into the solid.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatPerforation {
     /// The `sheet.perforate` feature's id.
     pub feature: u64,
@@ -1982,7 +1982,7 @@ pub struct FlatPerforation {
 }
 
 /// A hole drilled along a panel into its rim, drilled after cutting and not in the outline.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatBore {
     /// The panel it is drilled into, by number from 0.
     pub panel: usize,
@@ -1996,7 +1996,7 @@ pub struct FlatBore {
 }
 
 /// Which of a roll's lines a [`FlatRollLine`] is.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FlatRollEdge {
     /// Where the roll starts.
@@ -2008,7 +2008,7 @@ pub enum FlatRollEdge {
 }
 
 /// A line across a roll in the flat, along its rulings, as a bend has its centre line.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatRollLine {
     /// The roll's panel, by number from 0.
     pub panel: usize,
@@ -2019,7 +2019,7 @@ pub struct FlatRollLine {
 }
 
 /// A roll of the flat (a rolled panel: part of a cylinder or a cone), as a bend has its row.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatRoll {
     /// The roll's number, from 1.
     pub roll: usize,
@@ -2036,7 +2036,7 @@ pub struct FlatRoll {
 
 /// Which side a formed bead stands out of: up out of the sheet's surface, the side the flat is
 /// drawn from, or down out of the other.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FlatBeadDirection {
     Up,
@@ -2044,7 +2044,7 @@ pub enum FlatBeadDirection {
 }
 
 /// A formed bead (`sheet.bead`): pressed after cutting, not in the outline (the blank is flat).
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatBead {
     /// The `sheet.bead` feature's id, and the sketch curve its centreline is.
     pub feature: u64,
@@ -2070,7 +2070,7 @@ pub struct FlatBead {
 }
 
 /// How a flat pattern's own blank axes were chosen (`sheet.flat_pattern`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BlankAxes {
     /// Aligned to the flat's bend lines.
@@ -2084,7 +2084,7 @@ pub enum BlankAxes {
 /// sheet's flat: the plane its surface is laid out in, where the feature that made the sheet put
 /// it, its sketch's plane or the converted face's). The `json` form of `sheet.export_bend_table`
 /// is this as text.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FlatPatternResult {
     /// The sheet metal body.
     pub body: String,
@@ -2145,7 +2145,7 @@ pub struct FlatPatternResult {
 }
 
 /// What `sheet.export_bend_table` returns: the file it wrote, or the table's text.
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum BendTableResult {
     /// The table went to `path`.

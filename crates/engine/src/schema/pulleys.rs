@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/pulleys.rs`: timing-belt pulleys (#20116).
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// The belt profile a pulley fits.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -62,7 +62,7 @@ fn bore_offset_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `pulley.insert` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InsertedPulley {
     /// The new component's id.
     pub component: u64,

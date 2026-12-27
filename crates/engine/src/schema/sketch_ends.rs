@@ -5,7 +5,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -96,7 +96,7 @@ pub struct TieLooseEndsParams {
 }
 
 /// What `sketch.loose_ends` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LooseEnds {
     /// Ends that touch no other profile curve: no profile runs through them.
     pub open: Vec<OpenEnd>,
@@ -109,7 +109,7 @@ pub struct LooseEnds {
 }
 
 /// An end that touches nothing.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenEnd {
     /// The end's point id.
     pub point: Option<String>,
@@ -120,7 +120,7 @@ pub struct OpenEnd {
 }
 
 /// An end that touches another curve only by position.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UntiedEnd {
     /// The end's point id.
     pub point: Option<String>,
@@ -133,7 +133,7 @@ pub struct UntiedEnd {
 }
 
 /// What an untied end touches.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Touches {
     /// Another curve's end, by point id.
@@ -143,7 +143,7 @@ pub enum Touches {
 }
 
 /// What `sketch.loose_ends.tie` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TiedLooseEnds {
     /// The ids of the constraints added, one per end tied.
     pub constraints: Vec<String>,

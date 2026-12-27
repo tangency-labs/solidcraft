@@ -308,7 +308,8 @@ fn face_ref(doc: &Document, name: &str) -> FaceReference {
             // design-only: a joint names a curve of one of the design's sketches.
             let sk = doc.sketch(id).ok()?;
             let c = sk.curves.iter().find(|c| c.id == *curve)?;
-            let curve_type = serde_json::to_value(&c.kind).ok().and_then(|k| k.get("type").and_then(Value::as_str).map(str::to_string));
+            let curve_type =
+                solidcraft_doc::json_layout::to_value(&c.kind).ok().and_then(|k| k.get("type").and_then(Value::as_str).map(str::to_string));
             let name = doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
             Some(SweptFrom::Curve { id, name, curve: curve.clone(), curve_type })
         });

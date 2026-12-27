@@ -1,7 +1,7 @@
 //! Contracts and result types for `drawing.check` (`cmd/drawing_check.rs`, #13054).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Check the open drawing, or one of its sheets. Read-only.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -16,7 +16,7 @@ pub struct CheckParams {
 
 /// What a finding is. A closed list: a new kind is a change of this schema, so a script can rely
 /// on the set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     /// A dimension, balloon, note or placed symbol whose reference isn't found.
@@ -80,7 +80,7 @@ impl FindingKind {
 }
 
 /// What kind of record a finding names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckedKind {
     View,
@@ -106,14 +106,14 @@ pub enum CheckedKind {
 }
 
 /// The record a finding names.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckedObject {
     pub kind: CheckedKind,
     pub id: String,
 }
 
 /// One thing that makes the drawing wrong or incomplete.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Finding {
     pub kind: FindingKind,
     /// The sheet it is on, by id.
@@ -133,14 +133,14 @@ pub struct Finding {
 }
 
 /// How many findings there are of one kind.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KindCount {
     pub kind: FindingKind,
     pub count: usize,
 }
 
 /// Whether the drawing dimensions or notes a feature. A closed list, as [`FindingKind`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageState {
     /// A dimension or note points at a face it made.
@@ -160,7 +160,7 @@ impl CoverageState {
 
 /// One feature of the design, and whether the drawing dimensions or notes it. This is coverage:
 /// a dimension or a note points at it, not that it is fully dimensioned.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Coverage {
     pub feature: u64,
     /// Its name in the timeline.
@@ -175,14 +175,14 @@ pub struct Coverage {
 }
 
 /// How many features are in one state.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StateCount {
     pub state: CoverageState,
     pub count: usize,
 }
 
 /// What one view's lines count toward its sheet's record limit.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ViewRecords {
     /// The view, by id.
     pub view: String,
@@ -191,7 +191,7 @@ pub struct ViewRecords {
 }
 
 /// What one sheet holds of a paper scene's record limit: an export refuses a sheet over it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SheetRecords {
     /// The sheet, by id.
     pub sheet: String,
@@ -204,7 +204,7 @@ pub struct SheetRecords {
 }
 
 /// What `drawing.check` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckResult {
     /// The sheet checked, by id, when the request named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

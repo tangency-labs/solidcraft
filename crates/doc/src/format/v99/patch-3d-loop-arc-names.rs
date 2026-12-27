@@ -184,7 +184,7 @@ impl<'a> Saved<'a> {
             out.push_str(crate::format::FACES_RENUMBERED);
         }
         for (key, value) in &self.fields {
-            let key = serde_json::to_string(key).map_err(|e| crate::DocError::Invalid(format!("design file: {e}")))?;
+            let key = crate::json_layout::to_compact_json(key).map_err(|e| crate::DocError::Invalid(format!("design file: {e}")))?;
             out.extend([key.as_str(), ":", value, ","]);
         }
         out.push_str("\"features\":[");
@@ -201,7 +201,7 @@ impl<'a> Saved<'a> {
 
 /// Run `f` on a part of a design's text, and write it back when `f` changed it: whether it did.
 fn edit(part: &mut Cow<'_, str>, f: impl FnOnce(&mut Value)) -> crate::Result<bool> {
-    let written = |v: &Value| serde_json::to_string(v).map_err(|e| crate::DocError::Invalid(format!("design file: {e}")));
+    let written = |v: &Value| crate::json_layout::to_compact_json(v).map_err(|e| crate::DocError::Invalid(format!("design file: {e}")));
     let mut value = Saved::value(part)?;
     let before = written(&value)?;
     f(&mut value);
@@ -413,7 +413,7 @@ fn chains_in(state: &ModelState, feature: &Value, short: &Short) -> Option<Vec<(
                 let near = middle(&lines.get(more)?.1)?;
                 let point = *solidcraft_kernel::blend_edge_middles(&body.body, &[near]).ok()?.first()?;
                 let reference = crate::edge_refs(state, &Some(crate::BodyName(body.name.clone())), &[point]);
-                out.push((point, names.get(more)?.clone(), serde_json::to_value(reference.first()?).ok()?));
+                out.push((point, names.get(more)?.clone(), crate::json_layout::to_value(reference.first()?).ok()?));
             }
         }
     }

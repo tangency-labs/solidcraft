@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/drawing_sheet.rs` (#3875).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use super::check::whole;
@@ -273,7 +273,7 @@ pub struct SheetDeleteParams {
 }
 
 /// One of the drawing's sheets.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SheetName {
     pub id: String,
     pub name: String,
@@ -282,7 +282,7 @@ pub struct SheetName {
 /// What the sheet commands return: the drawing's sheets in order, the new sheet's id from
 /// `drawing.sheet.add`, and the views a change of paper or scale leaves outside from
 /// `drawing.sheet.set`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SheetsResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<String>,

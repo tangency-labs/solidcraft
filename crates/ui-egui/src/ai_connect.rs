@@ -119,7 +119,7 @@ pub fn tick(app: &mut SolveApp) {
             if let Some(dir) = file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(&file, serde_json::to_string(&all).unwrap_or_default());
+            let _ = std::fs::write(&file, solidcraft_engine::doc::json_layout::to_compact_json(&all).unwrap_or_default());
             let names = fresh.iter().map(|c| client_name(c)).collect::<Vec<_>>().join(", ");
             app.set_status(tr!("ai.connected_toast", clients = &names), false);
         }

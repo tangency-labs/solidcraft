@@ -2,7 +2,7 @@
 //! reply, [`super::features::FeatureResult`]; Section Stack with [`MeshSectionStackResult`].
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::sketch_session::SketchPlane;
 use super::types::{LengthExpr, StringList};
@@ -120,7 +120,7 @@ pub struct MeshSectionStackParams {
 }
 
 /// A section that made a sketch but no slab, and why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SkippedSection {
     /// The sketch's id.
     pub sketch: u64,
@@ -129,7 +129,7 @@ pub struct SkippedSection {
 }
 
 /// What `mesh.section_stack` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeshSectionStackResult {
     /// The sketches made, one for each plane that met the mesh, in order along the normal.
     pub sketches: Vec<u64>,
@@ -177,7 +177,7 @@ pub struct MeshReduceParams {
 }
 
 /// Feature result with the requested and actual triangle counts.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeshReduceResult {
     #[serde(flatten)]
     pub feature: super::features::FeatureResult,

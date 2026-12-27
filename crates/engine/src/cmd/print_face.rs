@@ -60,7 +60,7 @@ fn print_faces(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let all_set = !checked.is_empty() && checked.iter().all(|b| b.status == PrintFaceStatus::Set);
     let reply = PrintFacesResult { bodies: checked, all_set, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Mark or clear a body's print face.
@@ -89,7 +89,7 @@ fn print_face(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let saved_with_design = face.is_none() || s.keep_print_faces;
     let reply = PrintFaceResult { body: name.to_string(), face, saved_with_design, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// The bodies the design shows whose print faces it holds, by the names it shows them under

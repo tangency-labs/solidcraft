@@ -72,7 +72,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         d.to_json().map_err(|e| bad(ADD, e.to_string()))?;
         Ok(())
     })?;
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn logo(s: &mut Session, p: &Value) -> Result<Value> {
@@ -96,7 +96,7 @@ fn logo(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(shown)
     })?;
     let reply = LogoResult { sheets: sheets.into_iter().map(ids::encode).collect(), image: image.map(ids::encode), param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(test)]

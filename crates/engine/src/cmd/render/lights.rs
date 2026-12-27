@@ -32,7 +32,8 @@ pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
         (None, None) => RenderSetup::default(),
     };
     setup.validate().map_err(|e| bad(cmd, e.to_string()))?;
-    serde_json::to_value(ListResult { lights: crate::render_lights::inspect(&setup).map_err(|e| bad(cmd, e))? }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ListResult { lights: crate::render_lights::inspect(&setup).map_err(|e| bad(cmd, e))? })
+        .map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn canonical_id(setup: &RenderSetup, lights: &[Light], index: usize) -> Option<String> {
@@ -156,8 +157,13 @@ fn change(s: &mut Session, params: &Value, operation: &str) -> Result<Value> {
     if *s.doc.render != settings {
         s.doc_mut().render = std::sync::Arc::new(settings);
     }
-    serde_json::to_value(EditResult { id, id_remap, name: input.name, setup: serde_json::to_value(setup).map_err(|e| bad(&command, e.to_string()))? })
-        .map_err(|e| bad(&command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(EditResult {
+        id,
+        id_remap,
+        name: input.name,
+        setup: solidcraft_doc::json_layout::to_value(setup).map_err(|e| bad(&command, e.to_string()))?,
+    })
+    .map_err(|e| bad(&command, e.to_string()))
 }
 
 pub(super) fn set(s: &mut Session, p: &Value) -> Result<Value> {

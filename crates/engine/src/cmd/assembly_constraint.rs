@@ -163,7 +163,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         check_round(s, c, b, cmd)?;
         let flip = facing(s, &rule, a, b, turn, cmd)?;
-        q.insert("type".into(), serde_json::to_value(rule.kind).map_err(|e| bad(cmd, e.to_string()))?);
+        q.insert("type".into(), solidcraft_doc::json_layout::to_value(rule.kind).map_err(|e| bad(cmd, e.to_string()))?);
         q.insert("flip".into(), json!(flip));
         // The gap carries over to the new rule.
         if p.get("offset").is_none() {
@@ -293,7 +293,7 @@ fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, Stri
         return Err("a saved reference needs a finite snap".into());
     }
     // A point past what a design file holds is taken, and the design then saves but does not open again.
-    if let Some(why) = serde_json::to_value(&o).ok().as_ref().and_then(crate::params::real_beyond_the_file) {
+    if let Some(why) = solidcraft_doc::json_layout::to_value(&o).ok().as_ref().and_then(crate::params::real_beyond_the_file) {
         return Err(why);
     }
     Ok(o)

@@ -52,7 +52,7 @@ fn change(s: &mut Session, params: &Value, operation: ShotOperation) -> Result<V
         captured_jobs_unchanged: true,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(command, e.to_string()))
 }
 pub(super) fn duplicate(s: &mut Session, params: &Value) -> Result<Value> {
     change(s, params, ShotOperation::Duplicate)

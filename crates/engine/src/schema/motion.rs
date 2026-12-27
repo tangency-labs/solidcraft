@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use solidcraft_doc::motion::StudyEasing;
@@ -126,7 +126,7 @@ impl JsonSchema for ExcludeRef {
 }
 
 /// What stopped one side of a sweep.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum Stop {
     /// Two parts touch.
@@ -148,7 +148,7 @@ pub enum Stop {
 }
 
 /// Why a side stopped short of contact.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Why {
     Loop,
@@ -159,7 +159,7 @@ pub enum Why {
 }
 
 /// Where a body of a reported pair sits in the assembly: in an assembly of copies, which copy.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartPlace {
     /// The component the body is in ("" at the top level).
     pub component: String,
@@ -170,7 +170,7 @@ pub struct PartPlace {
 }
 
 /// One value's limits.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FoundLimits {
     /// Which value of the joint.
     pub index: usize,
@@ -192,7 +192,7 @@ pub struct FoundLimits {
 }
 
 /// Two parts already passing into each other where the search starts.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Overlap {
     pub a: String,
     pub b: String,
@@ -202,7 +202,7 @@ pub struct Overlap {
 }
 
 /// What `joint.find_limits` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FindLimitsResult {
     pub joint: u64,
     pub name: String,
@@ -400,7 +400,7 @@ fn set_required(schema: &mut Schema) {
 }
 
 /// What `contact.enable_sets`, `contact.enable_all` and `contact.disable_all` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactSwitch {
     /// Whether contact is on.
     pub enabled: bool,
@@ -413,7 +413,7 @@ pub struct ContactSwitch {
 }
 
 /// What `contact.create` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactSetCreated {
     /// The new set's id.
     pub set: u64,
@@ -424,7 +424,7 @@ pub struct ContactSetCreated {
 }
 
 /// What `contact.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactSetEdited {
     #[serde(flatten)]
     pub change: ContactSetChange,
@@ -434,7 +434,7 @@ pub struct ContactSetEdited {
 }
 
 /// What an edit did to the set.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ContactSetChange {
     /// The set was deleted.
@@ -450,7 +450,7 @@ pub enum ContactSetChange {
 }
 
 /// What `contact.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactSets {
     /// Whether contact is on.
     pub enabled: bool,
@@ -463,7 +463,7 @@ pub struct ContactSets {
 }
 
 /// A contact set, as the design saves it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactSetInfo {
     pub id: u64,
     pub name: String,
@@ -481,7 +481,7 @@ impl From<&solidcraft_doc::motion::ContactSet> for ContactSetInfo {
 }
 
 /// What `contact.check` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactCheck {
     /// The pairs of occurrences in one contact set whose bodies pass through each other now;
     /// none while contact is off.
@@ -497,7 +497,7 @@ pub struct ContactCheck {
 }
 
 /// A body `contact.check` could not check.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactUnchecked {
     /// The contact set member (occurrence) the body is in; empty for a body in no component.
     pub occurrence: String,
@@ -512,7 +512,7 @@ pub struct ContactUnchecked {
 }
 
 /// Two occurrences whose bodies pass through each other.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactCollision {
     /// The occurrences' names.
     pub a: String,
@@ -887,7 +887,7 @@ fn study_params_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `motion.study` returns: the study made or changed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionStudySaved {
     /// The study's id.
     pub study: u64,
@@ -906,7 +906,7 @@ pub struct MotionStudySaved {
 }
 
 /// What `motion.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionStudies {
     pub studies: Vec<MotionStudyInfo>,
     /// The design's associative traces, each `{sketch, motion, samples, error}`: the sketch
@@ -920,7 +920,7 @@ pub struct MotionStudies {
 }
 
 /// A motion study, in the form `motion.study` takes its keys back unchanged.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionStudyInfo {
     pub id: u64,
     pub name: String,
@@ -939,14 +939,14 @@ pub struct MotionStudyInfo {
 }
 
 /// One step-keyed configuration switch of a motion study.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudyConfigKeyInfo {
     pub step: u32,
     pub config: String,
 }
 
 /// One step-keyed parameter override of a motion study.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudyParamKeyInfo {
     pub step: u32,
     pub name: String,
@@ -954,7 +954,7 @@ pub struct StudyParamKeyInfo {
 }
 
 /// One key of a study.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionStudyKeyInfo {
     /// The joint's id.
     pub joint: u64,
@@ -982,7 +982,7 @@ pub struct MotionStudyKeyInfo {
 }
 
 /// What `motion.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MotionStudyDeleted {
     /// The deleted study's name.
     pub deleted: String,
@@ -1180,7 +1180,7 @@ fn view_required(schema: &mut Schema) {
 }
 
 /// One move of an exploded view.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExplodeMoveInfo {
     /// The occurrence, by id.
     pub occurrence: u64,
@@ -1195,7 +1195,7 @@ impl From<&(u64, cad_values::Vec3)> for ExplodeMoveInfo {
 }
 
 /// What `explode.create` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExplodeCreated {
     /// The new view's id.
     pub view: u64,
@@ -1207,7 +1207,7 @@ pub struct ExplodeCreated {
 }
 
 /// What `explode.show` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExplodeShown {
     /// The view shown, by id; `null` when the assembled placement is shown.
     pub view: Option<u64>,
@@ -1220,7 +1220,7 @@ pub struct ExplodeShown {
 }
 
 /// What `explode.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExplodeViews {
     pub views: Vec<ExplodedViewInfo>,
     /// The view shown now (`explode.show`), by id; `null` when the assembled placement is shown.
@@ -1231,7 +1231,7 @@ pub struct ExplodeViews {
 }
 
 /// An exploded view, as the design saves it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExplodedViewInfo {
     pub id: u64,
     pub name: String,
@@ -1247,7 +1247,7 @@ impl From<&solidcraft_doc::motion::ExplodedView> for ExplodedViewInfo {
 }
 
 /// What `explode.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExplodeDeleted {
     /// The deleted view's name.
     pub deleted: String,

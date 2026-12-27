@@ -8,7 +8,7 @@ const NATIVE_DISPLAY_BUDGET: (usize, usize) = (2_000_000, 8_000_000);
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser {
     use super::*;
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
     use solidcraft_engine::{forms_prototype::validation::BrowserCheck, recovery};
 
     #[cfg(target_arch = "wasm32")]
@@ -39,13 +39,13 @@ mod browser {
     pub type BrowserPreviewOutcome = Result<BrowserPreview, String>;
 
     /// Display-only result. The host never adopts the worker's scratch design or CAD state.
-    #[derive(Serialize, Deserialize)]
+    #[derive(solidcraft_derive::SerializeJson, Deserialize)]
     pub struct BrowserPreview {
         replaced: BTreeSet<String>,
         entries: Vec<DisplayEntry>,
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(solidcraft_derive::SerializeJson, Deserialize)]
     struct DisplayEntry {
         name: Option<String>,
         mesh: Arc<Mesh>,
@@ -55,10 +55,10 @@ mod browser {
         sharp_edges: Vec<bool>,
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(solidcraft_derive::SerializeJson, Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Input<D> {
-        document: D,
+    struct Input {
+        document: String,
         params: serde_json::Value,
         validation: doc::kernel::Validation,
         param_check: String,
@@ -110,14 +110,13 @@ mod browser {
                 return Err(SOURCE_LIMIT.into());
             }
             // Bounded streaming on the page. All feature evaluation and meshing happen in the worker.
+            let document = doc::json_layout::to_compact_json(session.doc.as_ref()).map_err(|_| SOURCE_LIMIT.to_owned())?;
+            if document.len() > Self::MAX_REQUEST {
+                return Err(SOURCE_LIMIT.into());
+            }
             let mut wire = BoundedBytes { bytes: vec![0; 4], limit: Self::MAX_REQUEST };
-            let input = Input {
-                document: session.doc.as_ref(),
-                params,
-                validation: session.validation(),
-                param_check: session.param_check.name().to_owned(),
-            };
-            serde_json::to_writer(&mut wire, &input).map_err(|_| SOURCE_LIMIT.to_owned())?;
+            let input = Input { document, params, validation: session.validation(), param_check: session.param_check.name().to_owned() };
+            doc::json_layout::write_compact(&mut wire, &input).map_err(|_| SOURCE_LIMIT.to_owned())?;
             let size = u32::try_from(wire.bytes.len() - 4).map_err(|error| error.to_string())?;
             wire.bytes.get_mut(..4).ok_or("missing Form preview header")?.copy_from_slice(&size.to_le_bytes());
             recovery::write_form_preview_source(session, &mut wire).map_err(|_| SOURCE_LIMIT.to_owned())?;
@@ -127,8 +126,8 @@ mod browser {
         pub fn run(bytes: &[u8]) -> Result<Vec<u8>, String> {
             let outcome = Self::compute(bytes);
             let mut wire = BoundedBytes { bytes: Vec::new(), limit: Self::MAX_REPLY };
-            if serde_json::to_writer(&mut wire, &outcome).is_err() {
-                return serde_json::to_vec(&Err::<Self, _>(DISPLAY_LIMIT)).map_err(|error| error.to_string());
+            if doc::json_layout::write_compact(&mut wire, &outcome).is_err() {
+                return doc::json_layout::to_compact_bytes(&Err::<Self, _>(DISPLAY_LIMIT)).map_err(|error| error.to_string());
             }
             Ok(wire.bytes)
         }
@@ -142,6 +141,8 @@ mod browser {
             let (input, draft) = bytes.split_at_checked(size).ok_or("incomplete Form preview document")?;
             let Input { document, params, validation, param_check } =
                 serde_json::from_slice(input).map_err(|error| format!("invalid Form preview document: {error}"))?;
+            let document: doc::Document = doc::json_budget::from_str_bounded_typed(&document, doc::json_budget::MAX_VALUE_MEMORY_BYTES)
+                .map_err(|error| format!("invalid Form preview document: {error}"))?;
             if !independent_design(&document) {
                 return Err(SOURCE_LIMIT.into());
             }

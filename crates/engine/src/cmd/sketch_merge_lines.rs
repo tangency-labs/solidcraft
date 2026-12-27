@@ -60,7 +60,7 @@ fn merge_lines(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((line, removed, frames))
     })?;
     let reply = MergeLinesResult { line, removed, frames, sketch: info, created: None, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// One piece of the run: where it starts and ends along the run's direction, and the points there.

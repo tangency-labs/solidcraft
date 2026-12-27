@@ -143,7 +143,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         }
         let spec = super::find_command("sketch.delete").ok_or_else(|| EngineError::UnknownCommand("sketch.delete".into()))?;
         let gone = spec.run_nested_continuing(s, &json!({"entities":entities}))?;
-        return serde_json::to_value(SelectionDeleteResult {
+        return solidcraft_doc::json_layout::to_value(SelectionDeleteResult {
             deleted: Vec::new(),
             emptied_ink_sketches: Vec::new(),
             released_patterns: released_patterns(&gone),
@@ -339,7 +339,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The delete `p` asks for is of the open drawing's objects (its undo step is the drawing's): it
@@ -861,7 +861,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A block of the design's own and a cube in a part, in a drawing: the block's front view at 1:2,

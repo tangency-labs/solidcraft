@@ -405,7 +405,8 @@ impl AppPanelRuntime {
             state.failed = false;
             state.failed_environment = None;
         }
-        serde_json::to_value(self.runtime.layout().inspect()).map_err(|_| error(Rule::Schema, "cannot encode layout reset reply"))
+        solidcraft_engine::doc::json_layout::to_value(self.runtime.layout().inspect())
+            .map_err(|_| error(Rule::Schema, "cannot encode layout reset reply"))
     }
     pub(super) fn preference_identity_reservations(&self) -> PanelResult<std::collections::BTreeSet<SectionId>> {
         Ok(self.placement_reservations()?.sections)

@@ -703,7 +703,7 @@ pub fn write_json(pack: &RulePack) -> String {
         top.insert("sources".into(), pack.sources.iter().map(|s| json!({"id": s.id, "title": s.title, "url": s.url})).collect());
     }
     top.insert("rules".into(), pack.rules.iter().map(rule_json).collect());
-    let mut text = serde_json::to_string_pretty(&Value::Object(top)).unwrap_or_default();
+    let mut text = crate::json_layout::to_pretty_json(&Value::Object(top)).unwrap_or_default();
     text.push('\n');
     text
 }

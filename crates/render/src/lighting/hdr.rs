@@ -5,7 +5,6 @@
 //! and bounded radiance; no third-party asserts or input indexing are retained.
 
 use super::{HdrError, HdrErrorCode as ErrorCode, Result, check_cancelled};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
@@ -27,7 +26,7 @@ fn limit(message: impl Into<String>) -> HdrError {
     HdrError::new(ErrorCode::LimitExceeded, message)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct HdrInfo {
     pub width: u32,
     pub height: u32,

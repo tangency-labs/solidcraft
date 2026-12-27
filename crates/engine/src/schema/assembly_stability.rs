@@ -3,7 +3,7 @@
 //! Units at the command surface are the design's own: mm and kg, angles in degrees.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::schema::types::IdOrName;
 
@@ -57,7 +57,7 @@ pub struct PayloadParam {
 }
 
 /// The tilt about an edge that tips the assembly.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TipInfo {
     /// The edge it tips about, ground mm.
     pub about: [[f64; 2]; 2],
@@ -66,7 +66,7 @@ pub struct TipInfo {
 }
 
 /// The margin at one sample of a study.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StabilitySample {
     /// The study step.
     pub step: f64,
@@ -79,7 +79,7 @@ pub struct StabilitySample {
 }
 
 /// What `assembly.stability` returns.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StabilityResult {
     /// The assembly's mass, payload included, kg.
     pub mass_kg: f64,

@@ -27,7 +27,7 @@ const FRAME_SKETCH_CONTRACT: TypedContract<CanvasFrameSketchParams> = TypedContr
 
 /// A canvas command's reply, built from its schema's type so the two can't drift apart.
 pub(super) fn canvas_reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(r).map_err(|e| bad(cmd, e.to_string()))
 }
 
 pub static COMMANDS: &[CommandSpec] = &[

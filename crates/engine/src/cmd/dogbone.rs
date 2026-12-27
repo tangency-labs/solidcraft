@@ -104,6 +104,6 @@ fn dogbone(s: &mut Session, p: &Value) -> Result<Value> {
         report.skipped.iter().map(|(at, why)| DogboneSkip { at: [at.x, at.y, at.z], reason: (*why).to_string() }).collect();
     out["relieved"] = serde_json::json!(report.relieved.len());
     out["relieved_edges"] = serde_json::json!(report.relieved.iter().map(|v| [v.x, v.y, v.z]).collect::<Vec<_>>());
-    out["skipped"] = serde_json::to_value(skipped).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))?;
+    out["skipped"] = solidcraft_doc::json_layout::to_value(skipped).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))?;
     Ok(out)
 }

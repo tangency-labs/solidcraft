@@ -52,7 +52,7 @@ pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
 
 /// Whether `new` is `old` with some of its old names given otherwise, and nothing else changed.
 fn only_renamed(old: &Feature, new: &Feature) -> bool {
-    let (Ok(mut a), Ok(mut b)) = (serde_json::to_value(old), serde_json::to_value(new)) else { return false };
+    let (Ok(mut a), Ok(mut b)) = (solidcraft_doc::json_layout::to_value(old), solidcraft_doc::json_layout::to_value(new)) else { return false };
     for v in [&mut a, &mut b] {
         if let Some(fields) = v.as_object_mut() {
             fields.remove("old_cap_names");

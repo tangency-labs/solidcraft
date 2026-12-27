@@ -1,7 +1,7 @@
 //! Contract of `solid.tab_slot` (`cmd/tab_slot.rs`).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::features::FeatureResult;
@@ -101,7 +101,7 @@ pub struct TabSlotParams {
 }
 
 /// A stretch or tab of a cut plate joint that was not made.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TabSlotLeftOutResult {
     /// The reason id (`too_short`, `spacing_too_small`, `at_edge`, `over_hole`, `bit_too_wide`,
     /// `reliefs_meet`, ...).
@@ -111,7 +111,7 @@ pub struct TabSlotLeftOutResult {
 }
 
 /// A plate joint that was cut.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TabSlotJointResult {
     pub tab_plate: String,
     pub slot_plate: String,
@@ -121,7 +121,7 @@ pub struct TabSlotJointResult {
 }
 
 /// A plate pair that met but was not cut.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TabSlotSkipResult {
     pub tab_plate: String,
     pub slot_plate: String,
@@ -133,14 +133,14 @@ pub struct TabSlotSkipResult {
 }
 
 /// A plate's tool faces over the made joints.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TabSlotToolFaces {
     pub body: String,
     pub faces: usize,
 }
 
 /// What `solid.tab_slot` returns: the feature, and what its evaluation cut.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TabSlotResult {
     #[serde(flatten)]
     pub feature: FeatureResult,

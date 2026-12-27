@@ -74,7 +74,7 @@ use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
@@ -102,7 +102,7 @@ const MAX_HOLES: usize = 10_000;
 const MAX_LENGTH_MM: f64 = 1e9;
 
 /// One hole, by persistent ids.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HoleRef {
     /// The Hole feature's id.
@@ -113,7 +113,7 @@ pub struct HoleRef {
 }
 
 /// What a callout's reference comes to.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Resolution {
     Resolved {
@@ -132,7 +132,7 @@ pub enum Resolution {
 }
 
 /// A resolved hole callout: what the feature drills there, in millimetres and radians.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct HoleCallout {
     /// How many holes the callout counts: the feature's own that cut material, and the copies later Patterns and
     /// Mirrors of the feature make that read as this one does (same diameter, through or blind
@@ -177,7 +177,7 @@ fn is_zero(n: &usize) -> bool {
 }
 
 /// How far a hole goes.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Extent {
     /// Through the material.
@@ -187,7 +187,7 @@ pub enum Extent {
 }
 
 /// The hole's form at its top.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Form {
     Simple,
@@ -223,7 +223,7 @@ pub struct TextStyle {
 }
 
 /// Where a callout writes how many holes it describes, when more than one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CountPlace {
     /// Before the first line, `2× ⌀6 THRU` (ISO 129-1).

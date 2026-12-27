@@ -257,7 +257,7 @@ pub struct CenterOfMassParams {
 }
 
 /// What a view analysis's `clear` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AnalysisCleared {
     /// The analysis turned off.
     pub analysis: String,
@@ -268,7 +268,7 @@ pub struct AnalysisCleared {
 }
 
 /// What `inspect.curvature_comb` returns: the combs, or the analysis turned off.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum CurvatureCombReply {
     Combs(CurvatureCombs),
@@ -276,7 +276,7 @@ pub enum CurvatureCombReply {
 }
 
 /// The combs `inspect.curvature_comb` shows.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CurvatureCombs {
     /// One comb per curve, edge and face isocurve (those shown, with `add`).
     pub combs: Vec<Comb>,
@@ -295,7 +295,7 @@ pub struct CurvatureCombs {
 }
 
 /// One curvature comb.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Comb {
     /// What it combs: a sketch curve's id, `edge@x,y,z` or `face@x,y,z#k` (the point given, and
     /// the face's isocurve).
@@ -331,7 +331,7 @@ fn is_zero(n: &usize) -> bool {
 }
 
 /// What `inspect.minimum_radius` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MinimumRadii {
     /// Each curve, edge or face looked at.
     pub items: Vec<RadiusItem>,
@@ -353,7 +353,7 @@ pub struct MinimumRadii {
 }
 
 /// One curve, edge or face's smallest radius of curvature.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RadiusItem {
     /// A sketch curve's id, `edge@x,y,z`, `face@x,y,z` (the point given) or `<body>:face<n>`.
     pub item: String,
@@ -368,7 +368,7 @@ pub struct RadiusItem {
 }
 
 /// What `inspect.isocurve` returns: the curves, or the analysis turned off.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum IsocurveReply {
     Curves(Isocurves),
@@ -376,7 +376,7 @@ pub enum IsocurveReply {
 }
 
 /// The isocurves of the faces `inspect.isocurve` picked.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Isocurves {
     /// Each isoparametric curve as points along it, `count` each way per face.
     pub curves: Vec<Vec<[f64; 3]>>,
@@ -388,7 +388,7 @@ pub struct Isocurves {
 }
 
 /// One face whose isocurves are shown.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IsoFace {
     /// The body, by name.
     pub body: String,
@@ -402,7 +402,7 @@ pub struct IsoFace {
 }
 
 /// What `inspect.center_of_mass` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CentersOfMass {
     /// The centre of mass of the bodies together.
     pub center: [f64; 3],
@@ -418,7 +418,7 @@ pub struct CentersOfMass {
 }
 
 /// One body's centre of mass.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyCenter {
     /// Its name, in the assembly.
     pub body: String,
@@ -429,7 +429,7 @@ pub struct BodyCenter {
 }
 
 /// A body the centre of mass leaves out, and why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SkippedBody {
     pub body: String,
     pub reason: String,

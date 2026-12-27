@@ -151,7 +151,7 @@ fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
 /// A command's reply as JSON: they build their replies from the types their output schemas
 /// describe, so the two can't drift apart.
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// What a new constraint's reply says of redundancy: whether it is, and by which constraints. A
@@ -390,7 +390,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();
         let rep = super::sketch::solve_current(&mut sk, &s.doc)?;
         r["dof"] = Value::from(rep.shown_dof());
-        r["sketch"] = serde_json::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
+        r["sketch"] = solidcraft_doc::json_layout::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
     }
     s.active_sketch = None;
     s.sketching_view = None;
@@ -702,7 +702,7 @@ fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(diameter)
     })?;
     let reply = ToggleDiameterResult { constraint: cid, diameter, sketch: info, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Where a constraint's glyph goes (sketch coordinates): beside the middle of its first curve,

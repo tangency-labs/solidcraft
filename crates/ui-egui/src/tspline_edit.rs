@@ -419,7 +419,7 @@ pub(crate) fn exists(app: &SolveApp, id: u64) -> bool {
 /// Feature `id` as saved, as JSON: its definition and its attached sides are read from it.
 fn saved(app: &SolveApp, id: u64) -> Option<Value> {
     let f = app.session.doc.feature(id)?;
-    matches!(f.kind, FeatureKind::SurfaceTspline { .. }).then(|| serde_json::to_value(&f.kind).ok()).flatten()
+    matches!(f.kind, FeatureKind::SurfaceTspline { .. }).then(|| solidcraft_engine::doc::json_layout::to_value(&f.kind).ok()).flatten()
 }
 
 /// The attached sides a saved feature holds, as saved: an empty list for none.
@@ -494,7 +494,7 @@ fn refresh(app: &SolveApp, e: &mut Edit) {
     };
     // What attaching adds to the reply is read as the command gives it: the locked points, the
     // attached sides and the flip widgets.
-    let reply = serde_json::to_value(&n).unwrap_or(Value::Null);
+    let reply = solidcraft_engine::doc::json_layout::to_value(&n).unwrap_or(Value::Null);
     let list = |key: &str| reply.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
     let locked: Vec<bool> = list("locked").iter().map(|b| b.as_bool().unwrap_or(false)).collect();
     let attached: Vec<(SheetSide, usize)> =

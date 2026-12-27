@@ -158,5 +158,5 @@ fn socket_reach(s: &mut Session, p: &Value) -> Result<Value> {
         blocked,
         unchecked,
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }

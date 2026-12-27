@@ -28,7 +28,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_io::formats;
 
@@ -449,7 +449,7 @@ impl JsonSchema for StlToStepParams {
 }
 
 /// What `file.stl_to_step` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StlToStepResult {
     /// The STEP file written, with its size and the export's warnings.
     #[serde(flatten)]
@@ -461,7 +461,7 @@ pub struct StlToStepResult {
 }
 
 /// What `file.insert_mesh` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeshInserted {
     /// The file, as given.
     pub path: String,

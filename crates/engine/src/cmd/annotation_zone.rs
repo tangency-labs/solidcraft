@@ -122,7 +122,7 @@ fn zone(s: &mut Session, p: &Value) -> Result<Value> {
         Err(none) => (none.status, Some(none.why), None),
     };
     let datums = frame.datums.iter().map(|d| d.identifier.clone()).collect();
-    serde_json::to_value(ZoneResult { frame: id, status: status.into(), why, datums, zone }).map_err(EngineError::from)
+    solidcraft_doc::json_layout::to_value(ZoneResult { frame: id, status: status.into(), why, datums, zone }).map_err(EngineError::from)
 }
 
 impl Place<'_> {

@@ -14,7 +14,7 @@
 //! it keeps that expression and reads what it comes to now, so it follows `k`. Any other input, a
 //! bare name included, is a text as typed, as before.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use std::collections::BTreeMap;
 
@@ -28,7 +28,7 @@ pub const TEXT_UNIT: &str = "text";
 const MAX_LEN: usize = 4096;
 
 /// A named text.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct TextParam {
     pub name: String,
     pub text: String,

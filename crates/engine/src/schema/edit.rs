@@ -18,7 +18,7 @@ use crate::PickMode;
 pub struct AssistantParams {}
 
 /// Headless sessions refuse Assistant display requests and produce no result.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AssistantResult {}
 
 /// Reset the connected app's saved application bar. No design or parameters are needed.
@@ -31,13 +31,13 @@ pub struct AppBarResetParams {}
 #[schemars(deny_unknown_fields)]
 pub struct AppBarCustomizeParams {}
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppBarCustomizeResult {
     pub available: bool,
 }
 
 /// Validated reset request; the connected app applies it to its toolbar preferences.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppBarResetResult {
     pub reset: bool,
 }
@@ -48,7 +48,7 @@ pub struct AppBarResetResult {
 pub struct PaletteParams {}
 
 /// Headless sessions refuse to open command search and produce no result.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PaletteResult {}
 
 /// `ui.toggle_visibility` takes nothing: it acts on the app's selection.
@@ -57,7 +57,7 @@ pub struct PaletteResult {}
 pub struct ToggleVisibilityParams {}
 
 /// Never produced: headless calls are refused, and the app acts on its own selection.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ToggleVisibilityResult {}
 
 /// `ui.dialog_ok` takes nothing: it runs OK in the app's open dialog.
@@ -66,7 +66,7 @@ pub struct ToggleVisibilityResult {}
 pub struct DialogOkParams {}
 
 /// Never produced: headless calls are refused, and the app runs OK in its own dialog.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DialogOkResult {}
 
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
@@ -76,11 +76,11 @@ pub struct RepeatParams {}
 
 /// What `edit.repeat` returns: nothing. Called through the engine it is always refused, since
 /// only the app has a tool to start.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RepeatResult {}
 
 /// Display-only timeline playback requests. The connected UI owns the animation clock.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackAction {
     #[default]
@@ -89,7 +89,7 @@ pub enum PlaybackAction {
     Stop,
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelinePlayParams {
     /// Omit to toggle; explicit play/stop requests are idempotent.
@@ -97,7 +97,7 @@ pub struct TimelinePlayParams {
     pub action: PlaybackAction,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelinePlayResult {
     /// Validated display request. A connected UI applies it; a headless engine has no clock.
     pub action: PlaybackAction,
@@ -109,7 +109,7 @@ pub struct TimelinePlayResult {
 pub struct UndoParams {}
 
 /// What `edit.undo` returns. With nothing to undo it is refused.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UndoResult {
     /// The name of the step taken back, as the undo history labels it.
     pub undone: String,
@@ -129,7 +129,7 @@ pub struct UndoResult {
 pub struct RedoParams {}
 
 /// What `edit.redo` returns. With nothing to redo it is refused.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RedoResult {
     /// The name of the step done again, as the undo history labels it.
     pub redone: String,
@@ -163,7 +163,7 @@ pub struct CheckpointParams {
 }
 
 /// What `edit.checkpoint` and `edit.restore_checkpoint` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckpointResult {
     /// The checkpoint's id.
     pub checkpoint: u64,
@@ -581,7 +581,7 @@ impl JsonSchema for SetFields {
 pub struct TimelineComputeAllParams {}
 
 /// What `timeline.compute_all` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineComputeAllResult {
     /// How many features the timeline holds.
     pub features: usize,
@@ -616,7 +616,7 @@ pub struct TimelineDeleteParams {
 }
 
 /// What `timeline.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineDeleteResult {
     /// The features deleted, by id: those asked for, those that went with them and the features
     /// of the folders.
@@ -677,7 +677,7 @@ pub struct TimelineUseRebuiltResult {
 }
 
 /// A feature that worked before a change and now fails to build.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FailingFeature {
     /// The feature's name.
     pub feature: String,
@@ -702,7 +702,7 @@ pub struct TimelineRenameParams {
 }
 
 /// What `timeline.rename` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineRenameResult {
     /// The feature, by id.
     pub feature: u64,
@@ -781,7 +781,7 @@ marker_params!(
 pub struct TimelineStepParams {}
 
 /// What `timeline.rollback` and `timeline.roll_to` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineMarkerResult {
     /// How many features are active now (before the marker); all of them at the end.
     pub marker: usize,
@@ -805,7 +805,7 @@ pub struct TimelineDependentsParams {
 }
 
 /// What `timeline.dependents` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineDependentsResult {
     /// The names of the other features that deleting it would delete too.
     pub deleted_with_it: Vec<String>,
@@ -850,7 +850,7 @@ fn suppressed_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::E
 
 /// What `timeline.suppress` returns: one feature given alone is named by `feature`; folders add
 /// `joints` and `groups`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineSuppressResult {
     #[serde(flatten)]
     pub changed: SuppressChanged,
@@ -863,7 +863,7 @@ pub struct TimelineSuppressResult {
 }
 
 /// What a suppress changed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum SuppressChanged {
     /// One feature, given as `feature`.
@@ -913,7 +913,7 @@ pub struct TimelineEditParams {
 }
 
 /// What `timeline.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineEditResult {
     /// The feature, by id.
     pub feature: u64,
@@ -935,7 +935,7 @@ pub struct TimelineEditResult {
 }
 
 /// Target blend type for `solid.convert_blend`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendTarget {
     Fillet,
@@ -956,7 +956,7 @@ pub struct ConvertBlendParams {
 }
 
 /// What `solid.convert_blend` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ConvertBlendResult {
     /// The converted feature, by id.
     pub feature: u64,
@@ -1035,7 +1035,7 @@ impl JsonSchema for TimelineInspectParams {
 }
 
 /// What `timeline.inspect` returns: a folder, a feature, or several features.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineInspectResult {
     #[serde(flatten)]
     pub inspected: Inspected,
@@ -1045,7 +1045,7 @@ pub struct TimelineInspectResult {
 }
 
 /// What was inspected.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum Inspected {
     /// A timeline folder, for `group`.
@@ -1080,7 +1080,7 @@ pub enum Inspected {
 
 /// A feature in `timeline.inspect`'s reply for `features`: what it gives for that one feature,
 /// and the feature's component.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListedFeature {
     #[serde(flatten)]
     pub info: FeatureInfo,
@@ -1089,7 +1089,7 @@ pub struct ListedFeature {
 }
 
 /// A feature as `timeline.inspect` describes it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FeatureInfo {
     /// The feature's id.
     pub id: u64,
@@ -1146,7 +1146,7 @@ fn definition_schema(_: &mut SchemaGenerator) -> Schema {
 /// The names a feature follows its picks by, as the design file stores them and
 /// `timeline.export_script` writes them. `timeline.edit` does not change them: it works them out
 /// again from the picks. A key is left out when the feature stores none of that kind.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PickNames {
     /// The persistent names of the picked edges, in the order of the picks.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1180,7 +1180,7 @@ fn edge_refs_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// A field `timeline.inspect` left out of a definition.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OmittedField {
     /// The field's name.
     pub field: String,
@@ -1189,7 +1189,7 @@ pub struct OmittedField {
 }
 
 /// One input of a feature.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FeatureInput {
     /// What the input is, in words.
     pub label: String,
@@ -1552,7 +1552,7 @@ pub struct TimelineGroupParams {
 }
 
 /// What `timeline.group` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineGroupMade {
     /// The new folder, by id.
     #[schemars(with = "u64")]
@@ -1617,7 +1617,7 @@ impl JsonSchema for TimelineUngroupParams {
 }
 
 /// What `timeline.ungroup` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineUngrouped {
     /// The folders removed, by id, each once.
     #[schemars(with = "Vec<u64>")]
@@ -1643,7 +1643,7 @@ pub struct TimelineRenameGroupParams {
 }
 
 /// What `timeline.rename_group` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineGroupRenamed {
     /// The folder, by id.
     #[schemars(with = "u64")]
@@ -1685,7 +1685,7 @@ pub struct TimelineMoveToGroupParams {
 }
 
 /// What `timeline.move_to_group` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineMovedToGroup {
     /// The features moved, by id.
     pub features: Vec<u64>,
@@ -1751,7 +1751,7 @@ pub struct TimelineMoveManyParams {
 }
 
 /// What `timeline.move_many` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineMoved {
     /// The features moved, by id, in the order they now have: those given and those of the
     /// folders, each once.
@@ -1774,7 +1774,7 @@ pub struct TimelineMoved {
 }
 
 /// A feature a move broke, which worked before.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BrokenFeature {
     /// The feature's name.
     pub feature: String,
@@ -1828,7 +1828,7 @@ pub struct TimelineReorderParams {
 }
 
 /// What `timeline.reorder` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineReordered {
     /// The feature, by id.
     pub feature: u64,
@@ -1891,7 +1891,7 @@ pub struct TimelineReorderManyParams {
 }
 
 /// What `timeline.reorder_many` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineReorderedMany {
     /// The features moved, by id, in the order they now have.
     pub features: Vec<u64>,
@@ -1937,7 +1937,7 @@ pub struct TimelineRedefineParams {
 }
 
 /// What `timeline.redefine` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TimelineRedefined {
     /// The feature, by id.
     pub feature: u64,
@@ -1989,7 +1989,7 @@ fn pick_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PickMode, D::Erro
 
 /// The modes' ids, as one string enum.
 fn pick_mode_schema(_: &mut SchemaGenerator) -> Schema {
-    let ids: Vec<Value> = PickMode::ALL.iter().filter_map(|m| serde_json::to_value(m).ok()).collect();
+    let ids: Vec<Value> = PickMode::ALL.iter().filter_map(|m| solidcraft_doc::json_layout::to_value(m).ok()).collect();
     json_schema!({
         "description": "faces (faces, edges and vertices), bodies, features, parts (the innermost placement), components (the top-level placement) or sketch (sketch curves, points and profiles).",
         "type": "string",
@@ -2010,7 +2010,7 @@ pub struct DimensionsOnClickParams {
 
 /// What `select.dimensions_on_click` returns: the request echoed. The window applies it to its
 /// preference; the design is not changed and nothing is added to undo.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DimensionsOnClick {
     /// The requested state; absent when the call asked to switch.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2021,7 +2021,7 @@ pub struct DimensionsOnClick {
 }
 
 /// What `select.mode` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectModeResult {
     /// The selection mode now on.
     #[schemars(schema_with = "pick_mode_schema")]

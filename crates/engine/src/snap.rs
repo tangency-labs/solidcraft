@@ -11,7 +11,6 @@
 //! [`snap_points_from`] also says where each point came from ([`SnapSource`]): the face, its
 //! outward normal and the edge, so a tool can keep the point by name and turn a frame to the face.
 
-use serde::Serialize;
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -22,7 +21,7 @@ use crate::cmd::Shape;
 use crate::{Sel, Session};
 
 /// What a snap point is on its item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapKind {
     /// The centre of a circle, an arc, a sphere or a torus, or of one end of a cylinder or cone.
@@ -38,7 +37,7 @@ pub enum SnapKind {
 }
 
 /// A point an item offers as a pick.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct SnapPoint {
     pub at: Vec3,
     pub kind: SnapKind,
@@ -49,7 +48,7 @@ pub struct SnapPoint {
 /// Where a snap point came from, in world coordinates: what a tool needs to keep the point by
 /// name as the part changes (`joint.create`'s `{"edge", "corner", "on"}`) and to turn a frame to
 /// the face it lies on. Empty for a vertex and for sketch geometry.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct SnapSource {
     /// A point on the face that offered the point: where the face was picked.
     #[serde(skip_serializing_if = "Option::is_none")]

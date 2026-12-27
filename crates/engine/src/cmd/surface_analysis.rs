@@ -221,7 +221,8 @@ fn environment(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Result<Value> {
     let analysis = turn_on(s, p, a);
-    serde_json::to_value(contract::AnalysisResult { analysis, param_warnings: Vec::new() }).map_err(|e| bad("surface analysis", e.to_string()))
+    solidcraft_doc::json_layout::to_value(contract::AnalysisResult { analysis, param_warnings: Vec::new() })
+        .map_err(|e| bad("surface analysis", e.to_string()))
 }
 
 /// Turn analysis `a` on (`clear: true` in `p`: turn the analysis on now off), and say which is on.
@@ -363,7 +364,7 @@ fn overhang_report(s: &mut Session, p: &Value) -> Result<Value> {
         unchecked,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(report).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(report).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn accessibility(s: &mut Session, p: &Value) -> Result<Value> {
@@ -461,7 +462,7 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
             thickest: None,
             param_warnings: Vec::new(),
         };
-        return serde_json::to_value(result).map_err(|e| bad(cmd, e.to_string()));
+        return solidcraft_doc::json_layout::to_value(result).map_err(|e| bad(cmd, e.to_string()));
     }
     let min = match p.get("min") {
         None | Some(Value::Null) => DEFAULT_THICKNESS,
@@ -559,7 +560,7 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         thickest,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(result).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Most thin places `inspect.thickness` lists for one body.

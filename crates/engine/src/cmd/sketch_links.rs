@@ -175,7 +175,7 @@ fn solve_info(info: &Value) -> Option<SolveInfo> {
 
 /// A command's reply, from its reply type.
 fn reply(r: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(r).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(r).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// The links a deletion of `ids` (curve and point ids of `sk`) takes members from: the links
@@ -691,7 +691,7 @@ fn references(s: &mut Session, p: &Value) -> Result<Value> {
                 sketch: id,
                 sketch_name: name.clone(),
                 link: l.id.clone(),
-                kind: serde_json::to_value(l.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default(),
+                kind: solidcraft_doc::json_layout::to_value(l.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default(),
                 source: l.source.describe(),
                 bodies: l.source.bodies().into_iter().map(str::to_string).collect(),
                 occurrence: l.placement.as_ref().map(|p| placement_info(s, &p.source)),

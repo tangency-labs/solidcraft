@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_doc::drawing::hole_callout::{self as doc, MAX_DECIMALS};
 use solidcraft_doc::thread_forms::ThreadHand;
@@ -105,7 +105,7 @@ impl From<CountPlaceParam> for doc::CountPlace {
 }
 
 /// The hole a callout names, by its ids as given.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HoleResult {
     /// The Hole feature's id.
     pub feature: u64,
@@ -115,7 +115,7 @@ pub struct HoleResult {
 }
 
 /// How far a hole goes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExtentResult {
     /// Through the material.
@@ -125,7 +125,7 @@ pub enum ExtentResult {
 }
 
 /// The hole's form at its top, in mm and radians.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FormResult {
     /// A plain hole, flat at the bottom when blind.
@@ -156,7 +156,7 @@ fn is_zero(n: &usize) -> bool {
 }
 
 /// What the feature drills there, in mm and radians.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CalloutValues {
     /// How many holes the callout counts: the feature's own (which may differ in extent; see
     /// `extent`) and the copies later patterns and mirrors of the feature made that read as this
@@ -198,7 +198,7 @@ pub struct CalloutValues {
 }
 
 /// Which way a tapped hole's thread turns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HandResult {
     Right,
@@ -206,7 +206,7 @@ pub enum HandResult {
 }
 
 /// What `drawing.hole_callout` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CalloutResult {
     /// The hole the call named.
     pub hole: HoleResult,

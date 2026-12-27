@@ -24,7 +24,7 @@ pub(crate) fn label_id(mode: PickMode) -> &'static str {
 
 /// The mode's id, as `select.mode` and `ui.set {pickMode}` take it.
 pub(crate) fn id(mode: PickMode) -> String {
-    serde_json::to_value(mode).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+    solidcraft_engine::doc::json_layout::to_value(mode).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
 /// Switch to `mode` through `select.mode`, as scripts and the control channel do.

@@ -1,7 +1,7 @@
 //! Personal, cross-design Hole parameter presets. Geometry references never enter this
 //! library; recalling a preset only edits the open dialog, never the document.
 
-use serde::{Deserialize, Serialize, de};
+use serde::{Deserialize, de};
 use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ const MAX_PRESETS: usize = 64;
 const MAX_NAME: usize = 96;
 const MAX_EXPRESSION: usize = 512;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Style {
     Simple,
@@ -22,7 +22,7 @@ enum Style {
     Countersink,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Extent {
     Distance,
@@ -32,7 +32,7 @@ enum Extent {
 
 /// Additive thread options retain their defaults in older presets. Known options map to
 /// the Hole form without design IDs; unknown options survive rename and refuse recall.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default)]
 struct ThreadOptions {
     /// `right` or `left`, under the name v0.24.0 saved it with.
@@ -67,7 +67,7 @@ fn named_runout(text: &str) -> bool {
 /// A clearance hole for a bolt (the Clearance tap type): the size and fit the command takes,
 /// the diameter only when it is not the table's for them, and a counterbore's cap screw head
 /// (the command's `head`) when it is sized to one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 struct Clearance {
     size: String,
     fit: String,
@@ -77,7 +77,7 @@ struct Clearance {
     head: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 struct Preset {
     name: String,
     style: Style,
@@ -384,7 +384,7 @@ impl Preset {
 
 /// Stored as one preference array. A malformed row cannot discard unrelated preferences
 /// or valid rows. Bound the retained rows and all user-controlled strings.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct Library(Vec<Preset>);
 
@@ -479,7 +479,7 @@ const LAST_HOLE: &str = "Last hole";
 /// (`hole_remember`), kept in preferences as a preset is, without geometry references, so a new
 /// Hole opens with them after a restart too. A saved row this version can't read or check is
 /// dropped, never the other preferences.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct LastHole(Option<Preset>);
 

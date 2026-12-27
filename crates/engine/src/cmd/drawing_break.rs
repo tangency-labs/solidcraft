@@ -76,7 +76,7 @@ fn set_breaks(s: &mut Session, value: &Value) -> Result<Value> {
             Ok(())
         })?;
     }
-    serde_json::to_value(ViewBreakResult { view: ids::encode(id), count, shortening_mm }).map_err(|e| bad(SAVE, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ViewBreakResult { view: ids::encode(id), count, shortening_mm }).map_err(|e| bad(SAVE, e.to_string()))
 }
 
 /// A cut must leave each resolved dimension anchor somewhere its extension line can attach.
@@ -191,7 +191,7 @@ fn preview(_session: &mut Session, value: &Value) -> Result<Value> {
         lines,
         model_points,
     };
-    serde_json::to_value(reply).map_err(|e| bad(ID, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(ID, e.to_string()))
 }
 
 #[cfg(test)]

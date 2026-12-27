@@ -2,7 +2,7 @@
 
 use std::{fmt, marker::PhantomData};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_render::{
     job::{
         CpuBudget, CpuProgressiveOptions, DenoiseSettings, DirectionalLightOptions, JobOptions, LightingPreset, PunctualLightOptions,
@@ -19,7 +19,7 @@ use crate::{
 
 /// The selected method, not a collection of independent backend drafts.
 /// Missing/null `RenderSetup.job` retains the legacy request protocol.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RenderJob {
     Raster {
@@ -79,7 +79,7 @@ impl RenderJob {
 
 /// CPU values have the runtime renderer's units and limits. Exposure belongs to RenderSetup.
 /// These explicit fields exclude name/ordinal bindings and external paths; HDR refers to document bytes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CpuJob {
     /// Zero selects a bounded native worker count; one retains serial transport.
@@ -263,7 +263,7 @@ impl CpuJob {
 }
 
 /// Progressive values without a second exposure authority or captured GPU bindings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GpuJob {
     /// Explicit ray-footprint mip and bounded anisotropic texture filtering.
@@ -404,7 +404,7 @@ impl GpuJob {
 }
 
 /// Only the self-contained procedural sky is portable in this slice. HDR paths are rejected.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkyEnvironment {
     Sky {

@@ -1,7 +1,7 @@
 //! Contracts and result types for `drawing.export` (`cmd/drawing_export.rs`, #4890 A7).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::drawing_check::Finding;
 use super::drawing_scene::{
@@ -107,7 +107,7 @@ fn some_sheets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Stri
 }
 
 /// A sheet export's file format.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
     #[default]
@@ -132,7 +132,7 @@ impl ExportFormat {
 }
 
 /// How a sheet PNG stores its pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportColour {
     /// 8-bit greyscale on white paper.
@@ -158,7 +158,7 @@ impl From<ExportColour> for solidcraft_io::paper::PngColour {
 }
 
 /// How a sheet PDF carries its text.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportText {
     /// Real text in an embedded font, with a map back to Unicode: it looks as outlines do, and a
@@ -179,7 +179,7 @@ impl From<ExportText> for solidcraft_io::paper::PdfText {
 }
 
 /// The paper a sheet is exported on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPaper {
     /// White, or in an SVG no background at all.
@@ -202,7 +202,7 @@ impl From<ExportPaper> for Option<solidcraft_io::paper::PaperColour> {
 }
 
 /// How a sheet file colours its lines on white paper.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportLines {
     /// Hidden lines, centre lines, dimension lines and annotation text each in their own colour.
@@ -224,7 +224,7 @@ impl ExportLines {
 
 /// A person's own colour for each kind of line on white paper, as opaque sRGB bytes; a kind not
 /// given keeps SolidCraft's (hidden magenta, centre red, dimension lines green, their words blue).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct LineColours {
@@ -250,7 +250,7 @@ impl LineColours {
 }
 
 /// What a writer did that the scene didn't say.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExportReport {
     /// Stroke widths under half a nanometre, written as one nanometre.
     pub widths_snapped: usize,
@@ -265,7 +265,7 @@ pub struct ExportReport {
 }
 
 /// What `drawing.export` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExportResult {
     /// The sheet, or a PDF's first page's.
     pub sheet: String,

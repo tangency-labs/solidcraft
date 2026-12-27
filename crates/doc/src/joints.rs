@@ -38,7 +38,7 @@ pub const MAX_JOINTS: usize = 10_000;
 
 /// A reference to an axis for a joint origin (component coordinates): an origin axis (X, Y, Z),
 /// a named construction axis, a placement's origin datum, or an axis from model geometry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(untagged)]
 pub enum AxisRef {
     Target(AxisTarget),
@@ -48,7 +48,7 @@ pub enum AxisRef {
 }
 
 /// A structured reference to an axis.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AxisTarget {
     /// An origin axis: "X", "Y", or "Z" (the side's own component's).
@@ -101,14 +101,14 @@ pub(super) fn walls_in_order<'p>(a: &'p FacePick, b: &'p FacePick) -> (&'p FaceP
 
 /// One face of a between-faces pair: its persistent name and a pick in component coordinates
 /// to distinguish copies of the same face.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct FacePick {
     pub pick: Vec3,
     pub face: String,
 }
 
 /// Where a joint origin sits on a component's geometry (component coordinates).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Snap {
     /// An explicit frame (origin, z axis, x axis).
@@ -217,7 +217,7 @@ pub enum Snap {
 
 /// The z of an edge origin that isn't its face's normal (component coordinates); its x follows
 /// from z alone, as a point origin's does.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeAxis {
     /// Along a straight edge, the way this points: a hinge on the edge turns about it as it moves.
@@ -236,7 +236,7 @@ impl EdgeAxis {
 
 /// What sets a joint origin's x axis (its turn about z): a direction, or a face found by its
 /// persistent name, so a round origin keeps its turn when the design changes.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(untagged)]
 pub enum XRef {
     /// A direction (component coordinates); its part square to z is taken.
@@ -264,7 +264,7 @@ pub enum XRef {
 }
 
 /// A strict typed secondary reference; legacy face and direction forms keep their meaning.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecondaryAlignmentX {
     pub reference: AlignmentRef,
@@ -313,7 +313,7 @@ impl<'de> Deserialize<'de> for XRef {
 
 /// A directional or positional identity, resolved in the origin component on every solve. There is no
 /// nearest-geometry or captured-vector fallback when one disappears or changes its kind.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AlignmentRef {
     Edge {
@@ -344,7 +344,7 @@ pub enum AlignmentRef {
 
 /// A circle centre's persistent face and rim identities. Boxing this payload keeps the
 /// common reference and origin types compact when they contain existing direction refs.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CircleCenterRef {
     pub name: String,
@@ -597,7 +597,7 @@ impl Snap {
 }
 
 /// A joint origin: a snap on an occurrence's component (occurrence 0 = the root design).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct JointOrigin {
     /// What the origin is on: the occurrence a joint at it holds or moves.
     pub occurrence: u64,
@@ -683,7 +683,7 @@ impl ModelState {
 }
 
 /// A named joint origin (Joint Origin command), referenced by joints by name.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct NamedOrigin {
     pub name: String,
     pub origin: JointOrigin,
@@ -692,7 +692,7 @@ pub struct NamedOrigin {
     pub export_frame: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JointKind {
     Rigid,
@@ -776,7 +776,7 @@ impl JointKind {
 /// The assembly constraint a joint was made as (`assembly.constraint.create`): the rule in the
 /// words of the Constrain dialog. The joint itself is an ordinary joint of the kind the rule needs
 /// (a mate is planar, a concentric constraint cylindrical); the solver never reads this.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Constraint {
     /// Two planes against each other (planar), `offset` apart.
@@ -956,7 +956,7 @@ pub struct Fit {
 }
 
 /// A joint between two occurrences.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Joint {
     pub id: u64,
     pub name: String,
@@ -1093,7 +1093,7 @@ pub const MAX_DYNAMICS: f64 = 1e9;
 
 /// What a simulator needs to know about one joint value, in SI: effort in N or N m, velocity in
 /// m/s or rad/s, damping in N s/m or N m s/rad, friction in N or N m.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct JointDynamics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<f64>,
@@ -1147,7 +1147,7 @@ impl JointDynamics {
 /// Expressions a joint's numbers follow (over the design's parameters): the lateral offsets, the
 /// axial offset (lengths), the angle and each value (angles or lengths as the joint's values are).
 /// A number typed in place of one drops it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct JointExprs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset_x: Option<String>,
@@ -1419,7 +1419,7 @@ fn set_values(asm: &Assembly) -> BTreeSet<(u64, usize)> {
 
 /// Value of joint `b` (index `ib`) = ratio · value of joint `a` (index `ia`) + offset, or for a
 /// cam, its `lift` table at a's value + offset.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct MotionLink {
     pub a: u64,
     #[serde(default)]
@@ -1479,7 +1479,7 @@ impl MotionLink {
 /// A length a coupling's ratio comes from: millimetres, an expression over the design's
 /// parameters, or the radius of the round face picked on an occurrence (a circle-centre snap,
 /// found again on every solve like a joint origin).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(untagged)]
 pub enum Size {
     Length(f64),
@@ -1488,7 +1488,7 @@ pub enum Size {
 }
 
 /// The geometry a motion link's ratio comes from. `reverse` turns the follower the other way.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Coupling {
     /// Two gears on revolute joints, `ra` on a's and `rb` on b's (pitch radii, or any two lengths
@@ -1599,7 +1599,7 @@ fn coupled(doc: &Document, st: &ModelState, l: &MotionLink, c: &Coupling) -> Res
 }
 
 /// Joints, joint origins and motion links of a design.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Assembly {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joints: Vec<Joint>,
@@ -2597,7 +2597,7 @@ pub struct ConflictDetail {
 }
 
 /// The result of placing occurrences by their joints.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, solidcraft_derive::SerializeJson)]
 pub struct Solution {
     /// New world transforms of occurrences the joints place.
     #[serde(skip)]

@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// A table, by its id as `drawing.inspect` lists it.
@@ -153,7 +153,7 @@ pub struct DeleteParams {
 }
 
 /// A table on a sheet.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TableResult {
     pub table: String,
     pub sheet: String,
@@ -166,7 +166,7 @@ pub struct TableResult {
 }
 
 /// What `drawing.table.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeleteResult {
     pub table: String,
     /// The balloons that named it, which name no list now.
@@ -183,7 +183,7 @@ pub struct InspectParams {
 }
 
 /// One row of a table placed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectRow {
     /// What an override names it by.
     pub key: String,
@@ -195,7 +195,7 @@ pub struct InspectRow {
 }
 
 /// One cell an override shows in place of its value.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectOverride {
     pub row: String,
     pub column: String,
@@ -204,7 +204,7 @@ pub struct InspectOverride {
 }
 
 /// One cell whose text doesn't fit its column.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectWarning {
     /// Its row's key; none in the heading.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,7 +216,7 @@ pub struct InspectWarning {
 }
 
 /// What `drawing.table.inspect` returns: where a table sits and what it shows, or why it can't draw.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectResult {
     pub table: String,
     pub sheet: String,
@@ -265,7 +265,7 @@ pub struct RenumberParams {
 }
 
 /// What `drawing.parts_list.renumber` returns: the list's view as `assembly.bom` lists it, renumbered.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenumberResult {
     /// The parts list renumbered.
     pub table: String,

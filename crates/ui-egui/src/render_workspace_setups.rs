@@ -223,11 +223,11 @@ pub(super) fn persist_editor(app: &mut SolveApp, before: &RenderSetup) -> Result
     // A corrective edit (for example removing an invalid wear layer) must not
     // require the hostile previous draft to be serialisable. The new value and
     // the saved command are still validated normally.
-    let old = serde_json::to_value(before).ok();
-    let new = serde_json::to_value(&after).map_err(|error| error.to_string())?;
+    let old = solidcraft_engine::doc::json_layout::to_value(before).ok();
+    let new = solidcraft_engine::doc::json_layout::to_value(&after).map_err(|error| error.to_string())?;
     let saved = app.session.doc.render.setups.get(&app.render_workspace.view.name);
     let creating = saved.is_none();
-    let saved = saved.and_then(|setup| serde_json::to_value(setup).ok());
+    let saved = saved.and_then(|setup| solidcraft_engine::doc::json_layout::to_value(setup).ok());
     let mut patch = serde_json::Map::new();
     if let Some(fields) = new.as_object() {
         for (key, value) in fields {
@@ -784,7 +784,7 @@ pub(super) fn save_numerical(app: &mut SolveApp) -> Result<(), String> {
 }
 
 fn setup_patch(setup: RenderSetup, save_camera: bool) -> Result<serde_json::Value, String> {
-    let mut value = serde_json::to_value(setup).map_err(|error| error.to_string())?;
+    let mut value = solidcraft_engine::doc::json_layout::to_value(setup).map_err(|error| error.to_string())?;
     if !save_camera && let Some(fields) = value.as_object_mut() {
         fields.remove("camera");
     }

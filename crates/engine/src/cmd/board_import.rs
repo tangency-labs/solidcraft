@@ -109,7 +109,7 @@ fn gerber_files(_s: &mut Session, p: &Value) -> Result<Value> {
         name: set_name(&set),
         warnings: set.warnings.clone(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// A file's name and text: from the set when there is one (`name` is a file in it), else from disk.
@@ -327,7 +327,7 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Other(msg) if msg.starts_with("the board outline") => EngineError::Other(format!("{outline_name}: {msg}")),
         e => e,
     })?;
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Insert the KiCad board at `path` into the active component, as a component of its own linked to
@@ -364,7 +364,7 @@ fn insert_kicad(s: &mut Session, path: &str, p: &Value) -> Result<Value> {
         super::component_link::allow_linked_file(s, std::path::Path::new(board));
     }
     let reply: KicadInserted = super::file::reply_from(r, CMD)?;
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// A drill file that doesn't say how many decimal places its coordinates have was read with

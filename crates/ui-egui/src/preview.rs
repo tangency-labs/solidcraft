@@ -46,7 +46,7 @@ mod browser_gear;
 pub use browser_gear::{BrowserGearOutcome, BrowserGearPreview};
 
 /// Colours a preview is drawn with (straight sRGBA).
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, serde::Deserialize)]
 pub struct Colors {
     pub body: [u8; 4],
     /// The tool a join, cut or intersect adds, a datum plane a preview creates, and, where the
@@ -1160,7 +1160,7 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
         }
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_string(&setup).ok()?.hash(&mut h);
+    solidcraft_engine::doc::json_layout::to_compact_json(&setup).ok()?.hash(&mut h);
     revision.hash(&mut h);
     format!("{colors:?}").hash(&mut h);
     Some(h.finish())
@@ -1641,7 +1641,7 @@ fn lit_bodies(app: &SolveApp) -> Vec<String> {
 /// run on and the colours.
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_string(cmds).unwrap_or_default().hash(&mut h);
+    solidcraft_engine::doc::json_layout::to_compact_json(cmds).unwrap_or_default().hash(&mut h);
     revision.hash(&mut h);
     format!("{colors:?}").hash(&mut h);
     h.finish()

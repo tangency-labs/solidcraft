@@ -1,7 +1,7 @@
 //! A library entry and its rules: what it holds, its identity and its revision. The single-file
 //! catalog and the library folder (`crate::library`) both read and write entries through these.
 use crate::{IoError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use solidcraft_doc::{UserMaterial, appearance::Look, valid_density};
 
@@ -16,7 +16,7 @@ pub(crate) fn identifier(value: &str) -> bool {
     solidcraft_doc::library_origin::identifier(value)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub license: String,
@@ -43,7 +43,7 @@ impl Provenance {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryLook {
     pub name: String,
@@ -74,7 +74,7 @@ impl LibraryLook {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryMaterial {
     pub name: String,
@@ -129,7 +129,7 @@ impl LibraryMaterial {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Definition {
     Appearance(LibraryLook),
@@ -163,7 +163,7 @@ impl Definition {
                 }
             }
         }
-        let bytes = serde_json::to_vec(&unnamed).map_err(|e| invalid(e.to_string()))?;
+        let bytes = solidcraft_doc::json_layout::to_compact_bytes(&unnamed).map_err(|e| invalid(e.to_string()))?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
     /// [`Self::values_hash`] of a design material as it is now, to compare with its receipt.
@@ -188,7 +188,7 @@ impl Definition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub id: String,
@@ -202,7 +202,7 @@ impl Entry {
     pub fn content_revision(&self) -> Result<String> {
         self.provenance.validate()?;
         self.definition.validate()?;
-        let bytes = serde_json::to_vec(&(&self.provenance, &self.definition)).map_err(|e| invalid(e.to_string()))?;
+        let bytes = solidcraft_doc::json_layout::to_compact_bytes(&(&self.provenance, &self.definition)).map_err(|e| invalid(e.to_string()))?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
     pub fn new(pack_id: &str, definition: Definition, provenance: Provenance) -> Result<Self> {

@@ -2,7 +2,7 @@
 //! (#32248): pairs of parts that touch or overlap by design, saved in the design.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::motion::PartRef;
 
@@ -40,7 +40,7 @@ pub struct IntendedContactRemoveParams {
 pub struct IntendedContactListParams {}
 
 /// One side of a saved pair.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContactSideInfo {
     /// The body, by its name in the design, when the side is a body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +55,7 @@ pub struct ContactSideInfo {
 }
 
 /// A saved pair.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IntendedContactInfo {
     pub a: ContactSideInfo,
     pub b: ContactSideInfo,
@@ -64,7 +64,7 @@ pub struct IntendedContactInfo {
 }
 
 /// What `assembly.intended_contact.add` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IntendedContactSaved {
     /// The pair as saved.
     pub contact: IntendedContactInfo,
@@ -78,7 +78,7 @@ pub struct IntendedContactSaved {
 }
 
 /// What `assembly.intended_contact.remove` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IntendedContactRemoved {
     /// The pair removed.
     pub removed: IntendedContactInfo,
@@ -90,7 +90,7 @@ pub struct IntendedContactRemoved {
 }
 
 /// What `assembly.intended_contact.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IntendedContacts {
     /// Every saved pair, in the order saved.
     pub contacts: Vec<IntendedContactInfo>,

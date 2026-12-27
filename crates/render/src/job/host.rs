@@ -101,7 +101,7 @@ mod regrade_tests;
 #[path = "host_tests.rs"]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum HostKind {
     NativeWorker,
@@ -369,17 +369,17 @@ fn admit_request_sum(work_bytes: u64, request_bytes: u64) -> Result<()> {
 }
 
 /// Borrow encoded bytes through the frame, so retaining the data also retains its admission lease.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum LinearColourEncoding {
     SceneLinearSrgbD65,
 }
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum LinearAlphaConvention {
     CoveragePremultiplied,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct LinearMasterInfo {
     pub encoding: LinearColourEncoding,
     pub alpha: LinearAlphaConvention,
@@ -392,7 +392,7 @@ struct RetainedPresentation {
 }
 
 /// Identity of the categorical guide image, independent of the colour PNG.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct DenoiseMaskInfo {
     pub width: u32,
     pub height: u32,
@@ -443,7 +443,7 @@ impl RenderFrame {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct PreviewInfo {
     pub frame_sequence: u32,
     /// Uniform SPP when adaptive is absent; otherwise absolute completed iteration.
@@ -557,14 +557,14 @@ impl RenderPreview {
 }
 
 /// Metadata for either runtime environment contract; wire objects retain their original shape.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 #[serde(untagged)]
 pub enum JobEnvironmentInfo {
     Cpu(crate::lighting::environment_input::EnvironmentInfo),
     Gpu(crate::lighting::environment::EnvironmentInfo),
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct JobStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denoise_diagnostics: Option<super::DenoiseDiagnostics>,

@@ -2,12 +2,11 @@
 //! Fixed metadata only: the receipt owns no textures, pixels, handles, hashes or history.
 
 use egui::{Context, Painter, Rect};
-use serde::Serialize;
 use solidcraft_engine::render::job::{FrameInfo, JobId, PreviewInfo, adaptive::AdaptivePreview};
 
 use crate::SolveApp;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Kind {
     Preview,
@@ -17,7 +16,7 @@ pub(super) enum Kind {
     LiveFinal,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub(super) struct Source {
     pub job: JobId,
     pub scene_generation: u64,
@@ -45,7 +44,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub(super) struct Receipt {
     #[serde(flatten)]
     source: Source,

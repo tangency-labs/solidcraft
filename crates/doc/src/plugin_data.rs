@@ -13,7 +13,7 @@
 //! the folder is kept as it came.
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 
 use crate::blob::Blob;
 
@@ -50,7 +50,7 @@ pub const CACHE: &str = "cache/";
 /// Who wrote a plugin's data and in which of its formats (`<plugin-id>/meta.json`). Read leniently:
 /// a field that is missing or of the wrong kind reads as empty, so a hand-edited file never stops
 /// the design opening.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct Meta {
     pub plugin: String,
     /// The plugin's name, for the user ("Contains Manufacture data").

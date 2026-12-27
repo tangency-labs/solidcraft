@@ -116,7 +116,7 @@ pub(super) fn prepare(s: &Session, consumed: &BTreeMap<u64, Arc<crate::doc::Feat
         mapped(&mut body_only.participants, &bodies);
         let mut topology = feature.clone();
         let remapped = topology.remap_references_in_place(&ids, &names, &bodies);
-        let picks = serde_json::to_value(&feature.kind).map_err(|error| invalid(error.to_string()))?;
+        let picks = solidcraft_doc::json_layout::to_value(&feature.kind).map_err(|error| invalid(error.to_string()))?;
         if remapped.is_err() || topology != body_only || associated_pick(&picks, &transfer.bodies, 0)? {
             return Err(invalid(format!("Weld cannot preserve the topology reference in `{}`; its source must be selected again", feature.name)));
         }

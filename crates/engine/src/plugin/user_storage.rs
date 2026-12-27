@@ -120,7 +120,7 @@ fn save_locked(settings: &Path, id: &str, data: &Data) -> Result<()> {
     let path = path(settings, id)?;
     let folder = path.parent().ok_or_else(|| invalid("missing user data folder"))?;
     std::fs::create_dir_all(folder).map_err(invalid)?;
-    let bytes = serde_json::to_vec(data).map_err(invalid)?;
+    let bytes = solidcraft_doc::json_layout::to_compact_bytes(data).map_err(invalid)?;
     solidcraft_io::safe_write::write_atomic_no_follow(&path, &bytes).map_err(invalid)
 }
 

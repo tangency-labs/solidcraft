@@ -2,7 +2,7 @@
 //! and `route.delete` (part of #3719). Their anchors are `route.check`'s form.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::motion::require;
@@ -41,7 +41,7 @@ pub struct RouteCreateParams {
 }
 
 /// A cable's cross-section that is not round.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, Deserialize, JsonSchema, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RouteSectionParam {
     /// A flat cable (a ribbon): `width` across its face and `thickness` through it, in mm,
@@ -132,7 +132,7 @@ fn route_required(schema: &mut schemars::Schema) {
 }
 
 /// What `route.create` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteCreated {
     /// The new route's id.
     pub route: u64,
@@ -146,7 +146,7 @@ pub struct RouteCreated {
 }
 
 /// What `route.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteEdited {
     /// The route's id, unchanged by the edit.
     pub route: u64,
@@ -158,7 +158,7 @@ pub struct RouteEdited {
 }
 
 /// What `route.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteDeleted {
     /// The deleted route's id.
     pub route: u64,
@@ -168,7 +168,7 @@ pub struct RouteDeleted {
 }
 
 /// One anchor of a listed route: where it sits now, or why it cannot be read.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RouteAnchorShown {
     /// The anchor resolves: the occurrence it sits on, by name, and its world point.
@@ -205,7 +205,7 @@ pub enum RouteAnchorShown {
 }
 
 /// Why a saved route's anchor is broken.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteAnchorBroken {
     /// The occurrence path no longer resolves: an instance on it is gone, suppressed, or no
@@ -222,7 +222,7 @@ pub enum RouteAnchorBroken {
 }
 
 /// One listed route.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteShown {
     /// The route's id.
     pub route: u64,
@@ -241,7 +241,7 @@ pub struct RouteShown {
 }
 
 /// An accepted installation, as `route.list` reads it back.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteAcceptedListed {
     /// How many spans its centreline lists.
     pub spans: usize,
@@ -263,7 +263,7 @@ pub struct RouteAcceptParams {
 }
 
 /// What `route.accept` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteAccepted {
     /// The route's id, unchanged by the acceptance.
     pub route: u64,
@@ -279,7 +279,7 @@ pub struct RouteAccepted {
 }
 
 /// What `route.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RouteListed {
     /// The design's routes.
     pub routes: Vec<RouteShown>,

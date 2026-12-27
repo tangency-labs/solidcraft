@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::Mesh;
 pub mod cage_check;
 pub mod edit;
@@ -32,17 +32,17 @@ pub const MAX_LEVELS: usize = 4;
 const MAX_EVAL_FACES: usize = 500_000;
 const MAX_EVAL_POINTS: usize = 600_000;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct EdgeCrease {
     pub edge: [usize; 2],
     pub sharpness: f64,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct VertexCrease {
     pub vertex: usize,
     pub sharpness: f64,
 }
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Cage {
     pub points: Vec<Vec3>,
     pub faces: Vec<Vec<usize>>,

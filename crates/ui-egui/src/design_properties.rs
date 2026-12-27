@@ -122,7 +122,7 @@ fn apply(app: &mut SolveApp, d: &mut DesignProperties) -> bool {
 
 /// A short one-line view of a value another tool keeps.
 fn preview(v: &Value) -> String {
-    let text = serde_json::to_string(v).unwrap_or_default();
+    let text = solidcraft_engine::doc::json_layout::to_compact_json(v).unwrap_or_default();
     if text.chars().count() <= PREVIEW_CHARS { text } else { format!("{}…", text.chars().take(PREVIEW_CHARS).collect::<String>()) }
 }
 

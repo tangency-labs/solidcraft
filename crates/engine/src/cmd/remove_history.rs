@@ -372,7 +372,7 @@ fn renames_or_fails(text: &str, map: &BTreeMap<String, Option<String>>) -> bool 
 
 /// `item` with every face or edge name in it moved through `faces`; unchanged when none is.
 pub(super) fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mut T, rename: &dyn Fn(&str) -> Option<String>) -> Result<()> {
-    let mut value = serde_json::to_value(&*item).map_err(|e| bad(CMD, e.to_string()))?;
+    let mut value = solidcraft_doc::json_layout::to_value(&*item).map_err(|e| bad(CMD, e.to_string()))?;
     if rewrite_strings(&mut value, rename) {
         *item = serde_json::from_value(value).map_err(|e| bad(CMD, e.to_string()))?;
     }
@@ -394,7 +394,7 @@ fn feature_reads_import_topology(f: &solidcraft_doc::Feature, import_id: u64, bo
     }
     let fid_prefix = format!("F{import_id}:");
     let body_prefix = format!("{body_name}:");
-    serde_json::to_value(f).map_or(true, |v| value_mentions_import(&v, &fid_prefix, &body_prefix, body_name))
+    solidcraft_doc::json_layout::to_value(f).map_or(true, |v| value_mentions_import(&v, &fid_prefix, &body_prefix, body_name))
 }
 
 fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
@@ -535,7 +535,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
         notes: t.notes.clone(),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// Remove the features `removable` (with the sketches only they use, when `take_sketches`) and
@@ -636,7 +636,7 @@ fn trial(
     // below reach), so any spelling it reads counts, an older design's included.
     let every: BTreeMap<String, Option<String>> = own.iter().map(|n| ((*n).to_owned(), Some(format!("F{base}:face:0")))).collect();
     // The features that go are left out: their own picks of the body's faces are deleted with them.
-    let used = serde_json::to_value(&*s.doc).map_or(true, |mut v| {
+    let used = solidcraft_doc::json_layout::to_value(&*s.doc).map_or(true, |mut v| {
         if let Some(Value::Array(features)) = v.get_mut("features") {
             features.retain(|f| f.get("id").and_then(Value::as_u64).is_none_or(|id| !gone.contains(&id)));
         }

@@ -132,7 +132,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// `p` as the contract type `P`; no parameters at all (`null`) is the empty object.
 fn set_compass(_session: &mut Session, p: &Value) -> Result<Value> {
     let options = parse::<ViewCompassParams>("view.set_compass", p)?;
-    serde_json::to_value(options).map_err(|error| bad("view.set_compass", error.to_string()))
+    solidcraft_doc::json_layout::to_value(options).map_err(|error| bad("view.set_compass", error.to_string()))
 }
 
 fn rename_window(_session: &mut Session, p: &Value) -> Result<Value> {
@@ -142,12 +142,12 @@ fn rename_window(_session: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("tab.window.rename", "invalid window name"));
     }
     request.name = name.to_owned();
-    serde_json::to_value(request).map_err(|error| bad("tab.window.rename", error.to_string()))
+    solidcraft_doc::json_layout::to_value(request).map_err(|error| bad("tab.window.rename", error.to_string()))
 }
 
 fn move_to_display(_session: &mut Session, p: &Value) -> Result<Value> {
     let request = parse::<TabWindowDisplayParams>("tab.window.move_to_display", p)?;
-    serde_json::to_value(request).map_err(|error| bad("tab.window.move_to_display", error.to_string()))
+    solidcraft_doc::json_layout::to_value(request).map_err(|error| bad("tab.window.move_to_display", error.to_string()))
 }
 
 fn parse<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
@@ -157,7 +157,7 @@ fn parse<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
 
 /// The reply a command sends.
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn open(_s: &mut Session, p: &Value) -> Result<Value> {

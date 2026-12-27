@@ -72,7 +72,7 @@ pub fn paper_svg_on(
         let _ = writeln!(w.out, "<rect width=\"{width}\" height=\"{height}\" fill=\"{}\" stroke=\"none\"/>", hex(paper.rgb()));
     }
     for group in &on.groups {
-        let kind = serde_json::to_value(group.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        let kind = solidcraft_doc::json_layout::to_value(group.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let _ = writeln!(w.out, "<g data-object=\"{}\" data-kind=\"{kind}\">", group.object);
         for item in &group.items {
             let colour = colours.as_ref().and_then(|c| match line_role(group.kind, item.into()) {

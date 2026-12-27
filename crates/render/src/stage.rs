@@ -6,7 +6,7 @@ use crate::{
     job::{CancelToken, ErrorCode, JobError, Result},
 };
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_viewport::surface::OpaqueSurface;
@@ -19,7 +19,7 @@ fn invalid(message: impl Into<String>) -> JobError {
 fn v(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StagePanel {
     pub id: String,
@@ -123,7 +123,7 @@ impl StagePanel {
         })
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct Stage(Vec<StagePanel>);
 impl Stage {

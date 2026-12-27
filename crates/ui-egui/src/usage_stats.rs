@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::SolveApp;
 use crate::agent_chat::backend::HttpRequest;
@@ -84,7 +84,7 @@ pub type Dialogs = BTreeMap<String, BTreeMap<String, BTreeMap<String, u32>>>;
 const DAY_MINUTES: u32 = 24 * 60;
 
 /// One day of one installation, as it is sent: these fields and nothing else.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct Report {
     pub v: u32,
     /// [`Store::install_id`].
@@ -114,7 +114,7 @@ pub struct Report {
 }
 
 /// What one day counted so far.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default)]
 pub struct Day {
     pub active_minutes: u32,
@@ -129,7 +129,7 @@ pub struct Day {
 }
 
 /// What the app keeps between starts (the host stores it under [`STORAGE_KEY`]).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default)]
 pub struct Store {
     /// Random, made on first use and by Reset ID; never derived from the computer.
@@ -161,7 +161,7 @@ impl Store {
 
     /// The text the host stores.
     pub fn to_stored(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+        solidcraft_engine::doc::json_layout::to_compact_json(self).unwrap_or_default()
     }
 }
 
@@ -396,7 +396,7 @@ pub fn next_report_json(app: &SolveApp) -> Option<String> {
     if store.install_id.is_empty() {
         store.install_id = "(made when the first report is sent)".into();
     }
-    serde_json::to_string_pretty(&report(&store, &day, &counted)).ok()
+    solidcraft_engine::doc::json_layout::to_pretty_json(&report(&store, &day, &counted)).ok()
 }
 
 /// Whether there was input in the window this frame: a key, text, the pointer or a touch.
@@ -603,7 +603,7 @@ fn send(app: &mut SolveApp, today: &str, now: f64) {
     }
     let Some(http) = app.services.usage_http.clone() else { return };
     let Some((day, counted)) = app.usage.store.days.iter().find(|(day, _)| day.as_str() < today) else { return };
-    let Ok(body) = serde_json::to_vec(&report(&app.usage.store, day, counted)) else { return };
+    let Ok(body) = solidcraft_engine::doc::json_layout::to_compact_bytes(&report(&app.usage.store, day, counted)) else { return };
     let request = HttpRequest {
         method: "POST",
         url: ENDPOINT.into(),

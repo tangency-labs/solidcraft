@@ -65,7 +65,7 @@ pub struct ImageFile {
 
 /// An image file's record: its file is the container's part it names (`part`), or, in an older
 /// drawing, base64 in `data`. Written, `data` is always empty: the bytes are never text.
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImageRecord {
     #[serde(with = "crate::ids")]
@@ -103,7 +103,7 @@ impl Serialize for ImageFile {
 }
 
 /// One place an image file sits, on a sheet of a drawing.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SheetImage {
     #[serde(with = "crate::ids")]

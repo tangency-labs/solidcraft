@@ -3,7 +3,7 @@
 //! like them, a contract refuses unknown keys.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_io::catalog::{Catalog, Definition, FORMAT, Provenance, V1_FORMAT};
 
@@ -78,7 +78,7 @@ pub struct LibraryApplyParams {
 }
 
 /// What a library entry is copied onto: at most 1024 targets in all.
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryTargets {
     /// Bodies, by name.
@@ -93,7 +93,7 @@ pub struct LibraryTargets {
 }
 
 /// A face, by its body and a point on it.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryFace {
     /// The body's name.
@@ -103,7 +103,7 @@ pub struct LibraryFace {
 }
 
 /// What `library.inspect` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryInspected {
     /// The library as read and checked.
     #[schemars(schema_with = "catalog_schema")]
@@ -114,7 +114,7 @@ pub struct LibraryInspected {
 }
 
 /// What `library.export` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryExported {
     /// The file written.
     pub path: String,
@@ -131,7 +131,7 @@ pub struct LibraryExported {
 }
 
 /// What `library.apply` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryApplied {
     /// The entry copied.
     pub entry: String,
@@ -286,7 +286,7 @@ fn applied_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct LibraryPlacesListParams {}
 
 /// What `library.places.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryPlacesListed {
     /// Every place, in the order libraries are used: the built-in library first.
     pub places: Vec<ListedPlace>,
@@ -296,7 +296,7 @@ pub struct LibraryPlacesListed {
 }
 
 /// One place as the session holds it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListedPlace {
     /// `built_in`, `library` (one library folder) or `folder` (a folder of library folders).
     pub kind: String,
@@ -315,7 +315,7 @@ pub struct ListedPlace {
 }
 
 /// One library of a place.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListedLibrary {
     pub id: Option<String>,
     pub name: Option<String>,
@@ -368,7 +368,7 @@ pub struct LibraryPlacesSetParams {
 
 /// What `library.places.add`, `.remove` and `.set` return: the change as checked, for the app
 /// to apply to its list.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryPlaceChange {
     /// The place's folder.
     pub path: String,
@@ -400,7 +400,7 @@ pub struct LibraryPlacesRefreshParams {
 }
 
 /// What `library.places.refresh` returns: which places the app scans again.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryPlacesRefreshed {
     /// The place's folder; none for every place.
     pub path: Option<String>,
@@ -494,7 +494,7 @@ pub struct LibraryEntryCopyParams {
 }
 
 /// What `library.create` and the `library.entry.*` writes return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryWritten {
     /// The library's id.
     pub library: String,
@@ -513,7 +513,7 @@ pub struct LibraryWritten {
 }
 
 /// What `library.entry.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryEntriesListed {
     /// The library's id.
     pub library: String,
@@ -529,7 +529,7 @@ pub struct LibraryEntriesListed {
 }
 
 /// One entry as its library lists it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListedEntry {
     /// Its id; none when the file can't be used.
     pub id: Option<String>,
@@ -564,7 +564,7 @@ pub struct LibraryEntryStatusParams {
 }
 
 /// What `library.entry.status` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryCopiesStatus {
     /// Every copy asked about: the design materials, then each look copied from a library once
     /// with the number of bodies, faces and components that show it.
@@ -575,7 +575,7 @@ pub struct LibraryCopiesStatus {
 }
 
 /// One copy of a library entry in the design, and how it compares with the entry now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryCopy {
     /// `material` (a design material) or `appearance` (a look on bodies, faces or components).
     pub kind: String,
@@ -627,7 +627,7 @@ pub struct LibraryEntryUpdateParams {
 }
 
 /// What `library.entry.update` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryCopiesUpdated {
     /// Every copy asked about, updated or already up to date.
     pub copies: Vec<UpdatedCopy>,
@@ -637,7 +637,7 @@ pub struct LibraryCopiesUpdated {
 }
 
 /// One copy `library.entry.update` looked at.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UpdatedCopy {
     /// `material` or `appearance`.
     pub kind: String,
@@ -669,7 +669,7 @@ pub struct LibraryEntryFavoriteParams {
 }
 
 /// What `library.entry.favorite` echoes, for the app to keep.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryEntryFavorited {
     pub entry: String,
     /// `material` or `appearance`; none when the entry can't be read (only a material's star is
@@ -692,7 +692,7 @@ pub struct LibraryEntryFavorited {
 pub struct LibraryEntryPicksParams {}
 
 /// What `library.entry.picks` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryPicksListed {
     /// The starred material entries, by id.
     pub favorites: Vec<LibraryPick>,
@@ -705,7 +705,7 @@ pub struct LibraryPicksListed {
 }
 
 /// One kept pick. One that can't be used now is listed with why, never left out.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LibraryPick {
     pub entry: String,
     /// `material` or `appearance`, when the entry can be used.

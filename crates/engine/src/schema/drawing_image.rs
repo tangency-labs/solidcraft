@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/drawing_image.rs` (#5426, W38e).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::drawing_sheet::sheet_ref;
 
@@ -20,7 +20,7 @@ pub struct AddParams {
 }
 
 /// What `drawing.image.add` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AddResult {
     /// The placement's id.
     pub image: String,
@@ -51,7 +51,7 @@ pub struct LogoParams {
 }
 
 /// What `drawing.title_block.logo` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LogoResult {
     /// The sheets it set.
     pub sheets: Vec<String>,

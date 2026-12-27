@@ -12,7 +12,7 @@
 //! and the plane.
 
 use cad_values::{Plane, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Body;
 
@@ -25,7 +25,7 @@ use crate::{DocError, Document, Mat, ModelState, Occurrence, PlaneRef, Result};
 pub const MAX_MIRRORS: usize = 10_000;
 
 /// An occurrence placed as the mirror image of another one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct OccurrenceMirror {
     /// The occurrence this relation places.
     pub occurrence: u64,
@@ -203,8 +203,8 @@ pub fn moving_after_open(doc: &Document, st: Option<&ModelState>) -> Vec<String>
         return Vec::new();
     }
     let reads = |json: serde_json::Result<String>| json.is_ok_and(|json| crate::eval::plane_length_in_design_unit(&json));
-    if !doc.assembly.mirrors.iter().any(|m| reads(serde_json::to_string(&m.plane)))
-        && !doc.features.iter().any(|f| reads(serde_json::to_string(&f.kind)))
+    if !doc.assembly.mirrors.iter().any(|m| reads(crate::json_layout::to_compact_json(&m.plane)))
+        && !doc.features.iter().any(|f| reads(crate::json_layout::to_compact_json(&f.kind)))
     {
         return Vec::new();
     }

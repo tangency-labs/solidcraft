@@ -1,6 +1,6 @@
 //! The contract and reply of `weld.import_points` (#24180).
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Where a file's points lie on the parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -36,7 +36,7 @@ pub struct WeldImportPointsParams {
 }
 
 /// One row imported: the weld it became.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldImportedPoint {
     /// The row in the file, the header being row 1.
     pub row: usize,
@@ -50,7 +50,7 @@ pub struct WeldImportedPoint {
 }
 
 /// One row left out, with why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldImportFailedRow {
     /// The row in the file, the header being row 1.
     pub row: usize,
@@ -61,7 +61,7 @@ pub struct WeldImportFailedRow {
 }
 
 /// What an import did: one weld a row imported, and the rows a partial import left out.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldPointsImported {
     pub imported: Vec<WeldImportedPoint>,
     /// Rows left out. Empty unless `partial` was asked for.

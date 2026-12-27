@@ -287,14 +287,14 @@ pub enum PickKind {
 }
 
 /// One choice and why it is closed, when it is.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChoiceResult {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why_not: Option<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChoicesResult {
     pub standard: String,
     pub characteristics: Vec<ChoiceResult>,
@@ -326,7 +326,7 @@ pub struct GdtLayoutResult {
     pub triangle: Option<[[f64; 2]; 3]>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FrameResult {
     pub frame: String,
     pub view: String,
@@ -352,7 +352,7 @@ pub struct FrameResult {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DatumResult {
     pub datum: String,
     pub view: String,
@@ -374,7 +374,7 @@ pub struct DatumResult {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChangeResult {
     /// The frame or datum feature changed or removed.
     pub id: String,
@@ -393,7 +393,7 @@ pub struct ChangeResult {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StandardResult {
     pub standard: String,
     pub changed: bool,

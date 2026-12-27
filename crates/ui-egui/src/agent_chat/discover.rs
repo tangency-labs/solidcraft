@@ -560,7 +560,7 @@ pub(super) fn ollama_tools(http: &super::backend::HttpFn, base_url: &str, model:
         let version = request("GET", "version", None)?;
         version.get("version")?.as_str()?;
     }
-    let body = serde_json::to_vec(&serde_json::json!({"model": model})).ok()?;
+    let body = solidcraft_engine::doc::json_layout::to_compact_bytes(&serde_json::json!({"model": model})).ok()?;
     tools_capability(&request("POST", "show", Some(body))?)
 }
 

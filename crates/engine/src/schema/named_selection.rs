@@ -2,7 +2,7 @@
 //! (#18716): a selection kept under a name in the design, to select again in one click.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Keep a selection under a name: the items given, or what is selected now. One undo step.
@@ -20,7 +20,7 @@ pub struct SelectionSaveParams {
 }
 
 /// What `named_selection.save` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionSaved {
     /// The name the selection was kept under.
     pub selection: String,
@@ -41,7 +41,7 @@ pub struct SelectionApplyParams {
 }
 
 /// What `named_selection.apply` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionApplied {
     pub selection: String,
     /// How many items are selected now.
@@ -77,7 +77,7 @@ pub struct SelectionRenameParams {
 }
 
 /// What `named_selection.rename` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionRenamed {
     /// Its name now.
     pub selection: String,
@@ -95,7 +95,7 @@ pub struct SelectionDeleteParams {
 }
 
 /// What `named_selection.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionDeleted {
     /// The name of the named selection that is gone.
     pub deleted: String,
@@ -110,7 +110,7 @@ pub struct SelectionDeleted {
 pub struct SelectionListParams {}
 
 /// A named selection, as `named_selection.list` gives it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionEntry {
     pub name: String,
     /// Its items, as `select.set` takes them.
@@ -121,7 +121,7 @@ pub struct SelectionEntry {
 }
 
 /// What `named_selection.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionListResult {
     /// The design's named selections, in the order they were made.
     #[schemars(with = "Vec<SelectionEntry>")]

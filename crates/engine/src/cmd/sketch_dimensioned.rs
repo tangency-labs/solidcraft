@@ -284,7 +284,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     // The creator's `sketch` is its solve before the dimensions: the reply's is the sketch's now.
     let mut out = out;
     if let (Some(solve), Some(object)) = (solve_now(&scratch, &params), out.as_object_mut()) {
-        object.insert("sketch".to_string(), serde_json::to_value(solve).map_err(|e| bad(cmd, e.to_string()))?);
+        object.insert("sketch".to_string(), solidcraft_doc::json_layout::to_value(solve).map_err(|e| bad(cmd, e.to_string()))?);
     }
     if create == "sketch.arc.center_point" {
         arc_end_now(&scratch, &params, &mut out);
@@ -293,7 +293,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     scratch.undo.clear();
     s.accept_computed(scratch)?;
     let reply = DrawDimensionedResult::new(out, added, defined, locate.then_some(located));
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Puts where the centre arc ends now, with its dimensions placed, into the creator's reply `out`:

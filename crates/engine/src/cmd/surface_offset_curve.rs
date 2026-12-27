@@ -90,6 +90,12 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
             },
         )?,
     };
-    serde_json::to_value(OffsetCurveResult { made, deviation: report.deviation, clipped: report.clipped, created: None, param_warnings: Vec::new() })
-        .map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(OffsetCurveResult {
+        made,
+        deviation: report.deviation,
+        clipped: report.clipped,
+        created: None,
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
 }

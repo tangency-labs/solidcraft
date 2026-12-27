@@ -2,7 +2,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::types::StringList;
@@ -95,7 +95,7 @@ pub struct HoleStacksParams {
 }
 
 /// `inspect.hole_stacks`'s reply: the stacks, and the holes in no stack.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HoleStacks {
     /// Stacks of holes through two or more touching bodies, ordered by their start points.
     pub stacks: Vec<Stack>,
@@ -106,7 +106,7 @@ pub struct HoleStacks {
 }
 
 /// One stack: holes that line up through two or more touching bodies.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Stack {
     /// Unit axis, from the start into the stack (−z for a vertical stack).
     pub axis: [f64; 3],
@@ -122,7 +122,7 @@ pub struct Stack {
 
 /// One layer of a stack: the bores of one body that run together (a counterbore and its
 /// through hole are one layer, of their narrowest opening).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Layer {
     /// The body's name.
     pub body: String,
@@ -135,7 +135,7 @@ pub struct Layer {
 }
 
 /// An obround slot's shape across the axis.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Slot {
     /// The overall length, end to end, in mm.
     pub length_mm: f64,
@@ -144,7 +144,7 @@ pub struct Slot {
 }
 
 /// A hole in no stack.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LoneHole {
     /// The body's name.
     pub body: String,

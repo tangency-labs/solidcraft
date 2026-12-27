@@ -90,5 +90,5 @@ fn divide(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((points, constraints))
     })?;
     let reply = DivideResult { points, constraints, sketch: info, created: None, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }

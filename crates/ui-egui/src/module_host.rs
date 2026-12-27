@@ -332,7 +332,7 @@ impl SolveApp {
             Some(list) => list.iter().filter_map(|i| i.get("node").and_then(Value::as_str)).collect(),
             None => p.get("node").and_then(Value::as_str).into_iter().collect(),
         };
-        let Ok(frame) = serde_json::to_value(self.ui_runtime.describe_all(self)) else { return Vec::new() };
+        let Ok(frame) = solidcraft_engine::doc::json_layout::to_value(self.ui_runtime.describe_all(self)) else { return Vec::new() };
         let queries = std::iter::once(self.sbox.text.as_str()).chain(
             p.get("intents")
                 .and_then(Value::as_array)

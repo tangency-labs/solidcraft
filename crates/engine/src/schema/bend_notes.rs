@@ -1,7 +1,7 @@
 //! Typed contracts for the bend note commands (RFC 0025, §4.6).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_doc::ids::ObjectId;
 
 /// Add a note on every bend of a sheet-metal body, as one undo step.
@@ -14,7 +14,7 @@ pub struct BendNotesAddParams {
 }
 
 /// The result of `sheet.bend_notes.add`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BendNotesAdded {
     pub body: String,
     /// The new notes' ids, in the bend table's order. A bend that already has a note gets none.
@@ -37,7 +37,7 @@ pub struct BendNotePlaceParams {
 }
 
 /// The result of `bend_note.place`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BendNotePlaced {
     #[schemars(with = "u64")]
     pub id: ObjectId,
@@ -55,7 +55,7 @@ pub struct BendNoteDeleteParams {
 }
 
 /// The result of `bend_note.delete`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BendNoteDeleted {
     #[schemars(with = "u64")]
     pub deleted: ObjectId,
@@ -67,7 +67,7 @@ pub struct BendNoteDeleted {
 pub struct BendNoteListParams {}
 
 /// One bend note as `bend_note.list` gives it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BendNoteItem {
     #[schemars(with = "u64")]
     pub id: ObjectId,
@@ -96,7 +96,7 @@ pub struct BendNoteItem {
 }
 
 /// The result of `bend_note.list`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BendNotesList {
     pub notes: Vec<BendNoteItem>,
 }

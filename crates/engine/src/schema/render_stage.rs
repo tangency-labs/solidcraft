@@ -4,7 +4,7 @@
 //! a contract refuses unknown keys.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 fn patch() -> Value {
@@ -111,7 +111,7 @@ pub struct ClearParams {
 }
 
 /// What `render.stage.ground`, `render.stage.backdrop` and `render.stage.clear` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StageSaved {
     /// The render setup.
     pub name: String,

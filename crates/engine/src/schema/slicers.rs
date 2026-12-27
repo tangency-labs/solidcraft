@@ -5,7 +5,7 @@
 //! warn and refused in strict, and a call without one runs as it always did.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// `file.slicers` takes no parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -15,7 +15,7 @@ pub struct SlicersParams {}
 /// What `file.slicers` returns: the slicers found on this machine, known ones in a fixed order
 /// (empty in the browser). Pass an entry's `id`, its `name` or its `program` as
 /// `file.send_to_slicer`'s or `file.save_mesh`'s `slicer`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SlicersResult {
     /// The slicers installed on this machine.
     pub slicers: Vec<SlicerInfo>,
@@ -25,7 +25,7 @@ pub struct SlicersResult {
 }
 
 /// One installed slicer.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SlicerInfo {
     /// `prusa`, `bambu`, … for the known ones, `custom` for a program the user picked. When one
     /// slicer is installed more than once, each install has its own id (`prusa#<where it was

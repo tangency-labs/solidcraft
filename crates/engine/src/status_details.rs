@@ -1,8 +1,7 @@
 //! Retained diagnostics for the existing Continuity effect. Queries never evaluate geometry.
 use schemars::JsonSchema;
-use serde::Serialize;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContinuityVerdict {
     Smooth,
@@ -21,7 +20,7 @@ impl From<crate::kernel::SeamVerdict> for ContinuityVerdict {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ContinuityDetail {
     pub body: String,
     pub edge: usize,
@@ -50,13 +49,13 @@ pub struct ContinuityDetail {
     pub(crate) feature: u64,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StatusDetailItem {
     pub source: crate::status_items::StatusItem,
     pub has_details: bool,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StatusDetails {
     pub document_id: String,
     pub items: Vec<StatusDetailItem>,

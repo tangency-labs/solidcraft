@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// List the generator packages installed for this user.
@@ -93,7 +93,7 @@ pub struct GeneratorCheckParams {
 }
 
 /// Where a configuration row's numbers come from.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorProvenance {
     /// The configuration row.
     pub row: String,
@@ -108,7 +108,7 @@ pub struct GeneratorProvenance {
 }
 
 /// One installed generator.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorSummary {
     /// Originating Parts Library id, absent for standalone packages.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,7 +127,7 @@ pub struct GeneratorSummary {
 }
 
 /// What `generator.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorListResult {
     pub generators: Vec<GeneratorSummary>,
     /// Folders that are not valid packages, with why.
@@ -137,7 +137,7 @@ pub struct GeneratorListResult {
 }
 
 /// What `generator.parse` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorParseResult {
     /// Whether the code was accepted.
     pub ok: bool,
@@ -175,7 +175,7 @@ pub struct GeneratorParseResult {
 }
 
 /// What `generator.code` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorCodeResult {
     pub code: String,
     /// The template that printed it, as written.
@@ -185,7 +185,7 @@ pub struct GeneratorCodeResult {
 }
 
 /// What `generator.template` returns: the fields of a code, or a code for fields.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorTemplateResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Map<String, Value>>,
@@ -198,7 +198,7 @@ pub struct GeneratorTemplateResult {
 }
 
 /// What `generator.insert` made.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorInsertResult {
     pub generator: String,
     /// The ordering code, printed back; it is the component's part number.
@@ -230,7 +230,7 @@ pub struct GeneratorInsertResult {
 }
 
 /// One checked code.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorCheckRow {
     pub code: String,
     pub ok: bool,
@@ -239,7 +239,7 @@ pub struct GeneratorCheckRow {
 }
 
 /// What `generator.check` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GeneratorCheckResult {
     pub generator: String,
     pub passed: bool,

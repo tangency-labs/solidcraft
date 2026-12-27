@@ -270,7 +270,7 @@ fn row<'a>(record: &'a RevisionRecord, id: u64, cmd: &str) -> Result<&'a Revisio
 fn answer(s: &Session, cmd: &str, reply: RevisionsResult) -> Result<Value> {
     let record = &s.drawing(cmd)?.revisions;
     let reply = RevisionsResult { rows: rows(record), next: record.next_revision(None), issued: issued(record), tags: tags(record), ..reply };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn row_result(r: &RevisionRow) -> RowResult {

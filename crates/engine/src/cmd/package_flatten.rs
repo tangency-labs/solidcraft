@@ -180,7 +180,7 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
     if keep_joints {
         // A joint on a mesh body's face has no exact face to hold to.
         let on_mesh = |j: &solidcraft_doc::joints::Joint| {
-            let text = serde_json::to_string(j).unwrap_or_default();
+            let text = solidcraft_doc::json_layout::to_compact_json(j).unwrap_or_default();
             mesh_faces.iter().any(|n| text.contains(n.as_str()))
         };
         let dropped: Vec<String> = doc.assembly.joints.iter().filter(|j| on_mesh(j)).map(|j| j.name.clone()).collect();

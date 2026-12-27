@@ -52,7 +52,7 @@ pub struct HolesParams {
 }
 
 /// `inspect.holes`'s reply: the holes, and the holes grouped by specification.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Holes {
     /// The holes, body by body, each body's in coordinate order.
     pub holes: Vec<Hole>,
@@ -68,7 +68,7 @@ pub struct Holes {
 }
 
 /// One hole, read from the exact faces of the final body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Hole {
     /// The body the hole is in.
     pub body: String,
@@ -114,7 +114,7 @@ pub struct Hole {
 
 /// A tapped hole's thread: its designation, class and whether it is modelled as its feature
 /// records them, its hand as the thread turns in the model (see `hand`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HoleThread {
     /// The designation as written (`M6`, `1/4-20 UNC`); one given as a text parameter or
     /// expression, the size it comes to now. A body mirror's copy keeps it as written, `-LH`
@@ -132,7 +132,7 @@ pub struct HoleThread {
 }
 
 /// A counterbore.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Counterbore {
     /// Its diameter, in mm.
     pub diameter: f64,
@@ -141,7 +141,7 @@ pub struct Counterbore {
 }
 
 /// A countersink or chamfer.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Countersink {
     /// Its diameter at the entry, in mm.
     pub diameter: f64,
@@ -169,7 +169,7 @@ pub struct HoleStage {
 }
 
 /// The feature a hole traces to.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SourceFeature {
     /// Its id.
     pub id: u64,
@@ -178,7 +178,7 @@ pub struct SourceFeature {
 }
 
 /// Holes of one specification.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HoleGroup {
     /// The diameter, in mm.
     pub diameter: f64,
@@ -209,7 +209,7 @@ pub struct HoleGroup {
 }
 
 /// A body that could not be inspected.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Unchecked {
     /// The body's name.
     pub body: String,

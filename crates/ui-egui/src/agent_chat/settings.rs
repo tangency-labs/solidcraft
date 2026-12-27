@@ -2544,7 +2544,7 @@ mod card_tests {
         h.step(&json!({"click":{"handle":"ai_add:add"}})).unwrap();
         assert!(h.app.agent_chat.settings.add.is_none());
         let saved = h.app.preferences.agents.last().unwrap();
-        let json = serde_json::to_value(saved).unwrap();
+        let json = solidcraft_engine::doc::json_layout::to_value(saved).unwrap();
         assert_eq!(json["allow_insecure_http"], true);
         assert!(!json.to_string().contains("test-only-key"));
         assert_eq!(keys.get(&saved.id).unwrap().as_deref(), Some("test-only-key"));

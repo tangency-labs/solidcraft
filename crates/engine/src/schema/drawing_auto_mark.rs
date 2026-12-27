@@ -129,7 +129,7 @@ pub struct IncludeParams {
     pub all: bool,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExclusionResult {
     pub reference: Value,
     pub status: String,
@@ -140,7 +140,7 @@ pub struct ExclusionResult {
     pub candidates: Vec<CandidateResult>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuleResult {
     pub view: String,
     pub enabled: bool,
@@ -172,7 +172,7 @@ pub struct RuleResult {
 }
 
 /// A bolt circle: a circle through the centres of holes laid evenly round it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoltCircleResult {
     /// Its centre, in model millimetres.
     pub centre: [f64; 3],
@@ -192,7 +192,7 @@ pub struct GridLineResult {
 }
 
 /// A placed body's holes that make no bolt circle.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NoBoltCircleResult {
     /// The body's name; absent for marks that name no body.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -8,9 +8,9 @@ pub type BrowserGearOutcome = Result<BrowserGearPreview, String>;
 const TOO_LARGE: &str = "gear.preview_too_large";
 const UNAVAILABLE: &str = "gear.preview_unavailable";
 
-#[derive(Serialize, Deserialize)]
-struct Input<D> {
-    document: D,
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
+struct Input {
+    document: String,
     commands: Vec<(String, Value)>,
     colors: Colors,
     validation: solidcraft_engine::kernel::Validation,
@@ -22,7 +22,7 @@ struct Input<D> {
 }
 
 /// CPU display buffers only, with their own palette and bounds.
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 pub struct BrowserGearPreview {
     palette: Vec<[u8; 4]>,
     buffers: [Vec<u8>; 8],
@@ -34,7 +34,7 @@ pub struct BrowserGearPreview {
 }
 
 // These display flags are deliberately not part of Mesh's saved geometry JSON.
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 struct Outline {
     name: String,
     mesh: Arc<Mesh>,
@@ -61,7 +61,8 @@ impl std::io::Write for BoundedBytes {
 }
 fn encode(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, String> {
     let mut out = BoundedBytes { bytes: Vec::new(), limit };
-    serde_json::to_writer(&mut out, value).map_err(|error| if error.is_io() { TOO_LARGE.to_owned() } else { error.to_string() })?;
+    solidcraft_engine::doc::json_layout::write_compact(&mut out, value)
+        .map_err(|error| if error.is_io() { TOO_LARGE.to_owned() } else { error.to_string() })?;
     Ok(out.bytes)
 }
 
@@ -75,9 +76,13 @@ impl BrowserGearPreview {
         if !session.doc.plugin_data.is_empty() || session.doc.newer_file.is_some() {
             return Err(UNAVAILABLE.into());
         }
+        let document = solidcraft_engine::doc::json_layout::to_compact_json(session.doc.as_ref()).map_err(|error| error.to_string())?;
+        if document.len() > Self::MAX_REQUEST {
+            return Err(TOO_LARGE.into());
+        }
         encode(
             &Input {
-                document: session.doc.as_ref(),
+                document,
                 commands,
                 colors,
                 validation: session.validation(),
@@ -100,11 +105,14 @@ impl BrowserGearPreview {
         if bytes.len() > Self::MAX_REQUEST {
             return Err(TOO_LARGE.into());
         }
-        let input: Input<solidcraft_engine::doc::Document> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        let input: Input = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         if input.commands.len() != 1 || !input.commands.iter().all(|(command, _)| matches!(command.as_str(), "gear.insert" | "gear.edit")) {
             return Err("expected one gear preview command".into());
         }
-        let mut session = Session::opened_validating(input.document, None, input.validation);
+        let document: solidcraft_engine::doc::Document =
+            solidcraft_engine::doc::json_budget::from_str_bounded_typed(&input.document, solidcraft_engine::doc::json_budget::MAX_VALUE_MEMORY_BYTES)
+                .map_err(|error| error.to_string())?;
+        let mut session = Session::opened_validating(document, None, input.validation);
         session.active_component = input.active_component;
         session.active_occurrence_path = input.active_occurrence_path;
         session.pending_moves = input.pending_moves;

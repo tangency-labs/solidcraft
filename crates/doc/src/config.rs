@@ -2,7 +2,7 @@
 //! expression, feature or joint suppression, body material, or body/component/face appearance.
 //! Activating a row sets those values in the design atomically, which then rebuilds as usual.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::ObjectId;
@@ -23,7 +23,7 @@ pub use certificates::*;
 mod clone;
 pub use clone::*;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Column {
     /// A parameter's expression.
@@ -48,7 +48,7 @@ pub enum Column {
     SuppressWeld(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct ConfigRow {
     /// Fixed for the row's life, from the design's id counter ([`Document::allocate_id`]): a rename
     /// keeps it. Undo can rewind the counter; external links also check [`ConfigTable::row_identity`].
@@ -58,7 +58,7 @@ pub struct ConfigRow {
     pub cells: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct ConfigTable {
     pub columns: Vec<Column>,
     /// Rows share their cell storage across document history; detach only the edited row.
@@ -426,12 +426,14 @@ impl Document {
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
             Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
             Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
-            Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
+            Column::Appearance(body) => {
+                Some(self.appearances.bodies.get(body).and_then(|look| crate::json_layout::to_compact_json(look).ok()).unwrap_or_default())
+            }
             Column::ComponentAppearance(id) => {
-                Some(self.appearances.components.get(id).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default())
+                Some(self.appearances.components.get(id).and_then(|look| crate::json_layout::to_compact_json(look).ok()).unwrap_or_default())
             }
             Column::FaceAppearance(target) => {
-                Some(self.config_face_look(target).and_then(|look| serde_json::to_string(&look).ok()).unwrap_or_default())
+                Some(self.config_face_look(target).and_then(|look| crate::json_layout::to_compact_json(&look).ok()).unwrap_or_default())
             }
             Column::SuppressFolder(id) => self.folder_suppressed(*id).map(|on| on.to_string()),
         }

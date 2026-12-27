@@ -14,7 +14,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use solidcraft_doc::NamedView;
 
@@ -215,7 +215,7 @@ impl JsonSchema for SilhouetteParams {
 }
 
 /// How the silhouette is projected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SilhouetteProjection {
     Perspective,
@@ -223,7 +223,7 @@ pub enum SilhouetteProjection {
 }
 
 /// What `inspect.silhouette` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SilhouetteResult {
     /// The mask's width in pixels.
     pub width: usize,
@@ -418,7 +418,7 @@ pub struct DxfSectionPlane {
 }
 
 /// How the drawing is projected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DxfProjection {
     Perspective,
@@ -426,14 +426,14 @@ pub enum DxfProjection {
 }
 
 /// The drawing's unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub enum DxfUnits {
     #[serde(rename = "mm")]
     Millimetres,
 }
 
 /// What the export measured while it ran.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ViewDxfStats {
     /// The placed bodies drawn.
     pub bodies: usize,
@@ -458,7 +458,7 @@ pub struct ViewDxfStats {
 }
 
 /// Where the drawing went.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum DxfOutput {
     /// With `path`: the file written.
@@ -474,7 +474,7 @@ pub enum DxfOutput {
 }
 
 /// What `file.export_view_dxf` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ViewDxfResult {
     /// The lines found visible, before neighbouring ones are joined into polylines.
     pub visible: usize,

@@ -357,7 +357,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(test)]

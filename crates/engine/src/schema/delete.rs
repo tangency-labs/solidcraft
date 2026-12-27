@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::check::whole;
@@ -213,7 +213,7 @@ impl JsonSchema for JointList {
 }
 
 /// One occurrence a delete removed (or would remove).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeletedOccurrence {
     /// The occurrence, by id.
     pub occurrence: u64,
@@ -222,7 +222,7 @@ pub struct DeletedOccurrence {
 }
 
 /// What `selection.delete` returns. With `dry_run` it says what would happen.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectionDeleteResult {
     /// The names of the timeline features that went (or would go), the selected ones and those
     /// that depended on them.

@@ -345,7 +345,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
         unmoved: stop.unmoved,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// One pair of parts that collides along a study.
@@ -724,7 +724,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         stop: stop.stop,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(test)]

@@ -104,5 +104,5 @@ pub(super) fn model_body_features(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|b| BodyFeatures { body: b.name.clone(), features: all.get(&b.name).map(|l| l.iter().map(feature).collect()).unwrap_or_default() })
             .collect(),
     };
-    serde_json::to_value(ModelBodyFeatures { bodies, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(ModelBodyFeatures { bodies, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }

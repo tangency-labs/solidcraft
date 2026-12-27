@@ -489,7 +489,7 @@ fn snapshot(s: &mut Session, p: &Value) -> Result<Value> {
         source: SourceResult { bodies: set.bodies.len(), timeline_at_end: s.doc.marker.is_none() },
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 /// The most values one snapshot reads.
@@ -868,7 +868,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         },
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -975,7 +975,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         Vec::new()
     };
     let reply = EditResult { view: ids::encode(id), changed, followers, outside, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 /// The display settings a linked view takes from its parent: every inheritable one but the scale,
@@ -1314,12 +1314,12 @@ fn extents_result(extents: &Extents, unmeasured: Option<Unmeasured>, flat: bool)
 
 /// An exploded choice as inspect shows it and a view saves it: `"assembled"`, or `{"view": id}`.
 fn exploded_value(exploded: Exploded) -> Value {
-    serde_json::to_value(exploded).unwrap_or(Value::Null)
+    solidcraft_doc::json_layout::to_value(exploded).unwrap_or(Value::Null)
 }
 
 /// A configuration as inspect shows it and a view saves it: `"active"`, or `{"row": id}`.
 fn configuration_value(configuration: ViewConfiguration) -> Value {
-    serde_json::to_value(configuration).unwrap_or(Value::Null)
+    solidcraft_doc::json_layout::to_value(configuration).unwrap_or(Value::Null)
 }
 
 /// Saved view `view`'s configuration as inspect shows it, where `own` is what the view sets itself, and
@@ -1432,7 +1432,7 @@ fn study_step_of(s: &Session, at: &StudyPoseParam, cmd: &str) -> Result<StudySte
 /// A position as inspect shows it and a view saves it: `"designed"`, `{"joints": [...]}`, or
 /// `{"study": {"id": .., "step": ..}}`.
 fn pose_value(pose: Pose) -> Value {
-    serde_json::to_value(pose).unwrap_or(Value::Null)
+    solidcraft_doc::json_layout::to_value(pose).unwrap_or(Value::Null)
 }
 
 /// Saved view `view`'s position as inspect shows it, where `own` is what the view sets itself; for a
@@ -1550,7 +1550,7 @@ fn move_view(s: &mut Session, p: &Value) -> Result<Value> {
     let outside = outside_results(crate::drawing_view::outside(s, d, &moved, DRAG)?);
     let followers = moved.iter().skip(1).map(|v| ids::encode(*v)).collect();
     let reply = ViewMoveResult { view: ids::encode(id), place, centre_mm: [centre.x, centre.y], followers, outside, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 /// The scale of the sheet view `id` is on, when it is a base or flat pattern view with none of its own:
@@ -2300,7 +2300,7 @@ fn projection_for(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2311,7 +2311,7 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         *d = drawing;
         Ok(())
     })?;
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 pub(super) fn first_standard_views(s: &mut Session, drawing: &Drawing) -> Result<Drawing> {
@@ -3184,7 +3184,7 @@ fn created_at(s: &Session, cmd: &str, id: u64, fitted: bool, placed: OnSheet) ->
         warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 fn to_sheet_answer(view: u64, sheet: u64, views: &[u64], outside: Vec<(u64, OnSheet)>) -> Result<Value> {
@@ -3195,7 +3195,7 @@ fn to_sheet_answer(view: u64, sheet: u64, views: &[u64], outside: Vec<(u64, OnSh
         outside: outside_results(outside),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 /// The named view that is exactly `basis`, if one is.
@@ -3299,7 +3299,7 @@ fn picture(rect: Aabb2, dpi: f64) -> Result<PictureResult> {
 
 /// A unit enum's name as it reads and writes (`iso_front_right`, `visible_hidden`).
 pub(super) fn snake_name(value: impl Serialize) -> String {
-    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    solidcraft_doc::json_layout::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 #[cfg(test)]

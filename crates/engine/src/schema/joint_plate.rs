@@ -2,7 +2,7 @@
 use super::gusset::FacePick;
 use super::types::{FeatureCommon, IdOrName, LengthExpr, feature_common};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// A member meeting at a joint.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -103,7 +103,7 @@ pub struct JointPlateCheckParams {
     pub feature: IdOrName,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckLevel {
     Info,
@@ -112,14 +112,14 @@ pub enum CheckLevel {
 }
 
 /// What a joint plate's layout says about it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct JointPlateCheck {
     pub level: CheckLevel,
     pub text: String,
 }
 
 /// What `frame.joint_plate.check` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct JointPlateChecks {
     pub checks: Vec<JointPlateCheck>,
 }

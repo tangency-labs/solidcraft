@@ -886,7 +886,7 @@ fn panel_profiles_keep_current_placement_without_named_library_or_recovery() {
     assert!(validate_profile_value(&serde_json::json!({"version":1,"envelope":"x".repeat(256 * 1024 + 1)})).is_err());
     let mut incoming: LayoutEnvelope = serde_json::from_str(profile["workspaces"][before.workspace.0.as_str()].as_str().unwrap()).unwrap();
     incoming.layout.instances.first_mut().unwrap().kind = PanelKind::new("unavailable.extension").unwrap();
-    let unavailable = serde_json::json!({"version":1,"envelope":serde_json::to_string(&incoming).unwrap()});
+    let unavailable = serde_json::json!({"version":1,"envelope":solidcraft_engine::doc::json_layout::to_compact_json(&incoming).unwrap()});
     validate_profile_value(&unavailable).unwrap();
     let saved = preferences_value(&app);
     assert_eq!(apply_profile_value(&mut app, &unavailable).unwrap_err().rule, Rule::Availability);
@@ -10556,7 +10556,7 @@ fn native_reply_capabilities_match_live_sink_across_prepare_show_finish_stale_an
             raw.host.prepare(&raw.content.runtime, raw.capacity).unwrap();
             assert_eq!(raw.host.frame().unwrap().reply.capabilities, expected, "a capable first show must recover from prepare's conservative false");
             let inspected = raw.content.command("layout.get", &serde_json::json!({})).unwrap();
-            assert_eq!(inspected["state"]["capabilities"], serde_json::to_value(&expected).unwrap());
+            assert_eq!(inspected["state"]["capabilities"], solidcraft_engine::doc::json_layout::to_value(&expected).unwrap());
             let sink_reply = {
                 let h = &mut raw.content;
                 RuntimeActionSink {
@@ -10614,7 +10614,10 @@ fn native_reply_capabilities_match_live_sink_across_prepare_show_finish_stale_an
         h.app.set_panel_native_adapter(Box::new(SharedNative(adapter))).unwrap();
         h.app.panel_runtime.as_mut().unwrap().prepare_host(&h.app.session, capacity()).unwrap();
         let command = h.app.run_panel_command("layout.get", &serde_json::json!({})).unwrap();
-        assert_eq!(serde_json::to_value(&h.app.universal_panel_frame().unwrap().reply.capabilities).unwrap(), command["state"]["capabilities"]);
+        assert_eq!(
+            solidcraft_engine::doc::json_layout::to_value(&h.app.universal_panel_frame().unwrap().reply.capabilities).unwrap(),
+            command["state"]["capabilities"]
+        );
         assert_eq!(h.app.universal_panel_frame().unwrap().reply.capabilities.native_windows, native);
     }
 }
@@ -12087,7 +12090,7 @@ fn wrapping_editor_keeps_keyboard_caret_and_identity_through_metric_and_reservat
         envelope.quarantine.push(QuarantinedPanel {
             instance: pending.id.clone(),
             kind: pending.kind.clone(),
-            instance_data: serde_json::to_value(pending).unwrap(),
+            instance_data: solidcraft_engine::doc::json_layout::to_value(pending).unwrap(),
             section: None,
         });
         raw.content.catalogue.remember(&envelope, None, raw.content.runtime.layout().registry()).unwrap();
@@ -13267,7 +13270,7 @@ fn context_envelope_with_dormant_priority(layout: Layout) -> LayoutEnvelope {
     envelope.quarantine.push(QuarantinedPanel {
         instance: dormant.id.clone(),
         kind: dormant.kind.clone(),
-        instance_data: serde_json::to_value(dormant).unwrap(),
+        instance_data: solidcraft_engine::doc::json_layout::to_value(dormant).unwrap(),
         section: None,
     });
     envelope
@@ -15134,7 +15137,7 @@ fn plugin_panels_treat_a_saved_height_without_a_default_marker_as_user_chosen() 
         serde_json::from_slice(&encode(&LayoutEnvelope::new(runtime.layout().layout().clone()), runtime.layout().registry()).unwrap()).unwrap();
     let instances = saved["layout"]["instances"].as_array_mut().unwrap();
     assert!(instances.iter_mut().any(|instance| instance.as_object_mut().unwrap().remove("default_extent").is_some()));
-    let saved = serde_json::to_vec(&saved).unwrap();
+    let saved = solidcraft_engine::doc::json_layout::to_compact_bytes(&saved).unwrap();
 
     let mut restarted = plugin_panel_harness();
     restarted.call("ui.resize", serde_json::json!({"width":1280,"height":720}));

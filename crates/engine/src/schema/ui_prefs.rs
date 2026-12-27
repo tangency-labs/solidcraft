@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ThemeOptionValue {
     Bool(bool),
@@ -28,7 +28,7 @@ pub type ThemeOptionsUpdate = BTreeMap<String, BTreeMap<String, Option<ThemeOpti
 /// look like a steady smooth-scroll mouse wheel), `always_zoom` (unmodified vertical scrolling is
 /// wheel zoom), or `always_pan` (as automatic, but never offers Always zoom). (No doc on the
 /// variants: they would make the schema a `oneOf` of constants instead of a plain `enum`.)
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserScrollWheel {
     #[default]
@@ -37,7 +37,7 @@ pub enum BrowserScrollWheel {
     AlwaysPan,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PrefsParams {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::types::present")]
     #[schemars(with = "BrowserScrollWheel")]
@@ -48,13 +48,13 @@ pub struct PrefsParams {
     pub settings: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThemeChoice {
     pub id: String,
     pub label: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ThemeOptionKind {
     Bool {
@@ -82,13 +82,13 @@ pub enum ThemeOptionKind {
 }
 
 /// What the Custom accent accepts on one theme.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThemeAccentLimits {
     pub hue: [f32; 2],
     pub vividness: [f32; 2],
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThemeOptionDef {
     pub id: String,
     #[serde(flatten)]
@@ -104,7 +104,7 @@ pub struct ThemeOptionDef {
     pub reason: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeOptionNoticeKind {
     UnknownOption,
@@ -114,13 +114,13 @@ pub enum ThemeOptionNoticeKind {
     OutOfRange,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThemeOptionNotice {
     pub id: String,
     pub kind: ThemeOptionNoticeKind,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThemeOptionsReply {
     pub theme_option_defs: Vec<ThemeOptionDef>,
     pub theme_option_values: BTreeMap<String, ThemeOptionValue>,
@@ -131,7 +131,7 @@ pub struct ThemeOptionsReply {
 }
 
 /// Complete control reply: other preferences and dialog state share the outer object.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PrefsReply {
     #[serde(flatten)]
     pub options: ThemeOptionsReply,

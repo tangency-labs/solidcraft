@@ -30,7 +30,7 @@ impl AgentView {
         let mut messages = BTreeMap::new();
         let mut descriptions = Vec::new();
         for (module, visible) in modules {
-            let root = serde_json::to_value(&module.root).map_err(|e| e.to_string())?;
+            let root = solidcraft_engine::doc::json_layout::to_value(&module.root).map_err(|e| e.to_string())?;
             collect_messages(&root, &mut messages);
             descriptions.push(json!({"id": module.module, "role": module.role, "instance": module.instance, "visible": visible, "root": root}));
         }
@@ -115,7 +115,7 @@ fn parse_intent(p: &Value) -> Result<Intent, String> {
     // for unit variants. Require the tagged wire shape advertised to clients.
     if let Some(act) = p.get("act").filter(|v| !v.is_string())
         && !matches!(intent.act, Act::Canvas(_))
-        && !same_shape(act, &serde_json::to_value(&intent.act).map_err(|e| e.to_string())?)
+        && !same_shape(act, &solidcraft_engine::doc::json_layout::to_value(&intent.act).map_err(|e| e.to_string())?)
     {
         return Err("act must use its named intent fields".into());
     }

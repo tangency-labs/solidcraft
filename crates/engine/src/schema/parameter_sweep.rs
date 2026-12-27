@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -44,7 +44,7 @@ fn variant_set_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum VariantValue {
     Number(f64),
@@ -52,13 +52,13 @@ pub enum VariantValue {
     Expression(#[schemars(length(min = 1, max = 1000))] String),
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParameterVariants {
     pub baseline: VariantMetrics,
     pub results: Vec<VariantResult>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct VariantMetrics {
     pub bodies: u64,
     /// Open bodies are not included in volume or mass.
@@ -69,7 +69,7 @@ pub struct VariantMetrics {
     pub mass_g: f64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct VariantResult {
     pub name: String,
     /// The time spent rebuilding, in ms.
@@ -228,7 +228,7 @@ impl JsonSchema for SweepBound {
 }
 
 /// What `inspect.parameter_sweep` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParameterSweep {
     /// The parameter swept.
     pub parameter: String,
@@ -243,7 +243,7 @@ pub struct ParameterSweep {
 
 /// The design at one value: what changed against the design as it is, or why the parameter
 /// takes no such value.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SweepResult {
     /// The value: the number or expression given, or the number an even sweep reached.
     #[schemars(schema_with = "value_schema")]
@@ -265,7 +265,7 @@ fn value_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What changed at one value against the design as it is.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SweepChanges {
     /// Features that build now and fail at this value.
     pub failed: Vec<FeatureFailed>,
@@ -283,7 +283,7 @@ pub struct SweepChanges {
 }
 
 /// A feature that fails at this value.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FeatureFailed {
     pub feature: u64,
     pub name: String,
@@ -291,7 +291,7 @@ pub struct FeatureFailed {
 }
 
 /// A feature that warns at this value.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FeatureWarned {
     pub feature: u64,
     pub name: String,
@@ -299,7 +299,7 @@ pub struct FeatureWarned {
 }
 
 /// Which origin of a joint.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum JointSide {
     A,
@@ -308,7 +308,7 @@ pub enum JointSide {
 
 /// A joint that loses an origin (`origin`), or that the joint solve can no longer apply (no
 /// `origin`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct JointLost {
     pub joint: u64,
     pub name: String,
@@ -318,7 +318,7 @@ pub struct JointLost {
 }
 
 /// A joint origin whose z axis turned over.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct JointFlipped {
     pub joint: u64,
     pub name: String,
@@ -328,7 +328,7 @@ pub struct JointFlipped {
 }
 
 /// A sketch whose plane turned over.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchFlipped {
     pub sketch: u64,
     pub name: String,
@@ -337,7 +337,7 @@ pub struct SketchFlipped {
 }
 
 /// A sketch whose solve fails or folds at this value.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchFailed {
     pub sketch: u64,
     pub name: String,
@@ -348,7 +348,7 @@ pub struct SketchFailed {
 }
 
 /// How many values show each kind of change.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SweepSummary {
     /// How many values were swept.
     pub values: usize,

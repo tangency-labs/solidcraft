@@ -80,7 +80,7 @@ pub(crate) fn counts_fit(spans: &Uv<u32>, degree: &Uv<u32>) -> bool {
 }
 
 /// What the faces beside a rebuilt face keep with it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RebuildContinuity {
     /// The continuity each edge had: tangent stays tangent, curvature continuous stays so.
@@ -219,14 +219,14 @@ pub struct RebuildParams {
 }
 
 /// A net's degree and number of control points along u and v.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RebuiltNet {
     pub degree: Uv<usize>,
     pub count: Uv<usize>,
 }
 
 /// One rebuilt face.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RebuiltFace {
     /// The face's index in the body (the same before and after).
     pub face: usize,
@@ -242,7 +242,7 @@ pub struct RebuiltFace {
 }
 
 /// One edge of a rebuilt face.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RebuiltEdge {
     /// The edge's index in the body's record.
     pub edge: usize,
@@ -262,7 +262,7 @@ pub struct RebuiltEdge {
 
 /// What `surface.rebuild` returns: [`FeatureResult`]'s fields, plus each rebuilt face and each of
 /// their edges.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RebuildResult {
     #[serde(flatten)]
     pub feature: FeatureResult,

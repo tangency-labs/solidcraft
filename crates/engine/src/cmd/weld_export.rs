@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
     ))];
 
 /// The list as its JSON file holds it.
-#[derive(Serialize)]
+#[derive(solidcraft_derive::SerializeJson)]
 struct List {
     format: &'static str,
     version: u32,
@@ -67,14 +67,14 @@ struct List {
     welds: Vec<Entry>,
 }
 
-#[derive(Serialize)]
+#[derive(solidcraft_derive::SerializeJson)]
 struct Units {
     length: &'static str,
     ndt: &'static str,
 }
 
 /// One weld. Every key is always written: `None` is `null`.
-#[derive(Serialize)]
+#[derive(solidcraft_derive::SerializeJson)]
 struct Entry {
     id: u64,
     number: u32,
@@ -106,7 +106,7 @@ struct Entry {
     status_reason: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(solidcraft_derive::SerializeJson)]
 struct Ndt {
     methods: BTreeMap<String, f64>,
     note: Option<String>,
@@ -114,7 +114,7 @@ struct Ndt {
 
 /// One side of a weld's joint. The other side of a weld on both sides has its own type and sizes
 /// where it differs from the arrow side.
-#[derive(Serialize)]
+#[derive(solidcraft_derive::SerializeJson)]
 struct Side {
     side: &'static str,
     weld_type: String,
@@ -257,7 +257,7 @@ fn lays_passes_itself(s: &solidcraft_doc::weld::WeldSettings) -> bool {
 
 /// A number as the JSON writes it, so both files show the same text; empty for none.
 fn number<T: Serialize>(value: Option<T>) -> String {
-    match value.map(serde_json::to_value) {
+    match value.map(solidcraft_doc::json_layout::to_value) {
         Some(Ok(number @ Value::Number(_))) => number.to_string(),
         _ => String::new(),
     }
@@ -407,7 +407,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         WeldExportFormat::Json => {
             let list = List { format: FORMAT, version: VERSION, units: Units { length: "mm", ndt: "percent" }, welds: entries };
-            (serde_json::to_string_pretty(&list).map_err(|e| bad(CMD, e.to_string()))?, None)
+            (solidcraft_doc::json_layout::to_pretty_json(&list).map_err(|e| bad(CMD, e.to_string()))?, None)
         }
     };
     if request.bom {
@@ -425,7 +425,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => reply.text = Some(text),
     }
-    serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
 #[cfg(test)]

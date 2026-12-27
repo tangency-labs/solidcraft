@@ -1,6 +1,6 @@
 //! Explicit CPU resource envelopes. Larger profiles are opt-in saved intent, not
 //! automatic quality changes or promises about available RAM, speed or convergence.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{CpuProgressiveOptions, ErrorCode, JobError, Result};
 use crate::RenderLimits;
@@ -16,7 +16,7 @@ pub const MAX_CPU_BODIES: usize = 262_144;
 /// Maximum admitted primary-film samples, shared with the display resolver.
 pub const MAX_CPU_SAMPLES_PER_PIXEL: u32 = super::MAX_SAMPLES_PER_PIXEL;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CpuBudget {
     #[default]
@@ -25,7 +25,7 @@ pub enum CpuBudget {
     Workstation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct CpuBudgetLimits {
     pub max_dimension: u64,
     pub max_pixels: u64,
@@ -42,7 +42,7 @@ pub struct CpuBudgetLimits {
 /// Rough upper-side preflight estimate of the cumulative work units a CPU
 /// ray-traced request may spend, assuming shaded hits. Actual work depends on
 /// frame coverage, occlusion and early ray termination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct CpuWorkEstimate {
     pub camera_visits: u64,
     pub units_per_visit: u64,

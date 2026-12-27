@@ -1621,7 +1621,7 @@ impl AgentChat {
                     turn.tool_called = true;
                 }
                 // Arguments too large to show or read are left with the agent.
-                let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
+                let input = input.filter(|v| solidcraft_engine::doc::json_layout::to_compact_json(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
                 let existing = self.items.iter_mut().enumerate().rev().find(|(_, i)| matches!(i, Item::Tool { id: x, .. } if *x == id));
                 if let Some((idx, Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. })) = existing {
                     if let Some(v) = title {

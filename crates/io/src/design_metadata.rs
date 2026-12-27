@@ -17,7 +17,7 @@ impl Fields {
     fn field<T: ?Sized + Serialize>(&mut self, key: &str, value: &T) -> serde_json::Result<()> {
         let value = match self.replacements.remove(key) {
             Some(value) => value,
-            None => serde_json::to_value(value)?,
+            None => solidcraft_doc::json_layout::to_value(value)?,
         };
         self.values.insert(key.to_owned(), value);
         Ok(())
@@ -45,7 +45,7 @@ impl SerializeMap for Fields {
         Err(serde::ser::Error::custom("metadata requires map entries"))
     }
     fn serialize_entry<K: ?Sized + Serialize, V: ?Sized + Serialize>(&mut self, key: &K, value: &V) -> Result<(), Self::Error> {
-        let key = serde_json::to_value(key)?;
+        let key = solidcraft_doc::json_layout::to_value(key)?;
         let key = key.as_str().ok_or_else(|| <Self::Error as serde::ser::Error>::custom("metadata key must be a string"))?;
         self.field(key, value)
     }
@@ -80,10 +80,10 @@ impl Serializer for Replace {
         serialize_unit_variant(name: &'static str, index: u32, variant: &'static str);
     }
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Value, Self::Error> {
-        serde_json::to_value(value)
+        solidcraft_doc::json_layout::to_value(value)
     }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _name: &'static str, value: &T) -> Result<Value, Self::Error> {
-        serde_json::to_value(value)
+        solidcraft_doc::json_layout::to_value(value)
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,

@@ -1,9 +1,9 @@
 //! Runtime thin-lens camera settings. Focus is an axial distance from the eye,
 //! not distance along an off-axis ray. No document or camera-navigation changes.
 use super::{ErrorCode, JobError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThinLens {
     pub aperture_radius_mm: f64,

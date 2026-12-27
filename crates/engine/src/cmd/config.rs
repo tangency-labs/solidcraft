@@ -378,7 +378,7 @@ fn show_table(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn to_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The table as the read-only commands, and an activation after its switch, return it.
@@ -441,11 +441,11 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
                 }
                 _ => s.doc.config_key(column),
             };
-            let target = serde_json::to_value(column).map_err(|e| bad(cmd, e.to_string()))?;
+            let target = solidcraft_doc::json_layout::to_value(column).map_err(|e| bad(cmd, e.to_string()))?;
             Ok(ConfigTarget { key: s.doc.config_key(column), label, target })
         })
         .collect::<Result<Vec<_>>>()?;
-    let rules = t.rules.iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
+    let rules = t.rules.iter().map(|r| solidcraft_doc::json_layout::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(ConfigTable {
         columns: keys,
         targets,
@@ -567,7 +567,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 Value::Bool(b) => b.to_string(),
                 Value::Number(n) => n.to_string(),
                 Value::Object(_) if k.starts_with("appearance:") || k.starts_with("component_appearance:") || k.starts_with("face_appearance:") => {
-                    serde_json::to_string(v).map_err(|e| bad(cmd, e.to_string()))?
+                    solidcraft_doc::json_layout::to_compact_json(v).map_err(|e| bad(cmd, e.to_string()))?
                 }
                 _ => return Err(bad(cmd, format!("value for `{k}` must be an expression or true/false"))),
             };
@@ -609,7 +609,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 Some(Column::Appearance(_) | Column::ComponentAppearance(_) | Column::FaceAppearance(_)) => {
                     text = match solidcraft_doc::config::appearance_cell(&text).map_err(|e| bad(cmd, e.to_string()))? {
-                        Some(look) => serde_json::to_string(&look).map_err(|e| bad(cmd, e.to_string()))?,
+                        Some(look) => solidcraft_doc::json_layout::to_compact_json(&look).map_err(|e| bad(cmd, e.to_string()))?,
                         None => String::new(),
                     };
                 }

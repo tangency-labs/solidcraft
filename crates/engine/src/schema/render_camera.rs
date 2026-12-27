@@ -223,7 +223,7 @@ pub(super) fn setup_name_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `render.camera.set` returns: the camera now in the view.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CameraSet {
     pub camera: RenderCamera,
     /// Always false: the design doesn't change.
@@ -234,7 +234,7 @@ pub struct CameraSet {
 }
 
 /// What `render.camera.get` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CameraInfo {
     /// The camera set in the view, or `null` when none is.
     pub camera: Option<RenderCamera>,
@@ -248,7 +248,7 @@ pub struct CameraInfo {
 }
 
 /// What `render.camera.fit` returns: the fitted camera, now in the view.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CameraFitted {
     pub camera: RenderCamera,
     /// Whether nothing visible was there to frame. The camera then isn't moved: it stays the
@@ -262,7 +262,7 @@ pub struct CameraFitted {
 }
 
 /// What `render.settings.apply` returns: the setup and its camera, now in the view.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CameraApplied {
     pub name: String,
     pub camera: RenderCamera,

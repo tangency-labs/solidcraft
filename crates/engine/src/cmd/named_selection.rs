@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The items a save or update keeps: those given, or the current selection's model items
@@ -83,7 +83,7 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
             .selection
             .iter()
             .filter(|x| matches!(x, Sel::Occurrence { .. } | Sel::Body { .. } | Sel::Face { .. } | Sel::Edge { .. } | Sel::Feature { .. }))
-            .filter_map(|x| serde_json::to_value(x).ok())
+            .filter_map(|x| solidcraft_doc::json_layout::to_value(x).ok())
             .collect(),
     };
     if items.is_empty() {
@@ -116,7 +116,10 @@ fn selected_as(s: &Session, item: &Value) -> String {
     if let Some(o) = probe.as_object_mut() {
         o.remove("made_by");
     }
-    super::edit::selection_item(s, probe).ok().and_then(|sel| serde_json::to_string(&sel).ok()).unwrap_or_else(|| item.to_string())
+    super::edit::selection_item(s, probe)
+        .ok()
+        .and_then(|sel| solidcraft_doc::json_layout::to_compact_json(&sel).ok())
+        .unwrap_or_else(|| item.to_string())
 }
 
 /// An item is kept only when `select.set` would take it now, so applying the selection later does
@@ -181,7 +184,7 @@ fn completed(s: &Session, it: Value, cmd: &str) -> Result<Value> {
         return Ok(it);
     }
     let sel = super::edit::selection_item(s, it).map_err(|e| bad(cmd, e.to_string()))?;
-    serde_json::to_value(sel).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(sel).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// Each body, face and edge kept with the feature that made its body (`made_by`), so applying

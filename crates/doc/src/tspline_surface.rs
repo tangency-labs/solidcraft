@@ -1789,7 +1789,7 @@ pub fn chain_edges(doc: &crate::Document, st: &crate::ModelState, component: u64
 
 /// A run of grid edges on one grid line, by line indices: along the column `line` (constant s)
 /// from row `from` to row `to`, or along the row `line` (constant t) from column `from` to `to`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Run {
     /// `[line, from, to]` on a column.
@@ -1826,7 +1826,7 @@ pub struct Join {
 
 /// A saved T-spline: its frame, degrees, grid and control points. Every field is written (`charts`
 /// and `joins` when there are any), so an edit that sets the definition replaces it whole.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     /// The frame the grid and its points are in.

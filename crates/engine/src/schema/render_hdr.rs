@@ -7,7 +7,7 @@
 //! doesn't depend on schemars), so its schema is written here by hand.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use solidcraft_doc::render_resources::HdrId;
 
@@ -80,7 +80,7 @@ pub struct HdrCaptureParams {
 }
 
 /// An HDR file as `render.hdr.inspect` reads it, and as `render.settings.capture_hdr` saves it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HdrSourceInfo {
     /// Its SHA-256: 64 lowercase hex digits.
     pub sha256: String,
@@ -95,7 +95,7 @@ pub struct HdrSourceInfo {
 }
 
 /// What `render.hdr.inspect` returns: the file's [`HdrSourceInfo`] at the top level.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HdrInspected {
     #[serde(flatten)]
     pub source: HdrSourceInfo,
@@ -105,7 +105,7 @@ pub struct HdrInspected {
 }
 
 /// What `render.settings.capture_hdr` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HdrCaptured {
     /// The render setup.
     pub name: String,

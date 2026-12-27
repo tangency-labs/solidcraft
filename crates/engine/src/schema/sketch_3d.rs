@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::check::whole;
@@ -42,7 +42,7 @@ pub struct Create3dParams {
 }
 
 /// What `sketch.create3d` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Create3dResult {
     /// The Model view owning this sketch edit. Runtime identity, not a design feature.
     pub sketching_view: u64,
@@ -107,7 +107,7 @@ pub struct Brush3dParams {
 }
 
 /// A copied stroke in world coordinates, independent of its source sketch.
-#[derive(Clone, Debug, Deserialize, serde::Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CopiedInk {
     #[schemars(length(min = 2, max = 500))]
@@ -125,7 +125,7 @@ pub struct PasteInkParams {
     pub sketch: Option<SketchTarget>,
 }
 
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PasteInkResult {
     pub sketch: u64,
     pub strokes: Vec<String>,
@@ -167,7 +167,7 @@ pub struct EditInkParams {
     pub color: Option<[u8; 3]>,
 }
 
-#[derive(Debug, serde::Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InkEditResult {
     pub strokes: usize,
 }
@@ -615,7 +615,7 @@ impl JsonSchema for FitIndex {
 
 /// What `sketch.line3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.arc3d` and
 /// `sketch.blend_curve3d` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Curves3dResult {
     /// The ids of the curves drawn: one per segment for a line, one for a spline or an arc.
     pub curves: Vec<String>,
@@ -634,7 +634,7 @@ pub struct Curves3dResult {
 }
 
 /// What `sketch.point3d` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Point3dResult {
     /// The id of the point drawn.
     pub point: String,
@@ -653,7 +653,7 @@ pub struct Point3dResult {
 }
 
 /// What `sketch.move3d` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Move3dResult {
     /// How many fit points moved: the one asked for and the points joined to it.
     pub moved: usize,
@@ -720,7 +720,7 @@ pub struct AlongAxisParams {
 }
 
 /// What `sketch.constraint.along_axis` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AlongAxisResult {
     /// The constraint ids, one per line (an existing one when the line already had it).
     pub constraints: Vec<String>,
@@ -831,7 +831,7 @@ pub struct OnPlaneParams {
 }
 
 /// What `sketch.constraint.on_plane` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OnPlaneResult {
     /// The constraint ids, one per point (an existing one when the point already had it).
     pub constraints: Vec<String>,

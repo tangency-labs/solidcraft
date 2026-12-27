@@ -7,14 +7,14 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::eval::{Model, ModelBody};
 
 /// What a design records of the route that built it ([`stamp`]). Left out on the all-solidcore
 /// route, so every design built there keeps its bytes.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct DesignKernel {
     /// The route ([`solidcraft_kernel::route_spelling`]): each operation not on solidcore by
     /// name, `*` for the kernel asked first for the rest.

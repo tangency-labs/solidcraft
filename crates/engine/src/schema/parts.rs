@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -221,7 +221,7 @@ pub enum BorePickKind {
     Face,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartsSeats {
     pub seats: Vec<BoreSeat>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -242,7 +242,7 @@ pub struct PartsHoleSizeParams {
     pub picks: Vec<BorePick>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartsHoleSize {
     /// The hole's diameter (mm).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -257,7 +257,7 @@ pub struct PartsHoleSize {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoreSeat {
     /// Index of the first pick of this hole.
     pub pick_index: usize,
@@ -270,7 +270,7 @@ pub struct BoreSeat {
     pub shank_offset: f64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoreOrigin {
     pub body: String,
     pub occurrence: u64,
@@ -412,7 +412,7 @@ impl JsonSchema for HolePicks {
 }
 
 /// What `parts.library` returns: every family, or the one asked for.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartsLibrary {
     /// Without `family`: every family.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -426,7 +426,7 @@ pub struct PartsLibrary {
 }
 
 /// A standard part family.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PartFamily {
     /// Its id, as `parts.insert` takes it.
     pub family: String,
@@ -456,7 +456,7 @@ fn sizes_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `parts.insert` and `parts.fastener` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InsertedPart {
     /// The new component's id.
     pub component: u64,
@@ -506,7 +506,7 @@ pub struct InsertedPart {
 }
 
 /// What `parts.resize` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ResizedPart {
     pub component: u64,
     /// The component's new name.

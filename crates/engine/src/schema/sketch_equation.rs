@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::Value;
 
 use super::types::{SketchRef, present};
@@ -199,7 +199,7 @@ pub struct EquationEditParams {
 }
 
 /// What `sketch.equation_curve` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EquationCurveResult {
     /// The new curve's id, as a list (as other drawing commands return it).
     pub curves: Vec<String>,
@@ -223,7 +223,7 @@ pub struct EquationCurveResult {
 }
 
 /// What `sketch.equation_curve.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EquationEditResult {
     /// The curve's id: unchanged, unless the edit changed the curve between a plane curve and a
     /// 3D curve (giving `z` or `explicit: true`), which is a new curve of the sketch.

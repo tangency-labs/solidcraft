@@ -206,7 +206,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             n => vec![format!("{n} mesh bodies are drawn uncut: a mesh has no faces to cut")],
         },
     };
-    serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// The planes the view is cut with (#22913): `section`'s, else the session's Section Analysis.

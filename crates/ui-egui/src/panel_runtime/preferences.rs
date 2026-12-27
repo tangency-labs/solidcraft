@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use solidcraft_engine::panels::*;
 
@@ -23,7 +23,7 @@ pub struct PanelLayoutPreferences {
 }
 
 /// Fields a newer build adds are ignored, never a reason to set every saved layout aside.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub(super) struct PreferenceRecord {
     pub version: u32,
     pub selected: WorkspaceId,
@@ -42,7 +42,7 @@ pub(super) struct PreferenceRecord {
 }
 
 /// One stored layout that could not be restored, byte for byte.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UnreadEntry {
     /// `builtin`, `user`, `remembered` or `native`.
@@ -66,7 +66,7 @@ impl UnreadEntry {
     }
     pub(super) fn size(&self) -> usize {
         // As stored: the entry written out, so the cap bounds the preferences it is kept in.
-        serde_json::to_vec(self).map_or(usize::MAX, |written| written.len())
+        solidcraft_engine::doc::json_layout::to_compact_bytes(self).map_or(usize::MAX, |written| written.len())
     }
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn panel_layout_matches(app: &crate::SolveApp, snapshot: &PanelLayout
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LegacyPanelRole {
     Browser,
@@ -232,7 +232,7 @@ pub enum LegacyPanelRole {
 
 /// Only placement inputs are retained. Tree, chat and tool content stay owned by
 /// their existing preferences. Explicit bindings avoid guessed product kind IDs.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LegacyPanelPlacements {
     browser_width: f32,

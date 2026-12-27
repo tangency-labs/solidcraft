@@ -102,7 +102,7 @@ impl Document {
         if !slots.is_empty()
             && let Some(section) = value.get_mut("identification").and_then(serde_json::Value::as_object_mut)
         {
-            section.insert("slots".into(), serde_json::to_value(slots)?);
+            section.insert("slots".into(), crate::json_layout::to_value(slots)?);
         }
         Ok(())
     }

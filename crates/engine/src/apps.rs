@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::slicers;
 
@@ -61,7 +61,7 @@ const NOT_PROGRAMS: &[&str] = &[
 const SCRIPT_ENDINGS: &[&str] = &["bat", "cmd", "ps1", "vbs", "js", "wsf", "py", "sh"];
 
 /// A program the user added to Send to App.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default)]
 pub struct AppTarget {
     /// How a command names it (stable); made from the name when it is added.

@@ -154,5 +154,5 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
             slot: h.slot.map(slot),
         })
         .collect();
-    serde_json::to_value(HoleStacks { stacks, lone, unchecked }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(HoleStacks { stacks, lone, unchecked }).map_err(|e| bad(cmd, e.to_string()))
 }

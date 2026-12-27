@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{ParamRow, ParamUser};
@@ -228,7 +228,7 @@ fn before_or_after(schema: &mut Schema) {
 }
 
 /// What `parameters.add` returns: the new parameter.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamAdded {
     pub name: String,
     #[serde(flatten)]
@@ -239,7 +239,7 @@ pub struct ParamAdded {
 }
 
 /// A new parameter's value: a number's, or a text parameter's text.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum AddedValue {
     /// A text parameter.
@@ -264,7 +264,7 @@ pub enum AddedValue {
 }
 
 /// What `parameters.rename` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamRenamed {
     /// The old name.
     pub from: String,
@@ -278,7 +278,7 @@ pub struct ParamRenamed {
 }
 
 /// What `parameters.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamDeleted {
     /// The deleted parameter's name.
     pub deleted: String,
@@ -288,7 +288,7 @@ pub struct ParamDeleted {
 }
 
 /// What `parameters.name_driven` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamDrivenNamed {
     /// The sketch feature's id.
     pub sketch: u64,
@@ -302,7 +302,7 @@ pub struct ParamDrivenNamed {
 }
 
 /// What `parameters.comment` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamCommented {
     pub name: String,
     /// The comment as given.
@@ -313,7 +313,7 @@ pub struct ParamCommented {
 }
 
 /// What `parameters.favorite` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamFavorited {
     pub name: String,
     /// Whether it's now a favourite.
@@ -324,7 +324,7 @@ pub struct ParamFavorited {
 }
 
 /// What `parameters.move` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamMoved {
     pub name: String,
     /// The user parameters' names, in their new order.
@@ -536,7 +536,7 @@ impl JsonSchema for ParamChangeParams {
 }
 
 /// A feature that failed to rebuild: its name and error.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FailedFeature {
     /// The feature's name.
     pub feature: String,
@@ -568,7 +568,7 @@ impl FailedFeature {
 }
 
 /// A feature whose warning a change changed: its name and its warning now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WarnedFeature {
     /// The feature's name.
     pub feature: String,
@@ -594,7 +594,7 @@ impl WarnedFeature {
 }
 
 /// A feature a configuration rule switched on or off.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SwitchedFeature {
     /// The feature's id.
     pub feature: u64,
@@ -605,7 +605,7 @@ pub struct SwitchedFeature {
 }
 
 /// A parameter that was renamed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamRename {
     /// The old name.
     pub from: String,
@@ -616,7 +616,7 @@ pub struct ParamRename {
 }
 
 /// What `parameters.change` returns: one of three shapes, by what was asked.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamChanged {
     #[serde(flatten)]
     pub body: ParamChangedBody,
@@ -635,7 +635,7 @@ pub struct ParamChanged {
 }
 
 /// The shapes of a `parameters.change` reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ParamChangedBody {
     /// A parameter was deleted (`delete`).
@@ -666,7 +666,7 @@ pub enum ParamChangedBody {
 }
 
 /// What changing one parameter returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamChangedOne {
     /// Set when the parameter was renamed (`new_name`, or `name = expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -756,7 +756,7 @@ impl JsonSchema for ParamListParams {
 }
 
 /// One row of the parameters table.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParameterRow {
     pub name: String,
     /// The saved user group ID, when groups were requested and this parameter is assigned.
@@ -819,7 +819,7 @@ impl From<ParamRow> for ParameterRow {
 }
 
 /// What `parameters.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamListResult {
     /// The parameters listed, favourites first.
     pub parameters: Vec<ParameterRow>,
@@ -885,7 +885,7 @@ pub struct ParamGroupAssign {
     pub group: Option<u64>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParameterGroup {
     pub id: u64,
     pub name: String,
@@ -901,18 +901,18 @@ impl From<&solidcraft_doc::UserParameterGroup> for ParameterGroup {
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamGroupSaved {
     pub group: ParameterGroup,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamGroupDeleted {
     pub group: u64,
     pub unassigned: usize,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamGroupAssigned {
     pub name: String,
     pub group: Option<u64>,
@@ -930,7 +930,7 @@ pub struct ParamUsersParams {
 }
 
 /// Something that uses a parameter.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParameterUser {
     /// Another parameter's expression (a stored one or a feature input).
@@ -989,7 +989,7 @@ impl From<ParamUser> for ParameterUser {
 }
 
 /// A feature a parameter drives.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrivenFeature {
     /// The feature's id.
     pub id: u64,
@@ -997,7 +997,7 @@ pub struct DrivenFeature {
 }
 
 /// What `parameters.users` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamUsersResult {
     /// The parameter's name, spaces at either end dropped.
     pub name: String,
@@ -1016,7 +1016,7 @@ pub struct ParamUsersResult {
 pub struct ParamGraphParams {}
 
 /// What `parameters.graph` returns: the dependency graph of the parameters.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamGraphResult {
     /// Every parameter name: the user's, the dimensions' and the feature inputs'.
     pub nodes: Vec<String>,
@@ -1049,7 +1049,7 @@ pub struct ParamExportParams {
 }
 
 /// What `parameters.export` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamExportResult {
     /// The format used, `csv` or `json`.
     pub format: String,
@@ -1141,7 +1141,7 @@ impl JsonSchema for ParamImportParams {
 }
 
 /// What `parameters.import` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ParamImportResult {
     /// The names of the parameters added, in order.
     pub imported: Vec<String>,
@@ -1248,7 +1248,7 @@ impl JsonSchema for ExprEvaluateParams {
 }
 
 /// What an evaluated expression is.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalKind {
     Length,
@@ -1287,7 +1287,7 @@ impl EvalKind {
 }
 
 /// What `expr.evaluate` returns: one of three shapes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExprEvaluated {
     #[serde(flatten)]
     pub body: ExprEvaluatedBody,
@@ -1297,7 +1297,7 @@ pub struct ExprEvaluated {
 }
 
 /// The shapes of an `expr.evaluate` reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ExprEvaluatedBody {
     /// With unit `text`: the text a text parameter would hold.
@@ -1360,7 +1360,7 @@ fn complete_prefix<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D:
 }
 
 /// What a completion is.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionKind {
     Group,
@@ -1371,7 +1371,7 @@ pub enum CompletionKind {
 }
 
 /// One suggestion.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Completion {
     /// A full name, a namespace prefix ending in a dot, a function and `(`, a constant or a unit.
     pub text: String,
@@ -1381,7 +1381,7 @@ pub struct Completion {
 }
 
 /// What `parameters.complete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExprCompletions {
     /// The word being completed; empty when the text ends in something else.
     pub word: String,

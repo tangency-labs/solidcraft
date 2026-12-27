@@ -165,7 +165,7 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
         curves: solved.sketch.curves.iter().map(|curve| curve.id.clone()).collect(),
         constraints: solved.sketch.constraints.iter().map(|constraint| constraint.id.clone()).collect(),
     };
-    serde_json::to_value(reading).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reading).map_err(|e| bad(cmd, e.to_string()))
 }
 
 pub(super) fn finish(s: &mut Session, p: &Value) -> Result<Value> {
@@ -213,7 +213,7 @@ pub(super) fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
     s.active_sheet_sketch = None;
     s.clear_selection();
     s.revision += 1;
-    serde_json::to_value(contract::Cancelled {
+    solidcraft_doc::json_layout::to_value(contract::Cancelled {
         drawing: ids::encode(entry.drawing),
         sheet: ids::encode(sheet),
         view: entry.owner.view().map(ids::encode),

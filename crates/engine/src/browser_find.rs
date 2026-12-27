@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 
 use schemars::JsonSchema;
-use serde::Serialize;
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Feature, FeatureKind};
 
@@ -25,7 +24,7 @@ const MAX_NAME_CHARS: usize = 4096;
 const MAX_DEPTH: usize = 64;
 
 /// What a match is; ordered as the kind filter lists them ([`Kind::ALL`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// A placement of a component.
@@ -160,7 +159,7 @@ fn whole(glob: &[char], name: &[char]) -> bool {
 }
 
 /// One thing a search found, as the browser lists it.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Found {
     pub kind: Kind,
     /// The name it is listed under.
@@ -204,7 +203,7 @@ fn holding_groups(s: &Session, held: &HashMap<(&str, &str), ObjectId>, found: &F
 }
 
 /// What a search found.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Search {
     /// The matches in browser order (canvases, folders, then joints, then placements, each
     /// placement's contents after it), at most 10000 (`MAX_LISTED`).

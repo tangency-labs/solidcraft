@@ -214,7 +214,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn reply_value(reply: ExportResult) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// `drawing.export`; with `bytes` and no path, the document goes there rather than to a file or the

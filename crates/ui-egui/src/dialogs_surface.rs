@@ -2388,7 +2388,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 // An edge or face that is gone stays the reference until another is picked.
                 AxisRef::Model { geo } => match crate::dialogs::model_axis_sel(s, geo) {
                     Some(pick) => (Some(pick), None),
-                    None => (None, serde_json::to_value(geo).ok()),
+                    None => (None, solidcraft_engine::doc::json_layout::to_value(geo).ok()),
                 },
             };
             let mut extra = Map::new();
@@ -2637,7 +2637,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 for e in &mut moved.edges {
                     e.edge.0 = solidcraft_engine::doc::apply_point(frame, e.edge.0);
                 }
-                extra.insert("continuity".into(), serde_json::to_value(moved).unwrap_or(Value::Null));
+                extra.insert("continuity".into(), solidcraft_engine::doc::json_layout::to_value(moved).unwrap_or(Value::Null));
                 own.clear();
             }
             if through.len() != points.len() {

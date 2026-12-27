@@ -28,7 +28,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::check::whole;
@@ -362,7 +362,7 @@ impl JsonSchema for RenderRequest {
 
 /// What Render Image (`render.start`) returns: the queued job's status, as Render Progress gives
 /// it for a job, without the shot queue.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenderStarted {
     #[serde(flatten)]
     pub state: JobState,
@@ -378,7 +378,7 @@ pub struct RenderStarted {
 
 /// What Check Render Request (`render.preflight`) returns: the request as a job would run it, and
 /// what it would cost, without queuing anything. The reply has the request's form.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum RenderChecked {
     Runtime(RuntimeChecked),
@@ -386,7 +386,7 @@ pub enum RenderChecked {
 }
 
 /// Check Render Request for a runtime request (raster or CPU ray tracing).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RuntimeChecked {
     #[serde(flatten)]
     pub checked: Checked,
@@ -412,7 +412,7 @@ pub struct RuntimeChecked {
 }
 
 /// Check Render Request for a GPU request (`progressive: true`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GpuChecked {
     #[serde(flatten)]
     pub checked: Checked,
@@ -426,7 +426,7 @@ pub struct GpuChecked {
 }
 
 /// What both forms of Check Render Request return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Checked {
     /// The backend and executor the request resolved to, with the image's size and format, as the
     /// render crate gives them.
@@ -469,7 +469,7 @@ pub struct Checked {
 }
 
 /// How a denoised image is filtered.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Denoising {
     /// The filter: `edge_aware_atrous`.
     pub method: &'static str,
@@ -510,7 +510,7 @@ pub struct Denoising {
 }
 
 /// How a GPU request's indirect light is clamped (`clamp_indirect`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct IndirectClamp {
     /// The largest contribution a path keeps.
     pub limit: f64,

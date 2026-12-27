@@ -9,7 +9,7 @@ pub const MAX_AREA_LIGHTS: usize = 4;
 
 /// A one-sided rectangle: `center + u*s + v*t`, with s,t in [-1,1].
 /// Its emitting normal is `u cross v`; u and v are orthogonal half-edges.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AreaLight {
     pub center: [f64; 3],
@@ -50,7 +50,7 @@ impl AreaLight {
 }
 
 /// Uniform-radiance finite angular disk at infinity. Direction points toward the sun.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sun {
     pub direction: [f64; 3],
@@ -199,7 +199,7 @@ impl<'de> Deserialize<'de> for DirectionalLights {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StudioLighting {
     pub sun: Option<Sun>,
@@ -236,7 +236,7 @@ impl StudioLighting {
 }
 
 /// Output-only transform, after linear accumulation and exposure, before sRGB.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToneMap {
     #[default]

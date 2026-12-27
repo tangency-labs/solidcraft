@@ -204,7 +204,7 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
         warnings.extend(broken_link_warnings(linking, path));
     }
     let reply = FileTransferResult { path: path.into(), destination: destination.into(), warnings, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     transfer(s, p, false)
@@ -220,7 +220,7 @@ fn trash(s: &mut Session, p: &Value) -> Result<Value> {
     }
     solidcraft_io::library_files::trash(path).map_err(|e| EngineError::Other(e.to_string()))?;
     let reply = FileTrashResult { path: path.into(), trashed: true, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

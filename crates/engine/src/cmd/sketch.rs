@@ -531,7 +531,7 @@ pub fn edit<T>(
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
 ) -> Result<(T, Value)> {
     let (out, info) = edit_solve(s, p, cmd, strict, f)?;
-    Ok((out, info.and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
+    Ok((out, info.and_then(|info| solidcraft_doc::json_layout::to_value(info).ok()).unwrap_or(Value::Null)))
 }
 
 /// [`edit`] with the solve as its typed value (`None`: the edit did not solve the sketch again).
@@ -567,7 +567,7 @@ pub(super) fn solve_info(rep: &SolveReport) -> SketchSolve {
 
 /// A solve's outcome as commands return it, as JSON.
 pub(super) fn report_json(rep: &SolveReport) -> Value {
-    serde_json::to_value(solve_info(rep)).unwrap_or(Value::Null)
+    solidcraft_doc::json_layout::to_value(solve_info(rep)).unwrap_or(Value::Null)
 }
 
 /// What an [`edit_solved`] step leaves for the edit's own solve.

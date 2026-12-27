@@ -142,7 +142,7 @@ fn publish(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> 
     settings.setups.insert(name.clone(), setup.clone());
     settings.validate().map_err(|e| bad(command, e.to_string()))?;
     // Serialized before the document changes, so a setup that can't be written leaves it as it was.
-    let setup = serde_json::to_value(&setup).map_err(|e| bad(command, e.to_string()))?;
+    let setup = solidcraft_doc::json_layout::to_value(&setup).map_err(|e| bad(command, e.to_string()))?;
     if settings != *s.doc.render {
         s.doc_mut().render = Arc::new(settings);
     }
@@ -153,7 +153,7 @@ fn publish(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> 
         geometry_and_physical_materials_unchanged: true,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(command, e.to_string()))
 }
 pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
     super::library::require_bundled("render.library.surface.bind")?;

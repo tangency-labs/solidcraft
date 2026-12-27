@@ -329,7 +329,7 @@ fn paper_scenes_survive_mutation_into_svg() {
         Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
     ];
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::DrawingBorder, items }]);
-    let json = serde_json::to_vec(&scene).unwrap();
+    let json = solidcraft_doc::json_layout::to_compact_bytes(&scene).unwrap();
     let write = |b: &[u8]| -> Option<usize> {
         let scene: Scene = serde_json::from_slice(b).ok()?;
         let prepared = scene.prepare().ok()?;
@@ -354,7 +354,7 @@ fn paper_scenes_with_clips_survive_mutation() {
             Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
         ];
         let scene = Scene { clips: vec![(7, clip)], ..Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::View, items }]) };
-        let json = serde_json::to_vec(&scene).unwrap();
+        let json = solidcraft_doc::json_layout::to_compact_bytes(&scene).unwrap();
         let options = crate::paper::PngOptions { dpi: 25.0, colour: crate::paper::PngColour::Grey };
         let write = |b: &[u8]| -> Option<usize> {
             let scene: Scene = serde_json::from_slice(b).ok()?;
@@ -391,7 +391,7 @@ fn paper_scenes_survive_mutation_into_png() {
         Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
     ];
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::DrawingBorder, items }]);
-    let json = serde_json::to_vec(&scene).unwrap();
+    let json = solidcraft_doc::json_layout::to_compact_bytes(&scene).unwrap();
     let options = crate::paper::PngOptions { dpi: 25.0, colour: crate::paper::PngColour::Grey };
     let write = |b: &[u8]| -> Option<usize> {
         let scene: Scene = serde_json::from_slice(b).ok()?;
@@ -426,7 +426,7 @@ fn paper_scenes_survive_mutation_into_pdf() {
         Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
     ];
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::DrawingBorder, items }]);
-    let json = serde_json::to_vec(&scene).unwrap();
+    let json = solidcraft_doc::json_layout::to_compact_bytes(&scene).unwrap();
     let options = crate::paper::PdfOptions {
         layers: true,
         title: Some("Sheet 1".into()),

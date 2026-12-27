@@ -243,7 +243,7 @@ impl JsonSchema for PbrParam {
 }
 
 /// A look's PBR response, as the appearance commands report it.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PbrReply {
     pub metallic: f64,
     pub roughness: f64,
@@ -257,7 +257,7 @@ impl From<PbrParameters> for PbrReply {
 }
 
 /// A look, as the appearance commands report it.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LookReply {
     /// The library appearance's or recipe's name, or the look's label (`Custom` for a plain
     /// colour).
@@ -278,7 +278,7 @@ impl From<&Look> for LookReply {
 }
 
 /// A face with a look of its own: its body and the point on it the look was given at.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceSpot {
     pub body: String,
     /// `[x, y, z]` in mm.
@@ -286,7 +286,7 @@ pub struct FaceSpot {
 }
 
 /// What `appearance.assign` returns: the targets, and the look they got (`null`: cleared).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceAssignResult {
     pub bodies: Vec<String>,
     pub faces: Vec<FaceSpot>,
@@ -307,7 +307,7 @@ pub struct AppearanceAssignResult {
 pub struct AppearanceLibraryParams {}
 
 /// What `appearance.library` returns: every appearance `appearance.assign` takes by name.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceLibraryResult {
     pub appearances: Vec<LibraryAppearance>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -316,7 +316,7 @@ pub struct AppearanceLibraryResult {
 }
 
 /// One library entry: a plain appearance or finish, or a starter recipe.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum LibraryAppearance {
     Plain(PlainAppearance),
@@ -324,7 +324,7 @@ pub enum LibraryAppearance {
 }
 
 /// A legacy scalar appearance, or an opaque PBR finish (which has `pbr`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlainAppearance {
     #[serde(flatten)]
     pub look: LookReply,
@@ -333,7 +333,7 @@ pub struct PlainAppearance {
 }
 
 /// A starter recipe: its look, where it comes from and what showing it needs.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StarterAppearance {
     /// Its stable id, `starter.*`, which `appearance.assign` takes as `appearance`.
     pub id: String,
@@ -375,7 +375,7 @@ pub struct AppearanceListParams {
 }
 
 /// What `appearance.list` returns: the looks the design assigns, by look and by target.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceListResult {
     /// Each look the design uses, with where it is used.
     pub in_design: Vec<LookInDesign>,
@@ -399,7 +399,7 @@ pub struct AppearanceListResult {
 
 /// A look the design shows: the bodies, faces and components it is given to, and the bodies and
 /// faces that show it without being given it (a physical material's look, an imported colour).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LookInDesign {
     #[serde(flatten)]
     pub look: LookReply,
@@ -422,7 +422,7 @@ pub struct LookInDesign {
 }
 
 /// Where a look in the design comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LookSourceReply {
     /// Given to bodies, faces or components in this design.
@@ -434,7 +434,7 @@ pub enum LookSourceReply {
 }
 
 /// A face that shows the colour its file gave it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImportedFace {
     pub body: String,
     /// The face's zero-based index, as `model.faces` counts them.
@@ -442,7 +442,7 @@ pub struct ImportedFace {
 }
 
 /// A face's own look.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceLookReply {
     pub body: String,
     /// `[x, y, z]` in mm: the point the look was given at.
@@ -451,7 +451,7 @@ pub struct FaceLookReply {
 }
 
 /// A component's own look.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ComponentLookReply {
     /// The component's id.
     pub component: u64,
@@ -459,7 +459,7 @@ pub struct ComponentLookReply {
 }
 
 /// A body's resolved look and its faces' looks.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyLooks {
     pub name: String,
     /// The look it shows (its own, else its component's, else its material's), or `null`.
@@ -471,7 +471,7 @@ pub struct BodyLooks {
 }
 
 /// A face's look, by the face's index in `model.faces`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceIndexLook {
     pub face: usize,
     pub appearance: LookReply,
@@ -505,7 +505,7 @@ pub struct AppearancePaintParams {
 }
 
 /// What a paint request answers: one of the two objects the handler returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearancePaintResult {
     /// `true` when `done: true` ended the tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -529,7 +529,7 @@ pub struct AppearancePickUpParams {
 }
 
 /// What a pick-up request answers: one of the two objects the handler returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearancePickUpResult {
     /// `"pick_up"` when no target was given, which asks the UI to sample a look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,7 +625,7 @@ pub struct AppearanceChainParams {
 
 /// One level of a target's look chain and what is assigned there. The four levels are always
 /// reported, in precedence order, so a caller can see which assignment wins and which are empty.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChainStep {
     /// The level: `face`, `body`, `component` or `material`.
     pub step: String,
@@ -638,7 +638,7 @@ pub struct ChainStep {
 /// What a chain request answers: the four levels in precedence order and the one that decides what
 /// the target shows. Nothing is written to the design. Imported paint is a display fallback outside
 /// these four steps, so a target with no look anywhere answers with four empty steps.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceChainResult {
     /// The four levels, in precedence order: face, body, component, material.
     pub steps: Vec<ChainStep>,
@@ -662,7 +662,7 @@ pub struct AppearanceCopyParams {
 /// What a copy request answers: the look that went into the clipboard, which is what
 /// `appearance.paste` then applies. The clipboard is transient session state: nothing is saved with
 /// the design and no dialog opens.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceCopyResult {
     /// The look that was copied.
     pub look: LookReply,
@@ -710,7 +710,7 @@ pub struct AppearanceFavoriteParams {
 
 /// What a favourite request answers: the look the call described, resolved as `appearance.assign`
 /// resolves one, and the preference back. Nothing was written to the design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceFavoriteResult {
     /// The look that was resolved, in the shape `appearance.copy` reports it.
     pub look: LookReply,
@@ -879,7 +879,7 @@ fn scope_schema(generator: &mut SchemaGenerator) -> Schema {
 /// What a replacement answers: how many saved overrides it rewrote. `0` means nothing matched —
 /// `from` and `to` the same look, or no override in scope — which leaves the design and its
 /// history unchanged.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppearanceReplaceResult {
     /// The overrides that were rewritten: bodies, faces and components that matched `from`.
     pub count: usize,

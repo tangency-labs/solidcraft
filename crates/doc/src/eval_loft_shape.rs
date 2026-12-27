@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
 use solidcraft_kernel::api::{Loop2, Plane, Seg2, Vec2, Vec3};
@@ -282,7 +282,7 @@ fn own_place(sec: &ShapeSection, pieces: &[Seg2], p: Vec2, at: f64) -> Result<Op
 /// between two curves `curve` and `fraction` are the point as the start of the curve that
 /// follows (in the section's order) and `before` is the same point as the end of the curve before
 /// it; `before` is left out elsewhere, and where both are one curve.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct LoftHandlePoint {
     pub at: [f64; 3],
     pub curve: Option<String>,
@@ -293,7 +293,7 @@ pub struct LoftHandlePoint {
 
 /// A point of a section as a point of one sketch curve: the curve's id and the fraction of its own
 /// parameter there.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct LoftHandleLabel {
     pub curve: String,
     pub fraction: f64,
@@ -303,7 +303,7 @@ pub struct LoftHandleLabel {
 /// section's curves: a connector's dot slides along it. `lengths` is the length along the
 /// polyline at each of its points (0 at the first; a dot's place along the outline is in these
 /// units) and `closed` whether it closes (solidcore's [`kernel::loft_outline_lengths`]).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct LoftHandleSection {
     pub outline: Vec<LoftHandlePoint>,
     pub lengths: Vec<f64>,
@@ -314,7 +314,7 @@ pub struct LoftHandleSection {
 /// of vertices the loft pairs by itself (`None`), with its point on every section in order and
 /// each point's place along its section's outline (`places`, in the outline's `lengths`).
 /// Dragging a dot of one the loft found stores it as a new connector with these points.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct LoftHandleConnector {
     pub stored: Option<usize>,
     pub points: Vec<LoftHandlePoint>,
@@ -332,7 +332,7 @@ pub struct LoftHandleConnector {
 /// frame (a loft along rails, sections with holes, a section that is not planar for `normal`
 /// and `outward`), those fields are `None` and `foot` is the middle of the section's first
 /// segment as drawn.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct LoftHandleEnd {
     pub foot: LoftHandlePoint,
     pub leaving: Option<[f64; 3]>,
@@ -358,7 +358,7 @@ pub struct LoftHandleEnd {
 
 /// A point of one section, as the app asks for a new connector through it: the section's place
 /// (from 0, in the feature's order), the sketch curve and the fraction of its own parameter.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct LoftHandleAt {
     pub section: usize,
     pub curve: String,
@@ -368,7 +368,7 @@ pub struct LoftHandleAt {
 /// What the app draws to edit a loft's shape ([`loft_handles`]): as [`loft_handles`] gives it, in
 /// the frame the loft is built in (its component's); [`LoftHandles::placed`] puts it where the
 /// viewport draws it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct LoftHandles {
     /// Each section's outline, in the feature's section order.
     pub sections: Vec<LoftHandleSection>,

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::check::whole;
@@ -437,7 +437,7 @@ pub struct RevolveParams {
 }
 
 /// Something a feature's result tells the user without stopping them, with an action to take.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FeatureNotice {
     /// The text to show.
     pub message: String,
@@ -449,7 +449,7 @@ pub struct FeatureNotice {
 }
 
 /// A command a notice offers to run.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NoticeAction {
     /// The action's label.
     pub label: String,
@@ -1319,7 +1319,7 @@ fn tool_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// What `solid.combine` returns: a feature command's reply, with the new component's id when
 /// `new_component` moved the result into one.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CombineResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
@@ -1614,7 +1614,7 @@ pub struct PressPullParams {
 }
 
 /// A fillet's or chamfer's face was pressed or pulled: the feature it belongs to changed size.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PressPullEdit {
     /// The edited feature's id.
     pub feature: u64,
@@ -1633,7 +1633,7 @@ pub struct PressPullEdit {
 }
 
 /// What `solid.press_pull` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum PressPullResult {
     /// A new feature: the extrude, offset or fillet the press or pull made.
@@ -1690,7 +1690,7 @@ pub struct ChamferParams {
 }
 
 /// The radius applied to one edge.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AppliedRadius {
     /// A point on the edge.
     pub edge: [f64; 3],
@@ -1699,7 +1699,7 @@ pub struct AppliedRadius {
 }
 
 /// What `solid.fillet` returns: a feature command's reply, with any automatically chosen radii.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FilletResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
@@ -1815,7 +1815,7 @@ pub struct PatternCircularParams {
 
 /// What the patterns return: `solid.pattern.rectangular`, `solid.pattern.circular` and
 /// `solid.pattern.path` all finish through `features::finish_pattern`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum PatternResult {
     /// With `features` or `bodies`.
@@ -1928,7 +1928,7 @@ pub enum ConstructionRef {
 }
 
 /// Body features, component copies, or repeated placements moved together.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum MoveResult {
     Feature {
@@ -2974,7 +2974,7 @@ pub struct ThreadParams {
 }
 
 /// What `solid.thread` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThreadFeatureResult {
     /// The new feature's id.
     pub feature: u64,
@@ -2997,7 +2997,7 @@ pub struct ThreadFeatureResult {
 }
 
 /// What `solid.mirror` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum MirrorResult {
     /// With `features` or `bodies`: the Mirror feature.
@@ -3007,7 +3007,7 @@ pub enum MirrorResult {
 }
 
 /// What a feature command returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FeatureResult {
     /// The new feature's id.
     pub feature: u64,
@@ -3055,7 +3055,7 @@ pub struct FeatureResult {
 }
 
 /// Where one edge pick of a fillet or chamfer landed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PickedEdge {
     /// The point picked.
     pub pick: [f64; 3],

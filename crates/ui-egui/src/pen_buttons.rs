@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use egui::{Event, PointerButton, Pos2, RawInput, Vec2};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::SolveApp;
 use crate::input_sources::{PenCaps, Phase, PointerEvent, Source};
@@ -40,7 +40,7 @@ use crate::space_mouse::ButtonJob;
 const DRAG_SLOP: f32 = 4.0;
 
 /// A pen button a job can be set for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PenButton {
     /// The barrel button: the lower one, or the only one (the platform's right button).
@@ -102,7 +102,7 @@ pub(crate) fn only_side_button(caps: PenCaps) -> Option<PenButton> {
 }
 
 /// What a pen button does.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PenJob {
     /// A right-click where the pen is.

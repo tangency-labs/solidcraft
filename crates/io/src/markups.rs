@@ -18,7 +18,7 @@
 //! This module holds the file and its rules only. Which face a markup is on, and where it is now,
 //! is the engine's (`markup.*` commands in `solidcraft-engine`).
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::vfs;
@@ -53,7 +53,7 @@ pub const MAX_COORD: f64 = 1e9;
 pub const MAX_PATH: usize = 64;
 
 /// Where a markup stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Open,
@@ -83,7 +83,7 @@ impl Status {
 }
 
 /// One message in a markup's thread: the note first, then each reply and closing reason.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub by: String,
@@ -94,7 +94,7 @@ pub struct Message {
 
 /// The camera a markup was made from: the orbit camera's target (mm), yaw and pitch (degrees),
 /// distance (mm) and field of view (degrees; 0 for orthographic).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
     pub target: [f64; 3],
@@ -106,7 +106,7 @@ pub struct View {
 }
 
 /// What a markup is on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Anchor {
     /// A face, by its body and its lasting name (the name `model.faces` lists), and the point on
@@ -225,7 +225,7 @@ impl Anchor {
 
 /// A picture on a markup: its bytes are the design's entry `file`
 /// ([`solidcraft_doc::Document::markup_images`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     /// `<guid>.png` or `<guid>.jpg`: the entry's name in the design.
@@ -238,7 +238,7 @@ pub struct Image {
 }
 
 /// Who closed a markup, why and when.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {
     pub by: String,
@@ -247,7 +247,7 @@ pub struct Outcome {
 }
 
 /// One markup.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Markup {
     /// Its number in the set, never used again.
@@ -328,7 +328,7 @@ impl Markup {
 }
 
 /// A set of markups, as its file holds it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Set {
     pub format: u32,
@@ -491,7 +491,7 @@ pub fn parse(text: &str) -> Result<Set, String> {
 
 /// The text a set is written as: plain JSON without indents.
 pub fn to_text(set: &Set) -> Result<String, String> {
-    serde_json::to_string(set).map_err(|e| e.to_string())
+    solidcraft_doc::json_layout::to_compact_json(set).map_err(|e| e.to_string())
 }
 
 /// The set at `set` as it stands (an empty set where there is no file yet).

@@ -3,7 +3,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::AlternateUnit;
 use solidcraft_doc::drawing::dimension::SecondUnit;
@@ -107,7 +107,7 @@ pub enum DrawingReplyKind {
 }
 
 /// A short reply when a drawing is created or opened (`reply: short`).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawingShortReply {
     /// The drawing's id, as `drawing.list` gives it.
     pub id: String,
@@ -117,7 +117,7 @@ pub struct DrawingShortReply {
 }
 
 /// One sheet in a drawing's short reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawingSheetShortReply {
     pub id: String,
     pub name: String,
@@ -385,7 +385,7 @@ pub struct TemplateApplyParams {
 }
 
 /// A sheet a template changes, and what of it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SheetTemplateChange {
     pub sheet: String,
     /// It takes the template sheet's paper.
@@ -402,7 +402,7 @@ pub struct SheetTemplateChange {
 }
 
 /// What `drawing.template.apply` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TemplateApplyResult {
     /// Each sheet that changes, in order.
     pub changed: Vec<SheetTemplateChange>,
@@ -428,7 +428,7 @@ pub struct TemplateSaveParams {
 }
 
 /// What `drawing.template.save` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TemplateSaveResult {
     /// The file written: always a .scdwgt container.
     pub path: String,
@@ -448,7 +448,7 @@ pub struct TemplateSaveResult {
 pub struct TemplateListParams {}
 
 /// One template a drawing can start from.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TemplateEntry {
     /// Its name, as `drawing.create`'s `template` takes it.
     pub name: String,
@@ -462,7 +462,7 @@ pub struct TemplateEntry {
 
 /// What `drawing.template.list` returns: the built-in templates, ISO A4 to A0 for a part and for
 /// an assembly.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TemplateListResult {
     pub templates: Vec<TemplateEntry>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

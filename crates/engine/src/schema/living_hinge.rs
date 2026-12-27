@@ -1,7 +1,7 @@
 //! Contract of `solid.living_hinge` (`cmd/living_hinge.rs`).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::features::FeatureResult;
 use super::types::{AngleExpr, FeatureCommon, FeatureRefList, IdOrName, LengthExpr, PointExpr3, ProfilesParam, StringList, feature_common, present};
@@ -80,7 +80,7 @@ pub struct LivingHingeParams {
 }
 
 /// What `solid.living_hinge` returns: the feature, and what its evaluation cut.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LivingHingeResult {
     #[serde(flatten)]
     pub feature: FeatureResult,

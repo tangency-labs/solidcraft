@@ -1,10 +1,9 @@
 //! Captured existing HDR source, moved through a job under its ONE work lease.
 #[cfg(feature = "raytrace-cpu")]
 use super::environment_sampling::Environment;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct EnvironmentInfo {
     pub source_sha256: [u8; 32],
     pub header: super::HdrInfo,
@@ -13,7 +12,7 @@ pub struct EnvironmentInfo {
     pub samples: u32,
     pub color_policy: EnvironmentColorPolicy,
 }
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentColorPolicy {
     ExplicitLinearSrgbD65,

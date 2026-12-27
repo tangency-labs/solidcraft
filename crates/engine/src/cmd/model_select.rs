@@ -262,7 +262,7 @@ fn curve_geometry(k: EdgeCurveKind) -> GeometryType {
 }
 
 fn type_word(g: GeometryType) -> String {
-    serde_json::to_value(g).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    solidcraft_doc::json_layout::to_value(g).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// The feature that made the face called `name`, as the name says.
@@ -599,7 +599,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let reply = SelectResult { kind: q.kind, count: matches.len(), matches, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(test)]

@@ -847,7 +847,7 @@ fn a_capped_wall_solve_reports_no_contact_or_bend() {
         "route.check",
     )
     .unwrap();
-    let reply = serde_json::to_value(shape).unwrap();
+    let reply = solidcraft_doc::json_layout::to_value(shape).unwrap();
     assert_eq!(reply["samples"][0]["result"], "unsettled");
     assert_eq!(reply["wall"][0], json!({"sample": 0, "result": "not_solved"}));
     assert_eq!(reply.get("tightest"), Some(&Value::Null));

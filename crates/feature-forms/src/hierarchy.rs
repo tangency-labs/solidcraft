@@ -2,7 +2,7 @@
 //! Logical T-junctions never become polygon faces in the subdivision evaluator.
 use super::{Cage, EdgeCrease, Result, SurfacePreview, VertexCrease, bad, key};
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,27 +26,27 @@ const GRID: usize = 1 << MAX_DEPTH;
 const MAX_LEAVES: usize = 10_000;
 type Tag = (usize, [[usize; 2]; 4]);
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Leaf {
     pub root: usize,
     pub domain: [usize; 4],
     pub active: bool,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Detail {
     pub vertex: usize,
     pub delta: Vec3,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LevelSharpness {
     pub level: usize,
     pub edges: Vec<EdgeCrease>,
     pub vertices: Vec<VertexCrease>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hierarchy {
     pub base: Cage,

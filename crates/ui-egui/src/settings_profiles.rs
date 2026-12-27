@@ -273,7 +273,7 @@ fn set_name(doc: &mut Value, name: &str) {
 
 /// The current settings as a profile called `name`.
 pub fn capture(app: &SolveApp, name: &str) -> Value {
-    let all = serde_json::to_value(&app.preferences).unwrap_or_default();
+    let all = solidcraft_engine::doc::json_layout::to_value(&app.preferences).unwrap_or_default();
     let preferences: Map<String, Value> = keys().filter_map(|key| Some((key.to_string(), all.get(key)?.clone()))).collect();
     // The imported themes in use: the picked one, or Day and Night while following the system.
     let p = &app.preferences;
@@ -305,7 +305,7 @@ pub fn capture(app: &SolveApp, name: &str) -> Value {
 
 /// An imported theme as a theme file that also keeps the id the profile's `theme` names.
 fn theme_document(theme: &theme_files::ThemeFile) -> Value {
-    let mut v = serde_json::to_value(theme).unwrap_or_default();
+    let mut v = solidcraft_engine::doc::json_layout::to_value(theme).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
         o.insert("format".into(), json!(theme_files::FORMAT));
     }
@@ -333,7 +333,7 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
     let mut preferences = Map::new();
     if let Some(src) = o.get("preferences") {
         let src = src.as_object().ok_or("`preferences` must be an object")?;
-        let defaults = serde_json::to_value(prefs::Prefs::default()).map_err(|e| e.to_string())?;
+        let defaults = solidcraft_engine::doc::json_layout::to_value(prefs::Prefs::default()).map_err(|e| e.to_string())?;
         for key in keys() {
             let Some(value) = src.get(key) else { continue };
             let mut probe = defaults.clone();
@@ -600,7 +600,7 @@ pub fn command(app: &mut SolveApp, id: &str, v: &Value) -> Result<Value, String>
         "settings.profile.export" => {
             let doc = app.settings_profiles.get(name)?.clone();
             if let Some(path) = v.get("path").and_then(Value::as_str) {
-                let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+                let text = solidcraft_engine::doc::json_layout::to_pretty_json(&doc).map_err(|e| e.to_string())?;
                 vfs::write(path, text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
                 return Ok(json!({ "profile": doc, "path": path }));
             }

@@ -4,13 +4,13 @@
 //! the views, makes the change and fills in what it did.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Longest view name, in characters.
 pub const MAX_NAME: usize = solidcraft_views::MAX_NAME;
 
 /// What a view shows of its design.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TabViewKind {
     Model,
@@ -20,7 +20,7 @@ pub enum TabViewKind {
 }
 
 /// How the window lays its Model views out side by side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TabViewLayout {
     /// One view at a time.
@@ -34,7 +34,7 @@ pub enum TabViewLayout {
 }
 
 /// Which side of the active view another view is shown on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TabViewEdge {
     Left,
@@ -44,7 +44,7 @@ pub enum TabViewEdge {
 }
 
 /// The destination of a view within the window showing the design.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TabViewPlacement {
     /// An empty cell, numbered from zero in reading order.
@@ -114,7 +114,7 @@ pub struct TabViewWindowParams {
 }
 
 /// Which camera components are linked across the visible Model views.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TabViewLinkMode {
     Off,
@@ -135,7 +135,7 @@ impl From<TabViewLinkMode> for solidcraft_views::CameraLinkMode {
 }
 
 /// `tab.view.link`: choose which camera components the visible Model views share.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabViewLinkParams {
     /// The target window. Defaults to the last focused window.
@@ -259,7 +259,7 @@ pub struct TabViewCollapseParams {
 }
 
 /// One view in a `tab.view.list` reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TabViewInfo {
     /// Unique within the design while it is open.
     pub id: u64,
@@ -275,7 +275,7 @@ pub struct TabViewInfo {
 /// What the `tab.view.*` commands return. The engine echoes the request it checked (the keys
 /// the call gave); the window then fills in `id` (the view it opened, closed or now shows) and,
 /// for `tab.view.list`, `views`. The design is not changed and nothing is added to undo.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TabViewReply {
     /// Whether the shown design's views are folded into its tab: asked for (`tab.view.collapse`),
     /// then (from the window) as they are after the call; `tab.view.list` says it too.
@@ -330,7 +330,7 @@ pub struct TabViewReply {
 }
 
 /// Set visibility of the orientation compass in one 3D view.
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Debug, Deserialize, JsonSchema, solidcraft_derive::SerializeJson)]
 #[serde(deny_unknown_fields)]
 pub struct ViewCompassParams {
     pub view: u64,

@@ -411,14 +411,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         output_path: None,
     };
     if let Some(path) = output_path {
-        let text = serde_json::to_string_pretty(&out).map_err(|e| EngineError::Other(e.to_string()))?;
+        let text = solidcraft_doc::json_layout::to_pretty_json(&out).map_err(|e| EngineError::Other(e.to_string()))?;
         solidcraft_io::write_atomic(std::path::Path::new(&path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         out.output_path = Some(path);
     }
     if summary_only {
         out.samples.clear();
     }
-    serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut BTreeMap<u64, [f64; 3]>) -> Result<SimulationSample> {

@@ -206,7 +206,7 @@ fn clip(text: &str, max: usize) -> String {
 
 /// `value` as it is, or as text cut to [`MAX_DETAIL`] characters when it is long.
 fn bounded(value: &Value) -> Value {
-    match serde_json::to_string(value) {
+    match solidcraft_engine::doc::json_layout::to_compact_json(value) {
         Ok(text) if text.chars().count() > MAX_DETAIL => Value::String(clip(&text, MAX_DETAIL)),
         _ => value.clone(),
     }
@@ -356,7 +356,7 @@ fn feature_errors(session: &Session) -> Vec<Value> {
                 "feature": r.id,
                 "name": r.name,
                 "error": clip(error, MAX_DETAIL),
-                "error_code": serde_json::to_value(&r.error_code).unwrap_or(Value::Null),
+                "error_code": solidcraft_engine::doc::json_layout::to_value(&r.error_code).unwrap_or(Value::Null),
                 "warning": r.warning,
             }))
         })

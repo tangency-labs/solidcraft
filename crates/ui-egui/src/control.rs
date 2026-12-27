@@ -262,7 +262,7 @@ fn started(app: &SolveApp) -> Value {
 /// `UiState` as `ui.inspect` and `ui.set` report it, with the browser's view of the design
 /// (kept in the session) under the names the UI state used to give it.
 fn ui_state(app: &SolveApp) -> Value {
-    let mut u = serde_json::to_value(&app.ui).unwrap_or_default();
+    let mut u = solidcraft_engine::doc::json_layout::to_value(&app.ui).unwrap_or_default();
     let v = &app.session.visibility;
     if let Some(o) = u.as_object_mut() {
         o.insert("showOrigin".into(), json!(app.origin_shown()));
@@ -1912,7 +1912,7 @@ fn ui_inspect(app: &SolveApp) -> Outcome {
         "file_picker_busy": app.file_picker_busy(),
         "file_dialog_open": app.file_picker_busy(),
         "build_ms": app.viewport.build_ms,
-        "display_lod": app.viewport.lod.lock().map(|l| serde_json::to_value(&l.stats).unwrap_or_default()).unwrap_or_default(),
+        "display_lod": app.viewport.lod.lock().map(|l| solidcraft_engine::doc::json_layout::to_value(&l.stats).unwrap_or_default()).unwrap_or_default(),
         "preview": {"active": app.preview.active, "busy": app.preview.busy, "error": app.preview.error, "ms": app.preview.ms, "replaced": app.preview.replaced},
         "home": app.home.open,
         "recent_thumbnails_ready": app.home.ready_recents(),
@@ -2010,8 +2010,8 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
         ("lockedBodies", "locked_bodies"),
         ("hiddenFolders", "hidden_folders"),
     ];
-    let mut cur = serde_json::to_value(&app.ui).unwrap_or(json!({}));
-    let mut vis = serde_json::to_value(&app.session.visibility).unwrap_or(json!({}));
+    let mut cur = solidcraft_engine::doc::json_layout::to_value(&app.ui).unwrap_or(json!({}));
+    let mut vis = solidcraft_engine::doc::json_layout::to_value(&app.session.visibility).unwrap_or(json!({}));
     let mut sketches = None;
     let mut wrong_flag = None;
     if let (Some(o), Some(vo), Some(src)) = (cur.as_object_mut(), vis.as_object_mut(), p.as_object()) {
@@ -2664,7 +2664,7 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     let mut cam = drawn(app);
     let sets = o.keys().any(|k| k != "fit");
     if sets {
-        let mut v = serde_json::to_value(cam).map_err(|e| e.to_string())?;
+        let mut v = solidcraft_engine::doc::json_layout::to_value(cam).map_err(|e| e.to_string())?;
         for (k, x) in o.iter().filter(|(k, _)| *k != "fit") {
             v[k] = x.clone();
         }
@@ -2713,7 +2713,7 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     };
     // A read leaves a view change that is animating alone.
     if !sets && fit.is_none() {
-        return serde_json::to_value(drawn(app).captured()).map_err(|e| e.to_string());
+        return solidcraft_engine::doc::json_layout::to_value(drawn(app).captured()).map_err(|e| e.to_string());
     }
     app.cancel_view_animation();
     app.viewport.orbit_free = None;
@@ -2723,7 +2723,7 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         Some(Some(b)) => app.fit_bounds(b),
         None => {}
     }
-    serde_json::to_value(drawn(app).captured()).map_err(|e| e.to_string())
+    solidcraft_engine::doc::json_layout::to_value(drawn(app).captured()).map_err(|e| e.to_string())
 }
 
 /// The camera as the window draws it: with the view's angle ([`SolveApp::view_fov`]), or in Render
@@ -3110,7 +3110,7 @@ fn execute_background(
                 dirty: doc.dirty,
             })
             .collect();
-        return serde_json::to_value(solidcraft_engine::schema::documents::DocumentListResult {
+        return solidcraft_engine::doc::json_layout::to_value(solidcraft_engine::schema::documents::DocumentListResult {
             active_document_id: active.clone(),
             shown_document_id: Some(bg.shown_document_id.clone()).filter(|shown| shown != active),
             documents,

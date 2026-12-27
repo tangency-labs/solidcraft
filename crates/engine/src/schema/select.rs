@@ -126,7 +126,7 @@ pub struct SelectSetParams {
 }
 
 /// What `select.set` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectSetResult {
     /// How many items are selected now.
     pub selected: usize,
@@ -263,7 +263,7 @@ pub struct EdgeLoopParams {
 }
 
 /// What `select.edge_loop` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EdgeLoopResult {
     /// How many items are selected now.
     pub selected: usize,
@@ -297,7 +297,7 @@ pub struct SelectAllParams {
 pub struct SelectClearParams {}
 
 /// What `select.clear` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectClearResult {
     /// How many items are selected now: always 0.
     pub selected: usize,
@@ -317,7 +317,7 @@ pub struct SelectClearResult {
 pub struct SelectInvertParams {}
 
 /// How fine the window lets a click pick: the three words `select.filter` takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum SelectMode {
     /// A whole body.
@@ -363,7 +363,7 @@ pub struct SelectFilterParams {
 }
 
 /// What `select.filter` returns: the mode it was given.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SelectFilterResult {
     /// The mode the window picks at now.
     pub mode: SelectMode,
@@ -397,7 +397,7 @@ pub struct BoundaryParams {
 }
 
 /// What `select.boundary` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BoundaryResult {
     /// How many items are selected now.
     pub selected: usize,

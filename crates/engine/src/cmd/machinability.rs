@@ -479,7 +479,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         unjudged_faces: unjudged_faces.len(),
     };
     let warnings = unchecked_warning(&left_out).into_iter().chain(unjudged_warning(&unjudged_faces)).collect();
-    serde_json::to_value(Machinability {
+    solidcraft_doc::json_layout::to_value(Machinability {
         machine,
         setups_used: used,
         bodies_checked: checked,

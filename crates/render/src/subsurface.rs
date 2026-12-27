@@ -3,10 +3,10 @@
 //! rate in inverse millimetres, not an invented density or surface-opacity hack.
 use super::TransmissionError;
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Subsurface {
     pub scattering_per_mm: f64,

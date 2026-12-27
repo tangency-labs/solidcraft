@@ -329,7 +329,7 @@ fn members(node: &Node, depth: usize) -> String {
 }
 
 fn lit(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+    solidcraft_doc::json_layout::to_compact_json(s).unwrap_or_else(|_| "\"\"".into())
 }
 
 fn jsdoc(text: &str, pad: &str) -> String {
@@ -391,10 +391,10 @@ fn annotation(s: &Value, defs: &Value, depth: u32) -> String {
         return annotation(&defs[name], defs, depth + 1);
     }
     if let Some(c) = s.get("const") {
-        return serde_json::to_string(c).unwrap_or_else(|_| "unknown".into());
+        return solidcraft_doc::json_layout::to_compact_json(c).unwrap_or_else(|_| "unknown".into());
     }
     if let Some(e) = s["enum"].as_array() {
-        let vals: Vec<String> = e.iter().filter(|v| !v.is_null()).filter_map(|v| serde_json::to_string(v).ok()).collect();
+        let vals: Vec<String> = e.iter().filter(|v| !v.is_null()).filter_map(|v| solidcraft_doc::json_layout::to_compact_json(v).ok()).collect();
         return if vals.is_empty() { "null".into() } else { vals.join(" | ") };
     }
     for k in ["anyOf", "oneOf"] {

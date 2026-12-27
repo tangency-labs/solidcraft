@@ -105,7 +105,7 @@ fn terminals(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let reply = Terminals { bodies, max_area_mm2: max_area, max_diameter_mm: max_diameter, unchecked, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
 #[cfg(test)]

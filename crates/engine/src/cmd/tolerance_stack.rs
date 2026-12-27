@@ -542,7 +542,7 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
 
-    serde_json::to_value(ToleranceStackReply {
+    solidcraft_doc::json_layout::to_value(ToleranceStackReply {
         nominal,
         nominal_uncoated,
         coating_shift_total,

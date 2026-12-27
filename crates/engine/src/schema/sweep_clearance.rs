@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::types::{Direction3, IdOrName, StringList};
@@ -174,7 +174,7 @@ impl JsonSchema for IgnoreList {
 }
 
 /// What `inspect.sweep_clearance` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SweepClearance {
     /// The pairs tested (a body of the moving occurrence and another body), the nearest first.
     pub pairs: Vec<SweepPair>,
@@ -211,7 +211,7 @@ pub struct SweepClearance {
 }
 
 /// One pair over the sweep.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SweepPair {
     /// The body of the moving occurrence.
     pub a: String,

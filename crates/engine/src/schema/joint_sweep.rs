@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
@@ -194,7 +194,7 @@ fn step_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// The nearest gap at one sample, with `report_gaps`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SampleGap {
     /// The smallest gap between two parts checked, in mm, or `null` when no two come near.
     pub min_gap_mm: Option<f64>,
@@ -205,7 +205,7 @@ pub struct SampleGap {
 }
 
 /// One sample of the sweep.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SweepSample {
     /// The joint value, in `unit`.
     pub value: f64,
@@ -215,7 +215,7 @@ pub struct SweepSample {
 }
 
 /// The nearest one part came to another along the sweep.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NearestGap {
     /// The gap, in mm.
     pub mm: f64,
@@ -226,7 +226,7 @@ pub struct NearestGap {
 }
 
 /// What `joint.sweep` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SweepResult {
     /// The joint's id.
     pub joint: u64,

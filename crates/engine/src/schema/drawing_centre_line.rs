@@ -4,7 +4,7 @@ use super::drawing_dimension::{CandidateResult, CornerParam, EdgeParam};
 use super::drawing_view::ViewIdParam;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_doc::drawing::centre_line::ENDS;
 use std::borrow::Cow;
@@ -96,7 +96,7 @@ impl JsonSchema for LineEnd {
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LineResult {
     pub line: String,
     pub view: String,
@@ -116,7 +116,7 @@ pub struct LineResult {
     pub param_warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChangeResult {
     pub line: String,
     pub changed: Vec<String>,

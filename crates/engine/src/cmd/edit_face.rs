@@ -234,11 +234,11 @@ fn edit_picked(
     let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
     if let Some(o) = out.as_object_mut() {
         o.insert("body".into(), Value::String(model_name));
-        o.insert("face".into(), json(serde_json::to_value(fi))?);
-        o.insert("face_name".into(), json(serde_json::to_value(names.get(fi).filter(|n| !n.is_empty())))?);
-        o.insert("degree".into(), json(serde_json::to_value(Uv::from(field.degree)))?);
-        o.insert("count".into(), json(serde_json::to_value(Uv::from(field.count)))?);
-        o.insert("largest_move_mm".into(), json(serde_json::to_value(largest_move_mm))?);
+        o.insert("face".into(), json(solidcraft_doc::json_layout::to_value(fi))?);
+        o.insert("face_name".into(), json(solidcraft_doc::json_layout::to_value(names.get(fi).filter(|n| !n.is_empty())))?);
+        o.insert("degree".into(), json(solidcraft_doc::json_layout::to_value(Uv::from(field.degree)))?);
+        o.insert("count".into(), json(solidcraft_doc::json_layout::to_value(Uv::from(field.count)))?);
+        o.insert("largest_move_mm".into(), json(solidcraft_doc::json_layout::to_value(largest_move_mm))?);
     }
     Ok(out)
 }

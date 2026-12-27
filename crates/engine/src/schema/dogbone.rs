@@ -2,7 +2,7 @@
 use cad_values::Vec3;
 use schemars::JsonSchema;
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::features::FeatureResult;
@@ -63,7 +63,7 @@ pub struct DogboneParams {
 }
 
 /// An edge or face the dogbone skipped.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DogboneSkip {
     /// A point on it: an edge's middle, a face's corner.
     pub at: [f64; 3],
@@ -77,7 +77,7 @@ pub struct DogboneSkip {
 
 /// What `solid.dogbone` returns: a feature command's reply, with the corners relieved and the
 /// edges skipped.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DogboneResult {
     #[serde(flatten)]
     pub feature: FeatureResult,

@@ -127,7 +127,7 @@ pub(crate) fn put_replacing(s: &mut Session, caller: &StorageCaller, path: &str,
     }
     let meta_key = format!("{}/{META}", caller.id);
     let meta = Meta { plugin: caller.id.clone(), name: caller.name.clone(), plugin_version: caller.version.clone(), format: caller.data_format };
-    let meta = serde_json::to_vec(&meta).map_err(|e| EngineError::Other(e.to_string()))?;
+    let meta = solidcraft_doc::json_layout::to_compact_bytes(&meta).map_err(|e| EngineError::Other(e.to_string()))?;
     // Values are shared Arcs, so staging the final map does not copy existing file contents.
     let mut data = s.doc.plugin_data.clone();
     if let Some(remove) = remove {
@@ -159,7 +159,7 @@ pub(crate) fn put_replacing(s: &mut Session, caller: &StorageCaller, path: &str,
 
 /// Writes the caller's main document, after checking its size.
 pub(crate) fn put_document(s: &mut Session, caller: &StorageCaller, document: &Value) -> Result<u64> {
-    let bytes = serde_json::to_vec(document).map_err(|e| crate::params::bad("storage.set", e.to_string()))?;
+    let bytes = solidcraft_doc::json_layout::to_compact_bytes(document).map_err(|e| crate::params::bad("storage.set", e.to_string()))?;
     if bytes.len() > MAX_DOCUMENT_BYTES {
         return Err(limit("a plugin's main document is at most 16 MiB"));
     }

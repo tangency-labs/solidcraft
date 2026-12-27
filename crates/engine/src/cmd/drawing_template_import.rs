@@ -109,7 +109,7 @@ fn import(_s: &mut Session, p: &Value) -> Result<Value> {
         dry_run: request.dry_run,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// A text of the file: a note's place, height and words, and its field's name when it is one.
@@ -235,7 +235,7 @@ fn paper(page: Vec2) -> (Sheet, Option<String>) {
     });
     match matched {
         Some(size) => {
-            let name = serde_json::to_value(size).ok().and_then(|v| v.as_str().map(str::to_string));
+            let name = solidcraft_doc::json_layout::to_value(size).ok().and_then(|v| v.as_str().map(str::to_string));
             (Sheet::standard(size, orientation), name)
         }
         None => (Sheet { size: SheetSize::Custom { sides_mm: [page.x, page.y] }, orientation }, None),

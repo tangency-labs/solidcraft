@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::point_cloud::{Filter, MAX_COORD, MAX_FILTERS, MAX_NAMES, POINT_SIZE};
@@ -80,7 +80,7 @@ pub struct PointCloudInsertParams {
 }
 
 /// What `pointcloud.insert` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudInsertResult {
     /// The cloud's id.
     #[schemars(with = "u64")]
@@ -159,7 +159,7 @@ pub struct PointCloudEditParams {
 }
 
 /// What `pointcloud.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudEditResult {
     /// The cloud that was edited, by id.
     #[schemars(with = "u64")]
@@ -374,7 +374,7 @@ pub struct PointCloudReloadParams {
 }
 
 /// What `pointcloud.reload` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudReloadResult {
     /// The cloud's id.
     #[schemars(with = "u64")]
@@ -398,7 +398,7 @@ pub struct PointCloudDeleteParams {
 }
 
 /// What `pointcloud.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudDeleteResult {
     /// The cloud that was deleted, by id.
     #[schemars(with = "u64")]
@@ -414,7 +414,7 @@ pub struct PointCloudDeleteResult {
 pub struct PointCloudListParams {}
 
 /// What `pointcloud.list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudListResult {
     /// Every point cloud in the design.
     pub clouds: Vec<PointCloudInfo>,
@@ -424,7 +424,7 @@ pub struct PointCloudListResult {
 }
 
 /// One point cloud, as the design keeps it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudInfo {
     /// The cloud's id.
     #[schemars(with = "u64")]
@@ -474,7 +474,7 @@ pub struct PointCloudInfo {
 }
 
 /// One property a point cloud's file carries.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudProperty {
     /// Its name; `x`, `y` and `z` are the coordinates of each point in the design.
     pub name: String,
@@ -488,7 +488,7 @@ pub struct PointCloudProperty {
 }
 
 /// A filter on one of a point cloud's properties.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PointCloudFilter {
     /// The property it filters.
     pub property: String,
@@ -497,7 +497,7 @@ pub struct PointCloudFilter {
 }
 
 /// The values a filter keeps.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum PointCloudFilterKeeps {
     /// Whose value lies in the range, both ends included.

@@ -322,12 +322,12 @@ pub(crate) fn no_shape_params(extra: &Map<String, Value>, p: &mut Value) {
 pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2]) {
     if !connectors.is_empty() {
         let points: Vec<&Vec<LoftConnectorPoint>> = connectors.iter().map(|c| &c.points).collect();
-        if let Ok(v) = serde_json::to_value(points) {
+        if let Ok(v) = solidcraft_engine::doc::json_layout::to_value(points) {
             extra.insert(CONNECTORS.into(), v);
         }
     }
     if leave.iter().any(Option::is_some)
-        && let Ok(v) = serde_json::to_value(leave)
+        && let Ok(v) = solidcraft_engine::doc::json_layout::to_value(leave)
     {
         extra.insert(LEAVE.into(), v);
     }

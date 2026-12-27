@@ -319,7 +319,7 @@ fn removing_a_discovered_agent_survives_refresh_and_preferences_roundtrip() {
     settings::remove_agent(&mut app, "qwen");
     assert_eq!(agents::entries(&app).into_iter().map(|e| e.id).collect::<Vec<_>>(), ["other"]);
     assert!(app.preferences.agent_default.is_empty() && app.preferences.agent_last.is_empty());
-    let stored = serde_json::to_value(&app.preferences).unwrap();
+    let stored = solidcraft_engine::doc::json_layout::to_value(&app.preferences).unwrap();
     app.preferences = serde_json::from_value(stored).unwrap();
     // A fresh discovery result must still respect the persisted removal.
     app.agent_chat.detection = app_with_discovered_login().agent_chat.detection.take();
@@ -2275,10 +2275,10 @@ fn the_popped_out_window_and_its_place_are_remembered() {
     assert!(!p.agent_chat_popped && p.agent_chat_window.is_none());
     p.agent_chat_popped = true;
     p.agent_chat_window = Some([-1600.0, 80.0, 420.0, 700.0]);
-    let back: Prefs = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    let back: Prefs = serde_json::from_str(&solidcraft_engine::doc::json_layout::to_compact_json(&p).unwrap()).unwrap();
     assert!(back.agent_chat_popped);
     assert_eq!(back.agent_chat_window, Some([-1600.0, 80.0, 420.0, 700.0]), "a place on a screen left of the main one is kept");
-    let mut old = serde_json::to_value(Prefs::default()).unwrap();
+    let mut old = solidcraft_engine::doc::json_layout::to_value(Prefs::default()).unwrap();
     old.as_object_mut().unwrap().remove("agent_chat_popped");
     old.as_object_mut().unwrap().remove("agent_chat_window");
     let old: Prefs = serde_json::from_value(old).unwrap();
@@ -8688,7 +8688,7 @@ fn a_tool_card_shows_its_summary_and_keeps_the_json_behind_details() {
     assert!(h.widget("execute: solid.extrude").is_none(), "the raw title is not shown");
     assert!(h.widget("mcp__github__create_issue").is_some(), "a call with no words keeps its title");
     assert!(h.widget("Details").is_some(), "the expander is named");
-    let pretty = serde_json::to_string_pretty(&input).unwrap();
+    let pretty = solidcraft_engine::doc::json_layout::to_pretty_json(&input).unwrap();
     assert!(h.widget("Arguments").is_none() && h.widget(&pretty).is_none() && h.widget(output).is_none(), "the JSON waits behind Details");
     let card = handle_at(&format!("agent_chat:tool:{n}")).expect("the card");
     h.call("ui.click", json!({"x": card.x, "y": card.y}));
@@ -8708,7 +8708,7 @@ fn tool_details_copy_complete_arguments_and_results() {
         h.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Cube"})).unwrap();
         h.app.run("select.set", json!({"items": [{"type": "body", "name": "Cube"}]})).unwrap();
         let input = json!({"notes": format!("{}ARGUMENT_END", "日本語 dimensions\n".repeat(700))});
-        let pretty = serde_json::to_string_pretty(&input).unwrap();
+        let pretty = solidcraft_engine::doc::json_layout::to_pretty_json(&input).unwrap();
         let output = format!("{}RESULT_END", "Measured: 20 mm³\n".repeat(700));
         h.app.agent_chat.items = vec![Item::Tool {
             id: "copy-details".into(),

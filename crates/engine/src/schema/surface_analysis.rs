@@ -26,7 +26,7 @@ pub struct AnalysisParams {
 }
 
 /// What `inspect.analysis` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AnalysisState {
     /// The command id of the view analysis on (after `off`), or null when none is.
     pub active: Option<String>,
@@ -84,7 +84,7 @@ pub struct OverhangReportParams {
     pub angle_tolerance_deg: Option<f64>,
 }
 /// The overhanging regions of the measured bodies, estimated from their trimmed B-rep faces.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OverhangReport {
     /// The unit build direction in world coordinates.
     pub direction: [f64; 3],
@@ -111,7 +111,7 @@ pub struct OverhangReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OverhangFace {
     /// The placed body name.
     pub body: String,
@@ -126,7 +126,7 @@ pub struct OverhangFace {
     /// Estimated lowest point along the build direction, in world mm.
     pub lowest_point_mm: [f64; 3],
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UncheckedOverhang {
     pub body: String,
     /// The face index, or null if the whole body could not be measured.
@@ -230,7 +230,7 @@ pub struct ContinuityParams {
     pub clear: Option<bool>,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Analysis {
     Zebra {
@@ -262,14 +262,14 @@ pub enum Analysis {
         edge_margin: f64,
     },
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AnalysisResult {
     pub analysis: Option<Analysis>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 /// A point a Thickness analysis measured at.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThicknessPlace {
     /// The thickness there (mm).
     pub thickness: f64,
@@ -298,7 +298,7 @@ pub struct ThinPlace {
     pub points: usize,
 }
 /// An extreme thickness place across all measured bodies.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyPlace {
     pub body: String,
     /// The thickness there (mm).
@@ -312,7 +312,7 @@ pub struct BodyPlace {
     pub center: Option<[f64; 3]>,
 }
 /// What a Thickness analysis measured on one body.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyThickness {
     pub body: String,
     /// Points measured: positions of the body's display mesh, spread over every face.
@@ -346,7 +346,7 @@ pub struct BodyThickness {
     pub above_max: Option<Option<usize>>,
 }
 /// What `inspect.thickness` returns.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ThicknessResult {
     /// Whether every shown body was checked at every point the analysis has on it. False: a wall
     /// thinner than `min` may be there with `below_min` 0, so the reply is no pass (#36377);
@@ -381,13 +381,13 @@ pub struct ThicknessResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Metric {
     pub value: f64,
     pub at: [f64; 3],
     pub edge_fraction: f64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Smooth,
@@ -395,7 +395,7 @@ pub enum Verdict {
     Sharp,
     Gap,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EdgeReport {
     pub edge: usize,
     pub length_mm: f64,
@@ -410,14 +410,14 @@ pub struct EdgeReport {
     pub order: Option<String>,
     pub verdict: Verdict,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyReport {
     pub body: String,
     pub edges: Vec<EdgeReport>,
     pub skipped: usize,
     pub unmeasured: usize,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Tolerances {
     pub gap_mm: f64,
     pub angle_deg: f64,
@@ -425,7 +425,7 @@ pub struct Tolerances {
     pub curvature_change_per_mm2: f64,
     pub curvature_change_rate_per_mm3: f64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Summary {
     pub edges: usize,
     pub smooth: usize,
@@ -438,7 +438,7 @@ pub struct Summary {
     pub orders: serde_json::Map<String, Value>,
     pub worst: Option<Verdict>,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum ContinuityResult {
     Cleared {

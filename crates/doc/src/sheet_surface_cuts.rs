@@ -69,7 +69,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 /// A recess in a flat panel of a sheet made from surfaces: the panel's material within `region`
 /// (in the panel's chart) taken out from its own face (the sheet's surface), or from its other
 /// face when `far`, to `depth`, short of the thickness.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 pub struct Recess {
     pub panel: usize,
     pub region: Region2,
@@ -86,7 +86,7 @@ fn is_zero_f64(v: &f64) -> bool {
 /// or on its other face when `far`, optionally recessed by a cylindrical pocket `head_clearance` deep
 /// from that face, tapering at half angle `half_angle` (radians) to `depth` into the thickness
 /// (at most `t - head_clearance`, where the cone meets its bore or exits the other face).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 pub struct Countersink {
     /// Index of the planar panel in `SurfaceSheet::sheet.panels`.
     pub panel: usize,
@@ -2401,7 +2401,7 @@ struct Read {
 
 /// A piece of a panel a cut parted from it, holding none of its joints: it stays where it was, in
 /// the panel's chart (see the module docs).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 pub struct Loose {
     pub panel: usize,
     pub region: Region2,

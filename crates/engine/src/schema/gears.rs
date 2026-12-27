@@ -1,7 +1,7 @@
 //! Contract and reply type for `gear.insert` in `cmd/gears.rs`: involute spur gears (#6796).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Insert an involute spur gear, external or internal, as a new component: a tooth outline sketched on
 /// the XY plane and extruded along +Z. One undo step.
@@ -124,7 +124,7 @@ pub struct GearEditParams {
 }
 
 /// What `gear.insert` and `gear.edit` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InsertedGear {
     /// The new component's id.
     pub component: u64,

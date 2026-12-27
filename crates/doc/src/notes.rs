@@ -7,7 +7,7 @@
 //! listed under the plane, hidden with it and removed with it. It stays a screen-facing callout.
 
 use cad_values::Vec3;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 
 use crate::ids::ObjectId;
 
@@ -16,7 +16,7 @@ pub const MAX_NOTE_CHARS: usize = 4000;
 
 /// A note: an anchor point in model space (mm, design coordinates) and the text shown at
 /// its projection. The callout always faces the screen because it is drawn in screen space.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Note {
     #[serde(deserialize_with = "read_numbered_note_id")]
     pub id: ObjectId,

@@ -2,11 +2,11 @@
 //! No source mesh, visible emission, spectral/CCT calibration or separate transport.
 use super::{ErrorCode, JobError, RaytraceOptions, RectangleLightOptions, Result};
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 
 /// Illustrative linear RGB choices, not measured LED spectra or calibrated CCT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StripTint {
     Warm,
@@ -31,7 +31,7 @@ impl StripTint {
 /// Full dimensions in millimetres; unit axes are explicit world orientation.
 /// `length_axis cross width_axis` is the emitting side. Intensity is illustrative
 /// emitted radiance (0..=64), not lumens or total strip power.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedStripOptions {
     pub center_mm: [f64; 3],

@@ -13,7 +13,7 @@
 //!   its count form, its length formatter and its capitals, so a tapped hole and a hardware hole read alike.
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::hole_callout::{CountPlace, TextStyle};
 use crate::hardware_catalog::HardwareKind;
@@ -23,7 +23,7 @@ use crate::{DocError, Result, SurfaceSheets, display_units};
 pub const MAX_COPIES: u32 = 10_000;
 
 /// One press-in hardware hole, by persistent ids.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HardwareRef {
     /// The Hole feature's id.

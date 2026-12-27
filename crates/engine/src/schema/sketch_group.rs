@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::config::NameList;
@@ -79,7 +79,7 @@ pub struct GroupParams {
 }
 
 /// What `sketch.group.make` and `sketch.group.properties` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GroupResult {
     /// The group's id.
     pub group: String,
@@ -116,7 +116,7 @@ pub struct UngroupParams {
 }
 
 /// What `sketch.group.ungroup` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UngroupResult {
     /// The ids of the curves that were the group's members.
     pub curves: Vec<String>,
@@ -178,7 +178,7 @@ pub struct GroupOpenParams {
 }
 
 /// What `sketch.group.open` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GroupOpenResult {
     /// The id of the group now open.
     pub group: String,
@@ -212,7 +212,7 @@ pub struct GroupCloseParams {
 }
 
 /// What `sketch.group.close` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GroupCloseResult {
     /// The group's id.
     pub group: String,

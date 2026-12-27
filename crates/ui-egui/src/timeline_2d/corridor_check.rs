@@ -238,6 +238,6 @@ impl Checks {
 fn design_key(doc: &solidcraft_engine::doc::Document) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_vec(&(&doc.features, doc.marker)).unwrap_or_default().hash(&mut h);
+    solidcraft_engine::doc::json_layout::to_compact_bytes(&(&doc.features, doc.marker)).unwrap_or_default().hash(&mut h);
     h.finish()
 }

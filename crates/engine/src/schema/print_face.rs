@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/print_face.rs`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::types::{Point3, StringList};
 
@@ -22,7 +22,7 @@ pub struct PrintFaceParams {
 }
 
 /// What `body.print_face` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PrintFaceResult {
     /// The body.
     pub body: String,
@@ -49,7 +49,7 @@ pub struct PrintFacesParams {
 }
 
 /// Whether a body has a print face.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrintFaceStatus {
     /// It has a print face, and the face is still there and flat: an export lays the body on it.
@@ -62,7 +62,7 @@ pub enum PrintFaceStatus {
 }
 
 /// One body's print face.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BodyPrintFace {
     /// The body.
     pub body: String,
@@ -77,7 +77,7 @@ pub struct BodyPrintFace {
 }
 
 /// What `body.print_faces` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PrintFacesResult {
     /// Each body checked, in the order asked for (the design's order by default).
     pub bodies: Vec<BodyPrintFace>,

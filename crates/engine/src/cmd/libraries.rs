@@ -140,7 +140,7 @@ fn path(cmd: &str, value: &str) -> Result<()> {
     solidcraft_io::vfs::check(value).map_err(|e| bad(cmd, e.to_string()))
 }
 pub(super) fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 fn nested(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     crate::find_command(id).ok_or_else(|| bad("library.apply", "required assignment command is unavailable"))?.run_nested(s, p)
@@ -197,7 +197,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             if request.name.is_some() || request.targets.empty() {
                 return Err(bad(cmd, "appearance entries need targets and do not take a material name"));
             }
-            let mut target = serde_json::to_value(&request.targets).map_err(|e| bad(cmd, e.to_string()))?;
+            let mut target = solidcraft_doc::json_layout::to_value(&request.targets).map_err(|e| bad(cmd, e.to_string()))?;
             target["name"] = json!(look.name);
             target["color"] = json!(look.color);
             target["opacity"] = json!(look.opacity);

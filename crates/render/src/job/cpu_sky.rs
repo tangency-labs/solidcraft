@@ -4,9 +4,9 @@
 use super::{ErrorCode, JobError, Result};
 use crate::lighting::environment::SkyGradient;
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CpuSky {
     pub gradient: SkyGradient,

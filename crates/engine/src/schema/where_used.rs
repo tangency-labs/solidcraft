@@ -6,7 +6,7 @@
 //! refuse in Off mode and the check's ("is required") in Strict.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// The most levels of parents `max_depth` may ask for.
 pub const MAX_DEPTH: u32 = 256;
@@ -45,7 +45,7 @@ pub struct WhereUsedParams {
 }
 
 /// A design that links the one asked about, directly or through others.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WhereUsedParent {
     /// The design, as an absolute path.
     pub path: String,
@@ -61,7 +61,7 @@ pub struct WhereUsedParent {
 }
 
 /// A design under `root` that could not be read for its links.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UnreadableDesign {
     /// The design, as an absolute path.
     pub path: String,
@@ -70,7 +70,7 @@ pub struct UnreadableDesign {
 }
 
 /// What `inspect.where_used` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WhereUsedResult {
     /// The design asked about, as an absolute path.
     pub path: String,
@@ -128,7 +128,7 @@ pub struct PropagateParams {
 }
 
 /// One design `assembly.propagate` plans or updates.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PropagateStep {
     /// The design, as an absolute path.
     pub path: String,
@@ -155,7 +155,7 @@ pub struct PropagateStep {
 }
 
 /// What `assembly.propagate` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PropagateResult {
     /// The design that changed, as an absolute path.
     pub path: String,

@@ -23,7 +23,7 @@ use crate::expr::{Kind, Value};
 use crate::{DocError, Document, PlaneRef, Result};
 
 /// Something picked to build construction geometry from.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GeoRef {
     /// A fixed point.
@@ -94,7 +94,7 @@ pub enum GeoRef {
 }
 
 /// Which snap point of an edge, face or sketch curve a [`GeoRef::Snap`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapAt {
     /// The centre of a circle or arc, a sphere or torus, or one end of a cylinder or cone.
@@ -104,7 +104,7 @@ pub enum SnapAt {
 }
 
 /// How a construction axis is defined.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AxisDef {
     /// The axis of a cylinder, cone or torus face (or a circular edge).
@@ -120,7 +120,7 @@ pub enum AxisDef {
 }
 
 /// How a construction point is defined.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PointDef {
     /// At a vertex, sketch point or fixed point.
@@ -153,7 +153,7 @@ pub enum PointDef {
 }
 
 /// Resolved construction geometry, kept in the model state by feature.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub enum ConstructGeom {
     Plane(Plane),
     Axis { origin: Vec3, dir: Vec3 },
@@ -295,7 +295,7 @@ pub fn resolve_datum_in(doc: &Document, d: &DatumRef, component: u64) -> Result<
     Ok(resolve_datum(doc, d)?.placed(&inverse))
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Construct {
     pub feature: u64,
     pub name: String,

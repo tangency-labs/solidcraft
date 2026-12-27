@@ -76,7 +76,7 @@ impl JsonSchema for NetFace {
 }
 
 /// Which frame the control points are given in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NetFrame {
     /// Where the body is placed in the assembly.
@@ -250,14 +250,14 @@ impl<T> From<[T; 2]> for Uv<T> {
 }
 
 /// A knot value and how many times it is repeated.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DistinctKnot {
     pub value: f64,
     pub multiplicity: usize,
 }
 
 /// The kind of B-spline surface a net places.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NetSurface {
     /// Every weight 1.
@@ -267,7 +267,7 @@ pub enum NetSurface {
 }
 
 /// Whether an edit of the control net would take the face as it is.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NetEditable {
     pub ok: bool,
     /// Why not, when not: `trimmed` (the face is less than its whole surface), `periodic` or
@@ -277,7 +277,7 @@ pub struct NetEditable {
 }
 
 /// What `model.control_net` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ControlNet {
     /// The reply's version ([`NET_VERSION`]).
     pub version: u32,
@@ -323,7 +323,7 @@ pub struct ControlNet {
 }
 
 /// One face whose control net is shown.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ShownNet {
     /// The body, by name.
     pub body: String,
@@ -342,7 +342,7 @@ pub struct ShownNet {
 }
 
 /// The control nets shown after an `inspect.control_net` call.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ShownNets {
     /// Every net shown now (with `add`, those shown before too).
     pub nets: Vec<ShownNet>,
@@ -352,7 +352,7 @@ pub struct ShownNets {
 }
 
 /// What `inspect.control_net` returns: the nets shown, or the analysis turned off.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum InspectNetReply {
     Nets(ShownNets),
@@ -370,7 +370,7 @@ pub(crate) const TOLERANCE: &str = "`tolerance_mm` must be a number of mm above 
 pub(crate) const BOTH: &str = "give `preset` or `tolerance_mm`, not both";
 
 /// A named tolerance for the control net check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TolerancePreset {
     /// 0.2 mm: what a 3D printer resolves.
@@ -449,7 +449,7 @@ pub struct NetCheckParams {
 }
 
 /// The tolerance a check measured against.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckTolerance {
     /// The tolerance in mm.
     pub mm: f64,
@@ -458,7 +458,7 @@ pub struct CheckTolerance {
 }
 
 /// The net a check read.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckedNet {
     pub surface: NetSurface,
     pub count: Uv<usize>,
@@ -469,7 +469,7 @@ pub struct CheckedNet {
 }
 
 /// The distances the check measured the net with.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckThresholds {
     /// The median distance between neighbouring control points.
     pub typical_spacing_mm: f64,
@@ -480,7 +480,7 @@ pub struct CheckThresholds {
 }
 
 /// Two control points that nearly coincide.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NearFinding {
     /// Stable while the net is unchanged: `near_coincident:i.j-k.l`.
     pub id: String,
@@ -497,7 +497,7 @@ pub struct NearFinding {
 }
 
 /// One gap of a crease run.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreaseGap {
     /// The index along the run.
     pub index: usize,
@@ -507,7 +507,7 @@ pub struct CreaseGap {
 }
 
 /// Which way a run's gaps (outliers left out) go along it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LawTrend {
     /// No step that counts: an even crease.
@@ -522,7 +522,7 @@ pub enum LawTrend {
 
 /// The monotonic law a run's gaps keep (outliers left out). No curve is fitted: a crease that is
 /// hard along part of the run and then fades smoothly is a design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreaseLaw {
     pub trend: LawTrend,
     /// The first gap kept.
@@ -535,7 +535,7 @@ pub struct CreaseLaw {
 }
 
 /// A gap off its run's law.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreaseOutlier {
     pub index: usize,
     /// The point of the two that is off its line's course, `[i, j]`: the one to move back.
@@ -554,7 +554,7 @@ pub struct CreaseOutlier {
 }
 
 /// Where a sharp crease knot would go.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreaseKnot {
     /// The parameter in the run's `direction`.
     pub value: f64,
@@ -563,7 +563,7 @@ pub struct CreaseKnot {
 }
 
 /// Which index two neighbouring lines of the net differ in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum LineDirection {
     /// Two u indices (rows): the run goes along v.
@@ -574,7 +574,7 @@ pub enum LineDirection {
 
 /// Two neighbouring lines of the net that nearly meet along a run, but unevenly: a gap sticks
 /// out of its neighbours' (a slipped point) or the gaps shrink and grow again.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreaseFinding {
     /// Stable while the net is unchanged: `uneven_crease:u2-3:0-7` (direction, lines, run).
     pub id: String,
@@ -594,14 +594,14 @@ pub struct CreaseFinding {
 }
 
 /// A knot value removed, and how many times.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KnotRemoved {
     pub value: f64,
     pub times: usize,
 }
 
 /// Knots the kernel can remove together while the surface stays within the tolerance.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KnotsFinding {
     /// Stable while the net is unchanged: `removable_knots`.
     pub id: String,
@@ -617,7 +617,7 @@ pub struct KnotsFinding {
 }
 
 /// One finding on a control net, by its `kind`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NetFinding {
     NearCoincident(NearFinding),
@@ -626,7 +626,7 @@ pub enum NetFinding {
 }
 
 /// A check that was not run on this net, and why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SkippedCheck {
     /// `removable_knots`.
     pub check: String,
@@ -635,7 +635,7 @@ pub struct SkippedCheck {
 }
 
 /// What `inspect.control_net_check` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NetCheckReply {
     /// The reply's version ([`CHECK_VERSION`]).
     pub version: u32,

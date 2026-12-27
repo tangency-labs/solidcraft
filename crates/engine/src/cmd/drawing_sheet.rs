@@ -88,7 +88,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn answer(s: &Session, cmd: &str, sheet: Option<u64>, outside: Vec<OutsideResult>, lost: Vec<String>) -> Result<Value> {
     let sheets = s.drawing(cmd)?.sheets.iter().map(|sheet| SheetName { id: ids::encode(sheet.id), name: sheet.name.clone() }).collect();
     let reply = SheetsResult { sheet: sheet.map(ids::encode), sheets, outside, lost, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// At most this many ids of a kind in a message.

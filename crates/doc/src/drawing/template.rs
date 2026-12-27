@@ -338,11 +338,11 @@ fn same_format(d: &Drawing, on: u64, template: &Drawing, from: u64) -> Result<bo
                 let paint = match &fill.paint {
                     FillPaint::Hatch { pattern, pen_width_mm } => {
                         let pattern = drawing.patterns.iter().find(|p| p.id == *pattern).map(|p| &p.pattern);
-                        serde_json::json!({"hatch": serde_json::to_value(pattern).ok(), "pen_width_mm": pen_width_mm})
+                        serde_json::json!({"hatch": crate::json_layout::to_value(pattern).ok(), "pen_width_mm": pen_width_mm})
                     }
-                    paint => serde_json::to_value(paint).unwrap_or_default(),
+                    paint => crate::json_layout::to_value(paint).unwrap_or_default(),
                 };
-                json(serde_json::json!({"boundary": serde_json::to_value(&fill.boundary).ok(), "paint": paint}))
+                json(serde_json::json!({"boundary": crate::json_layout::to_value(&fill.boundary).ok(), "paint": paint}))
             })
             .collect::<Vec<_>>();
         fills.sort_unstable();
@@ -359,7 +359,7 @@ fn same_format(d: &Drawing, on: u64, template: &Drawing, from: u64) -> Result<bo
     }
     // Notes are listed by id, so the same ones may come in another order: compared sorted.
     let sorted = |notes: &[&Note]| -> Result<Vec<String>> {
-        let text = |n: &&Note| serde_json::to_string(&Note { id: 0, anchor: Anchor::Sheet(0), ..(*n).clone() });
+        let text = |n: &&Note| crate::json_layout::to_compact_json(&Note { id: 0, anchor: Anchor::Sheet(0), ..(*n).clone() });
         let mut all = notes.iter().map(text).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| DocError::Invalid(e.to_string()))?;
         all.sort_unstable();
         Ok(all)

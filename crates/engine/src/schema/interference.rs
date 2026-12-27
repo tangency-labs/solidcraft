@@ -9,7 +9,7 @@
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::clearance::{AssumedThreadEngagement, Overlap, SkipWithin, ThreadEngagement, ThreadHandMismatch, Unchecked};
@@ -153,7 +153,7 @@ impl JsonSchema for ExcludedPair {
 }
 
 /// The time one pair's exact check took, in ms.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PairTime {
     pub a: String,
     pub b: String,
@@ -165,7 +165,7 @@ pub struct PairTime {
 }
 
 /// A pair that shares volume, and where each body sits in the assembly.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacedOverlap {
     #[serde(flatten)]
     pub overlap: Overlap,
@@ -178,7 +178,7 @@ pub struct PlacedOverlap {
 }
 
 /// A pair or mesh body not checked, and where each body sits in the assembly.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacedUnchecked {
     #[serde(flatten)]
     pub unchecked: Unchecked,
@@ -188,7 +188,7 @@ pub struct PlacedUnchecked {
 }
 
 /// What `inspect.interference` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InterferenceResult {
     /// The pairs above the volume threshold, with the volume, its surface area, its box and its centre.
     pub interferences: Vec<PlacedOverlap>,

@@ -92,7 +92,7 @@ pub(super) fn paint_lit(app: &SolveApp, painter: &egui::Painter, on: OnScreen, h
 
 /// The reference `drawing.auto_center_mark.exclude` and `include` take for `mark`'s rim.
 pub(crate) fn reference(mark: &AutoMarkState) -> Value {
-    serde_json::to_value(&mark.reference).unwrap_or(Value::Null)
+    solidcraft_engine::doc::json_layout::to_value(&mark.reference).unwrap_or(Value::Null)
 }
 
 /// Hide the automatic mark of view `view` that rim `reference` names, in one undo step.

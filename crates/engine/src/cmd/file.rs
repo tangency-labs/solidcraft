@@ -548,7 +548,7 @@ fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
     // A name given here is the user's own, so Save As keeps it (#4907); "Untitled" is none.
     s.user_named = !name.trim().is_empty() && name.trim() != DEFAULT_NAME;
     let reply = NewDesignResult { name: name.to_string(), document_id: None, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| bad("file.new", e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad("file.new", e.to_string()))
 }
 
 const REVERT_SAVED_CONTRACT: TypedContract<crate::schema::file::RevertSavedParams> = TypedContract::new();
@@ -1055,7 +1055,7 @@ fn add_read_step(
         }),
         pmi,
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
 /// The bodies of `import` that came in as open surfaces because no closed solid could be made of
@@ -1151,7 +1151,7 @@ fn open_step(
         }
         if let Some(mark) = profiled {
             let report = crate::schema::diagnostics::ProfileReport::new(&mark.report(), 20);
-            reply["profile"] = serde_json::to_value(report).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+            reply["profile"] = solidcraft_doc::json_layout::to_value(report).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         }
         return Ok((fresh, with_memory_warning(reply, warning)));
     }
@@ -1239,7 +1239,7 @@ fn add_rebuilt(
         step_import: None,
         pmi: None,
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
 /// A FreeCAD file with no solid or surface to import, only sketches (#26882): with the history
@@ -1315,7 +1315,7 @@ fn add_sketches_alone(
         step_import: None,
         pmi: None,
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
 }
 
 /// The bodies an import feature built, by name.
@@ -1406,7 +1406,7 @@ fn add_mesh(
         geometry: None,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad("file.insert_mesh", e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad("file.insert_mesh", e.to_string()))
 }
 
 /// What [`add_usd_exact`] replies, as far as `file.insert_mesh` passes it on.
@@ -1558,7 +1558,7 @@ fn insert_mesh(s: &mut Session, p: &Value) -> Result<Value> {
             geometry: Some("exact".to_string()),
             param_warnings: Vec::new(),
         };
-        return serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()));
+        return solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()));
     }
     add_mesh(s, path, str_(p, "name"), up, unit, mesh_origin(p, cmd)?, crease_angle)
 }
@@ -3073,7 +3073,7 @@ fn open_drawing_file(s: &mut Session, p: &Value, path: &str) -> Result<Value> {
     let mut result = open(s, &again)?;
     let joined = super::drawing_file::attach(cmd, s, path, drawing)?;
     if let Some(reply) = result.as_object_mut() {
-        reply.insert("drawing_file".into(), serde_json::to_value(joined).map_err(|e| bad(cmd, e.to_string()))?);
+        reply.insert("drawing_file".into(), solidcraft_doc::json_layout::to_value(joined).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(result)
 }

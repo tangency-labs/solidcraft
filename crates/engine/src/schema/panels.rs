@@ -1,7 +1,7 @@
 //! Strict external application-layout contracts. These are command parameters,
 //! not another persistent layout model.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::panels::*;
 
@@ -277,7 +277,7 @@ pub struct WorkspaceSelect {
     pub expected_revision: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSummary {
     pub id: WorkspaceId,
@@ -285,19 +285,19 @@ pub struct WorkspaceSummary {
     pub default_preset: String,
     pub has_remembered_layout: bool,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetReply {
     pub state: LayoutReply,
     pub workspaces: Vec<WorkspaceSummary>,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListReply {
     pub state: LayoutReply,
     pub kinds: Vec<PanelSpec>,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SaveReply {
     pub name: String,
@@ -305,20 +305,20 @@ pub struct SaveReply {
     pub state: LayoutReply,
 }
 /// `name` is the deleted layout's name as it was saved. The panels are not moved.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteReply {
     pub name: String,
     pub state: LayoutReply,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceSource {
     Remembered,
     DefaultPreset,
     Unchanged,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceReply {
     pub previous_workspace: WorkspaceId,

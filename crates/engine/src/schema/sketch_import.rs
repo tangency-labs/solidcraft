@@ -21,7 +21,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_io::{AirfoilFormat, MAX_AIRFOIL_BYTES, MAX_DRAWING_BYTES};
 
@@ -606,7 +606,7 @@ impl<'de> Deserialize<'de> for AirfoilFormatParam {
 }
 
 /// What `sketch.insert_airfoil` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct AirfoilInserted {
     /// The sketch the section went into, by feature id.
     pub sketch: u64,
@@ -647,7 +647,7 @@ pub struct AirfoilInserted {
 }
 
 /// What `sketch.insert_dxf` and `sketch.insert_svg` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawingInserted {
     /// The sketch the drawing went into, by feature id.
     pub sketch: u64,
@@ -684,7 +684,7 @@ pub struct DrawingInserted {
 }
 
 /// One DXF layer of a per-layer 3D import.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InsertedLayer {
     /// The layer's name in the file.
     pub layer: String,
@@ -696,7 +696,7 @@ pub struct InsertedLayer {
 
 /// The group an insert with `group: true` made: its id, with the axis and origin `sketch.group.make`
 /// also replies with.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InsertedGroup {
     /// The group's id.
     pub id: String,
@@ -708,7 +708,7 @@ pub struct InsertedGroup {
 }
 
 /// A sketch's solve, as the sketch commands report it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchSolve {
     /// Whether the solve kept the sketch's orientation.
     pub solved: bool,
@@ -807,7 +807,7 @@ fn dxf_join<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
 }
 
 /// What `sketch.export_dxf` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExportDxfResult {
     #[serde(flatten)]
     pub exported: DxfExported,
@@ -820,7 +820,7 @@ pub struct ExportDxfResult {
 }
 
 /// Where the DXF went.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum DxfExported {
     /// With a `path`: the file was written.
@@ -882,7 +882,7 @@ fn svg_units_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `sketch.export_svg` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExportSvgResult {
     #[serde(flatten)]
     pub exported: SvgExported,
@@ -895,7 +895,7 @@ pub struct ExportSvgResult {
 }
 
 /// Where the SVG went.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum SvgExported {
     /// With a `path`: the file was written.
@@ -975,7 +975,7 @@ fn drawing_format_schema(_: &mut SchemaGenerator) -> Schema {
 /// size is read at 96 dpi. The box is in SolidCraft's y-up coordinates, so a file whose y axis
 /// points down (an SVG) comes back turned over: a viewBox `0 0 20 10` at 1 mm per unit is
 /// `min: [0, -10]`, `max: [20, 0]`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawingBox {
     /// The box's lower left corner, `[x, y]` in mm.
     pub min: [f64; 2],
@@ -989,7 +989,7 @@ pub struct DrawingBox {
 
 /// What `sketch.drawing_bounds` returns: the box around the drawing's geometry, and the SVG
 /// sheet's box when the file has a sheet.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawingBoundsResult {
     #[serde(flatten)]
     pub drawing: DrawingBox,

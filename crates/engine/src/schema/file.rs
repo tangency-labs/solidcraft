@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
@@ -240,7 +240,7 @@ pub(crate) fn step_edition(value: Option<&Value>) -> Result<Option<Ap242Edition>
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PmiWritten {
     /// Datums written, each with its datum feature.
     pub datums: usize,
@@ -465,7 +465,7 @@ pub enum MeshUrisParam {
 
 /// What a robot export (URDF, MJCF, SDF with its kinematics) did with the design's joints and
 /// linked designs.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RobotExportReport {
     /// The joints that came out of expanded linked designs (`expand_linked`).
     pub expanded: Vec<ExpandedJointReport>,
@@ -479,7 +479,7 @@ pub struct RobotExportReport {
 }
 
 /// A joint of an expanded linked design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExpandedJointReport {
     /// The element's name in the file.
     pub name: String,
@@ -493,7 +493,7 @@ pub struct ExpandedJointReport {
 }
 
 /// A joint a robot file leaves out or holds fixed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SkippedJointReport {
     /// The joint's name in its design.
     pub joint: String,
@@ -503,7 +503,7 @@ pub struct SkippedJointReport {
 }
 
 /// A component the file holds as one welded block.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct WeldedComponentReport {
     /// The component's name, or the link's.
     pub component: String,
@@ -1292,7 +1292,7 @@ impl<'de> Deserialize<'de> for ExportParams {
 }
 
 /// What `file.export_step`, `file.export_stl`, `file.export_3mf` and `file.export_obj` return.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExportResult {
     /// The file written.
     pub path: String,
@@ -1337,7 +1337,7 @@ pub struct ExportResult {
 }
 
 /// What `file.export_urdf` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UrdfExportResult {
     /// The `.urdf` file written.
     pub path: String,
@@ -1366,7 +1366,7 @@ pub struct UrdfExportResult {
 }
 
 /// What `file.export_mjcf` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MjcfExportResult {
     /// The `.xml` file written.
     pub path: String,
@@ -1395,7 +1395,7 @@ pub struct MjcfExportResult {
 }
 
 /// What `file.export_sdf` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SdfExportResult {
     /// The model folder written.
     pub path: String,
@@ -1874,7 +1874,7 @@ pub struct SvgPlacement {
 }
 
 /// Another SolidCraft that has the design open, from its lock file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenElsewhere {
     /// The computer's name.
     pub host: String,
@@ -1887,7 +1887,7 @@ pub struct OpenElsewhere {
 }
 
 /// The desktop window reused an open tab. The counts describe the design in memory.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ReusedDesign {
     /// The file the tab has open.
     pub path: String,
@@ -1913,7 +1913,7 @@ pub struct ReusedDesign {
 }
 
 /// What `doc.open` returns when it loads a design from its file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenedDesign {
     /// The file opened.
     pub path: String,
@@ -1965,7 +1965,7 @@ pub struct OpenedDesign {
 
 /// What a signature check found: the reply of `file.verify`, and part of `doc.open`'s when it
 /// verified the design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SignatureReport {
     /// `unsigned`, `valid`, `not_covered`, `invalid` or `unsupported`.
     pub status: String,
@@ -1980,7 +1980,7 @@ pub struct SignatureReport {
 }
 
 /// One signed save, as a signature check reports it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SignatureRecord {
     /// `ed25519` for a COSE record, `openpgp` for a GnuPG one.
     pub method: String,
@@ -2011,7 +2011,7 @@ pub struct VerifyParams {
 }
 
 /// `file.verify`'s reply: the path checked and what verification found.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct VerifyResult {
     pub path: String,
     #[serde(flatten)]
@@ -2024,7 +2024,7 @@ pub struct VerifyResult {
 pub struct GpgKeysParams {}
 
 /// `file.gpg_keys`'s reply: the GnuPG keys a save can sign with.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GpgKeysResult {
     /// Whether GnuPG was found on this computer.
     pub available: bool,
@@ -2032,7 +2032,7 @@ pub struct GpgKeysResult {
 }
 
 /// One GnuPG secret key, as `file.gpg_keys` lists it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GpgKeyInfo {
     /// The primary key's fingerprint, uppercase hex.
     pub fingerprint: String,
@@ -2045,7 +2045,7 @@ pub struct GpgKeyInfo {
 }
 
 /// What `doc.open` says about a design a newer SolidCraft saved.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct NewerFileReport {
     /// The design file format it was saved in.
     pub format: u32,
@@ -2061,7 +2061,7 @@ pub struct NewerFileReport {
 
 /// What `doc.open` returns for a `.dxf` or `.svg` drawing: what `sketch.insert_dxf` or
 /// `sketch.insert_svg` returned for it, and the new design's.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenedDrawing {
     /// The sketch that holds the drawing.
     pub sketch: u64,
@@ -2087,7 +2087,7 @@ pub struct OpenedDrawing {
 }
 
 /// What `doc.open` returns for a point cloud file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenedPointCloud {
     /// The file opened.
     pub path: String,
@@ -2112,7 +2112,7 @@ pub struct OpenedPointCloud {
 }
 
 /// What `doc.open` returns for a STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ or glTF file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenedFile {
     /// The file opened.
     pub path: String,
@@ -2185,7 +2185,7 @@ pub struct OpenedFile {
 }
 
 /// What `doc.open` returns: the shape depends on the kind of file opened.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum OpenResult {
     /// A SolidCraft design.
@@ -2204,7 +2204,7 @@ pub enum OpenResult {
 
 /// What `doc.open` replies: what it opened and, in the desktop window, whether the design opened
 /// behind the one shown. The engine never adds `background` or `note`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OpenReply {
     #[serde(flatten)]
     pub opened: OpenResult,
@@ -2229,7 +2229,7 @@ pub struct RecoveryListParams {
 }
 
 /// One autosaved design that can be recovered.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RecoveredDesign {
     /// The entry's id, for `doc.recover` and `doc.recovery_discard`.
     pub id: String,
@@ -2250,7 +2250,7 @@ impl From<crate::recovery::Entry> for RecoveredDesign {
 }
 
 /// What `doc.recovery_list` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RecoveryListResult {
     /// The recovery folder that was read.
     #[schemars(with = "String")]
@@ -2294,7 +2294,7 @@ fn recovery_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 }
 
 /// What `doc.recover` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RecoverResult {
     /// The entry opened.
     pub id: String,
@@ -2332,7 +2332,7 @@ pub struct RecoveryDiscardParams {
 }
 
 /// What `doc.recovery_discard` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RecoveryDiscardResult {
     /// The ids deleted.
     pub discarded: Vec<String>,
@@ -2342,7 +2342,7 @@ pub struct RecoveryDiscardResult {
 }
 
 /// What `file.export` returns: what the export command of the format returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum FileExportResult {
     /// STL, OBJ, STEP, 3MF, GLB or design JSON.
@@ -2367,7 +2367,7 @@ pub struct ImportCacheClearParams {}
 #[serde(deny_unknown_fields)]
 pub struct RevertSavedParams {}
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImportCacheClearResult {
     /// Number of cached imports removed. Open designs and stand-up answers are retained.
     pub removed: usize,

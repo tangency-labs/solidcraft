@@ -5,7 +5,7 @@ use super::{
 };
 use crate::kernel::form_maths::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_feature_forms::{
     Cage, EdgeCrease, VertexCrease,
     fitting::{Fit, RootBasis},
@@ -25,13 +25,13 @@ fn name_valid(name: &str) -> bool {
     !name.is_empty() && name.len() <= 4096 && !name.contains('\0')
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamedEdge {
     pub name: String,
     pub pick: Vec3,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SupportRef {
     Face { body: BodyName, name: String, pick: Vec3 },
@@ -168,19 +168,19 @@ impl crate::walk::Walk for SupportRef {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VertexBackup {
     pub vertex: usize,
     pub previous: Option<f64>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeBackup {
     pub edge: [usize; 2],
     pub previous: Option<f64>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Matching {
     #[serde(default, skip_serializing_if = "is_false")]
@@ -202,7 +202,7 @@ pub struct Matching {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crease_ancestors: Vec<LevelSharpness>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContinuedSurface {
     depth: usize,

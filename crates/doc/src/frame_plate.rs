@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 
 use crate::expr::{Kind, Value};
@@ -12,7 +12,7 @@ use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, Result};
 
 /// The particular sketch line that produced a supporting frame member. One Frame Member
 /// feature can produce many bodies with the same cap roles; a reused name is not the same line.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct PlateMember {
     pub feature: crate::FeatureId,
@@ -38,7 +38,7 @@ pub fn plate_member(doc: &Document, state: &ModelState, plane: &crate::PlaneRef)
 }
 
 /// The outline of a mounting plate, centred on its support face.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlateShape {
     Rectangle {
@@ -54,7 +54,7 @@ pub enum PlateShape {
 }
 
 /// Through holes in the plate only. The rectangular pattern always has four holes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "pattern", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlateHoles {
     #[default]

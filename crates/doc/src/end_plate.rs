@@ -3,7 +3,7 @@
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, Result, frame};
 use cad_geom::det::DetMath;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
@@ -28,7 +28,7 @@ thread_local! {
 
 /// One fitted end: the member's planar end face, the member, and its number in the plate names
 /// (`EP-1.3`), kept when other ends are removed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct End {
     pub plane: PlaneRef,
@@ -42,7 +42,7 @@ pub struct End {
 /// and kept for files: `top` (the outline's edges at z = t) is the Bottom Chamfer, `bottom` (at
 /// z = 0) the Top Chamfer; `hole_top` is the Hole Bottom Chamfer and `hole_bottom` the Hole Top
 /// Chamfer.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Chamfers {
     #[walk(length = "Corner Chamfer")]
@@ -59,7 +59,7 @@ pub struct Chamfers {
 
 /// A plate's outline in the end face's plane (from the profile's centre, along its x and y),
 /// thickness, hole diameter and chamfers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Plate {
     #[walk(length = "X0")]
@@ -87,7 +87,7 @@ pub struct Plate {
 }
 
 /// A hole's centre on the plate, and whether its slot (if any) runs along y.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Hole {
     #[walk(length = "Hole X")]
@@ -100,7 +100,7 @@ pub struct Hole {
 
 /// The face plate: its own outline, thickness, chamfers and hole diameter, and its own slot
 /// length (0 = round holes), at the type's hole positions.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct FacePlate {
     pub plate: Plate,
@@ -111,7 +111,7 @@ pub struct FacePlate {
 /// The mating surface: holes through the member face each end plate bolts to (found at each
 /// evaluation, never stored), at the type's hole positions, with their own diameter, slot length
 /// (0 = round holes) and chamfers. Never set together with a face plate.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
 pub struct Mating {
     /// The hole diameter. None: the end plate's hole diameter.
@@ -129,7 +129,7 @@ pub struct Mating {
 }
 
 /// The profile axis an end's cut tilts about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum TiltAxis {
     X,
@@ -143,7 +143,7 @@ pub enum TiltAxis {
 /// A fingerprint, not an input: it holds the profile with its dimensions as plain resolved
 /// numbers, captured when the type is made, and is not editable. So it walks nothing: no
 /// parameters, references or geometry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Variant {
     pub profile: crate::frame::MemberProfile,
@@ -947,7 +947,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
 }
 
 /// How much a [`Check`] matters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckLevel {
     Ok,
@@ -957,7 +957,7 @@ pub enum CheckLevel {
 }
 
 /// One line of a plate type's checks.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Check {
     pub level: CheckLevel,
     pub text: String,

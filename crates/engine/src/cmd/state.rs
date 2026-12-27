@@ -3,12 +3,11 @@
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::Session;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CommandState {
     /// The toggle's value, or None for a command without a single check mark.
     pub checked: Option<bool>,

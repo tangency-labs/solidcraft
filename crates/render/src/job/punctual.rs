@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{ErrorCode, JobError, Result};
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpotConeOptions {
     /// World direction FROM the source, never camera-local.
@@ -12,7 +12,7 @@ pub struct SpotConeOptions {
     pub outer_half_angle_radians: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PunctualLightOptions {
     pub position_mm: [f64; 3],

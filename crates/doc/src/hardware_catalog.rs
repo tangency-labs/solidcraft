@@ -7,7 +7,7 @@ use crate::read_thread;
 use crate::thread_forms::ThreadItem;
 
 /// The kinds of press-in hardware, in table order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareKind {
     /// A self-clinching nut: its head stands proud of the sheet on the side it is pressed in from.

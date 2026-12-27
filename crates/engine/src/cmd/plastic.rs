@@ -109,7 +109,7 @@ fn rule_info(s: &Session, r: &PlasticRule) -> RuleInfo {
 /// A reply built from its output schema's type (`schema::plastic`), so the two can't drift
 /// apart.
 fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {

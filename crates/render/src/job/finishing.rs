@@ -1,9 +1,9 @@
 //! Bounded original presentation adjustments, separate from light transport.
 //! Raw linear masters never pass through these display-oriented operations.
 use super::{ErrorCode, JobError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Finishing {
     #[serde(default, skip_serializing_if = "super::looks::LookStack::is_empty")]
@@ -79,7 +79,7 @@ impl Finishing {
         rgb
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackdropMode {
     #[default]
@@ -87,7 +87,7 @@ pub enum BackdropMode {
     Horizontal,
     Radial,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Backdrop {
     pub mode: BackdropMode,

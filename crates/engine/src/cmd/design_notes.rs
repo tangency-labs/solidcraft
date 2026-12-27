@@ -71,7 +71,7 @@ fn record(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().design_notes.record = on;
     }
     let notes = &s.doc.design_notes;
-    serde_json::to_value(DesignNotesRecord { on: notes.record, entries: notes.entries.len() }).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(DesignNotesRecord { on: notes.record, entries: notes.entries.len() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// Every entry the design keeps, oldest first.
@@ -79,7 +79,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.list";
     let DesignNotesListParams {} = none(CMD, p)?;
     let notes = &s.doc.design_notes;
-    serde_json::to_value(DesignNotesList { on: notes.record, entries: notes.entries.iter().map(Into::into).collect() })
+    solidcraft_doc::json_layout::to_value(DesignNotesList { on: notes.record, entries: notes.entries.iter().map(Into::into).collect() })
         .map_err(|e| bad(CMD, e.to_string()))
 }
 
@@ -88,7 +88,7 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.clear";
     let DesignNotesClearParams {} = none(CMD, p)?;
     let deleted = if s.doc.design_notes.entries.is_empty() { 0 } else { s.doc_mut().design_notes.clear() };
-    serde_json::to_value(DesignNotesCleared { deleted, on: s.doc.design_notes.record }).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(DesignNotesCleared { deleted, on: s.doc.design_notes.record }).map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// Write a note, dated now. It names no agent: the Assistant puts its own name on what it wrote
@@ -137,7 +137,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("there is no note {id}")));
     }
     let deleted = s.doc_mut().design_notes.delete(&ids);
-    serde_json::to_value(DesignNotesDeleted { deleted, entries: s.doc.design_notes.entries.len() }).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(DesignNotesDeleted { deleted, entries: s.doc.design_notes.entries.len() })
+        .map_err(|e| bad(CMD, e.to_string()))
 }
 
 /// A note's text, without the space around it: a note says something.
@@ -182,7 +183,7 @@ fn written(cmd: &str, s: &Session, id: u64) -> Result<Value> {
     let Some(entry) = s.doc.design_notes.entries.iter().find(|e| e.id == id) else {
         return Err(bad(cmd, format!("there is no note {id}")));
     };
-    serde_json::to_value(DesignNotesWritten { entry: entry.into() }).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(DesignNotesWritten { entry: entry.into() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The parameters of a command that takes none: an empty object, or nothing at all.

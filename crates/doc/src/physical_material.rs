@@ -16,7 +16,7 @@ const MAX_PROPERTIES_BEFORE_VERSION_3: usize = 32;
 
 /// Everything a schema 2 card adds is optional and left out when empty, so a schema 1 card
 /// saves the same bytes as before schema 2 existed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialCard {
     /// 1, or 2 when the card holds anything schema 1 can't (`needed_version`).
@@ -38,7 +38,7 @@ pub struct MaterialCard {
 
 /// Design-owned candidate data. Private storage prevents bypassing admission;
 /// validation does not certify sources, applicability or analysis capability.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(transparent)]
 pub struct ValidatedCard(MaterialCard);
 
@@ -61,7 +61,7 @@ impl<'de> Deserialize<'de> for ValidatedCard {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Family {
     Wood,
@@ -71,7 +71,7 @@ pub enum Family {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub id: String,
@@ -82,7 +82,7 @@ pub struct Source {
     pub reference: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     UserSupplied,
@@ -91,7 +91,7 @@ pub enum SourceKind {
     Illustrative,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Property {
     pub data: PropertyData,
@@ -105,7 +105,7 @@ pub struct Property {
 
 /// Schema 1's four fields are written even when empty (`null`): their bytes are in library
 /// revisions. Schema 2's fields are left out when empty.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Conditions {
     pub temperature_k: Option<f64>,
@@ -193,7 +193,7 @@ pub enum ProductForm {
 
 /// What a value promises (MatML calls it a qualifier). A and B basis are the 95 % lower
 /// confidence bounds on the 1st and 10th percentile.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Basis {
     Minimum,
@@ -211,7 +211,7 @@ pub enum Basis {
 /// `long_transverse` (across it, in the width) and `short_transverse` (through the thickness). From
 /// schema 4, `transverse` is any direction across the grain, for stock whose source doesn't tell those
 /// two apart, and `diagonal` is 45° to the rolling direction, in the plane of the sheet.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
     Axis1,
@@ -239,7 +239,7 @@ impl Direction {
 }
 
 /// A hardness scale: Brinell (HBW), Vickers (HV), Rockwell B and C (HRB, HRC), Shore A and D.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardnessScale {
     Brinell,
@@ -250,7 +250,7 @@ pub enum HardnessScale {
     ShoreD,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialAxes {
     Material123,
@@ -281,7 +281,7 @@ pub enum MaterialAxes {
 ///   `Elasticity` stays the complete stiffness.
 /// - `SecondaryModulus` and `SecondaryCompressionModulus`: the lower modulus of clad sheet once its
 ///   cladding has yielded. `Elasticity` and `CompressionModulus` hold the first, primary one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PropertyData {
     Density { kg_m3: f64 },
@@ -311,7 +311,7 @@ pub enum PropertyData {
     SecondaryCompressionModulus { pa: f64 },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "symmetry", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Elasticity {
     Isotropic {
@@ -328,13 +328,13 @@ pub enum Elasticity {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct IsotropicModuli {
     pub shear_pa: f64,
     pub bulk_pa: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct Validation {
     pub schema_version: u32,
     pub property_kinds: Vec<String>,
@@ -372,7 +372,7 @@ fn prose(value: &str, limit: usize, field: &str) -> Result<()> {
 }
 /// The name a value of one of the card's enums is saved under, such as `shore_a`.
 pub fn schema_id(value: &impl Serialize) -> String {
-    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    crate::json_layout::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 fn number(value: f64, low: f64, high: f64, field: &str) -> Result<()> {
     if !value.is_finite() || value < low || value > high {
@@ -914,7 +914,7 @@ pub fn admit_card(value: &Value) -> Result<MaterialCard> {
     Ok(card)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct DirectionalModulus {
     pub direction: [f64; 3],
     pub axes: Option<MaterialAxes>,

@@ -212,7 +212,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         d.remove_objects(&OnSheet { notes: vec![id], ..Default::default() });
         Ok(())
     })?;
-    serde_json::to_value(DeleteResult { note: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(DeleteResult { note: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -251,7 +251,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(changed)
     })?;
     let reply = EditResult { note: ids::encode(id), changed, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Refuses `note` when it is part of its sheet's format (#3875): only a template changes that.
@@ -329,7 +329,7 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let reply = NoteResult {
         note: ids::encode(id),
         align: note.align,
-        record: serde_json::to_value(note).map_err(|e| EngineError::Other(e.to_string()))?,
+        record: solidcraft_doc::json_layout::to_value(note).map_err(|e| EngineError::Other(e.to_string()))?,
         status: status.to_string(),
         why,
         point: r.anchor.point.map(|p| [p.x, p.y, p.z]),
@@ -343,7 +343,7 @@ pub(super) fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         warnings,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// A warning when `note`'s text, reading `text`, runs off the paper of sheet `at` of `d`: its text

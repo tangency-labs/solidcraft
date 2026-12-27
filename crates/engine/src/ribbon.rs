@@ -806,7 +806,7 @@ pub fn legacy_panel(tab: &str, panel: &str) -> Option<(&'static str, &'static st
 }
 
 /// One default placement, before user customisation or responsive overflow.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, schemars::JsonSchema)]
 pub struct Placement {
     pub tab: String,
     pub group: String,

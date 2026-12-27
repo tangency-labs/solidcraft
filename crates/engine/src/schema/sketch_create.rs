@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use super::check::{located, parse_issue, whole};
@@ -91,7 +91,7 @@ pub struct CrosshairsParams {
 }
 
 /// The curves and constraints created, together with the sketch solve.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ConstructionLineResult {
     pub curves: Vec<String>,
     pub constraints: Vec<String>,
@@ -140,7 +140,7 @@ pub struct SplineRemovePointParams {
 }
 
 /// What `sketch.spline.remove_point` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplineRemovePointResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
@@ -198,7 +198,7 @@ pub struct SplineHandlesParams {
 }
 
 /// What `sketch.spline.handles` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplineHandlesResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
@@ -226,7 +226,7 @@ pub struct SplineResetHandlesParams {
 }
 
 /// What `sketch.spline.reset_handles` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplineResetHandlesResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
@@ -240,7 +240,7 @@ pub struct SplineResetHandlesResult {
 }
 
 /// What `sketch.spline.reverse` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplineReverseResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
@@ -309,7 +309,7 @@ fn spline_end_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// What `sketch.spline.insert_point` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplineInsertPointResult {
     /// The new point's id.
     pub point: String,
@@ -1259,7 +1259,7 @@ pub struct ToleranceSplineParams {
 }
 
 /// What `sketch.spline.fit_tolerance` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ToleranceSplineResult {
     /// The new curve's id, as a list (as other drawing commands return it).
     pub curves: Vec<String>,
@@ -1439,7 +1439,7 @@ fn curves_required(schema: &mut Schema) {
 }
 
 /// What the creation commands return: what they made and the sketch's solve.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DrawResult {
     /// The ids of the curves made.
     pub curves: Vec<String>,
@@ -1456,7 +1456,7 @@ pub struct DrawResult {
 }
 
 /// What `sketch.slot.arc_three_point` and `sketch.slot.arc_center` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ArcSlotResult {
     #[serde(flatten)]
     pub drawn: DrawResult,
@@ -1467,7 +1467,7 @@ pub struct ArcSlotResult {
 }
 
 /// What `sketch.centerline` and `sketch.infinite` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LineTypeResult {
     /// How many lines were changed.
     pub changed: usize,
@@ -1924,7 +1924,7 @@ impl JsonSchema for EditTextParams {
 }
 
 /// The expressions behind a text's numbers, words and font family.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TextExpressions {
     /// `at`'s x.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1953,7 +1953,7 @@ pub struct TextExpressions {
 }
 
 /// One text made or changed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TextChange {
     /// The text's link id.
     pub link: String,
@@ -1968,7 +1968,7 @@ pub struct TextChange {
 }
 
 /// What `sketch.text` returns, and `sketch.edit_text` for one text.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TextResult {
     #[serde(flatten)]
     pub change: TextChange,
@@ -1984,7 +1984,7 @@ pub struct TextResult {
 }
 
 /// What `sketch.edit_text` returns for `edits`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TextEditsResult {
     /// Each edit's result, in order.
     pub edits: Vec<TextChange>,
@@ -2000,7 +2000,7 @@ pub struct TextEditsResult {
 }
 
 /// What `sketch.edit_text` returns: one text's result, or each edit's.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum EditTextResult {
     One(Box<TextResult>),

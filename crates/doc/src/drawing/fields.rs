@@ -254,7 +254,7 @@ pub fn check_block(block: &TitleBlock) -> Result<()> {
 
 /// A field's source as a block names it: `component`, `drawing`, `sheet` and so on.
 fn source_name(source: Source) -> String {
-    serde_json::to_value(source).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    crate::json_layout::to_value(source).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// What a sheet's fields read: its drawing, its place among the drawing's sheets, and the component

@@ -457,7 +457,7 @@ fn line_indent(text: &str, at: usize) -> String {
 
 /// `value` pretty-printed, its lines after the first indented by `indent`.
 fn pretty_at(value: &Value, indent: &str) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_default().replace('\n', &format!("\n{indent}"))
+    solidcraft_doc::json_layout::to_pretty_json(value).unwrap_or_default().replace('\n', &format!("\n{indent}"))
 }
 
 /// Insert `"key": value` as the last member of `obj`.
@@ -467,7 +467,7 @@ fn insert_member(text: &mut String, obj: &Obj, key: &str, value: &Value) {
         Some(m) => line_indent(text, m.key_at),
         None => format!("{closing_indent}  "),
     };
-    let k = serde_json::to_string(key).unwrap_or_default();
+    let k = solidcraft_doc::json_layout::to_compact_json(key).unwrap_or_default();
     let member = format!("{k}: {}", pretty_at(value, &member_indent));
     match obj.members.last() {
         Some(last) => text.insert_str(last.val.1, &format!(",\n{member_indent}{member}")),
@@ -805,7 +805,7 @@ pub fn connect(env: &Env, exe: &str, client: &str, file: &Path) -> Result<(), St
 /// The server entry to paste into an assistant [`assistants`] does not know, in the
 /// `mcpServers` form most of them read.
 pub fn snippet(exe: &str) -> String {
-    let exe = serde_json::to_string(exe).unwrap_or_default();
+    let exe = solidcraft_doc::json_layout::to_compact_json(exe).unwrap_or_default();
     format!("{{\n  \"mcpServers\": {{\n    \"solidcraft\": {{\n      \"command\": {exe},\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}\n")
 }
 

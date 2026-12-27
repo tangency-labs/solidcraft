@@ -167,7 +167,7 @@ fn candidate(s: &Session, input: &PresetParams, command: &str) -> Result<Candida
         name: input.name.clone(),
         revision: s.revision,
         source: source.as_object().cloned().unwrap_or_default(),
-        setup: serde_json::to_value(&setup).map_err(|e| bad(command, e.to_string()))?,
+        setup: solidcraft_doc::json_layout::to_value(&setup).map_err(|e| bad(command, e.to_string()))?,
         resource_sha256: resource_id.to_string(),
         rig_projection: projection,
         status: "resolved_native_projection".into(),
@@ -201,7 +201,7 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 fn reply(command: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(command, e.to_string()))
 }
 pub(super) fn resolve(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.preset.resolve";

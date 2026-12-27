@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
-use serde::Serialize;
 
 /// The most plugins with a failure kept at once; a new one pushes out the oldest.
 pub const MAX_PLUGINS: usize = 64;
@@ -13,7 +12,7 @@ pub const MAX_MESSAGE_CHARS: usize = 4096;
 const MAX_ENTRY_CHARS: usize = 128;
 
 /// One plugin's last failed run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RunFailure {
     /// The entry (command) that failed.
     pub entry: String,

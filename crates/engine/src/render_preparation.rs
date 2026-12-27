@@ -145,7 +145,8 @@ fn finish_inner(session: &mut Session, prepared: &mut Prepared, ticket: Option<b
     captured.check_cancel().map_err(crate::render_jobs::job_error)?;
     if prepared.kind == Kind::Check {
         prepared.completed = true;
-        return serde_json::to_value(&prepared.capture.reply).map_err(|e| crate::params::bad(prepared.kind.command(), e.to_string()));
+        return solidcraft_doc::json_layout::to_value(&prepared.capture.reply)
+            .map_err(|e| crate::params::bad(prepared.kind.command(), e.to_string()));
     }
     let (status, replaced) = session
         .render_jobs

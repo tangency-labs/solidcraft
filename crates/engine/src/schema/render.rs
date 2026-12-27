@@ -1,6 +1,6 @@
 //! Environment editor commands; saved values retain the existing render setup format.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Deserialize, JsonSchema)]
@@ -20,7 +20,7 @@ fn empty_patch() -> Value {
     serde_json::json!({})
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EnvironmentResult {
     pub name: String,
     pub setup: Value,
@@ -113,13 +113,13 @@ pub struct CoatUnbindParams {
     pub target: Value,
     pub expected_revision: u64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CoatBindResult {
     pub name: String,
     pub setup: Value,
     pub geometry_and_engineering_unchanged: bool,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CoatUnbindResult {
     pub name: String,
     pub removed: bool,

@@ -77,7 +77,7 @@ pub fn write_drawing_container(drawing: &Drawing) -> Result<Vec<u8>> {
     let text = record(&mut writer, drawing)?;
     writer.part(DRAWING_PART, text.as_bytes(), true)?;
     let container = json!({"format": VERSION, "content": DRAWING_CONTENT});
-    writer.part("container.json", &serde_json::to_vec(&container).map_err(invalid)?, false)?;
+    writer.part("container.json", &solidcraft_doc::json_layout::to_compact_bytes(&container).map_err(invalid)?, false)?;
     writer.finish()
 }
 

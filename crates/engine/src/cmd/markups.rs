@@ -773,7 +773,7 @@ fn row(s: &Session, st: &ModelState, m: &Markup) -> Value {
         "status": m.status.word(),
         "note": m.note(),
         "thread": thread,
-        "anchor": serde_json::to_value(named_now(s, &m.anchor)).unwrap_or(Value::Null),
+        "anchor": solidcraft_doc::json_layout::to_value(named_now(s, &m.anchor)).unwrap_or(Value::Null),
         "found": found(s, st, &m.anchor).to_value(),
         "images": images,
         "by": m.by,
@@ -781,7 +781,7 @@ fn row(s: &Session, st: &ModelState, m: &Markup) -> Value {
         "changed": m.changed,
     });
     if let Some(view) = &m.view {
-        v["view"] = serde_json::to_value(view).unwrap_or(Value::Null);
+        v["view"] = solidcraft_doc::json_layout::to_value(view).unwrap_or(Value::Null);
     }
     if let Some(o) = &m.outcome {
         v["outcome"] = json!({"by": o.by, "reason": o.reason, "at": o.at});
@@ -856,7 +856,7 @@ fn markup_add(s: &mut Session, p: &Value) -> Result<Value> {
         "markup": id,
         "guid": guid,
         "set": path,
-        "anchor": serde_json::to_value(&anchor).unwrap_or(Value::Null),
+        "anchor": solidcraft_doc::json_layout::to_value(&anchor).unwrap_or(Value::Null),
         "found": found(s, &st, &anchor).to_value(),
     }))
 }

@@ -106,7 +106,7 @@ fn helix(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::Helix { .. }), |st, _, src| report(st, src))?,
     };
-    serde_json::to_value(HelixResult {
+    solidcraft_doc::json_layout::to_value(HelixResult {
         made,
         turns: placed.turns,
         pitch: placed.pitch,

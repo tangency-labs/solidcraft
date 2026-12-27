@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// A revision row, by its id as `drawing.inspect` lists it.
@@ -125,7 +125,7 @@ pub struct RevisionDeleteParams {
 }
 
 /// The design a revision was issued from: both parts opaque text from the version history.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct VersionResult {
     pub path: String,
     pub change: String,
@@ -194,7 +194,7 @@ pub struct TagDeleteParams {
 }
 
 /// One revision tag.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct TagResult {
     pub tag: String,
     pub row: String,
@@ -208,7 +208,7 @@ pub struct TagResult {
 }
 
 /// One row, as the revision table shows it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RowResult {
     pub row: String,
     pub revision: String,
@@ -223,7 +223,7 @@ pub struct RowResult {
 }
 
 /// What the revision commands return.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RevisionsResult {
     /// The row added, changed or deleted.
     #[serde(skip_serializing_if = "Option::is_none")]

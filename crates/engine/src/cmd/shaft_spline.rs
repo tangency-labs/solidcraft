@@ -472,7 +472,7 @@ fn add_spline(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut reply = add_feature(s, p, kind)?;
     if let Some(planned) = &planned {
-        let numbers = serde_json::to_value(feature_numbers(&asked, planned)).map_err(|e| EngineError::Other(e.to_string()))?;
+        let numbers = solidcraft_doc::json_layout::to_value(feature_numbers(&asked, planned)).map_err(|e| EngineError::Other(e.to_string()))?;
         if let (Some(out), Value::Object(more)) = (reply.as_object_mut(), numbers) {
             out.extend(more);
         }

@@ -1171,7 +1171,7 @@ const HANDLES_PICK: &str = "joint_handles_pick";
 /// itself only lists the component. The handles check that the pick still names the part the
 /// panel moves and fall back to the component when it doesn't.
 pub(crate) fn remember_pick(d: &mut Dialog, picks: &[Sel]) {
-    if let Ok(value) = serde_json::to_value(picks) {
+    if let Ok(value) = solidcraft_engine::doc::json_layout::to_value(picks) {
         d.extra.insert(HANDLES_PICK.into(), value);
     }
 }

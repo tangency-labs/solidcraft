@@ -1,7 +1,7 @@
 //! Contract and reply types for `inspect.machinability` in `cmd/machinability.rs` (#24119).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::types::{Direction3, StringList};
 
@@ -11,7 +11,7 @@ use super::types::{Direction3, StringList};
 /// stage 1 approximates with the same six cardinal directions as `3plus2` (a face no cardinal
 /// direction reaches is reported). (No doc on the variants: they would make the schema a `oneOf`
 /// of constants instead of a plain `enum`.)
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub enum Machine {
     #[default]
     #[serde(rename = "3axis")]
@@ -64,7 +64,7 @@ pub struct MachinabilityParams {
 }
 
 /// What a finding is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueKind {
     /// An inside corner with no radius along a setup: no round cutter cuts it.
@@ -84,7 +84,7 @@ pub enum IssueKind {
 }
 
 /// How much a finding matters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     /// The part cannot be milled as it is.
@@ -94,7 +94,7 @@ pub enum Severity {
 }
 
 /// A face of a body, by its record index (the index `body_topology` and the picks use).
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FaceRef {
     /// The body's name.
     pub body: String,
@@ -104,7 +104,7 @@ pub struct FaceRef {
 
 /// A face the undercut test did not judge: only planes and cylinders are judged, so a face on
 /// any other surface is neither reached nor an undercut.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UnjudgedFace {
     /// The body's name.
     pub body: String,
@@ -119,7 +119,7 @@ pub struct UnjudgedFace {
 }
 
 /// One finding.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Issue {
     /// What it is.
     pub kind: IssueKind,
@@ -158,7 +158,7 @@ pub struct Issue {
 }
 
 /// The inside radii of one size.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RadiusGroup {
     /// The radius in mm, to a thousandth.
     pub radius_mm: f64,
@@ -179,7 +179,7 @@ pub struct RadiusGroup {
 }
 
 /// A radius that alone forces the smallest cutter.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OrphanRadius {
     /// The radius in mm.
     pub radius_mm: f64,
@@ -196,7 +196,7 @@ pub struct OrphanRadius {
 }
 
 /// The cutters the radii ask for.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ToolRationalization {
     /// The distinct shop cutters the radii are matched to, smallest first.
     pub required_tools_mm: Vec<f64>,
@@ -207,7 +207,7 @@ pub struct ToolRationalization {
 }
 
 /// The findings counted.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Summary {
     /// All findings.
     pub total_issues: usize,
@@ -237,7 +237,7 @@ pub struct Summary {
 }
 
 /// `inspect.machinability`'s reply.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Machinability {
     /// The machine judged for.
     pub machine: Machine,

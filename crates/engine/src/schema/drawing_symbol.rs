@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use solidcraft_doc::drawing::symbol::Piece;
 
@@ -200,7 +200,7 @@ pub struct PlacedInspectParams {
 }
 
 /// A symbol as the drawing has it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SymbolResult {
     pub symbol: String,
     /// The record, as the drawing saves it.
@@ -213,7 +213,7 @@ pub struct SymbolResult {
 }
 
 /// What `drawing.symbol.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EditResult {
     pub symbol: String,
     /// The fields the edit changed.
@@ -223,7 +223,7 @@ pub struct EditResult {
 }
 
 /// What `drawing.symbol.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeleteResult {
     pub symbol: String,
     /// Its placements, deleted with it.
@@ -231,7 +231,7 @@ pub struct DeleteResult {
 }
 
 /// A placement as the drawing has it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacedResult {
     pub placement: String,
     /// The record, as the drawing saves it (its angle in radians).
@@ -241,7 +241,7 @@ pub struct PlacedResult {
 }
 
 /// What `drawing.symbol.placed.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacedEditResult {
     pub placement: String,
     /// The fields the edit changed.
@@ -251,7 +251,7 @@ pub struct PlacedEditResult {
 }
 
 /// A placement as the model has it now, as `drawing.note.inspect` gives a note.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacedInspectResult {
     pub placement: String,
     /// The record, as the drawing saves it (its angle in radians).
@@ -283,7 +283,7 @@ pub struct PlacedInspectResult {
 }
 
 /// What `drawing.symbol.placed.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PlacedDeleteResult {
     pub placement: String,
 }

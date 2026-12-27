@@ -3,7 +3,7 @@
 //! the design split into part files.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::component_link::ComponentRef;
 
@@ -34,7 +34,7 @@ pub struct SplitAllParams {
 }
 
 /// A component saved as a part file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplitPart {
     /// The component, by id: linked to its part file now.
     pub component: u64,
@@ -44,7 +44,7 @@ pub struct SplitPart {
 }
 
 /// A component that stays in the design, and why.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct KeptComponent {
     pub component: u64,
     pub name: String,
@@ -52,7 +52,7 @@ pub struct KeptComponent {
 }
 
 /// What `component.split_all` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SplitAllResult {
     pub parts: Vec<SplitPart>,
     pub kept: Vec<KeptComponent>,

@@ -4,7 +4,7 @@ use super::drawing_dimension::{CandidateResult, EdgeParam};
 use super::drawing_view::ViewIdParam;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -57,13 +57,13 @@ pub struct EditParams {
 }
 
 /// A hole the circle goes through: its centre in the design frame and its radius.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct HoleResult {
     pub centre: [f64; 3],
     pub radius_mm: f64,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CircleResult {
     pub circle: String,
     pub view: String,
@@ -88,7 +88,7 @@ pub struct CircleResult {
 }
 
 /// What `drawing.center_marks.from_holes` made from the picked holes, and the new records' ids.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MadeResult {
     /// `mark` for one hole, `line` for two (a mark on each and a centre line), `circle` for more.
     pub made: String,
@@ -97,7 +97,7 @@ pub struct MadeResult {
     pub circles: Vec<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChangeResult {
     pub circle: String,
     pub changed: Vec<String>,

@@ -55,7 +55,7 @@ pub(super) fn key(app: &SolveApp) -> u64 {
     app.forms_prototype.other_preview.hash(&mut hash);
     controls::tolerance(app).map(f64::to_bits).hash(&mut hash);
     if let Some(f) = &app.session.forms_prototype {
-        serde_json::to_string(&f.profile.as_ref().map(|p| &p.source)).unwrap_or_default().hash(&mut hash);
+        solidcraft_engine::doc::json_layout::to_compact_json(&f.profile.as_ref().map(|p| &p.source)).unwrap_or_default().hash(&mut hash);
         f.editing_feature.hash(&mut hash);
         for (id, p) in &f.parts {
             id.hash(&mut hash);

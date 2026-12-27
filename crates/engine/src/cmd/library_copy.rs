@@ -207,7 +207,7 @@ fn copied_looks(appearances: &Appearances) -> Vec<(Look, usize)> {
     let looks = appearances.bodies.values().chain(appearances.faces.iter().map(|f| &f.look)).chain(appearances.components.values());
     let mut groups: BTreeMap<String, (Look, usize)> = BTreeMap::new();
     for look in looks.filter(|l| l.origin.is_some()) {
-        let key = serde_json::to_string(look).unwrap_or_default();
+        let key = solidcraft_doc::json_layout::to_compact_json(look).unwrap_or_default();
         groups.entry(key).or_insert_with(|| (look.clone(), 0)).1 += 1;
     }
     groups.into_values().collect()

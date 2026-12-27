@@ -518,7 +518,7 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 // Test counter: occurrence records examined by the overlap check (the index pass is counted by the tests).

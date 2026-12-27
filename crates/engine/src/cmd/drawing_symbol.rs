@@ -155,7 +155,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(changed)
     })?;
     let reply = EditResult { symbol: ids::encode(id), changed, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -173,7 +173,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(placements)
     })?;
     let placements = placements.iter().map(|p| ids::encode(*p)).collect();
-    serde_json::to_value(DeleteResult { symbol: ids::encode(id), placements }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(DeleteResult { symbol: ids::encode(id), placements }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
@@ -227,7 +227,7 @@ fn placed_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(changed)
     })?;
     let reply = PlacedEditResult { placement: ids::encode(id), changed, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn placed_delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -238,7 +238,7 @@ fn placed_delete(s: &mut Session, p: &Value) -> Result<Value> {
         d.remove_objects(&OnSheet { placed_symbols: vec![id], ..OnSheet::default() });
         Ok(())
     })?;
-    serde_json::to_value(PlacedDeleteResult { placement: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(PlacedDeleteResult { placement: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn placed_inspect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -263,7 +263,7 @@ fn placed_inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let (texts, fields) = title_block_text::with_values(s, &mut Tree::new(&s.doc, &state), d, at, symbol.texts(), read);
     let reply = PlacedInspectResult {
         placement: ids::encode(id),
-        record: serde_json::to_value(placed).map_err(|e| EngineError::Other(e.to_string()))?,
+        record: solidcraft_doc::json_layout::to_value(placed).map_err(|e| EngineError::Other(e.to_string()))?,
         status: status.into(),
         why,
         point: end.point.map(|p| [p.x, p.y, p.z]),
@@ -274,7 +274,7 @@ fn placed_inspect(s: &mut Session, p: &Value) -> Result<Value> {
         warnings: placed.anchor.view().map(|view| drawn_warning(s, d, view, placed.anchor.references())).unwrap_or_default(),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn missing(cmd: &str, id: u64) -> EngineError {
@@ -287,20 +287,20 @@ fn placement_missing(cmd: &str, id: u64) -> EngineError {
 
 /// `placed` as the drawing now has it.
 fn placed_answer(placed: &PlacedSymbol) -> Result<Value> {
-    let record = serde_json::to_value(placed).map_err(|e| EngineError::Other(e.to_string()))?;
+    let record = solidcraft_doc::json_layout::to_value(placed).map_err(|e| EngineError::Other(e.to_string()))?;
     let reply = PlacedResult { placement: ids::encode(placed.id), record, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// `symbol` as the drawing now has it.
 fn answer(symbol: &Symbol) -> Result<Value> {
     let reply = SymbolResult {
         symbol: ids::encode(symbol.id),
-        record: serde_json::to_value(symbol).map_err(|e| EngineError::Other(e.to_string()))?,
+        record: solidcraft_doc::json_layout::to_value(symbol).map_err(|e| EngineError::Other(e.to_string()))?,
         prompts: symbol.prompts().into_iter().map(str::to_string).collect(),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 #[cfg(test)]

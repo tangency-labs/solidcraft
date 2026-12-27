@@ -1,12 +1,12 @@
 //! `view.pick` without the app: world rays against the design's bodies.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::config::NameList;
 
 /// One world-space ray.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PickRay {
     /// Where the ray starts, in world millimetres.
@@ -75,7 +75,7 @@ pub struct ViewPickParams {
 /// (`body`, `face`, `point`, `normal`, `depth`, with `edge` or `vertex` where the ray passes
 /// through one, and `occurrence`, `occurrence_name`, `component` for a placed part's body), or
 /// with `all` a list of hits nearest first.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ViewPickResult {
     /// `rays`: the answers are of world rays, not of a view.
     pub frame: String,

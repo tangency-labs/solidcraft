@@ -10,13 +10,13 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use solidcraft_geom::prelude::*;
 
 use crate::{DocError, Expr, FeatureName, Result};
 
 /// How two members are finished where they meet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CornerType {
     #[default]
@@ -58,7 +58,7 @@ pub fn read_coped(corner: &mut CornerType, corners: &mut [CornerOverride], coped
 
 /// A member of a corner (#4003): its Frame Member (`None`, the only one taken for now: this frame's own) and its
 /// line's id, or its pair's `pair<N>`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 pub struct MemberRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<FeatureName>,
@@ -69,7 +69,7 @@ pub struct MemberRef {
 /// (#17854): the first runs through (a butt's through member, the line a crossing keeps whole, the tube an overlap
 /// leaves whole), the second makes the corner with it; of three or more, the rest keep their laying order. Read from
 /// a test build's shape too: a member as a bare id, `corner` for `kind`, and `flip` ignored.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize, solidcraft_derive::Walk)]
 #[serde(from = "RawOverride")]
 pub struct CornerOverride {
     pub members: Vec<MemberRef>,
@@ -175,7 +175,7 @@ pub struct Cut {
 
 /// How one end of a frame member's body is finished, as its Frame Member feature built it (#4003): what a cut list
 /// reads its end angles from. Coordinates are the frame's own, as its bodies'.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EndCut {
     /// Left square to its line, at the line's end.
@@ -191,7 +191,7 @@ pub enum EndCut {
 }
 
 /// A frame member's body and how its two ends are finished, [start, end] along its line as drawn.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct MemberEnds {
     /// The body's name.
     pub body: String,

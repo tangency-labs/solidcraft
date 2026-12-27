@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use solidcraft_doc::render_settings::RenderSettings;
 
@@ -148,7 +148,7 @@ fn set_schema(_: &mut SchemaGenerator) -> Schema {
 pub type SetupFields = Map<String, Value>;
 
 /// The saved setups, or one of them.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum RenderSettingsInfo {
     /// Without `name`: every saved setup, by name, and the defaults a new setup starts from.
@@ -158,7 +158,7 @@ pub enum RenderSettingsInfo {
 }
 
 /// What `render.settings.get` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenderSettingsGot {
     #[serde(flatten)]
     pub info: RenderSettingsInfo,
@@ -168,7 +168,7 @@ pub struct RenderSettingsGot {
 }
 
 /// What `render.settings.set` returns: the setup as saved.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RenderSettingsSaved {
     pub name: String,
     pub setup: SetupFields,

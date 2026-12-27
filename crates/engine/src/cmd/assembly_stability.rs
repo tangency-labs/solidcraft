@@ -133,7 +133,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         out.samples = sample_rows;
     }
 
-    serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// The assembly's centre of mass and mass (payload included) and the contacts in the world, at

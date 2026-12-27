@@ -10,7 +10,7 @@ use crate::SurfaceSheet;
 /// clone shares the sheets, and a sheet is copied only when a feature changes it
 /// ([`SurfaceSheets::get_mut`]) or puts another in its place ([`SurfaceSheets::set`]). Reads see
 /// the sheets themselves; equality, `Debug` and the serialized form are those of a list of sheets.
-#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(transparent)]
 pub struct SurfaceSheets(Vec<Arc<SurfaceSheet>>);
 

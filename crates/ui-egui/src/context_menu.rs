@@ -17,7 +17,6 @@ use crate::ui_kit::{Container, Item, Menu, MenuAnchor, Surface};
 use egui::{Pos2, Rect};
 #[cfg(test)]
 use egui::{Vec2, pos2, vec2};
-use serde::Serialize;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
@@ -29,7 +28,7 @@ use crate::SolveApp;
 pub use crate::context_menu_selection::delete;
 
 /// What a menu is about.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Target {
     /// The viewport: the selection, or empty space.

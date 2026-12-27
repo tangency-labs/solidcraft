@@ -38,7 +38,7 @@ struct LiveJob {
 }
 
 /// Transient completed-image metadata. Neither pixels nor selection enter a design or undo.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson)]
 pub struct RetainedResult {
     pub frame: solidcraft_render::job::FrameInfo,
     pub shot: Option<String>,
@@ -59,7 +59,7 @@ pub(crate) struct BatchShot {
 
 /// The shot queue (`render.batch`), as Render Progress and Cancel Render report it. Its schema
 /// is part of their replies (`schema::render_jobs`).
-#[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, schemars::JsonSchema)]
 pub struct RenderQueueState {
     /// How many of this design's jobs are still running.
     pub running: usize,

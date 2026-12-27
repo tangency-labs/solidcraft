@@ -1257,7 +1257,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         min_edge_distance: size.edge,
     };
     if let Some(o) = reply.as_object_mut() {
-        o.insert("hardware".into(), serde_json::to_value(info).map_err(|e| bad(cmd, e.to_string()))?);
+        o.insert("hardware".into(), solidcraft_doc::json_layout::to_value(info).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(reply)
 }
@@ -1757,7 +1757,7 @@ fn measure_body(s: &mut Session, p: &Value) -> Result<Value> {
         surface: [m.surface.x, m.surface.y, m.surface.z],
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 pub(crate) fn sheet_rule_name(v: &Value) -> std::result::Result<&str, &'static str> {
@@ -1854,7 +1854,8 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
         if doc.sheet.active.as_deref() == Some(name.as_str()) {
             doc.sheet.active = None;
         }
-        return serde_json::to_value(ManageRulesResult::Deleted { deleted: name, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()));
+        return solidcraft_doc::json_layout::to_value(ManageRulesResult::Deleted { deleted: name, param_warnings: Vec::new() })
+            .map_err(|e| bad(cmd, e.to_string()));
     }
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
@@ -1932,7 +1933,7 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh();
     let errors =
         s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| RuleFeatureError { feature: r.name.clone(), error: e.clone() })).collect();
-    serde_json::to_value(ManageRulesResult::Changed {
+    solidcraft_doc::json_layout::to_value(ManageRulesResult::Changed {
         rule: Box::new(RuleReply::from(&rule)),
         values: values.into(),
         errors,
@@ -2076,7 +2077,7 @@ fn rule_library(s: &mut Session, p: &Value) -> Result<Value> {
         rules,
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn list_rules(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -2087,7 +2088,7 @@ fn list_rules(s: &mut Session, _p: &Value) -> Result<Value> {
     }
     let rules = all.iter().map(|r| ListedRule { rule: r.into(), values: s.doc.rule_values(&vals, r).ok().map(Into::into) }).collect();
     let active = s.doc.sheet_rule(None).name;
-    serde_json::to_value(RulesResult { rules, active, param_warnings: Vec::new() }).map_err(|e| bad("sheet.rules", e.to_string()))
+    solidcraft_doc::json_layout::to_value(RulesResult { rules, active, param_warnings: Vec::new() }).map_err(|e| bad("sheet.rules", e.to_string()))
 }
 
 fn no_sheet_body(cmd: &str) -> EngineError {

@@ -4,14 +4,13 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use cad_values::{Seg2, Vec2};
-use serde::Serialize;
 use solidcraft_geom::Seg2Geom;
 use solidcraft_sketch::{TextStyle, paper_text_in};
 use solidcraft_viewport::MeshVisibility;
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 /// The same body and optional placement reported by `view.pick`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct BodyRef {
     pub body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -27,7 +26,7 @@ impl BodyRef {
 }
 
 /// The label printed on the image and the visible pixel its leader points to.
-#[derive(Debug, Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 pub struct LabelledBody {
     pub label: String,
     #[serde(flatten)]
@@ -36,7 +35,7 @@ pub struct LabelledBody {
 }
 
 /// All bodies shown in the design, grouped by what can be annotated in this view.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, solidcraft_derive::SerializeJson)]
 pub struct BodyLabels {
     pub labelled: Vec<LabelledBody>,
     pub unlabelled: Vec<BodyRef>,

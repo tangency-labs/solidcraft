@@ -127,7 +127,7 @@ fn dir(cmd: &str) -> Result<std::path::PathBuf> {
 }
 
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn list(_: &mut Session, p: &Value) -> Result<Value> {
@@ -210,7 +210,7 @@ fn validation(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`prove` must be true or false")),
     };
     let out = crate::schema::diagnostics::ValidationReply { mode: s.validation().into(), previous: previous.into(), proved, crossings };
-    serde_json::to_value(out).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
 }
 
 /// Proves the faces every body of the design was built with Certify Geometry off
@@ -282,7 +282,7 @@ fn profile(_: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_profile::set_enabled(on);
         out.enabled = solidcraft_profile::enabled();
     }
-    serde_json::to_value(out).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
+    solidcraft_doc::json_layout::to_value(out).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))
 }
 
 fn report_issue(s: &mut Session, p: &Value) -> Result<Value> {

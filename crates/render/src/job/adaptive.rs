@@ -2,12 +2,12 @@
 //! production budget; pilot radiance is discarded, never stopped into the final
 //! mean. Error thresholds guide allocation, not a certified convergence bound.
 use super::{ErrorCode, JobError, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Maximum independent pilot samples per pixel supported by adaptive allocation.
 pub const MAX_PILOT_SAMPLES: u32 = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AdaptiveSampling {
     pub pilot_samples: u32,
@@ -58,7 +58,7 @@ impl AdaptiveSampling {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct SamplingReport {
     pub pilot_samples_per_pixel: u32,
     pub minimum_production_samples: u32,
@@ -71,13 +71,13 @@ pub struct SamplingReport {
 
 /// Display progress for an adaptive checkpoint. Production iterations do not imply
 /// a uniform sample count: each pixel stops at its own independently chosen budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewStage {
     Pilot,
     Production,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct AdaptivePreview {
     pub stage: PreviewStage,
     pub completed: u32,

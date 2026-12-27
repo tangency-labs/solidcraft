@@ -127,7 +127,7 @@ fn group_id<'a>(cmd: &str, p: &'a Value) -> Result<&'a str> {
 }
 
 fn reply(cmd: &str, value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(value).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn group_reply(cmd: &str, made: GroupMade, dropped: Vec<String>, info: Value) -> Result<Value> {

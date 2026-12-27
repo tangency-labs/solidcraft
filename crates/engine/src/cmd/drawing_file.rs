@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 fn to_reply<T: serde::Serialize>(cmd: &str, reply: T) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A drawing file's path as given: a `.scdwg` name, at most [`MAX_PATH_BYTES`] long.

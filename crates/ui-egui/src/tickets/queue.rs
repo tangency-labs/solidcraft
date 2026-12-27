@@ -73,7 +73,7 @@ pub fn put(dir: &Path, report: &Outgoing, replaces: &[PathBuf]) -> Result<PathBu
 
 /// Record how far `report` got (filed, uploads opened or done).
 pub fn save(folder: &Path, report: &Outgoing) -> Result<(), String> {
-    let json = serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?;
+    let json = solidcraft_engine::doc::json_layout::to_pretty_bytes(report).map_err(|e| e.to_string())?;
     let tmp = folder.join("report.json.tmp");
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, folder.join("report.json")).map_err(|e| e.to_string())

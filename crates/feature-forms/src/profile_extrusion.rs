@@ -5,7 +5,7 @@ use super::pipe_network::{Chain, PathEdge};
 use super::{Cage, EdgeCrease, Result, bad};
 use cad_geom::cage_profile::{self, Extrusion, Path, Piece, Refused};
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 
 /// The sharpness that keeps an edge sharp at every level. A pipe's flat ends take it too.
@@ -15,7 +15,7 @@ pub(crate) const SHARP: f64 = 10.0;
 pub const MAX_CAGE_FACES: usize = crate::MAX_FACES / 16;
 
 /// How a profile is extruded.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExtrudeSettings {
     /// The distance along the normal of the profile's plane in mm, 0.001 to 10000 either way.

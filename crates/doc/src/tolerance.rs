@@ -1,6 +1,6 @@
 //! Semantic dimension annotations and text formatting, independent of layout, UI language and saved data.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::display_units::{MAX_DECIMALS, NumberFormat, Shown, format_number, format_value, grouped_digits};
 use crate::{DocError, Result, expr};
@@ -59,7 +59,7 @@ pub enum Indicator {
 }
 
 /// A drafting profile keeps it, so it is saved with the profile (W09d).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Repeat {
     Times,
@@ -372,7 +372,7 @@ fn signed_deviation(shown: Shown) -> String {
 /// A drawing's general tolerance (#4896): the ± a dimension with no tolerance of its own takes,
 /// stated once on the drawing. Deviations are in internal units (mm, rad), as [`Tolerance`]'s
 /// are; `unit` is the length unit the block is stated in.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum GeneralTolerance {
     #[default]
@@ -385,7 +385,7 @@ pub enum GeneralTolerance {
 }
 
 /// A length shown with `decimals` takes ±`deviation`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecimalsRow {
     pub decimals: u8,
@@ -395,7 +395,7 @@ pub struct DecimalsRow {
 /// A length shown over the row before's end (from 0 for the first row) and up to `up_to`, in the
 /// block's `unit`, takes ±`deviation` (mm). Only the last row may have no end, for every size
 /// above the one before.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RangeRow {
     pub up_to: Option<f64>,

@@ -1,6 +1,5 @@
 //! App-wide templates describe the arrangement of live views without recording design data.
 
-use serde::Serialize;
 use serde_json::{Value, json};
 use solidcraft_views::{EMPTY, MAX_POPOUTS, MAX_VIEWS, Tiles, WindowArrangement, WindowLevel, WindowOptions, WindowPlacement};
 
@@ -8,12 +7,12 @@ use crate::{SolveApp, documents, view_windows};
 
 const MAX_SETUPS: usize = 32;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 struct Setup {
     windows: Vec<SetupWindow>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 struct SetupWindow {
     views: usize,
     level: SetupLevel,
@@ -24,7 +23,7 @@ struct SetupWindow {
     tiles: Option<Value>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SetupLevel {
     Full,
@@ -42,7 +41,7 @@ impl From<SetupLevel> for WindowLevel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub(crate) struct Placement {
     pub(crate) display: Option<usize>,
     pub(crate) x: f32,
@@ -179,7 +178,7 @@ impl Setup {
 }
 
 pub(crate) fn current_snapshot(app: &SolveApp) -> Option<Value> {
-    serde_json::to_value(Setup::capture(app)).ok()
+    solidcraft_engine::doc::json_layout::to_value(Setup::capture(app)).ok()
 }
 
 fn valid_name(name: &str) -> Option<&str> {

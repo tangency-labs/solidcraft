@@ -233,7 +233,7 @@ const LOCATED: char = '\u{2}';
 /// `e`, an error deserializing a flattened `FeatureCommon`, as a deserializer's message that
 /// keeps its path, for [`parse_issue`].
 pub(crate) fn located(e: &serde_path_to_error::Error<serde_json::Error>) -> String {
-    let located = serde_json::to_string(&(error_path(e), e.inner().to_string())).unwrap_or_default();
+    let located = solidcraft_doc::json_layout::to_compact_json(&(error_path(e), e.inner().to_string())).unwrap_or_default();
     format!("{LOCATED}{located}")
 }
 

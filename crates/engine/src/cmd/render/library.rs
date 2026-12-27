@@ -38,7 +38,7 @@ pub(super) const STUDIO_PREPARE_CONTRACT: TypedContract<StudioPrepareParams> = T
 pub(super) const STUDIO_APPLY_CONTRACT: TypedContract<StudioApplyParams> = TypedContract::new();
 
 fn reply(command: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(command, e.to_string()))
 }
 
 const KINDS: &[&str] = &[

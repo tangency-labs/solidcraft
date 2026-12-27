@@ -209,8 +209,9 @@ fn defaults(s: &mut Session, p: &Value) -> Result<Value> {
     }
     changed.extend(kinds_changed(&before.kinds, &after.kinds));
     let own = s.drawing(DEFAULTS)?.auto_centres.is_some();
-    let kinds = serde_json::to_value(after.kinds).map_err(EngineError::from)?;
-    serde_json::to_value(DefaultsResult { new_views: after.new_views, kinds, own, changed, param_warnings: Vec::new() }).map_err(EngineError::from)
+    let kinds = solidcraft_doc::json_layout::to_value(after.kinds).map_err(EngineError::from)?;
+    solidcraft_doc::json_layout::to_value(DefaultsResult { new_views: after.new_views, kinds, own, changed, param_warnings: Vec::new() })
+        .map_err(EngineError::from)
 }
 
 /// `drawing.auto_center_mark.hide`: the automatic mark or centre line of the view drawn at a point
@@ -337,7 +338,7 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
             let why = "not supported yet: automatic centre marks on a view of another design".to_string();
             for edge in &rule.exclude {
                 exclusions.push(ExclusionResult {
-                    reference: serde_json::to_value(edge).map_err(|e| EngineError::Other(e.to_string()))?,
+                    reference: solidcraft_doc::json_layout::to_value(edge).map_err(|e| EngineError::Other(e.to_string()))?,
                     status: "unmeasurable".into(),
                     why: Some(why.clone()),
                     exact: false,
@@ -350,7 +351,7 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
             for (edge, r) in rule.exclude.iter().zip(resolved) {
                 let (status, why, candidates) = status_words(r.status);
                 exclusions.push(ExclusionResult {
-                    reference: serde_json::to_value(edge).map_err(|e| EngineError::Other(e.to_string()))?,
+                    reference: solidcraft_doc::json_layout::to_value(edge).map_err(|e| EngineError::Other(e.to_string()))?,
                     status: status.into(),
                     why,
                     exact: r.exact,
@@ -397,13 +398,13 @@ fn answer(s: &Session, cmd: &str, id: u64, changed: bool) -> Result<Value> {
             }
         }
     }
-    serde_json::to_value(RuleResult {
+    solidcraft_doc::json_layout::to_value(RuleResult {
         view: ids::encode(id),
         enabled: view.centre_marks.is_some(),
         exclusions,
         changed,
         reason,
-        kinds: view.centre_marks.as_ref().map(|_| serde_json::to_value(kinds)).transpose().map_err(EngineError::from)?,
+        kinds: view.centre_marks.as_ref().map(|_| solidcraft_doc::json_layout::to_value(kinds)).transpose().map_err(EngineError::from)?,
         own_kinds: view.centre_marks.as_ref().is_some_and(|rule| rule.kinds.is_some()),
         bolt_circles: circles,
         no_bolt_circle: absent,

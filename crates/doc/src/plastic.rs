@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Result};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct PlasticRule {
     pub name: String,
     #[serde(default)]
@@ -116,7 +116,7 @@ impl PlasticRule {
 }
 
 /// The design's own plastic rules, the active one and the rules assigned to bodies.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct PlasticSettings {
     /// Rules made or edited in this design (a library rule edited here is copied in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -136,7 +136,7 @@ impl PlasticSettings {
 }
 
 /// A rule's values (mm, radians).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct PlasticValues {
     pub thickness: f64,
     pub nominal_radius: f64,

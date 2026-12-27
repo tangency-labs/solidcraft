@@ -359,7 +359,7 @@ impl std::fmt::Display for Undrawn {
 
 /// What a click on the model picks while no dialog or tool takes the pick: the window's selection
 /// mode (#4255, `select.mode`). The selection filter narrows it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PickMode {
     /// Faces, edges and vertices.
@@ -2378,7 +2378,7 @@ impl std::fmt::Debug for Checkpoint {
 }
 
 /// How Thickness Analysis measures wall thickness behind each face point.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, solidcraft_derive::SerializeJson, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ThicknessMethod {
     /// Ray along the face's inward normal to the opposite face (default).
@@ -2389,7 +2389,7 @@ pub enum ThicknessMethod {
 }
 
 /// A way of shading the model's faces to judge their shape (view state, not part of the design).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SurfaceAnalysis {
     /// Reflected stripes: `stripes` across the view.
@@ -2423,7 +2423,7 @@ pub enum SurfaceAnalysis {
 
 /// One plane of a Section Analysis: what lies on its normal's side is hidden, whatever the other
 /// planes keep. View state only.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct SectionPlane {
     /// Its number in the section, from 1 (`inspect.section`'s `remove` takes it).
     pub id: u64,
@@ -2545,7 +2545,7 @@ impl Session {
 
 /// One seam measured by `inspect.continuity`, where the viewport shades it: the stations it was
 /// sampled at, in world coordinates, and how it reads. View state only: the design is untouched.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct ContinuitySeam {
     /// The body the seam is an edge of.
     pub body: String,
@@ -2667,7 +2667,7 @@ pub fn on_window_thread() -> bool {
 
 /// A face Isocurve Analysis shows: the body, the picked point on the face (its face is found
 /// from it again whenever the body changes) and how many curves each way. View state only.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct IsoPick {
     pub body: String,
     pub at: Vec3,
@@ -2676,7 +2676,7 @@ pub struct IsoPick {
 
 /// A face Control Net Analysis shows: the body, the picked point on the face (its face is found
 /// from it again whenever the body changes) and what of its net is drawn. View state only.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 pub struct NetPick {
     pub body: String,
     pub at: Vec3,
@@ -2688,7 +2688,7 @@ pub struct NetPick {
 
 /// The picks and options for Curvature Comb Analysis. The sampled teeth belong to the
 /// world state they were computed from, even when this view is saved and restored.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, solidcraft_derive::SerializeJson)]
 pub struct CombView {
     pub picks: Vec<CombPick>,
     /// Teeth per curve.
@@ -2751,7 +2751,7 @@ pub struct CombBodyPick {
 }
 
 /// A curve Curvature Comb Analysis shows, as it was picked (found again whenever it is drawn).
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CombPick {
     /// A sketch curve.
@@ -9242,7 +9242,7 @@ impl Session {
     /// `inspect.measure` with `items`); errors come back as
     /// `{"error": …}`.
     pub fn measure_items(&self, items: &[Sel]) -> Value {
-        let v = serde_json::to_value(items).unwrap_or(Value::Null);
+        let v = solidcraft_doc::json_layout::to_value(items).unwrap_or(Value::Null);
         cmd::measure_items(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
     }
 

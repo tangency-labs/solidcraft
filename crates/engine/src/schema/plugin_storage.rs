@@ -1,6 +1,6 @@
 //! Typed contracts for the `storage.*` commands: the data a plugin keeps in a design.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Read a plugin's data in the open design. A plugin reads its own and leaves `plugin` out.
@@ -13,7 +13,7 @@ pub struct StorageGetParams {
 }
 
 /// One of a plugin's files in the design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BlobInfo {
     pub name: String,
     /// A file the plugin can make again, which a save may drop.
@@ -22,7 +22,7 @@ pub struct BlobInfo {
 }
 
 /// A plugin's data in the open design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StorageData {
     pub plugin: String,
     /// The plugin's name as its data records it ("" when unknown).
@@ -60,7 +60,7 @@ pub struct StoragePatchParams {
 }
 
 /// What a write left.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StorageWritten {
     pub plugin: String,
     /// The format the data is now saved in: the running plugin's.
@@ -77,7 +77,7 @@ pub struct StorageDeleteBlobParams {
 }
 
 /// What `storage.delete_blob` did.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BlobDeleted {
     pub name: String,
     /// False when there was no such file.
@@ -90,7 +90,7 @@ pub struct BlobDeleted {
 pub struct StorageListParams {}
 
 /// Whether the plugin that keeps some data can change it here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DataStatus {
     /// The plugin is installed, on, and writes this format.
@@ -107,7 +107,7 @@ pub enum DataStatus {
 }
 
 /// One plugin's data in the open design, and whether that plugin can change it here.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StoredPlugin {
     pub plugin: String,
     /// The plugin's name: the installed plugin's, else the one its data records, else its id.
@@ -127,7 +127,7 @@ pub struct StoredPlugin {
 }
 
 /// The plugins that keep data in the open design.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StorageList {
     pub plugins: Vec<StoredPlugin>,
 }

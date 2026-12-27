@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, Extreme, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
@@ -912,7 +912,7 @@ pub struct SnapsParams {
 }
 
 /// One place a dragged dimension's text snaps to (#29986).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SnapResult {
     /// How far across its line (along `unit` turned a quarter left), or along it, from the sheet's
     /// lower-left corner, in paper mm, for its text's centre.
@@ -928,7 +928,7 @@ pub struct SnapResult {
 }
 
 /// What `drawing.dimension.snaps` answers: where a dimension's text snaps while it is dragged.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SnapsResult {
     pub dimension: String,
     /// The unit direction of its line on the sheet; none when it has no snaps.
@@ -1096,7 +1096,7 @@ pub struct SpacingParams {
 }
 
 /// What `drawing.dimension_spacing.set` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SpacingResult {
     /// The spacing the drawing places new dimensions at now, in millimetres.
     pub spacing: Value,
@@ -1109,7 +1109,7 @@ pub struct SpacingResult {
 }
 
 /// What `drawing.dimension.edit` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct EditResult {
     pub dimension: String,
     /// The fields the edit changed.
@@ -1120,7 +1120,7 @@ pub struct EditResult {
 
 /// One of the things an ambiguous reference's name finds, or a lead a lost one lists: as it stands,
 /// a repair's pick.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateResult {
     /// An edge, as `{body, index}` names it.
@@ -1132,7 +1132,7 @@ pub enum CandidateResult {
 }
 
 /// One of a chain's or a set's members as the model has it now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MemberResult {
     /// Model millimetres: an ordinate set's negative for a target before its origin.
     pub value: f64,
@@ -1140,7 +1140,7 @@ pub struct MemberResult {
 }
 
 /// An arrowhead of a dimension on its sheet.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ArrowResult {
     /// Its tip: paper millimetres from the sheet's lower-left corner.
     pub tip: [f64; 2],
@@ -1155,7 +1155,7 @@ pub struct ArrowResult {
 /// Where a dimension's parts sit on its view's sheet, in paper millimetres from the sheet's lower-left
 /// corner (the frame of `drawing.scene`): its lines as laid out, before an arrowhead stops one at its
 /// base. The ink, a descender included, is in `drawing.scene`'s `objects[].bounds_mm`.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DimensionLayoutResult {
     /// Each from near what it measures to past the dimension line; a chain's shared one once.
     pub extension_lines: Vec<Vec<[f64; 2]>>,
@@ -1169,7 +1169,7 @@ pub struct DimensionLayoutResult {
 }
 
 /// A dimension as the model has it now.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DimensionResult {
     pub dimension: String,
     pub view: String,

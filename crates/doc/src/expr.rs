@@ -20,7 +20,7 @@ const MAX_ARGS: usize = 64;
 /// An expression a feature holds, as the user wrote it (`2 * width + 5 mm`): kept as text and
 /// evaluated with the design's parameters. It is saved as a plain string, and reads as one
 /// (`&expr` is a `&str`); it changes only as a whole (`*expr = new.into()`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Expr(String);
 
@@ -106,7 +106,7 @@ impl PartialEq<String> for Expr {
 }
 
 /// What an expression must evaluate to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Length,

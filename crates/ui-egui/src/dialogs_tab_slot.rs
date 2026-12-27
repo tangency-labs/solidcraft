@@ -337,7 +337,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let stored: Vec<&str> = picks.iter().map(|p| p.body.0.as_str()).collect();
             input.items = world_names(&stored, &bodies).into_iter().map(|name| Sel::Body { name }).collect();
         }
-        extra.insert(list.into(), serde_json::to_value(picks).unwrap_or_default());
+        extra.insert(list.into(), solidcraft_engine::doc::json_layout::to_value(picks).unwrap_or_default());
     }
     extra.insert("next_plate_key".into(), json!(next_plate_key));
     Some((Kind::TabSlot(t), inputs, extra))

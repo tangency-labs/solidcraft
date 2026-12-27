@@ -211,7 +211,7 @@ struct Piece {
 /// Which end of a dimension line an arrow is at, by what the dimension measures and not by where it
 /// is drawn: the first is at the first thing it names (a baseline set's origin, the link's earlier
 /// point in a chain), and on a radius or a diameter at the rim nearest its text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LineEnd {
     First,

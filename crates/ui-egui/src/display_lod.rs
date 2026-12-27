@@ -156,7 +156,7 @@ struct Job {
 }
 
 /// What the refinement holds now (`ui.inspect` → `display_lod`).
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, solidcraft_derive::SerializeJson)]
 pub(crate) struct Stats {
     /// Bodies drawn finer than the chosen level.
     pub refined_bodies: usize,

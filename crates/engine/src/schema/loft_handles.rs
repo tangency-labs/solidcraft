@@ -3,7 +3,7 @@
 //! its schema.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 /// `solid.loft.handles` and `surface.loft.handles`: what the app draws to edit a loft's shape,
@@ -48,7 +48,7 @@ fn loft_params_schema(_: &mut SchemaGenerator) -> Schema {
 /// lies on no one curve) and the fraction of that curve's parameter there; at a joint between two
 /// curves, the point as the start of the curve that follows, and `before` as the end of the curve
 /// before it.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LoftHandlePoint {
     /// The point, mm, where the viewport draws it (through the loft's component placement).
     pub at: [f64; 3],
@@ -64,7 +64,7 @@ pub struct LoftHandlePoint {
 }
 
 /// A point as a point of one sketch curve.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LoftHandleLabel {
     /// The sketch curve's id.
     pub curve: String,
@@ -73,7 +73,7 @@ pub struct LoftHandleLabel {
 }
 
 /// A section's outline as a polyline.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LoftHandleSection {
     /// Its points, each placed on its curve.
     pub outline: Vec<LoftHandlePoint>,
@@ -85,7 +85,7 @@ pub struct LoftHandleSection {
 }
 
 /// A connector the loft shows.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LoftHandleConnector {
     /// Its place in the loft's `connectors`; `null` for a pair of vertices the loft pairs by
     /// itself.
@@ -97,7 +97,7 @@ pub struct LoftHandleConnector {
 }
 
 /// The arrows at the first or the last section.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LoftHandleEnd {
     /// On the section: the middle of its first curve as the loft takes it.
     pub foot: LoftHandlePoint,
@@ -130,7 +130,7 @@ pub struct LoftHandleEnd {
 /// The reply of `solid.loft.handles` and `surface.loft.handles` ([`solidcraft_doc::LoftHandles`]):
 /// points and directions where the viewport draws them, through the placement the loft's
 /// component is shown at.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LoftHandles {
     /// Each section's outline, in order.
     pub sections: Vec<LoftHandleSection>,

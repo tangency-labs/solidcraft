@@ -165,7 +165,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     });
                 }
                 if ui_kit::icon_label_button(ui, solidcraft_ui_text::tr_label("Copy JSON"), "copy", true, false).clicked() {
-                    ctx.copy_text(serde_json::to_string_pretty(v).unwrap_or_default());
+                    ctx.copy_text(solidcraft_engine::doc::json_layout::to_pretty_json(v).unwrap_or_default());
                 }
             }
         });

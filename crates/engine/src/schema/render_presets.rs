@@ -4,7 +4,7 @@
 //! unknown keys.
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// `set`'s default: no change to the setup.
@@ -127,13 +127,13 @@ fn adaptive_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Both quality command projections; each serialized branch retains its existing fields.
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum QualityResult {
     Gpu(QualityPlan),
     Cpu(CpuQualityPlan),
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CpuQualityPlan {
     pub id: String,
     pub name: Option<String>,
@@ -153,18 +153,18 @@ pub struct CpuQualityPlan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CpuQualityOptions {
     pub progressive: CpuProgressive,
     #[schemars(schema_with = "budget_schema")]
     pub budget: solidcraft_render::job::CpuBudget,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CpuProgressive {
     pub samples_per_pixel: u32,
     pub seed: u32,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CpuQualityContext {
     #[schemars(schema_with = "budget_schema")]
     pub minimum_budget: solidcraft_render::job::CpuBudget,
@@ -173,7 +173,7 @@ pub struct CpuQualityContext {
 }
 
 /// What `render.preset.resolve` and `render.preset.apply` return: the fitted studio.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StudioComposition {
     /// The native studio.
     pub id: String,
@@ -216,7 +216,7 @@ pub struct StudioComposition {
 }
 
 /// What `render.quality.prepare` returns: the fixed budget, to give to the render commands.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct QualityPlan {
     /// The quality profile.
     pub id: String,
@@ -248,14 +248,14 @@ pub struct QualityPlan {
 }
 
 /// The image size of a quality budget (pixels).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct QualitySize {
     pub width: u32,
     pub height: u32,
 }
 
 /// The GPU path tracer's options of a quality budget.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct QualityOptions {
     /// Samples per pixel: 1 to 4096.
     pub samples: u32,

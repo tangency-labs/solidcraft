@@ -10,7 +10,7 @@
 //! space its other 3D curves are drawn in.
 
 use cad_values::{Vec2, Vec3};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
 
@@ -18,7 +18,7 @@ use crate::model::{CurveKind, Result, Sketch, SketchError};
 pub const MAX_EQUATION_TEXT: usize = 1024;
 
 /// What the variable of an equation curve is in its formulas (#9333).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VariableUnit {
     /// A plain number: a range with units is converted to numbers in the curve's defaults.
@@ -49,7 +49,7 @@ impl VariableUnit {
 /// says otherwise. Plain angles read degrees unless `radians_trig` preserves the older radians
 /// convention. A formula's result without a unit is in the design's length unit. A `z` formula
 /// (#12662) lifts the curve off the plane into a 3D curve.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct EquationCurve {
     /// The fit point spline it places (a curve id of the sketch), or the drawn 3D curve it
     /// places when it has a `z` formula (a wire id of the sketch).

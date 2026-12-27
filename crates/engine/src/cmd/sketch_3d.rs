@@ -124,7 +124,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// A command's reply as JSON: built from the type its output schema describes, so the two can't
 /// drift apart.
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The `points` of a 3D drawing command as given (each `[x, y, z]` or `{x, y, z}`, checked by

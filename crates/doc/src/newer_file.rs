@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use solidcraft_format::newer::{leave_out_unreadable, looks_default, read_around, short};
 
@@ -48,7 +48,7 @@ const CONTAINER_ONLY: [&str; 6] = ["step_blob", "mesh_blob", "image_blob", "poin
 const MAX_CLOUD_TRIES: usize = 1_000;
 
 /// A feature as a newer build wrote it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(transparent)]
 pub struct RawFeature(pub Box<Value>);
 

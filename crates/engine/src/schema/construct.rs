@@ -6,7 +6,7 @@
 //! is refused when the feature is evaluated, which fails the command.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
@@ -348,7 +348,7 @@ pub struct ConstructAutoParams {
 
 /// What `construct.plane`, `construct.axis` and `construct.point` return: the feature, and the
 /// method they chose.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ConstructAutoResult {
     /// The id of the CONSTRUCT command whose method was used (`construct.plane.midplane`…).
     pub method: String,

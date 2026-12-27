@@ -1,6 +1,6 @@
 //! Input and output schemas for explicit plugin inspection and execution.
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -9,7 +9,7 @@ pub struct InspectParams {
     /// Package folder containing plugin.json and its component; subject to the caller's file scope.
     pub path: String,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InspectResult {
     pub manifest: crate::plugin::Manifest,
     /// Required capabilities and the optional capabilities this host supports; grants no permissions.
@@ -51,7 +51,7 @@ pub struct RunParams {
     #[serde(default)]
     pub preview: bool,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditParams {
     pub plugin: String,
@@ -59,25 +59,25 @@ pub struct EditParams {
     #[serde(default = "empty_params")]
     pub params: Value,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FormGuard {
     pub document_id: String,
     pub revision: u64,
 }
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FormRequest {
     pub plugin: String,
     pub entry: String,
     pub params: Value,
 }
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FormFieldError {
     InvalidValue { reason: String },
     MissingPick,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct FormValidation {
     pub revision: u64,
     pub changed: bool,
@@ -86,13 +86,13 @@ pub struct FormValidation {
 fn empty_params() -> Value {
     Value::Object(Default::default())
 }
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PluginMessage {
     pub level: craft_plugin::LogLevel,
     pub message: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RunResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forms: Vec<FormRequest>,
@@ -117,7 +117,7 @@ pub struct RunResult {
 
 /// A view command a plugin called, for the window to apply after the run lands.
 /// The last one in call order is the only one kept.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginView {
     /// `view.fit`: frame the model, keeping the view direction.
@@ -144,7 +144,7 @@ pub struct MeshParams {
 fn mesh_tolerance() -> f64 {
     0.05
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MeshResult {
     pub body: String,
     pub component: u64,
@@ -158,13 +158,13 @@ pub struct MeshResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListParams {}
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListedPlugin {
     pub manifest: crate::plugin::Manifest,
     pub commands: Vec<String>,
     pub disabled: bool,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ListResult {
     pub plugins: Vec<ListedPlugin>,
     /// The installed, enabled importers: the files `doc.open` and `file.import` open with them.
@@ -181,7 +181,7 @@ pub struct ListResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewParams {}
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PreviewResult {
     /// True while a plugin dialog's live preview runs the entry on a scratch design that is
     /// thrown away; false in a run whose result is kept.
@@ -193,7 +193,7 @@ pub struct PreviewResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LastFailureParams {}
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct LastFailureResult {
     /// The calling plugin's last failed run, until a run of it succeeds; null when there is none
     /// or when no plugin run is under way.
@@ -210,7 +210,7 @@ pub struct ToolsParams {
     #[serde(default)]
     pub name: Option<String>,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ToolsResult {
     /// One tool per entry of every installed, enabled plugin, sorted by name.
     pub tools: Vec<PluginTool>,
@@ -218,7 +218,7 @@ pub struct ToolsResult {
     pub param_warnings: Vec<String>,
 }
 /// What a plugin tool does when it is called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginToolKind {
     /// A command entry: called as the `<plugin>.<entry>` command with the entry's inputs, one
@@ -231,7 +231,7 @@ pub enum PluginToolKind {
 }
 /// One installed plugin entry as a tool. Every text field except `name`, `plugin` and `entry`
 /// comes from the plugin's own manifest: plugin text, not SolidCraft's.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PluginTool {
     /// `<plugin>.<entry>`: the tool's name and, for a command entry, the command it runs.
     pub name: String,
@@ -257,7 +257,7 @@ pub struct PluginTool {
 }
 
 /// An installed import or export slot.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImporterInfo {
     /// `plugin_id.entry`: what `format` names.
     pub id: String,
@@ -276,7 +276,7 @@ pub struct ImporterInfo {
 }
 
 /// What an exporter plugin wrote: `file.export` with a format an exporter plugin writes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ExportedFile {
     /// Every file written: the zip target itself, or the paths inside the destination folder.
     pub files: Vec<String>,
@@ -319,7 +319,7 @@ pub struct ImportParams {
 }
 
 /// What an importer made: the new design, and what it could not carry over.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImportedDesign {
     /// The file imported.
     pub path: String,
@@ -370,7 +370,7 @@ pub struct InstallParams {
     #[serde(default)]
     pub approve: Option<InstallApproval>,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct InstallResult {
     /// Host-drawn panels declared by the plugin, shown during permission review.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -463,7 +463,7 @@ pub struct RemoveParams {
     #[serde(default)]
     pub remove_user_data: bool,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RemoveResult {
     pub id: String,
     pub removed: bool,
@@ -475,7 +475,7 @@ pub struct RemoveResult {
 #[serde(deny_unknown_fields)]
 pub struct GrantsParams {}
 /// Whether a stored approval still applies to the installed plugin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantStatus {
     /// It was approved for the installed manifest and component.
@@ -488,7 +488,7 @@ pub enum GrantStatus {
     Unreadable,
 }
 /// What the user approved for one plugin.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct StoredGrant {
     pub id: String,
     pub status: GrantStatus,
@@ -507,7 +507,7 @@ pub struct StoredGrant {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub input_folder: bool,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct GrantsResult {
     pub grants: Vec<StoredGrant>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -519,7 +519,7 @@ pub struct GrantsResult {
 pub struct RevokeParams {
     pub id: String,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct RevokeResult {
     pub id: String,
     /// Whether anything was approved for it.
@@ -585,7 +585,7 @@ pub struct CheckParams {
 }
 
 /// How bad a problem is: an error stops the plugin installing or running; a warning does not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
@@ -593,7 +593,7 @@ pub enum Severity {
 }
 
 /// One thing wrong with a package, and how to fix it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckProblem {
     pub severity: Severity,
     /// The manifest field (`runtime.limits.fuel`), `plugin.json`, `package` or `component`.
@@ -604,7 +604,7 @@ pub struct CheckProblem {
     pub fix: String,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CheckResult {
     /// Whether the package has no errors: it installs, and its component links to this app.
     pub ok: bool,
@@ -648,13 +648,13 @@ pub struct CheckResult {
 pub struct PrecompileParams {
     pub plugin: String,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheStatus {
     Already,
     Written,
 }
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct PrecompileResult {
     pub plugin: String,
     pub version: String,
@@ -679,7 +679,7 @@ pub struct ScreenParams {
 }
 
 /// What `plugin.screen` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScreenResult {
     pub plugin: String,
     /// The body the screen is on. Absent when it was cleared.
@@ -698,7 +698,7 @@ pub struct ScreenResult {
 pub struct ScreensParams {}
 
 /// Whether a screen's face can still be found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenStatus {
     /// The face is there: the screen draws on it.
@@ -708,7 +708,7 @@ pub enum ScreenStatus {
 }
 
 /// One plugin's screen.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScreenFace {
     pub plugin: String,
     /// The body, as the design last named it.
@@ -722,7 +722,7 @@ pub struct ScreenFace {
 }
 
 /// What `plugin.screens` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScreensResult {
     pub screens: Vec<ScreenFace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -741,7 +741,7 @@ pub struct ScreenRunParams {
 }
 
 /// What `plugin.screen_run` does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenAction {
     Play,
@@ -750,7 +750,7 @@ pub enum ScreenAction {
 }
 
 /// What `plugin.screen_run` returns: the request, which the app carries out.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ScreenRunResult {
     pub plugin: String,
     pub action: ScreenAction,

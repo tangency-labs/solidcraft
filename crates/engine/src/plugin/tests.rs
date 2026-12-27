@@ -260,7 +260,10 @@ fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
         file_read_folders: vec![],
         evaluation: None,
         forms: vec![],
-        form_source: Some(("sample".into(), parse_manifest(&serde_json::to_vec(&manifest()).unwrap(), "sample").unwrap().runtime.unwrap().entries)),
+        form_source: Some((
+            "sample".into(),
+            parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&manifest()).unwrap(), "sample").unwrap().runtime.unwrap().entries,
+        )),
         messages: vec![],
         usage: None,
     };
@@ -280,7 +283,7 @@ fn named_tool_refusals_keep_plugin_file_and_budget_details() {
     let session = Session::default();
     let mut m = manifest();
     m["runtime"]["permissions"] = json!({"files":[{"name":"project","write":true}]});
-    let manifest = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap();
+    let manifest = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap();
     for file in [None, Some("part.smp")] {
         for (error, structured) in [
             (
@@ -377,7 +380,7 @@ fn workspace_hooks_require_enabled_plugins_and_the_ui_capability() {
     let mut session = Session::default();
     let package = |value: Value| Package {
         requested_limits: None,
-        manifest: parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap(),
+        manifest: parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&value).unwrap(), "sample").unwrap(),
         approval: "approved".into(),
         component: vec![],
     };
@@ -399,10 +402,10 @@ fn workspace_hooks_require_enabled_plugins_and_the_ui_capability() {
 #[test]
 fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
     assert!(parse_manifest(br#"{"id":"sample","name":"Sample","version":"1"}"#, "sample").unwrap().runtime.is_none());
-    assert!(parse_manifest(&serde_json::to_vec(&manifest()).unwrap(), "sample").is_ok());
+    assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&manifest()).unwrap(), "sample").is_ok());
     let mut explicit = manifest();
     explicit["runtime"]["limits"]["fuel"] = json!(100_000_000_000_u64);
-    assert!(parse_manifest(&serde_json::to_vec(&explicit).unwrap(), "sample").is_ok());
+    assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&explicit).unwrap(), "sample").is_ok());
     assert_eq!(Limits::default().fuel, 10_000_000);
     let old = parse_manifest(br#"{"id":"sample","name":" Sample ","version":" 1 ","description":" Old metadata "}"#, "sample").unwrap();
     assert_eq!((old.name.as_str(), old.version.as_str(), old.description.as_str()), ("Sample", "1", "Old metadata"));
@@ -428,7 +431,7 @@ fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
     ] {
         let mut m = manifest();
         mutate(&mut m);
-        assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err(), "{m}");
+        assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").is_err(), "{m}");
     }
     assert_eq!(MAX_MANIFEST_BYTES, 128 * 1024);
     assert!(parse_manifest(&vec![b' '; MAX_MANIFEST_BYTES + 1], "sample").is_err());
@@ -439,7 +442,7 @@ fn manifest_checks_the_host_version_before_unknown_fields_and_capabilities() {
     m["min_host_version"] = json!("999999.0.0");
     m["capabilities"] = json!(["future@0.1"]);
     m["future_field"] = json!(true);
-    let refused = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err();
+    let refused = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap_err();
     assert!(matches!(refused.host_error(), Some(HostError::InvalidManifest { field, .. }) if field == "min_host_version"), "{refused}");
     let text = refused.to_string();
     assert!(text.contains("SolidCraft") && text.contains("999999.0.0") && text.contains(env!("CARGO_PKG_VERSION")), "{text}");
@@ -453,17 +456,17 @@ fn optional_storage_is_a_capability_without_permission_grants() {
     m["runtime"]["commands"] = json!(["storage.get"]);
     m["runtime"]["data_format"] = json!(1);
     m["extensions"] = json!({"future":{"settings":[1,true,null]},"permissions":{"net":true,"command_groups":["app"]}});
-    let accepted = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap();
+    let accepted = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap();
     assert_eq!(accepted.granted_capabilities(), ["commands@0.1", "storage@0.1"]);
     assert_eq!(accepted.extensions["future"], json!({"settings":[1,true,null]}));
     assert_eq!(accepted.runtime.as_ref().unwrap().permissions, craft_plugin::Permissions::default());
     // Future metadata cannot approve commands that the manifest did not request.
     m["runtime"]["commands"] = json!(["settings.profile.list"]);
-    let refused = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err();
+    let refused = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap_err();
     assert!(matches!(refused.host_error(), Some(HostError::InvalidManifest { field, .. }) if field == "runtime.commands"), "{refused}");
     m["runtime"]["commands"] = json!(["storage.get"]);
     m["future_field"] = json!(true);
-    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err());
+    assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").is_err());
 }
 
 #[test]
@@ -471,7 +474,7 @@ fn plugin_entries_cannot_shadow_host_commands() {
     let mut m = manifest();
     m["id"] = json!("solid");
     m["runtime"]["entries"] = json!(["box"]);
-    let error = parse_manifest(&serde_json::to_vec(&m).unwrap(), "solid").unwrap_err();
+    let error = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "solid").unwrap_err();
     assert!(matches!(error.host_error(), Some(HostError::InvalidManifest { field, .. }) if field == "runtime.entries"), "{error}");
     assert!(error.to_string().contains("solid.box"));
 }
@@ -495,14 +498,14 @@ fn layout_file_matches_inline_for_install_and_package_reads() {
     let dir = root.join("sample");
     std::fs::create_dir_all(dir.join("layouts")).unwrap();
     let inline = panel_manifest();
-    let layout = serde_json::to_vec(&inline["runtime"]["ui"]["panels"][0]["layout"]).unwrap();
+    let layout = solidcraft_doc::json_layout::to_compact_bytes(&inline["runtime"]["ui"]["panels"][0]["layout"]).unwrap();
     let mut external = inline.clone();
     external["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
-    let text = serde_json::to_vec(&external).unwrap();
+    let text = solidcraft_doc::json_layout::to_compact_bytes(&external).unwrap();
     std::fs::write(dir.join("plugin.json"), &text).unwrap();
     std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
     std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
-    let expected = parse_manifest(&serde_json::to_vec(&inline).unwrap(), "sample").unwrap();
+    let expected = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&inline).unwrap(), "sample").unwrap();
     let package = read_package(&dir.to_string_lossy()).unwrap();
     let zip = solidcraft_io::safe_zip::write(&[
         ("plugin.json", text.as_slice()),
@@ -511,11 +514,11 @@ fn layout_file_matches_inline_for_install_and_package_reads() {
     ])
     .unwrap();
     let installed = install::unpack(&zip).unwrap();
-    assert_eq!(serde_json::to_value(&package.manifest).unwrap(), serde_json::to_value(&expected).unwrap());
+    assert_eq!(solidcraft_doc::json_layout::to_value(&package.manifest).unwrap(), solidcraft_doc::json_layout::to_value(&expected).unwrap());
     assert_eq!(package.manifest.runtime.as_ref().unwrap().ui, installed.manifest.runtime.as_ref().unwrap().ui);
     assert_eq!(package.approval, installed.approval);
     assert_eq!(import::read_manifest(&dir.to_string_lossy()).unwrap().runtime.unwrap().ui, expected.runtime.as_ref().unwrap().ui);
-    let inline_text = serde_json::to_vec(&inline).unwrap();
+    let inline_text = solidcraft_doc::json_layout::to_compact_bytes(&inline).unwrap();
     assert_eq!(resolved_package_hash(&inline_text, b"\0asm", &expected), package_hash(&inline_text, b"\0asm"));
     let before = package.approval;
     let changed = json!({"root":0,"nodes":[{"widget":{"text":"Changed"}}]});
@@ -534,9 +537,9 @@ fn a_package_saved_with_a_byte_order_mark_loads_and_keeps_its_approval_rules() {
     std::fs::create_dir_all(dir.join("layouts")).unwrap();
     let marked = |bytes: Vec<u8>| [b"\xEF\xBB\xBF".to_vec(), bytes].concat();
     let mut m = panel_manifest();
-    let layout = marked(serde_json::to_vec(&m["runtime"]["ui"]["panels"][0]["layout"]).unwrap());
+    let layout = marked(solidcraft_doc::json_layout::to_compact_bytes(&m["runtime"]["ui"]["panels"][0]["layout"]).unwrap());
     m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
-    let text = marked(serde_json::to_vec(&m).unwrap());
+    let text = marked(solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap());
     std::fs::write(dir.join("plugin.json"), &text).unwrap();
     std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
     std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
@@ -568,7 +571,7 @@ fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths()
     std::fs::create_dir_all(dir.join("layouts")).unwrap();
     let mut m = panel_manifest();
     m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
-    let text = serde_json::to_vec(&m).unwrap();
+    let text = solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap();
     let read = || parse_package_manifest(&text, "sample", &dir);
     assert!(read().unwrap_err().to_string().contains("layouts/operations.json"));
     let missing = solidcraft_io::safe_zip::write(&[("plugin.json", text.as_slice()), ("plugin.wasm", b"\0asm")]).unwrap();
@@ -596,7 +599,7 @@ fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths()
     }
     for path in ["../outside.json", "/outside.json", "layouts/../outside.json", "./outside.json", "layouts//a.json", "C:/a.json", r"layouts\a.json"] {
         m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":path});
-        let text = serde_json::to_vec(&m).unwrap();
+        let text = solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap();
         let error = parse_package_manifest(&text, "sample", &dir).unwrap_err().to_string();
         assert!(error.contains(path), "{error}");
         let zip = solidcraft_io::safe_zip::write(&[("plugin.json", text.as_slice()), ("plugin.wasm", b"\0asm")]).unwrap();
@@ -619,7 +622,7 @@ fn layout_file_refuses_file_and_directory_links() {
     for file in ["layouts/a.json", "a.json"] {
         let mut m = panel_manifest();
         m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":file});
-        let error = parse_package_manifest(&serde_json::to_vec(&m).unwrap(), "sample", &dir).unwrap_err().to_string();
+        let error = parse_package_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample", &dir).unwrap_err().to_string();
         assert!(error.contains(file), "{error}");
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -637,12 +640,16 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
         panels.push(panel);
     }
     m["runtime"]["ui"]["panels"] = json!(panels);
-    let mut bytes = serde_json::to_vec(&panel["layout"]).unwrap();
+    let mut bytes = solidcraft_doc::json_layout::to_compact_bytes(&panel["layout"]).unwrap();
     bytes.resize(craft_plugin::ui::MAX_LAYOUT_FILE_BYTES, b' ');
     let parse = |m: &Value| {
-        craft_plugin::parse_manifest_with_layouts(&serde_json::to_vec(m).unwrap(), "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| {
-            Ok(bytes.clone())
-        })
+        craft_plugin::parse_manifest_with_layouts(
+            &solidcraft_doc::json_layout::to_compact_bytes(m).unwrap(),
+            "sample",
+            "SolidCraft",
+            env!("CARGO_PKG_VERSION"),
+            |_| Ok(bytes.clone()),
+        )
     };
     let error = parse(&m).unwrap_err().to_string();
     assert!(error.contains("layouts/4.json") && error.contains("1 MiB"), "{error}");
@@ -650,7 +657,7 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
     assert!(parse(&m).is_ok(), "four 256 KiB files fit the separate 1 MiB budget");
     let package_files = |m: &Value, count: usize| {
         let mut files = vec![
-            solidcraft_io::safe_zip::File { path: "plugin.json".into(), bytes: serde_json::to_vec(m).unwrap() },
+            solidcraft_io::safe_zip::File { path: "plugin.json".into(), bytes: solidcraft_doc::json_layout::to_compact_bytes(m).unwrap() },
             solidcraft_io::safe_zip::File { path: "plugin.wasm".into(), bytes: b"\0asm".to_vec() },
         ];
         files.extend((0..count).map(|i| solidcraft_io::safe_zip::File { path: format!("layouts/{i}.json"), bytes: bytes.clone() }));
@@ -667,7 +674,7 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
         panel["layout"] = json!({"file":"layouts/shared.json"});
     }
     assert!(parse(&m).is_ok());
-    let mut oversized = serde_json::to_vec(&m).unwrap();
+    let mut oversized = solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap();
     oversized.resize(MAX_MANIFEST_BYTES + 1, b' ');
     assert!(craft_plugin::parse_manifest_with_layouts(&oversized, "sample", "SolidCraft", env!("CARGO_PKG_VERSION"), |_| Ok(Vec::new())).is_err());
 }
@@ -1157,13 +1164,13 @@ fn capability_refusals_are_plain_and_name_solidcraft() {
     let refusal = |capabilities: Value| {
         let mut m = manifest();
         m["capabilities"] = capabilities;
-        parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err().to_string()
+        parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap_err().to_string()
     };
     assert_eq!(refusal(json!(["commands@0.3"])), "plugin: needs commands 0.3; update SolidCraft or the plugin");
     assert!(refusal(json!(["commands@0.1", "viewport@0.1"])).contains("needs viewport 0.1, which this version of SolidCraft does not have"));
     let mut old = manifest();
     old["runtime"]["api"] = json!("solidcraft:plugin@1.0.0");
-    let old = parse_manifest(&serde_json::to_vec(&old).unwrap(), "sample").unwrap_err().to_string();
+    let old = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&old).unwrap(), "sample").unwrap_err().to_string();
     assert!(old.contains("was built for solidcraft:plugin@1.0.0") && old.contains("update the plugin"), "{old}");
 }
 #[test]
@@ -1254,10 +1261,10 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
     // A manifest names the group for each sensitive command it lists; then it loads.
     let mut m = manifest();
     m["runtime"]["commands"] = json!(["solid.box", "file.export_step"]);
-    let refused = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err().to_string();
+    let refused = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap_err().to_string();
     assert!(refused.contains("needs \"file\" in runtime.permissions.command_groups"), "{refused}");
     m["runtime"]["permissions"] = json!({"command_groups":["file"]});
-    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+    assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").is_ok());
 }
 
 /// #34836: `sketch.insert_*` with inline `text` and no file `path` is an in-memory operation and
@@ -1279,7 +1286,7 @@ fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
 
     let mut m = manifest();
     m["runtime"]["commands"] = json!(["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"]);
-    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+    assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").is_ok());
 
     let mut session = Session::default();
     let sketch = session.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
@@ -1939,7 +1946,7 @@ fn a_command_in_another_spelling_is_never_granted() {
             let mut m = manifest();
             m["runtime"]["commands"] = json!([spelled.clone()]);
             m["runtime"]["permissions"] = json!({"command_groups": ["app", "doc", "file", "plugin"]});
-            assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err(), "manifest lists {spelled:?}");
+            assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").is_err(), "manifest lists {spelled:?}");
         }
     }
     let catalog = host.command_catalog();
@@ -2122,7 +2129,7 @@ mod native {
                 solidcraft_io::vfs::temp_dir().join(format!("solidcraft-plugin-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             let dir = root.join("sample");
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("plugin.json"), serde_json::to_vec(&manifest()).unwrap()).unwrap();
+            std::fs::write(dir.join("plugin.json"), solidcraft_doc::json_layout::to_compact_bytes(&manifest()).unwrap()).unwrap();
             std::fs::write(dir.join("plugin.wasm"), component(code)).unwrap();
             Self(root)
         }
@@ -2381,8 +2388,10 @@ mod native {
             std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
             f.install(&mut s, json!({}));
             let package = f.0.join("inner.zip");
-            let bytes =
-                solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&inner).unwrap()), ("plugin.wasm", &file_component(true))]);
+            let bytes = solidcraft_io::safe_zip::write(&[
+                ("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&inner).unwrap()),
+                ("plugin.wasm", &file_component(true)),
+            ]);
             std::fs::write(&package, bytes.unwrap()).unwrap();
             s.execute("plugin.install", &json!({"path":package,"replace":true,"approve":approve})).unwrap();
             let installed = s.plugin_state.packages["inner"].clone();
@@ -2500,7 +2509,7 @@ mod native {
         with_shader["capabilities"] = json!(["commands@0.1", "shaders@0.1"]);
         with_shader["shaders"] = json!([{"id": "plain", "name": "Plain", "kind": "background", "source": "plain.wgsl"}]);
         for (id, plugin) in [("sample", manifest()), ("shaded", with_shader)] {
-            let text = serde_json::to_vec(&plugin).unwrap();
+            let text = solidcraft_doc::json_layout::to_compact_bytes(&plugin).unwrap();
             let zip = solidcraft_io::safe_zip::write(&[("plugin.json", &text[..]), ("plugin.wasm", &wasm[..]), ("plain.wgsl", &shader[..])]).unwrap();
             let path = root.join(format!("{id}.zip"));
             std::fs::write(&path, zip).unwrap();
@@ -2525,7 +2534,7 @@ mod native {
         let mut s = Session::default();
         s.plugin_state.plugins_dir = Some(root.join("plugins"));
         let plugin = json!({"id":"tints","name":"Tints","version":"1","capabilities":["themes@0.1"],"themes":[{"id":"night","source":"night.json"}]});
-        let text = serde_json::to_vec(&plugin).unwrap();
+        let text = solidcraft_doc::json_layout::to_compact_bytes(&plugin).unwrap();
         let theme: &[u8] = br#"{"format":"solidcraft-theme/1","name":"Night","base":"dark"}"#;
         let not_a_theme: &[u8] = br#"{"name":"Night"}"#;
         let packages =
@@ -2555,7 +2564,7 @@ mod native {
         std::fs::create_dir_all(&root).unwrap();
         let mut s = Session::default();
         let plugin = json!({"id":"tints","name":"Tints","version":"1","capabilities":["themes@0.1"],"themes":[{"id":"night","source":"night.json"}]});
-        let text = serde_json::to_vec(&plugin).unwrap();
+        let text = solidcraft_doc::json_layout::to_compact_bytes(&plugin).unwrap();
         let path = root.join("tints.zip");
         std::fs::write(&path, solidcraft_io::safe_zip::write(&[("plugin.json", &text[..])]).unwrap()).unwrap();
         let reply = s.execute("plugin.check", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -4636,9 +4645,11 @@ mod native {
         s.plugin_state.grants.insert("another-plugin".into(), Grants { command_groups: BTreeSet::from(["app".into()]), ..Default::default() });
         let error = f.run(&mut s).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("app")), "{error}");
-        let bytes =
-            solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", &wat::parse_str(&source).unwrap())])
-                .unwrap();
+        let bytes = solidcraft_io::safe_zip::write(&[
+            ("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()),
+            ("plugin.wasm", &wat::parse_str(&source).unwrap()),
+        ])
+        .unwrap();
         let zip = f.0.join("package.zip");
         std::fs::write(&zip, bytes).unwrap();
         s.plugin_state.plugins_dir = Some(f.0.join("installed"));
@@ -4711,7 +4722,7 @@ mod native {
         std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
         let mut m = manifest();
         m["runtime"]["commands"] = json!([command]);
-        let missing_group = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err().to_string();
+        let missing_group = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap_err().to_string();
         assert!(missing_group.contains("needs \"doc\" in runtime.permissions.command_groups"), "{missing_group}");
         m["runtime"]["permissions"] = json!({"command_groups":["doc"]});
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
@@ -4797,7 +4808,7 @@ mod native {
         let component = std::fs::read(f.0.join("sample/plugin.wasm")).unwrap();
         let zip = |manifest: &Value, component: &[u8]| {
             let path = f.0.join("package.zip");
-            let manifest = serde_json::to_vec(manifest).unwrap();
+            let manifest = solidcraft_doc::json_layout::to_compact_bytes(manifest).unwrap();
             std::fs::write(&path, solidcraft_io::safe_zip::write(&[("plugin.json", &manifest), ("plugin.wasm", component)]).unwrap()).unwrap();
             path.to_string_lossy().into_owned()
         };
@@ -4976,7 +4987,7 @@ mod native {
                 if let Some(annotation) = annotation {
                     m["runtime"]["entries"][0]["input_schema"][images::KEY] = annotation;
                 }
-                let manifest = serde_json::to_vec(&m).unwrap();
+                let manifest = solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap();
                 std::fs::write(f.0.join("sample/plugin.json"), &manifest).unwrap();
                 let folder = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
                 assert_eq!((folder["ok"].as_bool(), folder["kind"].as_str()), (Some(true), Some(kind)), "{folder}");
@@ -5109,7 +5120,7 @@ mod native {
             (json!("icons/up.svg"), json!("icons/missing.svg"), Some("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon")),
         ] {
             let m = panel_manifest(toolbar_icon, button_icon);
-            let bytes = serde_json::to_vec(&m).unwrap();
+            let bytes = solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap();
             std::fs::write(f.0.join("sample/plugin.json"), &bytes).unwrap();
             let folder = s.execute("plugin.check", &json!({"path":f.path()})).unwrap();
             assert_eq!(folder["ok"], true, "{folder}");
@@ -5162,8 +5173,11 @@ mod native {
         std::fs::write(f.0.join("secret.txt"), "{}").unwrap();
         let mut m = manifest();
         m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":false}]});
-        let bytes =
-            solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", &file_component(false))]).unwrap();
+        let bytes = solidcraft_io::safe_zip::write(&[
+            ("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()),
+            ("plugin.wasm", &file_component(false)),
+        ])
+        .unwrap();
         let zip = f.0.join("package.zip");
         std::fs::write(&zip, bytes).unwrap();
         let mut s = Session::default();
@@ -5459,7 +5473,7 @@ mod native {
         // storage commands need the capability.
         let mut m = manifest();
         m["runtime"]["commands"] = json!(["storage.get"]);
-        let refused = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap_err().to_string();
+        let refused = parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").unwrap_err().to_string();
         assert!(refused.contains("needs the storage capability"), "{refused}");
     }
     #[test]
@@ -5824,11 +5838,11 @@ fn evaluated_mesh_transfer_past_the_vertex_budget_after_sharing_is_refused() {
 fn host_resource_policy_is_exact_user_state_and_never_design_data() {
     let defaults = HostLimits::default();
     assert_eq!((defaults.max_fuel, defaults.max_memory_mib), (100_000_000_000, 128));
-    assert_eq!(serde_json::to_value(defaults).unwrap()["max_host_calls"], 256);
-    assert_eq!(serde_json::to_value(defaults).unwrap()["max_deadline_ms"], 30000);
+    assert_eq!(solidcraft_doc::json_layout::to_value(defaults).unwrap()["max_host_calls"], 256);
+    assert_eq!(solidcraft_doc::json_layout::to_value(defaults).unwrap()["max_deadline_ms"], 30000);
     let request = Limits::default();
     assert_eq!((request.fuel, request.memory_mib, request.deadline_ms), (10_000_000, 64, 5000));
-    assert_eq!(serde_json::to_value(&request).unwrap()["host_calls"], 256);
+    assert_eq!(solidcraft_doc::json_layout::to_value(&request).unwrap()["host_calls"], 256);
     assert!(defaults.check(&request).is_ok());
     for limits in
         [HostLimits { max_fuel: 0, ..defaults }, HostLimits { max_memory_mib: 0, ..defaults }, HostLimits { max_memory_mib: 4097, ..defaults }]
@@ -5837,9 +5851,9 @@ fn host_resource_policy_is_exact_user_state_and_never_design_data() {
     }
     let mut m = manifest();
     m["runtime"]["limits"] = json!({"fuel":u64::MAX,"memory_mib":4096,"deadline_ms":30000});
-    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_ok());
+    assert!(parse_manifest(&solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap(), "sample").is_ok());
     let policy = HostLimits { max_fuel: u64::MAX, max_memory_mib: 4096, ..Default::default() };
-    assert_eq!(serde_json::from_str::<HostLimits>(&serde_json::to_string(&policy).unwrap()).unwrap(), policy);
+    assert_eq!(serde_json::from_str::<HostLimits>(&solidcraft_doc::json_layout::to_compact_json(&policy).unwrap()).unwrap(), policy);
     let mut s = Session { plugin_limits: policy, ..Default::default() };
     assert_eq!(s.scratch().plugin_limits, policy);
     s.execute("file.new", &json!({})).unwrap();
@@ -7130,7 +7144,10 @@ mod importers {
             assert_eq!(failure.plugin, "Sample Importer");
             assert_eq!(failure.file.as_deref(), Some("refused.smp"));
             assert_eq!(error.host_error(), Some(&HostError::Unsupported { reason: "the model has no solids".into() }));
-            assert_eq!(serde_json::to_value(error.host_error()).unwrap(), json!({"kind":"unsupported","reason":"the model has no solids"}));
+            assert_eq!(
+                solidcraft_doc::json_layout::to_value(error.host_error()).unwrap(),
+                json!({"kind":"unsupported","reason":"the model has no solids"})
+            );
             assert_eq!(s.doc.to_json(), before);
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -7662,7 +7679,7 @@ mod install_zip {
         m["id"] = json!(id);
         m["name"] = json!("Gears");
         m["capabilities"] = capabilities;
-        serde_json::to_vec(&m).unwrap()
+        solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()
     }
     fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         safe_zip::write(files).unwrap()
@@ -7670,7 +7687,11 @@ mod install_zip {
     fn gears(version: &str) -> Vec<u8> {
         let mut m: Value = serde_json::from_slice(&manifest_bytes("gears", json!(["commands@0.1"]))).unwrap();
         m["version"] = json!(version);
-        zip(&[("gears-0.1.0/plugin.json", &serde_json::to_vec(&m).unwrap()[..]), ("gears-0.1.0/plugin.wasm", b"\0asm"), ("__MACOSX/._x", b"")])
+        zip(&[
+            ("gears-0.1.0/plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()[..]),
+            ("gears-0.1.0/plugin.wasm", b"\0asm"),
+            ("__MACOSX/._x", b""),
+        ])
     }
     /// #29468: a file over the 80 MiB a package may be is first told whether it is a plugin
     /// package at all, from the `.zip`'s list of entries, without reading it whole. A large `.zip`
@@ -7841,7 +7862,11 @@ mod install_zip {
         ]}}}}]);
         let (package, version) = API.split_once('@').unwrap();
         let component = wat::parse_str(include_str!("fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version)).unwrap();
-        let zip = zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", &component), ("bad.png", b"not an image")]);
+        let zip = zip(&[
+            ("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()),
+            ("plugin.wasm", &component),
+            ("bad.png", b"not an image"),
+        ]);
         let path = put(&root, "swatches.zip", &zip);
         let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
         assert_eq!(dry["param_warnings"].as_array().unwrap().len(), 2);
@@ -7899,7 +7924,7 @@ mod install_zip {
         s.plugin_state.http = Some(Client {
             get: std::sync::Arc::new(move |url| {
                 assert_eq!(url, api);
-                Ok(serde_json::to_vec(&metadata).unwrap())
+                Ok(solidcraft_doc::json_layout::to_compact_bytes(&metadata).unwrap())
             }),
             download: std::sync::Arc::new(move |url, to, progress| {
                 download_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8166,7 +8191,7 @@ mod install_zip {
         let invalid_version = gears("vv0.1.0");
         let mut manifest: Value = serde_json::from_slice(&manifest_bytes("gears", json!(["commands@0.1"]))).unwrap();
         manifest["updates"] = json!({"github":"someone/else"});
-        let wrong_repository = zip(&[("plugin.json", &serde_json::to_vec(&manifest).unwrap()), ("plugin.wasm", b"\0asm")]);
+        let wrong_repository = zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&manifest).unwrap()), ("plugin.wasm", b"\0asm")]);
         let mut ambiguous = metadata.clone();
         let mut second = ambiguous["assets"][0].clone();
         second["name"] = json!("other.zip");
@@ -8216,7 +8241,7 @@ mod install_zip {
         // A changed auxiliary file keeps the manifest-and-component hash but not the archive's:
         // installing with the reviewed archive hash refuses it and publishes nothing.
         let (m, w) = (
-            serde_json::to_vec(&{
+            solidcraft_doc::json_layout::to_compact_bytes(&{
                 let mut m: Value = serde_json::from_slice(&manifest_bytes("gears", json!(["commands@0.1"]))).unwrap();
                 m["version"] = json!("0.1.0");
                 m
@@ -8260,7 +8285,7 @@ mod install_zip {
         let manifest = json!({"id": "sky", "name": "Sky", "version": "1.0.0", "capabilities": ["shaders@0.1"], "shaders": [
             {"id": "dusk", "name": "Dusk", "kind": "background", "source": "dusk.wgsl", "textures": [{"name": "stars", "file": "stars.png"}]}
         ]});
-        let text = serde_json::to_vec(&manifest).unwrap();
+        let text = solidcraft_doc::json_layout::to_compact_bytes(&manifest).unwrap();
         let mut files: Vec<(&str, &[u8])> = vec![("plugin.json", &text[..]), ("dusk.wgsl", shader)];
         files.extend_from_slice(extra);
         zip(&files)
@@ -8288,7 +8313,7 @@ mod install_zip {
         let manifest = json!({"id": "frost", "name": "Frost", "version": "1.0.0", "capabilities": ["shaders@0.2"], "shaders": [
             {"id": "frost", "name": "Frost", "kind": "panel", "source": "frost.wgsl", "blur": 16}
         ]});
-        let text = serde_json::to_vec(&manifest).unwrap();
+        let text = solidcraft_doc::json_layout::to_compact_bytes(&manifest).unwrap();
         let wgsl = b"fn panel(px: ScPanel) -> vec4<f32> {
     return vec4<f32>(sc_blurred(px.position).rgb, 0.9);
 }
@@ -8317,9 +8342,10 @@ mod install_zip {
 fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
 ";
         assert!(unpack(&sky(bound, &[("stars.png", b"png")])).unwrap_err().to_string().contains("resource `out`"));
-        let text = serde_json::to_vec(&json!({"id": "sky", "name": "Sky", "version": "1", "capabilities": ["shaders@0.1"],
+        let text =
+            solidcraft_doc::json_layout::to_compact_bytes(&json!({"id": "sky", "name": "Sky", "version": "1", "capabilities": ["shaders@0.1"],
             "shaders": [{"id": "dusk", "name": "Dusk", "kind": "background", "source": "dusk.wgsl"}]}))
-        .unwrap();
+            .unwrap();
         assert_eq!(unpack(&zip(&[("plugin.json", &text[..])])).unwrap_err(), InstallError::MissingModule("dusk.wgsl".into()));
     }
 
@@ -8331,7 +8357,8 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         m["optional_capabilities"] = json!(["storage@0.1", "future@0.1"]);
         m["runtime"]["data_format"] = json!(1);
         m["extensions"] = json!({"future":{"revision":2},"permissions":{"net":true,"command_groups":["app"]}});
-        let path = put(&root, "optional.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"x")]));
+        let path =
+            put(&root, "optional.zip", &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"x")]));
         let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
         assert_eq!(dry["granted_capabilities"], json!(["commands@0.1", "storage@0.1"]));
         for field in ["min_host_version", "optional_capabilities", "extensions"] {
@@ -8355,7 +8382,8 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         m["min_host_version"] = json!("999999.0.0");
         m["capabilities"] = json!(["future@0.1"]);
         m["future_field"] = json!(true);
-        let path = put(&root, "future.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"x")]));
+        let path =
+            put(&root, "future.zip", &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"x")]));
         for dry_run in [true, false] {
             let refused = s.execute("plugin.install", &json!({"path":path,"dry_run":dry_run})).unwrap_err();
             assert!(matches!(refused.host_error(), Some(HostError::InvalidManifest { field, .. }) if field == "min_host_version"), "{refused}");
@@ -8504,7 +8532,11 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let mut m = manifest();
         m["runtime"]["permissions"] = json!({"command_groups":["app","file"],"files":[{"name":"project","read":true,"write":true}]});
         m["runtime"]["entries"] = json!([{"name":"make","slots":[{"kind":"menu","name":"File"},{"kind":"ribbon","name":"Model"}]}]);
-        put(root, "requested.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]))
+        put(
+            root,
+            "requested.zip",
+            &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"inert bytes")]),
+        )
     }
 
     #[test]
@@ -8557,7 +8589,8 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         // Reject a write escalation even when the folder's name is requested.
         let mut m = manifest();
         m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":false}]});
-        let read_only = put(&root, "read-only.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"x")]));
+        let read_only =
+            put(&root, "read-only.zip", &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"x")]));
         let error = s
             .execute("plugin.install", &json!({"path":read_only,"approve":{"folders":[{"name":"project","path":root,"read":true,"write":true}]}}))
             .unwrap_err();
@@ -8588,7 +8621,11 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let (mut s, root) = session("memory");
         let mut m = manifest();
         m["runtime"]["limits"]["memory_mib"] = json!(1024);
-        let path = put(&root, "memory.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]));
+        let path = put(
+            &root,
+            "memory.zip",
+            &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"inert bytes")]),
+        );
         let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
         assert_eq!((dry["limits"]["memory_mib"].as_u64(), dry["host_limits"]["max_memory_mib"].as_u64()), (Some(1024), Some(128)));
         for wrong in [json!(512), json!(2048), json!(0), json!(-1), json!("1024")] {
@@ -8615,7 +8652,11 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let fuel = 10_000_000_000_000_u64;
         let mut m = manifest();
         m["runtime"]["limits"]["fuel"] = json!(fuel);
-        let path = put(&root, "fuel.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]));
+        let path = put(
+            &root,
+            "fuel.zip",
+            &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"inert bytes")]),
+        );
         let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
         assert_eq!(dry["limits"]["fuel"], fuel);
         assert_eq!(dry["host_limits"]["max_fuel"], 100_000_000_000_u64);
@@ -8628,7 +8669,7 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         s.execute("plugin.install", &json!({"path":path,"approval":dry["approval"],"approve":{"fuel":fuel}})).unwrap();
         let installed = root.join("plugins/sample");
         let approval = read_package(&installed.to_string_lossy()).unwrap().approval;
-        assert_eq!(serde_json::to_value(&s.plugin_state.grants["sample"]).unwrap()["fuel"], fuel);
+        assert_eq!(solidcraft_doc::json_layout::to_value(&s.plugin_state.grants["sample"]).unwrap()["fuel"], fuel);
         assert_eq!(host_limits_for(&s, "sample", &approval).max_fuel, fuel);
         assert_eq!(host_limits_for(&s, "other", &approval).max_fuel, s.plugin_limits.max_fuel);
         assert_eq!(s.plugin_limits.max_fuel, 100_000_000_000);
@@ -8657,7 +8698,11 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let mut m = manifest();
         let ceiling = 10_000_000_000_000_u64;
         m["runtime"]["limits"]["fuel"] = json!(ceiling + 1);
-        let path = put(&root, "fuel.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"inert bytes")]));
+        let path = put(
+            &root,
+            "fuel.zip",
+            &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"inert bytes")]),
+        );
         s.plugin_limits.max_fuel = u64::MAX;
         for args in [json!({"path":path,"dry_run":true}), json!({"path":path,"approve":{"fuel":ceiling + 1}})] {
             let error = s.execute("plugin.install", &args).unwrap_err();
@@ -8679,7 +8724,11 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         s.execute("plugin.install", &json!({"path":path,"replace":true,"approve":{"command_groups":["app","file"],"folders":[{"name":"project","path":root,"read":true,"write":true}]}})).unwrap();
         let mut m = manifest();
         m["runtime"]["permissions"] = json!({"command_groups":["app"]});
-        let newer = put(&root, "newer.zip", &zip(&[("plugin.json", &serde_json::to_vec(&m).unwrap()), ("plugin.wasm", b"new bytes")]));
+        let newer = put(
+            &root,
+            "newer.zip",
+            &zip(&[("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&m).unwrap()), ("plugin.wasm", b"new bytes")]),
+        );
         s.execute("plugin.install", &json!({"path":newer,"replace":true,"approve":{"command_groups":["app"]}})).unwrap();
         let package_hash = Some(read_package(&root.join("plugins/sample").to_string_lossy()).unwrap().approval);
         assert_eq!(
@@ -8739,7 +8788,11 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let hidden_zip = put(
             &root,
             "hidden.zip",
-            &zip(&[("plugin.json", &serde_json::to_vec(&manifest()).unwrap()), ("plugin.wasm", b"x"), (".private", b"new private data")]),
+            &zip(&[
+                ("plugin.json", &solidcraft_doc::json_layout::to_compact_bytes(&manifest()).unwrap()),
+                ("plugin.wasm", b"x"),
+                (".private", b"new private data"),
+            ]),
         );
         solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::default().with_design_folder(&root)), || {
             assert!(s.execute("plugin.install", &json!({"path":hidden_zip})).is_err());
@@ -8884,7 +8937,7 @@ fn user_storage_stale_commits_conflict_without_losing_keys_and_can_be_retried() 
         let committed = user_storage::load(&root, "gears").unwrap();
         let error = second.commit_transaction().unwrap_err();
         assert_eq!(error, HostError::UserStorageConflict { plugin: "gears".into() });
-        assert_eq!(serde_json::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
+        assert_eq!(solidcraft_doc::json_layout::to_value(&error).unwrap(), json!({"kind":"user_storage_conflict", "plugin":"gears"}));
         let message = PluginFailure {
             requested_limits: None,
             fixed_budget: false,
@@ -9033,7 +9086,7 @@ fn storage_large_main_document_reads_in_bounded_parts() {
     s.execute("storage.patch", &json!({"patch":{"first":first}})).unwrap();
     s.execute("storage.patch", &json!({"patch":{"second":second}})).unwrap();
     let expected = json!({"first":first,"second":second});
-    assert!(serde_json::to_vec(&expected).unwrap().len() > 1 << 20);
+    assert!(solidcraft_doc::json_layout::to_compact_bytes(&expected).unwrap().len() > 1 << 20);
     let mut joined = Vec::new();
     loop {
         let (part, bytes) = storage::read_document(&s, None, joined.len() as u64, storage::MAX_READ_BYTES).unwrap();
@@ -9159,7 +9212,7 @@ mod stored_grants {
         let plugins = root("hostile");
         grant_store::write(&plugins, "good", &approved(&["file"])).unwrap();
         let dir = grant_store::folder(&plugins);
-        let record = |grants: Value| serde_json::to_vec(&grants).unwrap();
+        let record = |grants: Value| solidcraft_doc::json_layout::to_compact_bytes(&grants).unwrap();
         for (name, bytes) in [
             ("broken.json", b"{".to_vec()),
             ("unknown.json", record(json!({"command_groups":["file"],"net":true}))),
@@ -9471,7 +9524,7 @@ fn legacy_shader_manifests_without_a_chosen_texture_are_unchanged() {
         let plugin = craft_plugin::parse_manifest(text.as_bytes(), folder).unwrap();
         craft_plugin::shader::validate(&plugin.shaders).unwrap();
         let original: serde_json::Value = serde_json::from_str(text).unwrap();
-        let again = serde_json::to_value(&plugin).unwrap();
+        let again = solidcraft_doc::json_layout::to_value(&plugin).unwrap();
         for (got, want) in again["shaders"].as_array().unwrap().iter().zip(original["shaders"].as_array().unwrap()) {
             assert_eq!(got.get("textures"), want.get("textures"), "{folder}");
         }
@@ -9491,7 +9544,7 @@ fn a_plugin_without_a_state_grid_is_unchanged() {
     let shader = &manifest.shaders[0];
     assert_eq!(shader.state, None);
     assert!(shader.animated);
-    assert!(!serde_json::to_string(shader).unwrap().contains("state"));
+    assert!(!solidcraft_doc::json_layout::to_compact_json(shader).unwrap().contains("state"));
     craft_plugin::shader::validate(&manifest.shaders).unwrap();
     let compiled = craft_plugin::shader::compile(shader, include_str!("../../../../docs/plugin-examples/dusk/dusk.wgsl")).unwrap();
     assert!(!compiled.wgsl.contains("sc_state"), "{}", compiled.wgsl);
@@ -9752,7 +9805,7 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     use solidcraft_geom::prelude::*;
     assert!(plane.normal().y < -0.99, "still the front face");
 
-    let saved = serde_json::to_value(&s.doc).unwrap();
+    let saved = solidcraft_doc::json_layout::to_value(&s.doc).unwrap();
     let reopened: solidcraft_doc::Document = serde_json::from_value(saved).unwrap();
     assert_eq!(reopened.plugin_screens, s.doc.plugin_screens, "the screen is saved with the design");
 

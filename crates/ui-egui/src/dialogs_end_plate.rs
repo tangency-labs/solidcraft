@@ -733,21 +733,21 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind,
     let (_, mut inputs) = start(app, "frame.end_plate")?;
     // No mark: a redefine keeps the type's own.
     let mut params = json!({
-        "plate": serde_json::to_value(plate).ok()?,
-        "holes": serde_json::to_value(holes).ok()?,
+        "plate": solidcraft_engine::doc::json_layout::to_value(plate).ok()?,
+        "holes": solidcraft_engine::doc::json_layout::to_value(holes).ok()?,
         "bolt": bolt.to_string(),
         "slot": slot.to_string(),
-        "direction": serde_json::to_value(direction).ok()?,
+        "direction": solidcraft_engine::doc::json_layout::to_value(direction).ok()?,
     });
     if let Some(fc) = face {
-        let mut fp = serde_json::to_value(&fc.plate).ok()?;
+        let mut fp = solidcraft_engine::doc::json_layout::to_value(&fc.plate).ok()?;
         if let Some(m) = fp.as_object_mut() {
             m.insert("slot".into(), json!(fc.slot.to_string()));
         }
         params["face_plate"] = fp;
     }
     if let Some(m) = mating {
-        params["mating"] = serde_json::to_value(m).ok()?;
+        params["mating"] = solidcraft_engine::doc::json_layout::to_value(m).ok()?;
     }
     let mut k = EndPlate { feature: Some(id), ..EndPlate::default() };
     let state = app.session.model.state();

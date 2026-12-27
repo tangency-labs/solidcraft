@@ -1165,8 +1165,8 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let changed = (before != after).then(|| "offset_mm".to_owned()).into_iter().collect();
     let own = s.drawing(SPACING)?.dimension_spacing.is_some();
-    let spacing = serde_json::to_value(after).map_err(EngineError::from)?;
-    serde_json::to_value(SpacingResult { spacing, own, changed, param_warnings: Vec::new() }).map_err(EngineError::from)
+    let spacing = solidcraft_doc::json_layout::to_value(after).map_err(EngineError::from)?;
+    solidcraft_doc::json_layout::to_value(SpacingResult { spacing, own, changed, param_warnings: Vec::new() }).map_err(EngineError::from)
 }
 
 fn attach(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1380,7 +1380,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let changed = s.edit_drawing(EDIT, |d| change(d, id, set, targets, placed, tolerance))?;
     let reply = EditResult { dimension: ids::encode(id), changed, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Converts `param` from `units` (or degrees for an angle) into internal units and validates it for

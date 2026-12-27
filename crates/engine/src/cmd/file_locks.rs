@@ -106,5 +106,5 @@ fn locks(_: &mut Session, p: &Value) -> Result<Value> {
     }
     let reply =
         FileLocksResult { folder: folder.to_string(), locks: entries, truncated, pruned: prune.then_some(pruned), param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    solidcraft_doc::json_layout::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }

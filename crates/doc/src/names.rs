@@ -105,7 +105,7 @@ name_type!(
 
 /// A feature, by its id. Pattern and mirror seeds and construction planes name features by id
 /// (#1134); a reference that resolves to nothing keeps id 0, which no feature ever has.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(transparent)]
 pub struct FeatureId(pub u64);
 
@@ -153,7 +153,7 @@ impl std::fmt::Display for FeatureId {
 }
 
 /// A sketch, by its feature id.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(transparent)]
 pub struct SketchId(pub u64);
 

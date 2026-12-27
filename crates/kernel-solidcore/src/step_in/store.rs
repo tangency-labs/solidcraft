@@ -23,7 +23,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::checks::{Ended, HealedBody, ImportChecks};
@@ -172,7 +172,7 @@ pub(super) fn keep_when_checked(store: Arc<dyn ImportStore>, key: String, imp: &
 }
 
 /// What is kept of an import besides its bodies' B-reps.
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 struct Kept {
     bodies: Vec<KeptBody>,
     /// The parts whose display placed copies share ([`crate::Body::display_share`]), each the
@@ -205,7 +205,7 @@ struct Kept {
 }
 
 /// What an import's check found, and the parts it healed (their B-reps follow the bodies').
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 struct KeptCheck {
     issues: Vec<ImportIssue>,
     healed: Vec<KeptHeal>,
@@ -214,7 +214,7 @@ struct KeptCheck {
 /// Exact SMLib mass properties and tight bounding box of a kept B-rep body, stored as raw
 /// IEEE-754 bit patterns so a warm cache hit reproduces [`crate::measure_mass`] and
 /// [`crate::Body::exact_bounds`] bit-for-bit without rebuilding an SMLib handle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 struct KeptMeasure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mass_bits: Option<[u64; 5]>,
@@ -244,7 +244,7 @@ impl KeptMeasure {
 /// it and the heals tried on it that kept nothing, so that Repair Part on a part the import
 /// already checked and healed answers without running them again (solidcore#3653). A bad-gap
 /// repair is the user's, at the gap they give: it is not kept.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 struct KeptKnown {
     /// The check's failed-test count and its text, when it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,7 +259,7 @@ struct KeptKnown {
 }
 
 /// [`crate::validation::Untaken`], kept.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum KeptUntaken {
     NotKept,
@@ -315,7 +315,7 @@ impl KeptKnown {
 }
 
 /// A [`HealedBody`] but its B-rep.
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 struct KeptHeal {
     index: usize,
     face_origin: Vec<u64>,
@@ -329,7 +329,7 @@ struct KeptHeal {
 }
 
 /// An [`ImportedBody`] but its B-rep, which follows the record in the bytes.
-#[derive(Serialize, Deserialize)]
+#[derive(solidcraft_derive::SerializeJson, Deserialize)]
 struct KeptBody {
     source_item: u64,
     face_origin: Vec<u64>,

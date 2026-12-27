@@ -1,7 +1,7 @@
 //! The contract of `drawing.template.import` (#3875).
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Make a drawing template from another program's sheet format, saved as SVG.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -20,7 +20,7 @@ pub struct ImportParams {
 }
 
 /// What `drawing.template.import` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImportResult {
     /// The file written; none for a dry run.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,7 +45,7 @@ pub struct ImportResult {
 }
 
 /// The paper an imported sheet takes.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImportedSheet {
     /// Its width and height as it lies, in millimetres.
     pub size_mm: [f64; 2],
@@ -57,7 +57,7 @@ pub struct ImportedSheet {
 }
 
 /// A text the file marks as a field.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ImportedField {
     pub name: String,
     /// The text the file shows for it.
@@ -72,7 +72,7 @@ pub struct ImportedField {
 }
 
 /// A kind of thing and how many there were.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SkippedCount {
     pub kind: String,
     pub count: usize,

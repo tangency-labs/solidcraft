@@ -513,5 +513,5 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 /// Edit Motion Trace's reply, from its type.
 fn reply(sketch: u64, auto_update: bool) -> Result<Value> {
     let edited = crate::schema::motion_trace::MotionTraceEdited { sketch, auto_update, param_warnings: Vec::new() };
-    serde_json::to_value(edited).map_err(|e| bad(CMD, e.to_string()))
+    solidcraft_doc::json_layout::to_value(edited).map_err(|e| bad(CMD, e.to_string()))
 }

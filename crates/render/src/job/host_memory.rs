@@ -1,10 +1,9 @@
 //! Shared native RAM admission. Active allocation promises keep one snapshot;
 //! completed immutable backing can remain owned when the next epoch observes RAM.
-use serde::Serialize;
 
 /// Machine-local native admission policy. Every mode retains the same shared
 /// reservation accounting and each host's finite software/allocation limits.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeMemoryPolicy {
     #[default]
@@ -13,7 +12,7 @@ pub enum NativeMemoryPolicy {
     SoftwarePoolOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum HostMemorySource {
     SystemAvailable,
@@ -23,7 +22,7 @@ pub enum HostMemorySource {
 
 /// Point-in-time admission against the process-wide native render allowance.
 /// Required bytes include this request's retained metadata and capture credit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 pub struct HostMemoryAdmission {
     /// This request's total debit, including any already-held capture credit.
     pub required_bytes: u64,

@@ -30,7 +30,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::canvas::{CanvasPlane, plane_schema};
@@ -318,7 +318,7 @@ impl Flip {
 
 /// Which coordinates an explicit plane is in: `world` (the default) or the active component's
 /// own, `component`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Frame {
     // World coordinates (the default); the component's own coordinates.
@@ -475,7 +475,7 @@ impl JsonSchema for CreateParams {
 }
 
 /// How a new sketch is attached to its plane: `exact_face`, `internal_legacy_face` or `fixed`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Attachment {
     // `exact_face`: a planar face of a body, exactly, so the sketch follows the face;
@@ -489,7 +489,7 @@ pub enum Attachment {
 }
 
 /// The component `activate_part` made active.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Activated {
     /// The component, by id.
     pub component: u64,
@@ -498,7 +498,7 @@ pub struct Activated {
 }
 
 /// What `sketch.create` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct CreateResult {
     /// The Model view owning this sketch edit. Runtime identity, not a design feature.
     pub sketching_view: u64,
@@ -565,7 +565,7 @@ pub struct ConstructionParams {
 }
 
 /// What `sketch.construction` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ConstructionResult {
     /// How many curves and points changed.
     pub changed: usize,
@@ -601,7 +601,7 @@ pub struct DeleteParams {
 }
 
 /// What `sketch.delete` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DeleteResult {
     /// How many ids were given (all of them were found).
     pub deleted: usize,
@@ -621,7 +621,7 @@ pub struct DeleteResult {
 }
 
 /// A projection `sketch.delete` broke off.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct BrokenLink {
     /// The projection's id.
     pub link: String,
@@ -672,7 +672,7 @@ pub struct DetachPointParams {
 }
 
 /// What `sketch.detach_point` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DetachPointResult {
     /// The point id now on that end/centre of `curve`.
     pub point: String,
@@ -687,7 +687,7 @@ pub struct DetachPointResult {
 }
 
 /// Which connected curve-relation group `sketch.unlink_curve_group` removes a curve from.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CurveGroupKind {
     Equal,
@@ -717,7 +717,7 @@ pub struct UnlinkCurveGroupParams {
 }
 
 /// What `sketch.unlink_curve_group` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct UnlinkCurveGroupResult {
     /// Constraint ids removed from `curve`.
     pub removed: Vec<String>,
@@ -760,7 +760,7 @@ pub struct MovePointParams {
 }
 
 /// What `sketch.move_point` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MovePointResult {
     /// The sketch's solve; null when it was not solved again.
     pub sketch: Option<SketchSolve>,
@@ -890,7 +890,7 @@ pub struct MovePointsParams {
 }
 
 /// One point of a `sketch.move_points` reply: where it was asked to go and where it ended up.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MovedPoint {
     /// The point's id; null when the sketch no longer has it.
     pub point: Option<String>,
@@ -903,7 +903,7 @@ pub struct MovedPoint {
 }
 
 /// What `sketch.move_points` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct MovePointsResult {
     /// The points it moved, in the order they were given.
     pub moved: Vec<MovedPoint>,
@@ -959,7 +959,7 @@ pub struct DragParams {
 }
 
 /// What `sketch.drag` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DragResult {
     /// The sketch's solve; null when it was not solved again.
     pub sketch: Option<SketchSolve>,
@@ -1027,7 +1027,7 @@ pub struct DragEndParams {
 }
 
 /// What `sketch.drag_end` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DragEndResult {
     /// What the constraint command returned; `{"error": message}` when it could not be added (it
     /// is not kept); null when no constraint was given.
@@ -1105,7 +1105,7 @@ impl JsonSchema for DimensionTextParams {
 }
 
 /// What `sketch.dimension_text` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct DimensionTextResult {
     /// The dimension's constraint id.
     pub dimension: String,
@@ -1174,7 +1174,7 @@ pub struct OptionsParams {
 }
 
 /// A sketch's palette options: true is shown (or on).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SketchOptions {
     /// The profiles are shown.
     pub show_profile: bool,
@@ -1201,7 +1201,7 @@ pub struct SketchOptions {
 }
 
 /// What `sketch.options` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct OptionsResult {
     /// The options as they are, or as they are after a change; with a change, also the sketch's
     /// solve.
@@ -1213,7 +1213,7 @@ pub struct OptionsResult {
 }
 
 /// The options as they are, or as they are after a change.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(untagged)]
 pub enum OptionsReply {
     /// No option was given: only read.
@@ -1251,7 +1251,7 @@ pub struct SetColorParams {
 }
 
 /// What `sketch.set_color` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SetColorResult {
     /// The sketch, by feature id.
     pub sketch: u64,
@@ -1285,7 +1285,7 @@ pub struct ChainParams {
 }
 
 /// What `sketch.chain` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct ChainResult {
     /// The chain's curves, by id, the given one included.
     pub curves: Vec<String>,
@@ -1305,7 +1305,7 @@ pub struct SolveParams {
 }
 
 /// Whether the solver satisfied the constraints: `solved` or `failed`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SolveOutcome {
     // `solved`: all constraints are satisfied; `failed`: they conflict (or the solver could not
@@ -1324,7 +1324,7 @@ impl From<solidcraft_sketch::SolveStatus> for SolveOutcome {
 }
 
 /// What `sketch.solve` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SolveResult {
     /// The solver's status.
     pub status: SolveOutcome,

@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::check::whole;
@@ -205,7 +205,7 @@ fn draw_required(schema: &mut Schema) {
 }
 
 /// What `sketch.draw.dimensioned` returns: what the creator returned, then the dimensions placed.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[schemars(transform = creator_reply)]
 pub struct DrawDimensionedResult {
     /// What the creator returned, as that command returns it (`curves`, `constraints`, `sketch`,

@@ -22,7 +22,7 @@ use crate::link::{LinkKind, LinkSource};
 use crate::model::{Constraint, ConstraintKind, CurveKind, Result, Sketch, SketchError, Vec2, in_range};
 
 /// Whether a group keeps its size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, solidcraft_derive::SerializeJson)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupScale {
     /// The group keeps its size: its axis keeps the length it had when the shape was captured.
@@ -70,7 +70,7 @@ pub struct GroupText {
 }
 
 /// A set of sketch curves that keeps its shape (see the module documentation).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct SketchGroup {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,7 +108,7 @@ pub struct SketchGroup {
 }
 
 /// What a group open for editing its contents keeps until it closes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::SerializeJson, Deserialize)]
 pub struct GroupOpen {
     /// The constraints wholly inside the group that drove when it was opened (a free group's
     /// size): they keep driving when it closes, and every other constraint then wholly inside

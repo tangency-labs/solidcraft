@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use super::check::whole;
@@ -151,7 +151,7 @@ impl JsonSchema for CompareColor {
 }
 
 /// What `inspect.compare` returns.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Comparison {
     /// `a`'s measures, as `inspect.measure` gives a body's.
     pub a: Map<String, Value>,
@@ -190,7 +190,7 @@ pub struct Comparison {
 }
 
 /// `b` less `a`; `null` where either has no such measure.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Difference {
     pub volume_mm3: Option<f64>,
     /// The volume difference as a share of `a`'s (%).
@@ -203,7 +203,7 @@ pub struct Difference {
 }
 
 /// How far each surface is from the other.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Deviations {
     /// From `a`'s surface to `b`'s.
     pub a_to_b: Deviation,
@@ -214,7 +214,7 @@ pub struct Deviations {
 }
 
 /// One surface's distance to the other, over its samples.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Deviation {
     pub max_mm: f64,
     pub mean_mm: f64,
@@ -229,7 +229,7 @@ pub struct Deviation {
 }
 
 /// Which body alone has a region's material.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CompareSide {
     OnlyInA,
@@ -237,7 +237,7 @@ pub enum CompareSide {
 }
 
 /// A region where only one body has material.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Region {
     /// Its number, from 1, largest first.
     pub index: usize,
@@ -275,7 +275,7 @@ pub struct Region {
 }
 
 /// How a region was measured.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub enum MeasuredBy {
     /// Exactly, on the pieces of the cut that lie there.
     #[serde(rename = "boolean")]
@@ -290,14 +290,14 @@ pub enum MeasuredBy {
 }
 
 /// A box, by its corners.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Bounds {
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
 
 /// The lines through a region the surfaces were sampled along.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Resolution {
     /// The axis they run along: `X`, `Y` or `Z`.
     pub along: String,
@@ -309,7 +309,7 @@ pub struct Resolution {
 }
 
 /// The regions on one side, and their volume together.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct SideTotal {
     pub regions: usize,
     /// Their volume together (mm³); `null` when one of them isn't measured.
@@ -317,7 +317,7 @@ pub struct SideTotal {
 }
 
 /// How the surfaces were sampled.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, solidcraft_derive::SerializeJson, JsonSchema)]
 pub struct Sampling {
     /// The sample spacing used (mm).
     pub spacing_mm: f64,

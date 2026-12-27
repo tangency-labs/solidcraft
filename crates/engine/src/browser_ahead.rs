@@ -38,7 +38,7 @@ pub fn request(start: &solidcraft_doc::Document, commands: &[(String, Value)]) -
         return Err(bad("too many commands"));
     }
     let listed: Vec<Value> = commands.iter().map(|(id, params)| serde_json::json!([id, params])).collect();
-    let listed = serde_json::to_vec(&listed).map_err(|e| bad(e.to_string()))?;
+    let listed = solidcraft_doc::json_layout::to_compact_bytes(&listed).map_err(|e| bad(e.to_string()))?;
     let design =
         solidcraft_io::write_design_container_with_compression(start, solidcraft_io::DesignCompression::Fast).map_err(|e| bad(e.to_string()))?;
     let length = u32::try_from(listed.len()).map_err(|_| bad("commands too long"))?;

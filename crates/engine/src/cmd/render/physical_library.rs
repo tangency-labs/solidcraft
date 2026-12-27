@@ -232,7 +232,7 @@ pub(super) fn prepare(_s: &mut Session, params: &Value) -> Result<Value> {
         .into(),
         param_warnings: Vec::new(),
     };
-    serde_json::to_value(plan).map_err(|e| bad(command, e.to_string()))
+    solidcraft_doc::json_layout::to_value(plan).map_err(|e| bad(command, e.to_string()))
 }
 #[cfg(test)]
 mod tests {
