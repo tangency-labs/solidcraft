@@ -1084,14 +1084,16 @@ fn closed_cubic(s: &mut Session, name: &str, offset: f64, points: [[f64; 2]; 4])
 
 /// A spline whose loop meets itself at 9.4° extrudes: over the loop as one closed wall, which turns
 /// back there by more than 170°, SMLib's check refused the body ("Bad NonMonotonic CPts"). The
-/// volumes are the curve's integrals between its passes of the crossing and of the line.
+/// volumes are the curve's integrals between its passes of the crossing and of the line. The loop
+/// (6.914) lies outside the region it touches (92.635); joined to it by the walk, it was taken off
+/// that one, which came out as 85.720.
 #[test]
 fn a_spline_whose_loop_closes_narrowly_extrudes_every_region() {
     let mut s = crate::session();
     closed_cubic(&mut s, "S", 0.0, [[0.157, 19.669], [18.314, -3.433], [-29.985, -9.685], [1.686, -1.327]]);
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "body_name": "B", "operation": "new"}));
     let got: Vec<f64> = measured(&mut s).iter().map(|b| b.0).collect();
-    let want = [6.914172, 85.720397, 415.323017];
+    let want = [6.914172, 92.634569, 415.323017];
     assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?}, wanted {want:?}");
 }
 
