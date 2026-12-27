@@ -449,6 +449,11 @@ impl eframe::App for App {
         }
         // Wayland shows the last program's cursor until the window sets its own again (#16581).
         solidcraft_ui_egui::window_chrome::reapply_cursor_on_return(ctx, raw);
+        // The user may have adjusted the speed in System Settings while we were inactive.
+        #[cfg(target_os = "macos")]
+        if raw.events.contains(&egui::Event::WindowFocused(true)) {
+            macos_double_click_interval(ctx, objc2_app_kit::NSEvent::doubleClickInterval());
+        }
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             menu.raw_input_hook(&mut self.solve, ctx, raw);
@@ -1272,6 +1277,14 @@ fn content_ui(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| app.ui(ui));
 }
 
+/// AppKit can return zero without a window server. Keep egui's current interval in that case.
+#[cfg(target_os = "macos")]
+fn macos_double_click_interval(ctx: &egui::Context, seconds: f64) {
+    if seconds.is_finite() && seconds > 0.0 {
+        ctx.options_mut(|o| o.input_options.max_double_click_delay = seconds);
+    }
+}
+
 /// macOS full screen: AppKit moves the title bar (the traffic lights) into a window of its own
 /// over the top of the app's window, invisible (alpha 0) until the pointer reaches the top of the
 /// screen, when it slides down over the application bar like any full-screen app's. The bar keeps
@@ -1972,9 +1985,11 @@ pub use solidcraft_cli::register_kernel;
 pub fn run() -> eframe::Result {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
-    // crates, so a new commit rebuilds only the programs.
+    // The commit, build date and evaluation source, stamped in the CLI crate (its build_stamp.rs
+    // and evaluation_source.rs), not in the library crates, so a new commit or modelling edit
+    // rebuilds only the programs.
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
+    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
@@ -2538,6 +2553,8 @@ pub fn run() -> eframe::Result {
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        macos_double_click_interval(&cc.egui_ctx, objc2_app_kit::NSEvent::doubleClickInterval());
         #[cfg(target_os = "windows")]
         solidcraft_ui_egui::revision_dialog::set_local_offset_source(local_zone::offset_seconds);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
@@ -4015,6 +4032,18 @@ mod dialog_folder_tests {
 
 #[cfg(test)]
 mod viewport_tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_uses_the_system_double_click_interval_when_available() {
+        let ctx = eframe::egui::Context::default();
+        for seconds in [0.15, 0.5] {
+            super::macos_double_click_interval(&ctx, seconds);
+            assert_eq!(ctx.options(|o| o.input_options.max_double_click_delay), seconds);
+        }
+        super::macos_double_click_interval(&ctx, 0.0);
+        assert_eq!(ctx.options(|o| o.input_options.max_double_click_delay), 0.5);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_preserves_the_bundle_icon_instead_of_setting_a_runtime_bitmap() {

@@ -2117,6 +2117,12 @@ fn kept_a_surface(body: Body) -> Result<Body> {
     Ok(out)
 }
 
+/// How far apart two edges may lie for a stitch asked for no tolerance to sew them, of bodies the
+/// largest of which is `size` across.
+pub(crate) fn stitch_reach(size: f64) -> f64 {
+    size * 1e-6 + 1e-6
+}
+
 /// The faces of `bodies` as one record to sew, and the tolerance to sew it at (`tol`, or the
 /// bodies' working tolerance when not positive).
 fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, f64)> {
@@ -2125,7 +2131,7 @@ fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, 
         b.require_brep("stitch")?;
     }
     let size = bodies.iter().map(|b| b.size()).fold(0.0, f64::max);
-    let tol = if tol.is_finite() && tol > 0.0 { tol } else { size * 1e-6 + 1e-6 };
+    let tol = if tol.is_finite() && tol > 0.0 { tol } else { stitch_reach(size) };
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
@@ -2234,7 +2240,8 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             };
         }
     }
-    imp::thicken(body, thickness, symmetric).or_else(|refused| {
+    let whole = |wall: Body| with_every_face(body, thickness, symmetric, wall);
+    imp::thicken(body, thickness, symmetric).and_then(whole).or_else(|refused| {
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
         // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
         // too is built face by face. Its answer isn't this refusal, so this one isn't final.
@@ -2242,8 +2249,72 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             crate::rigor::worded_by_rigor();
             return Err(refused);
         }
-        flat_walls(body, thickness, symmetric).ok_or(refused)
+        match flat_walls(body, thickness, symmetric).map(whole) {
+            Some(Err(stopped @ KernelError::Stopped(_))) => Err(stopped),
+            Some(Ok(walls)) => Ok(walls),
+            Some(Err(_)) | None => Err(refused),
+        }
     })
+}
+
+/// How many points of each face [`with_every_face`] asks for, taken over the sheet, and how many
+/// of a sheet of many faces (each still gives one at least).
+const ASKED_A_FACE: usize = 8;
+const ASKED_A_SHEET: usize = 2048;
+
+/// `wall`, thickened from `sheet` by `thickness` (half each way where `symmetric`), or its refusal
+/// where part of the sheet is left out of it (#41938: a floor beside one with walls went missing
+/// from a valid solid). To one side the sheet is the wall's own skin, half each way it runs through
+/// the middle, so no point of it is ever outside a whole wall, however short a face or sharp a
+/// fold. Points spread over every face are asked, larger faces more of them, off its rim. One that
+/// reads as outside is no proof: on a curved wall the kernel can misread every point of a patch.
+/// So the wall's skins are looked for there too, and the part is missing only where they aren't on
+/// both sides of it ([`skins_at`]). A wall that can't be asked passes: nothing shows it is wrong.
+fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) -> Result<Body> {
+    match missing_part(sheet, thickness, symmetric, &wall) {
+        Ok(None) => Ok(wall),
+        Ok(Some(at)) => {
+            let mm = crate::blend::trimmed_mm;
+            Err(failed(format!(
+                "thicken: the wall would be missing the part of the sheet at ({}, {}, {}) mm: unstitch the sheet, thicken its faces one by one, then join them with Combine",
+                mm(at.x),
+                mm(at.y),
+                mm(at.z)
+            )))
+        }
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
+        Err(_) => Ok(wall),
+    }
+}
+
+/// A point of `sheet` whose part of it `wall` leaves out, as [`with_every_face`] asks for it.
+fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
+    let most = sheet.face_count().saturating_mul(ASKED_A_FACE).min(ASKED_A_SHEET);
+    // (a spacing this small is coarsened to give the most points allowed)
+    let asked: Vec<(usize, Vec3)> =
+        sheet.area_samples(1e-3, most)?.points.into_iter().filter(|p| p.area > 0.0).map(|p| (p.face, v3(p.point))).collect();
+    let classes = wall.classify_points(&asked.iter().map(|&(_, at)| at).collect::<Vec<_>>())?;
+    let skin: Vec<usize> = (0..wall.face_count()).collect();
+    for ((face, at), _) in asked.into_iter().zip(classes).filter(|(_, class)| *class == crate::PointClass::Outside) {
+        // (no normal at a pole or an apex: the face's other points say)
+        let normal = match sheet.face_normal_at(face, at) {
+            Ok(Some(normal)) => normal,
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Ok(None) | Err(_) => continue,
+        };
+        let near = wall.closest_to_points(&skin, &skins_at(at, normal, thickness, symmetric))?;
+        if !near.iter().all(|near| near.is_some_and(|near| near.distance <= 0.1 * thickness.abs())) {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Where the two skins of a sheet's wall are at its point `at`, where it faces `normal`: on the
+/// sheet and `thickness` from it, or half of that to either side of it.
+fn skins_at(at: Vec3, normal: Vec3, thickness: f64, symmetric: bool) -> [[f64; 3]; 2] {
+    let parts = if symmetric { [0.5, -0.5] } else { [0.0, 1.0] };
+    parts.map(|part| a3(at + normal * (part * thickness)))
 }
 
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
@@ -4225,6 +4296,24 @@ pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
     }
 }
 
+/// Whether a section's ends meet as its curves meet each other: a 3D path's within
+/// [`solidcraft_kernel_api::PATH_JOIN`], where the path goes further from its start than that; a
+/// planar one's as [`space_loft_section_closed`] says. Wider than that for a path: for a loft
+/// whose other sections say it is one of closed sections, so that a loft of open sections stays
+/// one.
+#[must_use]
+pub fn space_loft_section_meets(sec: &SpaceLoftSection) -> bool {
+    let SpaceLoftSection::Space(path) = sec else { return space_loft_section_closed(sec) };
+    if space_loft_section_closed(sec) {
+        return true;
+    }
+    let Ok(segs) = crate::point_path::path_segs_by_piece(path) else { return false };
+    let (Some((first, _)), Some((last, _))) = (segs.first(), segs.last()) else { return false };
+    let start = first.start();
+    let near = |p: Vec3| p.dist(start) <= solidcraft_kernel_api::PATH_JOIN;
+    near(last.end()) && segs.iter().any(|(s, _)| s.along(0.5).is_some_and(|(p, _)| !near(p)))
+}
+
 /// How far (mm) a control point of a 3D sketch loop may lie off its plane for the loop to be
 /// flat: the tolerance a sketch's planar 3D loops are found to (`profiles_3d`).
 const FLAT_LOOP: f64 = 1e-5;
@@ -4878,11 +4967,11 @@ fn loft_runs(
 }
 
 /// The most pieces one section of [`lofted_sheet_space`] takes.
-const MAX_SPACE_SECTION_PIECES: usize = 4096;
+pub(crate) const MAX_SPACE_SECTION_PIECES: usize = 4096;
 
 /// The size refusal of a section of `n` pieces, past [`MAX_SPACE_SECTION_PIECES`]: a size the
 /// exact loft does not take, which a caller may build another way.
-fn too_many_pieces(n: usize) -> KernelError {
+pub(crate) fn too_many_pieces(n: usize) -> KernelError {
     KernelError::TooLarge(format!("a loft section takes at most {MAX_SPACE_SECTION_PIECES} pieces, this one has {n}"))
 }
 
@@ -5011,7 +5100,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 /// whether it goes on the drawn curve of the span before it: a planar section's segments carried
 /// onto its plane (joined where `joins` says), a 3D section's spans joined within each drawn 3D
 /// sketch curve of its path.
-fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
+pub(crate) fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
     match sec {
         SpaceLoftSection::Planar { plane, segs } => {
             checked_planar_space_section(plane, segs)?;
@@ -5051,6 +5140,24 @@ fn close_gaps(spans: &mut [crate::PathSeg]) {
         } else if let Some(moved) = before.reversed().starting_at(start, most) {
             *before = moved.reversed();
         }
+    }
+}
+
+/// [`close_gaps`] of a run that closes: its last span and its first meet as any two do.
+pub(crate) fn close_round(spans: &mut [crate::PathSeg]) {
+    let most = solidcraft_kernel_api::PATH_JOIN;
+    let (Some(first), Some(last)) = (spans.first().copied(), spans.last().copied()) else { return };
+    if last.end().dist(first.start()) <= SPAN_GAP {
+        return;
+    }
+    if let Some(moved) = first.starting_at(last.end(), most) {
+        if let Some(first) = spans.first_mut() {
+            *first = moved;
+        }
+    } else if let Some(moved) = last.reversed().starting_at(first.start(), most)
+        && let Some(last) = spans.last_mut()
+    {
+        *last = moved.reversed();
     }
 }
 
@@ -8996,6 +9103,35 @@ mod tests {
         let t = thicken(&s, 3.0, true).unwrap();
         let v = measure(&t).unwrap().volume;
         assert!(!t.is_surface() && rel(v, 38550.0) < 1e-9 && t.validity().is_empty(), "{v}");
+    }
+
+    /// Two square floors of side s beside each other, the second with a wall of height h up from
+    /// each of its two edges square to their seam, thickened by t half each way (#41938: the first
+    /// floor was left out, s²t too little, without a word). Half each way the mitres cancel along both
+    /// creases: V = 2(s² + sh)t. A refusal that names the missing part is as true.
+    #[test]
+    fn thicken_two_floors_half_each_way_leaves_neither_out() {
+        for s in [30.0, 50.0, 400.0] {
+            let h = 0.4 * s;
+            let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+            let faces = [
+                open_rectangle(Vec3::ZERO, y, x, s, s),
+                open_rectangle(x * s, y, x, s, s),
+                open_rectangle(x * s, x, z, s, h),
+                open_rectangle(Vec3::new(s, s, 0.0), x, z, s, h),
+            ];
+            let sheet = stitch(&faces.iter().rev().collect::<Vec<_>>(), 1e-6).unwrap();
+            assert_eq!((sheet.face_count(), sheet.shell_count()), (4, 1), "side {s}");
+            for t in [0.01 * s, 0.04 * s] {
+                match thicken(&sheet, t, true) {
+                    Ok(wall) => {
+                        let (v, want) = (measure(&wall).unwrap().volume, 2.0 * (s * s + s * h) * t);
+                        assert!(rel(v, want) < 1e-9 && wall.validity().is_empty(), "side {s}, by {t}: {v}, not {want}");
+                    }
+                    Err(e) => assert!(e.to_string().contains("missing the part of the sheet"), "side {s}, by {t}: {e}"),
+                }
+            }
+        }
     }
 
     #[test]
