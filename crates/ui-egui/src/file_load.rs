@@ -898,10 +898,10 @@ impl SolveApp {
     /// A file operation holds the design: with Preferences > Layout > "Wait for files to open"
     /// on, the design waits (commands, shortcuts and edits) while one runs or waits its turn.
     /// Off, the design stays usable: an operation's result lands after the person's edits.
-    /// Quitting that waits for an export holds it either way: the app then closes without
-    /// asking about unsaved changes again, so an edit made meanwhile would be lost.
+    /// A chosen quit ([`SolveApp::quit_under_way`]) holds it either way: the app then closes
+    /// without asking about unsaved changes again, so an edit made meanwhile would be lost.
     pub fn file_load_holds(&self) -> bool {
-        self.insert_design_options.is_some() || (self.preferences.file_operations_wait && self.file_load.busy()) || self.quit_waits_for_export()
+        self.insert_design_options.is_some() || (self.preferences.file_operations_wait && self.file_load.busy()) || self.quit_under_way()
     }
 }
 
@@ -985,10 +985,7 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
     if freecad && !app.preferences.freecad_history {
         out.insert("history".into(), json!("solids"));
     }
-    let step = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
+    let step = solidcraft_engine::io::is_step_file_path(path);
     let cadmpeg_reads = step || solidcraft_engine::io::is_iges_path(path) || solidcraft_engine::io::is_native_cad_path(path);
     if cadmpeg_reads && app.preferences.cadmpeg_import {
         out.insert("reader".into(), json!("cadmpeg"));
@@ -1128,7 +1125,8 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             Kind::Export { .. } => {
                 let (command, params) = request.command();
                 let r = app.run(command, params);
-                say_export(app, &request, &r);
+                let has_pmi = app.session.doc.annotations.has_pmi();
+                say_export(app, &request, &r, has_pmi);
                 r
             }
             Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration => {
@@ -1187,7 +1185,8 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
         let r = app.run(command, params);
-        say_export(app, &request, &r);
+        let has_pmi = app.session.doc.annotations.has_pmi();
+        say_export(app, &request, &r, has_pmi);
         return;
     }
     // The session the copy is taken from, as `run` has it before a command.
@@ -1201,12 +1200,13 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 
 /// What File › Export and the right-click Export… say once the export has run: where the file
 /// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
-fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
+/// `has_pmi`: the exported design has GD&T or dimensions; it need not be the one shown now.
+fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>, has_pmi: bool) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
         Ok(result) => {
             let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
-            crate::toolbar::exported(app, &request.path, result, visible_only)
+            crate::toolbar::exported_design(app, &request.path, result, visible_only, has_pmi)
         }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
@@ -1218,15 +1218,27 @@ fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) 
 /// or its failure on the status line, the bug report's step and the plugins' event, then
 /// [`say_export`]. What `run` does after a command that changes the design (the sketch's camera,
 /// the sheet's views) is left out: an export changes nothing, and it lands later.
-fn export_landed(app: &mut SolveApp, request: &Request, said: Vec<String>, r: Result<Value, String>) -> Result<Value, String> {
+/// By then another design may be shown: the log lines go to the design that was exported, and to
+/// none once its tab is closed. `has_pmi` is that design's too ([`say_export`]).
+fn export_landed(app: &mut SolveApp, request: &Request, said: Vec<String>, r: Result<Value, String>, has_pmi: bool) -> Result<Value, String> {
     let (command, params) = request.command();
+    // Set aside while the export is said, so that every line it writes can be moved to its design.
+    let behind = request.tab.filter(|tab| *tab != app.docs.current_tab()).map(|tab| (tab, std::mem::take(&mut app.session.log)));
     for line in said {
         app.session.echo(line);
     }
     app.finish_command(command, &r);
     crate::plugin_events::command_completed(app, command, r.is_ok());
     crate::issue_report::ticket::step_params(app, command, &params);
-    say_export(app, request, &r);
+    say_export(app, request, &r, has_pmi);
+    if let Some((tab, shown)) = behind {
+        let lines = std::mem::replace(&mut app.session.log, shown);
+        if let Some(slot) = app.docs.slot_for_tab_mut(tab) {
+            for line in lines {
+                slot.session.echo(line);
+            }
+        }
+    }
     r
 }
 
@@ -2000,6 +2012,7 @@ fn step_staged(running: &mut Running) {
         let read = solidcraft_engine::io::vfs::scoped(scope, || {
             let bytes = solidcraft_engine::io::limits::read(&path, solidcraft_engine::io::limits::Kind::Step).map_err(|e| format!("{path}: {e}"))?;
             // The same text the import command makes of the bytes, so it finds this reading.
+            let bytes = solidcraft_engine::io::step_package::step_file(&bytes).map_err(|e| format!("{path}: {e}"))?;
             let text = solidcraft_engine::io::step_text(&bytes);
             solidcraft_engine::doc::progress::watch(progress.clone(), || solidcraft_engine::kernel::StepReading::new_selection(&text, body_index))
                 .map_err(|e| format!("{path}: {e}"))
@@ -3021,7 +3034,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
             match job {
                 Ok(mut made) if matches!(request.kind, Kind::Export { .. }) => {
                     let said = std::mem::take(&mut made.session.log);
-                    let r = export_landed(app, request, said, Ok(made.result));
+                    let has_pmi = made.session.doc.annotations.has_pmi();
+                    let r = export_landed(app, request, said, Ok(made.result), has_pmi);
                     request.answer(r);
                 }
                 Ok(made) if request.kind.exports() && request.print => {
@@ -3306,7 +3320,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         // Said as when the command ran here (the status line, the run's messages).
                         app.finish_command(request.command().0, &Err(e));
                     } else if matches!(request.kind, Kind::Export { .. }) {
-                        let _ = export_landed(app, request, Vec::new(), Err(e));
+                        let _ = export_landed(app, request, Vec::new(), Err(e), false);
                     } else if let Kind::Recover { id, dir } = &request.kind {
                         reoffer(app, id, dir.as_deref());
                         let shown = crate::i18n::tr_diagnostic(&e);
@@ -4148,7 +4162,7 @@ M30
 
     /// A STEP or IGES file is read by SolidCraft's own reader, which keeps the STEP text (an IGES
     /// file restated as STEP); with "Import with cadmpeg" on, by cadmpeg's STEP or IGES decoder
-    /// into records, with no STEP text kept. Both bring the same washer, and the same
+    /// into records, with no STEP text kept. Both bring the same washer, packed or not, and the same
     /// 10 × 20 × 30 mm box (6000 mm³) written as an IGES manifold solid.
     #[test]
     fn cadmpeg_import_preference_reads_step_and_iges_with_cadmpeg_into_records() {
@@ -4161,7 +4175,11 @@ M30
         let iges = dir.join("block.igs");
         std::fs::write(&iges, solidcraft_engine::kernel::iges_export_bodies(&[body], &Default::default()).unwrap()).unwrap();
         let washer = solidcraft_kernel::STEP_WASHER_PATH.to_string();
-        for (path, want) in [(washer, None), (iges.to_string_lossy().to_string(), Some(6000.0))] {
+        let packed = dir.join("washer.stpZ");
+        let text = std::fs::read(&washer).unwrap();
+        std::fs::write(&packed, solidcraft_engine::io::safe_zip::write(&[("washer.stp", &text)]).unwrap()).unwrap();
+        let packed = packed.to_string_lossy().to_string();
+        for (path, want) in [(washer, None), (packed, None), (iges.to_string_lossy().to_string(), Some(6000.0))] {
             let file = &path;
             let mut volumes = Vec::new();
             for on in [false, true] {
@@ -4216,7 +4234,9 @@ M30
     #[test]
     fn the_reuse_import_default_is_added_to_import_opens_only() {
         let mut app = SolveApp::new(Session::default(), Default::default());
-        for (path, expected) in [("part.step", Some(true)), ("part.IGS", Some(true)), ("design.sc", None), ("old.solidcraft", None)] {
+        for (path, expected) in
+            [("part.step", Some(true)), ("part.stpZ", Some(true)), ("part.IGS", Some(true)), ("design.sc", None), ("old.solidcraft", None)]
+        {
             let mut request = Request::new(path, Kind::Open);
             default_reuse_import(&app, &mut request);
             assert_eq!(request.options.get("reuse_import").and_then(Value::as_bool), expected, "{path}");
@@ -5781,6 +5801,22 @@ M30
         }
         assert_eq!(bodies(&app), 6, "{:?}", app.status);
         assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Inserted boxes"), "named as its component is");
+        // A packed file is unpacked before it is parsed, and lands the same way.
+        let packed = dir.join("boxes.stpZ").to_string_lossy().into_owned();
+        let text = std::fs::read(&path).unwrap();
+        std::fs::write(&packed, solidcraft_engine::io::safe_zip::write(&[("boxes.stp", &text)]).unwrap()).unwrap();
+        assert!(staged_kind(&Request::new(&packed, Kind::Insert)));
+        app.file_load.queued.push_back(Request::new(&packed, Kind::Insert));
+        start_staged(&mut app);
+        tick(&mut app, &ctx);
+        tick(&mut app, &ctx);
+        let reading = app.file_load.running.as_ref().and_then(|r| r.staged.as_ref()).and_then(|s| s.reading.as_ref()).map(|r| r.progress().1);
+        assert_eq!(reading, Some(6), "the file inside is read a piece per frame: {:?}", app.status);
+        while app.file_load.running.is_some() && frames < 2000 {
+            tick(&mut app, &ctx);
+            frames += 1;
+        }
+        assert_eq!(bodies(&app), 12, "{:?}", app.status);
         // Cancelled after the parse: nothing is inserted, and nothing waits.
         let before = app.session.doc.clone();
         app.file_load.queued.push_back(Request::new(&path, Kind::Insert));
@@ -5791,7 +5827,7 @@ M30
         tick(&mut app, &ctx);
         assert!(app.file_load.running.is_none() && !app.file_load.busy());
         assert!(Arc::ptr_eq(&before, &app.session.doc));
-        assert_eq!(bodies(&app), 6);
+        assert_eq!(bodies(&app), 12);
         // A file that isn't STEP fails like the worker's would, and the design stays.
         let junk = dir.join("junk.step").to_string_lossy().into_owned();
         std::fs::write(&junk, "not a step file").unwrap();
