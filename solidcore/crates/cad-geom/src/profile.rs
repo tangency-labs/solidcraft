@@ -117,7 +117,8 @@ pub fn cut_distance(parameter_gap: f64, scale: f64) -> f64 {
 /// Split a cubic at both visits to an interior double point. Two arcs
 /// represent the loop so that each span has distinct endpoints. Nearest
 /// point queries on a single span can then distinguish the two branches.
-pub fn split_cubic_loop(segment: &Seg2, residual: f64) -> Option<[Seg2; 4]> {
+/// Return the four parts and their parameter ranges on the original cubic.
+pub fn split_cubic_loop(segment: &Seg2, residual: f64) -> Option<([Seg2; 4], [[f64; 2]; 4])> {
     let Seg2::Cubic { p0, p1, p2, p3 } = *segment else {
         return None;
     };
@@ -160,7 +161,7 @@ pub fn split_cubic_loop(segment: &Seg2, residual: f64) -> Option<[Seg2; 4]> {
         && c.end() == p
         && d.start() == p
         && b.end().dist(c.start()) < residual)
-        .then_some(parts)
+        .then_some((parts, [[0., u], [u, mid], [mid, v], [v, 1.]]))
 }
 
 /// Whether the cubic covers its chord to within rounding. A control point
@@ -3052,7 +3053,11 @@ mod tests {
             p2: Vec2::new(1., -10. / 3.),
             p3: Vec2::new(0., 3.),
         };
-        let [a, b, c, d] = split_cubic_loop(&s, 1e-11).unwrap();
+        let ([a, b, c, d], ranges) = split_cubic_loop(&s, 1e-11).unwrap();
+        for (part, [lo, hi]) in [a, b, c, d].iter().zip(ranges) {
+            assert!(part.start().dist(s.point_at(lo)) < 1e-14);
+            assert!(part.end().dist(s.point_at(hi)) < 1e-14);
+        }
         assert!(a.end().dist(Vec2::new(9. / 16., 0.)) < 1e-14);
         assert_eq!(a.end(), b.start());
         assert_eq!(a.end(), c.end());

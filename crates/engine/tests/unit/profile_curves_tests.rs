@@ -479,7 +479,15 @@ fn a_point_inside_a_self_crossing_spline_cuts_only_its_loop() {
         run(&mut s, "sketch.spline.control_point", json!({"points": points}));
     }
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", cut_at([1.1754326054183792, 0.7284500590092209]));
+    let point = [1.1754326054183792, 0.7284500590092209];
+    let ss = &s.model.state().sketches[0];
+    let at = solidcraft_sketch::profile_at_point(&ss.profiles, point.into()).unwrap();
+    let pieces = ss.profiles[at].outer_pieces(&ss.sketch).unwrap();
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+    assert_eq!(pieces[0].curve, "s4");
+    let [a, b] = pieces[0].params;
+    assert!((a.min(b) - 0.26782046188345).abs() < 1e-10 && (a.max(b) - 0.93622123687490).abs() < 1e-10, "{pieces:?}");
+    run(&mut s, "solid.extrude", cut_at(point));
     // Integrate y dx along spline 4 between its two visits to the crossing
     // at t = 0.26782046188345 and t = 0.93622123687490.
     check_cut_and_reopen(&s, 3_600_000., 0.008_871_462_261);

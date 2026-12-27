@@ -244,6 +244,7 @@ pub use profiles::CrossingLoop;
 pub use profiles::CurvePick;
 pub use profiles::MAX_PROFILE_EDGES;
 pub use profiles::Profile;
+pub use profiles::ProfilePiece;
 pub use profiles::ProfileSearch;
 pub use profiles::crossing_loops;
 pub use profiles::distinct_curves;
