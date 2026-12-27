@@ -65,6 +65,22 @@ fn the_european_sections_bend_as_published() {
 }
 
 #[test]
+fn the_unequal_angles_stand_on_their_long_leg() {
+    // Steel for Life Blue Book: Iy and Iz (cm⁴), and the centroid's distances from the heel along
+    // the long leg, cy, and along the short one, cz (cm). The long leg is the profile's height, so
+    // Iy is about its x axis; the other way up, Iy and Iz would swap.
+    for (name, iy, iz, cy, cz) in [("UA 100x50x8", 116.0, 19.7, 3.6, 1.13), ("UA 200x100x15", 1760.0, 299.0, 7.16, 2.22)] {
+        let size = find(name).unwrap_or_else(|| panic!("{name}"));
+        let s = section(&size.profile.region().unwrap());
+        let (w, h) = size.profile.size();
+        let (cz_got, cy_got) = ((s.centroid[0] + w / 2.0) / 10.0, (s.centroid[1] + h / 2.0) / 10.0);
+        for (what, got, want) in [("Iy", s.ixx / 1e4, iy), ("Iz", s.iyy / 1e4, iz), ("cy", cy_got, cy), ("cz", cz_got, cz)] {
+            assert!((got / want - 1.0).abs() <= 0.005, "{name} {what}: {got:.3}, the table {want}");
+        }
+    }
+}
+
+#[test]
 fn sizes_are_found_by_the_names_drawings_use() {
     for (asked, found) in [
         ("RSC 203x89", "RSC 203x89"),
@@ -93,6 +109,12 @@ fn sizes_are_found_by_the_names_drawings_use() {
         ("UPE 200", "UPE 200"),
         ("UPN 200", "UPN 200"),
         ("UPN50", "UPN 50"),
+        ("UA 100x50x8", "UA 100x50x8"),
+        // An RSA or an L with unequal legs is the UA it is; an equal angle by one leg and its thickness.
+        ("RSA 100x50x8", "UA 100x50x8"),
+        ("l 100 × 65 × 7", "UA 100x65x7"),
+        ("L 60x6", "RSA 60x60x6"),
+        ("EA60x6", "RSA 60x60x6"),
     ] {
         assert_eq!(find(asked).map(|s| s.name), Some(found.to_string()), "{asked}");
     }
@@ -102,6 +124,11 @@ fn sizes_are_found_by_the_names_drawings_use() {
     // A designation the tables don't have; an H section without its series, with one they don't
     // have or with it twice; depth by width (these sizes go by their designation); a stray letter.
     for asked in ["IPE 201", "HE 200", "HE 200 X", "HE A", "HE 200 AA", "HEA 200 A", "IPE 200x100", "UPN 200x75", "HE 200 Aé"] {
+        assert!(find(asked).is_none(), "{asked:?} is no size");
+    }
+    // An equal angle's name for unequal legs; the short leg first; a UA with equal legs; too few
+    // or too many numbers.
+    for asked in ["EA 100x50x8", "UA 50x100x8", "UA 60x60x6", "UA 100x50", "L 60", "L 60x60x6x6"] {
         assert!(find(asked).is_none(), "{asked:?} is no size");
     }
 }
@@ -128,6 +155,11 @@ fn sizes_carry_their_dimensions() {
     assert_eq!(rsa.profile, Profile::Angle { width: 50.0, height: 50.0, thickness: 5.0, root_radius: Some(7.0), toe_radius: Some(3.5) });
     assert!(!rsa.additional);
     assert!(find("RSA 150x150x18").unwrap().additional);
+    // A UA is named long leg by short leg: the long leg is its height.
+    let ua = find("UA 100x50x8").unwrap();
+    assert_eq!(ua.profile, Profile::Angle { width: 50.0, height: 100.0, thickness: 8.0, root_radius: Some(8.0), toe_radius: Some(4.0) });
+    assert!(!ua.additional);
+    assert!(find("UA 100x65x7").unwrap().additional);
     assert_eq!(find("CHS 42.4x3.2").unwrap().profile, Profile::RoundTube { diameter: 42.4, wall: 3.2 });
     assert_eq!(find("IPE 200").unwrap().profile, Profile::IBeam { height: 200.0, width: 100.0, web: 5.6, flange: 8.5, root_radius: Some(12.0) });
     // Named by its designation: an HEA 200 is 190 mm deep.

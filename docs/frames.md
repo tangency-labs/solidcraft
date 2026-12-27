@@ -872,16 +872,18 @@ flange's inside length, between the web and the toe, as their tables give it.
 
 `{"size": "RSC 203x89"}` is a profile too: the named size with the dimensions its standard
 publishes, given alone (a size with dimensions is refused). Spacing, case and `×` don't matter,
-a channel's mass may follow (`RSC 203x89x30`), `EA` or `L` name equal angles, `HE 200 A` (as
-EN 10365 writes it) names `HEA 200`, and a square named as an RHS is found as the SHS it is. The
-design saves the size's dimensions beside its name, so it keeps its section whatever later tables
-say, and members are named after the size.
+a channel's mass may follow (`RSC 203x89x30`), `EA` or `L` name equal angles (`L 60x6` is
+`RSA 60x60x6`), an `RSA` or an `L` with unequal legs is the UA it is, `HE 200 A` (as EN 10365
+writes it) names `HEA 200`, and a square named as an RHS is found as the SHS it is. The design
+saves the size's dimensions beside its name, so it keeps its section whatever later tables say,
+and members are named after the size.
 
 | Family | Kind | Standard | Example |
 |---|---|---|---|
 | RSC | `channel`, 5° flange slope | BS 4-1:1993 taper flange channels (withdrawn) | `RSC 203x89` |
 | PFC | `channel` | BS 4-1:2005 parallel flange channels | `PFC 200x90x30` |
 | RSA | `angle` | BS EN 10056-1 equal angles | `RSA 50x50x5` |
+| UA | `angle`, the long leg its height | BS EN 10056-1 unequal angles | `UA 100x50x8` (long leg × short leg × thickness) |
 | SHS, RHS | `rect_tube`, corners 1.5 × wall outside and 1 × wall inside | BS EN 10210-2 hot-finished | `SHS 100x100x5`, `RHS 200x100x6.3` (depth × width) |
 | CHS | `round_tube` | BS EN 10210-2 hot-finished | `CHS 42.4x3.2` |
 | IPE, HEA, HEB, HEM | `i_beam` | EN 10365 parallel flange I and H sections | `IPE 200`, `HEA 200` or `HE 200 A` |

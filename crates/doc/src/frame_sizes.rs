@@ -11,6 +11,8 @@
 //!   flange's inside length, between the web and the toe.
 //! - PFC: parallel flange channels of BS 4-1:2005.
 //! - RSA: equal angles of BS EN 10056-1 (and five sizes the table adds to that range).
+//! - UA: unequal angles of BS EN 10056-1 (and four sizes the table adds to that range), named
+//!   long leg by short leg by thickness (`UA 100x50x8`): the long leg is the profile's height.
 //! - SHS, RHS and CHS: hot-finished hollow sections of BS EN 10210-2. Square and rectangular ones
 //!   have corner radii of 1.5 × the wall outside and 1.0 × the wall inside, as that standard
 //!   gives them for working out section properties.
@@ -35,6 +37,7 @@ pub enum Family {
     Rsc,
     Pfc,
     Rsa,
+    Ua,
     Shs,
     Rhs,
     Chs,
@@ -47,10 +50,11 @@ pub enum Family {
 }
 
 impl Family {
-    pub const ALL: [Family; 12] = [
+    pub const ALL: [Family; 13] = [
         Family::Rsc,
         Family::Pfc,
         Family::Rsa,
+        Family::Ua,
         Family::Shs,
         Family::Rhs,
         Family::Chs,
@@ -68,6 +72,7 @@ impl Family {
             Family::Rsc => "RSC",
             Family::Pfc => "PFC",
             Family::Rsa => "RSA",
+            Family::Ua => "UA",
             Family::Shs => "SHS",
             Family::Rhs => "RHS",
             Family::Chs => "CHS",
@@ -95,6 +100,7 @@ impl Family {
             Family::Rsc => "BS 4-1:1993 (withdrawn), taper flange channels",
             Family::Pfc => "BS 4-1:2005, parallel flange channels",
             Family::Rsa => "BS EN 10056-1, equal angles",
+            Family::Ua => "BS EN 10056-1, unequal angles",
             Family::Shs => "BS EN 10210-2, hot-finished square hollow sections",
             Family::Rhs => "BS EN 10210-2, hot-finished rectangular hollow sections",
             Family::Chs => "BS EN 10210-2, hot-finished circular hollow sections",
@@ -108,7 +114,7 @@ impl Family {
     }
 
     /// Where the family's dimensions were read: the British tables on 2026-11-12, the European
-    /// ones on 2026-12-27.
+    /// ones and the unequal angles on 2026-12-27.
     pub fn source(self) -> &'static str {
         match self {
             Family::Rsc => {
@@ -119,6 +125,9 @@ impl Family {
             }
             Family::Rsa => {
                 "Steel for Life Blue Book, equal angles: steelforlifebluebook.co.uk/l-equal/ec3-ukna/section-properties-dimensions-properties"
+            }
+            Family::Ua => {
+                "Steel for Life Blue Book, unequal angles: steelforlifebluebook.co.uk/l-unequal/ec3-ukna/section-properties-dimensions-properties"
             }
             Family::Shs => {
                 "Steel for Life Blue Book, hot-finished SHS: steelforlifebluebook.co.uk/hfshs/ec3-ukna/section-properties-dimensions-properties"
@@ -141,12 +150,13 @@ impl Family {
     }
 
     /// The family a name's letters mean: its own prefix, or a name other tables use for it
-    /// (`EA` and `L` for equal angles).
+    /// (`EA` and `L` for equal angles; [`find`] takes `RSA` and `L` with unequal legs as UA).
     fn from_prefix(p: &str) -> Option<Family> {
         match p {
             "RSC" => Some(Family::Rsc),
             "PFC" => Some(Family::Pfc),
             "RSA" | "EA" | "L" => Some(Family::Rsa),
+            "UA" => Some(Family::Ua),
             "SHS" => Some(Family::Shs),
             "RHS" => Some(Family::Rhs),
             "CHS" => Some(Family::Chs),
@@ -221,6 +231,11 @@ pub fn standard_sizes() -> Vec<StandardSize> {
     for &(leg, t, r1, r2, a, in_range) in RSA {
         let profile = Profile::Angle { width: leg, height: leg, thickness: t, root_radius: Some(r1), toe_radius: Some(r2) };
         out.push(size(Family::Rsa, vec![leg, leg, t], None, profile, a, !in_range));
+    }
+    for &(h, b, t, r1, r2, a, in_range) in UA {
+        // Named long leg by short leg (`UA 100x50x8`), as the table is: the long leg is the profile's height.
+        let profile = Profile::Angle { width: b, height: h, thickness: t, root_radius: Some(r1), toe_radius: Some(r2) };
+        out.push(size(Family::Ua, vec![h, b, t], None, profile, a, !in_range));
     }
     for (family, table) in [(Family::Shs, SHS), (Family::Rhs, RHS)] {
         for &(h, b, t, a) in table {
@@ -300,12 +315,23 @@ impl StandardSize {
 
 /// The standard size `name` names, whatever its spacing, case or `×`: `RSC 203x89`,
 /// `rsc203x89`, `PFC 200x90` or `PFC 200x90x30`, `EA 50x50x5` for `RSA 50x50x5`, `HE 200 A` for
-/// `HEA 200`. A square section named as an RHS is found as the SHS it is (`RHS 100x100x5`).
+/// `HEA 200`. A square section named as an RHS is found as the SHS it is (`RHS 100x100x5`), an
+/// angle named as an RSA or an L with unequal legs as the UA it is (`L 100x50x8`), and an equal
+/// angle may be named by one leg and its thickness (`L 60x6` for `RSA 60x60x6`).
 pub fn find(name: &str) -> Option<StandardSize> {
-    let (prefix, numbers) = parse(name)?;
+    let (prefix, mut numbers) = parse(name)?;
     let mut family = Family::from_prefix(&prefix)?;
     if family == Family::Rhs && numbers.len() == 3 && numbers.first() == numbers.get(1) {
         family = Family::Shs;
+    }
+    if family == Family::Rsa && prefix != "EA" && numbers.len() == 3 && numbers.first() != numbers.get(1) {
+        family = Family::Ua;
+    }
+    if family == Family::Rsa
+        && numbers.len() == 2
+        && let Some(&leg) = numbers.first()
+    {
+        numbers.insert(0, leg);
     }
     standard_sizes().into_iter().find(|s| s.family == family && s.named_by(&numbers))
 }
@@ -400,6 +426,48 @@ const RSA: &[(f64, f64, f64, f64, f64, bool)] = &[
     (25.0, 4.0, 3.5, 1.75, 1.85, true),
     (25.0, 3.0, 3.5, 1.75, 1.42, true),
     (20.0, 3.0, 3.5, 1.75, 1.12, true),
+];
+/// BS EN 10056-1 unequal angles: (long leg, short leg, thickness, root radius, toe radius, area cm², in the BS EN 10056-1 range).
+const UA: &[(f64, f64, f64, f64, f64, f64, bool)] = &[
+    (200.0, 150.0, 18.0, 15.0, 7.5, 60.1, false),
+    (200.0, 150.0, 15.0, 15.0, 7.5, 50.5, true),
+    (200.0, 150.0, 12.0, 15.0, 7.5, 40.8, true),
+    (200.0, 100.0, 15.0, 15.0, 7.5, 43.0, true),
+    (200.0, 100.0, 12.0, 15.0, 7.5, 34.8, true),
+    (200.0, 100.0, 10.0, 15.0, 7.5, 29.2, true),
+    (150.0, 90.0, 15.0, 12.0, 6.0, 33.9, true),
+    (150.0, 90.0, 12.0, 12.0, 6.0, 27.5, true),
+    (150.0, 90.0, 10.0, 12.0, 6.0, 23.2, true),
+    (150.0, 75.0, 15.0, 12.0, 6.0, 31.7, true),
+    (150.0, 75.0, 12.0, 12.0, 6.0, 25.7, true),
+    (150.0, 75.0, 10.0, 12.0, 6.0, 21.7, true),
+    (125.0, 75.0, 12.0, 11.0, 5.5, 22.7, true),
+    (125.0, 75.0, 10.0, 11.0, 5.5, 19.1, true),
+    (125.0, 75.0, 8.0, 11.0, 5.5, 15.5, true),
+    (100.0, 75.0, 12.0, 10.0, 5.0, 19.7, true),
+    (100.0, 75.0, 10.0, 10.0, 5.0, 16.6, true),
+    (100.0, 75.0, 8.0, 10.0, 5.0, 13.5, true),
+    (100.0, 65.0, 10.0, 10.0, 5.0, 15.6, false),
+    (100.0, 65.0, 8.0, 10.0, 5.0, 12.7, false),
+    (100.0, 65.0, 7.0, 10.0, 5.0, 11.2, false),
+    (100.0, 50.0, 8.0, 8.0, 4.0, 11.4, true),
+    (100.0, 50.0, 6.0, 8.0, 4.0, 8.71, true),
+    (80.0, 60.0, 7.0, 8.0, 4.0, 9.38, true),
+    (80.0, 40.0, 8.0, 7.0, 3.5, 9.01, true),
+    (80.0, 40.0, 6.0, 7.0, 3.5, 6.89, true),
+    (75.0, 50.0, 8.0, 7.0, 3.5, 9.41, true),
+    (75.0, 50.0, 6.0, 7.0, 3.5, 7.19, true),
+    (70.0, 50.0, 6.0, 7.0, 3.5, 6.89, true),
+    (65.0, 50.0, 5.0, 6.0, 3.0, 5.54, true),
+    (60.0, 40.0, 6.0, 6.0, 3.0, 5.68, true),
+    (60.0, 40.0, 5.0, 6.0, 3.0, 4.79, true),
+    (60.0, 30.0, 5.0, 5.0, 2.5, 4.28, true),
+    (50.0, 30.0, 5.0, 5.0, 2.5, 3.78, true),
+    (45.0, 30.0, 4.0, 4.5, 2.25, 2.87, true),
+    (40.0, 25.0, 4.0, 4.0, 2.0, 2.46, true),
+    (40.0, 20.0, 4.0, 4.0, 2.0, 2.26, true),
+    (30.0, 20.0, 4.0, 4.0, 2.0, 1.86, true),
+    (30.0, 20.0, 3.0, 4.0, 2.0, 1.43, true),
 ];
 /// BS EN 10210-2 hot-finished SHS: (h, b, wall, area cm²).
 const SHS: &[(f64, f64, f64, f64)] = &[
