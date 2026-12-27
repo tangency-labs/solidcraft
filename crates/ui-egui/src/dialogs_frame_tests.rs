@@ -3037,6 +3037,8 @@ fn several_corners_are_set_at_once() {
 #[test]
 fn the_coped_of_several_corners_leaves_a_mitre_out() {
     let (mut h, picks) = overrides_dialog("butt");
+    // Taller than `tall_harness`: with the Section Source rows above, this Coped box sits under the bottom bar too.
+    h.call("ui.resize", json!({"width": 1600, "height": 1800}));
     let m = member(h.app.dialog.as_mut().unwrap());
     m.overrides.iter_mut().find(|o| o.pick == picks[0]).unwrap().corner = corner_type("mitre");
     h.frames(2);
