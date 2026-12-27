@@ -3987,7 +3987,9 @@ fn apply_feature_body_renames(
     // pattern is not built yet (#22761), and so do the solids of a mesh's other parts. A template
     // names its copies itself (#23605), and a copy another feature already names keeps its name.
     let marker = s.doc.marker.unwrap_or(usize::MAX);
-    let unbuilt: HashSet<u64> = s.doc.features.iter().enumerate().filter(|(i, _)| *i >= marker).map(|(_, f)| f.id).collect();
+    let mut unbuilt: HashSet<u64> = s.doc.features.iter().enumerate().filter(|(i, _)| *i >= marker).map(|(_, f)| f.id).collect();
+    // A mesh conversion that is suppressed or failed makes no solids to rename either.
+    unbuilt.extend(super::unbuilt_conversions(s).into_iter().map(|(id, _)| id));
     let follows: Vec<(String, String, String)> = pairs
         .iter()
         .flat_map(|(old, target)| {

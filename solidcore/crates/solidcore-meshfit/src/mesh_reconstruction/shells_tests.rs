@@ -185,6 +185,40 @@ fn a_hollow_goes_with_the_smallest_part_around_it() {
     assert_eq!(volumes(&parts_of(&boxes(&turned)).unwrap()), expected);
 }
 
+/// A hollow belongs to the part it is in as written, not to one that joining moves it into: a
+/// tetrahedron 0.2 mm off the corner of a small box, in the wall of a large one round it, beside a
+/// box a kilometre off, where corners within 1 mm are one. Its first corner became the small box's,
+/// with the rest of it inside that box.
+#[test]
+fn a_hollow_near_the_corner_of_another_part_stays_in_its_own() {
+    let mut mesh = boxes(&[
+        ([1e6, 0., 0.], [1e6 + 10., 10., 10.], false),
+        ([0., 0., 0.], [10., 10., 10.], false),
+        ([-5., -5., -5.], [20., 20., 20.], false),
+    ]);
+    let tip = [10.2, 10.2, 10.2];
+    let (a, b, c) = ([8., 8., 9.], [8., 9., 8.], [9., 8., 8.]);
+    for facet in [[tip, b, a], [tip, c, b], [tip, a, c], [a, b, c]] {
+        let n = mesh.positions.len() as u32;
+        mesh.positions.extend(facet.map(Vec3::from));
+        mesh.triangles.push([n, n + 1, n + 2]);
+    }
+    let own: Vec<usize> = (mesh.triangles.len() - 4..mesh.triangles.len()).collect();
+    if volume(&mesh, &own) > 0. {
+        for i in own {
+            mesh.triangles[i].swap(1, 2);
+        }
+    }
+    for mesh in [&mesh, &rounded_apart(&mesh)] {
+        let shells: Vec<usize> = parts_of(mesh)
+            .unwrap()
+            .iter()
+            .map(|part| part.shells.len())
+            .collect();
+        assert_eq!(shells, [1, 1, 2]);
+    }
+}
+
 /// A mesh written inside out, every facet the wrong way round, reads as the one it was made from.
 #[test]
 fn a_mesh_written_inside_out_reads_the_same() {

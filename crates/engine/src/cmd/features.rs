@@ -8344,35 +8344,48 @@ pub(crate) fn unbuilt_conversions(s: &Session) -> Vec<(u64, Vec<String>)> {
 /// parts apart while it is suppressed, and its bodies come only later (#38132 review).
 pub(crate) fn carry_looks_to_built(s: &mut Session, unbuilt: &[(u64, Vec<String>)]) {
     for (id, before) in unbuilt {
-        carry_looks_to_new_parts(s, *id, before);
+        carry_looks_to_new_parts(s, *id, before, false);
     }
 }
 
 /// An edit of the mesh conversion `id` can tell more parts apart than it did as `before`: the new
 /// ones take the first one's material and appearance, as they do when a mesh is first converted. So
 /// does a first one with a new name, from the mesh it is made of, which an edit can keep beside it.
-pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[String]) {
+/// Where the edit `renamed` the parts, a new name in the place of another takes that one's.
+pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[String], renamed: bool) {
     let Some(FeatureKind::MeshConvert { body, .. }) = s.doc.feature(id).map(|f| &f.kind) else { return };
     let mesh = body.0.clone();
-    let mut parts = converted_parts(s, id).into_iter();
-    let Some(first) = parts.next() else { return };
-    let own = (first != mesh && !before.contains(&first)).then(|| (first.clone(), mesh));
-    let new: Vec<(String, String)> = own.into_iter().chain(parts.filter(|part| !before.contains(part)).map(|part| (part, first.clone()))).collect();
+    let parts = converted_parts(s, id);
+    let Some(first) = parts.first() else { return };
+    let new: Vec<(String, String)> = parts
+        .iter()
+        .enumerate()
+        .filter(|(i, part)| !before.contains(part) && (*i > 0 || **part != mesh))
+        .map(|(i, part)| {
+            let replaced = before.get(i).filter(|_| renamed);
+            (part.clone(), replaced.unwrap_or(if i == 0 { &mesh } else { first }).clone())
+        })
+        .collect();
     carry_looks(s, &new);
 }
 
 /// An edit gave the mesh conversion `id`, which makes no bodies now, names for its parts in place of
 /// `before`. A part it had no name for was never made, so its name takes the mesh's material and
 /// appearance now: once it is built, a kept name says it was made before ([`carry_looks_to_built`]).
-/// A new name in place of another takes that one's.
+/// A new name in place of another takes that one's. A name another body has is left alone: it is
+/// not the part's, which gets another one once it is built.
 pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[String]) {
     let Some(f) = s.doc.feature(id) else { return };
     let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
+    let elsewhere = |name: &String| {
+        *name != body.0
+            && (s.model.state().bodies.iter().any(|b| b.name == *name) || s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
+    };
     let new: Vec<(String, String)> = f
         .body_names
         .iter()
         .enumerate()
-        .filter(|(_, name)| !name.is_empty() && !before.contains(name))
+        .filter(|(_, name)| !name.is_empty() && !before.contains(name) && !elsewhere(name))
         .map(|(i, name)| (name.clone(), before.get(i).filter(|old| !old.is_empty()).unwrap_or(&body.0).clone()))
         .collect();
     carry_looks(s, &new);

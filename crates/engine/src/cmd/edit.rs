@@ -3499,10 +3499,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
     }
     if converts {
-        if set.get("body_names").is_some() && converted_before.is_empty() {
+        let renamed = set.get("body_names").is_some();
+        if renamed && converted_before.is_empty() {
             super::features::carry_looks_to_named_parts(s, id, &f.body_names);
         }
-        super::features::carry_looks_to_new_parts(s, id, &converted_before);
+        super::features::carry_looks_to_new_parts(s, id, &converted_before, renamed);
     }
     reply(
         cmd,

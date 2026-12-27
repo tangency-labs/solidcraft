@@ -127,18 +127,6 @@ pub fn separate_parts(
             *v = -*v;
         }
     }
-    let mut parts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (shell, holder) in holders(k, &mesh, &shells, &volumes)?
-        .into_iter()
-        .enumerate()
-    {
-        match holder {
-            Some(part) => parts.entry(part).or_default().push(shell),
-            None => {
-                parts.entry(shell).or_default();
-            }
-        }
-    }
     // A shell's own facets first, then the ones folded away: without those it would not be closed
     // over the corners it was written with.
     let left = mesh.triangles.len();
@@ -146,6 +134,19 @@ pub fn separate_parts(
     for (i, owner) in folded_of.into_iter().enumerate() {
         if let Some(shell) = owner.and_then(|shell: usize| whole.get_mut(shell)) {
             shell.push(left + i);
+        }
+    }
+    // Which part a hollow is in is read off the corners as written, the ones the parts get: joining
+    // can move a corner of a hollow from one part into another.
+    let mesh = written.unwrap_or(mesh);
+    let volumes: Vec<f64> = whole.iter().map(|shell| volume(&mesh, shell)).collect();
+    let mut parts: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (shell, holder) in holders(k, &mesh, &whole, &volumes)?.into_iter().enumerate() {
+        match holder {
+            Some(part) => parts.entry(part).or_default().push(shell),
+            None => {
+                parts.entry(shell).or_default();
+            }
         }
     }
     // Shells stand in the order of their first facets, so a part comes where its first shell does,
@@ -158,10 +159,7 @@ pub fn separate_parts(
     for (outside, hollows) in parts {
         k.check_cancelled("reconstruct mesh")?;
         let of_part = std::iter::once(outside).chain(hollows);
-        out.push(part(
-            written.as_ref().unwrap_or(&mesh),
-            of_part.filter_map(|s| whole.get(s)),
-        )?);
+        out.push(part(&mesh, of_part.filter_map(|s| whole.get(s)))?);
     }
     Ok(out)
 }
