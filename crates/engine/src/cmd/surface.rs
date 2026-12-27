@@ -73,7 +73,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [surface names]; thickness: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} (negative: against the normal; {sizes}: a thickness that varies across the sheet, a size at each of two different places, changing evenly along the line through them and on at that rate past them; the places in world coordinates, where the sheet is shown; never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
+        .params(concat!("bodies: [surface names]; thickness: expr | {sizes: [{at: [x,y,z], size: expr}, {at, size}]} (negative: against the normal; {sizes}: a thickness that varies across the sheet, a size at each of two different places, changing evenly along the line through them and on at that rate past them; the places in world coordinates, where the sheet is shown, or with frame: component beside sizes where it is modelled, as timeline.inspect has them (in an edit: the sheet the saved ones are on); never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -1817,7 +1817,9 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let (thickness, varying) = thicken_thickness(s, p, cmd)?;
     let (varying, places_on) = match varying {
         Some(places) => {
-            let (places, on) = keep_places_on_first_sheet(s, places, given.first(), &bodies, &body_features);
+            let modelled = p.get("thickness").is_some_and(crate::schema::sizes::in_component);
+            let (places, on) =
+                keep_places_on_first_sheet(s, places, modelled, given.first(), &bodies, &body_features).map_err(|why| bad(cmd, why))?;
             (Some(places), on)
         }
         None => (None, None),
@@ -1877,23 +1879,27 @@ pub(super) fn sheet_now<'a>(state: &'a solidcraft_doc::ModelState, sheet: &str) 
     state.body(sheet).or_else(|| state.bodies.iter().find(|b| b.split_from.as_deref() == Some(sheet)))
 }
 
-/// The places of a varying thickness, given where the sheets are shown, in the own frame of the first
-/// sheet, so that they go with it when its part moves (#34045); and the name of that sheet where
+/// The places of a varying thickness, given where the sheets are shown or (`modelled`) in the own
+/// frame of a sheet, in that of the first sheet, so that they go with it when its part moves
+/// (#34045); and the name of that sheet where
 /// `bodies` gives none ([`solidcraft_doc::sheet_of_places`]). They are all on that one, also with
 /// more sheets: in the frames of two, the distance between two places would mean nothing. `given` is
 /// the first sheet as the command names it, `bodies` the sheets by their own names, and
 /// `body_features` make more of them.
 ///
-/// An edit that gives the places as the feature has them saved leaves them as they are while their
-/// sheet is the first one; else they go from where they are shown on it. With that sheet gone they are
-/// given again, where the sheets are shown: `timeline.redefine` refuses an edit that leaves them.
+/// Places given as modelled are, in an edit of a varying thickness, on the sheet that has them saved:
+/// they stay as they are while that is the first one, else go from where they are shown on it, and with
+/// that sheet gone they are nowhere (`Err`). Otherwise they are on the first sheet. Which of the two
+/// a point is given in is said, not told by its numbers: where the part has moved, a place given anew
+/// can have those of a saved one.
 fn keep_places_on_first_sheet(
     s: &Session,
     mut places: solidcraft_doc::SizePlaces,
+    modelled: bool,
     given: Option<&String>,
     bodies: &[String],
     body_features: &[solidcraft_doc::FeatureId],
-) -> (solidcraft_doc::SizePlaces, Option<BodyName>) {
+) -> std::result::Result<(solidcraft_doc::SizePlaces, Option<BodyName>), String> {
     let state = s.model.state();
     let placed_doc = s.placed_document();
     let shown = placed_doc.body_frames_with_source(&state);
@@ -1912,24 +1918,23 @@ fn keep_places_on_first_sheet(
         Some(placed.map_or_else(as_built, |(.., m)| *m))
     };
     let sheets = super::features::resolved_body_names(s, bodies, body_features);
-    if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id))
-        && let FeatureKind::Thicken { varying: Some(saved), .. } = &old.kind
-        && let Some(on) = solidcraft_doc::sheet_of_places(&old.kind)
-        && places.points() == saved.points()
-        && let Some(from) = frame(on)
-    {
+    let first = bodies.first().or_else(|| sheets.first());
+    let named = |sheet: &String| bodies.is_empty().then(|| BodyName::from(sheet));
+    if modelled {
+        let saved_on = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|old| solidcraft_doc::sheet_of_places(&old.kind));
+        let Some(on) = saved_on else { return Ok((places, first.and_then(named))) };
         // Features give their sheets anew each time: the places' own is kept while it is one of them.
         let stays = bodies.first().map_or_else(|| sheets.iter().any(|sheet| on == sheet), |first| on == first);
         if stays {
-            return (places, bodies.is_empty().then(|| on.clone()));
+            return Ok((places, bodies.is_empty().then(|| on.clone())));
         }
-        places.move_by(&from);
+        places.move_by(&frame(on).ok_or_else(|| solidcraft_doc::sheet_of_places_gone(on))?);
     }
-    let Some(first) = bodies.first().or_else(|| sheets.first()) else { return (places, None) };
+    let Some(first) = first else { return Ok((places, None)) };
     if let Some(into) = frame(first).and_then(|frame| solidcraft_doc::mat_inverse(&frame)) {
         places.move_by(&into);
     }
-    (places, bodies.is_empty().then(|| BodyName::from(first)))
+    Ok((places, named(first)))
 }
 
 /// Surface Thicken's `thickness` (#34045, [`one_or_varying`]). Whether it stays on one side of zero
@@ -16955,8 +16960,9 @@ mod tests {
     /// the sheet is shown: 1 at x = 7 rising to 3 at x = 27 is t = 1 + x/10 where the sheet is
     /// drawn (0…20), so 800 (read as drawn, it would be 1 at x = 7: t = 0.3 + x/10 and 520). A
     /// redefine that gives the start back keeps the saved points as they are (800), as does one
-    /// that gives them as saved (in either form; to 5 at the saved x = 20, 1200), and another's
-    /// points are read where the sheet is shown too: to 5 at x = 27, 1200.
+    /// that gives them as saved and says so (`frame`; in either form; to 5 at the saved x = 20, 1200), and
+    /// another's points are read where the sheet is shown too: to 5 at x = 27, 1200. So are points with
+    /// the saved ones' numbers: 1 at x = 0, 7 mm before the sheet, to 3 at x = 20 is t = 1.7 + x/10, 1080.
     #[test]
     fn a_varying_thickness_in_a_moved_part_is_read_where_the_sheet_is_shown() {
         let mut s = Session::default();
@@ -16970,16 +16976,25 @@ mod tests {
         run(&mut s, "surface.thicken", p);
         let check = |s: &Session, want: f64, what: &str| {
             let FeatureKind::Thicken { varying: Some(places), .. } = &s.doc.find_feature("Thicken").unwrap().kind else { panic!("{what}: varies") };
-            assert_eq!(places.points(), [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)], "{what}");
+            let first = if want == 1080.0 { -7.0 } else { 0.0 };
+            assert_eq!(places.points(), [first, first + 20.0].map(|x| cad_values::Vec3::new(x, 0.0, 0.0)), "{what}");
             assert!((volume(s, "Wedge") - want).abs() < 1e-6, "{what}: {}", volume(s, "Wedge"));
         };
         check(&s, 800.0, "made");
         let object = |x: f64, size: i64| json!({"sizes": [{"at": {"x": x, "y": 0, "z": 0}, "size": 1}, {"at": {"x": x + 20.0, "y": 0, "z": 0}, "size": size}]});
+        let framed = |mut thickness: Value, frame: Value| {
+            thickness["frame"] = frame;
+            thickness
+        };
         for (thickness, want, what) in [
             (json!(1), 800.0, "its first size given back"),
-            (along_x(0.0, 1.0, 20.0, 3.0), 800.0, "given back as saved"),
+            (framed(along_x(0.0, 1.0, 20.0, 3.0), json!("component")), 800.0, "given back as saved"),
+            (along_x(0.0, 1.0, 20.0, 3.0), 1080.0, "given anew with the saved points' numbers"),
+            (json!(1), 1080.0, "those kept in turn"),
+            (framed(along_x(0.0, 1.0, 20.0, 3.0), json!("world")), 1080.0, "in the world, and said so"),
+            (framed(along_x(7.0, 1.0, 27.0, 3.0), Value::Null), 800.0, "no frame said"),
             (along_x(7.0, 1.0, 27.0, 5.0), 1200.0, "given where the sheet is shown"),
-            (object(0.0, 5), 1200.0, "saved points as objects"),
+            (framed(object(0.0, 5), json!("component")), 1200.0, "saved points as objects"),
             (object(7.0, 3), 800.0, "points as objects"),
             (json!({"sizes": [{"at": {"x": 7, "y": 0, "z": 0}, "size": 1}, {"at": [27, 0, 0], "size": 5}]}), 1200.0, "one of each"),
         ] {
@@ -17468,6 +17483,40 @@ mod tests {
             let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
             assert_eq!((f.get("varying").is_some(), warned), (name != "Quarter", name == "Quarter"), "{name}: {opened}");
         }
+    }
+
+    /// `thicken-varying-name-taken-0.74.0.sc`: a 20 × 10 mm sheet (200 mm²) thickened five times from 1 mm
+    /// at x = 0, and boxes with a 5 × 5 mm section. The 0.74.0 release CLI, which reads only the first size,
+    /// added `Taker`, 30 mm long, and gave it the free name d3, which was the name of `Named`'s 10 mm.
+    /// - `Named` keeps its 10 mm (1100 mm³) under another name; `Own`, to 3 mm, is as it was (400).
+    /// - `Direct`, to `d3 / 2`, `Through`, to a parameter that is `d3 / 2`, and `Chained`, to `Through`'s
+    ///   size + 1 mm, were 5, 5 and 6 mm and would be 15, 15 and 16. They are dropped, with a warning
+    ///   each, and are 1 mm thick as in that release: 200.
+    /// - `Box`, `d3 + 5 mm` long, was 15 mm and is 35 there and here (875), and a warning says so.
+    #[test]
+    fn sizes_that_read_a_name_0_74_0_gave_away_are_dropped() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-varying-name-taken-0.74.0.sc");
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        s.settle_recheck(true);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let said = opened["warnings"].to_string();
+        for (name, want, dropped) in [
+            ("Named", 1100.0, false),
+            ("Own", 400.0, false),
+            ("Direct", 200.0, true),
+            ("Through", 200.0, true),
+            ("Chained", 200.0, true),
+            ("Box", 875.0, false),
+            ("Taker", 750.0, false),
+        ] {
+            let got = volume(&s, name);
+            assert!((got - want).abs() < want * 1e-6, "{name}: {got} for {want}");
+            assert_eq!(said.contains(&format!("{name}: depends on `d")), dropped, "{name}: {opened}");
+        }
+        assert!(said.contains("Named: an older SolidCraft gave `d3`") && said.contains("read now by parameter w, Box: check"), "{opened}");
+        assert_eq!(feature_in_file(&s, "Taker")["param_names"][0], "d3");
+        assert_eq!(feature_in_file(&s, "Own")["param_names"], json!(["d10", "d11"]));
     }
 
     /// The model saved with a varying thickness says so, also in its format, which an older build

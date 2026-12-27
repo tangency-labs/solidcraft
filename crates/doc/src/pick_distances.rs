@@ -30,6 +30,11 @@
 //! its own for them, and the sheet their places are on. They are dropped where that isn't said, too:
 //! a build wrote the feature that read them away.
 //!
+//! A name that can't be given back ([`Lost`]) stays with the input that build gave it to. The sizes that
+//! read it, also through other parameters, were lengths of the size it named and would now be some of
+//! another input, without a word: they are dropped as well ([`readers_of_lost`]). What that build reads
+//! itself it showed with that other input, and stays so; a warning says what does.
+//!
 //! A thickness that varies is kept only where its sheets are surely the saved ones: made by the
 //! same features of the same design. A feature given on its own, as a file has it (`timeline.add`),
 //! doesn't say which design that is, so there it is dropped with a warning ([`settle_recorded`]).
@@ -42,7 +47,7 @@
 //! ([`FeatureKind::transform_geometry_with_bodies`]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cad_geom::constraint::values::distinct_points;
 use cad_values::Vec3;
@@ -50,7 +55,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use solidcraft_kernel::OffsetCorners;
 
-use crate::expr::{Kind, is_bare_number};
+use crate::expr::{Kind, is_bare_number, references};
+use crate::params::ParamUser;
 use crate::{BodyName, Document, Expr, Feature, FeatureKind, Mat, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
@@ -406,59 +412,218 @@ fn inputs_said(kind: &FeatureKind) -> [Option<SavedInputs>; 2] {
     }
 }
 
+/// Distances of a feature, by its place `at` in the timeline, that are still the ones saved, and what they were
+/// read with; of a Surface Offset's, those that vary (`varying`) apart from those of its faces.
+struct Kept {
+    at: usize,
+    varying: bool,
+    saved: SavedInputs,
+}
+
+impl Kept {
+    /// Where they are among the inputs of `feature`: the last ones, but for those that vary beside them.
+    fn among(&self, feature: &Feature) -> Option<std::ops::Range<usize>> {
+        let after = if self.varying { 0 } else { varying_sizes(&feature.kind) };
+        let end = feature.kind.inputs().len().checked_sub(after)?;
+        Some(end.checked_sub(self.saved.names.len())?..end)
+    }
+
+    /// The names they have now, as many as they were saved with: empty for none.
+    fn names<'a>(&self, design: &'a Document) -> impl Iterator<Item = &'a str> + use<'a> {
+        let feature = design.features.get(self.at);
+        let first = feature.and_then(|feature| self.among(feature)).map(|among| among.start);
+        let name = move |k: usize| feature.and_then(|f| f.param_names.get(first?.checked_add(k)?)).map_or("", String::as_str);
+        (0..self.saved.names.len()).map(name)
+    }
+}
+
+/// The names that sizes were saved under and don't have any more, each with the feature it was a
+/// size of, by its place in the timeline: their feature was dropped back to one size, or an older
+/// build gave the name to another input.
+type Lost = BTreeMap<String, usize>;
+
 /// Settle the features of a design just read: the note of each taken out, and its distances but the
 /// one with it when they are not the feature's any more. What to say of those dropped.
 pub(crate) fn settle(design: &mut Document) -> Vec<String> {
     let mut said = Vec::new();
-    // of the features whose distances are kept, by their place in the timeline, and the same of those
-    // that vary beside them
-    let (mut kept, mut kept_varying): (Vec<(usize, SavedInputs)>, Vec<(usize, SavedInputs)>) = (Vec::new(), Vec::new());
-    for i in 0..design.features.len() {
-        let (earlier, rest) = design.features.split_at_mut(i);
+    let mut lost = Lost::new();
+    let mut kept: Vec<Kept> = Vec::new();
+    for at in 0..design.features.len() {
+        let (earlier, rest) = design.features.split_at_mut(at);
         let Some(feature) = rest.first_mut() else { continue };
         let [inputs, varying_inputs] = inputs_said(&feature.kind);
-        said.extend(settle_one(feature, earlier).map(|dropped| format!("{}: {dropped}", feature.name)));
-        if own(feature, earlier).is_some() {
-            kept.extend(inputs.map(|inputs| (i, inputs)));
+        let dropped = settle_one(feature, earlier);
+        if dropped.is_some() {
+            feature.param_names.truncate(feature.kind.inputs().len());
         }
-        if varying_sizes(&feature.kind) > 0 {
-            kept_varying.extend(varying_inputs.map(|inputs| (i, inputs)));
+        let has = [own(feature, earlier).is_some(), varying_sizes(&feature.kind) > 0];
+        for (saved, varying, has) in [(inputs, false, has[0]), (varying_inputs, true, has[1])] {
+            match saved {
+                Some(saved) if has => kept.push(Kept { at, varying, saved }),
+                Some(saved) if dropped.is_some() => lose(&mut lost, at, &saved),
+                _ => {}
+            }
+        }
+        said.extend(dropped.map(|dropped| format!("{}: {dropped}", feature.name)));
+    }
+    name_as_saved(design, &kept);
+    for varying in [false, true] {
+        for at in read_otherwise(design, &kept, varying) {
+            said.extend(drop_kept(design, &mut kept, &mut lost, (at, varying), if varying { CHANGED_VARYING } else { CHANGED }));
         }
     }
-    name_as_saved(design, &kept, varying_sizes);
-    name_as_saved(design, &kept_varying, |_| 0);
-    for i in read_otherwise(design, &kept) {
-        if let Some(feature) = design.features.get_mut(i) {
-            let dropped = drop_sizes(&mut feature.kind);
-            said.push(format!("{}: {dropped}", feature.name));
+    // One that couldn't be given back is lost, unless another feature's size has it as saved.
+    let mut held: HashSet<&str> = HashSet::new();
+    for sizes in &kept {
+        for (name, now) in sizes.saved.names.iter().zip(sizes.names(design)) {
+            if name == now {
+                held.insert(name);
+            } else {
+                lost.entry(name.clone()).or_insert(sizes.at);
+            }
         }
     }
-    for i in read_otherwise(design, &kept_varying) {
-        if let Some(feature) = design.features.get_mut(i).filter(|feature| varying_sizes(&feature.kind) > 0) {
-            let dropped = drop_varying(&mut feature.kind);
-            said.push(format!("{}: {dropped}", feature.name));
-        }
+    lost.retain(|name, _| !name.is_empty() && !held.contains(name.as_str()));
+    if lost.is_empty() {
+        return said;
     }
+    for (at, varying, name) in readers_of_lost(design, &kept, &lost) {
+        let of = lost.get(&name).and_then(|of| design.features.get(*of)).map(|f| f.name.clone()).unwrap_or_default();
+        let why = format!("depends on `{name}`, which was a size of {of} that an older SolidCraft doesn't read, and isn't any more");
+        said.extend(drop_kept(design, &mut kept, &mut lost, (at, varying), &why));
+    }
+    name_the_nameless(design, &kept, &lost);
+    said.extend(read_another_input(design, &lost));
     said
 }
 
+/// Drop the distances of the feature at `at`, or only those that vary (`varying`), for `why`: they and
+/// their names go out of `kept`, and the names into `lost`. The warning.
+fn drop_kept(design: &mut Document, kept: &mut Vec<Kept>, lost: &mut Lost, (at, varying): (usize, bool), why: &str) -> Option<String> {
+    kept.retain(|sizes| {
+        let goes = sizes.at == at && (sizes.varying || !varying);
+        if goes {
+            lose(lost, at, &sizes.saved);
+        }
+        !goes
+    });
+    let feature = design.features.get_mut(at)?;
+    let dropped = if varying { drop_varying(&mut feature.kind, why) } else { drop_sizes(&mut feature.kind, why) };
+    feature.param_names.truncate(feature.kind.inputs().len());
+    Some(format!("{}: {dropped}", feature.name))
+}
+
+/// Add the names that sizes of the feature at `at` were saved under to `lost`.
+fn lose(lost: &mut Lost, at: usize, saved: &SavedInputs) {
+    for name in saved.names.iter().filter(|name| !name.is_empty()) {
+        lost.entry(name.clone()).or_insert(at);
+    }
+}
+
+/// Those of `kept` that read a name of `lost`, directly or through parameters and other inputs: the
+/// feature's place in the timeline, whether only its sizes that vary do, and the lost name. Each feature
+/// once. The names of those sizes go with them, so what reads them is among these too.
+fn readers_of_lost(design: &Document, kept: &[Kept], lost: &Lost) -> Vec<(usize, bool, String)> {
+    enum Reader {
+        Parameter(String),
+        Sizes(usize),
+    }
+    let mut readers: HashMap<String, Vec<Reader>> = HashMap::new();
+    for def in design.param_defs() {
+        for read in references(&def.expr) {
+            readers.entry(read).or_default().push(Reader::Parameter(def.name.clone()));
+        }
+    }
+    for (k, sizes) in kept.iter().enumerate() {
+        let Some(feature) = design.features.get(sizes.at) else { continue };
+        let Some(among) = sizes.among(feature) else { continue };
+        for read in feature.kind.inputs().iter().take(among.end).skip(among.start).flat_map(|(_, e, _)| references(e)) {
+            readers.entry(read).or_default().push(Reader::Sizes(k));
+        }
+    }
+    let mut found = Vec::new();
+    // each name still to follow, with the lost one it goes back to; the readers of one are taken out
+    // as it is followed, so each is followed once
+    let mut follow: Vec<(String, String)> = lost.keys().map(|name| (name.clone(), name.clone())).collect();
+    let mut dropped = HashSet::new();
+    while let Some((name, from)) = follow.pop() {
+        for reader in readers.remove(&name).unwrap_or_default() {
+            match reader {
+                Reader::Parameter(next) => follow.push((next, from.clone())),
+                Reader::Sizes(k) if dropped.insert(k) => {
+                    let Some(sizes) = kept.get(k) else { continue };
+                    // those that vary go with the feature's others; they are the next of `kept`
+                    let beside = kept.get(k.saturating_add(1)).filter(|next| !sizes.varying && next.at == sizes.at);
+                    for sizes in std::iter::once(sizes).chain(beside) {
+                        follow.extend(sizes.names(design).map(|name| (name.to_owned(), from.clone())));
+                    }
+                    found.push((sizes.at, sizes.varying, from.clone()));
+                }
+                Reader::Sizes(_) => {}
+            }
+        }
+    }
+    // (all of a feature's before only those that vary)
+    found.sort_by_key(|(at, varying, _)| (*at, *varying));
+    found.dedup_by_key(|(at, ..)| *at);
+    found
+}
+
+/// Name the sizes of `kept` whose own name is lost: a free name, and not a lost one, which what
+/// reads it would take for the size it was.
+fn name_the_nameless(design: &mut Document, kept: &[Kept], lost: &Lost) {
+    let mut free = design.free_d_names().filter(|name| !lost.contains_key(name));
+    for sizes in kept {
+        let Some(feature) = design.features.get_mut(sizes.at) else { continue };
+        let Some(among) = sizes.among(feature) else { continue };
+        for name in feature.param_names.iter_mut().take(among.end).skip(among.start).filter(|name| name.is_empty()) {
+            *name = free.next().unwrap_or_default();
+        }
+    }
+}
+
+/// What to say of the names of `lost` that another input has now and something reads: the older build
+/// showed it so, and nothing else tells that it was a size. The first [`NAMED`] of them.
+fn read_another_input(design: &Document, lost: &Lost) -> Vec<String> {
+    let taken: HashSet<&str> = design.taken_names().chain(design.driven_names()).collect();
+    let read = lost.iter().filter(|(name, _)| taken.contains(name.as_str())).filter_map(|(name, of)| {
+        let mut by: Vec<String> = design.param_users(name).iter().map(|user| reader_shown(design, user)).collect();
+        by.dedup();
+        let of = design.features.get(*of)?;
+        let more = by.len().saturating_sub(NAMED);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        let by = (!by.is_empty()).then(|| by.into_iter().take(NAMED).collect::<Vec<_>>().join(", "))?;
+        Some(format!(
+            "{}: an older SolidCraft gave `{name}`, the name of a size here that it doesn't read, to something else, which is read now by {by}{more}: check them",
+            of.name
+        ))
+    });
+    read.take(NAMED).collect()
+}
+
+/// What reads a parameter, as a message names it: an input by its feature's name.
+fn reader_shown(design: &Document, user: &ParamUser) -> String {
+    let of = |name: &String| design.features.iter().find(|f| f.param_names.contains(name));
+    match user {
+        ParamUser::Parameter { name } => of(name).map_or_else(|| user.describe(), |f| f.name.clone()),
+        user => user.describe(),
+    }
+}
+
 /// Give the distances of `kept` the parameter names they were saved with back, where an older build
-/// left them out and nothing else has them now. One whose name is taken gets a new one with the
-/// design's other inputs ([`Document::name_all_feature_inputs`]). They are the last inputs of their
-/// feature but `after` more.
-fn name_as_saved(design: &mut Document, kept: &[(usize, SavedInputs)], after: fn(&FeatureKind) -> usize) {
+/// left them out and nothing else has them now.
+fn name_as_saved(design: &mut Document, kept: &[Kept]) {
     if kept.is_empty() {
         return;
     }
     let mut taken: HashSet<String> = design.taken_names().chain(design.driven_names()).map(str::to_owned).collect();
-    for (i, saved) in kept {
-        let Some(feature) = design.features.get_mut(*i) else { continue };
-        let end = feature.kind.inputs().len().saturating_sub(after(&feature.kind));
-        let Some(first) = end.checked_sub(saved.names.len()) else { continue };
-        if feature.param_names.len() < end {
-            feature.param_names.resize(end, String::new());
+    for sizes in kept {
+        let Some(feature) = design.features.get_mut(sizes.at) else { continue };
+        let Some(among) = sizes.among(feature) else { continue };
+        if feature.param_names.len() < among.end {
+            feature.param_names.resize(among.end, String::new());
         }
-        for (slot, name) in feature.param_names.iter_mut().skip(first).zip(&saved.names) {
+        for (slot, name) in feature.param_names.iter_mut().skip(among.start).zip(&sizes.saved.names) {
             if slot.is_empty() && taken.insert(name.clone()) {
                 slot.clone_from(name);
             }
@@ -466,14 +631,15 @@ fn name_as_saved(design: &mut Document, kept: &[(usize, SavedInputs)], after: fn
     }
 }
 
-/// The features of `kept` with a length that isn't the same in the design's units as in the ones it
+/// The features of `kept`, for their sizes that vary or for the others, with a length that isn't the same in the design's units as in the ones it
 /// was saved in. An older build that changed the units left the lengths it reads as long as they were.
-fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize> {
+fn read_otherwise(design: &Document, kept: &[Kept], varying: bool) -> Vec<usize> {
     let elsewhere = |saved: &SavedInputs| saved.units != design.units;
     // (one save writes every note, so they all say the same units)
-    let Some((_, first)) = kept.iter().find(|(_, saved)| elsewhere(saved)) else { return Vec::new() };
+    let these: Vec<&Kept> = kept.iter().filter(|sizes| sizes.varying == varying && elsewhere(&sizes.saved)).collect();
+    let Some(first) = these.first() else { return Vec::new() };
     let mut then = design.clone();
-    then.units.clone_from(&first.units);
+    then.units.clone_from(&first.saved.units);
     let (read_now, read_then) = (design.length_reader(), then.length_reader());
     let same = |e: &str| match (read_now(e), read_then(e)) {
         (Some(now), Some(then)) => (now - then).abs() <= 1e-9 * then.abs().max(1.0),
@@ -483,39 +649,45 @@ fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize
         let inputs = design.features.get(i).map(|feature| feature.kind.inputs()).unwrap_or_default();
         inputs.iter().filter(|(_, _, kind)| *kind == Kind::Length).all(|(_, e, _)| same(e))
     };
-    kept.iter().filter(|(i, saved)| elsewhere(saved) && !reads_the_same(*i)).map(|(i, _)| *i).collect()
+    these.into_iter().map(|sizes| sizes.at).filter(|at| !reads_the_same(*at)).collect()
 }
 
 /// [`settle`] one feature, `earlier` the features before it.
 fn settle_one(feature: &mut Feature, earlier: &[Feature]) -> Option<String> {
     let stale = own(feature, earlier).is_some_and(|own| !own.as_saved());
     if stale {
-        return Some(drop_sizes(&mut feature.kind));
+        return Some(drop_sizes(&mut feature.kind, CHANGED));
     }
     if varying_is_stale(&feature.kind, earlier) {
-        return Some(drop_varying(&mut feature.kind));
+        return Some(drop_varying(&mut feature.kind, CHANGED_VARYING));
     }
     take(&mut feature.kind, false);
     None
 }
 
-/// Drop the distances of a Surface Offset that vary, and the notes. What to say of it.
-fn drop_varying(kind: &mut FeatureKind) -> String {
+/// Why the distances of a feature changed around them are dropped, and those that vary beside others.
+const CHANGED: &str = "changed in an older SolidCraft, which reads one size for the whole feature";
+const CHANGED_VARYING: &str = "changed in an older SolidCraft, which reads no distance that varies across a face";
+
+/// Drop the distances of a Surface Offset that vary, and the notes, for `why`. What to say of it.
+fn drop_varying(kind: &mut FeatureKind, why: &str) -> String {
     let sizes = sizes_it_had(kind);
     take(kind, false);
-    if let FeatureKind::SurfaceOffset { varying, .. } = kind {
+    let mut so = "it builds as that version built it";
+    if let FeatureKind::SurfaceOffset { face_distances, varying, .. } = kind {
         varying.clear();
+        if !face_distances.is_empty() {
+            so = "each face is moved by one distance";
+        }
     }
-    format!(
-        "changed in an older SolidCraft, which reads no distance that varies across a face: {sizes} are dropped, and it builds as that version built it"
-    )
+    format!("{why}: {sizes} are dropped, and {so}")
 }
 
-/// Drop the distances of `kind` but the one, and their note. What to say of it.
-fn drop_sizes(kind: &mut FeatureKind) -> String {
+/// Drop the distances of `kind` but the one, and their note, for `why`. What to say of it.
+fn drop_sizes(kind: &mut FeatureKind, why: &str) -> String {
     let sizes = sizes_it_had(kind);
     take(kind, true);
-    format!("changed in an older SolidCraft, which reads one size for the whole feature: {sizes} are dropped, and it builds as that version built it")
+    format!("{why}: {sizes} are dropped, and it builds as that version built it")
 }
 
 /// "the sizes it had (1 mm, 3 mm)", the first [`NAMED`] of them.

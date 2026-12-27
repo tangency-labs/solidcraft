@@ -191,6 +191,108 @@ fn the_sizes_an_older_build_saved_no_names_for_get_theirs_back() {
     assert!(opened[2][0] == "a" && !["", "a", "b", "y", "z"].contains(&opened[2][1].as_str()), "{opened:?}");
 }
 
+/// Slabs on `Sheet`, each 1 mm at one end, `size` at the other and with the names (`first`, `next`), and
+/// after them one of one thickness, 30 mm, whose name is `c`.
+fn slabs(units: &str, each: &[(&str, &str, &str, &str)]) -> Document {
+    let mut d = varying();
+    d.units = units.into();
+    let slab = d.features.pop().unwrap();
+    for (name, size, first, next) in each {
+        let mut kind = slab.kind.clone();
+        if let FeatureKind::Thicken { thickness, varying: Some(places), .. } = &mut kind {
+            *thickness = "1 mm".into();
+            places.then[0].size = (*size).into();
+        }
+        let id = d.add_feature(kind, Some(name)).unwrap();
+        d.feature_mut(id).unwrap().param_names = vec![(*first).into(), (*next).into()];
+    }
+    let one = json!({"type": "thicken", "bodies": ["Other"], "thickness": "30 mm", "operation": "new_body"});
+    let id = d.add_feature(serde_json::from_value(one).unwrap(), Some("Third")).unwrap();
+    d.feature_mut(id).unwrap().param_names = vec!["c".into()];
+    d
+}
+
+/// The names of the slabs of `d` that vary.
+fn that_vary(d: &Document) -> Vec<&str> {
+    let varies = |f: &&Feature| matches!(&f.kind, FeatureKind::Thicken { varying: Some(_), .. });
+    d.features.iter().filter(varies).map(|f| f.name.as_str()).collect()
+}
+
+/// An older build gave `z`, the name of A's 10 mm that it doesn't read, to an input of 30 mm. B is
+/// `z / 2` at its other end, C a parameter that is `z / 2`, and D and E go on from C's size and D's: they
+/// were 5, 5, 6 and 7 mm and would be 15, 15, 16 and 17. Each is dropped with a warning that names the
+/// name. That input keeps `z`; A keeps its 10 mm under a new name, which is none of those lost; F
+/// and its name stay as they were. A warning says what else reads `z`: the parameter. Saved again,
+/// the design has nothing more to say.
+#[test]
+fn sizes_that_read_a_name_an_older_build_gave_away_are_dropped_with_a_warning() {
+    let each = [
+        ("A", "10 mm", "d1", "z"),
+        ("B", "z / 2", "d2", "d3"),
+        ("C", "w", "d4", "d5"),
+        ("D", "d5 + 1 mm", "d6", "d7"),
+        ("E", "d7 + 1 mm", "d8", "d9"),
+        ("F", "3 mm", "d10", "f"),
+    ];
+    let mut d = slabs("mm", &each);
+    d.set_param("w", "z / 2", Some("mm"), None).unwrap();
+    let mm = |d: &Document, at: usize| d.length_input(d.features[at].id, "Size at next place");
+    assert_eq!([2, 3, 4, 5, 6].map(|at| mm(&d, at)), [10.0, 5.0, 5.0, 6.0, 7.0].map(Some));
+    let mut file = saved(&d);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.load_warnings.is_empty() && names(&opened) == names(&d), "{:?}", opened.load_warnings);
+    for (at, (_, _, first, _)) in each.iter().enumerate() {
+        file["features"][at + 2]["param_names"] = json!([first]);
+    }
+    // nothing else has the name yet: all is as it was
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.load_warnings.is_empty() && names(&opened) == names(&d), "{:?}", opened.load_warnings);
+
+    file["features"][8]["param_names"] = json!(["z"]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(that_vary(&opened), ["A", "F"]);
+    assert_eq!((mm(&opened, 2), mm(&opened, 7)), (Some(10.0), Some(3.0)));
+    let now = names(&opened);
+    assert_eq!((&now[7], &now[8]), (&vec!["d10".to_owned(), "f".to_owned()], &vec!["z".to_owned()]));
+    assert_eq!(now[2], ["d1", "d11"], "not d3, d5, d7 or d9, which were sizes too");
+    let said = &opened.load_warnings;
+    assert_eq!(said.len(), 5, "{said:?}");
+    for (warning, name) in said.iter().zip(["B", "C", "D", "E"]) {
+        assert!(warning.starts_with(&format!("{name}: depends on `")) && warning.contains("the sizes it had (1 mm, "), "{warning}");
+    }
+    assert!(said[0].contains("depends on `z`, which was a size of A ") && said[0].contains("(1 mm, z / 2)"), "{}", said[0]);
+    assert!(said[4].starts_with("A: an older SolidCraft gave `z`") && said[4].contains("read now by parameter w: check"), "{}", said[4]);
+    let again = Document::from_json(&opened.to_json()).unwrap();
+    assert!(again.load_warnings.is_empty() && names(&again) == now, "{:?}", again.load_warnings);
+}
+
+/// The names of sizes that are dropped are nobody's any more. An older build made A 2 mm thick, so its
+/// 10 mm go; B is A's size at its other end, and would read a name that is gone or, once given out
+/// again, another input. Both are dropped. Two slabs saved under one
+/// name (a file put together by hand) keep what reads it: one of them has it as saved.
+#[test]
+fn sizes_that_read_a_dropped_size_are_dropped_with_it() {
+    let mut file = saved(&slabs("mm", &[("A", "10 mm", "d1", "d2"), ("B", "d2", "d3", "d4"), ("C", "3 mm", "d5", "d6")]));
+    file["features"][2]["thickness"] = json!("2 mm");
+    for (at, first) in [(2, "d1"), (3, "d3"), (4, "d5")] {
+        file["features"][at]["param_names"] = json!([first]);
+    }
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(that_vary(&opened), ["C"]);
+    let [first, second] = opened.load_warnings.as_slice() else { panic!("{:?}", opened.load_warnings) };
+    assert!(first.starts_with("A: changed in an older SolidCraft") && first.contains("(1 mm, 10 mm)"), "{first}");
+    assert!(second.starts_with("B: depends on `d2`, which was a size of A ") && second.contains("(1 mm, d2)"), "{second}");
+    assert_eq!(names(&opened)[2..5], [vec!["d1".to_owned()], vec!["d3".to_owned()], vec!["d5".to_owned(), "d6".to_owned()]]);
+
+    let mut file = saved(&slabs("mm", &[("A", "10 mm", "d1", "z"), ("B", "z / 2", "d2", "d3"), ("C", "3 mm", "d4", "d5")]));
+    file["features"][4]["distances_saved_with"]["inputs"]["names"] = json!(["z"]);
+    for (at, first) in [(2, "d1"), (3, "d2"), (4, "d4")] {
+        file["features"][at]["param_names"] = json!([first]);
+    }
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(that_vary(&opened) == ["A", "B", "C"] && opened.load_warnings.is_empty(), "{:?}", opened.load_warnings);
+}
+
 fn names(d: &Document) -> Vec<Vec<String>> {
     d.features.iter().map(|f| f.param_names.clone()).collect()
 }
