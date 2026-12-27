@@ -8962,6 +8962,19 @@ fn a_dry_run_without_a_document_names_the_tab_it_started_on_when_going_back() {
     assert_eq!(restore.1["document"], "doc-a", "{:?}", b.0.calls);
 }
 
+/// A dry run that starts a new design on its way still goes back to the design it started from.
+#[test]
+fn a_dry_run_that_starts_a_new_design_goes_back() {
+    use crate::Backend;
+    let mut b = Headless::new(app_session());
+    let sides = json!({"length": 7, "width": 7, "height": 7, "body_name": "Mine"});
+    b.call("engine.execute", json!({"command": "solid.box", "params": sides})).unwrap();
+    let steps = json!([{"command": "file.new"}, {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]);
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": steps}));
+    let names: Vec<String> = b.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Mine"], "{r}");
+}
+
 /// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
 /// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
 /// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An

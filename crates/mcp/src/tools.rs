@@ -1509,7 +1509,13 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     // A dry run that names no tab puts the design back at its end, and the app runs a request that
     // names none on the tab then in front: another tab brought forward meanwhile would be
     // restored in its place (#42039). So the run is pinned to the tab it started on.
-    if matches!(name, "batch" | "run_script") && a.get("dry_run").and_then(Value::as_bool) == Some(true) {
+    // Not without a window, which has one design, and not for a batch that starts or opens
+    // another design: its later steps and the way back must follow it there.
+    if matches!(name, "batch" | "run_script")
+        && a.get("dry_run").and_then(Value::as_bool) == Some(true)
+        && b.has_ui()
+        && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
+    {
         let state = match b.batch_backend() {
             Some(active) => active.design_state(),
             None => b.design_state(),
