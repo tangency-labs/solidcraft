@@ -10,6 +10,9 @@
 //! The common-knot rows are skinned at the parameters the rows as given would have
 //! ([`params_as_given`]): the skin's own are averages over control points, which other knots
 //! move, and with three sections or more the face between the sections would move with them.
+//! A wall that runs through itself and is made again (tangency-labs/solidcraft#38194) leans by
+//! how far the control points move, too: it is refused on the common-knot rows and made again on
+//! the rows as given.
 //!
 //! A design saved before this keeps the exact union (`united_knots`, which the application
 //! passes for a loft it marked): what was made on its net (an Edit Face's field) still finds it.

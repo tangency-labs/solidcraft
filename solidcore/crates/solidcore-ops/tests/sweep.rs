@@ -3382,6 +3382,49 @@ fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
     assert_eq!(got, ends);
 }
 
+/// A sheet loft whose wall runs through itself is made again (tangency-labs/solidcraft#38194) on the
+/// rows as given, not on the common knots of tangency-labs/solidcraft#34057: the wall made again leans
+/// by how far the sections' control points move, which fewer knots change. Round sections of
+/// four cubics, each cut at places of its own: with the radii and heights of
+/// `a_loft_between_close_circles_of_very_different_size_does_not_fold_back` the net is the exact
+/// union's, point for point; with radii that change little it is lighter than the union's.
+#[test]
+fn a_sheet_loft_whose_wall_is_made_again_keeps_the_rows_as_given() {
+    use solidcore_ops::sweep::loft_sheet_leaving;
+    rig_fixes();
+    let section = |i: usize, z: f64, r: f64| -> Vec<Curve> {
+        let handle = r * 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+        let cuts = [[0.25, 0.75], [0.3, 0.6], [0.35, 0.7], [0.2, 0.55]][i];
+        [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+            .map(|[c, s]| {
+                let at = |x: f64, y: f64| [c * x - s * y, s * x + c * y, z];
+                let quarter = [at(r, 0.0), at(r, handle), at(handle, r), at(0.0, r)];
+                cut_cubic(quarter, &cuts)
+            })
+            .to_vec()
+    };
+    let nets = |z: [f64; 4], r: [f64; 4], united: bool| {
+        let sections: Vec<Vec<Curve>> = (0..4).map(|i| section(i, z[i], r[i])).collect();
+        let leaves = [LoftLeave::default(); 2];
+        let (b, _) = loft_sheet_leaving(&sections, 3, leaves, false, united).unwrap();
+        let (record, _) = b.to_record().unwrap();
+        (0..record.faces.len())
+            .map(|f| {
+                let net = solidcore_ops::surface_cvs::face_net(&record, f).unwrap();
+                (net.rows, net.cols, net.points)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (z, r) = (
+        [0.0, 1.184637, 2.395514, 5.098547],
+        [8.471436, 26.839209, 4.137695, 7.776229],
+    );
+    assert_eq!(nets(z, r, false), nets(z, r, true));
+    let (z, r) = ([0.0, 10.0, 20.0, 30.0], [10.0, 9.0, 8.5, 9.0]);
+    let points = |united| nets(z, r, united).iter().map(|n| n.2.len()).sum::<usize>();
+    assert!(points(false) < points(true), "{}", points(false));
+}
+
 /// tangency-labs/solidcraft#34057: sections whose joints nearly agree, which a loft has moved
 /// onto one knot, make one face. Two C2 cubics with x = 10 t, one with inner knots 0.2, 0.5 and
 /// 0.8, the other with 0.4, 0.5 + 8e-7 and 0.6, are given as `loft_runs` hands them on: Bezier

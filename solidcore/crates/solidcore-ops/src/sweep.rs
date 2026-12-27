@@ -3165,18 +3165,30 @@ fn skinned_sheet(
                 }
                 let counts = vec![n; sections.len()];
                 let refs = made.refs();
-                let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
-                    k,
-                    &counts,
-                    &refs,
-                    degree as usize,
-                    false,
-                    ends,
-                    SkinStarts {
-                        section_params,
-                        ..starts
-                    },
-                ) {
+                // A wall made again because it ran through itself (#38194) leans by how far the
+                // sections' control points move, which other knots change. On common-knot rows,
+                // which bring their parameters, such a wall is refused instead, and so made again
+                // on the rows as given.
+                let walls = if section_params.is_some() {
+                    LoftWalls::Refused
+                } else {
+                    LoftWalls::MadeAgain
+                };
+                let (skin, _) = k.with_loft_walls_noted(walls, |k| {
+                    create_skin_primitive_with_sources_and_ends(
+                        k,
+                        &counts,
+                        &refs,
+                        degree as usize,
+                        false,
+                        ends,
+                        SkinStarts {
+                            section_params,
+                            ..starts
+                        },
+                    )
+                });
+                let (skin, sources) = match skin {
                     Ok(r) => r,
                     Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
                 };
