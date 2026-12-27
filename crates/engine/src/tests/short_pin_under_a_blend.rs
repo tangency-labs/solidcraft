@@ -355,7 +355,7 @@ fn a_chamfer_over_a_tube_keeps_its_bore_open_however_little_reaches_the_floor() 
     let below = [0.0, 0.002, 0.02, 0.1, 0.2, 0.5, 1.0, 3.0];
     // from 17089.23230 down to 17088.64325, and from 17269.03595 down to 17268.44690
     for (d, tube, whole) in [(4.0, 0.1, 17_089.625), (5.0, 0.4, 17_269.625)] {
-        let step = 40.0 * (300.0 + 120.0 + d * d / 2.0) - 3.0 * 2.5 * 4.0 - 3.0 * 0.5 * 0.5 / 2.0;
+        let step: f64 = 40.0 * (300.0 + 120.0 + d * d / 2.0) - 3.0 * 2.5 * 4.0 - 3.0 * 0.5 * 0.5 / 2.0;
         assert!((step - whole).abs() < 1e-9, "{step}");
         for below in below {
             let mut s = Session::default();
