@@ -684,9 +684,9 @@ fn the_nearest_two_of_several_points() {
     let points = vec![v(0.0, 0.0, 0.0), v(5.0, 0.0, 0.0), v(0.5, 40.0, 0.0), v(9.0, 0.0, 3.0), v(1.0, 0.0, 30.0), v(0.25, 40.0, 1.0)];
     // (0.5, 40, 0) to (0.25, 40, 1): the root of 1/16 + 1
     let want = 1.0625f64.sqrt();
-    assert!((crate::loft_space_solid::nearest_two(points.clone()) - want).abs() < 1e-15);
-    assert!((crate::loft_space_solid::nearest_two(points.into_iter().rev().collect()) - want).abs() < 1e-15);
-    assert!(crate::loft_space_solid::nearest_two(vec![v(1.0, 2.0, 3.0)]).is_infinite());
+    assert!((cad_geom::close_points::nearest_two(points.clone()) - want).abs() < 1e-15);
+    assert!((cad_geom::close_points::nearest_two(points.into_iter().rev().collect()) - want).abs() < 1e-15);
+    assert!(cad_geom::close_points::nearest_two(vec![v(1.0, 2.0, 3.0)]).is_infinite());
 }
 
 /// A flat end among bent ones is still its exact plane, also where its loop is one round curve with no

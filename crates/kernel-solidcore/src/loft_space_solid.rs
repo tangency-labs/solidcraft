@@ -11,6 +11,7 @@
 //! Nothing here computes geometry: it puts those steps in order, and checks what they made as a
 //! solid before it hands it on.
 
+use cad_geom::close_points::nearest_two;
 use cad_geom::space_section::section_frame;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{Brep, Edge, Surface};
@@ -251,22 +252,6 @@ fn nearest_edges(walls: &Body, reach: f64) -> Result<Option<f64>> {
         least = Some(least.map_or(found.distance, |d| d.min(found.distance)));
     }
     Ok(least)
-}
-
-/// The least distance between two of `points`; infinite for fewer than two.
-pub(crate) fn nearest_two(mut points: Vec<Vec3>) -> f64 {
-    points.sort_by(|p, q| p.x.total_cmp(&q.x));
-    let mut least = f64::INFINITY;
-    for (k, p) in points.iter().enumerate() {
-        // Those after it, until they are too far along x alone.
-        for q in points.iter().skip(k + 1) {
-            if q.x - p.x >= least {
-                break;
-            }
-            least = least.min(p.dist(*q));
-        }
-    }
-    least
 }
 
 /// How far the closed `edge` gets from its start, at eight places round it.

@@ -4,6 +4,10 @@
 //! against the points in its own cube and the 26 around it, never against all the others.
 use std::collections::HashMap;
 
+use cad_values::Vec3;
+
+use crate::vec_geom::Vec3Geom as _;
+
 /// The cube `p` lies in, for cubes `width` wide. A coordinate too far out for an `i64` cube number
 /// takes the last number on its side.
 #[must_use]
@@ -63,6 +67,23 @@ pub fn groups_within(
         cells.entry(here).or_default().push((i, p));
     }
     (0..points.len()).map(|i| root(&mut parent, i)).collect()
+}
+
+/// The least distance between two of `points`; infinite for fewer than two.
+#[must_use]
+pub fn nearest_two(mut points: Vec<Vec3>) -> f64 {
+    points.sort_by(|p, q| p.x.total_cmp(&q.x));
+    let mut least = f64::INFINITY;
+    for (k, p) in points.iter().enumerate() {
+        // Those after it, until they are too far along x alone.
+        for q in points.iter().skip(k + 1) {
+            if q.x - p.x >= least {
+                break;
+            }
+            least = least.min(p.dist(*q));
+        }
+    }
+    least
 }
 
 #[cfg(test)]

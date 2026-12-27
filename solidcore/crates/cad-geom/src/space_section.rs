@@ -930,10 +930,7 @@ fn joints(
     if stopped.get() {
         return Err(Cancelled);
     }
-    Ok(at
-        .chunks_exact(2)
-        .filter_map(|two| <[usize; 2]>::try_from(two).ok())
-        .collect())
+    Ok(at.as_chunks::<2>().0.to_vec())
 }
 
 /// The curves `of` among `curves` that have no loose end and lead to none ([`loops_inside`]), those that
