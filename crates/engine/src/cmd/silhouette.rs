@@ -34,7 +34,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SilhouetteResult {
         width: out.width,
         height: out.height,
-        mm_per_px: round4(out.mm_per_px),
+        mm_per_px: out.mm_per_px,
         box_mm: [[round4(out.lo[0]), round4(out.lo[1])], [round4(out.hi[0]), round4(out.hi[1])]],
         right: [clean(out.right.x), clean(out.right.y), clean(out.right.z)],
         up: [clean(out.up.x), clean(out.up.y), clean(out.up.z)],

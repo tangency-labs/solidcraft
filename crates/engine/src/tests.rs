@@ -4476,6 +4476,17 @@ fn silhouette_box_standard_views_and_full_mask() {
 }
 
 #[test]
+fn silhouette_small_part_keeps_mm_per_px_precision() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 1.0, "width": 1.0, "height": 1.0}));
+    let small = run(&mut s, "inspect.silhouette", json!({"rows": 240}));
+    let mm_per_px = small["mm_per_px"].as_f64().unwrap();
+    let width = small["width"].as_f64().unwrap();
+    assert!((mm_per_px - 1.0 / 240.0).abs() < 1e-12, "mm_per_px {mm_per_px}");
+    assert!((width * mm_per_px - 1.0).abs() < 1e-9, "width * mm_per_px = {}", width * mm_per_px);
+}
+
+#[test]
 fn silhouette_front_and_back_mirror_tall_body() {
     let mut s = Session::default();
     silhouette_box(&mut s, "Tall", 0.0, 10.0, 30.0);
