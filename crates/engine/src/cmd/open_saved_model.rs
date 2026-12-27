@@ -940,17 +940,16 @@ fn folded(a: &Target, b: &Target, (edges_a, edges_b): (&[Vec<usize>], &[Vec<usiz
         // The one face in the other's place: their rims are one, and this one's points are in that
         // one. (Whether a folded face holds a point beside its fold can't be asked.)
         let rims = [edges_a.get(i)?, edges_b.get(m)?];
-        let points = |body: &solidcraft_kernel::Body, k: usize| -> Vec<Vec<[f64; 3]>> { rims[k].iter().map(|e| edge_points(body, *e)).collect() };
-        let (rim_a, rim_b) = (points(a.body, 0), points(b.body, 1));
-        // How far a point is from the other's rim. An edge that is not read cannot tell, and gives the tolerance.
+        let rim_a: Vec<Vec<[f64; 3]>> = rims[0].iter().map(|e| edge_points(a.body, *e)).collect();
+        // How far a point is from the other's rim. A rim with no edge that is read cannot tell, and gives the tolerance.
         let off = |on: &Target, rim: &[usize], p: &[f64; 3]| {
             #[cfg(test)]
             RIM_POINTS.with(|n| n.set(n.get() + 1));
             rim.iter().filter_map(|e| on.query.edge_distance(*e, v(*p), SNUG)).min_by(f64::total_cmp).unwrap_or(tol)
         };
-        // The flat face's rim first, and no further than the first point that is off: the flat side
-        // round many small faces has the edges of them all, and is none of them (#41830).
-        let of_b = rim_b.iter().flatten().map(|p| off(a, rims[0], p));
+        // The flat face's rim first, read and measured no further than the first point that is off:
+        // the flat side round many small faces has the edges of them all, and is none of them (#41830).
+        let of_b = rims[1].iter().flat_map(|e| edge_points(b.body, *e)).map(|p| off(a, rims[0], &p));
         let of_a = rim_a.iter().flatten().map(|p| off(b, rims[1], p));
         let apart = of_b.chain(of_a).try_fold(BASE_TOL, |most, d| (d <= near).then_some(most.max(d)))?;
         let (area_a, area_b) = (a.body.face_area(i).ok()??, b.body.face_area(m).ok()??);
