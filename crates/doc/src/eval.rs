@@ -8967,6 +8967,48 @@ impl Feature {
         op != Operation::NewBody && (scope.is_empty() || matches!(scope.as_slice(), [name] if name == "*" || name.starts_with(crate::PART_SCOPE)))
     }
 
+    /// A geometric modifier whose target body is inferred from picked faces or edges rather than
+    /// named on the feature (such as a multi-body Fillet or Chamfer with `body: None`).
+    pub fn has_unscoped_modifier_targets(&self) -> bool {
+        if !self.kind.target_features().is_empty() || !self.participant_features.is_empty() {
+            return false;
+        }
+        let scoped =
+            !self.participants.is_empty() && !matches!(self.participants.as_slice(), [name] if name == "*" || name.starts_with(crate::PART_SCOPE));
+        if scoped {
+            return false;
+        }
+        matches!(
+            &self.kind,
+            FeatureKind::Fillet { body: None, .. }
+                | FeatureKind::Chamfer { body: None, .. }
+                | FeatureKind::VertexChamfer { body: None, .. }
+                | FeatureKind::Dogbone { body: None, .. }
+                | FeatureKind::Shell { body: None, .. }
+                | FeatureKind::Dome { body: None, .. }
+                | FeatureKind::Draft { body: None, .. }
+                | FeatureKind::PartingDraft { body: None, .. }
+                | FeatureKind::SplitFace { body: None, .. }
+                | FeatureKind::OffsetFace { body: None, .. }
+                | FeatureKind::DeleteFace { body: None, .. }
+                | FeatureKind::ReplaceFace { body: None, .. }
+                | FeatureKind::SheetFlange { body: None, .. }
+                | FeatureKind::SheetCornerJoin { body: None, .. }
+                | FeatureKind::SheetHem { body: None, .. }
+                | FeatureKind::SheetPerforate { body: None, .. }
+                | FeatureKind::SheetFold { body: None, .. }
+                | FeatureKind::SheetPath { body: None, .. }
+                | FeatureKind::SheetJog { body: None, .. }
+                | FeatureKind::SheetTab { body: None, .. }
+                | FeatureKind::SheetBead { body: None, .. }
+                | FeatureKind::SheetUnfold { body: None, .. }
+                | FeatureKind::Boss { body: None, .. }
+                | FeatureKind::Lip { body: None, .. }
+                | FeatureKind::SnapFit { body: None, .. }
+                | FeatureKind::Rest { body: None, .. }
+        )
+    }
+
     /// What this feature reads of `st`, when that is known to be all it reads: a primitive or a
     /// coil (or a rectangular or circular pattern of them) on the bodies it names or its
     /// component's bodies, a move or pattern of named bodies, a sketch on a plane given by

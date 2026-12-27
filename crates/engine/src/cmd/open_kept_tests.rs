@@ -2916,3 +2916,82 @@ fn open_saved_model_thinned_pattern_mirror_and_part_scoped_cut_keep_local_body_i
         assert_eq!(placed(&mut s), rebuilt, "{mode:?}: {said}");
     }
 }
+
+/// #41946 review: an unscoped Fillet (`body: None`) in an older thinned file
+/// without `feature_bodies` still preserves the filleted tool body with Undo
+/// when a previously failing Combine consumes it on rebuild.
+#[test]
+fn open_saved_model_thinned_unscoped_fillet_keeps_local_body_in_older_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = block_to_split(dir.path(), true);
+    let local = json!({"body_name": "L", "operation": "new", "corner": [45, 0, 0], "length": 10, "width": 10, "height": 10});
+    s.execute("solid.box", &local).unwrap();
+    s.execute("solid.combine", &json!({"name": "Join", "target": "B", "tools": ["L"], "operation": "join"})).unwrap();
+    // Add an unscoped Fillet (body: None, point-picked edge on L) with no named target body.
+    s.execute("solid.fillet", &json!({"edges": [[55, 5, 10]], "radius": 1})).unwrap();
+    let mut doc = (*s.doc).clone();
+    let fillet = doc.features.last_mut().unwrap();
+    if let solidcraft_doc::FeatureKind::Fillet { body, .. } = &mut fillet.kind {
+        *body = None;
+    }
+    fillet.participants.clear();
+    fillet.edge_names.clear();
+    fillet.edge_refs.clear();
+    s.set_doc(doc);
+    s.refresh();
+    let rebuilt = placed(&mut s);
+    let mut then = Session::new((*s.doc).clone());
+    refuse_combine(&mut then, "Join");
+    let saved_l = volume(&then, "L");
+    assert!(saved_l < 1000.0 - 0.1, "fillet removed volume: {saved_l}");
+    let mut saved = final_state_only(&then.model.saved(&then.doc).unwrap());
+    for state in saved.records["states"].as_array_mut().unwrap() {
+        state.as_object_mut().unwrap().remove("feature_bodies");
+    }
+    let steps = s.undo.len();
+    let said = super::open_saved_model::keep_saved_model(&mut s, &saved).join(" ");
+    assert_eq!(s.undo.len(), steps + 1, "{said}");
+    assert!((volume(&s, "L") - saved_l).abs() < 1e-6, "{said}");
+    assert!(said.contains("intermediate states") && !said.contains("not kept as saved: L"), "{said}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(placed(&mut s), rebuilt, "{said}");
+}
+
+/// #41946 review: in a thinned file, if Combine consumed split piece `B (2)`
+/// and a later independent box reused that name, a now-failing Combine must
+/// still treat `B (2)` as consumed rather than reporting a new split piece.
+#[test]
+fn open_saved_model_thinned_consumed_piece_with_reused_box_name_is_not_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = split_assembly(dir.path(), true, Some("intersect"), |_| {});
+    let reused = json!({"body_name": "B (2)", "operation": "new", "corner": [120, 0, 0], "length": 10, "width": 10, "height": 10});
+    s.execute("solid.box", &reused).unwrap();
+    let saved = final_state_only(&s.model.saved(&s.doc).unwrap());
+    notch_height(&mut s, 6);
+    refuse_combine(&mut s, "Combine");
+    let said = super::open_saved_model::keep_saved_model(&mut s, &saved).join(" ");
+    assert!(!said.contains("makes more bodies"), "{said}");
+    assert!(placed(&mut s).contains(&("B (2)".into(), 1_000_000, [120_000, 0, 0])), "{said}");
+    assert!(placed(&mut s).contains(&("C".into(), 250_000, [45_000, 0, 0])), "{said}");
+}
+
+/// #41946 review: in a thinned file, if a later cut removed an entire split
+/// piece when saved and now leaves a partial piece on rebuild, the Split must
+/// not falsely report making more bodies than when saved.
+#[test]
+fn open_saved_model_thinned_cut_leaving_partial_piece_is_not_reported_as_extra_split_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = block_to_split(dir.path(), true);
+    notch_and_split(&mut s, &[20], 2);
+    notch_height(&mut s, 5);
+    s.execute("parameters.add", &json!({"name": "cut_len", "expression": "25 mm"})).unwrap();
+    let cut = json!({"operation": "cut", "targets": ["B (2)"], "corner": [28, -2, -2], "length": "cut_len", "width": 14, "height": 10});
+    s.execute("solid.box", &cut).unwrap();
+    assert!(s.model.state().body("B (2)").is_none(), "cut removed the entire B (2) piece when saved");
+    let saved = final_state_only(&s.model.saved(&s.doc).unwrap());
+    // Now shorten the cut so a partial B (2) piece survives on rebuild.
+    s.execute("parameters.change", &json!({"name": "cut_len", "expression": "10 mm"})).unwrap();
+    assert!(s.model.state().body("B (2)").is_some(), "partial B (2) survives now");
+    let said = super::open_saved_model::keep_saved_model(&mut s, &saved).join(" ");
+    assert!(!said.contains("makes more bodies"), "{said}");
+}

@@ -1555,7 +1555,7 @@ fn worked_on(
                     for step in with_sources(opened, f) {
                         possible.extend(step.kind.input_bodies());
                         possible.extend(step.participants.iter().cloned());
-                        if step.has_implicit_boolean_targets() {
+                        if step.has_implicit_boolean_targets() || step.has_unscoped_modifier_targets() {
                             possible.extend(state.bodies.iter().map(|b| b.name.clone()));
                         }
                     }
@@ -1632,17 +1632,21 @@ fn building_now(
             // saved outputs only if that step also built when saved (#41946).
             let later = model.results.get(at + 1..end)?;
             for b in now.clone() {
-                // A step that fails now leaves its inputs in place. Only infer
-                // consumption if it built then and the saved body is gone.
+                // A step that fails now (or now leaves a partial piece after removing
+                // the whole piece when saved) still consumed this piece if it built
+                // then, the saved state has no body from this maker under that name
+                // (even if a later independent box reused the name), and the step
+                // worked on it.
                 let took = |s: &solidcraft_doc::FeatureResult| {
                     built.contains(&s.id)
-                        && then.body(&b.name).is_none()
-                        && opened.feature(s.id).is_some_and(|f| works_on(&f.kind, &model.state_before(s.id)).contains(&b.name))
+                        && then.body(&b.name).is_none_or(|v| v.feature != r.id)
+                        && (opened.feature(s.id).is_some_and(|f| works_on(&f.kind, &model.state_before(s.id)).contains(&b.name))
+                            || (s.error.is_none() && changed_between(&model.state_before(s.id), &s.state).contains(&b.name)))
                 };
                 let consumed = later
                     .iter()
                     .filter(|s| !s.skipped)
-                    .find(|s| if s.error.is_some() { took(s) } else { s.state.body(&b.name).is_none_or(|v| v.feature != r.id) });
+                    .find(|s| took(s) || (s.error.is_none() && s.state.body(&b.name).is_none_or(|v| v.feature != r.id)));
                 if consumed.is_some_and(|s| built.contains(&s.id)) {
                     names.insert(b.name.clone());
                 }
