@@ -14338,8 +14338,8 @@ fn fillet_variable_chains_impl(
     first_run_on_that_builds(ways, run)
 }
 
-/// [`fillet_variable_chains_impl`]'s one attempt, past its edges' ends as `run_on` says. `divides` and
-/// `let_by` are [`divided_where_refused_as_one`]'s.
+/// [`fillet_variable_chains_impl`]'s one attempt, past its edges' ends as `run_on` says.
+/// `divides` and `let_by` are [`divided_where_refused_as_one`]'s.
 #[allow(clippy::too_many_arguments)] // [`fillet_variable_chains_impl`]'s and the try's
 fn fillet_variable_chains_once(
     body: &Body,
@@ -14622,8 +14622,8 @@ fn variable_round_tries(
     };
     or_with_wider_crossings(
         body,
-        || or_with_corners_after_the_trim(body, run, &once),
-        &once,
+        || or_with_corners_after_the_trim(body, run, once),
+        once,
     )
 }
 
