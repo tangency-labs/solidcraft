@@ -647,10 +647,7 @@ pub fn bound_aims(
     // Each edge with the number of faces on it.
     let mut edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for face in faces {
-        for (k, &a) in face.iter().enumerate() {
-            let b = *face
-                .get((k + 1) % face.len())
-                .ok_or_else(|| bad("invalid normal control"))?;
+        for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
             *edges.entry((a.min(b), a.max(b))).or_default() += 1;
         }
     }
@@ -723,8 +720,11 @@ fn two_sides(
     let beside = |f: usize| -> Option<[usize; 2]> {
         let face = faces.get(f)?;
         let at = face.iter().position(|&p| p == v)?;
-        let n = face.len();
-        Some([*face.get((at + 1) % n)?, *face.get((at + n - 1) % n)?])
+        let after = face.get(at + 1).or_else(|| face.first())?;
+        let before = at
+            .checked_sub(1)
+            .map_or_else(|| face.last(), |k| face.get(k))?;
+        Some([*after, *before])
     };
     // Two faces share a side when they meet at an edge from `v` that is not sharp.
     let joined = |f: usize, g: usize| {
