@@ -113,6 +113,7 @@ pub mod runs_along;
 pub mod sheet_crossing;
 pub mod sheet_tear;
 pub mod sheet_walls;
+pub mod sight_line;
 pub mod simple_region;
 pub mod simple_shape;
 pub mod simplify;

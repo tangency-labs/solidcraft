@@ -546,7 +546,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         // for the pointer's point less the shift between the design's placement and the shown one
         // (#25873). A part that only turns about a pivot aims in the design's own space already,
         // its pointer's move a difference the shift leaves alone.
-        let (mut reach, mut along) = (target, dir.normalized());
+        let (mut reach, mut along) = (target, cad_geom::sight_line::sight(dir));
         if d.pivot.is_none() && matches!(d.frames, Frames::Applied { .. }) && !app.session.pending_moves.is_empty() {
             let shown = world_of(&app.session.placed_document(), d.occurrence, &d.shown_path);
             let design_shown = world_of(frame_doc, d.occurrence, &d.shown_path);

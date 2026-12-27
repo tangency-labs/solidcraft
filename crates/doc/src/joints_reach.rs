@@ -3,6 +3,7 @@
 //! limits, motion links followed, and the closed loops those values are in kept closed.
 
 use cad_geom::det::DetMath;
+use cad_geom::sight_line::weighed_along;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -57,13 +58,13 @@ pub struct Reach {
 impl Reach {
     /// A miss of the target (or the rate it changes at) as the reach weighs it.
     fn weighed(&self, d: Vec3) -> Vec3 {
-        self.along.map_or(d, |v| d - v * (d.dot(v) * (1.0 - ALONG_WEIGHT)))
+        self.along.map_or(d, |v| weighed_along(d, v, ALONG_WEIGHT))
     }
 
     /// How far (mm) a point at `at` is from the target, or with `along` from its line.
     pub fn miss(&self, at: Vec3) -> f64 {
         let d = at - self.to;
-        self.along.map_or(d, |v| d - v * d.dot(v)).len()
+        self.along.map_or(d, |v| weighed_along(d, v, 0.0)).len()
     }
 }
 
