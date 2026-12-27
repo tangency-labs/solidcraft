@@ -211,7 +211,9 @@ fn the_sweep_reports_english_only_where_a_translation_exists() {
 fn a_design_named_like_a_feature_keeps_its_name() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    for (language, feature) in [("de", "Keil 2"), ("fr", "Cale2"), ("en", "Wedge2")] {
+    for language in ["de", "fr", "en"] {
+        let feature = solidcraft_ui_text::Locale::for_language(language).given_name("Wedge2");
+        assert_eq!(feature == "Wedge2", language == "en", "{language}: {feature}");
         h.app.preferences.language = language.into();
         for (path, name) in [(Some("parts/Wedge2.sc"), "Untitled"), (None, "Wedge2")] {
             h.app.session.path = path.map(str::to_owned);
@@ -219,7 +221,7 @@ fn a_design_named_like_a_feature_keeps_its_name() {
             h.frames(2);
             let texts = painted(&mut h);
             assert!(texts.contains("Wedge2"), "{language}, {path:?}: {texts:?}");
-            assert!(feature == "Wedge2" || !texts.contains(feature), "{language}, {path:?}: {texts:?}");
+            assert!(language == "en" || !texts.contains(&feature), "{language}, {path:?}: {texts:?}");
         }
         h.app.session.doc_mut().name = "Untitled".into();
         h.frames(2);
