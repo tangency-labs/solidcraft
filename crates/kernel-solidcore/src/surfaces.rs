@@ -9432,6 +9432,72 @@ mod tests {
         }
     }
 
+    fn inward_fan_wall(end: [f64; 2], via: [f64; 2], height: f64) -> Body {
+        extrude_sheet(&Plane::XY, &[vec![fan_section(end, Some(via)).reversed()]], 0., height).unwrap()
+    }
+
+    // Volumes from the union of the offset line and circle strips, as
+    // in check_fan_sections. The second meeting of the arcs at 0 and 3
+    // enters their trims at 0.659, but the other pairing loses its
+    // outside mitre already at 0.306.
+    #[test]
+    fn thicken_returning_arcs_with_room_on_both_sides() {
+        let h = 10.303;
+        let walls = [
+            fan_wall([0.428, 23.306], Some([1.478, 11.630]), h),
+            fan_wall([27.860, -2.514], Some([13.783, -2.884]), h),
+            fan_wall([10.672, 14.075], Some([4.655, 7.553]), h),
+            fan_wall([0.453, 30.809], Some([-1.406, 15.428]), h),
+        ];
+        check_fan_wall(&walls, -0.5, 518.589668);
+        check_fan_wall(&walls, 0.5, 500.222663);
+    }
+
+    // Pair 3 with 4 and 1 with 2. Leaving 0 free avoids both the
+    // outside tangency of 0 and 3 and the return of 0 into 2.
+    #[test]
+    fn thicken_five_rims_with_a_short_outside_mitre() {
+        let h = 27.406;
+        let walls = [
+            fan_wall([-13.769, -11.614], Some([-5.106, -7.915]), h),
+            inward_fan_wall([15.128, 2.346], [7.771, -0.165], h),
+            fan_wall([-17.035, -12.867], None, h),
+            fan_wall([-16.671, -23.645], Some([-4.931, -14.223]), h),
+            fan_wall([17.063, -14.752], None, h),
+        ];
+        check_fan_wall(&walls, -0.5, 1455.558254);
+        check_fan_wall(&walls, 0.5, 1477.762836);
+    }
+
+    #[test]
+    fn thicken_side_by_side_sectors_despite_a_nearly_flat_join() {
+        let h = 23.071;
+        let walls = [
+            inward_fan_wall([-16.854, 4.484], [-8.301, 2.715], h),
+            inward_fan_wall([-16.495, -24.021], [-7.634, -12.432], h),
+            fan_wall([2.661, 14.439], None, h),
+            fan_wall([3.837, 7.117], None, h),
+        ];
+        // The 179.7° span encloses the other pair. Keep the 82.7°
+        // and 17.9° sectors separate even after a rigid motion.
+        check_fan_sections(&walls, &[(0, 1), (2, 3)], [806.754430, 756.509335]);
+    }
+
+    #[test]
+    fn thicken_a_projecting_arc_with_diverging_chords() {
+        let h = 33.582;
+        let walls = [
+            fan_wall([2.678, -25.701], Some([4.083, -12.565]), h),
+            fan_wall([21.962, 4.745], None, h),
+            inward_fan_wall([-1.656, -20.841], [1.419, -10.599], h),
+            fan_wall([22.059, -4.654], Some([10.746, -3.671]), 38.238),
+            fan_wall([-6.459, -6.627], None, h),
+            fan_wall([-3.634, 18.957], Some([-3.432, 9.169]), h),
+        ];
+        check_fan_wall(&walls, -0.5, 2060.666829);
+        check_fan_wall(&walls, 0.5, 2045.587513);
+    }
+
     #[test]
     fn thicken_wide_curved_corners_in_every_order() {
         // The 170° corner encloses the 120° one in the tangent
