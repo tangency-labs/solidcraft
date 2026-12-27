@@ -199,12 +199,17 @@ pub fn complex_measures(text: &str) -> bool {
     })
 }
 
+/// How far past a unit's name [`short_units`] looks for its attributes: no file it can be given
+/// makes it read the same bytes more than this many times.
+const UNIT_WINDOW: usize = 1024;
+
 /// The attributes, as written, of each unit STEP text can hold as a simple instance
 /// (`#5=SI_UNIT(*,.CENTI.,.METRE.);`), and whether it is an `SI_UNIT` rather than a
 /// `CONVERSION_BASED_UNIT`. Such a unit lists its dimensions before the attributes a record of a
 /// complex instance has. Reads a name as the exchange's parser does: in either case, by its ISO
 /// short name too, comments and line ends before its bracket. Never misses one; one that cannot be
-/// told apart, or is inside a string, counts too.
+/// told apart within the next [`UNIT_WINDOW`] bytes (then without its attributes), or is inside a
+/// string, counts too.
 fn short_units(text: &str) -> impl Iterator<Item = (bool, &str)> {
     let bytes = text.as_bytes();
     let in_name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
@@ -223,13 +228,25 @@ fn short_units(text: &str) -> impl Iterator<Item = (bool, &str)> {
             if !si && !is(["CONVERSION_BASED_UNIT", "CNBSUN"]) {
                 continue;
             }
-            let open = skip_ws_comments(bytes, end);
-            if bytes.get(open) != Some(&b'(') {
+            let next = &bytes[end..bytes.len().min(end + UNIT_WINDOW)];
+            let open = skip_ws_comments(next, 0);
+            let cut = open == next.len() || next[open..].starts_with(b"/*");
+            if !cut && next[open] != b'(' {
                 continue;
             }
-            let attributes = text[open + 1..].split(')').next().unwrap_or_default();
-            let long = if si { attributes.split(',').count() == 2 } else { attributes.trim_start().starts_with('\'') };
-            if !long || attributes.contains("/*") {
+            let Some(close) = next[open..].iter().position(|b| *b == b')').filter(|_| !cut) else {
+                return Some((si, ""));
+            };
+            let attributes = &text[end + open + 1..end + open + close];
+            let long = if si {
+                attributes.split(',').count() == 2 && !attributes.contains(['(', '\'', '/'])
+            } else {
+                // A name, then the factor.
+                let name = skip_ws_comments(next, open + 1);
+                let factor = scan_quoted(next, name).filter(|_| next.get(name) == Some(&b'\'')).map(|(.., after)| skip_ws_comments(next, after));
+                factor.is_some_and(|comma| next.get(comma) == Some(&b',') && next.get(skip_ws_comments(next, comma + 1)) == Some(&b'#'))
+            };
+            if !long {
                 return Some((si, attributes));
             }
         }
@@ -697,6 +714,13 @@ mod endsec_comment_tests {
             ("#5=(LNGUNT()NMDUNT(*)SUNT(.CENTI.,.METRE.));", false, false),
             ("#5=(CNBSUN( 'INCH, (US)',#6)LNGUNT()NMDUNT(*));", false, false),
             ("#5=MY_SI_UNIT(*,.CENTI.,.METRE.);", false, false),
+            ("#5=(CNBSUN('IT''S (US)' , #6)LNGUNT()NMDUNT(*));", false, false),
+            ("#5=SI_UNIT(*,X(1),.METRE.);", true, true),
+            ("#5=CONVERSION_BASED_UNIT('x','INCH',#6);", true, true),
+            // Attributes too far away to be looked at count as a unit of any size.
+            (&format!("#5=SI_UNIT/*{}*/(*,.MILLI.,.METRE.);", "é".repeat(UNIT_WINDOW)), true, true),
+            (&format!("#5=SI_UNIT(*,.MILLI.,{}.METRE.);", " ".repeat(UNIT_WINDOW)), true, true),
+            (&format!("/*{}*/#5=SI_UNIT(*,.MILLI.,.METRE.);", "SUNT/*".repeat(100_000)), true, true),
         ] {
             assert_eq!((short_form_units(text), short_form_sizes(text)), (held, sized), "{text}");
         }
