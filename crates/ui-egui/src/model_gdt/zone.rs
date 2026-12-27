@@ -168,6 +168,12 @@ impl Preview {
             self.cache = None;
             return;
         }
+        // Unlike a command, a repaint does not bring an unevaluated model up to date.
+        if app.session.model.is_stale() {
+            self.cache = None;
+            host.show([Field::hint("model_zone_reason", tr!(app, "ui.model_zone.missing"))]);
+            return;
+        }
         let revision = app.session.revision;
         if self.cache.as_ref().is_none_or(|c| (c.frame, c.revision) != (frame, revision)) {
             self.cache = Some(Arc::new(Cached { frame, revision, picture: Picture::read(app, frame) }));

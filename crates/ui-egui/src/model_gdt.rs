@@ -568,6 +568,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     if k.what == What::Dimension {
         return false;
     }
+    if let Some(frame) = k.editing
+        && k.fields.kind == Kind::Frame
+        && selection::items(inputs, 0).is_empty()
+    {
+        k.zone.rows(app, host, frame);
+    } else {
+        k.zone = Default::default();
+    }
     // The fields: the drawing's own editor.
     let letters = letters(app, component);
     let own = match (k.fields.kind, k.editing) {
@@ -583,14 +591,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))
     {
         app.set_status(error, true);
-    }
-    if let Some(frame) = k.editing
-        && k.fields.kind == Kind::Frame
-        && selection::items(inputs, 0).is_empty()
-    {
-        k.zone.rows(app, host, frame);
-    } else {
-        k.zone = Default::default();
     }
     false
 }
@@ -1150,18 +1150,12 @@ mod tests {
             found
         };
         assert!(enlarged(&h));
-        if let Some(dir) = std::env::var_os("SOLIDCRAFT_ZONE_EVIDENCE") {
-            h.picture().save(std::path::Path::new(&dir).join("zone-50x.png")).unwrap();
-        }
         let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
         k.zone.scale = 0;
         h.frames(3);
         let real = bounds().unwrap();
         assert!(wide.width() > real.width() || wide.height() > real.height());
         assert!(!enlarged(&h));
-        if let Some(dir) = std::env::var_os("SOLIDCRAFT_ZONE_EVIDENCE") {
-            h.picture().save(std::path::Path::new(&dir).join("zone-1x.png")).unwrap();
-        }
         h.step(&json!({"key":"Escape"})).unwrap();
         h.frames(3);
         assert!(bounds().is_none());
