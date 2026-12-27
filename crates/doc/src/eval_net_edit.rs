@@ -128,7 +128,7 @@ pub(super) fn convert(f: &Feature, st: &mut ModelState, warning: &mut Option<Str
 
 /// `SurfaceRebuild`: the faces of `body` at the feature's picks rebuilt in place.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity } = &f.kind else {
+    let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity, keeps_directions } = &f.kind else {
         return Err(DocError::Invalid("Rebuild Surface: not a rebuild".into()));
     };
     let tol = val(vals, tolerance, Kind::Length)?;
@@ -140,7 +140,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     }
     let (i, mb, picked) = picked_faces(st, body, faces, "Rebuild Surface", "rebuild")?;
     let edits = rebuild_edits(&picked, *degree, *spans);
-    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity) };
+    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity), keep_directions: *keeps_directions };
     let (rebuilt, report) = kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(refused)?;
     let points = |n: [usize; 2]| n[0].saturating_mul(n[1]);
     let larger = report.faces.iter().filter(|e| points(e.after.count) > points(e.before.count)).count();
@@ -192,14 +192,14 @@ pub(crate) enum NetRuns {
 /// How `now` runs against `made_on`, or `None` where that can't be told.
 ///
 /// An edit upstream can hand a face on with its u and v swapped (solidcraft#36719: a loft's face
-/// after another edit of its net, an Extend or a Trim), so what was read as u then is v now. No one
-/// thing the nets say shows it: a Rebuild that trades the degrees or the spans makes a net that
-/// reads as the swapped one and is not, Reverse Normal turns the sense as a swap does, and a body
-/// turned a quarter about the face's normal runs in the swapped directions. So all three are read:
-/// the net (its degrees, counts and knots, the one's or the other's swapped), the sense, which a
-/// swap turns, and the directions at the pick: the lines u and v run along ([`same_directions`])
-/// and which way round u turns to v ([`same_way_round`]), which a swap turns and a body turned a
-/// quarter keeps.
+/// after an Extend or a Trim, or an edit of its net saved without `keeps_directions`), so what was
+/// read as u then is v now. No one thing the nets say shows it: a Rebuild that trades the degrees
+/// or the spans makes a net that reads as the swapped one and is not, Reverse Normal turns the
+/// sense as a swap does, and a body turned a quarter about the face's normal runs in the swapped
+/// directions. So all three are read: the net (its degrees, counts and knots, the one's or the
+/// other's swapped), the sense, which a swap turns, and the directions at the pick: the lines u and
+/// v run along ([`same_directions`]) and which way round u turns to v ([`same_way_round`]), which a
+/// swap turns and a body turned a quarter keeps.
 ///
 /// Swapped is all of it: the net, the sense and the directions, the other way round. As it was is
 /// at most one of the three changed, and the directions not to those of a swap: with the net and
