@@ -914,7 +914,6 @@ fn sparse_accessor_rejects_malformed_inputs_and_non_sparse_null_control() {
     }
 }
 
-
 fn corner_normals(m: &MeshData) -> Vec<Vec3> {
     m.corner_normals.as_chunks::<3>().0.iter().map(|n| Vec3::new(n[0], n[1], n[2])).collect()
 }
