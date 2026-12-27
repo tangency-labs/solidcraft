@@ -25,7 +25,7 @@ pub(crate) fn migrate(v: &mut Value, split: SplitInstance) -> crate::Result<()> 
         return Ok(());
     }
     // Deserialize directly: calling the public reader here would reenter upgrades.
-    let Ok(mut doc) = serde_json::from_value::<crate::Document>(v.clone()) else {
+    let Ok(mut doc) = crate::format::deserialize_document_value(v) else {
         return Ok(());
     };
     let mut model = crate::Model::new();
@@ -57,7 +57,12 @@ pub(crate) fn migrate(v: &mut Value, split: SplitInstance) -> crate::Result<()> 
         let available = before.bodies.iter().flat_map(|b| crate::naming::names(b).faces.as_ref().clone()).collect();
         if let Some(feature) = v.get_mut("features").and_then(Value::as_array_mut).and_then(|a| a.get_mut(index)) {
             rewrite(feature, &renamed, &available, split);
-            if let (Ok(updated), Some(slot)) = (serde_json::from_value(feature.clone()), doc.features.get_mut(index)) {
+            if let (Some(updated), Some(slot)) = (
+                serde_json::to_string(feature)
+                    .ok()
+                    .and_then(|s| crate::json_budget::from_str_bounded_typed::<crate::Feature>(&s, crate::json_budget::MAX_VALUE_MEMORY_BYTES).ok()),
+                doc.features.get_mut(index),
+            ) {
                 *slot = updated;
                 model.evaluate(&doc);
             }

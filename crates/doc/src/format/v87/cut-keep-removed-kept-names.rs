@@ -26,7 +26,7 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
         return Ok(());
     }
     // Deserialize directly: calling the public reader here would reenter upgrades.
-    let Ok(mut doc) = serde_json::from_value::<crate::Document>(v.clone()) else {
+    let Ok(mut doc) = crate::format::deserialize_document_value(v) else {
         return Ok(());
     };
     let mut model = crate::Model::new();

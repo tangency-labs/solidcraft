@@ -45,12 +45,47 @@ use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Expr, Fields, Ident, Member, parse_macro_input};
 
 mod json;
+mod tagged;
 
 /// `json!`: the value `serde_json::json!` gives, for much less compiled code (see `json.rs`). For
 /// tests: it reads the parts written out in full from one JSON text when the test runs.
 #[proc_macro]
 pub fn json(input: TokenStream) -> TokenStream {
     json::expand(input.into()).into()
+}
+
+/// `#[derive(DeserializeTagged)]`: `serde::Deserialize` for internally-tagged enums without
+/// `serde::private::de::content` or `BudgetedVisitor` bloat.
+#[proc_macro_derive(DeserializeTagged, attributes(serde))]
+pub fn derive_deserialize_tagged(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match tagged::expand_tagged_doc(&input) {
+        Ok(t) => t.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `#[derive(DeserializeDoc)]`: direct `PathObjReader` `serde::Deserialize` for named structs
+/// without per-struct `Visitor`/`FieldVisitor`/`BudgetedVisitor` monomorphization.
+#[proc_macro_derive(DeserializeDoc, attributes(serde))]
+pub fn derive_deserialize_doc(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match tagged::expand_doc_struct(&input) {
+        Ok(t) => t.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `#[derive(DeserializePath)]`: direct `PathObjReader` `serde::Deserialize` for named structs,
+/// unit enums, externally-tagged enums, and internally-tagged enums, preserving exact `PathError`
+/// locations with minimal code size.
+#[proc_macro_derive(DeserializePath, attributes(serde))]
+pub fn derive_deserialize_path(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match tagged::expand_path(&input) {
+        Ok(t) => t.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
 }
 
 #[proc_macro_derive(Walk, attributes(walk))]

@@ -46,6 +46,7 @@ pub mod linkage;
 mod mesh;
 pub mod mesh_distance;
 pub mod paper;
+pub mod path_de;
 pub mod pixel_grid;
 pub mod plain_text;
 pub mod revision;

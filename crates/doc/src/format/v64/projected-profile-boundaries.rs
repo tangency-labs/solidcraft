@@ -38,7 +38,8 @@ pub fn step(v: &mut Value) -> crate::Result<()> {
             continue;
         }
         let Some(raw) = feature.get_mut("sketch") else { continue };
-        let Ok(sketch) = serde_json::from_value::<Sketch>(raw.clone()) else { continue };
+        let Ok(text) = serde_json::to_string(raw) else { continue };
+        let Ok(sketch) = crate::json_budget::from_str_bounded_typed::<Sketch>(&text, crate::json_budget::MAX_VALUE_MEMORY_BYTES) else { continue };
         // A whole number past the range reaches a point as written: refuse it before profiles are found.
         if sketch.validate_point_positions().is_err() {
             continue;

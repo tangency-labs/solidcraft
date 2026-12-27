@@ -721,8 +721,7 @@ pub fn read(s: &str) -> Result<Document> {
 
 /// A design's text as the document it holds, with nothing checked yet.
 fn typed(s: &str) -> Result<Document> {
-    stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
-        .map_err(|e| DocError::Invalid(format!("design file: {e}")))
+    deserialize_document_text(s)
 }
 
 /// One feature's text as the feature it holds, with nothing checked yet.
@@ -850,8 +849,37 @@ pub fn says_newer(text: &str) -> bool {
 /// one place a design's rules live, so an older file meets every rule a current one does. Older
 /// files are the rare, slow path, so the extra serialisation costs nothing that matters.
 pub(crate) fn validate_design_value(v: &Value) -> Result<()> {
+    validate_design_value_text(v).map(|_| ())
+}
+
+fn validate_design_value_text(v: &Value) -> Result<String> {
     let text = serde_json::to_string(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    stream::validate_raw_streaming(&text)
+    stream::validate_raw_streaming(&text)?;
+    Ok(text)
+}
+
+fn design_file_json_err(e: serde_json::Error) -> DocError {
+    let text = e.to_string();
+    let msg = if e.is_data() {
+        let suffix = format!(" at line {} column {}", e.line(), e.column());
+        text.strip_suffix(&suffix).unwrap_or(&text)
+    } else {
+        &text
+    };
+    DocError::Invalid(format!("design file: {msg}"))
+}
+
+/// Deserialize a [`Document`] through the single bounded streaming deserializer so legacy/upgrade
+/// value paths do not monomorphize a second `serde_json::Value` deserializer tree for `Document`
+/// and `FeatureKind`.
+pub(crate) fn deserialize_document_text(s: &str) -> Result<Document> {
+    stream::with_streaming_features(|| crate::json_budget::from_str_bounded_streaming(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
+        .map_err(design_file_json_err)
+}
+
+pub(crate) fn deserialize_document_value(v: &Value) -> Result<Document> {
+    let text = serde_json::to_string(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    deserialize_document_text(&text)
 }
 
 /// Clear a `cut_from` (#8979) that names no curve, or a curve that is not linked: the piece
@@ -1112,8 +1140,8 @@ pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
     take_drawings(&mut v, None)?;
     upgrade(&mut v, version, applied)?;
-    validate_design_value(&v)?;
-    let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let text = validate_design_value_text(&v)?;
+    let d = deserialize_document_text(&text)?;
     check_typed_numbers(&d)?;
     check_point_clouds(&d)
 }
@@ -1137,8 +1165,8 @@ pub(crate) fn decode(
     let told = upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
     let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
-    validate_design_value(&v)?;
-    let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let text = validate_design_value_text(&v)?;
+    let mut d = deserialize_document_text(&text)?;
     told.tell(&mut d);
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }

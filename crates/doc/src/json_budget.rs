@@ -93,13 +93,34 @@ pub fn deserialize_bounded_map<'de, D: Deserializer<'de>>(deserializer: D, budge
 
 /// Deserialize a typed value directly from JSON text while bounding any untyped `deserialize_any`
 /// buffering (such as serde's `Content` buffers for `#[serde(flatten)]` and internally tagged
-/// enums) to `budget` estimated heap bytes.
-pub fn from_str_bounded_typed<'de, T: de::Deserialize<'de>>(s: &'de str, budget: usize) -> std::result::Result<T, serde_json::Error> {
+/// enums) to `budget` estimated heap bytes. Reserved for top-level streaming types (`Document`,
+/// `Drawing`, `SketchWire`, `ImportWire`, `MeshImportWire`); all other types route through
+/// [`from_str_bounded_typed`] so they share [`solidcraft_geom::path_de::ValuePathDeserializer`].
+pub fn from_str_bounded_streaming<'de, T: de::Deserialize<'de>>(s: &'de str, budget: usize) -> std::result::Result<T, serde_json::Error> {
     let mut remaining = budget;
     let mut de = serde_json::Deserializer::from_str(s);
-    let value = T::deserialize(BudgetedDeserializer { inner: &mut de, remaining: &mut remaining, in_any: false })?;
+    let value = T::deserialize(BudgetedDeserializer { inner: &mut de, remaining: &mut remaining })?;
     de.end()?;
     Ok(value)
+}
+
+/// Deserialize a typed value from JSON text under a heap memory budget, decoding through the
+/// workspace's shared [`solidcraft_geom::path_de::ValuePathDeserializer`] so document types do
+/// not monomorphize `BudgetedDeserializer` or `serde_json::de::Deserializer<StrRead>`.
+pub fn from_str_bounded_typed<T: de::DeserializeOwned>(s: &str, budget: usize) -> std::result::Result<T, serde_json::Error> {
+    let value = from_str_bounded(s, budget)?;
+    solidcraft_geom::path_de::from_value_ref(&value)
+}
+
+/// Deserialize a typed value from a `serde_json::Value` through the workspace's shared
+/// [`solidcraft_geom::path_de::ValuePathDeserializer`] without round-tripping through JSON text.
+pub fn from_value_bounded_typed<T: de::DeserializeOwned>(value: &Value, _budget: usize) -> std::result::Result<T, serde_json::Error> {
+    solidcraft_geom::path_de::from_value_ref(value)
+}
+
+/// Drop-in replacement for `serde_json::from_value` routed through [`from_value_bounded_typed`].
+pub fn from_value_bounded<T: de::DeserializeOwned>(value: Value) -> std::result::Result<T, serde_json::Error> {
+    from_value_bounded_typed(&value, MAX_VALUE_MEMORY_BYTES)
 }
 
 /// Serde `deserialize_with` helper for [`crate::LinkImporter::options`].
@@ -241,38 +262,32 @@ impl<'de> Visitor<'de> for BoundedMapVisitor<'_> {
     }
 }
 
-struct BudgetedDeserializer<'a, D> {
+pub(crate) struct BudgetedDeserializer<'a, D> {
     inner: D,
     remaining: &'a mut usize,
-    in_any: bool,
 }
 
 struct BudgetedSeed<'a, S> {
     inner: S,
     remaining: &'a mut usize,
-    in_any: bool,
 }
 
 impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for BudgetedSeed<'_, S> {
     type Value = S::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<S::Value, D::Error> {
-        self.inner.deserialize(BudgetedDeserializer { inner: deserializer, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize(BudgetedDeserializer { inner: deserializer, remaining: self.remaining })
     }
 }
 
 struct BudgetedVisitor<'a, V> {
     inner: V,
     remaining: &'a mut usize,
-    in_any: bool,
 }
 
 struct BudgetedSeqAccess<'a, A> {
     inner: A,
     remaining: &'a mut usize,
-    in_any: bool,
-    len: usize,
-    cap: usize,
 }
 
 impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for BudgetedSeqAccess<'_, A> {
@@ -280,18 +295,8 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for BudgetedSeqAccess<'_, A> {
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> std::result::Result<Option<T::Value>, A::Error> {
         let saved = *self.remaining;
-        let res = self.inner.next_element_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining, in_any: self.in_any })?;
-        if !self.in_any {
-            *self.remaining = saved;
-        } else if res.is_some() {
-            if self.len == self.cap {
-                let next_cap = if self.cap == 0 { 4 } else { self.cap.saturating_mul(2) };
-                let delta = next_cap.saturating_sub(self.cap).saturating_mul(VALUE_SIZE);
-                charge(self.remaining, delta)?;
-                self.cap = next_cap;
-            }
-            self.len += 1;
-        }
+        let res = self.inner.next_element_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining })?;
+        *self.remaining = saved;
         Ok(res)
     }
 
@@ -303,29 +308,17 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for BudgetedSeqAccess<'_, A> {
 struct BudgetedMapAccess<'a, A> {
     inner: A,
     remaining: &'a mut usize,
-    in_any: bool,
-    first: bool,
 }
 
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for BudgetedMapAccess<'_, A> {
     type Error = A::Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> std::result::Result<Option<K::Value>, A::Error> {
-        let res = self.inner.next_key_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining, in_any: self.in_any })?;
-        if self.in_any && res.is_some() {
-            let overhead = if self.first {
-                self.first = false;
-                MAP_FIRST_ENTRY_OVERHEAD
-            } else {
-                MAP_EXTRA_ENTRY_OVERHEAD
-            };
-            charge(self.remaining, overhead)?;
-        }
-        Ok(res)
+        self.inner.next_key_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining })
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> std::result::Result<V::Value, A::Error> {
-        self.inner.next_value_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining, in_any: self.in_any })
+        self.inner.next_value_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining })
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -336,7 +329,6 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for BudgetedMapAccess<'_, A> {
 struct BudgetedEnumAccess<'a, A> {
     inner: A,
     remaining: &'a mut usize,
-    in_any: bool,
 }
 
 impl<'de, 'a, A: de::EnumAccess<'de>> de::EnumAccess<'de> for BudgetedEnumAccess<'a, A> {
@@ -344,15 +336,14 @@ impl<'de, 'a, A: de::EnumAccess<'de>> de::EnumAccess<'de> for BudgetedEnumAccess
     type Variant = BudgetedVariantAccess<'a, A::Variant>;
 
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> std::result::Result<(V::Value, Self::Variant), A::Error> {
-        let (val, variant) = self.inner.variant_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining, in_any: self.in_any })?;
-        Ok((val, BudgetedVariantAccess { inner: variant, remaining: self.remaining, in_any: self.in_any }))
+        let (val, variant) = self.inner.variant_seed(BudgetedSeed { inner: seed, remaining: &mut *self.remaining })?;
+        Ok((val, BudgetedVariantAccess { inner: variant, remaining: self.remaining }))
     }
 }
 
 struct BudgetedVariantAccess<'a, A> {
     inner: A,
     remaining: &'a mut usize,
-    in_any: bool,
 }
 
 impl<'de, A: de::VariantAccess<'de>> de::VariantAccess<'de> for BudgetedVariantAccess<'_, A> {
@@ -363,15 +354,15 @@ impl<'de, A: de::VariantAccess<'de>> de::VariantAccess<'de> for BudgetedVariantA
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> std::result::Result<T::Value, A::Error> {
-        self.inner.newtype_variant_seed(BudgetedSeed { inner: seed, remaining: self.remaining, in_any: self.in_any })
+        self.inner.newtype_variant_seed(BudgetedSeed { inner: seed, remaining: self.remaining })
     }
 
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> std::result::Result<V::Value, A::Error> {
-        self.inner.tuple_variant(len, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.tuple_variant(len, BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn struct_variant<V: Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> std::result::Result<V::Value, A::Error> {
-        self.inner.struct_variant(fields, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.struct_variant(fields, BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 }
 
@@ -431,44 +422,26 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for BudgetedVisitor<'_, V> {
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<V::Value, E> {
-        if self.in_any {
-            charge(self.remaining, v.len())?;
-        }
         self.inner.visit_str(v)
     }
 
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> std::result::Result<V::Value, E> {
-        if self.in_any {
-            charge(self.remaining, v.len())?;
-        }
         self.inner.visit_borrowed_str(v)
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<V::Value, E> {
-        if self.in_any {
-            charge(self.remaining, v.len())?;
-        }
         self.inner.visit_string(v)
     }
 
     fn visit_bytes<E: de::Error>(self, v: &[u8]) -> std::result::Result<V::Value, E> {
-        if self.in_any {
-            charge(self.remaining, v.len())?;
-        }
         self.inner.visit_bytes(v)
     }
 
     fn visit_borrowed_bytes<E: de::Error>(self, v: &'de [u8]) -> std::result::Result<V::Value, E> {
-        if self.in_any {
-            charge(self.remaining, v.len())?;
-        }
         self.inner.visit_borrowed_bytes(v)
     }
 
     fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> std::result::Result<V::Value, E> {
-        if self.in_any {
-            charge(self.remaining, v.len())?;
-        }
         self.inner.visit_byte_buf(v)
     }
 
@@ -477,7 +450,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for BudgetedVisitor<'_, V> {
     }
 
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<V::Value, D::Error> {
-        self.inner.visit_some(BudgetedDeserializer { inner: deserializer, remaining: self.remaining, in_any: self.in_any })
+        self.inner.visit_some(BudgetedDeserializer { inner: deserializer, remaining: self.remaining })
     }
 
     fn visit_unit<E: de::Error>(self) -> std::result::Result<V::Value, E> {
@@ -485,24 +458,22 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for BudgetedVisitor<'_, V> {
     }
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<V::Value, D::Error> {
-        self.inner.visit_newtype_struct(BudgetedDeserializer { inner: deserializer, remaining: self.remaining, in_any: self.in_any })
+        self.inner.visit_newtype_struct(BudgetedDeserializer { inner: deserializer, remaining: self.remaining })
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<V::Value, A::Error> {
-        self.inner.visit_seq(BudgetedSeqAccess { inner: seq, remaining: self.remaining, in_any: self.in_any, len: 0, cap: 0 })
+        self.inner.visit_seq(BudgetedSeqAccess { inner: seq, remaining: self.remaining })
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<V::Value, A::Error> {
         let saved = *self.remaining;
-        let res = self.inner.visit_map(BudgetedMapAccess { inner: map, remaining: &mut *self.remaining, in_any: self.in_any, first: true });
-        if !self.in_any {
-            *self.remaining = saved;
-        }
+        let res = self.inner.visit_map(BudgetedMapAccess { inner: map, remaining: &mut *self.remaining });
+        *self.remaining = saved;
         res
     }
 
     fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> std::result::Result<V::Value, A::Error> {
-        self.inner.visit_enum(BudgetedEnumAccess { inner: data, remaining: self.remaining, in_any: self.in_any })
+        self.inner.visit_enum(BudgetedEnumAccess { inner: data, remaining: self.remaining })
     }
 }
 
@@ -510,175 +481,105 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'_, D
     type Error = D::Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_any(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
+        charge::<D::Error>(self.remaining, VALUE_SIZE)?;
+        let value = BoundedValueSeed(&mut *self.remaining).deserialize(self.inner)?;
+        value.deserialize_any(visitor).map_err(de::Error::custom)
     }
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_bool(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_bool(visitor)
-        }
+        self.inner.deserialize_bool(visitor)
     }
 
     fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_i8(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_i8(visitor)
-        }
+        self.inner.deserialize_i8(visitor)
     }
 
     fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_i16(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_i16(visitor)
-        }
+        self.inner.deserialize_i16(visitor)
     }
 
     fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_i32(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_i32(visitor)
-        }
+        self.inner.deserialize_i32(visitor)
     }
 
     fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_i64(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_i64(visitor)
-        }
+        self.inner.deserialize_i64(visitor)
     }
 
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_u8(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_u8(visitor)
-        }
+        self.inner.deserialize_u8(visitor)
     }
 
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_u16(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_u16(visitor)
-        }
+        self.inner.deserialize_u16(visitor)
     }
 
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_u32(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_u32(visitor)
-        }
+        self.inner.deserialize_u32(visitor)
     }
 
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_u64(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_u64(visitor)
-        }
+        self.inner.deserialize_u64(visitor)
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_f32(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_f32(visitor)
-        }
+        self.inner.deserialize_f32(visitor)
     }
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_f64(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_f64(visitor)
-        }
+        self.inner.deserialize_f64(visitor)
     }
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_char(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_char(visitor)
-        }
+        self.inner.deserialize_char(visitor)
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_str(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_str(visitor)
-        }
+        self.inner.deserialize_str(visitor)
     }
 
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_string(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_string(visitor)
-        }
+        self.inner.deserialize_string(visitor)
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_bytes(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_bytes(visitor)
-        }
+        self.inner.deserialize_bytes(visitor)
     }
 
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_byte_buf(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_byte_buf(visitor)
-        }
+        self.inner.deserialize_byte_buf(visitor)
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_option(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_option(BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_unit(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_unit(visitor)
-        }
+        self.inner.deserialize_unit(visitor)
     }
 
     fn deserialize_unit_struct<V: Visitor<'de>>(self, name: &'static str, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_unit_struct(name, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_unit_struct(name, visitor)
-        }
+        self.inner.deserialize_unit_struct(name, visitor)
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(self, name: &'static str, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_newtype_struct(name, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_newtype_struct(name, BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_seq(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_seq(BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_tuple(len, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_tuple(len, BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(self, name: &'static str, len: usize, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_tuple_struct(name, len, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_tuple_struct(name, len, BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_map(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_map(BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -687,7 +588,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'_, D
         fields: &'static [&'static str],
         visitor: V,
     ) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_struct(name, fields, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_struct(name, fields, BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -696,15 +597,11 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for BudgetedDeserializer<'_, D
         variants: &'static [&'static str],
         visitor: V,
     ) -> std::result::Result<V::Value, D::Error> {
-        self.inner.deserialize_enum(name, variants, BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: self.in_any })
+        self.inner.deserialize_enum(name, variants, BudgetedVisitor { inner: visitor, remaining: self.remaining })
     }
 
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
-        if self.in_any {
-            self.inner.deserialize_identifier(BudgetedVisitor { inner: visitor, remaining: self.remaining, in_any: true })
-        } else {
-            self.inner.deserialize_identifier(visitor)
-        }
+        self.inner.deserialize_identifier(visitor)
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> std::result::Result<V::Value, D::Error> {
@@ -1776,8 +1673,106 @@ mod tests {
         bomb.push_str("]}");
         let err = from_str_bounded_typed::<Outer>(&bomb, 1 << 20).err().unwrap();
         assert!(err.to_string().contains("memory budget"), "{err}");
+        let err_streaming = from_str_bounded_streaming::<Outer>(&bomb, 1 << 20).err().unwrap();
+        assert!(err_streaming.to_string().contains("memory budget"), "{err_streaming}");
         let ok = from_str_bounded_typed::<Outer>(r#"{"id":1,"type":"ping","v":2}"#, 1 << 20).unwrap();
         assert_eq!(ok.id, 1);
         assert!(matches!(ok.inner, Inner::Ping { v: 2 }));
+        let ok_streaming = from_str_bounded_streaming::<Outer>(r#"{"id":1,"type":"ping","v":2}"#, 1 << 20).unwrap();
+        assert_eq!(ok_streaming.id, 1);
+        assert!(matches!(ok_streaming.inner, Inner::Ping { v: 2 }));
+    }
+
+    #[test]
+    fn derive_deserialize_path_doc_and_tagged_round_trip() {
+        use solidcraft_derive::{DeserializeDoc, DeserializePath, DeserializeTagged};
+
+        fn default_scale() -> f64 {
+            2.5
+        }
+
+        fn parse_double<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+            let v: u32 = serde::Deserialize::deserialize(d)?;
+            Ok(v.saturating_mul(2))
+        }
+
+        #[derive(Debug, PartialEq, Eq, DeserializePath)]
+        #[serde(rename_all = "snake_case")]
+        enum Mode {
+            Fast,
+            #[serde(alias = "best")]
+            Accurate,
+        }
+
+        #[derive(Debug, PartialEq, DeserializePath)]
+        #[serde(rename_all = "snake_case")]
+        enum Shape {
+            Empty,
+            Radius(f64),
+            Box { w: f64, h: f64 },
+        }
+
+        #[derive(Debug, PartialEq, DeserializePath)]
+        #[serde(deny_unknown_fields)]
+        struct Params {
+            #[serde(rename = "kind", alias = "mode")]
+            mode: Mode,
+            #[serde(default)]
+            tags: Vec<String>,
+            #[serde(default = "default_scale")]
+            scale: f64,
+            opt: Option<i32>,
+            #[serde(default, deserialize_with = "parse_double")]
+            doubled: u32,
+            shape: Shape,
+        }
+
+        #[derive(Debug, PartialEq, DeserializeTagged)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum TaggedCmd {
+            Ping { v: u64 },
+            Empty,
+        }
+
+        #[derive(Debug, PartialEq, DeserializeDoc)]
+        struct DocRecord {
+            id: u64,
+            #[serde(flatten)]
+            cmd: TaggedCmd,
+        }
+
+        let val = serde_json::json!({
+            "mode": "best",
+            "tags": ["a", "b"],
+            "opt": 7,
+            "doubled": 3,
+            "shape": { "box": { "w": 4.0, "h": 5.0 } }
+        });
+        let parsed: Params = solidcraft_geom::path_de::deserialize_value(&val).unwrap();
+        assert_eq!(parsed.mode, Mode::Accurate);
+        assert_eq!(parsed.tags, vec!["a", "b"]);
+        assert_eq!(parsed.scale, 2.5);
+        assert_eq!(parsed.opt, Some(7));
+        assert_eq!(parsed.doubled, 6);
+        assert_eq!(parsed.shape, Shape::Box { w: 4.0, h: 5.0 });
+
+        let bad_val = serde_json::json!({
+            "kind": "fast",
+            "shape": { "box": { "w": "oops", "h": 5.0 } }
+        });
+        let err = solidcraft_geom::path_de::deserialize_value::<Params>(&bad_val).unwrap_err();
+        assert_eq!(err.path(), "shape.box.w");
+
+        let unknown_val = serde_json::json!({
+            "kind": "fast",
+            "shape": "empty",
+            "extra": 1
+        });
+        assert!(solidcraft_geom::path_de::deserialize_value::<Params>(&unknown_val).is_err());
+
+        let rec: DocRecord = from_str_bounded_typed(r#"{"id":9,"type":"ping","v":42}"#, 1 << 20).unwrap();
+        assert_eq!(rec, DocRecord { id: 9, cmd: TaggedCmd::Ping { v: 42 } });
+        let rec_empty: DocRecord = from_str_bounded_typed(r#"{"id":10,"type":"empty"}"#, 1 << 20).unwrap();
+        assert_eq!(rec_empty, DocRecord { id: 10, cmd: TaggedCmd::Empty });
     }
 }

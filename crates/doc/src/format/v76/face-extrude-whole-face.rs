@@ -80,7 +80,8 @@ fn face_only_sketch(raw: &Value) -> Option<(String, BTreeSet<String>)> {
     if raw.get("curves").and_then(Value::as_array).is_none_or(|curves| curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES) {
         return None;
     }
-    let sketch: Sketch = serde_json::from_value(raw.clone()).ok()?;
+    let text = serde_json::to_string(raw).ok()?;
+    let sketch: Sketch = crate::json_budget::from_str_bounded_typed(&text, crate::json_budget::MAX_VALUE_MEMORY_BYTES).ok()?;
     // A whole number past the range reaches a point as written: refuse it before profiles are found.
     sketch.validate_point_positions().ok()?;
     let mut links = sketch.links.iter().filter(|link| link.auto_face);
