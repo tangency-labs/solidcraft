@@ -965,8 +965,8 @@ pub fn carry_on_loop<O: CarryOnOps>(
 
 /// The evaluations of blend faces the joins of [`blend_by_part`] may take
 /// ([`solidcore::kernel::CancelToken::after_evaluations`]), about ten seconds of them. Of 108 drawn
-/// feet that join (40 plates at a tenth, one and ten times their size), 97 stay below it and the
-/// others took 12 to 220 seconds.
+/// feet that join (40 plates at a tenth, one and ten times their size), 95 stay below it and the
+/// others took 13 to 225 seconds.
 pub const FOOT_JOIN_EVALUATIONS: u64 = 14_000_000;
 
 /// A round of a closed loop of concave edges round a boss's foot, where the boss is as wide as the
