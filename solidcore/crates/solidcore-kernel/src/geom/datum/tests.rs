@@ -613,3 +613,36 @@ fn a_plane_along_a_slot_faces_out_though_an_end_turns_within_one_step() {
     let cw = along(v(0.0, -1.0, 0.0), -X, &[], |s| Some(-stadium(1.0 - s))).expect("clockwise");
     assert_close(cw.normal, -Y, 1e-12);
 }
+
+/// Each place gets the point nearest it, the lower index of two as near, and none where that is
+/// farther than asked: of points 10 apart along z, given out of order and one of them twice, the
+/// one 0.5 away within 0.5 and not within 0.4; of two 1 apart, the one 0.25 away and not the one
+/// 0.75 away. The same as one place at a time.
+#[test]
+fn the_nearest_points_within_a_reach() {
+    let points = [
+        v(0.0, 0.0, 20.0),
+        v(1.0, 0.0, 0.0),
+        v(0.0, 0.0, 10.0),
+        v(0.0, 0.0, 0.0),
+        v(0.0, 0.0, 10.0),
+    ];
+    let at = [
+        v(0.0, 0.0, 10.0),
+        v(0.0, 0.5, 20.0),
+        v(0.75, 0.0, 0.0),
+        v(0.5, 0.0, 0.0),
+        v(0.0, 0.0, 15.0),
+    ];
+    let near = |within: f64| nearest_points_within(&points, &at, within).expect("finite");
+    assert_eq!(near(0.5), [Some(2), Some(0), Some(1), Some(1), None]);
+    assert_eq!(near(0.4), [Some(2), None, Some(1), None, None]);
+    for (p, i) in at.iter().zip(near(5.0)) {
+        assert_eq!(i, Some(nearest_point(&points, *p).expect("points").0));
+    }
+    assert_eq!(
+        nearest_points_within(&[], &at[..1], 1.0).expect("none"),
+        [None]
+    );
+    assert!(nearest_points_within(&points, &[v(f64::NAN, 0.0, 0.0)], 1.0).is_err());
+}

@@ -2388,13 +2388,9 @@ struct FarPoint {
 /// corner of `long` nearest it, so a far edge that comes to lie on the sheet's own start is still one.
 fn far_points(body: &Body, long: &Body, grown: &[usize]) -> Result<Vec<FarPoint>> {
     let (r, tol) = (long.record(), on_tolerance(body, long));
-    let mut had = BTreeSet::new();
-    for w in &body.record().vertices {
-        let (v, p) = solidcore_ops::datum::nearest_vertex(r, w.point).map_err(|e| failed("far edge", e.to_string()))?;
-        if (Vec3::new(p[0], p[1], p[2]) - Vec3::new(w.point[0], w.point[1], w.point[2])).len() <= tol {
-            had.insert(v);
-        }
-    }
+    let corners: Vec<[f64; 3]> = body.record().vertices.iter().map(|w| w.point).collect();
+    let had = solidcore_ops::datum::vertices_at(r, &corners, tol).map_err(|e| failed("far edge", e.to_string()))?;
+    let had: BTreeSet<usize> = had.into_iter().collect();
     let mut out = Vec::new();
     for (face, (f, was)) in r.faces.iter().zip(face_origins(long)?).enumerate().filter(|(_, (_, was))| grown.contains(was)) {
         for l in &f.loops {
