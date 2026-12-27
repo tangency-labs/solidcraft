@@ -1993,7 +1993,8 @@ fn renaming_a_parameter_reaches_the_sheet_sketches_that_use_it() {
     let kept = &doc.drawing(id).unwrap().sketches[0].sketch;
     assert_eq!(kept.constraints[0].param.as_deref(), Some("2 * Plate - Width_2"));
     assert_eq!(kept.points[1].exprs.as_ref().unwrap().x.as_deref(), Some("Plate / 4"));
-    assert_eq!(doc.solve_sheet_sketch(id, 41).unwrap().sketch.points, before.sketch.points, "no size changes");
+    let places = |solved: &SolvedSheetSketch| solved.sketch.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    assert_eq!(places(&doc.solve_sheet_sketch(id, 41).unwrap()), places(&before), "no size changes");
     assert!(Arc::ptr_eq(doc.drawing(other_id).unwrap(), &untouched), "a drawing without the name is left alone");
 
     let long = format!("Plate{}", " + 0 mm".repeat(580));
@@ -2051,7 +2052,8 @@ fn a_sheet_sketch_with_a_missing_parameter_opens_and_can_be_repaired() {
     doc.set_param("Inset", "12", Some("mm"), None).unwrap();
     let solved = doc.solve_sheet_sketch(id, 41).unwrap();
     assert!(solved.missing.is_empty());
-    assert!((solved.sketch.points[1].pos.x - 12.0).abs() < 1e-9, "the coordinate follows its parameter again");
+    // `Inset + 5 mm`
+    assert!((solved.sketch.points[1].pos.x - 17.0).abs() < 1e-9, "the coordinate follows its parameter again");
 }
 
 #[test]
