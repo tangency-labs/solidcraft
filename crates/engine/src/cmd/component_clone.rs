@@ -1870,7 +1870,13 @@ fn build_to(
         rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &parameters);
     }
     if !origin.other_design {
-        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+        // The top placement is a new one, which no row has suppressed; what is inside it is copied.
+        let mut inside = occurrences.clone();
+        if let Some(o) = &source_occurrence {
+            inside.remove(&o.id);
+        }
+        inside.remove(&0);
+        scratch.doc_mut().clone_suppression_configs(&features, &inside, &joint_map)?;
     } else {
         // A motion link's offset expression names the other design's parameters, so the copy
         // keeps the offset as a number, as a linked design's carried links do (#34095).
