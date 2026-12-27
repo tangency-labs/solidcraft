@@ -228,7 +228,7 @@ fn parallel(a: Vec3, b: Vec3) -> bool {
 
 /// The plane through `pts` when they span one (not all within `tol` of one line) and all lie in
 /// it within `tol`.
-fn plane_through(pts: &[Point3], tol: f64) -> Option<SidePlane> {
+pub(super) fn plane_through(pts: &[Point3], tol: f64) -> Option<SidePlane> {
     let a = *pts.first()?;
     let b = pts
         .iter()

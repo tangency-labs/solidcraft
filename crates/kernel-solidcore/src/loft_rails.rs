@@ -25,7 +25,7 @@
 //! those of an arc or a spline against it (#12512); a station's control points then go straight
 //! between the sections' and its weights with them, so the weights need not agree either.
 
-use solidcore_ops::sweep::railed::LoftFold;
+use solidcore_ops::sweep::railed::{GuideSection, LoftFold, RailContact, RailMatch, polyline_contacts};
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::bspline::{CurveN, HPoint};
 use solidcraft_geom::prelude::*;
@@ -371,7 +371,7 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
     } else {
         ctrl.iter().map(|s| s.iter().filter_map(|c| c.first().copied()).collect()).collect()
     };
-    let sections = &section_planes(sections, &ctrl, tol);
+    let sections = &rail_sections(sections, &ctrl, size, rails.len());
     // The sections' parameters along the loft: in proportion to the mean distance between their
     // vertices.
     let mut along = vec![0.0];
@@ -469,6 +469,8 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
         out_along.push(v0);
         let ends: Vec<(&Anchor, &Anchor)> =
             rails.iter().map(|r| r.anchors.get(i).zip(r.anchors.get(i + 1)).ok_or_else(|| fail("rail"))).collect::<Result<_>>()?;
+        let span = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
+        let along_loft = span.0.plane.is_none() && span.1.plane.is_none();
         let start: Vec<(usize, f64)> = ends.iter().map(|(a0, _)| a0.at).collect();
         // The plain loft's station `f` of the way through the span, each guided point of it with
         // its rail's point and its wire parameter, and the station's plane's normal, walking each
@@ -483,9 +485,16 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
                 let g = interpolate_g(a0.g, a1.g, f, n, closed);
                 gs.push(g);
                 let anchor = wire_point(&station, g)?;
-                // Where the rail crosses the station's plane through the point it guides, nudged so
-                // that at each section it is the section's own point.
-                let Some((hit, at)) = crate::sweep_path::rail_crossing(&r.pts, anchor, normal, *cursor, tol) else {
+                // Intersect the nudged rail with the station plane. The tolerance admitting the
+                // rail at a section must not snap interior crossings to that same endpoint:
+                // even a whole station spacing can be smaller than the admission tolerance.
+                let nudge = a0.nudge * (1.0 - f) + a1.nudge * f;
+                let crossing = if along_loft {
+                    solidcore_ops::sweep::railed::rail_chord_normal(a0.on.into(), a1.on.into(), n0.into(), n1.into()).map_or(normal, Vec3::from)
+                } else {
+                    normal
+                };
+                let Some((hit, at)) = crate::sweep_path::rail_crossing(&r.pts, anchor - nudge, crossing, *cursor, 0.0) else {
                     return Err(KernelError::Invalid(format!(
                         "a guide rail turns back between sections {} and {}: it has to run on from one section to the next",
                         i + 1,
@@ -493,7 +502,7 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
                     )));
                 };
                 *cursor = at;
-                pairs.push((anchor, hit + a0.nudge * (1.0 - f) + a1.nudge * f));
+                pairs.push((anchor, hit + nudge));
             }
             Ok(Guided { station, pairs, gs, normal })
         };
@@ -535,10 +544,9 @@ fn railed_ending(sections: &[Section], closed: bool, reversed: bool, rails: &[Ve
                     })
                     .collect()
             };
-            let ends = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
             // An open sheet keeps its stations as they come: turned about the planes' normal, the
             // skin through them swings past a section (#38029).
-            out.extend(if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? });
+            out.extend(if closed { unfolded(span, (n0, n1), tol, turned)? } else { turned(None)? });
         }
         out_along.extend(stations.iter().map(|(v, _)| *v));
     }
@@ -738,15 +746,15 @@ pub(crate) fn section_normals(sections: &[Section], direction: impl Fn(f64) -> O
 }
 
 /// Orient the rail toward the first outline, then check that it meets every section in order.
-/// It meets every section but the last at the first crossing after the section before, and the
-/// last at the first crossing walking back from the end. Thus a rail may run on past either end.
+/// For distinct planes walk forward to each crossing and back to the last. Without a
+/// distinct plane, match contacts on consecutive wires together. Both allow overhangs.
 ///
 /// A closed rail (curves that close into a ring, #17580) has no ends to run past: walking back
 /// from its end would go round the other way, and the loft would follow the ring the long way
 /// from one section to the next. It is opened where it first leaves the first section's plane at
-/// a point of its curves ([`opened`]), and it meets every section, the last too, at the first
-/// crossing after the section before: the ring is followed the way it runs from there (the other
-/// way when that misses a section, as for any rail).
+/// a point of its curves ([`opened`]). For distinct planes take the first crossing after the
+/// previous section, including for the last section. When matching wires directly, both ends
+/// of the opened ring meet the first section. Take the shorter route through the sections.
 fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn Fn(usize) -> usize) -> Result<Rail> {
     let not_reached = |i: usize| {
         KernelError::Invalid(format!(
@@ -767,6 +775,8 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
     };
     let (first, second) = if endpoint_distance(&reversed) < endpoint_distance(&pts) { (&reversed, &pts) } else { (&pts, &reversed) };
     let validate = |points: &[Vec3]| -> std::result::Result<Vec<Anchor>, (usize, KernelError)> {
+        let mut contacts = Vec::new();
+        let direct = sections.iter().any(|s| s.plane.is_none());
         let mut cursor = (0usize, 0.0f64);
         let mut anchors = Vec::with_capacity(sections.len());
         for (i, section) in sections.iter().enumerate() {
@@ -775,46 +785,52 @@ fn rail(pts: &[Vec3], sections: &[Section], tol: f64, which: usize, given: &dyn 
                     let (hit, at) = if i + 1 == sections.len() && !closed {
                         let back: Vec<Vec3> = points.iter().rev().copied().collect();
                         let (hit, (k, u)) = crate::sweep_path::rail_crossing(&back, plane.origin, plane.normal(), (0, 0.0), tol)
-                            .ok_or_else(|| (anchors.len(), not_reached(i)))?;
+                            .ok_or_else(|| (i, not_reached(i)))?;
                         let at = (points.len().saturating_sub(2).saturating_sub(k), 1.0 - u);
                         if at < cursor {
-                            return Err((anchors.len(), not_reached(i)));
+                            return Err((i, not_reached(i)));
                         }
                         (hit, at)
                     } else {
-                        crate::sweep_path::rail_crossing(points, plane.origin, plane.normal(), cursor, tol)
-                            .ok_or_else(|| (anchors.len(), not_reached(i)))?
+                        crate::sweep_path::rail_crossing(points, plane.origin, plane.normal(), cursor, tol).ok_or_else(|| (i, not_reached(i)))?
                     };
                     cursor = at;
-                    let (g, on, d) =
-                        nearest_on(&section.curves, hit).ok_or_else(|| (anchors.len(), KernelError::Failed("loft rails: section".into())))?;
+                    let (g, on, d) = nearest_on(&section.curves, hit).ok_or_else(|| (i, KernelError::Failed("loft rails: section".into())))?;
                     if d > tol {
                         return Err((
-                            anchors.len(),
+                            i,
                             KernelError::Invalid(format!(
                                 "guide rail {which} crosses section {}'s plane {d:.3} mm from its curves: a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)",
                                 given(i)
                             )),
                         ));
                     }
-                    anchors.push(Anchor { g, on, nudge: on - hit, at });
-                }
-                None => {
-                    let (hit, at, g, on) = if i + 1 == sections.len() && !closed {
-                        let back: Vec<Vec3> = points.iter().rev().copied().collect();
-                        let (hit, (k, u), g, on) =
-                            rail_curve_hit(&back, &section.curves, (0, 0.0), tol).ok_or_else(|| (anchors.len(), not_reached(i)))?;
-                        let at = (points.len().saturating_sub(2).saturating_sub(k), 1.0 - u);
-                        if at < cursor {
-                            return Err((anchors.len(), not_reached(i)));
-                        }
-                        (hit, at, g, on)
+                    if direct {
+                        contacts.push(GuideSection::Crossing(RailContact { g, on: on.into(), hit: hit.into(), at }));
                     } else {
-                        rail_curve_hit(points, &section.curves, cursor, tol).ok_or_else(|| (anchors.len(), not_reached(i)))?
-                    };
-                    cursor = at;
-                    anchors.push(Anchor { g, on, nudge: on - hit, at });
+                        anchors.push(Anchor { g, on, nudge: on - hit, at });
+                    }
                 }
+                None => contacts.push(GuideSection::Wire(section.curves.iter().map(loft_curve).collect())),
+            }
+        }
+        if direct {
+            let guide: Vec<_> = points.iter().copied().map(Into::into).collect();
+            let matched = match polyline_contacts(&guide, &contacts, tol)
+                .map_err(|e| (sections.len(), KernelError::Invalid(format!("guide rail {which}: {e}"))))?
+            {
+                RailMatch::Missed(i) => return Err((i, not_reached(i))),
+                RailMatch::Contacts(matched) => matched,
+            };
+            let mut cursor = (0, 0.0);
+            for (i, contact) in matched.into_iter().enumerate() {
+                let at = contact.at;
+                if at < cursor {
+                    return Err((anchors.len(), not_reached(i)));
+                }
+                cursor = at;
+                let on = Vec3::from(contact.on);
+                anchors.push(Anchor { g: contact.g, on, nudge: on - Vec3::from(contact.hit), at });
             }
         }
         Ok(anchors)
@@ -854,8 +870,9 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
         bounds.add(*p);
     }
     // The tolerance and the planes the railed loft meets its sections with.
-    let tol = (bounds.diagonal() * 1e-4).max(1e-6);
-    let planed = section_planes(&secs, &ctrl, tol);
+    let size = bounds.diagonal();
+    let tol = (size * 1e-4).max(1e-6);
+    let planed = rail_sections(&secs, &ctrl, size, rails.len());
     rails
         .iter()
         .enumerate()
@@ -884,113 +901,6 @@ pub fn loft_rails_meet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>]) -> 
     let given: Vec<(Plane, &[Seg2])> = sections.iter().map(|(plane, segs)| (*plane, segs.as_slice())).collect();
     rail_points(&given, rails).map(|_| ())
 }
-
-/// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:
-/// the refined point on the rail, its `(segment, fraction)` cursor, the section wire parameter
-/// `g`, and the closest point on the section.
-fn rail_curve_hit(rail: &[Vec3], curves: &[CurveN<4>], from: (usize, f64), tol: f64) -> Option<(Vec3, (usize, f64), f64, Vec3)> {
-    const SEC_SAMPLES: usize = 128;
-    let mut aabb = solidcraft_geom::Aabb3::EMPTY;
-    let mut polys: Vec<Vec<Vec3>> = Vec::with_capacity(curves.len());
-    let mut max_step = 0.0f64;
-    for c in curves {
-        for p in points(c).0 {
-            aabb.add(p);
-        }
-        let pts: Vec<Vec3> = (0..=SEC_SAMPLES).filter_map(|j| point_at(c, j as f64 / SEC_SAMPLES as f64)).collect();
-        for w in pts.windows(2) {
-            max_step = max_step.max(w[0].dist(w[1]));
-        }
-        polys.push(pts);
-    }
-    let pad = tol + max_step;
-    let padded = aabb.inflated(pad);
-    let (k0, u0) = from;
-    let mut best: Option<(Vec3, (usize, f64), f64, Vec3, f64)> = None;
-    let ratio = 0.5 * (5f64.sqrt() - 1.0);
-    for k in k0..rail.len().saturating_sub(1) {
-        if k == k0 && u0 >= 1.0 - 1e-12 && k + 1 < rail.len().saturating_sub(1) {
-            continue;
-        }
-        let (a_full, b) = (*rail.get(k)?, *rail.get(k + 1)?);
-        let base = if k == k0 { u0 } else { 0.0 };
-        let a = if k == k0 { a_full.lerp(b, u0) } else { a_full };
-        let mut seg_box = solidcraft_geom::Aabb3::EMPTY;
-        seg_box.add(a);
-        seg_box.add(b);
-        let overlaps = seg_box.max.x >= padded.min.x
-            && seg_box.min.x <= padded.max.x
-            && seg_box.max.y >= padded.min.y
-            && seg_box.min.y <= padded.max.y
-            && seg_box.max.z >= padded.min.z
-            && seg_box.min.z <= padded.max.z;
-        if !overlaps {
-            if best.is_some() {
-                break;
-            }
-            continue;
-        }
-        let mut approx: Option<(f64, f64)> = None;
-        for poly in &polys {
-            for w in poly.windows(2) {
-                let Ok((s, d)) = solidcore_ops::sweep::railed::segment_segment_closest(a.into(), b.into(), w[0].into(), w[1].into()) else {
-                    continue;
-                };
-                if approx.is_none_or(|(_, bd)| d < bd) {
-                    approx = Some((s, d));
-                }
-            }
-        }
-        let Some((s0, d_approx)) = approx else { continue };
-        if d_approx > pad {
-            if best.is_some() {
-                break;
-            }
-            continue;
-        }
-        let seg_len = a.dist(b);
-        let half = if seg_len > 1e-12 { (2.0 * pad / seg_len).clamp(0.05, 1.0) } else { 1.0 };
-        let (mut lo, mut hi) = ((s0 - half).max(0.0), (s0 + half).min(1.0));
-        let eval = |s: f64| nearest_on(curves, a.lerp(b, s));
-        for _ in 0..48 {
-            let (x, y) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
-            let dx = eval(x).map_or(f64::INFINITY, |(_, _, d)| d);
-            let dy = eval(y).map_or(f64::INFINITY, |(_, _, d)| d);
-            if dx < dy {
-                hi = y;
-            } else {
-                lo = x;
-            }
-        }
-        let mut s_best = 0.5 * (lo + hi);
-        let mut hit_info = eval(s_best)?;
-        for cand in [0.0, 1.0, s0] {
-            if let Some(info) = eval(cand)
-                && info.2 < hit_info.2
-            {
-                s_best = cand;
-                hit_info = info;
-            }
-        }
-        let (g, on, d) = hit_info;
-        if d <= tol {
-            let hit = a.lerp(b, s_best);
-            let at = (k, base + (1.0 - base) * s_best);
-            if best.as_ref().is_none_or(|prev| d < prev.4) {
-                best = Some((hit, at, g, on, d));
-            } else {
-                break;
-            }
-            if s_best < 1.0 - 1e-6 {
-                break;
-            }
-        } else if best.is_some() {
-            break;
-        }
-    }
-    best.map(|(hit, at, g, on, _)| (hit, at, g, on))
-}
-
 /// The closed rail `ring` (its last point its first) opened where it first leaves `section`'s
 /// plane at a point of its curves (within `tol`): where it crosses the plane, or where a run of
 /// it along the plane (an edge of the section drawn into the rail) ends (the kernel's
@@ -1009,8 +919,11 @@ fn opened(ring: &[Vec3], section: Option<&Section>, tol: f64) -> Option<Vec<Vec3
                 .find(|(_, p)| nearest_on(&section.curves, *p).is_some_and(|(_, _, d)| d <= tol))?
         }
         None => {
-            let (hit, (k, _), ..) = rail_curve_hit(ring, &section.curves, (0, 0.0), tol)?;
-            (k, hit)
+            let points: Vec<_> = ring.iter().copied().map(Into::into).collect();
+            let wire = GuideSection::Wire(section.curves.iter().map(loft_curve).collect());
+            let RailMatch::Contacts(hits) = polyline_contacts(&points, &[wire], tol).ok()? else { return None };
+            let contact = *hits.first()?;
+            (contact.at.0, contact.hit.into())
         }
     };
     // From that point on to the end of the ring, which is its start, and on to the point again.
@@ -1070,8 +983,7 @@ fn wire_point(section: &[CurveN<4>], g: f64) -> Result<Vec3> {
     section.get(k).and_then(|c| point_at(c, g - k as f64)).ok_or_else(|| KernelError::Failed("loft rails: section".into()))
 }
 
-/// Resolve straight-line planar sections' planes to face along the loft (leaving curved planar
-/// sections and 3D sections without planes untouched).
+/// Resolve the planes used to locate guide rails on the sections and between them.
 pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
     let ctrl: Vec<Vec<Vec<Vec3>>> = sections.iter().map(|s| s.curves.iter().map(|c| points(c).0).collect()).collect();
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
@@ -1080,8 +992,21 @@ pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
             bounds.add(*p);
         }
     }
-    let tol = (bounds.diagonal() * 1e-4).max(1e-6);
-    section_planes(sections, &ctrl, tol)
+    section_planes(sections, &ctrl, bounds.diagonal())
+}
+
+/// For stations built here, discard shared planes just as solidcore does for the
+/// sections passed through `resolve_planes` to its own railed loft.
+fn rail_sections(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], size: f64, rail_count: usize) -> Vec<Section> {
+    let mut resolved = section_planes(sections, ctrl, size);
+    let hulls = resolved.iter().zip(ctrl).map(|(s, curves)| (s.plane.map(|p| (p.origin, p.normal())), curves.iter().flatten().copied()));
+    let shared = solidcore_ops::sweep::railed::shared_rail_planes(hulls, size, rail_count);
+    for (s, shared) in resolved.iter_mut().zip(shared) {
+        if shared {
+            s.plane = None;
+        }
+    }
+    resolved
 }
 
 /// The sections with the planes the rails meet them in; `ctrl` holds each section's control
@@ -1089,7 +1014,8 @@ pub(crate) fn resolve_planes(sections: &[Section]) -> Vec<Section> {
 /// the plane of the sketch it was drawn in says nothing about the loft. It takes the plane
 /// through its line that faces most nearly as the nearest curved section does, or along the loft
 /// when every section is straight. A curved section's curves fix its plane (#4056).
-fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], tol: f64) -> Vec<Section> {
+fn section_planes(sections: &[Section], ctrl: &[Vec<Vec<Vec3>>], size: f64) -> Vec<Section> {
+    let tol = (size * 1e-4).max(1e-6);
     let lines: Vec<Option<Vec3>> = ctrl.iter().map(|s| line_of(&s.iter().flatten().copied().collect::<Vec<_>>(), tol)).collect();
     let middles: Vec<Option<Vec3>> = sections.iter().map(|s| centroid(&s.curves)).collect();
     let curved = |j: usize| lines.get(j).is_some_and(Option::is_none);

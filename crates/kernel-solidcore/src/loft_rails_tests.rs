@@ -77,6 +77,454 @@ fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Su
         .fold(f64::INFINITY, f64::min)
 }
 
+fn checked_measure(body: &crate::Body) -> crate::BodyMeasure {
+    let report = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    measure(body).unwrap()
+}
+
+// The arc from (-10, y) through (0, y+5) to (10, y) has radius 12.5 and centre (0, y-7.5).
+fn arc_section(y: f64) -> Vec<Seg2> {
+    scaled_arc_section(y, 1.0)
+}
+
+fn scaled_arc_section(y: f64, scale: f64) -> Vec<Seg2> {
+    let half = 0.8_f64.det_asin();
+    vec![Seg2::Arc { center: Vec2::new(0.0, (y - 7.5) * scale), radius: 12.5 * scale, start: PI / 2.0 + half, sweep: -2.0 * half }]
+}
+
+fn angle_loft(guides: &[Vec<Vec3>], sections: usize) -> crate::Result<crate::Body> {
+    let leg = vec![Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::ZERO }, Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }];
+    let profiles = [0.0, 1.0, 2.0].map(|i| (Plane { origin: Vec3::new(-i, 15.0 * i, 0.0), ..at(0.0) }, leg.clone()));
+    loft_sheet_with_rails(&profiles[..sections], guides, RailFit::Scale)
+}
+
+#[test]
+fn loft_rail_follows_the_same_leg_through_the_middle_section() {
+    let step = Vec3::new(-1.0, 15.0, 0.0);
+    let starts = [Vec3::Y * 10.0, Vec3::X * 10.0, Vec3::ZERO].map(|p| p + Vec3::X * 0.001);
+    for count in 1..=3 {
+        for rails in [starts.map(|p| vec![p, p + step * 2.0]), starts.map(|p| vec![p + step * 2.0, p + step, p])] {
+            let b = angle_loft(&rails[..count], 3).unwrap();
+            // Each span sweeps two parallelograms of area 10 × 1 and 10 × 15.
+            assert!(close(checked_measure(&b).area, 320.0, 1e-8));
+        }
+    }
+}
+
+#[test]
+fn loft_rail_running_past_both_tips_keeps_the_whole_span() {
+    for extra in [0.1, 1.0] {
+        let rail = vec![Vec3::new(0.001 + extra / 15.0, 10.0 - extra, 0.0), Vec3::new(-0.999 - extra / 15.0, 25.0 + extra, 0.0)];
+        let b = angle_loft(&[rail], 2).unwrap();
+        assert!(close(checked_measure(&b).area, 160.0, 1e-8));
+    }
+}
+
+#[test]
+fn loft_rails_already_on_one_leg_need_no_warp() {
+    let step = Vec3::new(-1.0, 15.0, 0.0);
+    let rails = [0.0, 4.0, 10.0].map(|y| vec![Vec3::Y * y, Vec3::Y * y + step]);
+    let b = angle_loft(&rails, 2).unwrap();
+    assert!(close(checked_measure(&b).area, 160.0, 1e-8));
+}
+
+#[test]
+fn loft_rail_near_the_crown_does_not_scale_a_half_circle_about_its_axis() {
+    let sections = [10.0, 20.0].map(|radius| (at(0.0), vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep: PI }]));
+    let rail = vec![Vec3::new(0.001, 10.0, 0.0), Vec3::new(0.001, 20.0, 0.0)];
+    let b = loft_sheet_with_rails(&sections, &[rail], RailFit::Scale).unwrap();
+    // Half an annulus. The offset is below the rail admission tolerance.
+    assert!(close(checked_measure(&b).area, 150.0 * PI, 1e-5));
+}
+
+#[test]
+fn loft_rail_missing_the_tip_cannot_switch_legs() {
+    let rail = vec![Vec3::Y * 10.0, Vec3::new(-0.99, 25.0, 0.0)];
+    assert!(matches!(angle_loft(&[rail], 2), Err(KernelError::Invalid(_))));
+}
+
+#[test]
+fn loft_space_closed_rail_takes_the_short_side_between_sections() {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    let a = Vec3::ZERO;
+    let b = Vec3::Z * 40.0;
+    let sections = [a, b].map(|p| SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![p, p + Vec3::X * 20.0])] }));
+    let outside = Vec3::new(-20.0, 0.0, 20.0);
+    for mut ring in [
+        vec![a, b, Vec3::new(-25.0, 0.0, 50.0), Vec3::new(-25.0, 0.0, -10.0), a],
+        vec![a, b, outside, a],
+        // The shorter route can have more segments, with the seam on the return route.
+        vec![outside, a, b * 0.25, b * 0.5, b * 0.75, b, outside],
+    ] {
+        for _ in 0..2 {
+            let body = loft_sheet_space_with_rails(&sections, std::slice::from_ref(&ring), RailFit::Scale).unwrap();
+            assert!(close(checked_measure(&body).area, 20.0 * 40.0, 1e-8));
+            ring.reverse();
+        }
+    }
+}
+
+#[test]
+fn loft_space_symmetric_closed_rail_keeps_forward_route() {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    for (h, x, expected) in
+        [(20.0, 9.0, 495.8497), (20.0, 15.0, 625.8684), (27.0, 9.0, 646.6873), (27.0, 15.0, 794.3473), (40.0, 9.0, 933.3260), (40.0, 15.0, 1119.6552)]
+    {
+        let sections = [0.0, h].map(|z| {
+            SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, z), Vec3::new(20.0, 0.0, z)])] })
+        });
+        let mut ring = vec![Vec3::ZERO, Vec3::new(0.0, x, 7.0), Vec3::new(0.0, 0.0, h), Vec3::new(0.0, -x, 7.0), Vec3::ZERO];
+        let mut areas = [0.0; 2];
+        for area in &mut areas {
+            let body = loft_sheet_space_with_rails(&sections, std::slice::from_ref(&ring), RailFit::Scale).unwrap();
+            *area = checked_measure(&body).area;
+            assert!((*area - expected).abs() < 1e-3, "h={h} x={x} area={area} expected={expected}");
+            ring.reverse();
+        }
+        assert!(close(areas[0], areas[1], 1e-6), "h={h} x={x} areas={areas:?}");
+    }
+}
+
+#[test]
+fn loft_space_rail_near_a_corner_can_land_along_the_floor() {
+    let start = Vec3::new(0.001, 0.001, 0.0);
+    for x in [0.5, 3.0] {
+        let body = guided_u_sections(0.0, vec![start, Vec3::new(x, 0.0, 20.0)]);
+        // All three 10 mm legs sweep rectangles through 20 mm.
+        assert!(close(measure(&body).unwrap().area, 600.0, 1e-8));
+    }
+}
+
+#[test]
+fn loft_space_rail_can_join_non_adjacent_legs_in_separate_planes() {
+    // Move the second U left one width to put its far tip above the first foot.
+    // The reference area of this turned sheet is rounded to 0.01 mm².
+    let body = guided_u_sections(-10.0, vec![Vec3::ZERO, Vec3::new(0.0, 10.0, 20.0)]);
+    assert!((measure(&body).unwrap().area - 539.38).abs() < 0.005);
+}
+
+fn guided_u_sections(shift: f64, rail: Vec<Vec3>) -> crate::Body {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    let sections = [Vec3::ZERO, Vec3::new(shift, 0.0, 20.0)].map(|p| {
+        let q = p + Vec3::X * 10.0;
+        let wire = [p + Vec3::Y * 10.0, p, q, q + Vec3::Y * 10.0];
+        SpaceLoftSection::Space(PointPath { pieces: wire.windows(2).map(|w| PointPiece::Polyline(w.to_vec())).collect() })
+    });
+    loft_sheet_space_with_rails(&sections, &[rail], RailFit::Scale).unwrap()
+}
+
+#[test]
+fn loft_rail_can_start_near_an_upright_before_the_matching_interior_crossing() {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    let p = |x, y| Vec3::new(x, y, 0.0);
+    let wire = [p(0.0, 10.0), Vec3::ZERO, p(10.0, 0.0), p(10.0, 10.0)];
+    // The L sweeps 10 × (15 + 5). The U sweeps 10 × (20 + 3 + 20).
+    for (n, step, rail, area) in [
+        (3, p(15.0, -5.0), vec![p(0.001, 5.0 / 3.0), p(20.0, -5.0)], 200.0),
+        (4, p(20.0, 3.0), vec![p(0.001, 5.0 - 3.0 * 9.999 / 20.0), p(30.0, 8.0)], 430.0),
+    ] {
+        let sections = [Vec3::ZERO, step].map(|d| {
+            SpaceLoftSection::Space(PointPath { pieces: wire[..n].windows(2).map(|w| PointPiece::Polyline(vec![w[0] + d, w[1] + d])).collect() })
+        });
+        let b = loft_sheet_space_with_rails(&sections, &[rail], RailFit::Scale).unwrap();
+        assert!(close(checked_measure(&b).area, area, 1e-8));
+    }
+}
+
+#[test]
+fn rails_between_coplanar_and_nearly_coplanar_arcs() {
+    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+    let space = |y| {
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![PointPiece::Spans(vec![PathSeg::Arc {
+                a: Vec3::new(-10.0, y, 0.0),
+                center: Vec3::new(0.0, y - 7.5, 0.0),
+                axis: Vec3::Z,
+                angle: -2.0 * 0.8_f64.det_asin(),
+            }])],
+        })
+    };
+    for z in [0.0, 0.05, 1.0] {
+        let sections = [(at(0.0), arc_section(0.0)), (at(z), arc_section(20.0))];
+        let rails = [-10.0, 10.0].map(|x| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 20.0, z)]);
+        // Translating the arc along (0,20,z) gives area element r sqrt(400 cos² θ + z²) dθ.
+        let half = 0.8_f64.det_asin();
+        let area = if z == 0.0 {
+            400.0
+        } else {
+            solidcraft_geom::bspline::GAUSS_8
+                .into_iter()
+                .map(|(x, w)| {
+                    let dy = 20.0 * (half * (x + 1.0) * 0.5).det_cos();
+                    w * half * 12.5 * (dy * dy + z * z).sqrt()
+                })
+                .sum()
+        };
+        if z == 0.0 {
+            let b = loft_sheet_space_with_rails(&[space(0.0), space(20.0)], &rails, RailFit::Scale).unwrap();
+            assert!(close(checked_measure(&b).area, area, 1e-8));
+        }
+        for (count, fit) in [(0, RailFit::Scale), (1, RailFit::Scale), (1, RailFit::Stretch), (2, RailFit::Scale), (2, RailFit::Stretch)] {
+            let b = loft_sheet_with_rails(&sections, &rails[..count], fit).unwrap();
+            let got = checked_measure(&b).area;
+            assert!(close(got, area, 1e-8), "z={z}, {count} rails, {fit:?}: area {got} vs {area}");
+        }
+    }
+}
+
+#[test]
+fn many_rails_between_slightly_offset_arcs() {
+    for scale in [1.0, 100.0] {
+        for z in [5e-5, 2e-4, 5e-4] {
+            let sections = [(at(0.0), scaled_arc_section(0.0, scale)), (at(z * scale), scaled_arc_section(20.0, scale))];
+            let rails = [(-10.0, 0.0), (0.0, 5.0), (10.0, 0.0), (7.5, 2.5)]
+                .map(|(x, y)| vec![Vec3::new(x, y, 0.0) * scale, Vec3::new(x, y + 20.0, z) * scale]);
+            // The projected area is 20 by 20. Since cos θ >= 0.6, the area factor
+            // sqrt(1 + (z / (20 cos θ))²) differs from one by less than 1e-9.
+            for count in [3, 4] {
+                for fit in [RailFit::Scale, RailFit::Stretch, RailFit::LeaningWarp] {
+                    let case = format!("scale {scale}, z={z}, {count} rails, {fit:?}");
+                    let b = loft_sheet_with_rails(&sections, &rails[..count], fit).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let area = checked_measure(&b).area;
+                    assert!(close(area, 400.0 * scale * scale, 1e-8), "{case}: area {area}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn curved_rails_between_concentric_arcs_in_close_planes() {
+    let sweep = 178.0_f64.to_radians();
+    for z in [0.001, 0.003] {
+        let sections = [(10.0, 0.0), (20.0, z)].map(|(radius, h)| (at(h), vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep }]));
+        // Every rail bows 1 mm along its tangent, so each station is a rotated arc
+        // of radius R = sqrt(r² + b²). Its area element is R sqrt(R'² + z²) dt dθ,
+        // with R R' = 10r + b b'. Integrate over the bow and the full sweep.
+        let want = solidcraft_geom::bspline::GAUSS_8
+            .into_iter()
+            .map(|(x, w)| {
+                let t = 0.5 * (x + 1.0);
+                let r = 10.0 + 10.0 * t;
+                let b = (PI * t).det_sin();
+                let r_dr = 10.0 * r + b * PI * (PI * t).det_cos();
+                0.5 * w * sweep * (r_dr * r_dr + (r * r + b * b) * z * z).sqrt()
+            })
+            .sum();
+        for count in [3, 4] {
+            let rails: Vec<_> = (0..count)
+                .map(|i| {
+                    let angle = sweep * f64::from(i) / f64::from(count - 1);
+                    let radial = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
+                    let tangent = Vec3::Z.cross(radial);
+                    (0..=64)
+                        .map(|j| {
+                            let t = f64::from(j) / 64.0;
+                            radial * (10.0 + 10.0 * t) + tangent * (PI * t).det_sin() + Vec3::Z * (z * t)
+                        })
+                        .collect()
+                })
+                .collect();
+            for fit in [RailFit::Scale, RailFit::Stretch, RailFit::LeaningWarp] {
+                let case = format!("z={z}, {count} rails, {fit:?}");
+                let b = loft_sheet_with_rails(&sections, &rails, fit).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let area = checked_measure(&b).area;
+                assert!(close(area, want, 1e-8), "{case}: area {area} vs {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_leaning_sheet_with_sections_in_close_planes() {
+    let sections = [0.0, 0.01, 300.0].map(|z| (at(z), arc_section(0.3 * z)));
+    let rails = [(-10.0, 0.0), (0.0, 5.0), (10.0, 0.0)].map(|(x, y)| vec![Vec3::new(x, y, 0.0), Vec3::new(x, y + 90.0, 300.0)]);
+    let b = loft_sheet_with_rails(&sections, &rails, RailFit::LeaningWarp).unwrap();
+    // Sweep the radius 12.5 arc along (0, 90, 300). The cross product of the
+    // derivatives has length 12.5 sqrt(300² + (90 cos θ)²), even about the crown.
+    let half = 0.8_f64.det_asin();
+    let want = solidcraft_geom::bspline::GAUSS_8
+        .into_iter()
+        .map(|(x, w)| {
+            let dy = 90.0 * (half * (x + 1.0) * 0.5).det_cos();
+            w * half * 12.5 * (300.0 * 300.0 + dy * dy).sqrt()
+        })
+        .sum();
+    let area = checked_measure(&b).area;
+    assert!(close(area, want, 1e-8), "area {area} vs {want}");
+}
+
+#[test]
+fn radial_rails_between_coplanar_semicircles() {
+    let sections = [10.0, 20.0].map(|radius| (at(0.0), vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep: PI }]));
+    let rails = [Vec3::X, -Vec3::X, Vec3::Y].map(|dir| vec![dir * 10.0, dir * 20.0]);
+    for count in 1..=3 {
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            let b = loft_sheet_with_rails(&sections, &rails[..count], fit).unwrap();
+            let area = checked_measure(&b).area;
+            assert!(close(area, 0.5 * PI * (400.0 - 100.0), 1e-8), "{count} rails, {fit:?}: area {area}");
+        }
+    }
+}
+
+#[test]
+fn rotated_radial_rails_between_semicircles() {
+    let center = Vec2::new(3.0, 7.0);
+    for i in 0..72 {
+        let start = f64::from(i) * 5.0_f64.to_radians() + 0.0123;
+        let sections = [10.0, 20.0].map(|radius| (at(0.0), vec![Seg2::Arc { center, radius, start, sweep: PI }]));
+        let rails = [start, start + PI, start + PI / 2.0].map(|angle| {
+            let dir = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
+            (0..=8).map(|j| Vec3::new(center.x, center.y, 0.0) + dir * (10.0 + 1.25 * f64::from(j))).collect::<Vec<_>>()
+        });
+        for count in 1..=3 {
+            let case = format!("start {start}, {count} rails");
+            let b = loft_sheet_with_rails(&sections, &rails[..count], RailFit::Scale).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let area = checked_measure(&b).area;
+            assert!(close(area, 150.0 * PI, 1e-8), "{case}: area {area}");
+        }
+    }
+}
+
+#[test]
+fn bowed_and_wavy_rails_between_semicircles() {
+    let sections = [10.0, 20.0].map(|radius| (at(0.0), vec![Seg2::Arc { center: Vec2::ZERO, radius, start: 0.0, sweep: PI }]));
+    for waves in 1..=3 {
+        let frequency = f64::from(waves) * PI;
+        for amp in [0.05, 0.5] {
+            let rails = [0.0_f64, PI, PI / 2.0].map(|angle| {
+                let radial = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
+                let tangent = Vec3::Z.cross(radial);
+                (0..=64)
+                    .map(|j| {
+                        let t = f64::from(j) / 64.0;
+                        radial * (10.0 + 10.0 * t) + tangent * (amp * (frequency * t).det_sin())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for count in 1..=3 {
+                for fit in [RailFit::Scale, RailFit::Stretch] {
+                    let case = format!("{waves} half waves, amplitude {amp}, {count} rails, {fit:?}");
+                    let b = loft_sheet_with_rails(&sections, &rails[..count], fit).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let area = checked_measure(&b).area;
+                    // Opposite guides cancel in the area integral. One guide shifts both
+                    // ends by b(t), removing 2 ∫ b dr = 20 ∫ b dt from the half annulus.
+                    if count == 1 && waves % 2 == 1 {
+                        let want = 150.0 * PI - 40.0 * amp / frequency;
+                        // Allow 0.005 mm (the rail tolerance rounded up) over both 10 mm edges.
+                        assert!((area - want).abs() < 20.0 * 0.005, "{case}: area {area} vs {want}");
+                    } else {
+                        assert!(close(area, 150.0 * PI, 1e-6), "{case}: area {area}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn far_and_narrow_coplanar_semicircles_keep_the_chord() {
+    let configs =
+        [("5m_offset", Vec2::new(5000.0, -3000.0), 10.0_f64, 20.0_f64, 0.2), ("narrow_1000_1001", Vec2::ZERO, 1000.0_f64, 1001.0_f64, 0.05)];
+    for (label, center, r0, r1, amp) in configs {
+        let want_area = 0.5 * PI * (r1 * r1 - r0 * r0);
+        for i in 0..12 {
+            let start = f64::from(i) * 30.0_f64.to_radians() + 0.0123;
+            let sections = [r0, r1].map(|radius| (at(0.0), vec![Seg2::Arc { center, radius, start, sweep: PI }]));
+            for waves in 0..=2 {
+                let frequency = f64::from(waves) * PI;
+                let rails = [start, start + PI, start + PI / 2.0].map(|angle| {
+                    let radial = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
+                    let tangent = Vec3::Z.cross(radial);
+                    (0..=32)
+                        .map(|j| {
+                            let t = f64::from(j) / 32.0;
+                            let bow = if waves == 0 { 0.0 } else { amp * (frequency * t).det_sin() };
+                            Vec3::new(center.x, center.y, 0.0) + radial * (r0 + (r1 - r0) * t) + tangent * bow
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for count in 1..=3 {
+                    let case = format!("{label}, start {start}, waves {waves}, {count} rails");
+                    let b = loft_sheet_with_rails(&sections, &rails[..count], RailFit::Scale).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let area = checked_measure(&b).area;
+                    if !(count == 1 && waves == 1) {
+                        assert!(close(area, want_area, 1e-4), "{case}: area {area} vs {want_area}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rail_preserves_a_thin_cylindrical_loft() {
+    for height in [0.04, 0.05] {
+        let sections = [(at(0.0), circle(10.0)), (at(height), circle(10.0))];
+        let rail = vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, height)];
+        for rails in [&[][..], std::slice::from_ref(&rail)] {
+            let b = loft_with_rails(&sections, rails, RailFit::Scale).unwrap();
+            let v = checked_measure(&b).volume;
+            assert!(close(v, 100.0 * PI * height, 1e-8), "height {height}, volume {v}");
+        }
+    }
+}
+
+#[test]
+fn curved_rails_between_coplanar_arcs_in_a_rotated_plane() {
+    let plane = Plane { origin: Vec3::new(2.0, 3.0, -5.0), x: Vec3::X, y: Vec3::new(0.0, 0.6, 0.8) };
+    let sections = [(plane, arc_section(0.0)), (plane, arc_section(20.0))];
+    // Both rails bow the same way, so their contributions to the planar area cancel.
+    let rails = [-10.0, 10.0].map(|x| {
+        (0..=128)
+            .map(|i| {
+                let t = f64::from(i) / 128.0;
+                plane.to_world(Vec2::new(x + 2.0 * t * (1.0 - t), 20.0 * t))
+            })
+            .collect::<Vec<_>>()
+    });
+    let b = loft_sheet_with_rails(&sections, &rails, RailFit::Stretch).unwrap();
+    let m = checked_measure(&b);
+    assert!(close(m.area, 400.0, 1e-8), "area {}", m.area);
+    // At half height the right rail reaches 10 + 1/2 beyond the plane's origin.
+    assert!((m.bbox.max.x - 12.5).abs() < 1e-6, "{:?}", m.bbox);
+}
+
+#[test]
+fn scaled_lofts_of_angles_straddle_the_rail_snap_distance() {
+    for scale in [1.0, 10.0] {
+        let leg = 10.0 * scale;
+        let angle = vec![Seg2::Line { a: Vec2::new(0.0, leg), b: Vec2::ZERO }, Seg2::Line { a: Vec2::ZERO, b: Vec2::new(leg, 0.0) }];
+        // The sections' XY bounds are 20 by 13 before scaling. The first station is at 1/16.
+        let limit = 16.0 * 1e-4 * scale * (400.0_f64 + 169.0).sqrt();
+        for z in [1.05 * limit, 0.95 * limit] {
+            let shift = Vec3::new(leg, 3.0 * scale, z);
+            let sections = [(at(0.0), angle.clone()), (Plane { origin: shift, ..at(0.0) }, angle.clone())];
+            let rails = [Vec3::Y * leg, Vec3::X * leg].map(|p| vec![p, p + shift]);
+            let b = loft_sheet_with_rails(&sections, &rails, RailFit::Scale).unwrap();
+            let area = checked_measure(&b).area;
+            let want = leg * ((shift.x * shift.x + z * z).sqrt() + (shift.y * shift.y + z * z).sqrt());
+            assert!(close(area, want, 1e-8), "area {area} vs {want}");
+        }
+    }
+}
+
+#[test]
+fn three_rails_through_three_coplanar_arcs() {
+    let sections = [0.0, 10.0, 20.0].map(|y| (at(0.0), arc_section(y)));
+    let rails = [(-10.0, 0.0), (0.0, 5.0), (10.0, 0.0)].map(|(x, y)| vec![Vec3::new(x, y, 0.0), Vec3::new(x, y + 20.0, 0.0)]);
+    for count in [2, 3] {
+        let b = loft_sheet_with_rails(&sections, &rails[..count], RailFit::Scale).unwrap();
+        let area = checked_measure(&b).area;
+        assert!(close(area, 400.0, 1e-8), "area {area}");
+    }
+}
+
 /// A rail straight up the side of a loft between equal circles changes nothing: the plain loft
 /// (the cylinder, to the accuracy of its fitted circles).
 #[test]
