@@ -234,7 +234,7 @@ fn dropped_distances_do_not_come_back_with_a_newer_builds_file() {
 
 /// An older build that gives the offset another sheet, with faces at the same points, moves every face of
 /// that one by the one distance: the list was for the other sheet's faces, and is dropped with a
-/// warning. The same sheet under a new name keeps it.
+/// warning. The same sheet under a new name, or in another part, keeps it.
 #[test]
 fn distances_an_older_build_took_to_another_sheet_are_dropped() {
     let mut d = Document::new("Shells");
@@ -243,7 +243,8 @@ fn distances_an_older_build_took_to_another_sheet_are_dropped() {
         d.feature_mut(made).unwrap().body_names = vec![sheet.into()];
     }
     d.add_feature(each().features[0].kind.clone(), Some("Each")).unwrap();
-    let file = saved(&d);
+    let mut file = saved(&d);
+    file["components"] = json!([{"id": 1, "name": "Part"}]);
     assert_eq!(file["features"][2]["distances_saved_with"]["sheet"], json!([d.features[0].id, 0]));
     let through = |edit: fn(&mut Value)| {
         let mut file = file.clone();
@@ -258,6 +259,7 @@ fn distances_an_older_build_took_to_another_sheet_are_dropped() {
         file["features"][2]["body"] = json!("Shell");
     });
     assert_eq!(renamed, (2, String::new()));
+    assert_eq!(through(|file| file["features"][0]["component"] = json!(1)), (2, String::new()));
     let (left, said) = through(|file| file["features"][2]["body"] = json!("M"));
     assert!(left == 0 && said.contains("Each: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm)"), "{said}");
 }

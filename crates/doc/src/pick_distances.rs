@@ -45,7 +45,7 @@ pub struct SavedWith {
     /// with any distances (a tolerance) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
-    /// The one sheet the picks are on, as [`sheet_id`] tells it: the same points may be on another one
+    /// The one sheet the picks are on, as [`picked_sheet`] tells it: the same points may be on another one
     /// that the feature was given instead. `None` where nothing says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<Value>,
@@ -104,7 +104,7 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
                 distance,
                 picks: crate::plain(faces),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
-                sheet: Some(sheet_id(body.as_ref().map_or("", |body| body.0.as_str()), earlier)),
+                sheet: Some(picked_sheet(body.as_ref().map_or("", |body| body.0.as_str()), earlier)),
                 by_distance: true,
                 sizes: face_distances.len(),
                 saved_with: distances_saved_with.as_ref(),
@@ -120,6 +120,16 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
 fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
     let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?, f.component)));
     maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
+}
+
+/// The sheet that picks are on, as [`sheet_id`] tells it, in whichever component: they are points on it,
+/// and the same ones where it only went to another part.
+fn picked_sheet(name: &str, earlier: &[Feature]) -> Value {
+    let mut id = sheet_id(name, earlier);
+    if let Some(id) = id.as_array_mut() {
+        id.truncate(2);
+    }
+    id
 }
 
 /// The kinds of `features` that have distances an older build keeps but doesn't read, each once: a
