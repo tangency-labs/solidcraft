@@ -1024,7 +1024,7 @@ fn reconstruct_refuses_a_loft_it_would_change() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.loft", json!({"sections":[{"sketch":"Floor"},{"sketch":"Top"}],"body_name":"Loft"}));
     let path = std::env::temp_dir().join(format!("solidcraft-mesh-reconstruct-loft-{}.stl", std::process::id()));
-    run(&mut s, "file.save_mesh", json!({"path":path,"chord":0.2}));
+    run(&mut s, "file.export_stl", json!({"path":path,"chord":0.2}));
     run(&mut s, "doc.open", json!({"path":path}));
     std::fs::remove_file(&path).unwrap();
     let name = s.model.state().bodies[0].name.clone();
@@ -1081,7 +1081,7 @@ fn reconstruct_keeps_a_tilted_part_of_many_rounds() {
     for chord in [0.7, 0.05] {
         let mut s = part();
         let path = std::env::temp_dir().join(format!("solidcraft-mesh-many-rounds-{}-{chord}.stl", std::process::id()));
-        run(&mut s, "file.save_mesh", json!({"path": path, "chord": chord}));
+        run(&mut s, "file.export_stl", json!({"path": path, "chord": chord}));
         run(&mut s, "doc.open", json!({"path": path}));
         std::fs::remove_file(&path).unwrap();
         let name = s.model.state().bodies[0].name.clone();
@@ -1098,6 +1098,40 @@ fn reconstruct_keeps_a_tilted_part_of_many_rounds() {
         assert!((got - exact).abs() < 1e-6 * exact, "chord {chord}: {got} against {exact}");
         let later = drill(&mut s, &name);
         assert!((later - drilled).abs() < 1e-6 * exact, "chord {chord}: {later} drilled, the part itself {drilled}");
+    }
+}
+
+/// (#36372) A right solid of a coarse mesh is kept. SolidCraft's own STL has uneven facets on a round, with corners
+/// inside the wall and other steps on each rim, so a facet's own bends say too little of how far the round stands off it:
+/// these three parts of @bherbruck's were refused, 0.306, 0.069 and 0.081 mm off, each by its mesh's own chord.
+#[test]
+fn reconstruct_keeps_the_rounds_of_a_coarse_mesh_saved_here() {
+    let cone = |a: f64, b: f64, h: f64| PI * h / 3.0 * (a * a + a * b + b * b);
+    // the rounded top is a stack of discs of radius r - f + sqrt(f² - z²), z from 0 to f
+    let (r, f) = (16.423 / 2.0, 1.279);
+    let core: f64 = r - f;
+    let rounded = PI * (r * r * (20.0 - f) + core * core * f + core * PI * f * f / 2.0 + 2.0 / 3.0 * f * f * f);
+    let parts = [
+        ("solid.cone", json!({"radius": 8.001, "top_radius": 4.42, "height": 12.466}), 0.4, "0.01 mm", cone(8.001, 4.42, 12.466)),
+        ("solid.cone", json!({"radius": 10.183, "top_radius": 6.946, "height": 26.77}), 0.1, "0.01 mm", cone(10.183, 6.946, 26.77)),
+        ("solid.cylinder", json!({"diameter": 16.423, "height": 20}), 0.1, "0.02 mm", rounded),
+    ];
+    for (i, (command, size, chord, tolerance, exact)) in parts.into_iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, command, size);
+        if command == "solid.cylinder" {
+            run(&mut s, "solid.fillet", json!({"edges": [[r, 0, 20]], "radius": f}));
+        }
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-coarse-round-{}-{i}.stl", std::process::id()));
+        run(&mut s, "file.export_stl", json!({"path": path, "chord": chord}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": tolerance, "method": "reconstruct"}));
+        assert_no_errors(&s);
+        assert!(!s.model.state().bodies[0].body.is_mesh(), "part {i}");
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 1e-7 * exact, "part {i}: {got} against {exact}");
     }
 }
 

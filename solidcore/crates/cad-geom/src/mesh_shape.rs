@@ -109,6 +109,9 @@ impl<'p, P: Pieces> Steps<'p, P> {
 /// where they end ([`Bends::hold`]): a round longer than its mesh is off, by as far as its rim is from the facets. A corner of `source` is on the
 /// part itself, so none of it is allowed there.
 ///
+/// A facet of uneven neighbours may bend little against each of them, so it is allowed as much as the others of its
+/// round that are about as long ([`Bends::share`]): a mesh is made with one chord for a whole face.
+///
 /// # Errors
 /// [`Stopped`]: `pieces` was.
 pub fn stray(
@@ -124,29 +127,43 @@ pub fn stray(
         face.and_then(|f| flat.get(f)) == Some(&false)
     };
     let trees = pieces
-        .map(3, |i| match i {
+        .map(4, |i| match i {
             0 => tree(source, pieces, |_| true),
             1 => tree(made, pieces, |_| true),
-            _ => tree(made, pieces, curved),
+            2 => tree(made, pieces, curved),
+            _ => tree(made, pieces, |t| !curved(t)),
         })
         .ok_or(Stopped)?;
     let trees = trees.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let [on_source, on_made, on_round] = trees.as_slice() else {
+    let [on_source, on_made, on_round, on_even] = trees.as_slice() else {
         return Err(Stopped);
     };
-    // the facets that stand for a round: bent against their neighbours, with a curved face of the solid within
-    // that bend's reach
+    // The facets that stand for a round: bent against their neighbours, with a curved face of the solid within that
+    // bend's reach; or with their corners on such a face, turned as it is there and not lying in a flat one, so that
+    // the end of a cone is no part of its wall. The second kind have that face's number too.
     let mut bends = Bends::of(source, pieces)?;
+    let half_smooth = crate::det::cos((SMOOTH_BEND / 2.0).to_radians());
+    let flat_enough = crate::det::cos(FLAT_BEND.to_radians());
     let stands_for_a_round = each(source.triangles.len(), pieces, |t| {
         let own = bends.chord.get(t).copied().filter(|&c| c > 0.0)?;
-        let (distance, _) = on_round.nearest(middle(source, t)?)?;
-        (distance <= allowed + own).then_some(())
+        let at = middle(source, t)?;
+        let (distance, on) = on_round.nearest(at)?;
+        let along = |on: u32| {
+            let normals = bends.facet(t as u32).zip(normal(made, on as usize));
+            normals.map_or(0.0, |((_, own), its)| own.dot(its))
+        };
+        let on_it = || {
+            let on_flat = |(d, f): (f64, u32)| d <= allowed && along(f) >= flat_enough;
+            along(on) >= half_smooth
+                && corners(source, t)
+                    .is_some_and(|c| c.iter().all(|&c| on_round.measure(c) <= allowed))
+                && !on_even.nearest(at).is_some_and(on_flat)
+        };
+        let own = if distance <= allowed + own { own } else { 0.0 };
+        let face = on_it().then(|| made.tri_face.get(on as usize).copied());
+        Some((own, face.flatten()))
     })?;
-    for (own, round) in bends.chord.iter_mut().zip(&stands_for_a_round) {
-        if round.is_none() {
-            *own = 0.0;
-        }
-    }
+    bends.share(source, &stands_for_a_round);
     let facets = tree(source, pieces, |t| {
         bends.chord.get(t).is_some_and(|&c| c > 0.0)
     })?;
@@ -257,6 +274,14 @@ fn corners(mesh: &Mesh, t: usize) -> Option<[Vec3; 3]> {
     Some([at(a)?, at(b)?, at(c)?])
 }
 
+/// The unit normal of the mesh's triangle `t`.
+fn normal(mesh: &Mesh, t: usize) -> Option<Vec3> {
+    let [a, b, c] = corners(mesh, t)?;
+    let across = (b - a).cross(c - a);
+    let area = across.len();
+    (area > 0.0).then(|| across / area)
+}
+
 /// The middle of the mesh's triangle `t`.
 fn middle(mesh: &Mesh, t: usize) -> Option<Vec3> {
     let [a, b, c] = corners(mesh, t)?;
@@ -320,6 +345,39 @@ struct Bends {
 }
 
 impl Bends {
+    /// Allows each facet what `rounds` says of it: its own chord and, where it lies on a face of the solid, the most any
+    /// facet there is allowed that is at least about as long. A shorter one says nothing of it: the rows of a fillet are
+    /// no sign that the shaft beside them is round along its length. Pinned by
+    /// `the_facets_of_one_round_share_their_allowance` and `a_shaft_that_bulges_where_its_mesh_is_straight_is_found`.
+    fn share(&mut self, mesh: &Mesh, rounds: &[Option<(f64, Option<u32>)>]) {
+        let long = |t: usize| {
+            corners(mesh, t).map_or(0.0, |[a, b, c]| a.dist(b).max(b.dist(c)).max(c.dist(a)))
+        };
+        let on_a_face = |(t, round): (usize, &Option<(f64, Option<u32>)>)| {
+            round.and_then(|(_, face)| Some((face?, long(t), t)))
+        };
+        let mut own: Vec<_> = rounds.iter().enumerate().filter_map(on_a_face).collect();
+        // the longest of each face first
+        own.sort_unstable_by(|a, b| {
+            let face = a.0.cmp(&b.0);
+            face.then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2))
+        });
+        let chords = rounds.iter().map(|r| r.map_or(0.0, |(own, _)| own));
+        let before = std::mem::replace(&mut self.chord, chords.collect());
+        for face in own.chunk_by(|a, b| a.0 == b.0) {
+            let mut longer = face.iter().peekable();
+            let mut most: f64 = 0.0;
+            for &(_, length, t) in face {
+                while let Some(&(_, _, f)) = longer.next_if(|l| l.1 * UNEVEN >= length) {
+                    most = most.max(before.get(f).copied().unwrap_or(0.0));
+                }
+                if let Some(chord) = self.chord.get_mut(t) {
+                    *chord = chord.max(most);
+                }
+            }
+        }
+    }
+
     /// The sides at `place`.
     fn at(&self, place: u32) -> &[(u32, u32)] {
         let end = |i: usize| self.ends.get(i).copied();
@@ -1070,6 +1128,42 @@ mod tests {
         assert!(
             over.distance > reach && over.distance < 1.2 * reach + stands,
             "{over:?}"
+        );
+    }
+
+    /// (#36372) A cone whose rims have eight steps and 24, joined facet by facet: a wide one lies
+    /// in one plane with a narrow one beside it, and bends by a third of its own step against the next. The round
+    /// stands off its rim side by `4.42 (1 - cos 22.5)` = 0.336 mm all the same, which other wide facets of the wall say.
+    #[test]
+    fn the_facets_of_one_round_share_their_allowance() {
+        let (low, high) = (ring(24, 8.0, 0.0, 0.0), ring(8, 4.42, 12.0, 0.0));
+        let mut facets = Vec::new();
+        let steps = |t: usize, n: usize| (t as f64) / (n as f64);
+        let (mut i, mut j) = (0, 0);
+        while i < 24 || j < 8 {
+            // the rim whose next corner comes first goes on
+            let on_low = j == 8 || i < 24 && steps(i + 1, 24) <= steps(j + 1, 8);
+            let (a, b) = (low[i % 24], high[j % 8]);
+            if on_low {
+                facets.push([a, low[(i + 1) % 24], b]);
+                i += 1;
+            } else {
+                facets.push([a, high[(j + 1) % 8], b]);
+                j += 1;
+            }
+        }
+        for k in 1..23 {
+            facets.push([low[0], low[k + 1], low[k]]);
+        }
+        for k in 1..7 {
+            facets.push([high[0], high[k], high[k + 1]]);
+        }
+        let source = soup(&facets);
+        let cone = |top: f64| turned(&[[0.0, 0.0], [8.0, 0.0], [top, 12.0], [0.0, 12.0]], 256);
+        assert_eq!(found(&source, &cone(4.42)), None);
+        assert!(
+            found(&source, &cone(5.0)).is_some(),
+            "a wider top is another shape"
         );
     }
 
