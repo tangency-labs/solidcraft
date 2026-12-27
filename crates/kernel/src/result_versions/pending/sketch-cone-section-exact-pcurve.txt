@@ -1,1 +1,0 @@
-sketch: a body's section across a cone starts on the cone's seam where it starts within the tolerances of it (#34987)
