@@ -1,0 +1,1 @@
+blend: a smooth variable round along a free-form edge is one face, where rounding in its radius cut it into up to 140 strips (#39570)
