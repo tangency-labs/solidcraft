@@ -256,7 +256,7 @@ mod imp {
     use crate::body::Body;
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
     use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_round_shaft_copy_ordered};
-    use crate::surfaces::joined_sheets::{Aside, apart, rejoined};
+    use crate::surfaces::joined_sheets::{Aside, apart, whole_again};
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
@@ -915,11 +915,8 @@ mod imp {
             return Ok(done);
         }
         let tol = pick_tolerance(body);
-        run(body, "two-distance fillet", &picked.edges, |b, edge_ids| match edge_ids {
-            Some(edge_ids) => b.fillet_two_distances_edges(edge_ids, distances, flip),
-            None => b.fillet_two_distances(&picked.points, tol, distances, flip),
-        })
-        .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges, &distances))
+        run(body, "two-distance fillet", &picked.edges, |b, edge_ids| b.fillet_two_distances(&picked.points, tol, edge_ids, distances, flip))
+            .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges, &distances))
     }
 
     pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -1043,6 +1040,8 @@ mod imp {
         order: Option<solidcraft_smlib::history::Order>,
         /// Whether `form` is the body's own form, not one of a copy.
         own: bool,
+        /// Whether sheets of the body that a corner alone holds together are not together in `form`.
+        parted: bool,
         /// The body's sheets that are not in `form`.
         aside: Option<Aside>,
     }
@@ -1053,10 +1052,10 @@ mod imp {
     fn operand(body: &Body, edges: &[usize]) -> Result<Operand> {
         let Some((apart, aside)) = apart(body, edges)? else {
             let (form, order) = smlib_operand_ordered(body)?;
-            return Ok(Operand { form, order, own: true, aside: None });
+            return Ok(Operand { form, order, own: true, parted: false, aside: None });
         };
         let (form, order) = smlib_operand_ordered(&apart.body)?;
-        Ok(Operand { form, order: order.map(|order| apart.order_before(order)), own: false, aside })
+        Ok(Operand { form, order: order.map(|order| apart.order_before(order)), own: false, parted: true, aside })
     }
 
     /// [`run`] for an `op` that also gives something of its own, with where SMLib's faces and
@@ -1071,8 +1070,8 @@ mod imp {
         guard(what, || {
             let shaft =
                 if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
-            let Operand { form: sb, order, own: own_form, aside } = match shaft {
-                Some((shaft, order)) => Operand { form: std::sync::Arc::new(shaft), order, own: false, aside: None },
+            let Operand { form: sb, order, own: own_form, parted, aside } = match shaft {
+                Some((shaft, order)) => Operand { form: std::sync::Arc::new(shaft), order, own: false, parted: false, aside: None },
                 None => operand(body, edges)?,
             };
             let corners = match input {
@@ -1212,8 +1211,8 @@ mod imp {
                 e => failed(what, "operation", e),
             }))?;
             let step = crate::validation::step();
-            let (mut out, mut result_order) = body_from_smlib_ordered(&r)?;
-            let mut history = match (order, &result_order) {
+            let (out, mut result_order) = body_from_smlib_ordered(&r)?;
+            let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {
                     Ok(h) => {
                         let mut h = match &aside {
@@ -1234,14 +1233,7 @@ mod imp {
             };
             // The sheets set aside ([`operand`]) come back, and those that shared corners share again
             // the ones left in place.
-            let mut rebuilt = None;
-            if let Some(aside) = &aside {
-                let (joined, h) = aside.put_back(&out, history, body)?;
-                (out, history, rebuilt) = (joined.body.clone(), h, Some(joined));
-            } else if let Some(h) = history {
-                let (joined, h, shared) = rejoined(out, h, &[body])?;
-                (out, history, rebuilt) = (joined, Some(h), shared);
-            }
+            let (out, history, rebuilt) = whole_again(out, history, (parted, aside.as_ref()), body, what)?;
             if let Some(rebuilt) = rebuilt {
                 result_order = result_order.map(|order| rebuilt.order_after(order));
             }
