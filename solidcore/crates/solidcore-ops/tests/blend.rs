@@ -48416,6 +48416,8 @@ fn an_inside_edge_rounds_past_a_leftover_vertex_on_the_next_edge() {
             (got_added - want_added).abs() < 1e-3,
             "radius {r}: added {got_added:.6}, want {want_added:.6}"
         );
+    }
+}
 
 /// The step of the tests above with its wall slanted to the front, and a segment boss as high as
 /// the round on its arc's top edge: the wall does not stand square to the round it meets, so the
