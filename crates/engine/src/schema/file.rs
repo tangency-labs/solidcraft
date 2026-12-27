@@ -185,8 +185,9 @@ pub struct ExportStepParams {
     /// design without bodies exports with it. Default: false, no curves.
     #[serde(default)]
     pub sketch_curves: Option<SketchCurvesParam>,
-    /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
-    /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
+    /// Write the model annotations' datums, geometric tolerances and dimensions, and the sketch
+    /// dimensions that have a tolerance or are exact, as AP242 semantic PMI on the faces and edges
+    /// they control (a flat export: an assembly needs `bodies`). What can't be written yet is
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,

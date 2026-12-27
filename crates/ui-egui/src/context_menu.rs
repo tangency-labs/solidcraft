@@ -80,6 +80,9 @@ pub enum Target {
     InsertDesign,
     /// Model › Edit Sketch: choose an existing sketch when none is uniquely selected.
     EditSketch,
+    /// Move to Folder started from the command search: the timeline folders to move the selected
+    /// features and folders into.
+    MoveToFolder,
     /// Assemble › Joint Limits: choose the joint when none, or more than one, is picked (#39151).
     JointLimits,
     /// Replace Sketch from a design file (#11125): the file's sketches, one of which takes the
@@ -984,6 +987,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .collect();
             if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
+        Target::MoveToFolder => {
+            crate::timeline_folders::destinations(app, &crate::timeline::selected_feature_ids(app), &app.tree.picked_timeline_groups)
+        }
         Target::JointLimits => crate::dialogs_assembly::limit_choices(app)
             .into_iter()
             .map(|(id, name)| act(&format!("ui.editJointLimits:{id}"), &name, "joint"))
@@ -1246,6 +1252,10 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
     items.extend(feature.and_then(|f| feature_color_item(app, f, &rule)));
+    // The timeline folders, as in the History's feature menu (#7221).
+    if exists {
+        items.extend(crate::timeline_folders::menu_items(app, &targets, &[]));
+    }
     if is_construction {
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
@@ -1269,16 +1279,6 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
         items.extend(crate::timeline::kept_items(&app.session, id));
-    }
-    // With the history in the browser its rows put features in timeline folders, as the
-    // History's feature menu does (#7221).
-    if app.preferences.history_in_browser {
-        let parent = crate::timeline_folders::group_parent(&app.session.doc.timeline_groups, &targets);
-        items.push(
-            act("ui.groupFeatures", "Group Features", "feature_group")
-                .with(json!({ "features": targets, "parent": parent }))
-                .on(exists && app.session.group_refusal(&targets, parent).is_none()),
-        );
     }
     items
 }
@@ -1537,9 +1537,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(Item::sep());
     }
-    // A section's cut face: edit its plane, or turn it off (the whole section when it has only
+    // A section's cut face: face it, edit its plane, or turn it off (the whole section when it has only
     // that one).
     if let Some(plane) = app.menu.section_plane.filter(|id| app.session.section.iter().any(|c| c.id == *id)) {
+        // A name of its own: a flat face still selected has its Look At further down.
+        v.push(act("ui.lookAtSection", "Look At Section", "lookat").with(json!({ "section": plane })));
         v.push(act("ui.editSectionView", "Edit Section View", "section").with(json!({ "plane": plane })));
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
@@ -3580,8 +3582,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::dialogs_move::start_at_menu_point(app);
             }
         }
-        "solid.convert_blend" => {
-            let _ = app.run_heavy("solid.convert_blend", p);
+        // Moving features into or out of a folder can rebuild them.
+        id @ ("solid.convert_blend" | "timeline.move_to_group") => {
+            let _ = app.run_heavy(id, p);
         }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
@@ -3708,7 +3711,7 @@ fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
 /// A clicked folder takes precedence, and toggles its own visibility without changing its items.
 pub fn toggle_visibility(app: &mut SolveApp) {
     use solidcraft_engine::doc::FeatureKind;
-    if crate::browser::toggle_picked_folder(app) {
+    if crate::browser::toggle_picked_folder(app) || crate::section_look_at::toggle_picked(app) {
         return;
     }
     let paths: Vec<Vec<u64>> =
@@ -3914,6 +3917,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             let renamed = app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ());
             if renamed.is_ok() {
                 crate::browser::follow_renamed_row(app, &r.what, RenameWhat::SavedSection(name.clone()));
+                crate::section_look_at::follow_rename(app, s, &name);
             }
             renamed
         }
@@ -4294,6 +4298,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::InsertDesign
         | Target::EditSketch
         | Target::JointLimits
+        | Target::MoveToFolder
         | Target::VisualStyle
         | Target::DragScope
         | Target::RestoreView
@@ -4852,6 +4857,7 @@ mod tests {
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",
+            "ui.lookAtSection",
             "ui.nav",
             "ui.customOpacity",
         ] {
