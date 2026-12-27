@@ -1483,6 +1483,7 @@ fn rails_wholly_past(
             *kept |= !*off_face;
         }
     }
+    nearest_rims_first(k, target, &mut sides)?;
     // a trial rolling onto an edge runs on a copy: its classifications build edge uses' UV trims
     let mut copy: Option<Brep> = None;
     let mut out = none;
@@ -1580,6 +1581,40 @@ fn rails_wholly_past(
     }
     let past_a_wall = sides.past_a_wall && out.iter().any(Option::is_some);
     Ok((out, past_a_wall))
+}
+
+/// Puts each side's sharp far edges nearest the round's edge first (measured from its middle
+/// section), for the trials to take the first that carries the ball (SolidCraft #42356): beside a
+/// slot narrower than the ball both of its rims may, and the round ends on the near one. A side
+/// that rolls over a smooth edge keeps its order, and so do edges equally far away.
+///
+/// # Errors
+/// Those of the edge's evaluation; [`SolidError::Unported`] and a cancellation from the distances.
+fn nearest_rims_first(k: &Kernel, target: &Brep, sides: &mut Sides) -> Result<()> {
+    let Some(&middle) = sides.ts.get(sides.ts.len() / 2) else {
+        return Ok(());
+    };
+    let from = sides.curve.evaluate_point(k, middle)?;
+    for (off_face, found) in sides.wholly_off.iter().zip(&mut sides.candidates) {
+        if !*off_face || found.len() < 2 || !found.iter().all(|r| r.onto_edge) {
+            continue;
+        }
+        let mut by_distance = Vec::new();
+        for &rollover in found.iter() {
+            let nearest = probe(crate::query::edge::closest_point(
+                k,
+                target,
+                rollover.edge,
+                from,
+            ))?;
+            // an edge whose distance is not found is tried last
+            let distance = nearest.flatten().map_or(f64::INFINITY, |c| c.distance);
+            by_distance.push((distance, rollover));
+        }
+        by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
+        *found = by_distance.into_iter().map(|(_, r)| r).collect();
+    }
+    Ok(())
 }
 
 /// The vertices of the edge of round `i` that another round's edge has too, `ends` being each
