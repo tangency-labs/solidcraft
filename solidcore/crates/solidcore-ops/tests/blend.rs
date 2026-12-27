@@ -38791,15 +38791,21 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
     );
 }
 
-/// #32976: a variable round on a knife edge that cannot be proved within its tolerance (between
-/// crossing R = 13.5 and R = 18.9 cylinders, 0.211 to 0.154 mm) is refused before minutes of
-/// proofs, and the body is left as it was. Its proof leaves no fewer spans unproved however often
-/// they are halved, and is given up on that, its spans cut no finer than a short proof's. The work is
-/// counted in the cancel token's polls: 30,314 before the refusal, 74,623 with spans cut to the
-/// certificate's own finest level, and 1,448,555 when the proof ran to its end, so a token
-/// cancelled after 50,000 lets only the first through.
+/// #32976: a variable round on a knife edge between crossing R = 13.5 and R = 18.9 cylinders, 0.211 to
+/// 0.154 mm. With its radius law fitted it cannot be proved within its tolerance, and that proof is
+/// given up early: it leaves no fewer spans unproved however often they are halved, and its spans are
+/// cut no finer than a short proof's. With the radius straight along the edge (#38863) it is proved
+/// and builds. The work is counted in the cancel token's polls: 85,026 for both, of which 30,314 are
+/// the proof given up. That one takes 74,623 with spans cut to the certificate's own finest level,
+/// and 1,448,555 when it runs to its end, so a token cancelled after 100,000 lets only the first
+/// through.
+///
+/// The edge runs over x = 4..9 at y^2 = 13.5^2 - x^2, z^2 = 18.9^2 - y^2, where the outward normals
+/// (x, y, 0) / 13.5 and -(0, y, z) / 18.9 are `turn` apart, cos turn = -y^2 / (13.5 * 18.9). A round of
+/// radius r takes r^2 (tan(turn / 2) - turn / 2) off each section. The walls' own curvature changes
+/// that by about r over their radius, under 2 %.
 #[test]
-fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
+fn issue_32976_a_knife_edge_round_is_proved_with_its_radius_straight() {
     use solidcore_ops::cancel::{within, CancelToken};
     use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
     use solidcore_ops::BooleanOp;
@@ -38833,9 +38839,9 @@ fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
     let edge = solidcore_ops::pick::edges(&part, &[on(6.3)], 1.0e-2)
         .unwrap()
         .unwrap()[0];
-    let before = part.to_record().unwrap().0;
-    let token = CancelToken::after_polls(50_000);
-    let refused = within(&token, || {
+    let before = part.volume(1.0e-9).unwrap();
+    let token = CancelToken::after_polls(100_000);
+    within(&token, || {
         fillet_variable_from(
             &part,
             edge,
@@ -38844,10 +38850,32 @@ fn issue_32976_a_knife_edge_round_that_cannot_be_proved_is_refused_early() {
             &[0.0, 0.0, 1.0, 1.0],
             &[0.211, 0.154],
         )
-    });
-    let e = refused.unwrap_err();
-    assert!(!matches!(e, Error::Cancelled), "{e:?}");
-    assert_eq!(part.to_record().unwrap().0, before);
+    })
+    .unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+
+    let (steps, mut length, mut pieces) = (500, 0.0, vec![]);
+    for i in 0..steps {
+        let x = |i: i32| 9.0 - 5.0 * f64::from(i) / f64::from(steps);
+        let (a, b) = (on(x(i)), on(x(i + 1)));
+        let piece = (0..3)
+            .map(|k| (b[k] - a[k]) * (b[k] - a[k]))
+            .sum::<f64>()
+            .sqrt();
+        let y = (a[1] + b[1]) / 2.0;
+        let half = det::acos(-y * y / (post * bar)) / 2.0;
+        pieces.push((length + piece / 2.0, piece * (det::tan(half) - half)));
+        length += piece;
+    }
+    let want: f64 = pieces
+        .iter()
+        .map(|&(at, taken)| {
+            let r = 0.211 + (0.154 - 0.211) * at / length;
+            r * r * taken
+        })
+        .sum();
+    let taken = before - part.volume(1.0e-9).unwrap();
+    assert!((taken - want).abs() < 0.02 * want, "{taken} vs {want}");
 }
 
 /// #32976: a chain on a knife edge that was refused before its rounds could be tried (its edges'
