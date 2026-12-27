@@ -1157,6 +1157,11 @@ fn a_joint_between_two_parts_of_a_locked_import_says_what_to_unlock() {
         let driven = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": "60 deg"}));
         assert_eq!(driven["moved"], json!(false), "{driven}");
         told(&driven["reason"]);
+        // The lock stopped it, not a loop: the window would show a loop before the reason.
+        assert!(driven["stopped_by_loop"].is_null(), "{driven}");
+        for held in driven["held"].as_array().into_iter().flatten() {
+            told(&held["why"]);
+        }
         assert!(close(corner_of(&s, "Pin-3"), before));
         for conflict in run(&mut s, "joint.list", json!({}))["conflicts"].as_array().unwrap() {
             told(&conflict["why"]);
