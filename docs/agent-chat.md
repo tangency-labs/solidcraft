@@ -264,7 +264,10 @@ messages go as one prompt, in order, when the turn ends normally.
   short note that the agent's previous step was interrupted. What the interrupted message changed
   undoes as one step, like any other message.
 - **Stop** (the square next to the input, or **Esc** in the input) stops the agent and keeps
-  the queue: the bubbles wait for **Send**. If an external ACP agent does not finish its cancelled
+  the queue: the bubbles wait for **Send**. With an AI provider (an API connection), a script or
+  batch that is running ends too and its steps are undone, which the chat says ("Stopped, 3 steps
+  undone"). If you changed the design in the meantime, the steps stay, and the chat says that. A step
+  already computing finishes first; after 30 seconds the message ends without waiting for it. If an external ACP agent does not finish its cancelled
   prompt within five seconds, SolidCraft disconnects it and stops its process in the background.
   Completed design changes stay undoable, and the queue stays put. Reconnect to start a new agent session.
 - **New chat** (the header button, **Ctrl+Shift+L** / **Cmd+Shift+L** with the chat focused)
@@ -407,9 +410,9 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
 - **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1` first, then A to Z:
-  AI/ML API `https://api.aimlapi.com/v1`, Atlara `https://api.atlara.ai/v1`, Atlas Cloud
-  `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`, Cheaper Inference
-  `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
+  AI/ML API `https://api.aimlapi.com/v1`, AIGROW `https://aigrow.gg/v1`, Atlara
+  `https://api.atlara.ai/v1`, Atlas Cloud `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`,
+  Cheaper Inference `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
   `https://generativelanguage.googleapis.com/v1beta/openai`, Hopscotch `https://api.hopscotchlabs.ai/v1`,
   LLMTR `https://llmtr.com/v1`, LM Studio `http://localhost:1234/v1`, Mammouth AI
   `https://api.mammouth.ai/v1`, Mistral AI `https://api.mistral.ai/v1`, Morse
@@ -616,7 +619,7 @@ plane vectors"). Every chat starts with it, after SolidCraft's own note about wh
 is, by the same route that note takes: the system prompt of an endpoint's requests, or the
 session an ACP agent opens. An agent that reads neither doesn't get it. A change applies from
 the next chat (**Connect** or **New chat**), not to the one running. Blank text adds nothing;
-at most 8000 characters are kept.
+at most 24000 characters are kept.
 
 They are for this chat only: an MCP client you run yourself keeps its own instruction files,
 and one text applies to every design.
