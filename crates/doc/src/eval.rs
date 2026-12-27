@@ -47859,7 +47859,7 @@ mod named_face_lookup_tests {
         for part_first in [false, true] {
             let mut st = ModelState::default();
             let (p, a) = (ModelBody::new("Part".into(), part.clone(), 1), ModelBody::new("Around".into(), around.clone(), 2));
-            st.bodies = if part_first { vec![p, a] } else { vec![a, p] };
+            st.bodies = if part_first { vec![p, a] } else { vec![a, p] }.into();
             for (z, want) in [(10.0, "Part"), (10.0 + 1e-9, "Part"), (10.0 + 1e-6, "Part"), (14.0, "Around"), (15.0 + 1e-9, "Around")] {
                 let i = body_at(&st, &None, &[Vec3::new(5.0, 5.0, z)]).unwrap();
                 assert_eq!(st.bodies[i].name, want, "pick at z = {z}, part first: {part_first}");
@@ -47876,7 +47876,7 @@ mod named_face_lookup_tests {
         for left_first in [false, true] {
             let mut st = ModelState::default();
             let (l, r) = (ModelBody::new("Left".into(), left.clone(), 1), ModelBody::new("Right".into(), right.clone(), 2));
-            st.bodies = if left_first { vec![l, r] } else { vec![r, l] };
+            st.bodies = if left_first { vec![l, r] } else { vec![r, l] }.into();
             for (x, want) in [(10.0, "Left"), (10.0 + 5e-7, "Right")] {
                 let i = body_at(&st, &None, &[Vec3::new(x, 5.0, 5.0)]).unwrap();
                 assert_eq!(st.bodies[i].name, want, "pick at x = {x}, left first: {left_first}");
