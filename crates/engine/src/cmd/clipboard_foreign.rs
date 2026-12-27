@@ -105,8 +105,9 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
                 .chain(sketch.wire_point_exprs());
             pending.extend(text_and_points.flat_map(|(_, e)| solidcraft_doc::expr::references(e)));
             for equation in &sketch.equations {
-                pending
-                    .extend(equation.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|n| n != equation.variable()));
+                for (what, e) in equation.list() {
+                    pending.extend(solidcraft_doc::expr::references(e).into_iter().filter(|n| !equation.hides(what, n)));
+                }
             }
             texts.extend(sketch.text_word_exprs().into_iter().flat_map(|e| solidcraft_doc::text_params::references(e)));
         }
@@ -228,8 +229,8 @@ pub(crate) fn freeze_bolt(source: &solidcraft_doc::Document, feature: &mut solid
 
 /// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
 /// display units. Before such a feature meets other units, write the old `units` into it: its
-/// lengths, the points that place it, and a sketch's typed point and text places. `values` are
-/// the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
+/// lengths, the points that place it, and a sketch's typed point (2D and 3D) and text places.
+/// `values` are the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
 /// out of `(…)`. Replies whether anything was written.
 pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
     use solidcraft_doc::expr::{self, Kind};
@@ -259,6 +260,12 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         }
     }
     let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
+    for e in sketch.wire_point_exprs_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new;
+            changed = true;
+        }
+    }
     let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
     let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
         solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
@@ -271,6 +278,20 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         }
     }
     changed
+}
+
+/// [`keep_length_units`] for a feature that moves into another design. Its equation curves keep
+/// their size too: each is marked with the unit its plain numbers were typed in
+/// (`EquationCurve::units`), since a formula such as `h + x` cannot have the unit written into it.
+/// Changing a design's own units leaves its curves unmarked: there a plain number follows the
+/// unit (#9333).
+pub(super) fn keep_foreign_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) {
+    keep_length_units(kind, units, values);
+    if let FeatureKind::Sketch { sketch, .. } = kind {
+        for equation in &mut sketch.equations {
+            equation.units.get_or_insert_with(|| units.trim().to_string());
+        }
+    }
 }
 
 /// Rename the parameters (`mapped`, old to new) a sketch's patterns and text words name: their
@@ -402,7 +423,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
         freeze_bolt(&copy.doc, &mut feature);
         if copy.doc.units != s.doc.units {
-            keep_length_units(&mut feature.kind, &copy.doc.units, &source_values);
+            keep_foreign_units(&mut feature.kind, &copy.doc.units, &source_values);
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
@@ -502,6 +523,17 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                     true
                 }
                 None => false,
+            }
+        }
+        solidcraft_sketch::WireConstraintKind::Symmetric { a, b, plane } => {
+            // One of them may be a 2D point, which is no wire: the plane goes with the 3D one.
+            let wire = if component.contains(&a.wire) { &a.wire } else { &b.wire };
+            match plane.origin_plane().and_then(|o| onto_plane(matrix(wire), o)) {
+                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                    *plane = to.into();
+                    true
+                }
+                _ => false,
             }
         }
         solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
