@@ -99,23 +99,57 @@
     if ("serviceWorker" in navigator) {
       // A first visit keeps its own download of the app's wasm for the worker, which keeps what its
       // build's cache already holds (sw.js `keep()`), so the app isn't downloaded twice when the
-      // browser's HTTP cache can't hold it. Only bytes with the SHA-256 that build.json lists go into
-      // that build's cache; on any error the worker downloads them itself.
+      // browser's HTTP cache can't hold it. It goes into that build's cache part by part, as in sw.js
+      // `keepParts()`, and each part before the browser compiles more of it: a phone hasn't the memory
+      // for a second copy of the file, nor for one that waits to be kept. Only parts with the SHA-256
+      // that build.json lists are kept; on any error the worker downloads the file itself.
       const fetchFirst = window.fetch, keeping = [];
-      const keepForWorker = async (response) => {
-        const base = new URL("./", location.href), file = response.url.slice(base.href.length);
-        const [build, body] = await Promise.all([fetchFirst("build.json", { cache: "no-store" }).then((r) => r.json()), response.arrayBuffer()]);
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
-        const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
-        if (!response.url.startsWith(base.href) || !build.files.some((f) => f.file === file && f.sha256 === sha256)) return;
-        const cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
-        await cache.put(response.url, new Response(body, { headers: response.headers }));
+      const keepForWorker = (response) => {
+        const base = new URL("./", location.href), at = response.url, file = at.slice(base.href.length);
+        const headers = { "Content-Type": response.headers.get("Content-Type") || "" };
+        let cache, parts, buffer, filled = 0, i = 0, failed = false;
+        const put = async () => {
+          const bytes = buffer.subarray(0, filled), digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+          if (Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("") !== parts[i]) throw new Error("not this build's");
+          await cache.put(`${at}~part/${i}`, new Response(bytes, { headers }));
+          i += 1;
+          filled = 0;
+        };
+        // What fails here ends the keeping, never the app's own download (which waits for each step, so
+        // build.json has a time limit).
+        const attempt = async (step) => {
+          if (!failed) await step().catch(() => { failed = true; buffer = null; });
+        };
+        const { readable, writable } = new TransformStream({
+          start: () => attempt(async () => {
+            const build = await fetchFirst("build.json", { cache: "no-store", signal: AbortSignal.timeout(4000) }).then((r) => r.json());
+            const listed = build.files.find((f) => f.file === file && f.parts);
+            parts = listed.parts;
+            buffer = new Uint8Array(listed.part_size);
+            cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
+          }),
+          transform: async (chunk, controller) => {
+            await attempt(async () => {
+              for (let rest = chunk; rest.length; ) {
+                const some = rest.subarray(0, buffer.length - filled);
+                buffer.set(some, filled);
+                filled += some.length;
+                rest = rest.subarray(some.length);
+                if (filled === buffer.length) await put();
+              }
+            });
+            controller.enqueue(chunk);
+          },
+          flush: () => attempt(async () => { if (filled) await put(); }),
+        });
+        const { status, statusText } = response;
+        return { kept: response.body.pipeTo(writable), response: new Response(readable, { status, statusText, headers: response.headers }) };
       };
-      if (!navigator.serviceWorker.controller) {
+      if (!navigator.serviceWorker.controller && typeof TransformStream === "function") {
         window.fetch = (...args) => {
-          const response = fetchFirst(...args);
-          keeping.push(response.then((r) => r.ok && r.url.endsWith(".wasm") && keepForWorker(r.clone())).catch(() => {}));
-          return response;
+          const asked = fetchFirst(...args).then((r) => (r.ok && r.body && r.url.endsWith(".wasm") ? keepForWorker(r) : { response: r }));
+          keeping.push(asked.then(({ kept }) => kept).catch(() => {}));
+          return asked.then(({ response }) => response);
         };
       }
       addEventListener("load", () => {

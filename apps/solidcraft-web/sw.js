@@ -8,6 +8,10 @@
 // the download instead of mixing into the kept build. A new build changes this file, so the
 // browser installs the new worker, which keeps the whole new build before taking over.
 //
+// A large file (the app's wasm) is listed with the SHA-256 of each of its `parts` too, and is kept
+// part by part, so it is never in memory whole: Safari needed three times the file's size to keep it
+// in one piece, and a phone ended the page (#42290). `stored` puts the parts together again.
+//
 // A launch only ever starts a build whose every file is kept, so a half-downloaded update can't
 // break it. It asks for `build.json` (waiting at most NAVIGATE_TIMEOUT_MS): offline, slow or
 // unchanged, the kept build starts; when a new build is deployed, it is downloaded first
@@ -64,13 +68,71 @@ const drop = (name, unwanted) =>
 
 const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
 
-/** A file's bytes and headers, fetched with HTTP cache mode `mode`; fails unless they are this build's. */
-async function download(file, sha256, mode, signal) {
+/** The answer for a file, fetched with HTTP cache mode `mode`. */
+async function ask(file, mode, signal) {
   const response = await fetch(new Request(url(file), { cache: mode }), { signal });
   if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
+  return response;
+}
+
+/** A file's bytes and headers, fetched with HTTP cache mode `mode`; fails unless they are this build's. */
+async function download(file, sha256, mode, signal) {
+  const response = await ask(file, mode, signal);
   const body = await response.arrayBuffer();
   if (hex(await crypto.subtle.digest("SHA-256", body)) !== sha256) throw new Error(`${file}: not this build's`);
   return [body, response.headers];
+}
+
+/** Where part `i` of the file at `at` is kept (index.html writes the same entries). */
+const part = (at, i) => `${at}~part/${i}`;
+
+/** Keep a large file as it arrives, each part once its SHA-256 is this build's. */
+async function keepParts(cache, { file, parts, part_size: size }, response) {
+  const headers = { "Content-Type": response.headers.get("Content-Type") || "" };
+  const reader = response.body.getReader(), buffer = new Uint8Array(size);
+  let filled = 0, i = 0;
+  const put = async () => {
+    const bytes = buffer.subarray(0, filled);
+    if (hex(await crypto.subtle.digest("SHA-256", bytes)) !== parts[i]) throw new Error(`${file}: not this build's`);
+    await cache.put(part(url(file), i), new Response(bytes, { headers }));
+    i += 1;
+    filled = 0;
+  };
+  try {
+    for (let read = await reader.read(); !read.done; read = await reader.read()) {
+      for (let rest = read.value; rest.length; ) {
+        const some = rest.subarray(0, size - filled);
+        buffer.set(some, filled);
+        filled += some.length;
+        rest = rest.subarray(some.length);
+        if (filled === size) await put();
+      }
+    }
+    if (filled) await put();
+    if (i !== parts.length) throw new Error(`${file}: incomplete`);
+  } catch (error) {
+    reader.cancel().catch(() => {});
+    throw error;
+  }
+}
+
+/** The kept copy of `request`'s file in the cache `name`, its parts put together one at a time. */
+async function stored(request, name) {
+  const whole = await caches.match(request, { cacheName: name, ignoreSearch: true });
+  if (whole) return whole;
+  const at = request.url.split(/[?#]/)[0];
+  const find = (i) => caches.match(part(at, i), { cacheName: name });
+  let next = await find(0), i = 0;
+  if (!next) return undefined;
+  const body = new ReadableStream({
+    async pull(controller) {
+      controller.enqueue(new Uint8Array(await next.arrayBuffer()));
+      i += 1;
+      next = await find(i);
+      if (!next) controller.close();
+    },
+  });
+  return new Response(body, { headers: next.headers });
 }
 
 /**
@@ -86,9 +148,16 @@ function keep(version, files) {
     if (await has(name, COMPLETE)) return name;
     const cancel = new AbortController();
     const results = await Promise.allSettled(
-      files.map(async ({ file, sha256 }) => {
+      files.map(async (listed) => {
+        const { file, sha256, parts } = listed;
         try {
           if (await cache.match(url(file))) return;
+          if (parts) {
+            // Parts are kept in order: with the last one, all are there.
+            if (await cache.match(part(url(file), parts.length - 1))) return;
+            const from = async (mode) => keepParts(cache, listed, await ask(file, mode, cancel.signal));
+            return await from("force-cache").catch(() => from("no-cache"));
+          }
           // The browser's HTTP cache first (the page has just loaded most files), which saves asking
           // the server. A copy only counts when its SHA-256 is this build's, so a stale one never mixes
           // builds; anything else is revalidated with the server (`no-cache`).
@@ -254,16 +323,15 @@ async function asset(event) {
   // A dedicated worker a page starts (the Forms compute worker, which runs the page's own wasm) gets
   // its files from the page's build too.
   if (event.request.destination === "worker" && event.resultingClientId && build) await started(event.resultingClientId, build).catch(() => {});
-  const options = { cacheName: build, ignoreSearch: true };
   if (build && build !== NETWORK) {
-    const kept = await caches.match(event.request, options);
+    const kept = await stored(event.request, build);
     if (kept) return kept;
   }
   // A worker whose page isn't known (a browser that doesn't say which worker a worker script
   // starts): this service worker's build's copy, else the network. The app's script is named after
   // its contents, so its copy is the page's own.
   if (!build && (await self.clients.get(event.clientId).catch(() => null))?.type === "worker") {
-    return (await caches.match(event.request, { cacheName: CACHE, ignoreSearch: true })) || fetch(event.request);
+    return (await stored(event.request, CACHE)) || fetch(event.request);
   }
   // A page whose build is not known, or whose build's copy is gone, would get another build's files
   // (a mixed page that never starts). It fails visibly instead: reloading starts a whole build.

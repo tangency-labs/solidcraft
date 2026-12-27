@@ -1023,6 +1023,8 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     server.set(Mode::Refuse);
     step("offline: build v1 starts from the kept copy", launch(&mut cdp, "v1")?);
     if site.is_none() {
+        // The page kept v1's large wasm.
+        check_kept_in_parts(&mut cdp, "v1")?;
         check_compute_bundle(&mut cdp, "v1")?;
     }
 
@@ -1075,6 +1077,10 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 
     server.set(Mode::Refuse);
     step("offline: build v3 starts from the kept copy", launch(&mut cdp, "v3")?);
+    if site.is_none() {
+        // The worker kept v3's, as part of the update.
+        check_kept_in_parts(&mut cdp, "v3")?;
+    }
 
     server.set(Mode::Hang);
     let t = launch(&mut cdp, "v3")?;
@@ -1259,7 +1265,7 @@ const STATE_JS: &str = "(async () => {
     if (!k.startsWith(prefix)) continue;
     const here = async (file) => Boolean(await caches.match(new URL(file, scope).href, { cacheName: k }));
     let n = 0;
-    for (const file of BUILD_FILES.concat(marks)) if (await here(file)) n += 1;
+    for (const file of BUILD_FILES.concat(marks)) if (await here(file) || await here(`${file}~part/0`)) n += 1;
     caches_[k] = n;
     if (await here('build-complete')) complete.push(k);
     if (await here('build-retired')) retired.push(k);
@@ -1366,6 +1372,42 @@ fn check_compute_bundle(cdp: &mut Cdp, build: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A valid module that is kept in two parts (`web_offline::PART_SIZE`), as a real app's is in many:
+/// the magic bytes and version, then a custom section whose bytes don't repeat from part to part.
+fn large_wasm(build: &str) -> Vec<u8> {
+    let content = [&[build.len() as u8], build.as_bytes()].concat();
+    let content: Vec<u8> = content.into_iter().chain((0..web_offline::PART_SIZE + 1000).map(|i| (i % 251) as u8)).collect();
+    let mut wasm = b"\0asm\x01\0\0\0\0".to_vec();
+    // The section's size, in LEB128.
+    let mut size = content.len();
+    while size > 0x7f {
+        wasm.push((size & 0x7f) as u8 | 0x80);
+        size >>= 7;
+    }
+    wasm.push(size as u8);
+    wasm.extend(content);
+    wasm
+}
+
+/// Offline: the app's wasm is kept in parts, never whole (#42290), and comes back as it was built.
+fn check_kept_in_parts(cdp: &mut Cdp, build: &str) -> Result<(), String> {
+    let result = cdp.eval(&format!(
+        "(async () => {{
+            const at = new URL('app-{build}.wasm', location.href).href;
+            const kept = async (url) => Boolean(await caches.match(url));
+            const bytes = await (await fetch(at)).arrayBuffer();
+            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            return {{ whole: await kept(at), parts: [await kept(at + '~part/0'), await kept(at + '~part/1'), await kept(at + '~part/2')],
+                valid: WebAssembly.validate(bytes), sha256: Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('') }};
+        }})()"
+    ))?;
+    let expected = json!({ "whole": false, "parts": [true, true, false], "valid": true, "sha256": web_offline::sha256(&large_wasm(build)) });
+    if result != expected {
+        return Err(format!("app-{build}.wasm offline: {result}, not {expected}"));
+    }
+    Ok(())
+}
+
 /// A stand-in app: a page and a content-named script, as Trunk builds them.
 fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result<(), String> {
     let write = |name: &str, text: String| std::fs::write(dir.join(name), text).map_err(|e| format!("{name}: {e}"));
@@ -1377,7 +1419,8 @@ fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result
     write(&format!("app-{build}.js"), format!("document.documentElement.dataset.started = \"{build}\";\n"))?;
     write("shared.js", format!("document.documentElement.dataset.shared = \"{build}\";\n"))?;
     // The app's wasm, which the page fetches itself (as Trunk's loader does) and keeps for the worker.
-    std::fs::write(dir.join(format!("app-{build}.wasm")), b"\0asm\x01\0\0\0").map_err(|e| e.to_string())?;
+    let app = if matches!(build, "v1" | "v3") { large_wasm(build) } else { b"\0asm\x01\0\0\0".to_vec() };
+    std::fs::write(dir.join(format!("app-{build}.wasm")), app).map_err(|e| e.to_string())?;
     if matches!(build, "v1" | "v3" | "v4") {
         write("compute-worker.js", loader.to_string())?;
         // As wasm-bindgen's script: `init` instantiates the wasm (the app's `main` then runs).
