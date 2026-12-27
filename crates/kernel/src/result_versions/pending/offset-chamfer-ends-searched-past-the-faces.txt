@@ -1,0 +1,1 @@
+offset: a chamfer beside a slightly leaning flat runs along the picked edge only and holds its size, instead of leaving only the cut-off chip or taking far too much off (#41907)

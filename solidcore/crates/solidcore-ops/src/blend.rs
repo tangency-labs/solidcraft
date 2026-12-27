@@ -13573,7 +13573,10 @@ fn chamfer_sides_impl_in(
 /// end must not cost the chamfer its setback (solidcraft#38020). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
-/// gives nothing or fails, the rest goes as if neither had run. [`with_rim_chamfers`] leaves out
+/// gives nothing or fails, `attempt` runs with each ball's trace ended at the edge's end
+/// (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
+/// axis must not cost the chamfer its setback either. Where that is refused too, the rest goes as
+/// if none of these had run. [`with_rim_chamfers`] leaves out
 /// `round_the_rim` or all the others.
 fn held_or_one_offset<T>(
     body: &Body,
@@ -13582,6 +13585,7 @@ fn held_or_one_offset<T>(
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         noting_narrow_rims, open_chains_held_stationwise, with_open_chains_one_offset,
+        with_traces_ending_at_the_edge,
     };
     let before = open_chains_held_stationwise();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
@@ -13625,6 +13629,19 @@ fn held_or_one_offset<T>(
             return Err(e);
         }
         Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+        }
+    }
+    // (solidcraft#41907) the setback held, with each trace ended at the edge's end
+    match crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
+        crate::body::expecting_unchanged(body, edits, || with_traces_ending_at_the_edge(&attempt))
+    }) {
+        Ok(built) => return Ok(built),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e);
+        }
+        Err(_) => {
             crate::session::note_back(note);
             crate::session::code_back(code);
         }

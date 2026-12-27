@@ -2467,6 +2467,16 @@ fn c3_make_intersector<'s>(
         let offset = offset_surface(ops, 0)?.offset_distance();
         fi.base.base.set_extension_distance((5.0 * offset).abs());
     }
+    // Not upstream (tangency-labs/solidcraft#41907): in the attempt that ends the traces at the
+    // edge, on any edge, the trace stops as soon as it is past its last through point by more than
+    // the tolerance within which it takes points for one
+    if (solver.extend_after || solver.extend_before)
+        && crate::blend::fillet_executive::session::traces_end_at_the_edge()
+    {
+        fi.base
+            .base
+            .set_extension_distance(solver.this_approx_tol_3d());
+    }
     Ok(fi)
 }
 

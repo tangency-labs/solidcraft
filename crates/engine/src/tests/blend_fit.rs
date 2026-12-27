@@ -4322,3 +4322,85 @@ fn a_chamfer_0_74_0_made_too_wide_across_a_seam_gets_its_size() {
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 19_086.896_773).abs() < 0.01, "rebuilt: {rebuilt}");
 }
+
+/// #41907: a chamfer between a cylinder and a flat that leans slightly. 0.73.0 left only the cut-off chip
+/// at the first four sizes and 0.74.0 took far too much off, neither with a message; 3.513 mm was right in 0.73.0 and
+/// refused in 0.74.0. Then the same turned by 90 degrees, on the flat's other edge, and two parts from
+/// which both took too much. The volumes are integrated apart from the kernel, as for #41804's part above.
+#[test]
+fn a_small_chamfer_beside_a_leaning_flat_leaves_the_body_and_not_the_chip() {
+    // the shaft |xy| <= radius, cut by the flat y = lean z - off, turned about its axis
+    let left = |[radius, height, off, lean]: [f64; 4], turn: f64, side: f64, size: f64| {
+        let (sin, cos) = turn.to_radians().det_sin_cos();
+        let turned = |[x, y, z]: [f64; 3]| [x * cos - y * sin, x * sin + y * cos, z];
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": radius, "height": height, "axis": [0, 0, 1], "operation": "new", "body_name": "P"}),
+        );
+        let (base, axis) = (turned([0.0, -off, 0.0]), turned([0.0, -1.0, lean]));
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 700, "height": 700, "axis": axis, "operation": "cut", "targets": ["P"]}));
+        let z = 0.37 * height;
+        let y = lean * z - off;
+        let pick = turned([side * (radius * radius - y * y).sqrt(), y, z]);
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [pick], "distance": size}));
+        volume(&mut s)
+    };
+    let report = [18.49, 19.62, 18.212_898_334_414_33, 0.020_000_002_782];
+    for (part, turn, side, size, want) in [
+        (report, 0.0, 1.0, 1.0, 21_017.552_910),
+        (report, 0.0, 1.0, 1.5, 21_013.894_309),
+        (report, 0.0, 1.0, 1.8, 21_010.755_229),
+        (report, 0.0, 1.0, 1.9, 21_009.535_470),
+        (report, 0.0, 1.0, 3.513, 20_975.426_463),
+        (report, 90.0, 1.0, 1.9, 21_009.535_470),
+        (report, 0.0, -1.0, 1.9, 21_009.535_470),
+        ([5.0, 4.41, 4.5725, 0.02], 0.0, 1.0, 0.524, 340.124_169),
+        ([45.0, 66.65, 28.9235, 0.003_04], 0.0, 1.0, 16.891, 364_420.221_765),
+    ] {
+        let got = left(part, turn, side, size);
+        assert!((got - want).abs() < 1e-7 * want, "{part:?} turned {turn}, side {side}, chamfer {size}: {got} against {want}");
+    }
+}
+
+/// #41907: with a plane on both sides of the edge, one leaning, the chamfer takes off a prism between
+/// the block's two ends: `d² sin(a) / 2` square to the edge, times the edge's length.
+#[test]
+fn a_chamfer_between_a_side_and_a_leaning_plane_takes_off_its_prism() {
+    for (lean, size) in [(0.02_f64, 1.9_f64), (0.1, 3.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [20, 5, 10], "radius": 400, "height": 400, "axis": [0.0, -1.0, lean], "operation": "cut", "targets": ["P"]}),
+        );
+        let before = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[40.0, 5.0 - 6.0 * lean, 4.0]], "distance": size}));
+        let want = 0.5 * size * size * 20.0 * (1.0 + lean * lean).sqrt();
+        let got = before - volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "lean {lean}, chamfer {size}: {got} against {want}");
+    }
+}
+
+/// #41907: `chamfer-kept-only-its-chip-0.73.0.sc` was saved by the 0.73.0 release CLI from the report's part
+/// with a chamfer of 1.9 mm: only the chip is in it. Opened, it is shown and kept as saved, the
+/// rebuild says it came out differently, and Undo shows the chamfered body.
+#[test]
+fn a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-kept-only-its-chip-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 10.587_357;
+    let shown = volume(&mut s);
+    assert!((shown - saved).abs() < 1e-4, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    let kept = volume(&mut s);
+    assert!((kept - saved).abs() < 1e-4, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 21_009.535_470).abs() < 1e-3, "rebuilt: {rebuilt}");
+}

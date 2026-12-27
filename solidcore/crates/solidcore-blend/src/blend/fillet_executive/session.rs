@@ -132,6 +132,8 @@ pub(in crate::blend) use two_offsets::edge_section;
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`with_traces_ending_at_the_edge`] is running on this thread.
+    static TRACES_END_AT_THE_EDGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -236,6 +238,27 @@ pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_open_chains_one_offset`] is running on this thread.
 fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
+}
+
+/// `f`, with each ball's trace that runs on past its edge's end stopped at its first step past the
+/// last point it is led through (the rails' ends), not at the end of the faces' extension. That
+/// extension can reach where the ball's centre comes onto a cylinder's axis: the trace has no one
+/// way on there, and whether it ends well is down to the last bits (tangency-labs/solidcraft#41907).
+pub fn with_traces_ending_at_the_edge<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            TRACES_END_AT_THE_EDGE.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(TRACES_END_AT_THE_EDGE.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_traces_ending_at_the_edge`] is running on this thread.
+pub(crate) fn traces_end_at_the_edge() -> bool {
+    TRACES_END_AT_THE_EDGE.with(std::cell::Cell::get)
 }
 
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
