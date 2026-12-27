@@ -467,6 +467,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "material.contact", json!({"material": "Steel", "static_friction": 0.8, "dynamic_friction": 0.6}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
     let mut camera = solidcraft_viewport::Camera::default();
     camera.set_view(solidcraft_viewport::StandardView::Right);
@@ -505,6 +506,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "named selections",
         "spur gear settings (gear.edit)",
         "collision shapes",
+        "material contact properties (material.contact)",
         "edge display of bodies (body.edge_lines, body.triangle_edges)",
         "construction plane sizes",
         "the design's Front and Top",
@@ -515,6 +517,49 @@ fn what_no_step_makes_is_listed_as_left_out() {
     ] {
         assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
     }
+}
+
+/// Each setting alone warrants its own warning, even with no welds or contact sets.
+#[test]
+fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Arm", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "name": "Pivot",
+            "a": {"occurrence": "Base:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}},
+            "b": {"occurrence": "Arm:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}}}),
+    );
+    assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], json!([]));
+    for (command, params, what) in [
+        ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
+        ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
+        ("body.mass", json!({"body": "Block", "mass": 0.25}), "masses given to bodies"),
+        ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
+        ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
+        ("occurrence.bom_type", json!({"occurrence": "Arm:1", "bom_type": "reference"}), "BOM types of placed parts"),
+        ("assembly.bom.item.set", json!({"row": 1, "item": 7, "locked": true}), "saved BOM item numbers"),
+        ("assembly.intended_contact.add", json!({"a": "Base:1", "b": "Arm:1", "reason": "bearing"}), "intended contacts"),
+        ("component.mirror", json!({"components": ["Arm"], "plane": "YZ", "follow": true}), "links from mirrored parts to their sources"),
+        ("design_notes.record", json!({"on": true}), "design notes"),
+        ("weld.standard", json!({"standard": "aws_a2_4_2020"}), "weld standard"),
+        ("weld.symbol.look", json!({"look": {"line_width": 2}}), "weld symbol appearance"),
+    ] {
+        run(&mut s, command, params);
+        let r = run(&mut s, "timeline.export_script", json!({}));
+        assert_eq!(r["omitted"], json!([format!("{what} ({command})")]), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // A one-time mirror needs only the copy and its placement.
+    run(&mut s, "component.mirror", json!({"components": ["Arm"], "plane": "YZ", "follow": false}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert!(commands(&r["script"]).contains(&"occurrence.copy"));
+    assert_eq!(r["omitted"], json!([]));
 }
 
 /// The export leaves the whole table out and says why, and the rest of the script replays
@@ -1939,4 +1984,20 @@ fn cable_routes_are_listed_as_left_out_and_a_cable_body_is_refused() {
     run(&mut s, "route.body", json!({"route": "Route1"}));
     let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
     assert!(e.contains("not supported yet") && e.contains("a Cable body"), "{e}");
+}
+
+/// A script can't give a member its library profile, so a design with one is refused; profiles no
+/// member uses are listed as left out.
+#[test]
+fn library_profiles_are_listed_as_left_out_and_a_member_made_from_one_is_refused() {
+    let mut s = Session::default();
+    s.execute("frame.library.add", &json!({"name": "Flat", "profile": {"kind": "bar", "width": 20, "height": 10}})).unwrap();
+    let r = s.execute("timeline.export_script", &json!({})).unwrap();
+    assert!(r["omitted"].as_array().unwrap().iter().any(|o| o.as_str().unwrap().contains("frame profiles")), "{r}");
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Path"})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[0, 0], [100, 0]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("frame.member", &json!({"sketch": "Path", "library": "Flat"})).unwrap();
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("library profiles"), "{e}");
 }

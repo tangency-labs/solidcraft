@@ -1178,11 +1178,23 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
+A variable round whose radius law has corners (§3.2) is built from its exact sides, with their
+crossing at a peak and the ball's zone at a dip, before it is trimmed: a crease may cross a corner.
+Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
+
 Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
 opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
 is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past
 the boss's far side is still refused. Test: `blend_room.rs`
 `a_round_reaching_over_a_boss_across_the_front_edge_builds`.
+
+Where the end face E of a convex blend's open end meets another face in a valley under the blend, E
+continued lies in the body past the valley, under that face. The blend is then built on past every
+face its section reaches there and trimmed at its crease with each, as past a ridge, where E
+continued lies outside the body. A face the edge's direction runs along (within half a
+degree), or enters the body through, is a wall that stands on the end: E cuts the blend under it.
+Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
+`an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`.
 
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
@@ -1211,8 +1223,15 @@ not hold, or does not build, is refused as the run was before. Tests: `tangent_r
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 The ball may touch the rim as little as the angle tolerance (0.5 degrees) past the face, along a
-straight step and on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150). Test:
-`tangent_rollover.rs` `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`.
+straight step, on a flat ledge about a coaxial wall, a boss's foot on a disc (#22150), and along
+each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner too
+(#41649). Tests: `tangent_rollover.rs`
+`a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
+`a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
+the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
+beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
+`a_foot_round_as_wide_as_its_floor_is_cut_off_by_the_front_along_the_wall_s_arcs`.
 Where the ball also rolls past the boss's wall onto the round of its top, and so comes back over the
 ledge, it rests on the ledge and the wall's side rolls alone. Test: `tangent_rollover.rs`
 `a_boss_foot_round_that_touches_the_top_s_round_rests_on_its_ledge`.
@@ -1252,6 +1271,15 @@ between the planes at its edge's ends (`blend::run_out::plan_to_square_ends`). E
 ends is square to the edge, and nothing else of the part meets the round's band. Test:
 `blend_room.rs` `a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it`.
 
+An equal chamfer whose plane breaks through a wall into the open air behind it (the corner of a
+rim on a plate, chamfered past the rim's inner corner) is cut in the same way, after everything
+else refused it (`blend::run_out::plan_chamfer_through_walls`): its face is left on the walls it
+cuts. It is refused still where the part would fall in two, and where something stands in the
+hollow within the chamfer (`ends_once_from_the_edge`). A round there is refused. Tests:
+`blend_hollow.rs` `a_chamfer_past_a_rims_inner_corner_leaves_two_walls`,
+`a_rim_that_would_fall_in_two_keeps_its_corner`,
+`a_post_behind_the_rims_corner_is_not_cut_away_with_it`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
@@ -1272,6 +1300,14 @@ is refused naming the same size. A chamfer whose rail leaves the face past its f
 body, at such an end is refused naming a size that stays on the face. Tests: `tangent_rollover.rs`
 `a_window_chamfer_past_its_filled_corners_builds_as_if_the_ceiling_went_on`,
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
+
+A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
+wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
+any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
+Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
+`a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
@@ -1302,6 +1338,14 @@ of floor narrower than the tolerance, is built the same way: the sliver is consu
 chamfer's edge on the continued wall is split at the sliver's two ends. Test: `blend_room.rs`
 `a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
+
+A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
+groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
+the round of the part with the strip taken out and the sides extended to meet behind it, where
+the contact lines are on the sides, nothing comes into a side between its floor edge and its
+contact line (a hole, a boss, a slot, another edge), the end faces are flat and square to the
+edges, and the result holds the whole of the part (`blend::consume`, solidcraft#22150). A round
+too large for such a groove that would cover a hole or a boss is refused naming it.
 
 ### 3.5 Refusals name the size that fits
 
@@ -1359,6 +1403,19 @@ Each cause is decided from its own geometry, before the construction that it wou
   same face, so the centres stand at least the radii's difference apart whatever the faces' angle:
   a law refused has its balls apart, and one whose radii differ by less than the tolerance is
   traced as any other. This refusal names no size: what builds is a law whose two ends agree.
+- **A closed edge's law turning where the edge closes.** A law of one radius but two slopes at a
+  closed edge's vertex (1 to 2 and back to 1) gives the round two ends there that are two circles
+  of one ball, a corner that the closed Join, in one section, does not build. The vertex is only
+  where the wall's seam ends, so on a circular rim whose wall is a surface of revolution the seam
+  is turned until the vertex lies where the law is smooth, the law is read on from there, the
+  corner is built as any inside the edge, and the seam goes back to its ruling
+  (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
+  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
+  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
+  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
+  rim's length, and with a corner inside it would run in the edge's parameter. It and any other
+  closed edge keep the refusal
+  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 

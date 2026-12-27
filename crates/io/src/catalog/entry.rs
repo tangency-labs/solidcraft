@@ -112,8 +112,15 @@ impl LibraryMaterial {
         }
     }
     fn validate(&self) -> Result<()> {
-        if !text(&self.name, 128) || !valid_density(self.density_g_cm3) {
-            return Err(invalid("invalid library material name or density"));
+        if !text(&self.name, 128) {
+            return Err(invalid("invalid library material name: it needs 1-128 bytes, with no control characters and no space at either end"));
+        }
+        if !valid_density(self.density_g_cm3) {
+            return Err(invalid(format!(
+                "invalid library material density {}: it must be above 0 and at most {} g/cm3",
+                self.density_g_cm3,
+                solidcraft_doc::MAX_DENSITY
+            )));
         }
         if let Some(look) = &self.appearance {
             look.validate()?;

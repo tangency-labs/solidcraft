@@ -1,0 +1,1 @@
+offset: Edit Face on a flat face of three edges puts the corner its net collapses to on one point, the start of the first edge, whichever points move (#34062)

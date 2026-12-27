@@ -44,8 +44,8 @@ fn a_top_round_beside_a_bore_refused_by_0_69_0_builds_when_opened() {
 /// face lying on the frustum's cone (13 faces in the kernel, 2 of them splines). This build caps
 /// it on the cone itself, where it joins the cone face beside it (the blend family's pending
 /// result version, `blend-end-patch-on-its-cone.txt`): 11 faces, none a spline, the same solid
-/// (the volume is the same to the rounding). Opened, the design is shown as saved, the rebuild
-/// says the result came out differently and keeps it, and Undo shows it rebuilt.
+/// (the volume is the same to the rounding). Opened, the design is shown as saved, and then as
+/// rebuilt with nothing said, the shape being the same (#37506).
 #[test]
 fn a_round_run_out_onto_cone_frusta_saved_by_0_67_1_is_rebuilt_on_the_cones() {
     let saved_volume = 13320.657255463751;
@@ -54,9 +54,7 @@ fn a_round_run_out_onto_cone_frusta_saved_by_0_67_1_is_rebuilt_on_the_cones() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert_eq!(other_faces(&mut opened), (2, 13), "shown as 0.67.1 saved it at first");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert_eq!(other_faces(&mut opened), (2, 13), "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(!said.contains("came out differently"), "{said}");
     assert_eq!(other_faces(&mut opened), (0, 11), "rebuilt on the cones");
     assert!(rel(volume(&mut opened), saved_volume) < 1e-12, "the same solid: {}", volume(&mut opened));
 }
@@ -200,4 +198,24 @@ fn a_shell_whose_end_wall_holds_a_rounds_first_piece_saved_by_0_70_0_rebuilds() 
     run(&mut s, "edit.undo", json!({}));
     let rebuilt = volume(&mut s);
     assert!((rebuilt - 15992.34085).abs() < 1e-3, "rebuilt: {rebuilt}");
+}
+
+/// solidcraft#40687: a block of 24 x 15 x 18 with an edge rounded 1.5 mm, 1.52 mm at 1.305009 along it,
+/// then closed and hollowed by 1.305 mm. The hollow's end wall stands 0.000009 mm from that corner of the
+/// radius. The merge kept only a sliver of two faces as the hollow, and the part came back solid,
+/// without a message. The hollow is 21.39 x 12.39 x 15.39 mm less its rounded edge, so the part is
+/// 2394.083 mm³, or the shell is refused.
+#[test]
+fn a_shell_with_a_bulge_beside_the_hollows_end_wall_is_not_left_solid() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 24, "width": 15, "height": 18, "corner": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, 7.5, 18]], "radius": 1.5, "type": "variable", "radius2": 1.5, "start": [0, 0, 18], "mid": [[1.305_009 / 15.0, 1.52]], "smooth": false}),
+    );
+    if s.execute("solid.shell", &json!({"body": "Part", "faces": [], "thickness": 1.305})).is_ok() {
+        let got = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 2394.083).abs() < 1e-2, "{got}");
+    }
 }
