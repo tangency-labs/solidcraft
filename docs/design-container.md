@@ -169,8 +169,11 @@ changed input, or another build, evaluates it as before. A kernel panic and a fa
 Repair Part (its report is not recorded) are left out, and opening evaluates only those
 features again (#18815).
 A component moved and not captured yet stops the save instead, naming it: capture or revert the move first (#9736). A cache
-over its budgets keeps fewer states (below) and is left out only when not even
-the final state fits.
+over its budgets keeps fewer states (below). When not even the final state fits, it keeps
+the slowest of the other features' states that do, and the save says so: opening
+evaluates the features left out from the states before them, so what it shows is this
+build's own evaluation, and no other build takes such a cache (its format ends in
+`+no-final-state`, #33879). It is left out only when no state fits.
 
 A cache that keeps every state is written with zero in each feature's `ms` field, so
 how long a feature happened to take does not change the file: the design saves to
@@ -298,9 +301,12 @@ discarded, so opening rebuilds the points from the design's history.
 When the rest of the
 manifest (the bodies' table, the slices) then leaves too little room, the choice
 is made again within that much less, and the final state alone is always tried.
+The records are also held to the manifest's own limit, so a manifest a little over it
+leaves out states with many records, not states with large bodies. When the final state
+alone is too big, the choice is made once more without it (#33879).
 A feature whose state is left out records none. The cache is left out (and the
-save logs it) only when not even the final state fits; a thinned cache logs how
-many features kept their state.
+save says why) only when no state fits; a thinned cache logs how many features it
+left without theirs.
 
 ### Opening from the model
 

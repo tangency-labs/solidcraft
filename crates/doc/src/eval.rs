@@ -36763,7 +36763,7 @@ mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
 pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
-pub use model_cache::{PendingChecks, SavedModel};
+pub use model_cache::{PendingChecks, SavedModel, SavedModelRoom, ThinnedModel, records_keep_final_state};
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;

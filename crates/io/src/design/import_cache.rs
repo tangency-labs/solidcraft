@@ -302,7 +302,8 @@ impl ImportCache {
         let path = self.path(key).ok_or_else(|| invalid("import cache key"))?;
         let bytes = write_design_container_with_cache(doc, DesignCompression::Fast, None, Some(model))?;
         let mut reader = DesignContainerReader::new(Cursor::new(&bytes))?;
-        if reader.reader.limited_part(native_cache::ENTRIES[0], native_cache::max_manifest()).is_err() {
+        let manifest = reader.reader.limited_part(native_cache::ENTRIES[0], native_cache::max_manifest());
+        if !manifest.is_ok_and(|manifest| native_cache::holds_final_state(&manifest)) {
             return Err(invalid("import model was not stored"));
         }
         let measures: Vec<CachedMeasure> = model

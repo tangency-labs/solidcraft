@@ -5062,6 +5062,72 @@ mod tests {
         assert_eq!(states(one.0 + one.1 - 1), None);
     }
 
+    /// A model whose final state alone does not fit keeps the slowest of its other features' states
+    /// that do (#33879), says so, and is read back only by the build that wrote it: another build
+    /// would show its own last features on that build's bodies.
+    #[test]
+    fn a_model_cache_whose_final_state_does_not_fit_keeps_the_states_before_it() {
+        // The final state holds the shared bodies and 24 of its own, the others 8 of their own.
+        let mut model = timeline_model();
+        model.records["states"][3]["bodies"] = json!([[0, 8], [16, 24]]);
+        let document = b"{}";
+        // The slowest two others (50 and 20 ms), at the size of their own cache: 24 bodies, where
+        // the final state alone takes 32.
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        let room = solidcraft_doc::SavedModelRoom { bytes: 24 * BODY + BODY / 2, records: usize::MAX, unusable: &[], final_state: false };
+        let two = model.thinned_to(&pieces, &room).unwrap().model;
+        assert_eq!(kept_states(&two.records), vec![false, true, true, false]);
+        let (manifest, payload) = native_cache::encode_model(&two, document, usize::MAX).unwrap();
+        let space = manifest.len() + payload.len();
+
+        take_last_cache_partial();
+        let (manifest, payload) = native_cache::encode_model(&model, document, space).expect("a cache without the final state");
+        assert!(manifest.len() + payload.len() <= space);
+        let written: Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(kept_states(&written["model"]), vec![false, true, true, false]);
+        assert_eq!(written["format"], "solidcraft-model-cache/10+no-final-state", "earlier builds do not take it");
+        assert!(!native_cache::holds_final_state(&manifest));
+        let note = take_last_cache_partial().expect("the save says so");
+        assert!(note.contains("unpacked") && note.contains("; 2 features left without a cached state"), "{note}");
+
+        // Read back by this build, with no final state to show; as another build's it is not read.
+        let bytes = write_design_container_with_cache(&self::document(), DesignCompression::Fast, None, Some(&two)).unwrap();
+        let mut reader = DesignContainerReader::new(Cursor::new(&bytes)).unwrap();
+        let (back, standing) = reader.cache_before_document().expect("this build's cache");
+        assert_eq!(standing, CacheStanding::Current);
+        assert!(!back.keeps_final_state() && back.final_state().is_err());
+        assert!(read_design_geometry(&bytes).is_none(), "nothing to show");
+        let mut entries = parts(&bytes);
+        let mut written: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        written["evaluation"] = json!("another build");
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&written).unwrap());
+        let bytes = package(&entries);
+        let mut reader = DesignContainerReader::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(reader.manifest_before_document().map(|(_, standing)| standing), Some(CacheStanding::Stale));
+        assert!(reader.cache_before_document().is_none(), "another build's cache without its final state");
+
+        // A model saved while its checks ran is only ever shown: without its final state it is none.
+        model.records["unchecked"] = json!(true);
+        assert!(native_cache::encode_model(&model, document, space).is_err());
+    }
+
+    /// The records of a model have a limit of their own: a state whose records are over it is left
+    /// out, and a faster one with few records is still kept (#33879).
+    #[test]
+    fn a_thinned_model_leaves_out_the_states_whose_records_do_not_fit() {
+        let mut model = timeline_model();
+        for body in 24..32usize {
+            model.records["model_bodies"][body]["name"] = json!("x".repeat(100_000));
+        }
+        let pieces: Vec<Vec<(usize, usize)>> = (0..40).map(|i| vec![(i, BODY)]).collect();
+        let kept = |records: usize| {
+            let room = solidcraft_doc::SavedModelRoom { bytes: usize::MAX, records, unusable: &[], final_state: true };
+            kept_states(&model.thinned_to(&pieces, &room).unwrap().model.records)
+        };
+        assert_eq!(kept(1_000_000), vec![true; 4]);
+        assert_eq!(kept(200_000), vec![true, true, false, true], "the third feature's bodies take 800 KB of records");
+    }
+
     /// A cache that leaves states out keeps its features' times, so a design opened from it and
     /// saved again keeps the same states: the slowest features', which opening would take longest
     /// to evaluate again. With zeros there too, the features taken from the file had no time, the
