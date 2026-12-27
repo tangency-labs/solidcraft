@@ -129,7 +129,7 @@ fn a_foots_trace_that_repeats_itself_stops_at_the_first_repeat() {
     let (radius, high, r) = (13.427, 12.168, 1.5);
     let body = boolean_with(
         make_cylinder([0.0; 3], radius, high).unwrap(),
-        // (a micron outside the disc, as drawn in the app)
+        // (a millionth of a millimetre outside the disc, as drawn in the app)
         make_cylinder([0.0, 8.333_001, high - 1.0], 5.094, 7.566).unwrap(),
         BooleanOp::Union,
         Contract::Proved,
