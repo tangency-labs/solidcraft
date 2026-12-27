@@ -471,7 +471,7 @@ pub fn check_face_coordinates(
     };
     let vertices = face_vertices(b, f, false, None).unwrap_or_default();
     let edges = face_edges(b, f).unwrap_or_default();
-    if !outline_within_coordinate_bound(k, b, &vertices, &edges) {
+    if outline_within_coordinate_bound(k, b, &vertices, &edges) == Some(false) {
         return refuse();
     }
     if let Some(s) = face.surface.as_ref() {
@@ -532,22 +532,33 @@ pub(crate) fn check_loopuse_coordinates(
 }
 
 /// Whether the points of `vertices` and the loose boxes of `edges` are within the bound of
-/// [`check_face_coordinates`]; one that cannot be read is left to the query itself.
+/// [`check_face_coordinates`]. `None` where none is beyond it but one could not be read or boxed
+/// (a cancelled box too): that is left to the query itself, and proves nothing to keep.
 pub(crate) fn outline_within_coordinate_bound(
     k: &Kernel,
     b: &Brep,
     vertices: &[crate::topology::VertexId],
     edges: &[EdgeId],
-) -> bool {
+) -> Option<bool> {
     use crate::limits::exceeds_coordinate_bound as beyond;
-    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
-    !vertices
-        .iter()
-        .any(|&v| b.vertex(v).is_ok_and(|v| point_beyond(v.point)))
-        && !edges.iter().any(|&e| {
-            qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false)
-                .is_ok_and(|b| b.normal.as_ref().is_some_and(box_exceeds_coordinate_bound))
-        })
+    let mut all_read = true;
+    for &v in vertices {
+        match b.vertex(v).map(|v| v.point) {
+            Ok(p) if beyond(p.x) || beyond(p.y) || beyond(p.z) => return Some(false),
+            Ok(_) => {}
+            Err(_) => all_read = false,
+        }
+    }
+    for &e in edges {
+        match qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
+            Ok(b) if b.normal.as_ref().is_some_and(box_exceeds_coordinate_bound) => {
+                return Some(false)
+            }
+            Ok(_) => {}
+            Err(_) => all_read = false,
+        }
+    }
+    all_read.then_some(true)
 }
 
 pub(crate) fn box_exceeds_coordinate_bound(e: &Extent3d) -> bool {
